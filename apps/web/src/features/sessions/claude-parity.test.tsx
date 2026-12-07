@@ -1839,21 +1839,35 @@ describe("Claude Remote parity", () => {
           ? await screen.findByRole("list", { name: copy.queue })
           : await screen.findByRole("dialog", { name: "会话操作" }),
       );
-      await queue.findByText("Active work");
+      await queue.findByText("Next work");
+      const hidesDispatched = status === "dispatched" && surface === "inline";
       const edits = queue.getAllByRole("button", {
         name: surface === "inline" ? copy.queueEditItem : copy.queueUpdate,
       });
       const deletes = queue.getAllByRole("button", { name: copy.queueDelete });
-      expect(edits[0]).toBeDisabled();
-      expect(deletes[0]).toBeDisabled();
-      await waitFor(() => expect(edits[1]).toBeEnabled());
-      expect(deletes[1]).toBeEnabled();
-      fireEvent.click(edits[0]!);
-      fireEvent.click(deletes[0]!);
+      const moveUp = queue.getAllByRole("button", { name: copy.queueUp });
+      if (hidesDispatched) {
+        expect(queue.queryByText("Active work")).not.toBeInTheDocument();
+        expect(edits).toHaveLength(2);
+        expect(deletes).toHaveLength(2);
+        expect(moveUp).toHaveLength(2);
+      } else {
+        expect(queue.getByText("Active work")).toBeInTheDocument();
+        expect(edits[0]).toBeDisabled();
+        expect(deletes[0]).toBeDisabled();
+        expect(moveUp[0]).toBeDisabled();
+        fireEvent.click(edits[0]!);
+        fireEvent.click(deletes[0]!);
+      }
       expect(host.state.mutations).toHaveLength(0);
       expect(queue.queryByLabelText(copy.text)).not.toBeInTheDocument();
-      const [active, first, reorder] = queue.getAllByRole("button", { name: copy.queueUp });
-      expect(active).toBeDisabled();
+      const firstPending = hidesDispatched ? 0 : 1;
+      await waitFor(() => {
+        for (const button of [...edits.slice(firstPending), ...deletes.slice(firstPending)]) {
+          expect(button).toBeEnabled();
+        }
+      });
+      const [first, reorder] = moveUp.slice(firstPending);
       expect(first).toBeDisabled();
       expect(first).not.toHaveAttribute("title");
       await waitFor(() => expect(reorder).toBeEnabled());

@@ -43,7 +43,12 @@ export class DevinRoleReadiness {
         sessions.nativeRefHint(sessionId) ??
         (await this.#readLockRefs(environment, sessions)).get(sessionId);
       if (nativeId) {
-        const lock = await devinSessionLock(environment, nativeId, runner?.writerPid);
+        const lock = await devinSessionLock(
+          environment,
+          nativeId,
+          runner?.writerPid,
+          "eligibility",
+        );
         if (lock === "external") return codes.sessionOpenElsewhere;
         if (lock === "unverified") return codes.sessionUnavailable;
       }

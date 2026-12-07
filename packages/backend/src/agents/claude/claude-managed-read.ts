@@ -62,6 +62,7 @@ import {
   prepareClaudeSettingsRevision,
   projectClaudeCatalogContinuation,
   projectClaudeLiveOwnership,
+  projectClaudeManagedHistory,
   projectClaudeManagedLiveSource,
   projectClaudeMissingHistory,
   projectClaudeModelOptions,
@@ -800,7 +801,11 @@ export class ClaudeManagedReadOwner {
       "queue-list",
       this.#sessionOperation(async ({ id }) => {
         await this.#live(id, false);
-        return projectClaudeQueue(this.#observedHostState(id), this.#load(id)?.released !== false);
+        return projectClaudeQueue(
+          this.#observedHostState(id),
+          this.#load(id)?.released !== false,
+          this.#runners.get(id)?.publishedUserInput?.id,
+        );
       }),
     ],
     ["schedule-list", this.#operation((_value, id) => this.#scheduleList(id))],
@@ -1312,6 +1317,7 @@ export class ClaudeManagedReadOwner {
     measureClaudeSendStage("receiptMs", () => this.#save(record));
     let dispatched = false;
     let nativeAccepted = false;
+    let queuedUserInput = false;
     const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
       if (operation === "steer") this.#login.assertDispatch(record);
       measureClaudeSendStage("receiptMs", receipt.dispatch);
@@ -1353,6 +1359,7 @@ export class ClaudeManagedReadOwner {
                 )
                   throw new ClaudeUndispatchedError();
                 this.#hostState.dispatched(id, permit.item.id);
+                queuedUserInput = permit.item.kind === "queue";
                 this.#login.recoveryDispatched(record, permit.item);
                 this.#permits.delete(value.schedulePermitId);
               }
@@ -1386,6 +1393,8 @@ export class ClaudeManagedReadOwner {
           );
           try {
             await dispatch;
+            if (queuedUserInput && runner.publishedUserInput?.id === requestId)
+              this.#hostState.publishQueueChange(id);
           } finally {
             this.#starting.delete(id);
           }
@@ -6492,26 +6501,12 @@ export class ClaudeManagedReadOwner {
               retain,
             );
       const runner = typeof cursor !== "string" ? this.#runners.get(id) : undefined;
-      const firstTurn = runner?.firstTurnItems() ?? [];
-      if (!page) return { events: firstTurn.slice(-count), warnings: [] };
-      const history = this.#turnMeta.withTurnEnds(record.nativeId, page);
-      if (firstTurn.length && history.next_cursor === null) {
-        const ids = new Set(history.events.map((item) => item.id));
-        const pending = firstTurn.filter((item) => !ids.has(String(item.id)));
-        if (pending.length)
-          // The verified file may already have the prompt and still be waiting for its reply.
-          return {
-            events: [
-              ...pending.filter((item) => item.kind === "user-message"),
-              ...history.events,
-              ...pending.filter((item) => item.kind === "agent-message"),
-            ].slice(-count),
-            warnings: history.warnings,
-            ...(history.block_source_scope && { block_source_scope: history.block_source_scope }),
-          };
-        runner?.forgetFirstTurnItems();
-      }
-      return history;
+      return projectClaudeManagedHistory(
+        runner,
+        page && this.#turnMeta.withTurnEnds(record.nativeId, page),
+        count,
+        !retain,
+      );
     }
     const count = Number.isSafeInteger(limit) ? Math.max(1, Math.min(100, Number(limit))) : 50;
     return this.sessions.claudeEventsForSession(
@@ -6652,13 +6647,14 @@ export class ClaudeManagedReadOwner {
         record.fresh,
       ];
       if (record.fresh) return JSON.stringify([id, indexedIdentity, identity, "empty"]);
-      // Stored turn ends are part of what a history read returns.
-      identity.push(this.#turnMetaRevisions.get(id) ?? 0);
+      // Stream snapshots can include a submitted row before the transcript changes.
+      const runner = this.#runners.get(id);
+      identity.push(this.#turnMetaRevisions.get(id) ?? 0, runner?.publishedUserInput?.id);
       const verified = this.#mayAwaitFirstTranscript(record)
         ? this.sessions.claudeFirstTranscript(record.nativeId, record.workspace)
         : this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
       // The first turn's live projection can change independently of the native transcript.
-      if (!verified || this.#runners.get(id)?.firstTurnItems().length) return null;
+      if (!verified || runner?.firstTurnItems().length) return null;
       transcript = verified;
     } else {
       const source = this.sessions.verifiedClaudeReadSource(id);

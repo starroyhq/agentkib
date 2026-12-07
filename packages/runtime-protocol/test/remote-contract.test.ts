@@ -1009,16 +1009,28 @@ test("paired Worker assignment is an additive versioned operation on the existin
 
   const { optionsOperation, assignOperation, assignSuccessOutcome } =
     REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT;
-  const { optionsQuery, options, assignQuery, assign, assigned, refused, unconfirmed } =
-    fixture.projectAgentAssignment as {
-      optionsQuery: { operation: string; sessionId: string };
-      options: ProjectAgentAssignmentOptions;
-      assignQuery: { operation: string };
-      assign: ProjectAgentAssignWorkersInput;
-      assigned: { controlOutcome: string; lead: { workers: { sessionId: string }[] } };
-      refused: { error: string; controlOutcome: string };
-      unconfirmed: { error: string; controlOutcome: string };
+  const {
+    optionsQuery,
+    options,
+    optionsWithBatchRoom,
+    assignQuery,
+    assign,
+    assigned,
+    refused,
+    unconfirmed,
+  } = fixture.projectAgentAssignment as {
+    optionsQuery: { operation: string; sessionId: string };
+    options: ProjectAgentAssignmentOptions;
+    optionsWithBatchRoom: ProjectAgentAssignmentOptions;
+    assignQuery: { operation: string };
+    assign: ProjectAgentAssignWorkersInput;
+    assigned: {
+      controlOutcome: string;
+      lead: { workers: { sessionId: string }[]; scope: { maxLanes: number } };
     };
+    refused: { error: string; controlOutcome: string };
+    unconfirmed: { error: string; controlOutcome: string };
+  };
   assert.equal(REMOTE_ROUTE.managedProjectAgent, "/managed/project-agent");
   for (const method of ["GET", "POST"] as const)
     assert.deepEqual(REMOTE_ROUTE_SPECS[method][REMOTE_ROUTE.managedProjectAgent], {});
@@ -1026,6 +1038,7 @@ test("paired Worker assignment is an additive versioned operation on the existin
   assert.deepEqual(assignQuery, { operation: assignOperation });
   assert.equal(assign.operation, assignOperation);
   assert.equal(assigned.controlOutcome, assignSuccessOutcome);
+  assert.equal(assigned.lead.scope.maxLanes, 32);
   assert.deepEqual(
     assigned.lead.workers.map(({ sessionId }) => sessionId),
     assign.workers,
@@ -1040,6 +1053,7 @@ test("paired Worker assignment is an additive versioned operation on the existin
   });
   assert.equal(options.capable, options.eligibility.availability.available);
   assert.ok(Number.isSafeInteger(options.remaining) && options.remaining >= assign.workers.length);
+  assert.equal(optionsWithBatchRoom.remaining, 10);
   const available = options.candidates.find((candidate) => candidate.reason === null);
   const disconnected = options.candidates.find(
     (candidate) => candidate.reason === REMOTE_ERROR_CODES.workerTerminalDisconnected,

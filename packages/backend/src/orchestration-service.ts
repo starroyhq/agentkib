@@ -1,3 +1,4 @@
+import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import type { LaneHost } from "./orchestration/lane-host";
@@ -32,8 +33,10 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_CONTROL_OUTCOMES,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
+  sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type RemoteErrorCode,
@@ -434,6 +437,13 @@ export class OrchestrationService {
   }
 
   #providerBlock(agent: string | undefined) {
+    if (
+      !sessionProjectAgentPlatformSupported(
+        agent,
+        this.lanes.projectAgentPlatform ?? PROJECT_AGENT_HOST_PLATFORM,
+      )
+    )
+      return REMOTE_ERROR_CODES.platformUnsupported;
     if (this.lanes.providerEnabled?.(agent) === false) return REMOTE_ERROR_CODES.sessionUnavailable;
     if (agent === "antigravity" && this.lanes.antigravityAcpEnabled !== true)
       return REMOTE_ERROR_CODES.antigravityAcpDisabled;
@@ -512,7 +522,7 @@ export class OrchestrationService {
       workspaceId,
       candidateIds,
       authorizedWorkspaceIds,
-      leads: () => this.registry.list(),
+      snapshot: () => this.registry.assignmentSnapshot(sessionId),
       workspaceOf: (id) => this.lanes.session(id)?.workspaceId,
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
       workerEligibility: (id) =>
@@ -535,7 +545,7 @@ export class OrchestrationService {
   }: AssignWorkersInput): Promise<{ designated: boolean }> {
     if (!workers.length || new Set(workers).size !== workers.length)
       throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
-    if (workers.length > PROJECT_AGENT_MAX_WORKERS)
+    if (workers.length > PROJECT_AGENT_ASSIGN_BATCH_MAX)
       throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
     if (workers.includes(sessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
     const access = assignmentWorkspaceAccess(

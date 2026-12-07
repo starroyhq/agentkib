@@ -68,7 +68,7 @@ describe("user todo cards", () => {
     });
 
     rerender(card({ ...decision, revision: 3, delivery: { state: "not-dispatched" } }));
-    expect(screen.getByRole("status")).toHaveTextContent("Not delivered");
+    expect(screen.getByRole("status")).toHaveTextContent("Not sent");
     expect(screen.getByRole("textbox")).toHaveValue("Use both\nRevisit later");
     expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
 

@@ -33,6 +33,7 @@ import {
 import {
   enqueuePersonalSend,
   firstQueueBeforeAutomaticWork,
+  hasPersonalQueuedSend,
   enqueueLeadReport,
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
@@ -523,14 +524,16 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
-    if (scheduleChanged) {
-      try {
-        this.scheduling.scheduleChanged!(sessionId);
-      } catch {
-        // The commit has succeeded. The scheduler also scans without notifications.
-      }
-    }
+    if (scheduleChanged) this.publishQueueChange(sessionId);
     return result;
+  }
+
+  publishQueueChange(sessionId: string): void {
+    try {
+      this.scheduling.scheduleChanged?.(sessionId);
+    } catch {
+      // A notification cannot change committed work. The scheduler also scans without it.
+    }
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -1274,8 +1277,21 @@ export class ClaudeHostStateStore {
     accountKey?: string | null,
   ): "continued" | "off" | "wait" | "never" {
     if (this.#automaticWorkPaused(sessionId, "continue")) return "wait";
-    return this.#transaction(sessionId, (state) =>
-      continueClaudeAfterLimit(state, this.dataDir, this.#resumeSpacing, text, now, accountKey),
+    return this.#transaction(sessionId, (state, database) =>
+      continueClaudeAfterLimit(
+        state,
+        this.dataDir,
+        this.#resumeSpacing,
+        text,
+        now,
+        accountKey,
+        () =>
+          hasPersonalQueuedSend(
+            database,
+            sessionId,
+            state.work.filter(({ status }) => status === "pending"),
+          ),
+      ),
     );
   }
 

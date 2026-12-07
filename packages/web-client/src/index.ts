@@ -49,20 +49,20 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
-export {
-  antigravityPermissionRequiresFullAccess,
-  requestClaudeUpdateSummaries,
-  SESSION_MESSAGE_LIMITS,
-} from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
+  antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
+  requestClaudeUpdateSummaries,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
+  PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";

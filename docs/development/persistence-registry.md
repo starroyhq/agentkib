@@ -6,7 +6,7 @@
 
 新增或改变落盘位置时，同一个 PR 更新表、配置的触发路径及对应回归。含不识别字段的记录应按该类数据的兼容规则处理。修改已有严格格式或枚举前，先证明上一稳定版仍能打开，或通过独立文件或新表承载新增内容。标为「可重建」的缓存失败时应重建。
 
-`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入网络状态时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
+`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入 `Network Persistent State` 和 `Local State` 时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
 
 <!-- persistence-registry:begin -->
 
@@ -68,6 +68,7 @@
 | `profile` | `menubar-glass-probe.json`                        | `menubar-glass-platform.ts`                                | 原生调用前写入、返回后删除的崩溃标记。降级到没有玻璃的版本后不会被读到，留着也没有作用。同版本残留时本版本停用玻璃；跨版本读到后删除；损坏内容按当前版本重写。只影响菜单栏弹窗材质；往返夹具不会触达，由 `menubar-glass-platform.test.ts` 覆盖。 |
 | `profile` | `Local Storage/**`                                | Electron Chromium、窗口会话与偏好存储                      | 由 Chromium 管理文件格式，应用按各项校验。记录回执引用和显示偏好。                             |
 | `profile` | `Session Storage/**`                              | Electron Chromium                                          | 由 Chromium 管理文件格式，保存窗口生命周期内的状态。                                           |
+| `profile` | `artifact-open/**`                                 | `ipc/artifact-actions.ts`                                  | 系统默认应用打开用的私有临时副本，可丢弃。启动和退出时清理，被系统占用时留到下次。旧版忽略。     |
 | `profile` | `Local State`                                     | Electron Chromium                                          | 引擎 profile 状态。                                                                            |
 | `profile` | `Preferences`                                     | Electron Chromium                                          | 引擎 profile 偏好。                                                                            |
 

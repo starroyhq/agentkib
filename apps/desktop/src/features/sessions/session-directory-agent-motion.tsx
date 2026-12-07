@@ -22,14 +22,15 @@ type DirectoryScrollport = HTMLDivElement & {
 const progressProperty = "--directory-agent-filter-progress";
 const hostKey = (group: DirectoryGroup) => `host:${group.workspace.remote?.host_id ?? ""}`;
 
-function visibleSlots(groups: DirectoryGroup[]) {
-  return new Set(
-    groups.flatMap((group) => [
+function visibleSlots(groups: DirectoryGroup[], extraSlots: string[]) {
+  return new Set([
+    ...extraSlots,
+    ...groups.flatMap((group) => [
       hostKey(group),
       `workspace:${group.id}`,
       ...group.sessions.map((session) => `session:${session.id}`),
     ]),
-  );
+  ]);
 }
 
 function positionFolderFolds(tree: HTMLElement, startOffsets: Map<string, number>) {
@@ -73,6 +74,7 @@ export function useSessionDirectoryAgentMotion({
   sessions,
   workspaces,
   groups,
+  extraSlots,
   allGroups,
   orderGroups,
 }: {
@@ -83,6 +85,7 @@ export function useSessionDirectoryAgentMotion({
   sessions: ConversationSessionSummary[];
   workspaces: WorkspaceSummary[];
   groups: DirectoryGroup[];
+  extraSlots: string[];
   allGroups: DirectoryGroup[];
   orderGroups: (groups: DirectoryGroup[]) => DirectoryGroup[];
 }) {
@@ -130,7 +133,7 @@ export function useSessionDirectoryAgentMotion({
   }, [motion, request, viewport]);
 
   const visibleGroups = new Map(groups.map((group) => [group.id, group]));
-  const target = motion ? visibleSlots(groups) : undefined;
+  const target = motion ? visibleSlots(groups, extraSlots) : undefined;
   const displayed = motion
     ? orderGroups(
         allGroups.flatMap((group) => {
@@ -197,7 +200,7 @@ export function useSessionDirectoryAgentMotion({
       tree?.animate &&
       globalThis.CSS?.supports("block-size", "calc-size(auto, size * 0.5)")
     ) {
-      const visible = target ?? visibleSlots(groups);
+      const visible = target ?? visibleSlots(groups, extraSlots);
       const sizes = new Map<string, number>();
       // On another click, continue from the heights already on screen.
       const progress = motion

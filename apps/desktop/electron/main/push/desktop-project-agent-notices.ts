@@ -39,8 +39,11 @@ export class DesktopProjectAgentNotices {
   #stopped = false;
   #timer?: ReturnType<typeof setTimeout>;
   #post = new Set<string>();
+  readonly #startedAt: number;
 
-  constructor(private readonly options: Options) {}
+  constructor(private readonly options: Options) {
+    this.#startedAt = (options.now ?? Date.now)();
+  }
 
   update(sessions: readonly HomeSession[] | undefined): void {
     this.#fresh = sessions !== undefined;
@@ -92,10 +95,7 @@ export class DesktopProjectAgentNotices {
         continue;
       const session = this.#session(notice.sessionId);
       if (!session) continue;
-      const due =
-        notice.kind === "lead-unreachable"
-          ? (leadReportWait(session)?.since ?? Infinity) + LEAD_REPORT_TIMEOUT_MS
-          : now;
+      const due = notice.kind === "lead-unreachable" ? this.#leadReportDue(session) : now;
       if (due > now) {
         next = Math.min(next, due);
         continue;
@@ -197,13 +197,18 @@ export class DesktopProjectAgentNotices {
     return false;
   }
 
+  #leadReportDue(session: HomeSession | undefined): number {
+    const wait = leadReportWait(session);
+    return wait ? Math.max(wait.since, this.#startedAt) + LEAD_REPORT_TIMEOUT_MS : Infinity;
+  }
+
   #canShow(notice: Notice): boolean {
     const session = this.#session(notice.sessionId);
-    if (notice.kind === "lead-unreachable") {
-      const wait = leadReportWait(session);
-      if (!wait || (this.options.now ?? Date.now)() < wait.since + LEAD_REPORT_TIMEOUT_MS)
-        return false;
-    }
+    if (
+      notice.kind === "lead-unreachable" &&
+      (this.options.now ?? Date.now)() < this.#leadReportDue(session)
+    )
+      return false;
     return (
       this.#fresh &&
       !this.#stopped &&

@@ -14,6 +14,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 - **最低版本**记录各协议仍支持的下界。当前本机运行时握手和会话控制都要求双方的版本一致。主机探测分开处理，旧托管 Web 可以从 `GET /info` 读到 `protocolVersion: 1`，会话协商读取 `conversationProtocolVersion`。
 - **能力标志**用来启用单项功能。客户端应先确认主版本，再读取 `/access` 的能力及版本，例如 `readStateVersion`、`pendingInteractions.version` 和 `taskSummaryVersion`。字段缺失时按该能力不可用处理。设备权限仍由主机检查。
 
+会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
 D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
@@ -177,6 +179,8 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 手机 App 上 TestFlight 前，只要求兼容 0.35.0 及更新主机。五个仅当前手机客户端调用的旧 POST 别名已移除，分别是 `delete`、`compact`、`terminals-clean`、`usage-limit-cancel` 和 `usage-limit-continue`。手机改用 `POST /managed/action`，在原请求体上带 `agent: "codex"` 和对应的 `operation`。仍发送旧路径的手机开发包会收到 404。
 
 ## 电脑间配对
+
+目录行的 `pinned`、`pinningAvailable` 只在这条读取路径能写置顶时出现：`pinningAvailable` 为 `true` 表示可用，`false` 表示暂时不可用。不带这两个字段，表示这一行在这条路径上没有置顶。电脑间配对的目录行不带这两个字段（对端协议没有置顶写入），接收端收到也会丢掉。主机自己的目录里，子代理、辅助、执行类和已归档的行也不带；旧主机会在这些行上带 `false`。
 
 已授权的电脑继续使用 TLS 1.3、帧版本 1 和原设备证书。新配对在同一个 TLS 帧版本上增加两个操作。
 

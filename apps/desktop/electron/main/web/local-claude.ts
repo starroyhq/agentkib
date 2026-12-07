@@ -15,7 +15,7 @@ import {
   type InteractionDecisionEvidence,
 } from "./interaction-decision-evidence";
 import {
-  PROJECT_AGENT_MAX_WORKERS,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
@@ -91,7 +91,7 @@ function assignmentCandidateIds(value: unknown): string[] {
 }
 
 function assignmentWorkers(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > PROJECT_AGENT_MAX_WORKERS)
+  if (!Array.isArray(value) || value.length < 1 || value.length > PROJECT_AGENT_ASSIGN_BATCH_MAX)
     throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
   return value.map((worker) => field(worker));
 }

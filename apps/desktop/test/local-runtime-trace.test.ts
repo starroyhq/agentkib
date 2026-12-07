@@ -50,6 +50,23 @@ vi.mock("node:fs/promises", async (importActual) => {
 });
 
 const roots: string[] = [];
+it("retains only the safe session snapshot diagnostics", () => {
+  const row = {
+    v: 1,
+    at: 1234,
+    kind: "session-snapshot-read",
+    session: "0123456789abcdef",
+    phase: "failed",
+    durationMs: 10_000,
+    consecutiveFailures: 2,
+    reason: REMOTE_ERROR_CODES.deadlineExceeded,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, message: "private", file: "/private/rollout" }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, session: "raw-id" })).toBeUndefined();
+});
+
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), "agentkib-runtime-trace-"));
   roots.push(root);

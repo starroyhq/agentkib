@@ -514,9 +514,19 @@ describe.skipIf(process.platform !== "darwin")(
       onSessionEvent = undefined;
       interactionNotices = [];
       processScans.length = 0;
+      directory = realpathSync(mkdtempSync(join(tmpdir(), "ak-claude-bridge-runtime-")));
+      const fixtureCli = join(directory, "bin", "claude");
       const run = Commands.prototype.run;
       vi.spyOn(Commands.prototype, "run").mockImplementation(
         function (this: Commands, program, args, options) {
+          if (program === fixtureCli && args.join(" ") === "auth status --json")
+            return Promise.resolve({
+              success: true,
+              bytes: Buffer.from('{"loggedIn":true}'),
+              error: "",
+              truncated: false,
+              exitCode: 0,
+            });
           if (
             program === "/bin/ps" &&
             args.length === 2 &&
@@ -537,7 +547,6 @@ describe.skipIf(process.platform !== "darwin")(
           return run.call(this, program, args, options);
         },
       );
-      directory = realpathSync(mkdtempSync(join(tmpdir(), "ak-claude-bridge-runtime-")));
       const data = join(directory, "data");
       workspace = join(directory, "workspace");
       const home = join(directory, "home");

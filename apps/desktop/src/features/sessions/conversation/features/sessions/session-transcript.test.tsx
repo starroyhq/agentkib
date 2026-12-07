@@ -5,7 +5,11 @@ import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
-import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
+import {
+  createConversationStore,
+  mergeOrderedPersistedHistory,
+  type SessionStreamEvent,
+} from "@agentkib/conversation-state";
 import { CodexFollowerStream } from "../../../../../../../../packages/backend/src/agents/codex/codex-follower-stream";
 import { SessionTranscript } from "@agentkib/session-ui";
 
@@ -1067,6 +1071,98 @@ describe("production transcript identity", () => {
     expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
     expect(toggles[1]).toHaveAttribute("data-process-state", "running");
     expect(toggles[1]).toHaveAccessibleName("读取 src/session-event-parser.ts");
+  });
+
+  it("keeps the trailing active tool running when a partial native page splits bridged tools A and B of the same Claude terminal turn into two assistant messages", () => {
+    const staleOldTool: ConversationEvent = {
+      ...event("older-bash", "tool-summary", "older-turn"),
+      tool_name: "Bash",
+      tool_status: "in-progress",
+      tool: { kind: "execute", title: "old command" },
+    };
+    const bridgedToolA: ConversationEvent = {
+      ...event("toolu_A", "tool-summary", "plugin-turn-1"),
+      ephemeral: true,
+      tool_name: "Read",
+      tool_status: "completed",
+      tool: { kind: "read", title: "src/a.ts" },
+    };
+    const bridgedToolB: ConversationEvent = {
+      ...event("toolu_B", "tool-summary", "plugin-turn-1"),
+      ephemeral: true,
+      tool_name: "Bash",
+      tool_status: "running",
+      tool: { kind: "execute", title: "pnpm test" },
+    };
+    const nativeToolB: ConversationEvent = {
+      ...event("toolu_B", "tool-summary", "native-prompt-uuid"),
+      tool_name: "Bash",
+      tool_status: "in-progress",
+      tool: { kind: "execute", title: "pnpm test" },
+    };
+
+    // Real mergeOrderedPersistedHistory replaces only tool B with the native page row while keeping
+    // bridged tool A under plugin-turn-1, splitting the same turn into two assistant messages.
+    const merged = mergeOrderedPersistedHistory(
+      [
+        event("u-old", "user-message", "older-turn"),
+        staleOldTool,
+        event("u-now", "user-message", "plugin-turn-1"),
+        bridgedToolA,
+        bridgedToolB,
+      ],
+      [nativeToolB],
+      "latest",
+    );
+    expect(merged.map((item) => [item.id, item.turn_id])).toEqual([
+      ["u-old", "older-turn"],
+      ["older-bash", "older-turn"],
+      ["u-now", "plugin-turn-1"],
+      ["toolu_A", "plugin-turn-1"],
+      ["toolu_B", "native-prompt-uuid"],
+    ]);
+
+    // Before native prompt UUID is verified (transcriptTurnId is null): activeTurnId matches tool A,
+    // and trailing tool B (still in-progress under native-prompt-uuid) must ALSO stay running.
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId="plugin-turn-1"
+        liveTurnId="plugin-turn-1"
+        events={merged}
+      />,
+    );
+    let toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(3);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[0]).toHaveTextContent("执行过程");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("读取 src/a.ts");
+    expect(toggles[2]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[2]).toHaveAccessibleName("运行 pnpm test");
+
+    // After transcriptTurnId is verified: both tool A and tool B remain running and older turn stays ended.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId="plugin-turn-1"
+        liveTurnId="native-prompt-uuid"
+        events={merged}
+      />,
+    );
+    toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(3);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[2]).toHaveAttribute("data-process-state", "running");
   });
 
   it("handles split process segments in the same message differently depending on whether activeTurnId matches (K4 and K6)", () => {

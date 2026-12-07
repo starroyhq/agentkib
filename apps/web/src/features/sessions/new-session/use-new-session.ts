@@ -28,6 +28,8 @@ import {
   rememberPending,
   startSessionOutcomeRetry,
   subscribePending,
+  takeNewSessionDraftReceipt,
+  trackNewSessionDraftReceipt,
   subscribeSessionForegroundRefresh,
   type PendingControl,
 } from "@agentkib/session-ui";
@@ -72,12 +74,9 @@ function notifyOptions() {
 export function useNewSession({
   agent,
   workspaceId,
-  onReconciled,
 }: {
   agent: ManagedAgent;
   workspaceId?: string;
-  /** A create whose outcome was unknown turned out to have run. `own` is this composer's. */
-  onReconciled: (sessionId: string, own: boolean) => void;
 }) {
   const { client, access, origin, locale } = useSession();
   const controls = !!access?.device?.manage && !!access.experimentalEnabled;
@@ -146,9 +145,6 @@ export function useNewSession({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ visit: typeof visit; value: NewSessionFailure }>();
   const flight = useRef(false);
-  const ownRequest = useRef<{ requestId: string; visit: typeof visit; policyId?: string }>(
-    undefined,
-  );
   const getPendingRequest = useCallback(() => {
     if (!scope || !workspaceId) return undefined;
     try {
@@ -161,10 +157,6 @@ export function useNewSession({
   }, [scope, agent, workspaceId]);
   const savedRequest = useSyncExternalStore(subscribePending, getPendingRequest);
   const pendingRequest = busy || flight.current ? undefined : savedRequest;
-  const reconciled = useRef(onReconciled);
-  useLayoutEffect(() => {
-    reconciled.current = onReconciled;
-  }, [onReconciled]);
   useEffect(() => {
     if (!scope || !pendingRequest) return;
     const abort = new AbortController();
@@ -202,14 +194,12 @@ export function useNewSession({
           if (result.status !== "accepted" && result.status !== "not-dispatched") continue;
           forgetPending(scope, pendingRequest);
           settled = true;
-          const own =
-            ownRequest.current?.visit === visit && ownRequest.current.requestId === pendingRequest
-              ? ownRequest.current
-              : undefined;
-          if (own) ownRequest.current = undefined;
+          const submission = takeNewSessionDraftReceipt(scope, pendingRequest);
           const ack = "ack" in result ? result.ack : undefined;
           const permissionUnconfirmed =
-            result.status === "accepted" && own?.policyId && ack?.policyId !== own.policyId;
+            result.status === "accepted" &&
+            submission?.policyId &&
+            ack?.policyId !== submission.policyId;
           if (result.status === "not-dispatched" || permissionUnconfirmed) {
             const reason = permissionUnconfirmed ? "create-permission-unconfirmed" : ack?.reason;
             setFailure({
@@ -220,7 +210,7 @@ export function useNewSession({
                   : { reason: managedErrorCopyForSurface(locale, "web").failed },
             });
           } else if (result.sessionId) {
-            reconciled.current(result.sessionId, !!own);
+            await submission?.accept(result.sessionId);
           }
         } while (!settled && !abort.signal.aborted && checkAgain);
       } catch {
@@ -244,7 +234,10 @@ export function useNewSession({
   }, [scope, pendingRequest, client, locale, visit, workspaceId]);
 
   const create = useCallback(
-    async (fields: NewSessionCreateFields): Promise<string | undefined> => {
+    async (
+      fields: NewSessionCreateFields,
+      onAccepted: (sessionId: string, active: boolean) => void | Promise<void>,
+    ) => {
       if (
         flight.current ||
         savedRequest ||
@@ -268,37 +261,47 @@ export function useNewSession({
         workspaceId,
       };
       const policyId = requiredNewSessionPolicyProof(agent, fields.policyId);
-      ownRequest.current = { requestId, visit, policyId };
+      let accepted: (() => Promise<void>) | undefined;
       try {
         try {
           rememberPending(scope, entry);
         } catch {
           throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
         }
+        const takeSubmission = trackNewSessionDraftReceipt(
+          scope,
+          requestId,
+          policyId,
+          () => currentVisit.current === visit,
+          onAccepted,
+        );
         const result = await client.managedAction("create", {
           ...fields,
           bootId: access.bootId,
           requestId,
         });
         forgetPending(scope, requestId);
-        ownRequest.current = undefined;
-        if (currentVisit.current !== visit) return;
+        const submission = takeSubmission();
         if (policyId && result.policyId !== policyId) {
-          setFailure({
-            visit,
-            value: {
-              reason: newSessionCopy(locale).startPermissionUnconfirmed,
-              detail: "create-permission-unconfirmed",
-            },
-          });
+          if (currentVisit.current === visit)
+            setFailure({
+              visit,
+              value: {
+                reason: newSessionCopy(locale).startPermissionUnconfirmed,
+                detail: "create-permission-unconfirmed",
+              },
+            });
           return;
         }
-        return result.sessionId;
+        if (submission && result.sessionId) {
+          const sessionId = result.sessionId;
+          accepted = () => submission.accept(sessionId);
+        }
       } catch (error) {
         if (error instanceof ApiError && error.controlOutcome === "not-dispatched") {
           try {
             forgetPending(scope, requestId);
-            ownRequest.current = undefined;
+            takeNewSessionDraftReceipt(scope, requestId);
           } catch {
             // Storage that cannot be written keeps the entry; the receipt check settles it.
           }
@@ -310,6 +313,7 @@ export function useNewSession({
         flight.current = false;
         setBusy(false);
       }
+      await accepted?.();
     },
     [
       access,

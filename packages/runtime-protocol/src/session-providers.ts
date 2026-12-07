@@ -4,6 +4,7 @@ import type { ApprovalRuleCapability } from "./approval-oversight";
 import type { REMOTE_SESSION_ACTIVITIES_CONTRACT } from "./generated/remote-contract";
 import type { SubagentStatus } from "./subagents";
 import { claudeModelIdentity, claudeModelOption } from "./claude-models";
+import { REMOTE_ERROR_CODES } from "./generated/remote-contract";
 
 export const SESSION_RESOURCE_LIMIT = 10;
 export const SESSION_OUTCOME_GRACE_MS = 2 * 60_000;
@@ -472,11 +473,28 @@ const MANAGEMENT_CAPABILITIES = {
   antigravity: [],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 
-/** Registered actions are stable; the session and device determine their current availability. */
+const CONDITIONAL_MANAGEMENT_CAPABILITIES: Partial<
+  Record<SessionProviderAgent, { action: SessionManagementCapability; reason: string }>
+> = {
+  "claude-code": { action: "archive", reason: REMOTE_ERROR_CODES.claudeTranscriptMissing },
+};
+
+/** A conditional action occupies a menu slot only when the host offers it for this session. */
 export function sessionManagementCapabilities(
   agent: unknown,
+  capabilities?: {
+    reason?: string | null;
+    features?: Partial<Record<SessionManagementCapability, { available: boolean }>>;
+  },
 ): readonly SessionManagementCapability[] {
-  return isSessionProviderAgent(agent) ? MANAGEMENT_CAPABILITIES[agent] : [];
+  if (!isSessionProviderAgent(agent)) return [];
+  const registered = MANAGEMENT_CAPABILITIES[agent];
+  const conditional = CONDITIONAL_MANAGEMENT_CAPABILITIES[agent];
+  return conditional &&
+    capabilities?.reason === conditional.reason &&
+    capabilities.features?.[conditional.action]?.available === true
+    ? [...registered, conditional.action]
+    : registered;
 }
 
 /** The providers wired through the shared session registry. */

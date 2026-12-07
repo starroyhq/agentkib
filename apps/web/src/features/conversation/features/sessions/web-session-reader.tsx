@@ -11,11 +11,13 @@ import { WebSessionOperations } from "./web-session-operations";
 import { SessionComposer } from "../../web-session-composer";
 import { useSessionPanels } from "@agentkib/session-ui";
 import { useSession } from "../../web-session-context";
+import { useSessionNavigate } from "../../web-session-navigation";
 import { ContextUsageGauge } from "../../context-usage";
 import { webSessionImages } from "../../web-session-images";
 
 export function SessionReader() {
   const session = useSession();
+  const navigate = useSessionNavigate();
   const panels = useSessionPanels();
   const queue = useBasicSendQueue(session);
   const { client, access, selected, locale, current, indexEnabled, imageRequestVersion } = session;
@@ -41,6 +43,7 @@ export function SessionReader() {
       imageLoader={imageLoader}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
+      onOpenSession={(sessionId) => navigate({ to: "/sessions/$sessionId", params: { sessionId } })}
       Transcript={SessionTranscript}
       Operations={WebSessionOperations}
       Composer={SessionComposer}

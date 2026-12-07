@@ -1,6 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, ConversationSessionSummary, Live } from "@agentkib/web-client";
+import {
+  WebClient,
+  type Access,
+  type Approval,
+  type ConversationSessionSummary,
+  type ConversationTaskSummary,
+  type Live,
+  type UserTodoEntry,
+} from "@agentkib/web-client";
 import {
   catalogCopy,
   homeSessionCopy,
@@ -9,6 +17,8 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  sessionContinuationListState,
+  UserTodoProvider,
 } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -109,6 +119,7 @@ function setup({
   list = sessions,
   answerNotesVersion,
   catalogStatus = "ready",
+  todoSnapshot,
 }: {
   wide?: boolean;
   device?: { send: boolean; manage: boolean };
@@ -116,6 +127,7 @@ function setup({
   list?: ConversationSessionSummary[];
   answerNotesVersion?: 1;
   catalogStatus?: "ready" | "error";
+  todoSnapshot?: ConversationTaskSummary;
 } = {}) {
   const fake = client();
   window.matchMedia = vi.fn(() => ({
@@ -146,13 +158,27 @@ function setup({
     refresh: vi.fn(),
   };
   const showAll = vi.fn();
-  render(
+  const view = (
     <HomeAttentionProvider>
       <HomeViewContext value={{ showAll }}>
         <SessionHome />
       </HomeViewContext>
-    </HomeAttentionProvider>,
+    </HomeAttentionProvider>
   );
+  if (todoSnapshot) {
+    const todoClient = new WebClient(undefined, { type: "same-origin" });
+    vi.spyOn(todoClient, "taskSummary").mockResolvedValue(todoSnapshot);
+    render(
+      <UserTodoProvider
+        client={todoClient}
+        access={{ ...(fixture.session.access as Access), taskSummaryVersion: 1 }}
+      >
+        {view}
+      </UserTodoProvider>,
+    );
+  } else {
+    render(view);
+  }
   return { fake, showAll };
 }
 const row = (name: RegExp) => screen.getByRole("button", { name });
@@ -164,9 +190,60 @@ describe("Web home", () => {
   });
   afterEach(cleanup);
 
-  it("starts with the composer and the three groups on a wide screen, without recent sessions", () => {
+  it("puts a read-only to-do group between waiting sessions and running turns", async () => {
+    const todo: UserTodoEntry = {
+      id: "todo",
+      workspaceId: "north",
+      number: 1,
+      revision: 1,
+      kind: "decision",
+      title: "Decide the fixture plan",
+      body: "Original request from the test Lead",
+      urgency: "blocking",
+      options: [
+        { id: "a", label: "Keep both groups" },
+        { id: "b", label: "Use one group" },
+      ],
+      source: { state: "active", sessionId: "lead-outside-directory", turnId: "source-turn" },
+      state: "open",
+      deferred: false,
+      createdAt: minutesAgo(2),
+      updatedAt: minutesAgo(1),
+    };
+    const empty = { count: 0, entries: [] };
+    setup({
+      device: { send: false, manage: false },
+      todoSnapshot: {
+        version: "1",
+        groups: {
+          pendingApproval: empty,
+          pendingAnswer: empty,
+          running: empty,
+          needsReview: empty,
+          failed: empty,
+          completed: empty,
+        },
+        coverage: { complete: true, sources: [] },
+        userTodos: { count: 1, entries: [todo] },
+      },
+    });
+    const needsYou = screen.getByRole("region", { name: home.needsYou });
+    const todos = await screen.findByRole("region", { name: /To-dos/ });
+    const running = screen.getByRole("region", { name: home.inProgress });
+    expect(screen.getAllByRole("region").slice(0, 3)).toEqual([needsYou, todos, running]);
+    expect(within(todos).getByText(todo.body)).toBeInTheDocument();
+    expect(within(todos).getByRole("button", { name: /Keep both groups/ })).toBeDisabled();
+    fireEvent.click(within(todos).getByRole("button", { name: /View thread/ }));
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "lead-outside-directory" },
+    });
+    expect(fixture.session.refresh).toHaveBeenCalledWith(false, true);
+  });
+
+  it("shows the three groups on a wide home, with no inline composer or recent sessions", () => {
     setup();
-    expect(screen.getByRole("region", { name: "composer" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     expect(screen.getByRole("region", { name: home.needsYou })).toBeInTheDocument();
     expect(
       screen.getByRole("region", { name: readStateCopy("en-US").pending }),
@@ -203,6 +280,31 @@ describe("Web home", () => {
     setup({ list: sessions.slice(3) });
     expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument();
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
+  });
+
+  it("prioritizes controllable sessions over the same view-only history shown in the directory", () => {
+    const history = session("native", "Read a Claude transcript", {
+      agent: "claude-code",
+      updated_at: minutesAgo(1),
+      continuation: { status: "idle", reason: "claude-cli-unavailable" },
+    });
+    const { fake } = setup({
+      wide: false,
+      list: [history, session("idle", "Continue from Codex", { updated_at: minutesAgo(50) })],
+    });
+    const recent = screen.getByRole("region", { name: home.recentSessions });
+    const rows = within(recent).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Continue from Codex");
+    expect(rows[1]).toHaveTextContent("Read a Claude transcript");
+    expect(sessionContinuationListState(history, "en-US")?.label).toBe("View only");
+    expect(rows[1]).toHaveTextContent("View only");
+    fireEvent.click(within(rows[1]).getByRole("button", { name: /Read a Claude transcript/ }));
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "native" },
+    });
+    expect(fake.live).not.toHaveBeenCalled();
+    expect(fake.request).not.toHaveBeenCalled();
   });
 
   it("never says all caught up when the catalog could not be read", () => {
@@ -274,7 +376,7 @@ describe("Web home", () => {
 
   it("keeps the lists readable while disconnected, without answering or starting sessions", async () => {
     const { fake } = setup({ error: "Connection lost" });
-    expect(screen.getByRole("region", { name: "composer" })).toHaveAttribute("data-disabled");
+    expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     fireEvent.click(row(/Fix the login timeout/));
     const region = await screen.findByRole("region", { name: card.waitingApproval });
     expect(screen.getByText(home.disconnected)).toBeInTheDocument();

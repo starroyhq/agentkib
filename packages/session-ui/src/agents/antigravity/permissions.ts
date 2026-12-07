@@ -1,3 +1,4 @@
+import { antigravityPermissionRequiresFullAccess } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type {
   PermissionLabel,
@@ -55,25 +56,19 @@ function permissionLabel(id: string, locale: InteractionLocale): PermissionLabel
   return Object.hasOwn(choices, id) ? choices[id] : undefined;
 }
 
-// Start with the CLI's default mode, which asks before edits and commands.
-const choices = [
-  { id: "default" },
-  { id: "accept-edits" },
-  { id: "auto", risky: true, fullAccessOnly: true },
-  { id: "plan" },
-] as const;
-
 export const antigravityPermissions = {
   creation: {
     field: "permissionMode",
-    choices,
-    sendShown: true,
-    defaultId: "default",
+    choices: [],
+    sendShown: false,
+    useNativeCatalog: true,
+    useNativeDefault: true,
+    permissionRequiresFullAccess: antigravityPermissionRequiresFullAccess,
     copy: antigravityPermissionCopy,
   },
   settings: {
     label: permissionLabel,
-    risky: (id) => id === "auto",
-    modeIds: choices.map(({ id }) => id),
+    risky: antigravityPermissionRequiresFullAccess,
+    useNativeCatalog: true,
   },
 } satisfies SessionPermissionDescriptor;

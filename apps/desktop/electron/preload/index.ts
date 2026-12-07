@@ -2,6 +2,7 @@ import {
   parseRemoteErrorCode,
   type DesktopNotificationSettingsPatch,
   type NativeMemoryQuery,
+  type ProviderPolicyRequest,
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import type { WebAdminReply } from "../main/web/admin-errors";
@@ -65,6 +66,12 @@ function subscribe<T>(channel: string, listener: (value: T) => void): () => void
   return () => ipcRenderer.removeListener(channel, ipcListener);
 }
 
+const windowActivityChannel = "agentkib:window-activity";
+let windowActivity: boolean | undefined;
+subscribe<boolean>(windowActivityChannel, (active) => {
+  windowActivity = active;
+});
+
 // Only a real paste in this renderer can request native file references.
 let lastPasteAt = -Infinity;
 if (typeof window !== "undefined")
@@ -91,8 +98,11 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:account:status", listener),
   }),
   events: Object.freeze({
-    onWindowActivity: (listener: (active: boolean) => void) =>
-      subscribe("agentkib:window-activity", listener),
+    onWindowActivity: (listener: (active: boolean) => void) => {
+      const unsubscribe = subscribe(windowActivityChannel, listener);
+      if (windowActivity !== undefined) listener(windowActivity);
+      return unsubscribe;
+    },
     onQuitRequested: (listener: (request: QuitRequest) => void) =>
       subscribe("agentkib:quit-requested", (value: unknown) => {
         // 先回执再处理：主进程据此区分"renderer 正在询问用户"和"renderer 已卡死"。
@@ -103,6 +113,8 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:home:quit-work-results-changed", listener),
     onThemeChanged: (listener: (theme: "light" | "dark") => void) =>
       subscribe("agentkib:theme-changed", listener),
+    onPopoverMaterialChanged: (listener: (material: "vibrancy" | "acrylic" | "solid") => void) =>
+      subscribe("agentkib:popover-material-changed", listener),
     onRefreshState: (listener: (status: RefreshJobStatus) => void) =>
       subscribe("agentkib:electron-refresh-state", listener),
     onSkillSyncState: (listener: (status: SkillSyncCoordinatorState) => void) =>
@@ -237,6 +249,8 @@ const desktopApi = Object.freeze({
       ipcRenderer.invoke("agentkib:mcp:save-configuration", request),
     removeConfiguration: (request: unknown) =>
       ipcRenderer.invoke("agentkib:mcp:remove-configuration", request),
+    openConfiguration: (request: unknown) =>
+      ipcRenderer.invoke("agentkib:mcp:open-configuration", request),
     previewImport: (request: unknown) => ipcRenderer.invoke("agentkib:mcp:preview-import", request),
     applyImport: (request: unknown) => ipcRenderer.invoke("agentkib:mcp:apply-import", request),
     checkConnections: (request: unknown) =>
@@ -410,6 +424,7 @@ const desktopApi = Object.freeze({
     openMain: (request?: unknown) => ipcRenderer.invoke("agentkib:shell:open-main", request),
     setPopoverHeight: (height: number) =>
       ipcRenderer.invoke("agentkib:shell:popover-height", height),
+    popoverMaterial: () => ipcRenderer.invoke("agentkib:shell:popover-material"),
     hideWindow: () => ipcRenderer.invoke("agentkib:shell:hide-window"),
     quit: (decision?: QuitWorkDecision) => ipcRenderer.invoke("agentkib:shell:quit", decision),
     cancelQuit: (ticket: string) => ipcRenderer.invoke("agentkib:shell:cancel-quit", ticket),
@@ -464,6 +479,8 @@ const desktopApi = Object.freeze({
       ipcRenderer.invoke("agentkib:home:resume-interrupted-quit-work", id),
     workspaces: () => ipcRenderer.invoke("agentkib:home:workspaces"),
     agentInstallations: () => ipcRenderer.invoke("agentkib:home:agent-installations"),
+    providerPolicy: (request: ProviderPolicyRequest) =>
+      ipcRenderer.invoke("agentkib:home:provider-policy", request),
     agentTools: (force?: boolean) => ipcRenderer.invoke("agentkib:home:agent-tools", force),
     executeAgentTool: (agent: string, actionId: string) =>
       ipcRenderer.invoke("agentkib:home:execute-agent-tool", agent, actionId),
@@ -560,10 +577,12 @@ contextBridge.exposeInMainWorld(
         : ipcRenderer.invoke("agentkib:conversation:request", path, body, requestId),
     cancelRead: (requestId) => ipcRenderer.invoke("agentkib:conversation:cancel-read", requestId),
     upload: (input) => ipcRenderer.invoke("agentkib:conversation:upload", input),
-    subscribe: (sessionId, cursor, requestId) =>
-      requestId === undefined
-        ? ipcRenderer.invoke("agentkib:conversation:subscribe", sessionId, cursor)
-        : ipcRenderer.invoke("agentkib:conversation:subscribe", sessionId, cursor, requestId),
+    subscribe: (sessionId, cursor, requestId, claudeUpdates) =>
+      claudeUpdates === true
+        ? ipcRenderer.invoke("agentkib:conversation:subscribe", sessionId, cursor, requestId, true)
+        : requestId === undefined
+          ? ipcRenderer.invoke("agentkib:conversation:subscribe", sessionId, cursor)
+          : ipcRenderer.invoke("agentkib:conversation:subscribe", sessionId, cursor, requestId),
     cancelSubscribe: (requestId) =>
       ipcRenderer.invoke("agentkib:conversation:cancel-subscribe", requestId),
     acknowledge: (id, cursor) =>

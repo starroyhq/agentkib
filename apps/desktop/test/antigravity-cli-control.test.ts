@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { sessionInteractionItems } from "@agentkib/session-ui";
 import type { Live } from "@agentkib/web-client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
   AntigravityManagedRunner,
   antigravityTurnFailure,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -73,20 +75,32 @@ const oversizedMcpInput = {
 function fakeCli({
   modeConfirmation,
   promptCapabilities,
+  nativeMode = "default",
 }: {
   modeConfirmation?: "missing" | "mismatch" | "rejected" | "stale" | "confirmed";
   promptCapabilities?: Record<string, boolean>;
+  nativeMode?: string;
 } = {}) {
   const fromAgent = new PassThrough();
   const toAgent = new PassThrough();
   const frames: Frame[] = [];
-  const config: Record<string, string> = { model: "flash", thought_level: "high", mode: "default" };
+  const config: Record<string, string> = {
+    model: "flash",
+    thought_level: "high",
+    mode: nativeMode,
+  };
   const configOptions = () =>
     Object.entries(config).map(([id, currentValue]) => ({
       id,
       type: "select",
       currentValue,
-      options: [],
+      options:
+        id === "mode"
+          ? ["default", "plan", "auto", "turbo", "request-review", "accept-edits"].map((value) => ({
+              value,
+              name: value,
+            }))
+          : [],
     }));
   const send = (frame: Frame) =>
     fromAgent.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
@@ -173,6 +187,14 @@ const settle = async (check: () => boolean) => {
   expect(check()).toBe(true);
 };
 
+beforeEach(() => {
+  vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+    cli: "fixture",
+    cliDatabaseIdentity: "fixture-cli-db",
+    appIde: null,
+  });
+});
 afterEach(() => vi.restoreAllMocks());
 
 describe("Antigravity CLI control (agy acp 1.5.14)", () => {
@@ -302,11 +324,19 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     "confirmed",
     "already-active",
     "omitted",
+    "inherited-turbo",
+    "explicit-turbo",
+    "interactive-native-choice",
   ] as const)(
     "requires native confirmation before the first Antigravity message (%s)",
     async (confirmation) => {
       const implicit = confirmation === "already-active" || confirmation === "omitted";
-      const cli = fakeCli({ modeConfirmation: implicit ? "missing" : confirmation });
+      const turbo = confirmation === "inherited-turbo" || confirmation === "explicit-turbo";
+      const nativeReview = confirmation === "interactive-native-choice";
+      const cli = fakeCli({
+        modeConfirmation: turbo || nativeReview ? "confirmed" : implicit ? "missing" : confirmation,
+        nativeMode: turbo ? "turbo" : undefined,
+      });
       const root = await realpath(await mkdtemp(join(tmpdir(), "ak-agy-create-")));
       const store = new BackendStore(join(root, "agentkib.db"));
       const commands = new Commands();
@@ -354,20 +384,32 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
           deviceId: "phone",
           workspaceId: "workspace",
           prompt: "Only send with confirmed permissions",
-          ...(confirmation === "omitted"
+          ...(confirmation === "omitted" || confirmation === "inherited-turbo"
             ? {}
             : {
                 permissionMode:
                   confirmation === "already-active" || confirmation === "stale"
                     ? "default"
-                    : "plan",
+                    : nativeReview
+                      ? "request-review"
+                      : confirmation === "explicit-turbo"
+                        ? "turbo"
+                        : "plan",
               }),
+          ...(turbo || nativeReview ? { requireInteractivePermission: true } : {}),
           ...(confirmation === "stale" ? { model: "sonnet" } : {}),
         };
         const create = () => web.sessionProviderCreate("antigravity", request);
         const result = await create();
         const methods = cli.frames.map((frame) => frame.method);
-        if (confirmation === "confirmed" || implicit) {
+        if (turbo) {
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "permission_denied",
+          });
+          expect(methods).toEqual([]);
+        } else if (confirmation === "confirmed" || implicit || nativeReview) {
           expect(result).toMatchObject({
             accepted: true,
             sessionId: store.sessions.id("antigravity", "fresh"),
@@ -375,7 +417,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
           expect(methods).toEqual([
             "initialize",
             "session/new",
-            ...(confirmation === "confirmed" ? ["session/set_config_option"] : []),
+            ...(confirmation === "confirmed" || nativeReview ? ["session/set_config_option"] : []),
             "session/prompt",
           ]);
         } else {
@@ -468,7 +510,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     runner.close();
   });
 
-  it("auto-approves only the Project Agent's registered tools and shows the other requests", async () => {
+  it("keeps ACP permission requests visible even when the MCP tool name matches the Project Agent registration", async () => {
     const cli = fakeCli();
     const runner = await AntigravityManagedRunner.connect(
       "/bin/agy",
@@ -541,15 +583,12 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
       });
     });
     await runner.send("List the workers", Number(runner.snapshot().revision));
-    await settle(() => (runner.snapshot().approvals as unknown[]).length === 3);
-    expect(cli.frames.find((frame) => frame.id === 900)?.result).toEqual({
-      outcome: { outcome: "selected", optionId: "allow" },
-    });
+    await settle(() => (runner.snapshot().approvals as unknown[]).length === 4);
     const approvals = runner.snapshot().approvals as Array<Record<string, unknown>>;
-    expect(approvals.map((approval) => approval.requestId)).toEqual(["901", "902", "903"]);
+    expect(approvals.map((approval) => approval.requestId)).toEqual(["900", "901", "902", "903"]);
     expect(runner.snapshot().status).toBe("waiting-approval");
-    expect(cli.frames.some((frame) => frame.id === 901 || frame.id === 902)).toBe(false);
-    expect(approvals[2]).toMatchObject({
+    expect(cli.frames.some((frame) => typeof frame.id === "number" && frame.id >= 900)).toBe(false);
+    expect(approvals[3]).toMatchObject({
       supported: true,
       availableDecisions: ["allow", "deny"],
       toolCall: { kind: "execute", rawInput: { command: "touch ran.txt" } },
@@ -885,3 +924,13 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     runner.close();
   });
 });
+
+// The fixture replaces startup with its in-process ACP peer.
+vi.mock(
+  import("../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAntigravityControlLaunch: vi.fn(async () => ({})),
+    prepareAntigravityLaunch: vi.fn(async () => ({})),
+  }),
+);

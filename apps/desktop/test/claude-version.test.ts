@@ -1,16 +1,19 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { supportsClaudeVersion as viaManagedRead } from "../../../packages/backend/src/agents/claude/claude-managed-read";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  ClaudeInstallationObserver,
   readClaudeInstallation,
   readClaudeVersion,
   supportsClaudeVersion,
 } from "../../../packages/backend/src/agents/claude/claude-version";
+import { CommandTimeoutError } from "../../../packages/backend/src/commands";
 import { contextFixture, type ContextFixture } from "./fixtures/claude-context";
 
 const fixtures: ContextFixture[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const created of fixtures.splice(0)) created.dispose();
 });
 const posix = process.platform === "win32" ? describe.skip : describe;
@@ -133,4 +136,106 @@ posix("readClaudeInstallation", () => {
       reason: "claude-cli-unavailable",
     });
   });
+
+  it("retains a verified installation through three timeouts and shares one retry", async () => {
+    const { f } = setup();
+    const executable = f.claude("2.1.333 (Claude Code)");
+    const observer = new ClaudeInstallationObserver();
+    await expect(observer.read(f.commands, f.environment)).resolves.toBe("2.1.333 (Claude Code)");
+    const run = vi.spyOn(f.commands, "run");
+    const clock = vi.spyOn(Date, "now");
+    let now = Date.now() + 30_000;
+    clock.mockImplementation(() => now);
+    for (let i = 0; i < 3; i++) {
+      const probe = Promise.withResolvers<never>();
+      run.mockReturnValueOnce(probe.promise);
+      const first = observer.read(f.commands, f.environment);
+      const second = observer.read(f.commands, f.environment);
+      now += 6_000;
+      probe.reject(new CommandTimeoutError("fixture timed out"));
+      await expect(Promise.all([first, second])).resolves.toEqual(
+        Array(2).fill("2.1.333 (Claude Code)"),
+      );
+      expect(observer.current?.installation).toEqual({
+        executable,
+        version: "2.1.333 (Claude Code)",
+        reason: null,
+        retryPending: true,
+      });
+      expect(observer.unavailableSample).toBeUndefined();
+      expect(run).toHaveBeenCalledTimes(i + 1);
+      await observer.read(f.commands, f.environment);
+      expect(run).toHaveBeenCalledTimes(i + 1);
+      now += 5_000;
+    }
+    await expect(observer.read(f.commands, f.environment)).resolves.toBe("2.1.333 (Claude Code)");
+    expect(observer.current?.installation.retryPending).toBeUndefined();
+  });
+
+  it("re-probes a replaced executable inside the cache period, then detects removal", async () => {
+    const { f } = setup();
+    const executable = f.claude("2.1.332 (Claude Code)");
+    const observer = new ClaudeInstallationObserver();
+    await expect(observer.read(f.commands, f.environment)).resolves.toBe("2.1.332 (Claude Code)");
+    expect(observer.recheck(f.commands, f.environment)).toBeUndefined();
+
+    renameSync(executable, executable + ".old");
+    f.claude("2.1.333 (Claude Code)");
+    vi.spyOn(f.commands, "run").mockRejectedValueOnce(
+      Object.assign(new Error("temporary spawn failure"), { code: "EAGAIN" }),
+    );
+    const clock = vi.spyOn(Date, "now");
+    await expect(observer.recheck(f.commands, f.environment)).resolves.toBeNull();
+    expect(observer.current?.installation.retryPending).toBe(true);
+    expect(observer.unavailableSample).toBeUndefined();
+
+    clock.mockReturnValue(Date.now() + 5_000);
+    await expect(observer.read(f.commands, f.environment)).resolves.toBe("2.1.333 (Claude Code)");
+    unlinkSync(executable);
+    await expect(observer.recheck(f.commands, f.environment)).resolves.toBeNull();
+    expect(observer.current?.installation.reason).toBe("claude-cli-unavailable");
+    expect(observer.unavailableSample).toBe(Date.now());
+  });
+
+  it.each(["EAGAIN", "EMFILE", "signal"])(
+    "defers %s only for the same verified executable",
+    async (failure) => {
+      const { f } = setup();
+      const executable = f.claude("2.1.333 (Claude Code)");
+      const run = vi.spyOn(f.commands, "run");
+      function failProbe() {
+        if (failure === "signal")
+          run.mockResolvedValueOnce({
+            exitCode: null,
+            success: false,
+            truncated: false,
+            error: "",
+            bytes: Buffer.alloc(0),
+          });
+        else run.mockRejectedValueOnce(Object.assign(new Error("spawn failed"), { code: failure }));
+      }
+      failProbe();
+      expect(await readClaudeInstallation(f.commands, f.environment)).toMatchObject({
+        reason: "claude-cli-unavailable",
+        retryPending: true,
+      });
+      await readClaudeInstallation(f.commands, f.environment);
+      failProbe();
+      expect(await readClaudeInstallation(f.commands, f.environment)).toEqual({
+        executable,
+        version: "2.1.333 (Claude Code)",
+        reason: null,
+        retryPending: true,
+      });
+      run.mockRejectedValueOnce(Object.assign(new Error("access denied"), { code: "EACCES" }));
+      expect(await readClaudeInstallation(f.commands, f.environment)).toMatchObject({
+        reason: "claude-cli-unavailable",
+      });
+      failProbe();
+      expect(await readClaudeInstallation(f.commands, f.environment)).toMatchObject({
+        reason: "claude-cli-unavailable",
+        retryPending: true,
+      });
+    },
+  );
 });

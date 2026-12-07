@@ -16,8 +16,10 @@ export type SettingsPolicy = {
   clearMode?: boolean;
   clearServiceTier?: boolean;
   requireWriteScope?: boolean;
-  permissionModes?: readonly string[];
+  useRevisionFloor?: boolean;
+  permissionModes?: readonly string[] | "native";
   fullAccessPermissionModes?: readonly string[];
+  permissionRequiresFullAccess?(id: string): boolean;
 };
 
 type SettingsValues = { model?: string };
@@ -34,9 +36,11 @@ type SettingsState = {
   writable?: Record<string, unknown>;
   defaults?: Record<string, unknown>;
   models?: SettingsModel[];
+  permissionModes?: { id?: string }[];
   collaborationModes?: { id?: string }[];
   policies?: { id?: string }[];
   revision?: number;
+  settingsRevisionFloor?: number;
   writeScope?: string;
 };
 
@@ -66,6 +70,25 @@ function canRestoreDefaults(state: SettingsState, writable: Record<string, unkno
   return available(writable?.model) && !!optionalString(defaults?.model ?? defaults?.modelId);
 }
 
+export function settingsRevisionMatches(
+  expected: unknown,
+  current: unknown,
+  floor: unknown,
+): boolean {
+  if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0) return false;
+  // Compatibility: Settings without a watermark require an exact revision.
+  if (floor === undefined) return expected === current;
+  return (
+    typeof floor === "number" &&
+    Number.isSafeInteger(floor) &&
+    floor >= 0 &&
+    typeof current === "number" &&
+    Number.isSafeInteger(current) &&
+    floor <= expected &&
+    expected <= current
+  );
+}
+
 /** Project the settings fields that the current provider and its live catalog accept. */
 export function validateProviderSettings(
   body: Record<string, unknown>,
@@ -74,7 +97,13 @@ export function validateProviderSettings(
   requireFullAccess: () => void,
 ): Record<string, unknown> {
   const state = value as SettingsState;
-  if (state.revision !== body.expectedRevision)
+  if (
+    !settingsRevisionMatches(
+      body.expectedRevision,
+      state.revision,
+      policy.useRevisionFloor ? state.settingsRevisionFloor : undefined,
+    )
+  )
     throw new ControlValidationError(409, REMOTE_ERROR_CODES.staleState);
 
   const params: Record<string, unknown> = {};
@@ -135,10 +164,18 @@ export function validateProviderSettings(
     if (!policy.permissionModes)
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedPermissionMode);
     ensureWritable("permissionMode");
-    const permissionMode = String(body.permissionMode);
-    if (!policy.permissionModes.includes(permissionMode))
+    const permissionMode = typeof body.permissionMode === "string" ? body.permissionMode : "";
+    const offered =
+      policy.permissionModes === "native"
+        ? state.permissionModes?.some((mode) => mode.id === permissionMode)
+        : policy.permissionModes.includes(permissionMode);
+    if (!offered)
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedPermissionMode);
-    if (policy.fullAccessPermissionModes?.includes(permissionMode)) requireFullAccess();
+    if (
+      policy.permissionRequiresFullAccess?.(permissionMode) ||
+      policy.fullAccessPermissionModes?.includes(permissionMode)
+    )
+      requireFullAccess();
     params.permissionMode = body.permissionMode;
   }
   if (mode !== undefined) {

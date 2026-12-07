@@ -24,12 +24,11 @@ import {
 import { SessionReaders } from "./session-readers";
 import { sessionIdentity, type NativeSession, type SessionStore } from "./session-store";
 import type { DocumentOptions, SessionDocument } from "./session-model";
-import { CodexSessions } from "./agents/codex/codex-sessions";
-import {
-  CodexCatalogObservation,
-  type CodexCatalogObservationInput,
-  type CodexCatalogObservationResult,
-} from "./agents/codex/catalog-observation";
+import type {
+  CatalogObservationInput,
+  CatalogObservationResult,
+} from "./sessions/history-provider";
+import { sessionCatalogReadTasks } from "./sessions/providers";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
@@ -46,6 +45,7 @@ type Source = {
   profiles: Profile[];
   environment: NodeJS.ProcessEnv;
   identitySalt: string;
+  providerPolicyDataDir?: string;
   options?: DocumentOptions;
 };
 type CursorRead = {
@@ -87,7 +87,7 @@ type Tasks = DevinTasks & {
     Parameters<typeof readCatalogCheckoutFacts>[0],
     ReturnType<typeof readCatalogCheckoutFacts>,
   ];
-  "codex-catalog-observation": [CodexCatalogObservationInput, CodexCatalogObservationResult];
+  "codex-catalog-observation": [CatalogObservationInput, CatalogObservationResult];
   "codex-indexed-ref-hints": [[home: string, salt: string], Map<string, string>];
   "read-state-transcript": [
     Parameters<typeof readHistorySlice>,
@@ -201,14 +201,6 @@ export async function readCursorSnapshot(
 }
 
 /** The wire is private to this process; each operation has one fixed parser and return type. */
-let codexCatalog:
-  | {
-      generation: string;
-      reader: CodexSessions;
-      observation: CodexCatalogObservation;
-    }
-  | undefined;
-
 export async function executeHandoffRead<K extends HandoffReadKind>(
   kind: K,
   input: HandoffReadInput<K>,
@@ -229,22 +221,12 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
       value = readCatalogCheckoutFacts(input as Tasks["catalog-checkouts"][0]);
       break;
     case "codex-catalog-observation": {
-      const request = input as CodexCatalogObservationInput;
-      if (codexCatalog?.generation !== request.generation) {
-        codexCatalog?.reader.close();
-        const reader = new CodexSessions(request.environment, { retainDatabase: true });
-        codexCatalog = {
-          generation: request.generation,
-          reader,
-          observation: new CodexCatalogObservation(reader),
-        };
-      }
-      value = codexCatalog.observation.read(request);
+      value = sessionCatalogReadTasks.observeCodex(input as CatalogObservationInput);
       break;
     }
     case "codex-indexed-ref-hints": {
       const [home, salt] = input as Tasks["codex-indexed-ref-hints"][0];
-      value = new CodexSessions({ CODEX_HOME: home }).indexedRefHints(salt);
+      value = sessionCatalogReadTasks.codexIndexedRefHints(home, salt);
       break;
     }
     case "read-state-transcript":
@@ -325,16 +307,17 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
         id: (agent: Parameters<SessionStore["id"]>[0], ref: string) =>
           sessionIdentity(source.identitySalt, agent, ref),
       };
-      const reader = new SessionReaders(
+      const { readers } = SessionReaders.forReadWorker(
         store,
         commands,
         source.environment,
         cursorReader(source.profiles, source.workspace).bridge,
+        source.providerPolicyDataDir,
       );
       try {
-        value = await reader.document(source.sessionId, source.options);
+        value = await readers.document(source.sessionId, source.options);
       } finally {
-        reader.close();
+        readers.close();
       }
       break;
     }

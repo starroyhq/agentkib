@@ -379,7 +379,7 @@ describe("session activities", () => {
     fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
     expect(await screen.findByText("References checked")).toBeInTheDocument();
     expect(fetchHistory).toHaveBeenCalledExactlyOnceWith(
-      `/api/web/v1/subagent/events?sessionId=${parentId}&subagentId=${childId}`,
+      `/api/web/v1/subagent/events?sessionId=${parentId}&subagentId=${childId}&claudeUpdates=1`,
       expect.objectContaining({ method: "GET" }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Back" }));

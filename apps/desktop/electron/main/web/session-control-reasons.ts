@@ -3,10 +3,13 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   parseRemoteErrorCode,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
   type SessionPendingInteraction,
 } from "@agentkib/runtime-protocol";
 import {
   isSerialQueueMode,
+  settingsRevisionMatches,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
 import { correlatedControlOutcome } from "./conversation-transport";
@@ -15,6 +18,9 @@ import { HttpError } from "./http-error";
 
 export interface SessionActionSnapshot {
   revision: number;
+  settingsRevisionFloor?: number;
+  settingsScope?: string;
+  sessionId?: string;
   runtimeBootId: string;
   workspaceId?: string;
   status?: string;
@@ -25,17 +31,123 @@ export interface SessionActionSnapshot {
   queueAppendScope?: string | null;
 }
 
+export interface SessionTurnSnapshot {
+  runtimeBootId?: string;
+  revision?: number;
+  status?: string;
+  executionMode?: string;
+  turnId?: string;
+  sendEnabled?: boolean;
+  sendAdmission?: string;
+  sendAdmissionVersion?: number;
+  sendClaimSequence?: number;
+  stopEnabled?: boolean;
+  questions?: {
+    requestId: unknown;
+    turnId: string;
+    supported: boolean;
+    questions: {
+      id: string;
+      multiSelect: boolean;
+      allowCustom: boolean;
+      options: { label: string }[];
+    }[];
+  }[];
+  approvals?: {
+    requestId: unknown;
+    turnId: string;
+    supported: boolean;
+    availableDecisions: string[];
+    decisionOptions?: { decision: unknown }[];
+    requiresExtendedApproval?: boolean;
+  }[];
+}
+
+export function readSessionTurnInput(
+  operation: string,
+  body: Record<string, unknown>,
+  params: Record<string, unknown>,
+  field: (value: unknown) => string,
+  grantExtendedApproval: () => void,
+  interactionDecisionId?: string,
+) {
+  const frozenText =
+    body.text === undefined && body.historyReferences !== undefined ? "" : body.text;
+  if (operation === "send") {
+    if (
+      typeof frozenText !== "string" ||
+      (!frozenText.trim() &&
+        body.historyReferences === undefined &&
+        !(Array.isArray(body.attachmentIds) && body.attachmentIds.length)) ||
+      !sessionMessageFits(frozenText, SESSION_MESSAGE_LIMITS.bytes)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
+    params.text = frozenText;
+  } else if (operation === "stop") {
+    params.turnId = field(body.turnId);
+  } else if (operation === "answer") {
+    params.turnId = field(body.turnId);
+    params.questionId =
+      typeof body.questionId === "number" &&
+      Number.isSafeInteger(body.questionId) &&
+      body.questionId >= 0
+        ? body.questionId
+        : field(body.questionId);
+    if (!body.answers || typeof body.answers !== "object" || Array.isArray(body.answers))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
+    const entries = Object.entries(body.answers);
+    if (
+      !entries.length ||
+      entries.length > 32 ||
+      entries.some(
+        ([key, values]) =>
+          !key ||
+          key.length > 4096 ||
+          !Array.isArray(values) ||
+          !values.length ||
+          values.length > 64 ||
+          values.some(
+            (value) =>
+              typeof value !== "string" ||
+              !value.trim() ||
+              value.length > 4096 ||
+              Buffer.byteLength(value, "utf8") > 8192,
+          ) ||
+          new Set(values).size !== values.length,
+      )
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
+    params.answers = body.answers;
+    if (body.answerNotes !== undefined) params.answerNotes = body.answerNotes;
+  } else {
+    params.turnId = field(body.turnId);
+    params.approvalId =
+      typeof body.approvalId === "number" && Number.isSafeInteger(body.approvalId)
+        ? body.approvalId
+        : field(body.approvalId);
+    if (body.nativeDecision !== undefined) {
+      grantExtendedApproval();
+      if (JSON.stringify(body.nativeDecision).length > 16384)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidDecision);
+      params.nativeDecision = body.nativeDecision;
+      params.decision = typeof body.decision === "string" ? body.decision : "native";
+    } else if (!interactionDecisionId) params.decision = field(body.decision);
+  }
+  return frozenText;
+}
+
 export function validateSessionActionSnapshot(
   action: {
     operation: string;
     body: Record<string, unknown>;
     workspaceId: string;
+    sessionId?: string;
   },
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
   executionMode?: string,
 ): string | undefined {
-  const { operation, body, workspaceId } = action;
+  const { operation, body, workspaceId, sessionId } = action;
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -65,13 +177,30 @@ export function validateSessionActionSnapshot(
     typeof body.turnId === "string" &&
     !!body.turnId &&
     body.turnId === snapshot.turnId;
+  const settingsRevision =
+    operation === "settings" &&
+    executionMode === "acp-managed" &&
+    snapshot.executionMode === executionMode &&
+    typeof snapshot.settingsScope === "string" &&
+    !!snapshot.settingsScope &&
+    snapshot.sessionId === sessionId &&
+    snapshot.workspaceId === workspaceId &&
+    settingsRevisionMatches(
+      body.expectedRevision,
+      snapshot.revision,
+      snapshot.settingsRevisionFloor,
+    );
   if (
     !snapshot.runtimeBootId ||
+    (operation === "settings" &&
+      snapshot.settingsRevisionFloor !== undefined &&
+      !settingsRevision) ||
     (suppliedScope !== undefined && !queueAppendScope) ||
     (managedClaudeSteer && !sameTurn) ||
     (operation !== "resume" &&
       snapshot.revision !== body.expectedRevision &&
       !earlierQueueRevision &&
+      !settingsRevision &&
       !(sameTurn && Number(body.expectedRevision) < snapshot.revision)) ||
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&
@@ -192,6 +321,12 @@ export function refusedReceiptReason(
   );
 }
 
+/** The caller has verified a matching, undispatched refusal. */
+export function settingsActionRefusal(operation: string, reason: unknown) {
+  if (operation === "settings" && reason === REMOTE_ERROR_CODES.staleClaudeRevision)
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
+}
+
 /** Only validations inside the AgentKib-owned serial queue transaction can issue these receipts. */
 function serialQueueTransactionReason(operation: string, executionMode: unknown, reason: unknown) {
   if (!isSerialQueueMode(executionMode)) return undefined;
@@ -205,6 +340,19 @@ function serialQueueTransactionReason(operation: string, executionMode: unknown,
 }
 
 export function queueActionRefusal(operation: string, executionMode: unknown, reason: unknown) {
+  if (
+    operation === "queue-delete" &&
+    (executionMode === "claude-managed" || executionMode === "claude-follower")
+  ) {
+    // Keep the detailed refusal in the receipt. Queue deletion uses the public HTTP error codes.
+    if (reason === REMOTE_ERROR_CODES.staleClaudeRevision)
+      return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+    if (
+      executionMode === "claude-managed" &&
+      reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
+    )
+      return HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);
+  }
   if (
     operation === "queue-add" &&
     executionMode === "claude-managed" &&

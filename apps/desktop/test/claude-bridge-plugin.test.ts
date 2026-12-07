@@ -5,6 +5,9 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
+  CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE } from "../../../packages/claude-bridge-plugin/hooks/lead-tools.js";
@@ -89,6 +92,47 @@ function measureUtf8Work() {
 }
 
 const STREAM_BUDGET = 96 * 1024;
+
+it.each([
+  { negotiated: true, idle: true, builtin: true, calls: 1 },
+  { negotiated: false, idle: true, builtin: true, calls: 0 },
+  { negotiated: true, idle: false, builtin: true, calls: 0 },
+  { negotiated: true, idle: true, builtin: false, calls: 0 },
+])("reloads only an idle negotiated native command: %j", async (plan) => {
+  const native = vi.fn(async () => ({}));
+  const list = vi.fn(async () => [
+    { name: "reload-plugins", source: plan.builtin ? "builtin" : "plugin" },
+  ]);
+  const f = await fixture({
+    features: plan.negotiated ? ["reload-plugins"] : [],
+    activeAtStart: !plan.idle,
+    configure(api) {
+      Object.assign(api.command, {
+        list,
+        run: native,
+      });
+    },
+  });
+  const offered = f.calls.find(({ url }) => url.endsWith("/pair"))?.body.clientFeatures;
+  expect(offered).toBeDefined();
+  expect(offered.includes("reload-plugins")).toBe(plan.builtin);
+  await f.tick();
+  expect(list).toHaveBeenCalledTimes(1);
+  const reloadPlugins = {
+    commandId: randomUUID(),
+    expectedRevision: f.snapshots().at(-1).revision,
+  };
+  for (let repeat = 0; repeat < 2; repeat++) {
+    f.nextHttpResponse("/v1/commands", {
+      ok: true,
+      status: 200,
+      body: { commands: [], reloadPlugins },
+    });
+    await f.tick();
+  }
+  expect(native.mock.calls).toEqual(plan.calls ? [[{ command: "reload-plugins" }]] : []);
+  expect(f.dispatches).toBe(0);
+});
 const PREVIEW_END = "\n[AgentKib preview truncated; read the original history for full content]";
 
 function expectedUtf8Preview(value: string, budget: number) {
@@ -209,7 +253,11 @@ async function fixture(
         const forced = nextResponses.get(url);
         if (forced) {
           nextResponses.delete(url);
-          return { ok: false, status: forced.status, text: JSON.stringify(forced.body) };
+          return {
+            ok: forced.ok === true,
+            status: forced.status,
+            text: JSON.stringify(forced.body),
+          };
         }
         let result: Value = {};
         if (url.endsWith("/pair") || url.endsWith("/reconnect")) result = connection;
@@ -572,6 +620,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       register?: boolean;
       rateLimitFeature?: boolean;
       workerSettingsFeature?: boolean;
+      reviewFeatures?: boolean;
       hostResourcesFeature?: boolean;
       resume?: {
         lead: Value;
@@ -613,6 +662,12 @@ describe("Claude Code native session plugin as a Project Agent", () => {
             if (options.resume) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
+            if (options.reviewFeatures)
+              features.push(
+                CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+                CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+                CLAUDE_BRIDGE_USER_TODO_FEATURE,
+              );
             if (options.hostResourcesFeature) features.push(CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE);
             return { ...response, text: JSON.stringify({ ...reply, features }) };
           }
@@ -1099,6 +1154,36 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       input,
     });
   });
+
+  it.each([false, true])(
+    "registers and invokes new lead tools only when the host offers their features (%s)",
+    async (reviewFeatures) => {
+      const l = await leading({ reviewFeatures });
+      const names = ["worker_review", "worker_notice", "worker_usertodo"];
+      l.setLead({ tools: [tool, ...names.map((name) => ({ ...tool, name }))], reports: [] });
+      await l.f.tick();
+      expect(l.registered.map(({ name }) => name)).toEqual(
+        reviewFeatures ? ["worker_list", ...names] : ["worker_list"],
+      );
+      for (const [index, name] of names.entries()) {
+        const flag = ["leadWorkerReview", "leadWorkerNotice", "leadUserTodo"][index]!;
+        const call = l.call({ tool: `mcp__agentkib-bridge__${name}`, text: "Fixture" });
+        if (reviewFeatures) {
+          expect(l.polls().at(-1)).toHaveProperty(flag, true);
+          expect(await call).toEqual({ result: '{"workers":[]}' });
+        } else {
+          expect(l.polls().at(-1)).not.toHaveProperty(flag);
+          expect(JSON.parse((await call).deny!)).toMatchObject({
+            reason: "tool-not-offered",
+            controlOutcome: "not-dispatched",
+          });
+        }
+      }
+      expect(
+        l.f.calls.filter(({ url }) => url.endsWith("/lead-call")).map(({ body }) => body.name),
+      ).toEqual(reviewFeatures ? names : []);
+    },
+  );
 
   it("submits a queued report only after the Runtime accepts its acknowledgment", async () => {
     const l = await leading();

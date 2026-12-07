@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CODES,
+  type ProjectAgentTeamPositionAssignment,
   type REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
 } from "./generated/remote-contract";
 
@@ -37,6 +38,8 @@ export interface ProjectAgentLeadEligibility {
 /** A visible session in the lead's execution project. */
 export interface ProjectAgentAssignmentCandidate {
   sessionId: string;
+  /** Provider from the host's catalog row. Older hosts may omit it. */
+  agent?: string;
   reason: ProjectAgentRoleReason | null;
   assigned?: true;
   eligibility?: ProjectAgentWorkerEligibility;
@@ -54,4 +57,6 @@ export interface ProjectAgentAssignWorkersInput {
   operation: typeof REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
   sessionId: string;
   workers: string[];
+  /** Only with the team template capability. For one existing or newly created session. */
+  teamPosition?: ProjectAgentTeamPositionAssignment;
 }

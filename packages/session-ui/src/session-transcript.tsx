@@ -5,7 +5,15 @@ import type {
 } from "@agentkib/web-client";
 import { groupConversationEvents, turnFileActivity } from "@agentkib/conversation-state";
 import { ChevronRight, CircleAlert } from "lucide-react";
-import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  Fragment,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
@@ -36,6 +44,11 @@ import { HistoryQuestionCard } from "./interaction-card";
 import { observedQuestionRequest } from "./interaction-model";
 import { WorkerReportGroup, workerReportEntriesOf } from "./worker-report-card";
 import { isKnownWorkerReportKind } from "./worker-report-copy";
+import {
+  projectSessionIndex,
+  sessionIndexAnchor,
+  type SessionIndexEntry,
+} from "./session-index-source";
 
 interface ReaderLabels {
   process: string;
@@ -73,6 +86,14 @@ function isWorkerReportEvent(event: ConversationEvent): boolean {
   );
 }
 
+function isClaudeUpdateSummary(event: ConversationEvent | undefined): boolean {
+  return (
+    event?.kind === "agent-message" &&
+    event.message_phase === "commentary" &&
+    event.claude_update_summary === true
+  );
+}
+
 function messageRoleOf(event: ConversationEvent): TranscriptMessage["role"] {
   if (event.kind === "compaction-boundary") return "boundary";
   if (isWorkerReportEvent(event)) return "report";
@@ -92,7 +113,10 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
   const groups = groupConversationEvents(events, {
     incomplete,
     isStandalone: (event) =>
-      !!event.questionnaire || event.kind === "compaction-boundary" || isWorkerReportEvent(event),
+      !!event.questionnaire ||
+      event.kind === "compaction-boundary" ||
+      isWorkerReportEvent(event) ||
+      isClaudeUpdateSummary(event),
     isHidden: (event) =>
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
@@ -528,7 +552,12 @@ function MessageBlock({
     const { entries, omittedDetails } = workerReportEntriesOf(message.events);
     if (entries.length > 0) {
       return (
-        <article data-message-role="report" className="flex w-full justify-start">
+        <article
+          data-message-role="report"
+          data-turn-anchor={sessionIndexAnchor(message)}
+          data-transcript-turn-id={message.turnId}
+          className="flex w-full justify-start"
+        >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
             <WorkerReportGroup
               entries={entries}
@@ -547,7 +576,9 @@ function MessageBlock({
   const firstProcess = message.segments.find((segment) => segment.kind === "process")?.key;
   const copy = transcriptProcessCopy(locale);
   const hasVisibleReply = message.segments.some(
-    (segment) => segment.kind === "event" && segment.events.some((event) => !event.questionnaire),
+    (segment) =>
+      segment.kind === "event" &&
+      segment.events.some((event) => !event.questionnaire && !isClaudeUpdateSummary(event)),
   );
   const blocks = messageActionGroups(message.segments);
   const fileActivity = message.fileActivity && (
@@ -558,12 +589,17 @@ function MessageBlock({
     />
   );
   const fileActivityReply =
-    fileActivity && [...blocks].reverse().find((block) => block.kind === "message");
+    fileActivity &&
+    [...blocks]
+      .reverse()
+      .find((block) => block.kind === "message" && !isClaudeUpdateSummary(block.events[0]));
   const showFailure =
     message.outcome === "failed" &&
     !message.segments.some((segment) => segment.kind === "process" && segment.outcome === "failed");
   return (
     <article
+      data-turn-anchor={sessionIndexAnchor(message)}
+      data-transcript-turn-id={message.turnId}
       data-message-role={message.role}
       className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
     >
@@ -596,7 +632,22 @@ function MessageBlock({
             )}
             {blocks.map((group) => {
               if (group.kind === "message") {
-                const eventId = group.events[0].id;
+                const event = group.events[0];
+                const eventId = event.id;
+                if (isClaudeUpdateSummary(event))
+                  return (
+                    <div
+                      key={eventId}
+                      data-event-id={eventId}
+                      data-claude-update-summary=""
+                      className="flex min-w-0 flex-col gap-0.5 text-sm leading-6 text-muted-foreground"
+                    >
+                      <div data-message-body className="min-w-0 select-text">
+                        <SafeMarkdown text={event.content ?? ""} literal locale={locale} />
+                      </div>
+                      <span className="text-xs">· {copy.claudeUpdateSummary}</span>
+                    </div>
+                  );
                 const pending = recoverPending?.find(
                   (preview) => (preview.presentationId ?? preview.requestId) === eventId,
                 );
@@ -754,6 +805,7 @@ export interface SessionTranscriptProps {
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   historyDetailTurnId?: string;
+  onIndexEntries?: (entries: readonly SessionIndexEntry[]) => void;
 }
 
 export function SessionTranscript({
@@ -780,6 +832,7 @@ export function SessionTranscript({
   agentMark,
   onOpenSession,
   historyDetailTurnId,
+  onIndexEntries,
 }: SessionTranscriptProps) {
   const correlation = useMemo(
     () =>
@@ -958,6 +1011,14 @@ export function SessionTranscript({
   // Reconcile before committing children; an effect would already have replaced
   // their DOM nodes and discarded keyboard focus and process expansion.
   if (current !== projection) setProjection(current);
+  const showIndex = !!onIndexEntries;
+  const indexEntries = useMemo(
+    () => (showIndex ? projectSessionIndex(current.messages, locale) : []),
+    [current.messages, locale, showIndex],
+  );
+  useLayoutEffect(() => {
+    onIndexEntries?.(indexEntries);
+  }, [onIndexEntries, indexEntries]);
   const firstMessage = current.messages[0];
   const lastMessages = resultMarker ? [...current.messages].reverse() : [];
   const resultMessage = resultMarker

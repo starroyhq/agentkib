@@ -16,6 +16,7 @@ import {
   type Approval,
   type ConversationClientBridge,
   type ConversationEvent,
+  type ConversationEventPage,
   type ConversationSessionSummary,
   type Live,
   type SessionStreamHandlers,
@@ -27,8 +28,12 @@ import { agentName } from "@agentkib/agent-identity";
 import { dictionaries } from "@/features/conversation/i18n";
 import { TestSseConnection } from "@/sse-test-fixture";
 import { useSessionController } from "@/features/conversation/web-session-controller";
+import { render as renderReader } from "@/features/conversation/web-reader-test-utils";
 import {
   HistoryCoverageStatus,
+  SessionDetail,
+  UserTodoHome,
+  UserTodoProvider,
   pendingScope,
   readPending,
   rememberPending,
@@ -690,6 +695,104 @@ describe("active control receipt ownership", () => {
     ]);
     expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
   });
+  it.each([
+    { scenario: "same approval", attempts: 2 },
+    { scenario: "second stale refusal", attempts: 2 },
+    { scenario: "unknown outcome", attempts: 1 },
+    { scenario: "busy host", attempts: 1 },
+    { scenario: "approval already resolved", attempts: 1 },
+    { scenario: "approval contents changed", attempts: 1 },
+    { scenario: "turn changed", attempts: 1 },
+    { scenario: "runtime restarted", attempts: 1 },
+    { scenario: "writer changed", attempts: 1 },
+    { scenario: "grant revoked", attempts: 1 },
+  ])(
+    "retries a managed Claude approval only with current proof ($scenario)",
+    async ({ scenario, attempts }) => {
+      const approval: Approval = {
+        requestId: "approval-native",
+        turnId: "turn",
+        method: "claude/can_use_tool",
+        toolName: "Bash",
+        input: { command: "echo fixture" },
+        supported: true,
+        availableDecisions: ["allow", "deny"],
+      };
+      const { client } = fixture(false, {
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        runtimeBootId: "runtime",
+        status: "waiting-approval",
+        turnId: approval.turnId,
+        sendEnabled: false,
+        approvals: [approval],
+      });
+      const view = renderHook(() => useSessionController({ client, embedded: true }));
+      await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+      await act(async () => view.result.current.choose("first"));
+      const shown = view.result.current.live!;
+      expect(shown.approvals).toEqual([approval]);
+      const next: Live = { ...shown, revision: shown.revision + 1 };
+      if (scenario === "approval already resolved") next.approvals = [];
+      if (scenario === "approval contents changed")
+        next.approvals = [{ ...approval, input: { command: "different fixture" } }];
+      if (scenario === "turn changed") next.turnId = "another-turn";
+      if (scenario === "runtime restarted") next.runtimeBootId = "another-runtime";
+      if (scenario === "writer changed") {
+        next.executionMode = "claude-follower";
+        next.executionLocation = "terminal";
+      }
+      const read = vi.spyOn(client, "live").mockResolvedValue(next);
+      if (scenario === "grant revoked") {
+        const access = await client.access();
+        vi.spyOn(client, "access").mockResolvedValue({
+          ...access,
+          device: { ...access.device!, approve: false },
+        });
+      }
+      const request = client.request.bind(client);
+      const scope = pendingScope("", "local");
+      const writes: { requestId: string; expectedRevision: number }[] = [];
+      const native: unknown[] = [];
+      const stale = new ApiError(409, "stale_state", "not-dispatched");
+      vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
+        if (path !== "approve") return request(path, body, signal);
+        writes.push(body as (typeof writes)[number]);
+        expect(readPending(scope).map(({ requestId }) => requestId)).toEqual([
+          writes.at(-1)!.requestId,
+        ]);
+        if (writes.length === 1) {
+          if (scenario === "unknown outcome") throw new ApiError(409, "stale_state", "unknown");
+          if (scenario === "busy host") throw new ApiError(409, "operation_busy", "not-dispatched");
+          throw stale;
+        }
+        if (scenario === "second stale refusal") throw stale;
+        native.push(body);
+        return { accepted: true };
+      });
+      await act(async () => view.result.current.control("approve", approval, "allow"));
+
+      expect(writes).toHaveLength(attempts);
+      expect(writes[0]).toMatchObject({ expectedRevision: shown.revision });
+      if (attempts === 2) {
+        expect(writes[1]).toMatchObject({
+          approvalId: approval.requestId,
+          turnId: approval.turnId,
+          decision: "allow",
+          bootId: "boot",
+          sessionId: "first",
+          expectedRevision: next.revision,
+        });
+        expect(writes[1]!.requestId).not.toBe(writes[0]!.requestId);
+        expect(read).toHaveBeenCalledWith("first", expect.any(AbortSignal));
+      }
+      expect(native).toHaveLength(scenario === "same approval" ? 1 : 0);
+      expect(readPending(scope).map(({ requestId }) => requestId)).toEqual(
+        scenario === "unknown outcome" ? [writes[0]!.requestId] : [],
+      );
+    },
+  );
+
   it("keeps each interaction card unconfirmed after its own receipt is missing", async () => {
     const nativeId = 7;
     const turnId = "shared-turn";
@@ -829,9 +932,13 @@ describe("active control receipt ownership", () => {
 });
 
 describe("direct send draft", () => {
-  async function openIdleSession() {
+  async function openIdleSession(
+    sendAdmissionVersion?: number,
+    liveSendAdmissionVersion: number | null | undefined = sendAdmissionVersion,
+  ) {
     const { client, host } = fixture(false, {
       executionMode: "claude-managed",
+      sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
       model: "haiku",
@@ -840,7 +947,7 @@ describe("direct send draft", () => {
     vi.spyOn(client, "access").mockImplementation(async (...args) => {
       const access = await readAccess(...args);
       return access.device
-        ? { ...access, device: { ...access.device, attachments: true } }
+        ? { ...access, sendAdmissionVersion, device: { ...access.device, attachments: true } }
         : access;
     });
     vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
@@ -873,6 +980,52 @@ describe("direct send draft", () => {
       });
     return { client, host, view, writes, send, perform };
   }
+
+  it("keeps the send preflight when only access advertises admission", async () => {
+    const { client, writes, perform, view } = await openIdleSession(1, null);
+    const shown = view.result.current.live!;
+    const read = vi
+      .spyOn(client, "live")
+      .mockResolvedValue({ ...shown, revision: shown.revision + 1 });
+    const capability = vi.spyOn(client, "sessionCapabilities").mockClear();
+
+    await act(async () => perform());
+
+    expect(read).toHaveBeenCalled();
+    expect(capability).toHaveBeenCalled();
+    expect(writes).toMatchObject([{ expectedRevision: shown.revision + 1 }]);
+    expect(view.result.current.message).toBe("");
+  });
+
+  it("sends the displayed revision directly to a host with send admission", async () => {
+    const { client, send, writes, perform, view } = await openIdleSession(1);
+    const shownRevision = view.result.current.live!.revision;
+    const read = vi.spyOn(client, "live");
+    const capability = vi.spyOn(client, "sessionCapabilities").mockClear();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    expect(writes).toEqual([
+      expect.objectContaining({
+        expectedRevision: shownRevision,
+        text: "First message after takeover",
+        attachmentIds: ["staged-screenshot"],
+      }),
+    ]);
+    expect(read).not.toHaveBeenCalled();
+    expect(capability).not.toHaveBeenCalled();
+    await act(async () => {
+      response.reject(new ApiError(409, "stale_state", "not-dispatched", "turn-interleaved"));
+      await operation!;
+    });
+    expect(writes).toHaveLength(1);
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.notice).toBe("notDispatched");
+  });
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
     const { send, writes, perform, view } = await openIdleSession();
@@ -1339,7 +1492,7 @@ describe("direct send draft", () => {
       reread.resolve({
         ...original,
         revision: original.revision + 1,
-        ...(mode === "another turn" && { transcriptTurnId: "from-another-device" }),
+        ...(mode === "another turn" && { turnId: "from-another-device" }),
         ...(mode === "changed settings" && { model: "fable" }),
       }),
     );
@@ -1553,6 +1706,31 @@ describe("stale queue append", () => {
 });
 
 describe("ordinary conversation directory", () => {
+  it("drops disabled records from the catalog while retaining read-only sources", async () => {
+    const { client, sessions } = fixture();
+    sessions[0]!.agent = "antigravity";
+    sessions[1]!.agent = "devin";
+    const readAccess = client.access.bind(client);
+    let disabled = false;
+    vi.spyOn(client, "access").mockImplementation(async (...args) => ({
+      ...(await readAccess(...args)),
+      disabledSessionProviders: {
+        antigravity: "antigravity-acp-disabled",
+        ...(disabled && { devin: "session-unavailable" }),
+      },
+    }));
+    const { result } = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() =>
+      expect(result.current.sessions.map(({ agent }) => agent)).toEqual(["antigravity", "devin"]),
+    );
+
+    disabled = true;
+    await act(async () => result.current.refresh(false, true));
+    await waitFor(() =>
+      expect(result.current.sessions.map(({ agent }) => agent)).toEqual(["antigravity"]),
+    );
+  });
+
   it.each(["auxiliary", "execution"] as const)(
     "rejects a saved %s selection before reading or observing it",
     async (origin) => {
@@ -1720,6 +1898,121 @@ describe("history pagination refresh compatibility", () => {
       warnings: [],
     };
   };
+
+  it("seeks a to-do source after a cached visit refreshes with the same history cursor", async () => {
+    const { client, streams } = fixture();
+    const access = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => ({
+      ...(await access(...args)),
+      taskSummaryVersion: 1,
+    }));
+    const empty = { count: 0, entries: [] };
+    vi.spyOn(client, "taskSummary").mockResolvedValue({
+      version: "todo-version",
+      coverage: { complete: true, sources: [] },
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      userTodos: {
+        count: 1,
+        entries: [
+          {
+            id: "decision",
+            number: 1,
+            workspaceId: "workspace",
+            revision: 1,
+            title: "Confirm a cached source",
+            kind: "decision",
+            body: "Read an older turn",
+            source: { state: "active", sessionId: "first", turnId: "older-turn" },
+            state: "open",
+            deferred: false,
+            urgency: "blocking",
+            createdAt: "2026-12-05T01:00:00Z",
+            updatedAt: "2026-12-05T01:00:00Z",
+          },
+        ],
+      },
+    });
+    const initial = { events: [row(1)], next_cursor: "older-cursor", warnings: [] };
+    const old = { ...row(0), turn_id: "older-turn", kind: "user-message" as const };
+    const latestStarted = deferred<void>();
+    const latest = deferred<ConversationEventPage>();
+    const olderCalls = vi.fn();
+    let returning = false;
+    vi.spyOn(client, "events").mockImplementation(async (id, cursor) => {
+      if (id === "second") return { events: [row(2)], warnings: [] };
+      if (cursor) {
+        olderCalls(cursor);
+        return { events: [old], warnings: [] };
+      }
+      if (!returning) return initial;
+      latestStarted.resolve();
+      return latest.promise;
+    });
+    let open: Promise<void> | undefined;
+    function Harness() {
+      const session = useSessionController({ client, embedded: true });
+      const choose = (id: string) => {
+        open = session.choose(id);
+      };
+      return (
+        <UserTodoProvider client={client} access={session.access}>
+          {session.sessions.length > 0 && (
+            <>
+              <button onClick={() => choose("first")}>Open first</button>
+              <button onClick={() => choose("second")}>Open second</button>
+            </>
+          )}
+          <UserTodoHome locale="en-US" workspaces={[]} onNavigate={choose} />
+          {session.selected && (
+            <SessionDetail
+              layout="web"
+              sessionId={session.selected}
+              sourceJumpEnabled
+              locale="en-US"
+              labels={dictionaries["en-US"]}
+              viewportRef={session.scroll}
+              jumpLabel="Back to bottom"
+              composer={null}
+              history={{
+                page: session.page,
+                loadEarlier: session.earlier,
+                loadingEarlier: session.loadingEarlier,
+                paginationReady: session.historyPaginationReady,
+              }}
+            />
+          )}
+        </UserTodoProvider>
+      );
+    }
+    renderReader(<Harness />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open first" }));
+    await act(() => open!);
+    expect(screen.getByText("History 1")).toBeVisible();
+    // Make the next visit a cold stream while preserving the transcript cache.
+    act(() => streams.get("first")!.error(new Error("stream disconnected")));
+    fireEvent.click(screen.getByRole("button", { name: "Open second" }));
+    await act(() => open!);
+
+    returning = true;
+    fireEvent.click(screen.getByRole("button", { name: "View thread" }));
+    await act(() => latestStarted.promise);
+    expect(screen.getByText("History 1")).toBeVisible();
+    expect(olderCalls).not.toHaveBeenCalled();
+
+    await act(async () => {
+      latest.resolve({ ...initial, events: [row(3)] });
+      await open;
+    });
+    expect(olderCalls.mock.calls).toEqual([["older-cursor"]]);
+    expect(screen.getByText("History 0")).toBeVisible();
+  });
 
   it("loads past tool-only windows and keeps earlier pages when a continuation fails", async () => {
     const { client } = fixture();
@@ -3984,7 +4277,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: "Pending second task" }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
       expect(detailRead).not.toHaveBeenCalled();
     },
@@ -4096,7 +4389,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: /approval-first/ }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
     },
   );
@@ -4157,6 +4450,46 @@ describe("shared embedded conversation", () => {
       }
     },
   );
+
+  it("delivers the latest access response to a catalog invalidation after send recovery expires", async () => {
+    const { client, streams, sessions } = fixture();
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => {
+      await view.result.current.choose("first");
+    });
+    await waitFor(() => expect(view.result.current.controlReady).toBe(true));
+    const approved = view.result.current.access!;
+    const reads: ((value: typeof approved) => void)[] = [];
+    vi.spyOn(client, "access").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          reads.push(resolve);
+        }),
+    );
+    const catalog = vi.spyOn(client, "catalog");
+    const deadline = new AbortController();
+    let recovery!: Promise<void>;
+    act(() => {
+      streams.get("")!.event("catalog-invalidated", "{}");
+      recovery = view.result.current.refresh(false, false, false, deadline.signal);
+    });
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]!({ ...approved }));
+    await act(async () => {
+      deadline.abort();
+      await recovery;
+    });
+    expect(view.result.current.controlReady).toBe(false);
+    expect(catalog).not.toHaveBeenCalled();
+
+    sessions[1] = { ...sessions[1], title: "Updated during send recovery" };
+    await act(async () => reads[1]!({ ...approved, csrfToken: "latest" }));
+    expect(view.result.current.access?.csrfToken).toBe("latest");
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(view.result.current.sessions[1]?.title).toBe("Updated during send recovery");
+    expect(view.result.current.controlReady).toBe(false);
+  });
 
   it.each([
     ["access", false],

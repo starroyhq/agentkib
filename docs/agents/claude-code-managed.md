@@ -34,6 +34,10 @@
 - 轮次用时：stream-json（`--print`）的会话记录不写 `system/turn_duration`，用时只在 `result.duration_ms` 里。AgentKib 在 `result` 到达时把它随本轮最后一条 Agent 回复下发，并存进应用数据的执行账本（`claude_turn_meta` 表，按原生会话与消息 ID，每个会话保留最新 1000 条），读取历史时补回；会话记录自带用时（在终端里运行的轮次）时以记录为准。本期之前托管的轮次没有存下用时，仍不显示。
 - 浏览器断线不等于终止模型执行；重连只同步快照，不重发请求。macOS 取消或退出会按父子关系捕获自有 Claude 进程树，核对 PID 与启动时间后清理，覆盖使用独立进程组的前台 Bash。无法确认完整清理时保留“结果待核对”，不报告安全释放；已脱离父子关系成为独立外部服务的进程不在清理保证内。
 
+在桌面和配对网页发送时，宿主以实际写入时的状态为准。可以在四秒内等待本设备符合条件的轮次结束，同时复核权限、设置和写入者。同一请求号在途重放时，等原请求结清并返回原回执，只写入一次。「加入本轮」在派发前发现轮次结束时，符合条件的草稿会作为新消息发送，气泡接在交接时最后可见的回复后。派发后因轮次结束被宿主明确拒绝时，草稿保留，可点「重试」发一条新消息。
+
+原生转录被确认移除的已接管会话，在空闲、没有在途写入、待办或未结清回执时会自动退出目录。未结清回执仍需保留时，会话显示「原生历史已移除」，有权限的用户可选择「从列表移除」。原转录暂时不可读或仍在其他已知位置时，保留目录条目。
+
 ## 登录与 API key
 
 托管执行用的就是本机 `claude` 自己的认证，协议与登录方式无关：claude.ai 登录（`/login`）、Console API key、`ANTHROPIC_API_KEY`、`apiKeyHelper` 和第三方供应商配置都按 CLI 自己的规则生效。AgentKib 不读取这些凭据，也不替 CLI 选择。
@@ -202,6 +206,10 @@ capabilities 附带 CLI 在 initialize 时报告的命令目录（含 `builtin`�
 - 正常释放仅在本轮已结束且自有进程停止后完成；运行中先取消并等待确认。旧审批/问题不能跨轮次或重启继续使用。最多 8 个执行进程；私有锁不能约束官方客户端，也不承诺跨客户端原子排他。
 - Linux 和 Windows 的桌面与配对 Web 都可核对已有托管会话的插话回执，仍需设备管理权限。两平台的桌面和配对 Web 保留只读历史及现有独立续接能力。Claude Desktop Chat/Cowork 不在本功能范围。
 
+桌面和配对 Web 的待发队列把暂停和恢复放在首项右侧。会话写入锁定时，仍可按权限移除未被认领的待发项。若从锁卡建立分支，等新会话确认并可打开后才转移草稿和附件。分支未确认或被拒时，原稿留在原会话。
+
+诊断导出使用 16 位十六进制短指纹关联发送、宿主准入与回执。配对连接有可核验的入口记录时，导出标出直连或中继，省略消息正文和原始会话、设备及请求 ID。
+
 ## 开发验收
 
 - 自动化测试默认使用隔离数据和合成历史。托管和终端请求的回归测试见 [会话行为基线](../../apps/desktop/test/session-baseline/)。
@@ -209,6 +217,7 @@ capabilities 附带 CLI 在 initialize 时报告的命令目录（含 `builtin`�
 - 公网 Relay 转发的两仓库同步另见 [Relay 离线验收](../../qa/claude-relay-sync-2026-10-09.md)，包括真实 frp、桌面 TLS、WebAccessService、Backend 与合成 CLI。跨仓测试显式启用，默认测试中的跳过不计为真实隧道通过。
 - 真实测试每例单轮，保留 attempt 记录；超时或结果未知后不自动重试、切换模型或复制凭据。
 - 不调用模型也能核对 CLI 的实际帧：本地 Anthropic API 桩加 `ANTHROPIC_BASE_URL`、假 key、隔离的 `HOME` 与 `CLAUDE_CONFIG_DIR`，再用只放行 localhost 的 `sandbox-exec` 配置运行 CLI。做法和结果见 [2026-10-27 QA](../../qa/claude-code-followups-2026-10-27.md)；斜杠命令的探测与验收见 [斜杠命令 QA](../../qa/claude-code-slash-commands-2026-10-27.md)。
+- 升级 Claude Code 时，用隔离会话核对终端中带 `summary` 的中途摘要仍能在 AgentKib 历史中显示，隐藏思考仍不可见。这项识别依赖在 Claude Code `2.1.334` 核对过的内部 protobuf 布局。对标记为 `thinkingDisplay: "updates"` 的主线程助手记录，AgentKib 解码 `thinking` 块的 base64 `signature`，读取字段 2（签名数据）→ 字段 1（元数据）→ 字段 8（类型），只接受字节值 `narration`。布局未公开，字段缺失、格式不符或类型不同都会省略这段。核对时同时跑[中途摘要回归用例](../../apps/desktop/test/claude-visible-updates.test.ts)。
 - 公开分发前仍需另行确认第三方接入边界。本机 CLI 验证不表示已获得订阅额度接入许可。
 
 参考：[Claude 官方 SDK 控制协议](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/query.py)。未引入 SDK 或新生产依赖。

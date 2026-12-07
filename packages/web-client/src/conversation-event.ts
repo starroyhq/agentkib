@@ -30,6 +30,8 @@ export interface ConversationEvent {
   kind: ConversationEventKind;
   turn_id?: string | null;
   message_phase?: "commentary" | "final_answer" | null;
+  /** Completed Claude update that its native UI displays as a mid-turn summary. */
+  claude_update_summary?: true;
   timestamp?: string;
   /** Present on compaction boundaries. Unknown means the native record did not report a trigger. */
   compaction_trigger?: ConversationCompactionTrigger;

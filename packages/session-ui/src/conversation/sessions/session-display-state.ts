@@ -12,6 +12,10 @@ import {
   claudeConnectionReason,
 } from "../../agents/claude-code/connection-copy";
 import { claudeReconnectFailureReason } from "../../agents/claude-code/connection-notice";
+import {
+  writerCleanupRestartLabel,
+  writerCleanupRestartRequired,
+} from "../../agents/claude-code/session-reconcile";
 import { sessionReason } from "./session-copy";
 import { managedControlCopyForSurface } from "./managed-control-copy";
 import type { SessionController } from "./use-session-controller";
@@ -42,6 +46,7 @@ type DisplayState = {
   tone: "warning" | "active" | "muted";
   loading?: boolean;
   offline?: boolean;
+  writerRestart?: string;
   continuation?:
     | "idle"
     | "starting"
@@ -101,6 +106,13 @@ export function sessionDisplayState(
     !busy &&
     !reason;
   const connectionReady = controlReady || settingsReceiptOnly;
+  if (online && writerCleanupRestartRequired(state.selected, access, live, capabilities))
+    return {
+      label: "",
+      reason: "",
+      tone: "warning",
+      writerRestart: writerCleanupRestartLabel(locale, surface),
+    };
   const liveRunning = live?.sessionId === state.selected && live?.status === "running";
   if (
     !liveRunning &&

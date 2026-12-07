@@ -69,6 +69,79 @@ function blockJournalWrite(file: string) {
 }
 
 describe("explicit desktop quit work", () => {
+  it("does not replace an interrupted-work journal with a queue-only warning", async () => {
+    const { boot, deps, file } = fixture();
+    const first = boot();
+    await first.stop({ ticket: (await first.prepare()).ticket, resume: false });
+    const journal = readFileSync(file, "utf8");
+    const second = boot({
+      sessions: async () => [],
+      nativeQueue: async () => [
+        {
+          sessionId: "idle-dsh",
+          title: "Native queue",
+          agent: "deepseek-harness",
+          count: 2,
+          signature: "writer:queued-items",
+        },
+      ],
+    });
+    const preview = await second.prepare();
+    expect(preview.work).toHaveLength(1);
+    await second.stop({ ticket: preview.ticket, resume: true });
+    expect(readFileSync(file, "utf8")).toBe(journal);
+    expect(deps.interrupt).toHaveBeenCalledOnce();
+  });
+
+  it("clears the previous batch on an explicit quit that verified no active or queued work", async () => {
+    const { boot, file } = fixture();
+    const first = boot();
+    await first.stop({ ticket: (await first.prepare()).ticket, resume: false });
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toHaveLength(1);
+    const empty = boot({ sessions: async () => [], nativeQueue: async () => [] });
+    const preview = await empty.prepare();
+    expect(preview.work).toEqual([]);
+    await empty.stop({ ticket: preview.ticket, resume: false });
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toEqual([]);
+  });
+
+  it("keeps an incomplete plan's ticket and the known native pending queue", async () => {
+    const { boot, deps, file } = fixture();
+    const prior = boot();
+    await prior.stop({ ticket: (await prior.prepare()).ticket, resume: false });
+    const journal = readFileSync(file, "utf8");
+    const native = {
+      sessionId: "idle-dsh",
+      title: "Native queue",
+      agent: "deepseek-harness",
+      count: 2,
+      signature: "writer:queued-items",
+    };
+    const incomplete = boot({
+      sessions: async () => {
+        throw new Error("catalog read failed");
+      },
+      nativeQueue: async () => [native],
+    });
+    const preview = await incomplete.prepare();
+    expect(preview).toMatchObject({
+      reason: codes.quitWorkPlanUnavailable,
+      work: [{ title: native.title, resumable: false, reason: codes.quitWorkQueueUnconfirmed }],
+    });
+    expect(incomplete.confirmedQueue(preview.ticket)).toEqual([native]);
+    await incomplete.stop({ ticket: preview.ticket, resume: true });
+    expect(readFileSync(file, "utf8")).toBe(journal);
+    const unknown = boot({
+      sessions: async () => {
+        throw new Error("catalog read failed");
+      },
+      nativeQueue: async () => [],
+    });
+    await unknown.stop({ ticket: (await unknown.prepare()).ticket, resume: false });
+    expect(readFileSync(file, "utf8")).toBe(journal);
+    expect(deps.interrupt).toHaveBeenCalledOnce();
+  });
+
   it("distinguishes a failed candidate read and a broken plan from no active candidates", async () => {
     const { boot, deps } = fixture();
     const runtime = boot();

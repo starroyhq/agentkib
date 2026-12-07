@@ -5,6 +5,11 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "./orchestration-registry";
+import {
+  MAX_WORKER_NOTICE_PREFIX,
+  workerNoticePrefix,
+  type WorkerNotice,
+} from "./orchestration/worker-notice";
 
 const { input } = REMOTE_WORKER_ROLE_CONTRACT;
 
@@ -45,6 +50,7 @@ export function applyWorkerRole(
   if (input === null && !lane.role) return null;
   if (input && input.label === lane.role?.label && input.description === lane.role.description)
     return lane.role;
+  delete lane.roleDelivery;
   const updatedAt = new Date().toISOString();
   if (input) lane.role = { ...input, updatedBy, updatedAt };
   else delete lane.role;
@@ -64,8 +70,24 @@ export function applyWorkerRole(
   return lane.role ?? null;
 }
 
-export function workerTaskWithRole(body: string, role: WorkerRole | undefined): string {
-  return role
-    ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}\n\nTask from your Project Agent:\n${body}`
-    : body;
+const ROLE_HEADER = "Worker role: ";
+const TASK_HEADER = "Task from your Project Agent:\n";
+
+// JSON can escape an isolated UTF-16 surrogate in a role label as six characters.
+export const MAX_WORKER_TASK_CONTEXT_LENGTH =
+  MAX_WORKER_NOTICE_PREFIX +
+  input.properties.label.maxLength * 6 +
+  input.properties.description.maxLength +
+  `${ROLE_HEADER}""\n\n\n${TASK_HEADER}`.length;
+
+export function workerTaskWithRole(
+  body: string,
+  role: WorkerRole | undefined,
+  notice?: WorkerNotice,
+  includeDescription = true,
+): string {
+  const prefix = workerNoticePrefix(notice);
+  if (role)
+    return `${prefix}${ROLE_HEADER}${JSON.stringify(role.label)}\n${includeDescription ? role.description + "\n" : ""}\n${TASK_HEADER}${body}`;
+  return prefix ? prefix + TASK_HEADER + body : body;
 }

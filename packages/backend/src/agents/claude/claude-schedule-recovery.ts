@@ -3,6 +3,7 @@ import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
+import type { WorkerObserver } from "../../orchestration-service";
 import {
   AUTO_CONTINUE_TEXT,
   armUsageLimit,
@@ -10,10 +11,27 @@ import {
   usageLimitContinue,
   type UsageLimit,
 } from "../../usage-limit";
-import { usageLimitAccountChanged } from "../../usage-limit-account";
+import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
-export type TaskStartObserver = (sessionId: string, requestId: string) => void;
+export type TaskStartObserver = (
+  sessionId: string,
+  requestId: string,
+  continuation?: boolean,
+) => void;
+
+export function scheduledWorkerStart(
+  store: Pick<ClaudeHostStateStore, "peek">,
+  sessionId: string,
+  getObserver: () => WorkerObserver | undefined,
+) {
+  return (requestId: string, turnId?: string) =>
+    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
+      const observer = getObserver();
+      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+      else observer?.taskStarted?.(id, origin, turnId);
+    });
+}
 
 export function observeScheduledStart(
   store: Pick<ClaudeHostStateStore, "peek">,
@@ -25,7 +43,11 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(sessionId, scheduled?.originRequestId ?? requestId);
+    notify(
+      sessionId,
+      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
+      ...(scheduled?.kind === "continue" ? [true] : []),
+    );
   });
 }
 
@@ -77,9 +99,23 @@ function hasPendingUserQueue(state: ClaudeHostState): boolean {
   return state.work.some((item) => item.kind === "queue" && active(item));
 }
 
+function claudeScheduleNeedsPersonResume(state: ClaudeHostState): boolean {
+  return (
+    state.paused &&
+    (state.reason === "user-paused" || state.reason?.startsWith("authorization-") === true)
+  );
+}
+
+function hasUsageLimitContinuation(state: ClaudeHostState): boolean {
+  const limit = state.usageLimit;
+  // A consumed continue retains the limit record only for its retry counter.
+  return !!limit && (typeof limit.continueAt === "number" || limit.manual != null);
+}
+
 export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
+  preservePersonPause = false,
 ): void {
   if (
     !requireQueueConfirmation &&
@@ -91,6 +127,20 @@ export function normalizeClaudeScheduleStop(
       state.reason = state.queueResumeRequired ? unconfirmedQueuePause : null;
       state.paused = state.reason !== null;
     }
+  }
+  if (
+    !requireQueueConfirmation &&
+    !preservePersonPause &&
+    claudeScheduleNeedsPersonResume(state) &&
+    !hasUsageLimitContinuation(state) &&
+    !state.work.some(active)
+  ) {
+    // Clearing the empty queue's pause must not start an objective that was held by it.
+    if (state.goal?.status === "active") {
+      state.goal.status = "paused";
+      state.goal.reason = state.reason;
+    }
+    restoreClaudeScheduleGuards(state);
   }
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
@@ -150,11 +200,22 @@ export function claudeScheduleNeedsUser(state: ClaudeHostState): boolean {
   return (state.automaticWorkFailures?.count ?? 0) > automaticWorkDelays.length;
 }
 
+function claudeScheduleHasUnsettledDispatch(state: ClaudeHostState): boolean {
+  return state.work.some(({ status }) => status === "dispatched" || status === "unknown");
+}
+
+export function canResumeClaudeScheduleQueue(state: ClaudeHostState): boolean {
+  return (
+    (state.paused || state.queueResumeRequired === true || claudeScheduleNeedsUser(state)) &&
+    !claudeScheduleHasUnsettledDispatch(state)
+  );
+}
+
 export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   const reason = state.reason;
   return (
     claudeUserScheduleStopped(state) ||
-    (state.paused && (reason === "user-paused" || reason?.startsWith("authorization-") === true)) ||
+    claudeScheduleNeedsPersonResume(state) ||
     state.queueResumeRequired === true ||
     reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown") ||
@@ -166,6 +227,18 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
 }
 
 /** Worker admission comes from the host queue even when there is no pause to display. */
+export function claudeWorkerLiveControls(
+  state: ClaudeHostState | null,
+  runner?: { hasWorker: boolean; isRetiring: boolean; subagentEpoch: string },
+) {
+  const generation = runner?.hasWorker && !runner.isRetiring ? runner.subagentEpoch : undefined;
+  return {
+    workerQueue: claudeWorkerQueueAdmission(state),
+    connectionGeneration: generation,
+    workerRoleContextGeneration: generation,
+  };
+}
+
 export function claudeWorkerQueueAdmission(state: ClaudeHostState | null) {
   if (!state || state.reason === "released") return;
   const requiresResume = claudeWorkerQueueNeedsResume(state);
@@ -203,7 +276,10 @@ export function claudeScheduleView(state: ClaudeHostState, released = false): Se
     !released &&
     reason !== "released" &&
     (receiptNeedsAttention ||
-      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+      (state.paused &&
+        (state.work.some(active) ||
+          (claudeScheduleNeedsPersonResume(state) && hasUsageLimitContinuation(state))) &&
+        (requiresResume || !rechecksAutomatically)));
   return {
     paused,
     reason: paused ? reason : null,
@@ -297,6 +373,24 @@ export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfir
     return;
   }
   clearClaudeSchedulePause(state);
+}
+
+export function resumeClaudeScheduleControl(
+  state: ClaudeHostState,
+  operation: "queue-resume" | "goal-resume",
+) {
+  if (claudeScheduleHasUnsettledDispatch(state)) throw new Error("control-outcome-unconfirmed");
+  resumeClaudeScheduleQueue(state, operation === "queue-resume");
+  if (operation === "goal-resume") {
+    const goal = state.goal;
+    if (!goal || goal.status === "completed") throw new Error("goal-unavailable");
+    if (goal.tokenBudget !== null && goal.usageIncomplete) throw new Error("usage-unavailable");
+    if (goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget)
+      throw new Error("token-budget-exhausted");
+    goal.status = "active";
+    goal.reason = null;
+  }
+  return {};
 }
 
 /** System observations leave an explicit pause in place. */

@@ -16,7 +16,7 @@ export function observeSqliteLockAcquisition(record: (event: LockEvent) => void)
   };
 }
 
-function lockFailure(error: unknown): "busy" | "locked" | undefined {
+export function sqliteLockFailure(error: unknown): "busy" | "locked" | undefined {
   if (
     !(error instanceof Error) ||
     !("code" in error) ||
@@ -41,7 +41,7 @@ export function beginSqliteWrite(database: DatabaseSync, scope: LockEvent["datab
     database.exec("BEGIN IMMEDIATE");
     outcome = "acquired";
   } catch (error) {
-    outcome = lockFailure(error);
+    outcome = sqliteLockFailure(error);
     throw error;
   } finally {
     if (outcome) {

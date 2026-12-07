@@ -57,6 +57,24 @@ class ClaudeConnection extends TestSseConnection {
   }
 }
 
+function captureSendDeadline() {
+  const realTimeout = globalThis.setTimeout;
+  let deadline: (() => void) | undefined;
+  const timers = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation((callback, delay, ...args) => {
+      if (delay === 4000 && !deadline) deadline = () => callback(...args);
+      return realTimeout(callback, delay, ...args);
+    });
+  return {
+    expire() {
+      timers.mockRestore();
+      if (!deadline) throw new Error("The send did not start its admission deadline");
+      deadline();
+    },
+  };
+}
+
 const available = { available: true };
 const unavailable = { available: false };
 const copy = sessionCopyForSurface("zh-CN", "web");
@@ -74,6 +92,7 @@ function createHost({
   unmanaged = false,
   follower = false,
   legacySettingsReceipt = false,
+  sendAdmissionVersion = undefined as number | undefined,
   events = history,
   holdSettings = undefined as Promise<"accepted" | "not-dispatched"> | undefined,
 } = {}) {
@@ -134,6 +153,7 @@ function createHost({
       status: "idle",
       revision: 1,
       executionMode: "claude-managed",
+      sendAdmissionVersion,
       executionLocation: null,
       sendEnabled: true,
       approvals: [],
@@ -238,7 +258,12 @@ function createHost({
         state.queue.requiresResume = false;
       }
       if (body.operation === "goal-resume") state.goal.goal.status = "active";
-      if (body.operation === "queue-update") state.queue.data[0]!.text = String(body.text);
+      if (body.operation === "queue-update") {
+        const item = state.queue.data.find(({ id }) => id === body.queuedSubmissionId);
+        if (item) item.text = String(body.text);
+      }
+      if (body.operation === "queue-delete")
+        state.queue.data = state.queue.data.filter(({ id }) => id !== body.queuedSubmissionId);
       return Response.json({
         accepted: true,
         sessionId: "session",
@@ -255,7 +280,7 @@ function createHost({
           }),
       });
     }
-    if (path === "access") return Response.json(access);
+    if (path === "access") return Response.json({ ...access, sendAdmissionVersion });
     if (path === "catalog")
       return Response.json({
         indexEnabled: true,
@@ -870,12 +895,10 @@ describe("original Claude terminal over Web", () => {
       const card = await screen.findByRole("region", {
         name: status === "pending" ? "有问题待回答" : "问题已回答",
       });
-      expect(within(card).getByRole("heading", { name: "显示模式 · 选哪种布局？" })).toBeVisible();
-      expect(within(card).getByText("留出更多空间")).toBeVisible();
-      const choice = within(card).getByRole("button", { name: "紧凑" });
-      expect(choice).toBeDisabled();
-      expect(choice).toHaveAttribute("aria-pressed", status === "answered" ? "true" : "false");
       if (status === "pending") {
+        const choice = within(card).getByRole("button", { name: "紧凑" });
+        expect(choice).toBeDisabled();
+        expect(choice).toHaveAttribute("aria-pressed", "false");
         const customInput = within(card).getByRole("textbox");
         expect(customInput).toBeDisabled();
         expect(customInput).toHaveAttribute("tabindex", "-1");
@@ -883,9 +906,20 @@ describe("original Claude terminal over Web", () => {
         expect(send).toBeDisabled();
         expect(send).toHaveAttribute("tabindex", "-1");
       } else {
+        const disclosure = within(card).getByRole("button", { name: /问题已回答.*紧凑/ });
+        expect(disclosure).toHaveAttribute("aria-expanded", "false");
+        expect(within(card).queryByText("留出更多空间")).not.toBeInTheDocument();
+        expect(within(card).queryByText("宽松")).not.toBeInTheDocument();
+        fireEvent.click(disclosure);
+        expect(disclosure).toHaveAttribute("aria-expanded", "true");
+        expect(within(card).getByText("紧凑").closest("li")).toHaveAttribute("data-selected");
+        expect(within(card).getByText("宽松").closest("li")).not.toHaveAttribute("data-selected");
         expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
         expect(within(card).queryByRole("button", { name: "发送" })).not.toBeInTheDocument();
       }
+      expect(within(card).getByText("显示模式")).toBeVisible();
+      expect(within(card).getByRole("heading", { name: "选哪种布局？" })).toBeVisible();
+      expect(within(card).getByText("留出更多空间")).toBeVisible();
       expect(screen.queryByText("等待回答")).not.toBeInTheDocument();
       expect(screen.queryByText(/请(?:在|查看)终端/)).not.toBeInTheDocument();
       expect(screen.getAllByText("选哪种布局？", { exact: false })).toHaveLength(1);
@@ -1283,11 +1317,16 @@ describe("Claude Remote parity", () => {
     expect(host.state.mutations[0]).not.toHaveProperty("model");
   });
 
-  it.each(["accepted", "not-dispatched"] as const)(
-    "keeps the draft editable and sends only after a revisioned settings receipt (%s)",
-    async (outcome) => {
+  it.each([
+    ["accepted", undefined],
+    ["accepted", 1],
+    ["not-dispatched", undefined],
+  ] as const)(
+    "keeps the draft editable and sends only after a revisioned settings receipt (%s, v%s)",
+    async (outcome, sendAdmissionVersion) => {
       let reply!: (value: typeof outcome) => void;
       const host = createHost({
+        sendAdmissionVersion,
         holdSettings: new Promise((resolve) => {
           reply = resolve;
         }),
@@ -1318,7 +1357,7 @@ describe("Claude Remote parity", () => {
         await waitFor(() => expect(host.state.mutations).toHaveLength(2));
         expect(host.state.mutations[1]).toMatchObject({
           text: "Use the selected model",
-          expectedRevision: 2,
+          expectedRevision: sendAdmissionVersion ? 1 : 2,
         });
         expect(
           host.fetcher.mock.calls.filter(([url]) => String(url).includes("/managed/settings?")),
@@ -1414,6 +1453,182 @@ describe("Claude Remote parity", () => {
     },
   );
 
+  it.each([
+    "idle",
+    "running",
+    "same-revision-fence",
+    "snapshot",
+    "timeout",
+    "replaced",
+    "left",
+  ] as const)("waits for a control invalidation during send admission (%s)", async (status) => {
+    let releaseSettings!: (value: "accepted") => void;
+    const host = createHost({
+      holdSettings: new Promise((resolve) => {
+        releaseSettings = resolve;
+      }),
+    });
+    await openSession();
+    const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
+    stream.snapshot(host.state.live);
+
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let releaseLive!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      releaseLive = resolve;
+    });
+    const fetcher = host.fetcher.getMockImplementation()!;
+    let liveReads = 0;
+    host.fetcher.mockImplementation(async (input, init) => {
+      if (String(input).includes("/live?") && liveReads++ === 0) {
+        started();
+        return pending;
+      }
+      return fetcher(input, init);
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "发送消息" }), {
+      target: { value: "Send after settings and a control change" },
+    });
+    await chooseModel("Second Claude");
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    const deadline = status === "timeout" ? captureSendDeadline() : undefined;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+    await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+
+    await act(async () => {
+      releaseSettings("accepted");
+      await reading;
+    });
+    let reconciling!: () => void;
+    const reconciliationStarted = new Promise<void>((resolve) => {
+      reconciling = resolve;
+    });
+    let finishReconciliation!: (value: Response) => void;
+    const reconciliation = new Promise<Response>((resolve) => {
+      finishReconciliation = resolve;
+    });
+    host.fetcher.mockImplementation(async (input, init) => {
+      if (String(input).includes("/live?")) {
+        reconciling();
+        return reconciliation;
+      }
+      return fetcher(input, init);
+    });
+    await act(async () => {
+      stream.emit("control-changed", { sessionId: "session" });
+      await reconciliationStarted;
+      releaseLive(Response.json(host.state.live));
+    });
+    expect(host.state.mutations).toHaveLength(1);
+    if (status === "running")
+      host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
+    if (status === "same-revision-fence")
+      host.state.live = { ...host.state.live, sendEnabled: false };
+    if (status === "timeout") {
+      await act(async () => deadline?.expire());
+      expect(await screen.findByText("未发送")).toBeVisible();
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+      const retries: AbortController[] = [];
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
+        if (milliseconds !== 4000) return timeout(milliseconds);
+        const deadline = new AbortController();
+        retries.push(deadline);
+        return deadline.signal;
+      });
+      const readsBefore = host.fetcher.mock.calls.filter(([url]) =>
+        String(url).includes("/live?"),
+      ).length;
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+      await waitFor(() =>
+        expect(
+          host.fetcher.mock.calls.filter(([url]) => String(url).includes("/live?")).length,
+        ).toBeGreaterThan(readsBefore),
+      );
+      expect(retries).toHaveLength(1);
+      await act(async () => retries[0]!.abort());
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+      expect(retries).toHaveLength(2);
+      await act(async () => retries[1]!.abort());
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      expect(host.state.mutations).toHaveLength(1);
+      return;
+    }
+    if (status === "replaced") {
+      let finishReplacement!: (value: Response) => void;
+      const replacement = new Promise<Response>((resolve) => {
+        finishReplacement = resolve;
+      });
+      host.fetcher.mockImplementationOnce(() => replacement);
+      await act(async () => {
+        stream.emit("control-changed", { sessionId: "session" });
+        finishReconciliation(Response.json(host.state.live));
+      });
+      expect(host.state.mutations).toHaveLength(1);
+      host.fetcher.mockImplementation(fetcher);
+      await act(async () => finishReplacement(Response.json(host.state.live)));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        sessionId: "session",
+        expectedRevision: 2,
+        text: "Send after settings and a control change",
+      });
+      return;
+    }
+    if (status === "left") {
+      host.fetcher.mockImplementation(fetcher);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "返回会话" })));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        sessionId: "session",
+        expectedRevision: 2,
+        text: "Send after settings and a control change",
+      });
+      expect(screen.queryByRole("textbox", { name: "发送消息" })).toBeNull();
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      expect(host.state.mutations).toHaveLength(2);
+      return;
+    }
+    if (status === "snapshot") {
+      host.state.live = { ...host.state.live, revision: 3 };
+      // A new authoritative snapshot settles the fence even if the older HTTP read is lost.
+      await act(async () => stream.snapshot(host.state.live));
+    } else {
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+    }
+    if (status === "running" || status === "same-revision-fence") {
+      expect(await screen.findByText("未发送")).toBeVisible();
+      expect(host.state.mutations).toHaveLength(1);
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+    } else {
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        expectedRevision: status === "snapshot" ? 3 : 2,
+        text: "Send after settings and a control change",
+      });
+      if (status === "snapshot") {
+        await act(async () => finishReconciliation(Response.json(host.state.live)));
+        expect(host.state.mutations).toHaveLength(2);
+      }
+    }
+  });
+
   it("clears submitted fields before the next settings edit", async () => {
     const host = createHost();
     await openSession();
@@ -1472,11 +1687,14 @@ describe("Claude Remote parity", () => {
 
   it("keeps recovered queues paused until an explicit resume and edits the queued item by ID", async () => {
     const host = createHost();
+    const envelope = "Project Agent notice:\nRelease note\n\nTask from your Project Agent:\n";
+    host.state.queue.data[0]!.text = envelope + "Queued follow-up";
     await openSession();
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-    await screen.findByText("Queued follow-up");
+    const actions = within(await screen.findByRole("dialog", { name: "会话操作" }));
+    await actions.findByText("Queued follow-up");
     expect(host.state.mutations).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    fireEvent.click(actions.getByRole("button", { name: "恢复" }));
     await waitFor(() =>
       expect(host.state.mutations[0]).toMatchObject({
         operation: "queue-resume",
@@ -1484,12 +1702,12 @@ describe("Claude Remote parity", () => {
         agent: "claude-code",
       }),
     );
-    await screen.findByRole("button", { name: "暂停队列" });
-    const edits = screen.getAllByRole("button", { name: copy.queueUpdate });
+    await actions.findByRole("button", { name: "暂停队列" });
+    const edits = actions.getAllByRole("button", { name: copy.queueUpdate });
     await waitFor(() => expect(edits[0]).toBeEnabled());
     fireEvent.click(edits[0]!);
-    const input = screen.getByLabelText(copy.text);
-    const save = screen.getAllByRole("button", { name: copy.queueUpdate })[0]!;
+    const input = actions.getByLabelText(copy.text);
+    const save = actions.getAllByRole("button", { name: copy.queueUpdate })[0]!;
     const oversized = "中".repeat(Math.floor(sessionMessageLimit(undefined) / 3) + 1);
     fireEvent.change(input, { target: { value: oversized } });
     expect(input).toHaveValue(oversized);
@@ -1497,54 +1715,104 @@ describe("Claude Remote parity", () => {
     fireEvent.click(save);
     expect(host.state.mutations).toHaveLength(1);
     expect(input).toHaveValue(oversized);
-    fireEvent.change(input, { target: { value: "Revised follow-up" } });
+    const revised = envelope + "Revised follow-up\nKeep both lines.";
+    fireEvent.change(input, { target: { value: revised } });
     expect(save).toBeEnabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(host.state.mutations[1]).toMatchObject({
         operation: "queue-update",
         queuedSubmissionId: "queued-1",
-        text: "Revised follow-up",
+        text: revised,
       }),
     );
-    await screen.findByText("Revised follow-up");
+    expect(
+      await actions.findByText("Revised follow-up Keep both lines.", { selector: "p" }),
+    ).toBeVisible();
+    expect(actions.queryByText(/Release note/)).not.toBeInTheDocument();
   });
 
-  it("joins the current turn with the selected queued item only when the host allows it", async () => {
+  it("edits and removes the selected pending row from the inline queue", async () => {
     const host = createHost();
-    host.state.features["queue-steer"] = available;
-    host.state.live = {
-      ...host.state.live,
-      status: "running",
-      sendEnabled: false,
-      turnId: "native-turn",
-    };
-    host.state.queue.paused = false;
-    host.state.queue.requiresResume = false;
-    host.state.queue.data[0]!.actions = { steer: available };
     await openSession();
-    fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-    const queued = await screen.findByText("Queued follow-up");
-    const [join, unverified] = within(queued.closest("section")!).getAllByRole("button", {
-      name: copy.queueSteerItem,
+    const queue = within(await screen.findByRole("list", { name: copy.queue }));
+    const first = await queue.findByText("Queued follow-up");
+    const target = within((await queue.findByText("Later work")).closest("li")!);
+    const edit = target.getByRole("button", { name: copy.queueEditItem });
+    await waitFor(() => expect(edit).toBeEnabled());
+    fireEvent.click(edit);
+    const revised = "Edited later work\nKeep both lines.";
+    fireEvent.change(target.getByLabelText(copy.text), { target: { value: revised } });
+    fireEvent.click(target.getByRole("button", { name: copy.queueSave }));
+    expect(
+      await target.findByText("Edited later work Keep both lines.", { selector: "span" }),
+    ).toBeVisible();
+    expect(host.state.mutations[0]).toMatchObject({
+      operation: "queue-update",
+      queuedSubmissionId: "queued-2",
+      text: revised,
     });
-    await waitFor(() => expect(join).toBeEnabled());
-    expect(unverified).toBeDisabled();
-    fireEvent.click(join!);
+    const remove = target.getByRole("button", { name: copy.queueDelete });
+    await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(remove);
     await waitFor(() =>
-      expect(host.state.mutations[0]).toMatchObject({
-        path: "managed/action",
-        operation: "queue-steer",
-        agent: "claude-code",
-        queuedSubmissionId: "queued-1",
-        expectedRevision: 1,
-      }),
+      expect(queue.queryByText("Edited later work Keep both lines.")).not.toBeInTheDocument(),
     );
+    expect(host.state.mutations[1]).toMatchObject({
+      operation: "queue-delete",
+      queuedSubmissionId: "queued-2",
+    });
+    expect(first).toBeVisible();
   });
 
-  it.each(["claimed", "dispatched", "unknown"] as const)(
-    "keeps %s entries immutable and reorders only pending entries",
-    async (status) => {
+  it.each(["inline", "operations"] as const)(
+    "joins the current turn with the selected queued item only when the host allows it (%s)",
+    async (surface) => {
+      const host = createHost();
+      host.state.features["queue-steer"] = available;
+      host.state.live = {
+        ...host.state.live,
+        status: "running",
+        sendEnabled: false,
+        turnId: "native-turn",
+      };
+      host.state.queue.paused = false;
+      host.state.queue.requiresResume = false;
+      host.state.queue.data[0]!.actions = { steer: available };
+      await openSession();
+      if (surface === "operations")
+        fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+      const queue = within(
+        surface === "inline"
+          ? await screen.findByRole("list", { name: copy.queue })
+          : await screen.findByRole("dialog", { name: "会话操作" }),
+      );
+      await queue.findByText("Queued follow-up");
+      const [join, unverified] = queue.getAllByRole("button", {
+        name: copy.queueSteerItem,
+      });
+      await waitFor(() => expect(join).toBeEnabled());
+      expect(unverified).toBeDisabled();
+      fireEvent.click(join!);
+      await waitFor(() =>
+        expect(host.state.mutations[0]).toMatchObject({
+          path: "managed/action",
+          operation: "queue-steer",
+          agent: "claude-code",
+          queuedSubmissionId: "queued-1",
+          expectedRevision: 1,
+        }),
+      );
+    },
+  );
+
+  it.each(
+    (["claimed", "dispatched", "unknown"] as const).flatMap((status) =>
+      (["inline", "operations"] as const).map((surface) => ({ status, surface })),
+    ),
+  )(
+    "keeps $status entries immutable and reorders only pending entries ($surface)",
+    async ({ status, surface }) => {
       const host = createHost();
       host.state.live = {
         ...host.state.live,
@@ -1564,10 +1832,18 @@ describe("Claude Remote parity", () => {
         ],
       };
       await openSession();
-      fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-      await screen.findByText("Active work");
-      const edits = screen.getAllByRole("button", { name: copy.queueUpdate });
-      const deletes = screen.getAllByRole("button", { name: copy.queueDelete });
+      if (surface === "operations")
+        fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+      const queue = within(
+        surface === "inline"
+          ? await screen.findByRole("list", { name: copy.queue })
+          : await screen.findByRole("dialog", { name: "会话操作" }),
+      );
+      await queue.findByText("Active work");
+      const edits = queue.getAllByRole("button", {
+        name: surface === "inline" ? copy.queueEditItem : copy.queueUpdate,
+      });
+      const deletes = queue.getAllByRole("button", { name: copy.queueDelete });
       expect(edits[0]).toBeDisabled();
       expect(deletes[0]).toBeDisabled();
       await waitFor(() => expect(edits[1]).toBeEnabled());
@@ -1575,8 +1851,8 @@ describe("Claude Remote parity", () => {
       fireEvent.click(edits[0]!);
       fireEvent.click(deletes[0]!);
       expect(host.state.mutations).toHaveLength(0);
-      expect(screen.queryByLabelText(copy.text)).not.toBeInTheDocument();
-      const [active, first, reorder] = screen.getAllByRole("button", { name: copy.queueUp });
+      expect(queue.queryByLabelText(copy.text)).not.toBeInTheDocument();
+      const [active, first, reorder] = queue.getAllByRole("button", { name: copy.queueUp });
       expect(active).toBeDisabled();
       expect(first).toBeDisabled();
       expect(first).not.toHaveAttribute("title");

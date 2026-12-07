@@ -224,6 +224,7 @@ export const TYPESCRIPT_SKILL_METHODS = new Set<string>([
 export const TYPESCRIPT_AGENT_TOOL_METHODS = new Set<string>([
   RUNTIME_METHODS.agentToolsStatus,
   RUNTIME_METHODS.agentToolExecute,
+  RUNTIME_METHODS.agentProviderPolicy,
 ]);
 
 export const TYPESCRIPT_MCP_METHODS = new Set<string>([

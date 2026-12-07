@@ -66,6 +66,31 @@ function walk(node, visit) {
   }
 }
 
+const acpAdapterDirectory = /^packages\/backend\/src\/agents\/(?:acp|antigravity|devin)\//;
+const acpProcessOwners = new Set([
+  "packages/backend/src/agents/acp/native-launch.ts",
+  // Existing Devin account/status commands. These do not construct the ACP transport.
+  "packages/backend/src/agents/devin/devin-managed-runner.ts",
+  "packages/backend/src/agents/devin/devin-usage.ts",
+]);
+const directProcessModule = new Set(["node:child_process", "child_process", "cross-spawn"]);
+
+function processImport(node) {
+  if (node.type === "ImportDeclaration" && node.importKind !== "type")
+    return (
+      !(
+        node.specifiers.length > 0 && node.specifiers.every((part) => part.importKind === "type")
+      ) && directProcessModule.has(node.source.value)
+    );
+  if (node.type === "ImportExpression") return directProcessModule.has(node.source.value);
+  return (
+    node.type === "CallExpression" &&
+    node.callee.type === "Identifier" &&
+    node.callee.name === "require" &&
+    directProcessModule.has(node.arguments[0]?.value)
+  );
+}
+
 function physicalLines(source) {
   if (source === "") return 0;
   const lines = source.split(/\r\n|\n|\r/);
@@ -91,8 +116,9 @@ function increment(markers, kind, text, position) {
 export function scanSource(file, source) {
   const size = productFile(file) ? physicalLines(source) : 0;
   const agentJudgments = [];
+  const processImports = [];
   const markers = new Map();
-  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers };
+  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers, processImports };
 
   const { program, comments, errors } = parseSync(file, source, { sourceType: "unambiguous" });
   if (errors.length) {
@@ -105,7 +131,10 @@ export function scanSource(file, source) {
     !file.split("/").includes("agents");
   const countMarkers = workspaceSource.test(file);
   const identifierPositions = new Set();
+  const checkLaunch =
+    acpAdapterDirectory.test(file) && productFile(file) && !acpProcessOwners.has(file);
   walk(program, (node) => {
+    if (checkLaunch && processImport(node)) processImports.push(node.start);
     if (
       countAgentJudgments &&
       ((node.type === "BinaryExpression" &&
@@ -140,7 +169,7 @@ export function scanSource(file, source) {
       position += line.length + 1;
     }
   }
-  return { size, agentJudgments, markers };
+  return { size, agentJudgments, markers, processImports };
 }
 
 export function registryEntries(markdown) {
@@ -175,7 +204,7 @@ export function captureBaseline(files) {
   const agent = new Map(),
     large = new Map(),
     compatibility = new Map();
-  for (const [file, { size, agentJudgments, markers }] of files) {
+  for (const [file, { size, agentJudgments, markers, processImports }] of files) {
     if (agentJudgments.length) agent.set(file, agentJudgments.length);
     if (size > maxProductLines) large.set(file, size);
     if (markers.size)
@@ -267,9 +296,13 @@ export function duplicateUiPrimitiveViolations(filePaths) {
   return errors.sort();
 }
 
-export function violations(files, baseline, registry) {
+export function violations(files, baseline, registry, movedMarkers = new Set()) {
   const errors = duplicateUiPrimitiveViolations(files.keys());
-  for (const [file, { source, size, agentJudgments, markers }] of files) {
+  for (const [file, { source, size, agentJudgments, markers, processImports = [] }] of files) {
+    for (const position of processImports)
+      errors.push(
+        `${file}:${resolvedLine(source, position)}: ACP adapters must launch through native-launch tickets.`,
+      );
     const agentLimit = baseline.agent[file] ?? 0;
     if (agentJudgments.length > agentLimit)
       errors.push(
@@ -280,7 +313,8 @@ export function violations(files, baseline, registry) {
       errors.push(`${file}: ${size} lines exceeds its ${lineLimit}-line budget.`);
     const registered = registry.get(file);
     for (const [key, positions] of markers) {
-      const limit = baseline.compatibility[file]?.[key] ?? 0;
+      // A budget transferred to a new path cannot grandfather its registry entries.
+      const limit = movedMarkers.has(file) ? 0 : (baseline.compatibility[file]?.[key] ?? 0);
       if (positions.length <= limit) continue;
       const isComment = key.startsWith("comment: ");
       const text = key.slice(key.indexOf(": ") + 2);
@@ -328,37 +362,131 @@ function workingSources(root) {
   return files;
 }
 
-export function revisionBaseline(root, ref) {
+function revisionTree(root, ref) {
   const commit = git(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
-  const tree = git(root, ["ls-tree", "-r", "-z", commit])
-    .split("\0")
-    .flatMap((entry) => {
-      const separator = entry.indexOf("\t");
-      if (separator === -1 || !entry.startsWith("100")) return [];
-      return [[entry.slice(0, separator).split(" ").at(-1), entry.slice(separator + 1)]];
-    });
-  const existing = tree.find(([, file]) => file === baselinePath);
-  if (existing) return JSON.parse(git(root, ["cat-file", "blob", existing[0]]));
+  return new Map(
+    git(root, ["ls-tree", "-r", "-z", commit])
+      .split("\0")
+      .flatMap((entry) => {
+        const separator = entry.indexOf("\t");
+        if (separator === -1) return [];
+        return [
+          [
+            entry.slice(separator + 1),
+            {
+              blob: entry.slice(0, separator).split(" ").at(-1),
+              regular: entry.startsWith("100"),
+            },
+          ],
+        ];
+      }),
+  );
+}
+
+function revisionBaseline(root, tree) {
+  const existing = tree.get(baselinePath);
+  const recorded = existing?.regular && JSON.parse(git(root, ["cat-file", "blob", existing.blob]));
+  if (recorded) return recorded;
 
   // At adoption compare against the actual base tree, so the bootstrap cannot
   // bless product changes introduced by the same PR.
-  const sources = tree.filter(([, file]) => jsFamilyFile.test(file) || productFile(file));
+  const sources = [...tree].filter(
+    ([file, entry]) => entry.regular && (jsFamilyFile.test(file) || productFile(file)),
+  );
   const contents = git(root, ["cat-file", "--batch"], {
-    input: Buffer.from(sources.map(([hash]) => hash).join("\n") + "\n"),
+    input: Buffer.from(sources.map(([, { blob }]) => blob).join("\n") + "\n"),
     encoding: "buffer",
   });
   let offset = 0;
   const files = new Map();
-  for (const [hash, file] of sources) {
+  for (const [file, { blob }] of sources) {
     const head = contents.indexOf(10, offset);
     const [found, type, bytes] = contents.toString("utf8", offset, head).split(" ");
     const size = Number(bytes);
-    if (found !== hash || type !== "blob" || !Number.isSafeInteger(size))
+    if (found !== blob || type !== "blob" || !Number.isSafeInteger(size))
       throw new Error(`Could not read base source: ${file}`);
     files.set(file, contents.toString("utf8", head + 1, head + 1 + size));
     offset = head + size + 2;
   }
   return captureBaseline(scanFiles(files));
+}
+
+function checkBaselineGrowth(root, base, baseline, files) {
+  const tree = revisionTree(root, base);
+  const previous = revisionBaseline(root, tree);
+  validateBaseline(previous);
+  const current = { ...baseline };
+  const sourceCounts = new Map();
+  function baseCounts(file) {
+    if (!sourceCounts.has(file)) {
+      const entry = tree.get(file);
+      sourceCounts.set(
+        file,
+        entry?.regular ? scanSource(file, git(root, ["cat-file", "blob", entry.blob])) : undefined,
+      );
+    }
+    return sourceCounts.get(file);
+  }
+  let changedOriginals;
+  const movedMarkers = new Set();
+  for (const [section, budgetCount, sourceCount] of [
+    ["agent", (count) => count ?? 0, (file) => file?.agentJudgments.length ?? 0],
+    [
+      "compatibility",
+      (markers) => Object.values(markers ?? {}).reduce((sum, count) => sum + count, 0),
+      (file) => [...(file?.markers.values() ?? [])].reduce((sum, hits) => sum + hits.length, 0),
+    ],
+  ]) {
+    const remaining = { ...baseline[section] };
+    let added = 0;
+    for (const [file, budget] of Object.entries(baseline[section])) {
+      if (tree.has(file)) continue;
+      const count = budgetCount(budget);
+      const actual = files.get(file);
+      const matches =
+        section === "agent"
+          ? count === sourceCount(actual)
+          : isDeepStrictEqual(
+              budget,
+              Object.fromEntries(
+                [...(actual?.markers ?? [])].map(([key, markers]) => [key, markers.length]),
+              ),
+            );
+      if (!actual || !matches)
+        throw new Error(`Architecture baseline grew with unearned ${section} budget in ${file}.`);
+      added += count;
+      delete remaining[file];
+      if (section === "compatibility") movedMarkers.add(file);
+    }
+    current[section] = remaining;
+    if (added === 0) continue;
+
+    // Baseline reductions and the actual removal must come from the same original files.
+    let removed = 0;
+    for (const [file, budget] of Object.entries(previous[section])) {
+      const reduction = budgetCount(budget) - budgetCount(remaining[file]);
+      if (reduction <= 0) continue;
+      const actualReduction = sourceCount(baseCounts(file)) - sourceCount(files.get(file));
+      removed += Math.min(reduction, Math.max(0, actualReduction));
+    }
+    // An existing file can absorb a moved comparison without spending more baseline.
+    // Count its actual growth against transfers too, even if its ceiling is unchanged.
+    changedOriginals ??= git(root, ["diff", "--no-renames", "--name-only", "-z", base, "--"])
+      .split("\0")
+      .filter((file) => jsFamilyFile.test(file) && tree.has(file));
+    const netRemoved = changedOriginals.reduce(
+      (total, file) => total + sourceCount(baseCounts(file)) - sourceCount(files.get(file)),
+      0,
+    );
+    const transferable = Math.max(0, Math.min(removed, netRemoved));
+    if (added > transferable)
+      throw new Error(
+        `Architecture baseline grew: new files claim ${added} ${section} counts, but originals released only ${transferable}.`,
+      );
+  }
+  if (!isDeepStrictEqual(tightenedBaseline(current, previous), current))
+    throw new Error("Architecture baseline grew compared with the base commit.");
+  return movedMarkers;
 }
 
 export function validateBaseline(baseline) {
@@ -400,17 +528,14 @@ function main() {
   const path = join(root, baselinePath);
   const baseline = JSON.parse(readFileSync(path, "utf8"));
   validateBaseline(baseline);
-  if (values.base !== undefined) {
-    const trusted = revisionBaseline(root, values.base);
-    validateBaseline(trusted);
-    if (!isDeepStrictEqual(tightenedBaseline(baseline, trusted), baseline))
-      throw new Error("Architecture baseline grew compared with the base commit.");
-  }
   const files = scanFiles(workingSources(root));
+  const movedMarkers =
+    values.base === undefined ? undefined : checkBaselineGrowth(root, values.base, baseline, files);
   const errors = violations(
     files,
     baseline,
     registryEntries(readFileSync(join(root, registryPath), "utf8")),
+    movedMarkers,
   );
   if (errors.length) throw new Error(errors.join("\n"));
   const next = values.tighten ? tightenedBaseline(baseline, captureBaseline(files)) : baseline;

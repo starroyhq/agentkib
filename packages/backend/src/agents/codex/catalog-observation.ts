@@ -1,34 +1,23 @@
 import { isDeepStrictEqual } from "node:util";
 import { pathIdentity } from "../../paths";
-import type { NativeCatalogListing } from "../../sessions/history-provider";
+import type {
+  CatalogObservationInput,
+  CatalogObservationResult,
+  CatalogWorkspace,
+} from "../../sessions/history-provider";
 import type { Row } from "../../sql";
 import { CodexSessionOwnership } from "./codex-session-ownership";
 import { CodexSessions } from "./codex-sessions";
 
-export const CODEX_CATALOG_SWEEP_INTERVAL_MS = 5_000;
 // At a five-second cadence the 6,105-row fixture takes at most 240 seconds.
 // This slice executes on the read worker. Busy or suspended hosts can take longer.
 const SWEEP_ROWS = 128;
 
-export type CatalogWorkspace = { id: string; root: string };
 type Snapshot = {
   databases: string[];
   roots: CatalogWorkspace[];
   rows: Map<string, Row>;
   ownership: CodexSessionOwnership;
-};
-export type CodexCatalogObservationInput = {
-  generation: string;
-  environment: NodeJS.ProcessEnv;
-  workspaces: CatalogWorkspace[];
-  sweep: boolean;
-};
-export type CodexCatalogObservationResult = NativeCatalogListing & {
-  /** Only delta listings include already resolved workspace roots. */
-  placement?: {
-    roots: CatalogWorkspace[];
-    directories: Map<string, string>;
-  };
 };
 export class CodexCatalogObservation {
   #previous?: Snapshot;
@@ -36,7 +25,7 @@ export class CodexCatalogObservation {
 
   constructor(private readonly reader: CodexSessions) {}
 
-  read(input: CodexCatalogObservationInput): CodexCatalogObservationResult {
+  read(input: CatalogObservationInput): CatalogObservationResult {
     const previous = this.#previous;
     // A failed read cannot be used as a baseline for the next delta.
     this.#previous = undefined;
@@ -92,6 +81,28 @@ export class CodexCatalogObservation {
     return new Set(slice);
   }
 }
+
+let workerCatalog:
+  | { generation: string; reader: CodexSessions; observation: CodexCatalogObservation }
+  | undefined;
+
+export const codexCatalogReadTasks = {
+  observe(input: CatalogObservationInput): CatalogObservationResult {
+    if (workerCatalog?.generation !== input.generation) {
+      workerCatalog?.reader.close();
+      const reader = new CodexSessions(input.environment, { retainDatabase: true });
+      workerCatalog = {
+        generation: input.generation,
+        reader,
+        observation: new CodexCatalogObservation(reader),
+      };
+    }
+    return workerCatalog.observation.read(input);
+  },
+  indexedRefHints(home: string, salt: string): Map<string, string> {
+    return new CodexSessions({ CODEX_HOME: home }).indexedRefHints(salt);
+  },
+};
 
 function sameThread(prior: Row, current: Row): boolean {
   // Include every selected SQLite scalar, including title, timestamps, raw rollout,

@@ -4,6 +4,8 @@ import { captureClaudeTranscriptMark, readClaudeInputDelivery } from "./claude-i
 import type { ClaudeRecord } from "./claude-managed-record";
 import { ORPHANED_CLAUDE_COMMAND } from "./claude-reconcile";
 import { recoverStoredSteeringReceipt } from "./claude-steering-receipts";
+import { measureClaudeSendStage } from "./claude-send-trace";
+import { matchesClaudeResumeFile, type ClaudeResumeProof } from "./claude-transcript-proof";
 
 type ClaudeManagedInputReceipts = {
   dataDir: string;
@@ -18,17 +20,28 @@ type ClaudeManagedInputReceipts = {
 export const isClaudeTurnInput = (operation: unknown): boolean =>
   operation === "send" || operation === "steer" || operation === "queue-steer";
 
-export function markClaudeManagedInput(record: ClaudeRecord, transcript: () => string) {
-  const claimedAt = Date.now();
-  try {
-    const transcriptMark = captureClaudeTranscriptMark(
-      record.fresh ? undefined : transcript(),
-      record.nativeId,
-    );
-    return { claimedAt, transcriptMark };
-  } catch {
-    return { claimedAt };
-  }
+export function markClaudeManagedInput(
+  record: ClaudeRecord,
+  transcript: () => string,
+  proof?: ClaudeResumeProof,
+) {
+  return measureClaudeSendStage("transcriptMs", () => {
+    const claimedAt = Date.now();
+    try {
+      const reused =
+        !record.fresh && proof?.nativeId === record.nativeId && proof.workspace === record.workspace
+          ? captureClaudeTranscriptMark(proof.transcript, record.nativeId, (file) =>
+              matchesClaudeResumeFile(proof, file),
+            )
+          : undefined;
+      const transcriptMark =
+        reused ??
+        captureClaudeTranscriptMark(record.fresh ? undefined : transcript(), record.nativeId);
+      return { claimedAt, transcriptMark };
+    } catch {
+      return { claimedAt };
+    }
+  });
 }
 
 function object(value: unknown): value is Record<string, unknown> {

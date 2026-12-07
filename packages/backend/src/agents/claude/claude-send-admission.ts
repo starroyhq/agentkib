@@ -5,11 +5,25 @@ import type { ClaudeRecord } from "./claude-managed-record";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import type { ClaudeSchedulePermit } from "./claude-schedule-recovery";
 
+/** Send proofs expire with this runtime, so keep its most recent successful ledger claims here. */
+export class ClaudeSendAdmissions {
+  #lastClaims = new Map<string, string>();
+
+  claimed(sessionId: string, requestId: string) {
+    this.#lastClaims.set(sessionId, requestId);
+  }
+
+  proof(live: Record<string, unknown>, record: ClaudeRecord, host: ClaudeHostState) {
+    return claudeSendProof(live, record, host, this.#lastClaims.get(record.id));
+  }
+}
+
 /** A managed send can cross display-only changes after the host has admitted it. */
-export function claudeSendAdmission(
+function claudeSendProof(
   live: Record<string, unknown>,
   record: ClaudeRecord,
   host: ClaudeHostState,
+  lastClaim?: string,
 ): string | undefined {
   if (
     record.released ||
@@ -28,9 +42,11 @@ export function claudeSendAdmission(
         live.runtimeBootId,
         record.id,
         live.queueAppendScope,
-        live.turnId ?? null,
+        live.turnId || null,
         record.completedRequests.at(-1) ?? null,
+        lastClaim ?? null,
         host.settings,
+        live.sendClaimSequence ?? 0,
       ]),
     )
     .digest("hex");
@@ -58,7 +74,50 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
     runtimeBootId: _boot,
     schedulePermitId: _permit,
     sendAdmission: _admission,
+    sendClaimSequence: _claimSequence,
     ...logical
   } = value;
   return stableJson(logical);
+}
+
+export function snapshotBeforeClaudeSend(live: Record<string, unknown>) {
+  const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
+  return { ...snapshot, status: "outcome-unknown" as const };
+}
+
+const allowedClaudeControlFields = new Set([
+  "operation",
+  "sessionId",
+  "requestId",
+  "deviceId",
+  "runtimeBootId",
+  "expectedRevision",
+  "experimentalEnabled",
+  "text",
+  "input",
+  "resourceRefs",
+  "historyReferences",
+  "historyInputHash",
+  "turnId",
+  "approvalId",
+  "questionId",
+  "answers",
+  "answerNotes",
+  "decision",
+  "schedulePermitId",
+  "sendAdmission",
+  "sendClaimSequence",
+  "publicInputHash",
+]);
+
+export function validClaudeControlFields(input: Record<string, unknown>): boolean {
+  const sequence = input.sendClaimSequence;
+  return (
+    Object.keys(input).every((key) => allowedClaudeControlFields.has(key)) &&
+    (sequence === undefined ||
+      (input.operation === "send" &&
+        typeof sequence === "number" &&
+        sequence >= 0 &&
+        Number.isSafeInteger(sequence)))
+  );
 }

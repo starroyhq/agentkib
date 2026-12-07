@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +22,7 @@ import {
   claudeScheduleView,
   claudeWorkerQueueAdmission,
   resumeClaudeScheduleQueue,
+  scheduledWorkerStart,
 } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
@@ -55,6 +57,100 @@ async function fixture() {
   return { directory, sessionId, store };
 }
 
+it("holds only the stopped Lead's hosted queue items and checks again before dispatch", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const leadId = randomUUID();
+  const laneId = randomUUID();
+  const registry = new LeadRegistry(directory, store.bootId);
+  registry.create({
+    sessionId: leadId,
+    deviceId: "device-a",
+    createdAt: new Date().toISOString(),
+    paused: false,
+    reason: null,
+    scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+  });
+  registry.registerWorkers(
+    leadId,
+    () => [
+      {
+        id: laneId,
+        sessionId,
+        name: "worker-1",
+        agent: "claude-code",
+        workspaceId: "workspace",
+        policyId: null,
+        title: null,
+        createdAt: new Date().toISOString(),
+        reportedTurns: [],
+        lastReport: null,
+      },
+    ],
+    null,
+  );
+  const first = queued({ originRequestId: randomUUID() });
+  const second = queued({ originRequestId: randomUUID() });
+  const personal = queued({ originRequestId: randomUUID() });
+  const delegation = (paused: boolean) =>
+    registry.update(leadId, (lead) => {
+      lead.paused = paused;
+      lead.reason = paused ? "user-paused" : null;
+    });
+  const enqueue = (item: ClaudeHostWork) => {
+    const requestId = item.originRequestId!;
+    registry.rememberWorkerTask(leadId, laneId, requestId);
+    store.command(
+      sessionId,
+      { operation: "queue-add", requestId, deviceId: "device-a" },
+      "workspace",
+      (state) => {
+        state.work.push(item);
+        return { queuedSubmission: { id: item.id, requestId: item.requestId } };
+      },
+    );
+  };
+  enqueue(first);
+  enqueue(second);
+  store.update(sessionId, (state) => state.work.push(personal));
+  const edited = randomUUID();
+  store.command(
+    sessionId,
+    { operation: "queue-update", requestId: edited, deviceId: "device-a" },
+    "workspace",
+    (state) => {
+      state.work[1]!.originRequestId = edited;
+      state.work[1]!.input = "Edited Worker task";
+      return {};
+    },
+  );
+  expect(store.next(sessionId)?.id).toBe(first.id);
+  store.claim(sessionId, first.id, first.deviceId);
+  delegation(true);
+  expect(() => store.dispatched(sessionId, first.id)).toThrow("schedule-paused");
+  store.releaseClaim(sessionId, first.id);
+  expect(() => store.claim(sessionId, second.id, second.deviceId)).toThrow("schedule-paused");
+
+  // A reboot while paused keeps the durable task origins and the original order.
+  const reopened = new ClaudeHostStateStore(directory, "replacement-boot");
+  expect(reopened.next(sessionId)?.id).toBe(personal.id);
+  reopened.claim(sessionId, personal.id, personal.deviceId);
+  reopened.dispatched(sessionId, personal.id);
+  reopened.complete(sessionId, personal.requestId, { success: true, usage: null });
+  expect(reopened.next(sessionId)).toBeNull();
+  expect(reopened.read(sessionId).work.map(({ id, status }) => [id, status])).toEqual([
+    [first.id, "pending"],
+    [second.id, "pending"],
+    [personal.id, "succeeded"],
+  ]);
+  delegation(false);
+  expect(dispatch(reopened, sessionId).id).toBe(first.id);
+  reopened.complete(sessionId, first.requestId, { success: true, usage: null });
+  expect(dispatch(reopened, sessionId)).toMatchObject({
+    id: second.id,
+    input: "Edited Worker task",
+  });
+});
+
 it.each([false, true])(
   "keeps handback separate from a queue pause (queued=%s)",
   async (pending) => {
@@ -86,6 +182,7 @@ it.each([
     reason: null,
   });
   store.update(sessionId, (state) => state.work.push(queued()));
+  store.pause(sessionId, reason);
   const stalled = store.read(sessionId);
   expect(stalled).toMatchObject({ paused: true, reason });
   const displayed = { paused, reason: paused ? reason : null };
@@ -112,9 +209,8 @@ it("holds Worker admission while the original scheduled dispatch is unsettled", 
 
 it("preserves a user queue pause across a terminal handback and adoption", async () => {
   const { store, sessionId } = await fixture();
-  store.pause(sessionId, "user-paused");
-  expect(claudeScheduleView(store.read(sessionId))).toMatchObject({ paused: false });
   store.update(sessionId, (state) => state.work.push(queued()));
+  store.pause(sessionId, "user-paused");
   store.pause(sessionId, "released");
   store.importTerminalHandover(sessionId, {}, [], undefined);
   expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
@@ -122,6 +218,127 @@ it("preserves a user queue pause across a terminal handback and adoption", async
     reason: "user-paused",
   });
   expect(store.next(sessionId)).toBeNull();
+});
+
+describe("Claude empty queue pause", () => {
+  it.each(["user-paused", "authorization-revoked", "authorization-changed"])(
+    "clears %s when the final queued item is cancelled",
+    async (reason) => {
+      const { store, sessionId } = await fixture();
+      const item = queued();
+      store.update(sessionId, (state) => state.work.push(item));
+      store.pause(sessionId, reason);
+      expect(claudeWorkerQueueAdmission(store.read(sessionId))?.canQueue).toBe(false);
+      store.update(sessionId, (state) => {
+        state.work[0]!.status = "cancelled";
+      });
+      const state = store.read(sessionId);
+      expect(claudeScheduleView(state)).toMatchObject({ paused: false, reason: null });
+      expect(claudeWorkerQueueAdmission(state)).toBeUndefined();
+      expect(
+        claudeWorkerQueueBlocked(claudeWorkerControlInput({ operation: "queue-add" }), state),
+      ).toBe(false);
+    },
+  );
+
+  it("pauses the goal before clearing the queue pause and lets the user resume it", async () => {
+    const { store, sessionId } = await fixture();
+    store.update(sessionId, (state) => {
+      state.work.push(queued());
+      state.goal = goal();
+      state.paused = true;
+      state.reason = "user-paused";
+    });
+    expect(store.read(sessionId).goal?.status).toBe("active");
+    store.update(sessionId, (state) => {
+      state.work[0]!.status = "cancelled";
+    });
+    expect(store.read(sessionId)).toMatchObject({
+      paused: false,
+      reason: null,
+      goal: { status: "paused", reason: "user-paused" },
+    });
+    expect(store.next(sessionId)).toBeNull();
+
+    store.update(sessionId, (state) => {
+      resumeClaudeScheduleQueue(state, false);
+      state.goal!.status = "active";
+      state.goal!.reason = null;
+    });
+    expect(dispatch(store, sessionId)).toMatchObject({ kind: "goal" });
+  });
+
+  it.each(["report", "continue"] as const)(
+    "keeps the pause if a %s still waits after the user deletes their queue",
+    async (kind) => {
+      const { store, sessionId } = await fixture();
+      const pending = queued({ kind });
+      store.update(sessionId, (state) => state.work.push(queued(), pending));
+      store.pause(sessionId, "user-paused");
+      store.update(sessionId, (state) => {
+        state.work[0]!.status = "cancelled";
+      });
+      expect(projectClaudeQueue(store.read(sessionId))).toMatchObject({
+        paused: true,
+        reason: "user-paused",
+        requiresResume: true,
+      });
+      expect(store.next(sessionId)).toBeNull();
+      store.update(sessionId, resumeClaudeScheduleQueue);
+      expect(dispatch(store, sessionId)).toEqual(pending);
+    },
+  );
+
+  it.each([false, true])("reads a 0.37.3 empty pause (serial: %s)", async (serial) => {
+    const { directory, store, sessionId } = await fixture();
+    store.read(sessionId);
+    changeSavedHostState(directory, sessionId, (state) => {
+      state.paused = true;
+      state.reason = "user-paused";
+    });
+    const reopened = new ClaudeHostStateStore(directory, randomUUID(), {
+      requireQueueConfirmation: serial,
+    });
+    for (const state of [reopened.peek(sessionId), reopened.read(sessionId)])
+      expect(state).toMatchObject({ paused: serial, reason: serial ? "user-paused" : null });
+    expect(reopened.next(sessionId)).toBeNull();
+  });
+
+  it.each([null, "off", "restarted"] as const)(
+    "keeps the pause over an empty queue with a quota continuation (%s)",
+    async (manual) => {
+      const { store, sessionId } = await fixture();
+      const resetsAt = Date.now() + 60_000;
+      store.update(sessionId, (state) => {
+        state.work.push(queued());
+        state.usageLimit = {
+          agent: "claude-code",
+          kind: "five-hour",
+          scope: null,
+          message: null,
+          resetsAt,
+          continueAt: manual === null ? resetsAt : null,
+          manual,
+          autoContinues: 0,
+          deviceId: "device-a",
+          bootId: store.bootId,
+        };
+      });
+      store.pause(sessionId, "user-paused");
+      store.update(sessionId, (state) => {
+        state.work[0]!.status = "cancelled";
+      });
+      const state = store.read(sessionId);
+      expect(state).toMatchObject({
+        paused: true,
+        reason: "user-paused",
+        usageLimit: { continueAt: manual === null ? resetsAt : null, manual },
+      });
+      expect(claudeScheduleView(state)).toMatchObject({ paused: true, reason: "user-paused" });
+      expect(store.continueAfterLimit(sessionId, "continue", resetsAt + 1)).toBe("never");
+      expect(store.next(sessionId)).toBeNull();
+    },
+  );
 });
 
 it("only accepts native model evidence from a new turn in the current setting generation", async () => {
@@ -186,6 +403,38 @@ function dispatch(store: ClaudeHostStateStore, sessionId: string): ClaudeHostWor
   store.dispatched(sessionId, work.id);
   return work;
 }
+it("marks only a scheduled quota continuation on the Worker start observer", async () => {
+  const { sessionId, store } = await fixture();
+  store.complete(sessionId, randomUUID(), {
+    success: false,
+    usage: null,
+    deviceId: "device-a",
+    usageLimit: {
+      resetsAt: Date.now() + 60_000,
+      kind: "five-hour",
+      scope: null,
+      message: "Quota",
+    },
+  });
+  const due = store.read(sessionId).usageLimit!.continueAt!;
+  expect(store.continueAfterLimit(sessionId, "Continue", due)).toBe("continued");
+  const continuation = store.read(sessionId).work.find((item) => item.kind === "continue")!;
+  const queue = queued({ originRequestId: randomUUID() });
+  store.update(sessionId, (state) => state.work.push(queue));
+  const taskStarted = vi.fn();
+  const started = scheduledWorkerStart(store, sessionId, () => ({
+    taskStarted,
+    turnEnded: vi.fn(),
+    waiting: vi.fn(),
+  }));
+  started(continuation.requestId, "continued-turn");
+  started(queue.requestId, "queued-turn");
+  expect(taskStarted.mock.calls).toEqual([
+    [sessionId, continuation.requestId, "continued-turn", undefined, true],
+    [sessionId, queue.originRequestId, "queued-turn"],
+  ]);
+});
+
 function changeSavedHostState(
   directory: string,
   sessionId: string,
@@ -606,7 +855,11 @@ describe("terminal Project Agent report import", () => {
 });
 
 describe("Claude sessions an earlier release archived in AgentKib", () => {
-  function legacy(directory: string, sessionId: string, state: Record<string, unknown>) {
+  function writeArchivedHostState(
+    directory: string,
+    sessionId: string,
+    state: Record<string, unknown>,
+  ) {
     const database = openManagedLedger(directory, true)!;
     try {
       database.exec(
@@ -637,7 +890,7 @@ describe("Claude sessions an earlier release archived in AgentKib", () => {
   it("come back as unarchive left them: paused until the user resumes", async () => {
     const { directory, sessionId } = await fixture();
     const bootId = randomUUID();
-    legacy(directory, sessionId, archived(bootId));
+    writeArchivedHostState(directory, sessionId, archived(bootId));
     const store = new ClaudeHostStateStore(directory, bootId);
     // A catalog peek sees the same, without writing.
     expect(store.peek(sessionId)).not.toHaveProperty("archived");
@@ -654,10 +907,30 @@ describe("Claude sessions an earlier release archived in AgentKib", () => {
     expect(store.read(sessionId).revision).toBe(5);
   });
 
+  it("clears an empty queue pause migrated from an archive without resuming its goal", async () => {
+    const { directory, sessionId } = await fixture();
+    const bootId = randomUUID();
+    writeArchivedHostState(directory, sessionId, {
+      ...archived(bootId),
+      work: [],
+      goal: goal({ reason: "archived" }),
+    });
+    const store = new ClaudeHostStateStore(directory, bootId);
+    for (const state of [store.peek(sessionId), store.read(sessionId)]) {
+      expect(state).toMatchObject({
+        paused: false,
+        reason: null,
+        goal: { status: "paused", reason: "user-paused" },
+      });
+      expect(state).not.toHaveProperty("archived");
+    }
+    expect(store.next(sessionId)).toBeNull();
+  });
+
   it("are left as they were when they were not archived", async () => {
     const { directory, sessionId } = await fixture();
     const bootId = randomUUID();
-    legacy(directory, sessionId, {
+    writeArchivedHostState(directory, sessionId, {
       ...archived(bootId),
       archived: false,
       paused: false,
@@ -1695,6 +1968,41 @@ describe("Claude scheduler pause recovery", () => {
     expect(store.next(sessionId)).toEqual(report);
   });
 
+  it("keeps a briefing independent and only withdraws the verified pending batch", async () => {
+    const { sessionId, store } = await fixture();
+    const earlier = randomUUID();
+    const briefing = randomUUID();
+    const later = randomUUID();
+    const alias = randomUUID();
+    const derived = randomUUID();
+    expect(store.addReport(sessionId, "device-a", "Earlier", earlier)).toBe(false);
+    expect(
+      store.addReport(sessionId, "device-a", "Briefing", briefing, {
+        independent: true,
+        requestId: derived,
+      }),
+    ).toBe(false);
+    expect(store.addReport(sessionId, "device-a", "Later", later)).toBe(false);
+    const beforeMerge = store.transferQueuedReports(sessionId)[2]!;
+    expect(store.addReport(sessionId, "device-a", "Alias", alias)).toBe(true);
+    const batches = store.transferQueuedReports(sessionId);
+    expect(batches.map(({ text, independent }) => [text, independent === true])).toEqual([
+      ["Earlier", false],
+      ["Briefing", true],
+      ["Later\n\nAlias", false],
+    ]);
+    expect(store.checkTransferredReport(sessionId, later, later, true, beforeMerge)).toBe(
+      "unknown",
+    );
+    const merged = batches[2]!;
+    expect(store.checkTransferredReport(sessionId, later, later, false, merged)).toBe(
+      "withdrawable",
+    );
+    expect(store.checkTransferredReport(sessionId, later, later, true, merged)).toBe("clear");
+    expect(store.checkTransferredReport(sessionId, later, later, false, merged)).toBe("clear");
+    expect(store.transferQueuedReports(sessionId)).toEqual(batches.slice(0, 2));
+  });
+
   it("continues after a previously unknown report is proved delivered without sending it again", async () => {
     const { directory, sessionId, store } = await fixture();
     const first = queued({ kind: "report" });
@@ -2018,24 +2326,30 @@ describe("Claude scheduler pause recovery", () => {
     },
   );
 
-  it("reconciles an unknown item without lifting a deliberate user pause", async () => {
-    const { sessionId, store } = await fixture();
-    const work = queued();
-    store.update(sessionId, (state) => state.work.push(work));
-    dispatch(store, sessionId);
-    store.pause(sessionId, "user-paused");
-    expect(store.recoverScheduleDispatch(sessionId, identity(work))).toBe("unknown");
-    expect(scheduleRequiresReconcile(store.read(sessionId))).toBe(true);
+  it.each([false, true])(
+    "keeps the pause after retiring an unknown item with the applicable guard (queued: %s)",
+    async (hasPending) => {
+      const { sessionId, store } = await fixture();
+      const work = queued();
+      const pending = hasPending ? [queued()] : [];
+      store.update(sessionId, (state) => state.work.push(work, ...pending));
+      dispatch(store, sessionId);
+      store.pause(sessionId, "user-paused");
+      expect(store.recoverScheduleDispatch(sessionId, identity(work))).toBe("unknown");
+      expect(scheduleRequiresReconcile(store.read(sessionId))).toBe(true);
 
-    store.retireScheduleDispatchAfterReconcile(sessionId);
-    const reconciled = store.read(sessionId);
-    expect(reconciled).toMatchObject({
-      paused: true,
-      reason: "user-paused",
-      work: [{ id: work.id, status: "cancelled" }],
-    });
-    expect(scheduleRequiresReconcile(reconciled)).toBe(false);
-  });
+      store.retireScheduleDispatchAfterReconcile(sessionId);
+      const reconciled = store.read(sessionId);
+      expect(reconciled).toMatchObject({
+        paused: true,
+        reason: hasPending ? "user-paused" : "scheduled-input-unconfirmed",
+        queueResumeRequired: true,
+        work: [{ id: work.id, status: "cancelled" }, ...pending],
+      });
+      expect(scheduleRequiresReconcile(reconciled)).toBe(false);
+      expect(store.next(sessionId)).toBeNull();
+    },
+  );
 
   it("automatically retires a scheduler item after the original receipt is resolved as orphaned", async () => {
     const { directory, sessionId, store } = await fixture();

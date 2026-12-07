@@ -1,7 +1,24 @@
 // @vitest-environment node
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
-import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
+import { macBootIdentity } from "../../../packages/backend/src/mac-boot-identity";
+import {
+  MacOwnedProcessTree,
+  macOwnedExitConfirmed,
+} from "../../../packages/backend/src/mac-owned-process-tree";
+
+it.skipIf(process.platform !== "darwin")(
+  "reads the stable macOS machine and boot identities",
+  () => {
+    const identity = macBootIdentity();
+    expect(identity).toEqual({
+      machine: expect.stringMatching(/^[a-f0-9]{64}$/),
+      boot: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(macBootIdentity()).toEqual(identity);
+  },
+);
 
 const started: ChildProcess[] = [];
 afterEach(() => {
@@ -60,6 +77,17 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     expect(root.signalCode).toBe("SIGKILL");
   });
 
+  it("does not prove the tree exited when the root is gone before a complete freeze", async () => {
+    const root = shell("exec /bin/sleep 30");
+    const tree = MacOwnedProcessTree.attach(root);
+    const closed = once(root, "close");
+    root.kill("SIGKILL");
+    await closed;
+    await expect(tree.terminate(root)).rejects.toThrow("owned root exited before frozen capture");
+    expect(tree.exitEvidence()).toBeUndefined();
+    expect(macOwnedExitConfirmed(undefined)).toBe(false);
+  });
+
   it("ends the children still running, next to one that has exited", async () => {
     const root = shell("/bin/sleep 0.2 & /bin/sleep 31 & exec /bin/sleep 30");
     const tree = MacOwnedProcessTree.attach(root);
@@ -75,5 +103,8 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     await tree.terminate(root);
     expect(root.signalCode).toBe("SIGKILL");
     await until(() => !running(live[0]!.pid));
+    const evidence = tree.exitEvidence();
+    expect(evidence?.map(([pid]) => pid)).toContain(live[0]!.pid);
+    expect(macOwnedExitConfirmed(JSON.parse(JSON.stringify(evidence)))).toBe(true);
   });
 });

@@ -66,6 +66,8 @@ class ReleasedWorkerServer extends EventEmitter {
     super();
   }
 
+  resumeProfile: unknown = null;
+
   async request(method: string, params: NativeRequest["params"], dispatch?: () => void) {
     dispatch?.();
     this.calls.push({ method, params });
@@ -91,6 +93,8 @@ class ReleasedWorkerServer extends EventEmitter {
           reasoningEffort: null,
           ...(params.sandbox === "workspace-write"
             ? {
+                runtimeWorkspaceRoots: [this.workspace],
+                activePermissionProfile: this.resumeProfile,
                 approvalPolicy: "on-request",
                 approvalsReviewer: params.approvalsReviewer,
                 sandbox: {
@@ -428,9 +432,10 @@ async function fixture(
     params: Record<string, unknown>,
     target?: "claude-code",
     restrictCodexNativePolicy?: true,
+    workspaceResume?: Record<string, unknown>,
   ) =>
     backend.rpc(RUNTIME_METHODS.sessionRequest, {
-      host: { request: params, target, restrictCodexNativePolicy },
+      host: { request: params, target, restrictCodexNativePolicy, workspaceResume },
     });
   if (assign)
     await request(
@@ -448,6 +453,29 @@ async function fixture(
     writer,
     allowWriter,
     releaseWriter,
+    failResumePolicy: () => {
+      const implementation = writer.getMockImplementation();
+      writer.mockImplementationOnce(async (...args) => {
+        const session = await implementation!(...args);
+        lastWriter!.resumeProfile = { id: "different-profile" };
+        return session;
+      });
+    },
+    commandFailure: (output: string) => {
+      lastWriter!.emit("notification", {
+        method: "item/completed",
+        params: {
+          threadId: nativeId,
+          turnId: "dispatched-turn",
+          item: {
+            id: randomUUID(),
+            type: "commandExecution",
+            status: "failed",
+            aggregatedOutput: output,
+          },
+        },
+      });
+    },
     completeWorkerTurn: (reply: string) => {
       if (!lastWriter) throw new Error("fake app-server has not started");
       lastWriter.complete(reply);
@@ -638,6 +666,272 @@ it("adopts the verified native Codex thread only when an owner confirms its work
       config: expect.objectContaining({ "mcp_servers.agentkib_workers.url": expect.any(String) }),
     }),
   });
+});
+
+function autoWorkspacePolicy(cwd: string) {
+  const special = (kind: string, access: string) => ({
+    path: { type: "special", value: { kind } },
+    access,
+  });
+  const entries = [
+    special("root", "read"),
+    { path: { type: "path", path: cwd }, access: "write" },
+    special("slash_tmp", "write"),
+    special("tmpdir", "write"),
+    ...[".git", ".agents", ".codex", ".aws"].map((name) => ({
+      path: { type: "path", path: join(cwd, name) },
+      access: "read",
+      missing_path_behavior: "skip",
+    })),
+  ];
+  return {
+    cwd,
+    model: "fixture-model",
+    approval_policy: "on-request",
+    approvals_reviewer: "user",
+    sandbox_policy: {
+      type: "workspace-write",
+      network_access: false,
+      exclude_tmpdir_env_var: false,
+      exclude_slash_tmp: false,
+    },
+    permission_profile: {
+      type: "managed",
+      network: "restricted",
+      file_system: { type: "restricted", entries },
+    },
+    file_system_sandbox_policy: { kind: "restricted", entries },
+  };
+}
+const workspaceResumeIntent = "a".repeat(64);
+
+async function previewWorkspaceResume(f: Awaited<ReturnType<typeof fixture>>) {
+  return (await f.request(
+    {
+      operation: "codex-workspace-resume-preview",
+      sessionId: f.workerId,
+      deviceId,
+      intent: workspaceResumeIntent,
+    },
+    "claude-code",
+  )) as { ticket: string };
+}
+
+const narrowedNativePolicy = {
+  type: "workspaceWrite",
+  networkAccess: false,
+  excludeTmpdirEnvVar: true,
+  excludeSlashTmp: true,
+};
+
+it.each(["lead-designate", "lead-assign-workers"])(
+  "confirms workspace-only Codex takeover at %s without starting a turn",
+  async (operation) => {
+    const f = await fixture("released", false, { assign: false });
+    f.append({ type: "turn_context", payload: autoWorkspacePolicy(f.workspace) });
+    const request = {
+      operation,
+      deviceId,
+      sessionId: operation === "lead-designate" ? f.workerId : leadId,
+      ...(operation === "lead-assign-workers" && { workers: [f.workerId] }),
+    };
+    await expect(f.request(request, "claude-code")).rejects.toMatchObject({
+      data: { reason: "native-policy-sandbox-tmpdir-mismatch" },
+    });
+    const { ticket } = await previewWorkspaceResume(f);
+    expect(f.writer).not.toHaveBeenCalled();
+    expect(readManagedRecord(f.data, f.workerId)).toBeNull();
+
+    await expect(
+      f.request(request, "claude-code", undefined, {
+        intent: workspaceResumeIntent,
+        tickets: { [f.workerId]: ticket },
+      }),
+    ).resolves.toMatchObject({ capable: true });
+    expect(f.nativeCalls.filter(({ method }) => method === "thread/resume")).toEqual([
+      {
+        method: "thread/resume",
+        params: expect.objectContaining({
+          threadId: f.nativeId,
+          cwd: f.workspace,
+          deferGoalContinuation: true,
+          approvalsReviewer: "user",
+          approvalPolicy: "on-request",
+          sandboxPolicy: { ...narrowedNativePolicy, writableRoots: [f.workspace] },
+        }),
+      },
+    ]);
+    expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([]);
+    if (operation === "lead-assign-workers") {
+      await expect(
+        f.call("worker_send", { ...worker, text: "One assigned task" }),
+      ).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([
+        {
+          method: "turn/start",
+          params: expect.objectContaining({
+            threadId: f.nativeId,
+            sandboxPolicy: { ...narrowedNativePolicy, writableRoots: [f.workspace] },
+          }),
+        },
+      ]);
+    }
+  },
+);
+
+it.each(["unchanged", "rollout", "writer", "draft", "native-policy"] as const)(
+  "keeps confirmation and native send coupled when the source is %s",
+  async (change) => {
+    const f = await fixture("released", false, { assign: false });
+    f.append({ type: "turn_context", payload: autoWorkspacePolicy(f.workspace) });
+    const live = (await f.request({
+      operation: "live",
+      sessionId: f.workerId,
+      experimentalEnabled: true,
+    })) as Record<string, unknown>;
+    const requestId = randomUUID();
+    const request = {
+      operation: "send",
+      sessionId: f.workerId,
+      deviceId: "desktop-local",
+      requestId,
+      expectedRevision: live.revision,
+      runtimeBootId: live.runtimeBootId,
+      experimentalEnabled: true,
+      text: "one synthetic message",
+    };
+    const { ticket } = await previewWorkspaceResume(f);
+    const consent = {
+      requestId,
+      intent: change === "draft" ? "b".repeat(64) : workspaceResumeIntent,
+      tickets: { [f.workerId]: ticket },
+    };
+    expect(f.writer).not.toHaveBeenCalled();
+    if (change === "rollout")
+      f.append({ type: "turn_context", payload: autoWorkspacePolicy(f.workspace) });
+    if (change === "unchanged") {
+      await expect(
+        f.request({ ...request, deviceId: "paired-device" }, undefined, undefined, consent),
+      ).rejects.toThrow();
+      expect(f.writer).not.toHaveBeenCalled();
+    }
+    const release = change === "writer" ? acquirePortableFileLease(f.writerLock) : undefined;
+    try {
+      if (change === "native-policy") f.failResumePolicy();
+      const result = await f.request(request, undefined, undefined, consent);
+      if (change === "unchanged") {
+        expect(result).toMatchObject({ accepted: true, requestId });
+        expect(await f.request(request, undefined, undefined, consent)).toEqual(result);
+        expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([
+          {
+            method: "turn/start",
+            params: expect.objectContaining({
+              threadId: f.nativeId,
+              approvalPolicy: "on-request",
+              approvalsReviewer: "user",
+              sandboxPolicy: { ...narrowedNativePolicy, writableRoots: [f.workspace] },
+            }),
+          },
+        ]);
+        f.commandFailure("touch: /not-the-temp-directory/test: Permission denied");
+        const read = () =>
+          f.request({ operation: "live", sessionId: f.workerId, experimentalEnabled: true });
+        expect(await read()).not.toHaveProperty("workspaceResumeRestriction");
+        f.commandFailure("touch: /tmp/m383-fixture: Operation not permitted");
+        expect(await read()).toMatchObject({ workspaceResumeRestriction: "temporary-directory" });
+      } else {
+        expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (change !== "native-policy") expect(f.writer).not.toHaveBeenCalled();
+        expect(f.nativeCalls.some(({ method }) => method === "turn/start")).toBe(false);
+        expect(readManagedRecord(f.data, f.workerId)).toBeNull();
+      }
+    } finally {
+      release?.();
+    }
+  },
+);
+
+it("does not narrow an old Auto policy after the native writer changed its settings", async () => {
+  const f = await fixture("released", false, { assign: false });
+  const policy = autoWorkspacePolicy(f.workspace);
+  f.append({ type: "turn_context", payload: policy });
+  f.append({
+    type: "event_msg",
+    payload: {
+      type: "thread_settings_applied",
+      thread_id: f.nativeId,
+      thread_settings: {
+        cwd: f.workspace,
+        runtime_workspace_roots: [f.workspace],
+        approval_policy: "on-request",
+        approvals_reviewer: "auto_review",
+        permission_profile: policy.permission_profile,
+      },
+    },
+  });
+  await expect(previewWorkspaceResume(f)).rejects.toThrow();
+  expect(f.writer).not.toHaveBeenCalled();
+});
+
+it("requires new consent when the next owner restored the ambient temporary roots", async () => {
+  const f = await fixture("released", false, { assign: false });
+  const auto = autoWorkspacePolicy(f.workspace);
+  const entries = auto.permission_profile.file_system.entries.filter(
+    ({ path }) => !("value" in path) || !["slash_tmp", "tmpdir"].includes(path.value.kind),
+  );
+  f.append({
+    type: "turn_context",
+    payload: {
+      ...auto,
+      sandbox_policy: {
+        ...auto.sandbox_policy,
+        exclude_tmpdir_env_var: true,
+        exclude_slash_tmp: true,
+      },
+      permission_profile: {
+        ...auto.permission_profile,
+        file_system: { type: "restricted", entries },
+      },
+      file_system_sandbox_policy: { kind: "restricted", entries },
+    },
+  });
+  f.append({
+    type: "event_msg",
+    payload: {
+      type: "thread_settings_applied",
+      thread_id: f.nativeId,
+      thread_settings: {
+        cwd: f.workspace,
+        runtime_workspace_roots: [f.workspace],
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: auto.permission_profile,
+      },
+    },
+  });
+  await expect(
+    f.request(
+      {
+        operation: "lead-designate",
+        sessionId: f.workerId,
+        deviceId,
+      },
+      "claude-code",
+    ),
+  ).rejects.toMatchObject({ data: { reason: "native-policy-sandbox-tmpdir-mismatch" } });
+  await expect(previewWorkspaceResume(f)).resolves.toMatchObject({ ticket: expect.any(String) });
+  expect(f.writer).not.toHaveBeenCalled();
+});
+
+it("does not offer workspace-only resume for a custom protection rule", async () => {
+  const f = await fixture("released", false, { assign: false });
+  const policy = autoWorkspacePolicy(f.workspace);
+  policy.permission_profile.file_system.entries.pop();
+  f.append({ type: "turn_context", payload: policy });
+  await expect(previewWorkspaceResume(f)).rejects.toThrow();
+  expect(f.writer).not.toHaveBeenCalled();
 });
 
 it("does not turn a released record or a failed native resume into managed lead eligibility", async () => {
@@ -1440,6 +1734,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
         expect.stringContaining("ChatGPT ran other turns while it waited"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       );
     },
     { timeout: 4_000 },
@@ -1464,6 +1763,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
       ),
       expect.any(Function),
       expect.any(String),
+      {
+        count: 1,
+        since: expect.any(Number),
+        sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+      },
     );
   });
   expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toHaveLength(1);
@@ -1498,6 +1802,11 @@ it("reports native policy refusal at delivery without starting a writer", async 
         expect.stringContaining("native-policy-approval-policy-mismatch"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       ),
     { timeout: 4_000 },
   );

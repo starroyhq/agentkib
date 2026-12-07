@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import type {
   LocalCostProvider,
   LocalCostSnapshot,
@@ -380,15 +379,6 @@ export async function costScope(
   const timezone = Intl.DateTimeFormat(undefined, {
     timeZone: environment.TZ || undefined,
   }).resolvedOptions().timeZone;
-  const config = environment.CODEXBAR_CONFIG;
-  let content = "";
-  if (config) {
-    try {
-      content = await readFile(config, "utf8");
-    } catch {
-      content = "unavailable";
-    }
-  }
   const roots = Object.fromEntries(
     [
       "HOME",
@@ -398,7 +388,6 @@ export async function costScope(
       "XDG_CONFIG_HOME",
       "APPDATA",
       "LOCALAPPDATA",
-      "CODEXBAR_CONFIG",
     ].map((key) => [key, environment[key] ?? ""]),
   );
   roots.claude_config_dir = claudeConfigDirVariable(environment) ?? "";
@@ -408,11 +397,10 @@ export async function costScope(
       .update(
         JSON.stringify({
           roots,
-          content,
           timezone,
           period: "rolling:30",
           source: "native-local",
-          revision: 1,
+          revision: 2,
         }),
       )
       .digest("hex"),

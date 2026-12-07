@@ -119,8 +119,7 @@ export function recordClaudeControlPreflightRefusal(
   ].some((name) => name === operation);
   if (
     !hostMutation &&
-    !["steer", "stop", "approve", "answer"].some((name) => name === operation) &&
-    (operation !== "send" || runtimeBootId !== bootId)
+    !["send", "steer", "stop", "approve", "answer"].some((name) => name === operation)
   )
     return;
   if (
@@ -148,10 +147,10 @@ export function recordClaudeControlPreflightRefusal(
     sessionId: id,
     runtimeBootId,
     error:
-      operation === "send"
-        ? sendPreflightRefusal(reason)
-        : runtimeBootId !== bootId
-          ? "stale-runtime-boot"
+      runtimeBootId !== bootId && reason !== "runtime-restarted"
+        ? "stale-runtime-boot"
+        : operation === "send"
+          ? sendPreflightRefusal(reason)
           : (parseRemoteErrorCode(reason) ??
             ([
               "session-runner-unavailable",

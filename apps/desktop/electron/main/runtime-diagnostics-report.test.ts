@@ -96,6 +96,34 @@ describe("local runtime diagnostics report", () => {
     expect(result.trace.ignoredLines).toBe(1);
   });
 
+  it("exports the latest Devin usage failures with only fixed stages and verified versions", async () => {
+    const [current] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const probe = row("devin-usage-probe", {
+      stage: "no-quota-data",
+      cliVersion: "3000.16.11",
+    });
+    const rows = Array.from({ length: 51 }, (_, index) => ({ ...probe, at: AT + index }));
+    await writeFile(
+      current!,
+      ndjson(
+        ...rows,
+        { ...probe, at: AT + 51, account: "private-account", panel: "private-panel" },
+        { ...probe, at: AT + 52, cliVersion: "private-account" },
+        { ...probe, at: AT + 53, stage: "private-panel" },
+      ),
+    );
+    const result = await readRuntimeDiagnostics(directory);
+    expect(result.trace.counts["devin-usage-probe"]).toBe(53);
+    expect(result.recentDevinUsageProbes).toHaveLength(50);
+    expect(result.recentDevinUsageProbes.slice(0, 2)).toEqual([
+      row("devin-usage-probe", { at: AT + 52, stage: "no-quota-data" }),
+      { ...probe, at: AT + 51 },
+    ]);
+    expect(result.recentDevinUsageProbes.at(-1)?.at).toBe(AT + 3);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   it("counts push outcomes without passing through relay error text", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });
@@ -491,6 +519,42 @@ describe("local runtime diagnostics report", () => {
     expect(report.recentDelegationPauses.at(-1)?.at).toBe(AT + 3);
     expect(JSON.stringify(report)).not.toContain(secret);
     expect(JSON.stringify(report)).not.toContain(privateId);
+  });
+
+  it("exports a bounded control timeline with only the short fingerprint and allowlisted metadata", async () => {
+    const [current, previous] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const requestFingerprint = "7da27114edc50cde";
+    const receipt = { stage: "receipt", requestFingerprint, state: "missing" };
+    const privateId = "12345678-90ab-4cde-8f01-234567890abc";
+    await writeFile(
+      current!,
+      ndjson(
+        ...Array.from({ length: 52 }, (_, index) =>
+          row("control-delivery", { ...receipt, at: AT + index, requestId: privateId }),
+        ),
+        row("control-delivery", { ...receipt, requestFingerprint: privateId }),
+      ),
+    );
+    const result = row("control-delivery", {
+      ...receipt,
+      at: AT + 60,
+      state: "not-dispatched",
+      transport: "relay",
+    });
+    await writeFile(
+      previous!,
+      ndjson({ ...result, leaseId: privateId, remoteAddress: "192.0.2.1" }),
+    );
+
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["control-delivery"]).toBe(53);
+    expect(report.trace.ignoredLines).toBe(1);
+    expect(report.recentControlDelivery).toHaveLength(50);
+    expect(report.recentControlDelivery[0]).toEqual(result);
+    expect(report.recentControlDelivery.at(-1)?.at).toBe(AT + 3);
+    expect(JSON.stringify(report)).not.toContain(privateId);
+    expect(JSON.stringify(report)).not.toContain("192.0.2.1");
   });
 
   it("bounds the reported groups and counts the requests omitted from their breakdown", async () => {

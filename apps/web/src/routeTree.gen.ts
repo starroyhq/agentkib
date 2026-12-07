@@ -17,6 +17,7 @@ import { Route as SessionPairRouteImport } from './routes/_session.pair'
 import { Route as SessionSessionsRouteImport } from './routes/_session.sessions'
 import { Route as SessionSessionsIndexRouteImport } from './routes/_session.sessions.index'
 import { Route as SessionSessionsSessionIdRouteImport } from './routes/_session.sessions.$sessionId'
+import { Route as SessionSessionsNewRouteImport } from './routes/_session.sessions.new'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -58,6 +59,11 @@ const SessionSessionsSessionIdRoute =
     path: '/$sessionId',
     getParentRoute: () => SessionSessionsRoute,
   } as any)
+const SessionSessionsNewRoute = SessionSessionsNewRouteImport.update({
+  id: '/new',
+  path: '/new',
+  getParentRoute: () => SessionSessionsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -66,6 +72,7 @@ export interface FileRoutesByFullPath {
   '/pair': typeof SessionPairRoute
   '/sessions': typeof SessionSessionsRouteWithChildren
   '/sessions/$sessionId': typeof SessionSessionsSessionIdRoute
+  '/sessions/new': typeof SessionSessionsNewRoute
   '/sessions/': typeof SessionSessionsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -74,6 +81,7 @@ export interface FileRoutesByTo {
   '/connect': typeof ConnectRoute
   '/pair': typeof SessionPairRoute
   '/sessions/$sessionId': typeof SessionSessionsSessionIdRoute
+  '/sessions/new': typeof SessionSessionsNewRoute
   '/sessions': typeof SessionSessionsIndexRoute
 }
 export interface FileRoutesById {
@@ -85,6 +93,7 @@ export interface FileRoutesById {
   '/_session/pair': typeof SessionPairRoute
   '/_session/sessions': typeof SessionSessionsRouteWithChildren
   '/_session/sessions/$sessionId': typeof SessionSessionsSessionIdRoute
+  '/_session/sessions/new': typeof SessionSessionsNewRoute
   '/_session/sessions/': typeof SessionSessionsIndexRoute
 }
 export interface FileRouteTypes {
@@ -96,6 +105,7 @@ export interface FileRouteTypes {
     | '/pair'
     | '/sessions'
     | '/sessions/$sessionId'
+    | '/sessions/new'
     | '/sessions/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -104,6 +114,7 @@ export interface FileRouteTypes {
     | '/connect'
     | '/pair'
     | '/sessions/$sessionId'
+    | '/sessions/new'
     | '/sessions'
   id:
     | '__root__'
@@ -114,6 +125,7 @@ export interface FileRouteTypes {
     | '/_session/pair'
     | '/_session/sessions'
     | '/_session/sessions/$sessionId'
+    | '/_session/sessions/new'
     | '/_session/sessions/'
   fileRoutesById: FileRoutesById
 }
@@ -182,16 +194,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SessionSessionsSessionIdRouteImport
       parentRoute: typeof SessionSessionsRoute
     }
+    '/_session/sessions/new': {
+      id: '/_session/sessions/new'
+      path: '/new'
+      fullPath: '/sessions/new'
+      preLoaderRoute: typeof SessionSessionsNewRouteImport
+      parentRoute: typeof SessionSessionsRoute
+    }
   }
 }
 
 interface SessionSessionsRouteChildren {
   SessionSessionsSessionIdRoute: typeof SessionSessionsSessionIdRoute
+  SessionSessionsNewRoute: typeof SessionSessionsNewRoute
   SessionSessionsIndexRoute: typeof SessionSessionsIndexRoute
 }
 
 const SessionSessionsRouteChildren: SessionSessionsRouteChildren = {
   SessionSessionsSessionIdRoute: SessionSessionsSessionIdRoute,
+  SessionSessionsNewRoute: SessionSessionsNewRoute,
   SessionSessionsIndexRoute: SessionSessionsIndexRoute,
 }
 

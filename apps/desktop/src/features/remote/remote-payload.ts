@@ -271,6 +271,7 @@ const eventRow = z.object({
     .transform((value) => (value === "commentary" || value === "final_answer" ? value : undefined)),
   turn_meta: turnMeta,
   cli_output: z.literal(true).optional().catch(undefined),
+  claude_update_summary: z.literal(true).optional().catch(undefined),
   tool_name: optionalLabel,
   tool_status: optionalLabel,
   duration_ms: z.number().nonnegative().nullish(),

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { UploadedAttachment, WebClient } from "@agentkib/web-client";
 
 type ComposerAttachment = {
@@ -8,8 +8,62 @@ type ComposerAttachment = {
   percent: number;
   result?: UploadedAttachment;
   failed?: boolean;
+  fromFork?: boolean;
+  keptAfterFork?: boolean;
+  pendingUpload?: boolean;
   previewUrl?: string;
 };
+
+type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
+
+export function createComposerAttachmentDrafts({ forkOnly = false } = {}) {
+  const drafts = new Map<string, RetainedAttachment[]>();
+  let revision = 0;
+  return {
+    stageForFork(key: string, files: File[]) {
+      drafts.set(
+        key,
+        files.map((file) => ({
+          key: crypto.randomUUID(),
+          name: file.name,
+          file,
+          percent: 0,
+          fromFork: true,
+          pendingUpload: true,
+        })),
+      );
+    },
+    take(key: string) {
+      const openedAt = revision;
+      const items = drafts.get(key) ?? [];
+      drafts.delete(key);
+      return {
+        items,
+        save(items: RetainedAttachment[]) {
+          if (openedAt !== revision) return;
+          const retained = forkOnly
+            ? items.filter((item) => item.fromFork || item.keptAfterFork)
+            : items;
+          if (retained.length) drafts.set(key, retained);
+        },
+      };
+    },
+    clear() {
+      revision++;
+      drafts.clear();
+    },
+  };
+}
+
+function attachmentPreview(file: File | undefined) {
+  // Preview only local raster files. Documents and SVG remain ordinary attachments.
+  if (
+    file &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) &&
+    typeof URL.createObjectURL === "function"
+  )
+    return URL.createObjectURL(file);
+}
 
 export function useComposerAttachments({
   client,
@@ -19,6 +73,8 @@ export function useComposerAttachments({
   canUpload,
   onError,
   copy,
+  retainedDrafts,
+  retainedKey,
 }: {
   client: Pick<WebClient, "uploadAttachment" | "request">;
   sessionId: string;
@@ -27,8 +83,18 @@ export function useComposerAttachments({
   canUpload: boolean;
   onError: (value: string) => void;
   copy: { limit: string; error: string };
+  retainedDrafts?: ReturnType<typeof createComposerAttachmentDrafts>;
+  retainedKey?: string;
 }) {
-  const [uploads, setUploads] = useState<ComposerAttachment[]>([]);
+  const [uploads, publishUploads] = useState<ComposerAttachment[]>([]);
+  const draftItems = useRef(uploads);
+  const setUploads = useCallback(
+    (next: ComposerAttachment[] | ((current: ComposerAttachment[]) => ComposerAttachment[])) => {
+      draftItems.current = typeof next === "function" ? next(draftItems.current) : next;
+      publishUploads(draftItems.current);
+    },
+    [],
+  );
   const [previewKey, setPreviewKey] = useState<string>();
   const previewUrls = useRef(new Map<string, string>());
   const active = useRef(new Map<string, AbortController>());
@@ -48,13 +114,61 @@ export function useComposerAttachments({
     releaseFiles();
     setUploads([]);
     setPreviewKey(undefined);
-  }, [releaseFiles]);
+  }, [releaseFiles, setUploads]);
+
+  const retainedPreview = useEffectEvent((item: RetainedAttachment) =>
+    granted && !item.failed ? attachmentPreview(item.file) : undefined,
+  );
+  useLayoutEffect(() => {
+    const retained = retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
+    const items = (retained?.items ?? []).map((item) => {
+      const previewUrl = retainedPreview(item);
+      if (previewUrl) previewUrls.current.set(item.key, previewUrl);
+      return { ...item, previewUrl };
+    });
+    count.current = items.length;
+    setUploads(items);
+    setPreviewKey(undefined);
+    return () => {
+      // Keep the original file even when navigation interrupts its upload.
+      // The next visit can retry it without borrowing the new session's grant.
+      retained?.save(
+        draftItems.current.map(({ previewUrl: _preview, ...item }) => ({
+          ...item,
+          failed: !item.result && !item.pendingUpload,
+        })),
+      );
+      releaseFiles();
+    };
+  }, [sessionId, authority, retainedDrafts, retainedKey, releaseFiles, setUploads]);
 
   useLayoutEffect(() => {
-    setUploads([]);
+    if (!draftItems.current.length) return;
+    if (granted) {
+      setUploads((items) =>
+        items.map((item) => {
+          if (item.previewUrl) return item;
+          const previewUrl = retainedPreview(item);
+          if (!previewUrl) return item;
+          previewUrls.current.set(item.key, previewUrl);
+          return { ...item, previewUrl };
+        }),
+      );
+      return;
+    }
+    // A grant change ends uploads and previews without losing the original draft bytes.
+    const interrupted = new Set(active.current.keys());
+    releaseFiles();
+    count.current = draftItems.current.length;
     setPreviewKey(undefined);
-    return releaseFiles;
-  }, [sessionId, authority, granted, releaseFiles]);
+    setUploads((items) =>
+      items.map((item) => ({
+        ...item,
+        previewUrl: undefined,
+        failed: item.failed || (interrupted.has(item.key) && !item.result),
+      })),
+    );
+  }, [granted, releaseFiles, setUploads]);
 
   const releasePreview = useCallback((key: string) => {
     const url = previewUrls.current.get(key);
@@ -82,7 +196,7 @@ export function useComposerAttachments({
         return removed > 0 ? next : items;
       });
     },
-    [releasePreview],
+    [releasePreview, setUploads],
   );
 
   function unavailablePreview(key: string) {
@@ -127,15 +241,20 @@ export function useComposerAttachments({
 
   function upload(key: string, file: File, replace = false) {
     const abort = new AbortController();
-    // Preview only local raster files. Documents and SVG remain ordinary attachments.
-    const previewUrl =
-      ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) &&
-      typeof URL.createObjectURL === "function"
-        ? URL.createObjectURL(file)
-        : undefined;
+    const previewUrl = attachmentPreview(file);
     if (previewUrl) previewUrls.current.set(key, previewUrl);
     active.current.set(key, abort);
-    const upload: ComposerAttachment = { key, name: file.name, file, percent: 0, previewUrl };
+    const previous = replace ? draftItems.current.find((item) => item.key === key) : undefined;
+    const upload: ComposerAttachment = {
+      key,
+      name: file.name,
+      file,
+      percent: 0,
+      fromFork: previous?.fromFork,
+      keptAfterFork: previous?.keptAfterFork,
+      pendingUpload: previous?.pendingUpload,
+      previewUrl,
+    };
     setUploads((items) =>
       replace ? items.map((item) => (item.key === key ? upload : item)) : [...items, upload],
     );
@@ -154,7 +273,9 @@ export function useComposerAttachments({
       .then((result) => {
         if (!abort.signal.aborted)
           setUploads((items) =>
-            items.map((item) => (item.key === key ? { ...item, percent: 100, result } : item)),
+            items.map((item) =>
+              item.key === key ? { ...item, percent: 100, result, pendingUpload: false } : item,
+            ),
           );
       })
       .catch(() => {
@@ -162,13 +283,49 @@ export function useComposerAttachments({
         releasePreview(key);
         setUploads((items) =>
           items.map((item) =>
-            item.key === key ? { ...item, failed: true, previewUrl: undefined } : item,
+            item.key === key
+              ? { ...item, failed: true, pendingUpload: false, previewUrl: undefined }
+              : item,
           ),
         );
       })
       .finally(() => {
         if (active.current.get(key) === abort) active.current.delete(key);
       });
+  }
+
+  const uploadForkFiles = useEffectEvent(() => {
+    for (const item of draftItems.current)
+      if (item.pendingUpload && item.file && !active.current.has(item.key))
+        upload(item.key, item.file, true);
+  });
+  useEffect(() => {
+    if (canUpload) uploadForkFiles();
+  }, [retainedKey, canUpload]);
+
+  function deleteUpload(result: UploadedAttachment) {
+    return client.request("attachments/delete", {
+      sessionId,
+      attachmentId: result.id,
+      version: result.version,
+    });
+  }
+
+  function moveToFork(key: string) {
+    const items = draftItems.current;
+    if (!items.length) return;
+    const files = items.flatMap(({ file }) => (file ? [file] : []));
+    if (!granted || !retainedDrafts || !retainedKey || files.length !== items.length) {
+      // Keep the attachments in this composer. When the source draft can be
+      // retained, it also keeps them on navigation.
+      setUploads(items.map((item) => ({ ...item, keptAfterFork: true })));
+      return;
+    }
+    // Uploaded IDs are tied to the source session. Stage the original bytes under the branch.
+    retainedDrafts.stageForFork(key, files);
+    clear();
+    // If cleanup fails, the host can prune the source upload and the branch keeps its local file.
+    for (const { result } of items) if (result) void deleteUpload(result).catch(() => {});
   }
 
   async function remove(item: ComposerAttachment) {
@@ -178,13 +335,9 @@ export function useComposerAttachments({
     releasePreview(item.key);
     count.current = Math.max(0, count.current - 1);
     setUploads((items) => items.filter((entry) => entry.key !== item.key));
-    if (item.result) {
+    if (item.result && granted) {
       try {
-        await client.request("attachments/delete", {
-          sessionId,
-          attachmentId: item.result.id,
-          version: item.result.version,
-        });
+        await deleteUpload(item.result);
       } catch {
         if (requestGeneration === generation.current) onError(copy.error);
       }
@@ -210,6 +363,7 @@ export function useComposerAttachments({
     keepUnavailable,
     clear,
     restoreSubmitted,
+    moveToFork,
     preview,
     setPreviewKey,
     unavailablePreview,

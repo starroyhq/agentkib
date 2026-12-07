@@ -3,6 +3,7 @@ import type { QueuePanelDescriptor } from "../session-queue";
 export const codexQueuePanel = {
   connection: "native-app",
   surface: "operations",
+  inlineExecutionMode: "codex-managed",
   serial: false,
   pendingWithoutStatus: true,
   legacyRead: "approved",

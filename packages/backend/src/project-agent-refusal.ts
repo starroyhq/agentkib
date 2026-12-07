@@ -54,7 +54,9 @@ export function projectAgentRpcRefusal(error: unknown, operation: string): RpcFa
   const wireReason =
     (refused instanceof ProjectAgentCommandRefusal ? refused.rpcReason : undefined) ?? reason;
   let detail: ProjectAgentRoleReason = wireReason;
-  if (
+  if (operation === "lead-worker-remove" && reason === codes.workerStateUnavailable) {
+    detail = codes.projectAgentFailed;
+  } else if (
     wireReason === codes.workerNotAssigned ||
     wireReason === codes.workerAssignmentChanged ||
     (operation === "lead-assign-workers" &&

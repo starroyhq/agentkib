@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -36,8 +36,17 @@ vi.mock("@/features/home/home-query", () => ({
   useHomeInstallations: () => ({ data: [] }),
 }));
 vi.mock("./new-session/NewSessionComposer", () => ({
-  NewSessionComposer: ({ onCreated }: { onCreated: (sessionId: string) => Promise<void> }) => (
-    <button onClick={() => void onCreated("created")}>Start session</button>
+  NewSessionComposer: ({
+    editorRef,
+    onCreated,
+  }: {
+    editorRef: Ref<HTMLTextAreaElement>;
+    onCreated: (sessionId: string) => Promise<void>;
+  }) => (
+    <>
+      <textarea aria-label="First message" ref={editorRef} />
+      <button onClick={() => void onCreated("created")}>Start session</button>
+    </>
   ),
 }));
 vi.mock("./new-session/use-add-workspace", () => ({ useAddWorkspace: () => vi.fn() }));
@@ -79,7 +88,6 @@ vi.mock("./useSessionHistory", () => ({
 vi.mock("./useSessionHistoryScroll", () => ({
   useSessionHistoryScroll: () => ({}),
 }));
-vi.mock("./SessionOverview", () => ({ SessionOverview: () => <p>Directory overview</p> }));
 vi.mock("./SessionHistoryContent", () => ({
   SessionHistoryContent: () => <p>Static history</p>,
 }));
@@ -251,13 +259,14 @@ describe("desktop creation selection handoff", () => {
       for (const changed of mocks.catalogListeners) changed();
     });
 
-  it("opens a new session only once the directory lists it, mounting its conversation once", async () => {
+  it("opens a new session from a cold visit only once the directory lists it", async () => {
+    useSessionViewStore.getState().setCreatingConversation(false);
     mocks.refresh.mockImplementation(async () => mocks.controlled);
     const router = renderHub();
     fireEvent.click(await screen.findByText("Start session"));
     await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
     // The sessions page drops a selection its directory cannot find, so nothing opens yet.
-    expect(useSessionViewStore.getState().creatingConversation).toBe(true);
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
     expect(router.state.location.search).toEqual({});
     expect(screen.getByText("Start session")).toBeVisible();
     listCreated();
@@ -266,6 +275,22 @@ describe("desktop creation selection handoff", () => {
     expect(screen.queryByText("Start session")).not.toBeInTheDocument();
     expect(mocks.subscribed).toHaveBeenCalledExactlyOnceWith("created");
     expect(mocks.unsubscribed).not.toHaveBeenCalled();
+  });
+
+  it("moves focus to the end of the existing draft on a repeated new-session shortcut", async () => {
+    useSessionViewStore.getState().setCreatingConversation(false);
+    const router = renderHub();
+    const input = (await screen.findByRole("textbox", {
+      name: "First message",
+    })) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Keep this draft" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "n", ctrlKey: true });
+    await waitFor(() => expect(input).toHaveFocus());
+    expect(input).toHaveValue("Keep this draft");
+    expect(input.selectionStart).toBe(input.value.length);
+    expect(router.state.location.search).toEqual({});
+    expect(screen.getByRole("textbox", { name: "First message" })).toBe(input);
   });
 
   it("does not open a new session over a conversation chosen meanwhile", async () => {

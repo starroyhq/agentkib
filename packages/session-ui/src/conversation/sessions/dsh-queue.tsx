@@ -1,11 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowUp,
   CornerDownRight,
   ListEnd,
   ListPlus,
   Paperclip,
+  Pause,
   Pencil,
+  Play,
+  RotateCw,
   Trash2,
 } from "lucide-react";
 import {
@@ -22,20 +33,30 @@ import {
 } from "@agentkib/web-client";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
+  canDeleteLockedQueue,
   canReadSessionQueue,
+  lockedClaudeQueue,
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   reorderableQueueItems,
   sessionQueuePanel,
   type SessionQueuePanelAgent,
 } from "../../agents/session-queue";
 import type { InteractionLocale } from "../../interaction-model";
+import { isSendEnter, useEnterSends } from "../../session-composer-input";
 import { resolveSessionProvider } from "../../session-provider";
 import { retryBusyRead } from "../../session-read-retry";
 import { useSessionPlatform } from "../../session-platform";
 import { sessionCopy, sessionCopyForSurface } from "./session-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
+import { composerLayoutCopy } from "./composer-layout-copy";
+import { latestSessionSchedule, showsPausedSessionQueue } from "./session-unavailable-slot";
+
+export const InlineQueueRecoveryContext = createContext<
+  ((sessionId: string | undefined) => void) | undefined
+>(undefined);
 
 type QueueControl = "update" | "delete" | "reorder" | "steer" | "pause" | "resume";
 type QueueAction = `queue-${QueueControl}`;
@@ -46,6 +67,7 @@ type SendQueueSession = {
   client: WebClient;
   capabilities?: SessionCapabilities;
   runSessionAction: (action: QueueAction | "queue-add", fields?: QueueFields) => Promise<unknown>;
+  blocksOutcome?: (action: QueueAction) => boolean;
   busy: boolean;
   online: boolean;
   controlReady: boolean;
@@ -57,19 +79,22 @@ type SendQueueSession = {
 export function SessionSendQueue({
   agent,
   session,
+  composerLocked = false,
 }: {
   agent: SessionQueuePanelAgent;
   session: SendQueueSession;
+  composerLocked?: boolean;
 }) {
   const {
     kind,
-    components: { Button, Input },
+    components: { Button, Textarea },
   } = useSessionPlatform();
   const {
     selected,
     client,
     capabilities,
     runSessionAction,
+    blocksOutcome,
     busy,
     online,
     controlReady,
@@ -83,24 +108,42 @@ export function SessionSendQueue({
   const panel = sessionQueuePanel(
     agent,
     resolveSessionProvider({ id: selected, agent }, capabilities),
+    live?.sessionId === selected ? live.executionMode : undefined,
   );
   const serial = panel?.serial === true;
-  const readable = canReadSessionQueue(panel, selected, capabilities, access);
+  const locked = composerLocked || (live?.sessionId === selected && lockedClaudeQueue(live));
+  const schedule = latestSessionSchedule(selected, live, capabilities);
+  // An automatic queue can drain at a turn boundary without a local action.
+  const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
+  const queueList =
+    capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
+  const readable =
+    canReadSessionQueue(panel, selected, capabilities, access) &&
+    (!panel?.automatic || queueList?.available === true);
   const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
   const [snapshot, setSnapshot] = useState<{
     authority: typeof authority;
+    readKey: string;
     queue?: SessionQueue;
     error?: string;
+    retryable?: boolean;
   }>();
   const [edit, setEdit] = useState<{ authority: typeof authority; id: string; text: string }>();
   const editing = edit?.authority === authority ? edit.id : undefined;
+  const composing = useRef(false);
+  const enterSaves = useEnterSends();
+  useEffect(() => {
+    composing.current = false;
+  }, [editing, authority]);
   const text = edit?.authority === authority ? edit.text : "";
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
+  const readKey = JSON.stringify([reload, automaticTurn, schedule?.revision]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
   const error = current?.error;
+  const fresh = current?.readKey === readKey;
   // The live state changes with every streamed chunk; the queue is read again only when the
   // host says it changed. DSH reports a queued message before the host has finished the
   // control that queued it, and the host turns reads away until then, so a settled control
@@ -114,19 +157,23 @@ export function SessionSendQueue({
   }, [client, selected, readable]);
   // The composer mounts one per session, so nothing carries over from another session.
   useEffect(() => {
-    if (!readable) return;
+    if (!readable || !online) return;
     const abort = new AbortController();
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
         if (abort.signal.aborted || (value.sessionId && value.sessionId !== selected)) return;
-        setSnapshot({ authority, queue: value });
+        setSnapshot({ authority, readKey, queue: value });
       },
       (reason) => {
         if (abort.signal.aborted) return;
         // Keep the last known items in view; the note says they may be out of date.
         setSnapshot((prior) => ({
           authority,
+          readKey,
           queue: prior?.authority === authority ? prior.queue : undefined,
+          retryable:
+            !(reason instanceof ApiError) ||
+            (reason.code !== "queue_too_large" && reason.status !== 401 && reason.status !== 403),
           error:
             reason instanceof ApiError && reason.code === "queue_too_large"
               ? copy.queueTooLarge
@@ -140,20 +187,43 @@ export function SessionSendQueue({
     selected,
     agent,
     readable,
-    reload,
+    online,
+    readKey,
     authority,
     copy.queueTooLarge,
     copy.unavailableQueue,
   ]);
+  const queuePaused = queue?.paused === true || queue?.requiresResume === true;
+  const queueActionAvailable = (action: QueueControl) =>
+    !!(
+      queueActionGranted(panel, action, access) &&
+      capabilities?.sessionId === selected &&
+      capabilities.features[`queue-${action}`]?.available
+    );
+  const hasRows = !!queue?.data.length;
+  const retryRead = online && !locked && current?.retryable === true;
+  const resumeQueue =
+    (queuePaused || showsPausedSessionQueue(schedule, live)) &&
+    !schedule?.requiresReconcile &&
+    !(schedule?.reason === "usage-limit" && live?.usageLimit?.continueAt != null) &&
+    queueActionAvailable("resume") &&
+    !!queue?.data.some((item) => item.status !== "dispatched");
+  const queueAction = resumeQueue ? "resume" : "pause";
+  const toggleQueue =
+    !locked &&
+    hasRows &&
+    !error &&
+    schedule?.reason !== "released" &&
+    live?.state?.lease.reason !== "takeover-unconfirmed" &&
+    (resumeQueue || (!queuePaused && queueActionAvailable("pause")));
+  const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
+  const inlineRecovery = (resumeQueue && toggleQueue) || (hasRows && retryRead);
+  useLayoutEffect(() => {
+    if (!inlineRecovery || !reportInlineRecovery) return;
+    reportInlineRecovery(selected);
+    return () => reportInlineRecovery(undefined);
+  }, [inlineRecovery, reportInlineRecovery, selected]);
   if (!panel) return null;
-  const paused =
-    (queue?.paused === true || queue?.requiresResume === true) &&
-    (queue.data.some((item) => item.status !== "dispatched") ||
-      (live?.schedule?.reason === "scheduled-input-unconfirmed" &&
-        !live.schedule.requiresReconcile)) &&
-    live?.schedule?.reason !== "released" &&
-    live?.state?.lease.reason !== "takeover-unconfirmed";
-  const pauseAction = paused ? "resume" : "pause";
   const reorderable = reorderableQueueItems(queue?.data, panel);
   const enabled = (action: QueueControl) =>
     !!(
@@ -161,12 +231,14 @@ export function SessionSendQueue({
       !busy &&
       !operation &&
       online &&
-      controlReady &&
+      (locked
+        ? action === "delete" && canDeleteLockedQueue(live, capabilities, access)
+        : controlReady) &&
       readable &&
+      fresh &&
       !error &&
-      queueActionGranted(panel, action, access) &&
-      capabilities?.sessionId === selected &&
-      capabilities.features[`queue-${action}`]?.available
+      !blocksOutcome?.(`queue-${action}`) &&
+      queueActionAvailable(action)
     );
   async function run(action: QueueControl, fields?: QueueFields) {
     if (!enabled(action)) return;
@@ -174,13 +246,20 @@ export function SessionSendQueue({
     try {
       if (await runSessionAction(`queue-${action}`, fields)) {
         setEdit(undefined);
-        if (serial || action === "reorder") setReload((n) => n + 1);
+        if (
+          serial ||
+          action === "pause" ||
+          action === "resume" ||
+          (action === "reorder" && !panel?.automatic)
+        )
+          setReload((n) => n + 1);
       }
     } finally {
       setOperation(false);
     }
   }
   if (!readable) {
+    if (locked || (panel.automatic && !queueList)) return null;
     return (
       <div className="mx-4">
         <Button type="button" size="sm" variant="ghost" disabled>
@@ -189,57 +268,55 @@ export function SessionSendQueue({
       </div>
     );
   }
-  if (!queue?.data.length && !paused && !error) return null;
+  if (!hasRows && !retryRead) return null;
+  const ActionIcon = retryRead ? RotateCw : resumeQueue ? Play : Pause;
+  const actionLabel = retryRead
+    ? composerLayoutCopy[locale].retry
+    : resumeQueue
+      ? agentCopy.resumeQueueAction
+      : agentCopy.pauseQueue;
+  const actionEnabled = retryRead ? fresh : enabled(queueAction);
   return (
     // Opaque: the conversation scrolls behind the composer area.
-    <div className="mx-4 -mb-6 rounded-t-2xl border border-b-0 bg-card px-3 pt-1 pb-6 text-sm">
-      {error && (
-        <p role="status" className="py-1 text-xs text-muted-foreground">
-          {error}
-        </p>
-      )}
-      {(paused || serial || !!queue?.data.length) && (
-        <div className="flex min-h-9 items-center justify-between gap-2">
-          <span className="min-w-0 text-xs text-muted-foreground">
-            {paused
-              ? agentCopy.queuePaused
-              : queue?.data.length === 0
-                ? copy.queueEmpty
-                : copy.queue}
-          </span>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={!queue || !enabled(pauseAction)}
-            onClick={() => queue && void run(pauseAction)}
-          >
-            {paused ? agentCopy.resumeQueue : agentCopy.pauseQueue}
-          </Button>
-        </div>
-      )}
-      <ul aria-label={copy.queue} className="empty:hidden">
+    <div
+      className={`grid grid-cols-[minmax(0,1fr)_auto] border bg-card px-3 pt-1 text-sm ${composerLocked ? "rounded-2xl pb-1" : "mx-4 -mb-6 rounded-t-2xl border-b-0 pb-6"}`}
+    >
+      <ul aria-label={copy.queue} className="col-start-1 row-start-1 min-w-0 empty:hidden">
         {queue?.data.map((item) => {
           const pending = queueItemPending(item, panel);
-          const editable = !serial || pending;
-          const removable = editable || item.status === "unknown";
+          const preview = queueItemPreview(item.text);
+          const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
+          const removable = panel.strictItemActions
+            ? (item.actions?.delete?.available ?? pending)
+            : editable ||
+              (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
           const editableText =
             editable && !item.hasAttachments && item.actions?.update?.available !== false;
           const canEdit = editableText && enabled("update");
           const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
           const canRemove =
-            removable && enabled("delete") && item.actions?.delete?.available !== false;
-          const canSteer = pending && enabled("steer") && item.actions?.steer?.available !== false;
+            (locked ? item.status === "pending" : removable) &&
+            enabled("delete") &&
+            item.actions?.delete?.available !== false;
+          const canSteer =
+            pending &&
+            enabled("steer") &&
+            (panel.strictItemActions
+              ? item.actions?.steer?.available === true
+              : item.actions?.steer?.available !== false);
           const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
           const canMoveUp = reorderIndex > 0 && enabled("reorder");
           return (
-            <li key={item.id} className="flex min-h-10 min-w-0 items-center gap-1">
+            <li
+              key={item.id}
+              className={`flex min-h-10 min-w-0 items-center gap-1 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
+            >
               <ListEnd
                 size={16}
                 aria-hidden="true"
                 className="mr-1 shrink-0 text-muted-foreground"
               />
-              {editing === item.id && editableText ? (
+              {!locked && editing === item.id && editableText ? (
                 <form
                   className="flex min-w-0 flex-1 items-center gap-2"
                   onSubmit={(event) => {
@@ -247,16 +324,31 @@ export function SessionSendQueue({
                     if (canSave) void run("update", { queuedSubmissionId: item.id, text });
                   }}
                 >
-                  <Input
+                  <Textarea
                     aria-label={copy.text}
-                    className="h-8 min-w-0 flex-1"
+                    className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
                     value={text}
                     autoFocus
                     onChange={(event) =>
                       setEdit({ authority, id: item.id, text: event.target.value })
                     }
+                    onCompositionStart={() => {
+                      composing.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composing.current = false;
+                    }}
+                    onBlur={() => {
+                      composing.current = false;
+                    }}
                     onKeyDown={(event) => {
-                      if (event.key === "Escape") setEdit(undefined);
+                      if (event.key === "Escape") {
+                        setEdit(undefined);
+                        return;
+                      }
+                      if (!enterSaves || !isSendEnter(event, composing.current)) return;
+                      event.preventDefault();
+                      if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
                     }}
                   />
                   <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
@@ -279,8 +371,8 @@ export function SessionSendQueue({
                       <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
                     </span>
                   )}
-                  <span className="min-w-0 flex-1 truncate" title={item.text}>
-                    {item.text || (item.hasAttachments ? "" : item.id)}
+                  <span className="min-w-0 flex-1 truncate" title={preview}>
+                    {preview || (item.hasAttachments ? "" : item.id)}
                   </span>
                   {item.status === "unknown" && (
                     <span
@@ -291,18 +383,20 @@ export function SessionSendQueue({
                     </span>
                   )}
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueSteerItem}
-                    title={canSteer ? copy.steer : undefined}
-                    disabled={!canSteer}
-                    onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
-                  >
-                    <CornerDownRight size={16} aria-hidden="true" />
-                  </Button>
+                  {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-8 shrink-0 text-muted-foreground"
+                      aria-label={copy.queueSteerItem}
+                      title={canSteer ? copy.queueSteerItem : undefined}
+                      disabled={!canSteer}
+                      onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
+                    >
+                      <CornerDownRight size={16} aria-hidden="true" />
+                    </Button>
+                  )}
 
                   <Button
                     type="button"
@@ -317,43 +411,76 @@ export function SessionSendQueue({
                     <Trash2 size={16} aria-hidden="true" />
                   </Button>
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueUp}
-                    title={canMoveUp ? copy.queueUp : undefined}
-                    disabled={!canMoveUp}
-                    onClick={() =>
-                      canMoveUp &&
-                      void run("reorder", {
-                        queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
-                      })
-                    }
-                  >
-                    <ArrowUp size={16} aria-hidden="true" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueEditItem}
-                    title={canEdit ? copy.queueEditItem : undefined}
-                    disabled={!canEdit}
-                    onClick={() =>
-                      canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
-                    }
-                  >
-                    <Pencil size={16} aria-hidden="true" />
-                  </Button>
+                  {!locked && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 shrink-0 text-muted-foreground"
+                        aria-label={copy.queueUp}
+                        title={canMoveUp ? copy.queueUp : undefined}
+                        disabled={!canMoveUp}
+                        onClick={() =>
+                          canMoveUp &&
+                          void run("reorder", {
+                            queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
+                          })
+                        }
+                      >
+                        <ArrowUp size={16} aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 shrink-0 text-muted-foreground"
+                        aria-label={copy.queueEditItem}
+                        title={canEdit ? copy.queueEditItem : undefined}
+                        disabled={!canEdit}
+                        onClick={() =>
+                          canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
+                        }
+                      >
+                        <Pencil size={16} aria-hidden="true" />
+                      </Button>
+                    </>
+                  )}
                 </>
               )}
             </li>
           );
         })}
       </ul>
+      {error && (
+        <p
+          role="status"
+          className={
+            hasRows
+              ? "sr-only"
+              : "col-start-1 row-start-1 self-center text-xs text-muted-foreground"
+          }
+        >
+          {error}
+        </p>
+      )}
+      {(toggleQueue || retryRead) && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="col-start-2 row-start-1 mt-1 ml-1 size-8 self-start text-muted-foreground"
+          aria-label={actionLabel}
+          title={actionEnabled ? actionLabel : undefined}
+          disabled={!actionEnabled}
+          onClick={() => {
+            if (retryRead) setReload((value) => value + 1);
+            else void run(queueAction);
+          }}
+        >
+          <ActionIcon size={16} aria-hidden="true" />
+        </Button>
+      )}
     </div>
   );
 }

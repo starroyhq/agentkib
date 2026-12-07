@@ -343,6 +343,11 @@ describe("a Project Agent at its own usage limit", () => {
       expect.stringMatching(/First worker reply\.[\s\S]*Second worker reply\./),
       expect.any(Function),
       expect.any(String),
+      {
+        count: 2,
+        since: start.getTime(),
+        sourceLaneIds: [service.status(owner.sessionId)!.lanes[0]!.id],
+      },
     );
     expect(service.status(owner.sessionId)).toMatchObject({
       paused: false,
@@ -540,6 +545,11 @@ describe("a Project Agent at its own usage limit", () => {
       expect.stringMatching(/First worker reply\.[\s\S]*Second worker reply\./),
       expect.any(Function),
       expect.any(String),
+      {
+        count: 2,
+        since: start.getTime(),
+        sourceLaneIds: [service.status(owner.sessionId)!.lanes[0]!.id],
+      },
     );
     expect(service.status(owner.sessionId)).toMatchObject({
       paused: false,

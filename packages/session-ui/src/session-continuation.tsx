@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, Copy, LoaderCircle } from "lucide-react";
 import { useDelayedBusy } from "./delayed-busy";
 import { isDshNativeStatusUnknown } from "./agents/deepseek-harness/turn-controls";
+import { CLAUDE_MISSING_HISTORY_REASON, presentReasonCode } from "./reason-code-presentation";
 
 export { isDshNativeStatusUnknown };
 
@@ -291,16 +292,18 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
   },
 };
 
+function continuationLocale(locale: string) {
+  return locale === "zh-Hant"
+    ? "zh-Hant"
+    : locale.startsWith("zh")
+      ? "zh-CN"
+      : locale.startsWith("ja")
+        ? "ja-JP"
+        : "en-US";
+}
+
 export function sessionContinuationCopy(locale: string): SessionContinuationCopy {
-  const key =
-    locale === "zh-Hant"
-      ? "zh-Hant"
-      : locale.startsWith("zh")
-        ? "zh-CN"
-        : locale.startsWith("ja")
-          ? "ja-JP"
-          : "en-US";
-  return continuationCopy[key];
+  return continuationCopy[continuationLocale(locale)];
 }
 
 /** An open terminal picker temporarily blocks writes while keeping the existing connection. */
@@ -561,6 +564,8 @@ export type SessionListSession = {
 
 export type SessionListState = {
   label: string;
+  inlineLabel?: string;
+  requiresRuntimeUpdate?: true;
   /** A turn runs now, in AgentKib, in a connected terminal or in another client. */
   active?: boolean;
   /** An approval or a question waits for the person. */
@@ -596,6 +601,39 @@ export function dshNativeStatusDisplay(
     } as const;
 }
 
+function externalCatalogOwner(state: SessionListSession["continuation"]) {
+  return (
+    state?.executionLocation === "external" ||
+    [
+      "codex-owner-busy",
+      "claude-owner-busy",
+      "claude-background-session-running",
+      "owner-opened-elsewhere",
+    ].includes(state?.ownershipReason ?? "")
+  );
+}
+
+function attachedCatalogTerminal(session: Pick<SessionListSession, "agent" | "continuation">) {
+  return session.continuation?.executionLocation === "terminal" && session.agent === "claude-code";
+}
+
+export function sessionCatalogReadOnly(
+  session: Pick<SessionListSession, "agent" | "availability" | "continuation" | "remote">,
+) {
+  if (session.remote) return false;
+  if (session.availability === "metadata-only") return true;
+  const state = session.continuation;
+  return !!(
+    state &&
+    state.status !== "outcome-unknown" &&
+    state.reason !== "control-outcome-unconfirmed" &&
+    !externalCatalogOwner(state) &&
+    state.executionLocation !== "agentkib" &&
+    !attachedCatalogTerminal(session) &&
+    (state.status === "unsupported" || state.reason)
+  );
+}
+
 /**
  * List presentation uses observed runtime state and never grants controls. In order: a request
  * waiting for the person, a turn running in AgentKib, in a connected terminal or in the Codex app,
@@ -613,11 +651,23 @@ export function sessionContinuationListState(
   const unreadText = session.readState?.latestResult ? readCopy.unread : readCopy.manualUnread;
   const unreadLabel = unread ? ` · ${unreadText}` : "";
   if (session.remote) return unread ? { label: unreadText, dot: true, unread: true } : undefined;
-  if (session.availability === "metadata-only") return { label: copy.viewOnly };
+  const state = session.continuation;
+  const viewOnly = (): SessionListState => ({
+    label: copy.viewOnly,
+    ...(state?.reason === "codex-cli-version-too-old" && { requiresRuntimeUpdate: true }),
+  });
+  if (session.availability === "metadata-only") return viewOnly();
   // Only managed sessions (the Agents a new session can start) report a continuation.
   if (!(NEW_SESSION_AGENTS as readonly string[]).includes(session.agent))
     return unread ? { label: unreadText, dot: true, unread: true } : undefined;
-  const state = session.continuation;
+  if (!session.archived && state?.reason === CLAUDE_MISSING_HISTORY_REASON) {
+    const phrase = presentReasonCode(state.reason, continuationLocale(locale)).phrase;
+    return {
+      label: phrase + unreadLabel,
+      inlineLabel: phrase,
+      ...(unread && { dot: true, unread }),
+    };
+  }
   if (state?.status === "outcome-unknown" || state?.reason === "control-outcome-unconfirmed")
     return unread ? { label: unreadText, dot: true, unread: true } : undefined;
   if (!session.archived && session.agent === "deepseek-harness") {
@@ -673,33 +723,10 @@ export function sessionContinuationListState(
   if (!state) return undefined;
   // Lists show only what is known without probing other clients. Use elsewhere is confirmed when
   // the session is opened; a short-lived observation here would flicker in and out.
-  if (
-    state.executionLocation === "external" ||
-    [
-      "codex-owner-busy",
-      "claude-owner-busy",
-      "claude-background-session-running",
-      "owner-opened-elsewhere",
-    ].includes(state.ownershipReason ?? "")
-  )
-    return undefined;
-  if (state.executionLocation === "terminal" && session.agent === "claude-code")
+  if (externalCatalogOwner(state)) return undefined;
+  if (attachedCatalogTerminal(session))
     return session.archived ? undefined : { label: copy.terminalBadge, dot: true, terminal: true };
-  // A runner that stays after its turn is idle.
-  if (state.executionLocation === "agentkib") return undefined;
-  if (
-    [
-      "platform-unsupported",
-      "claude-cli-unavailable",
-      "claude-cli-too-old",
-      "unsupported-codex-cli-version",
-      "codex-cli-version-too-old",
-    ].includes(state.reason ?? "") ||
-    state.status === "unsupported" ||
-    !!state.reason
-  )
-    return { label: copy.viewOnly };
-  return undefined;
+  return sessionCatalogReadOnly(session) ? viewOnly() : undefined;
 }
 
 export function SessionContinuationDot({

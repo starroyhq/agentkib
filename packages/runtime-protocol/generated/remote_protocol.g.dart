@@ -32,7 +32,10 @@ abstract final class AgentKibRemoteContract {
       "readStateMarkVersion": 1,
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
+      "projectAgentTeamTemplateVersion": 1,
       "taskSummaryVersion": 1,
+      "sendAdmissionVersion": 1,
+      "sendQueueVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -51,7 +54,10 @@ abstract final class AgentKibRemoteContract {
     "readStateMarkVersion": 1,
     "sessionStateVersion": 1,
     "projectAgentAssignmentVersion": 1,
+    "projectAgentTeamTemplateVersion": 1,
     "taskSummaryVersion": 1,
+    "sendAdmissionVersion": 1,
+    "sendQueueVersion": 1,
     "approvalRulesVersion": 1,
     "approvalAuditVersion": 1,
     "pushPolicyVersion": 2,
@@ -77,7 +83,10 @@ abstract final class AgentKibRemoteContract {
       "sessionStateVersion": "sessionStateVersion",
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
+      "projectAgentTeamTemplateVersion": "projectAgentTeamTemplateVersion",
       "taskSummaryVersion": "taskSummaryVersion",
+      "sendAdmissionVersion": "sendAdmissionVersion",
+      "sendQueueVersion": "sendQueueVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -122,6 +131,8 @@ abstract final class AgentKibRemoteContract {
       "catalog-read-caller",
       "session-scope-proof",
       "session-scope-http-refusals",
+      "claude-send-admission-v1",
+      "claude-send-admission-phases",
       "memory",
       "native-memory",
       "git",
@@ -173,6 +184,14 @@ abstract final class AgentKibRemoteContract {
     "receiptField": "nativeMessageId",
     "optional": true,
     "receiptNull": "stop-waiting-for-native-row",
+  };
+
+  static const remoteConversationClaudeUpdates = {
+    "eventField": "claude_update_summary",
+    "query": "claudeUpdates",
+    "queryValue": "1",
+    "desktopSubscriptionArgument": true,
+    "peerEventCapability": "claude-update-summary",
   };
 
   static const remoteConversationBlockIdentityContract = {
@@ -242,6 +261,74 @@ abstract final class AgentKibRemoteContract {
   static const remoteControlOutcomes = {
     "notDispatched": "not-dispatched",
     "unknown": "unknown",
+  };
+
+  static const remoteSendQueueContract = {
+    "operations": [
+      "send",
+      "queue-add",
+    ],
+    "requestFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "allowQueue": {
+          "const": true,
+          "description": "Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior.",
+        },
+      },
+    },
+    "queuedAck": {
+      "type": "object",
+      "required": [
+        "requestId",
+        "accepted",
+        "completed",
+        "status",
+        "queuedSubmission",
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "Original client request ID, also used to reconcile or replay this acknowledgement.",
+        },
+        "accepted": {
+          "const": true,
+        },
+        "completed": {
+          "const": false,
+        },
+        "status": {
+          "const": "queued",
+          "description": "The host durably owns the input. No native dispatch has been confirmed.",
+        },
+        "queuedSubmission": {
+          "type": "object",
+          "required": [
+            "id",
+            "clientUserMessageId",
+            "status",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "clientUserMessageId": {
+              "type": "string",
+              "description": "Matches the original client request ID, not the future dispatch attempt.",
+            },
+            "requestId": {
+              "type": "string",
+            },
+            "status": {
+              "const": "pending",
+            },
+          },
+        },
+      },
+    },
   };
 
   static const remoteNotificationPolicyContract = {
@@ -518,6 +605,1533 @@ abstract final class AgentKibRemoteContract {
     "optionsOperation": "lead-assignment-options",
     "assignOperation": "lead-assign-workers",
     "assignSuccessOutcome": "accepted",
+  };
+
+  static const remoteProjectAgentTeamTemplateContract = {
+    "overviewField": "team",
+    "optional": true,
+    "readOperation": "lead-team-template",
+    "saveOperation": "lead-team-template-save",
+    "coverOperation": "lead-team-template-cover",
+    "readQueryOperation": "lead-team-template",
+    "saveWireOperation": "team-template-save",
+    "coverWireOperation": "team-template-cover",
+    "assignmentField": "teamPosition",
+    "roleIdField": "roleId",
+    "positionIdField": "positionId",
+    "limits": {
+      "maxToolBytes": 4000,
+      "maxTemplateBytes": 16384,
+    },
+    "\$defs": {
+      "ProjectAgentTeamJudgment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+        },
+      },
+      "ProjectAgentTeamRole": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roleId",
+          "label",
+          "description",
+          "judgments",
+        ],
+        "properties": {
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48,
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280,
+          },
+          "judgments": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamJudgment",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamSuggestion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "agent",
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Omitted means native default.",
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+          },
+        },
+      },
+      "ProjectAgentTeamPosition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "roleId",
+          "suggestion",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "suggestion": {
+            "\$ref": "#/\$defs/ProjectAgentTeamSuggestion",
+          },
+          "openingMessage": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+          },
+        },
+      },
+      "ProjectAgentTeamTier": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workers",
+          "positions",
+        ],
+        "properties": {
+          "workers": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamStage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roles",
+        ],
+        "properties": {
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+          "userApproval": {
+            "const": true,
+          },
+        },
+      },
+      "ProjectAgentTeamRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ruleId",
+          "label",
+          "stages",
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamStage",
+            },
+            "maxItems": 10,
+          },
+        },
+      },
+      "ProjectAgentTeamTemplate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "templateId",
+          "label",
+          "roles",
+          "positions",
+          "tiers",
+          "rules",
+        ],
+        "properties": {
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+          "builtin": {
+            "const": true,
+          },
+          "leadSuggestion": {
+            "\$ref": "#/\$defs/ProjectAgentTeamSuggestion",
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRole",
+            },
+            "maxItems": 12,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamPosition",
+            },
+            "maxItems": 8,
+          },
+          "tiers": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamTier",
+            },
+            "maxItems": 7,
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRule",
+            },
+            "maxItems": 16,
+          },
+        },
+      },
+      "ProjectAgentTeamBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "sessionId",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+        },
+      },
+      "ProjectAgentTeamRosterEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "roleId",
+          "status",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "vacant",
+              "assigned",
+              "quota",
+              "offline",
+              "paused",
+            ],
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Omitted when there is no visible assignment.",
+          },
+          "worker": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+          },
+          "resetsAt": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "temporaryCover": {
+            "const": true,
+          },
+        },
+      },
+      "ProjectAgentTeamResponsibility": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roleId",
+          "judgmentIds",
+        ],
+        "properties": {
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "judgmentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamBoundary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "delegate",
+          "cover",
+          "userReserved",
+        ],
+        "properties": {
+          "delegate": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamResponsibility",
+            },
+            "maxItems": 12,
+          },
+          "cover": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamResponsibility",
+            },
+            "maxItems": 12,
+          },
+          "userReserved": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamOverview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "teamRevision",
+          "templateId",
+          "positions",
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shared workspace template revision.",
+          },
+          "teamRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "This lead's tier, positions and temporary cover revision.",
+          },
+          "templateId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9-]*\$",
+              },
+              {
+                "const": null,
+              },
+            ],
+          },
+          "tier": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRosterEntry",
+            },
+            "maxItems": 8,
+          },
+          "boundary": {
+            "\$ref": "#/\$defs/ProjectAgentTeamBoundary",
+          },
+        },
+      },
+      "ProjectAgentTeamSuggestionView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "templateId",
+          "positionId",
+          "status",
+        ],
+        "properties": {
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "agent-unregistered",
+              "agent-unavailable",
+              "model-unavailable",
+            ],
+          },
+        },
+      },
+      "ProjectAgentTeamSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspaceId",
+          "team",
+          "templates",
+          "suggestions",
+        ],
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "team": {
+            "\$ref": "#/\$defs/ProjectAgentTeamOverview",
+          },
+          "templates": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamTemplate",
+            },
+            "maxItems": 16,
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamSuggestionView",
+            },
+            "maxItems": 128,
+          },
+        },
+      },
+      "ProjectAgentTeamSaveInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "sessionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+          "templateId",
+        ],
+        "properties": {
+          "operation": {
+            "const": "lead-team-template-save",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "templateId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9-]*\$",
+              },
+              {
+                "const": null,
+              },
+            ],
+          },
+          "tier": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "template": {
+            "\$ref": "#/\$defs/ProjectAgentTeamTemplate",
+          },
+          "confirmedRemovals": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamBinding",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamCoverInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "sessionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+          "positionId",
+          "workerSessionId",
+          "enabled",
+        ],
+        "properties": {
+          "operation": {
+            "const": "lead-team-template-cover",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "workerSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "enabled": {
+            "type": "boolean",
+          },
+        },
+      },
+      "ProjectAgentTeamPositionAssignment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "replaceSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Present only when replacing a confirmed occupant. workers must contain exactly one session.",
+          },
+        },
+      },
+    },
+  };
+
+  static const remoteProjectAgentOverviewContract = {
+    "leadField": "lead",
+    "continuation": {
+      "operation": "continue-worker",
+      "controlOperation": "lead-worker-continue",
+      "workerField": "continuation",
+      "optional": true,
+      "requestFields": [
+        "sessionId",
+        "worker",
+        "requestId",
+        "turnId",
+        "runtimeBootId",
+        "locale",
+      ],
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "turnId",
+          "runtimeBootId",
+        ],
+        "properties": {
+          "turnId": {
+            "type": "string",
+          },
+          "runtimeBootId": {
+            "type": "string",
+          },
+        },
+      },
+    },
+    "autoTurnWarning": {
+      "field": "autoTurnWarning",
+      "reason": "auto-turn-milestone",
+      "runawayPauseReason": "auto-turn-runaway",
+      "optional": true,
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "turns",
+          "id",
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "enum": [
+              "auto-turn-milestone",
+            ],
+          },
+          "turns": {
+            "type": "integer",
+          },
+          "id": {
+            "type": "string",
+          },
+        },
+      },
+    },
+    "reportWait": {
+      "field": "reportWait",
+      "optional": true,
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "count",
+          "since",
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+          },
+          "since": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Earliest report eligibility in Unix epoch milliseconds.",
+          },
+        },
+      },
+    },
+    "noticeField": "notice",
+    "noticeOptional": true,
+    "notice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "expiresAt",
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expiry as Unix epoch milliseconds.",
+        },
+      },
+    },
+  };
+
+  static const remoteProjectAgentTransferContract = {
+    "operation": "lead-transfer",
+    "feature": "lead-transfer",
+    "revisionField": "transferRevision",
+    "route": "managedProjectAgent",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "sessionId",
+        "targetSessionId",
+        "requestId",
+        "expectedRevision",
+        "expectedLeadCreatedAt",
+      ],
+      "properties": {
+        "operation": {
+          "const": "lead-transfer",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "expectedLeadCreatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accepted",
+        "completed",
+        "controlOutcome",
+        "requestId",
+        "sessionId",
+        "targetSessionId",
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "accepted": {
+          "const": true,
+        },
+        "completed": {
+          "const": true,
+        },
+        "controlOutcome": {
+          "const": "accepted",
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+  };
+
+  static const remoteProjectAgentReviewsContract = {
+    "container": "lead",
+    "field": "reviews",
+    "optional": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exchange",
+        "subject",
+        "author",
+        "reviewer",
+        "round",
+        "maxRounds",
+        "waitingFor",
+        "status",
+        "createdAt",
+      ],
+      "properties": {
+        "exchange": {
+          "type": "string",
+        },
+        "subject": {
+          "type": "string",
+        },
+        "author": {
+          "type": "string",
+        },
+        "reviewer": {
+          "type": "string",
+        },
+        "authorSessionId": {
+          "type": "string",
+          "description": "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
+        "reviewerSessionId": {
+          "type": "string",
+          "description": "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
+        "round": {
+          "type": "integer",
+          "description": "Review round. Zero before the initial submission.",
+        },
+        "maxRounds": {
+          "type": "integer",
+          "enum": [
+            2,
+            3,
+          ],
+        },
+        "waitingFor": {
+          "type": "string",
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "reviewing",
+            "fixing",
+            "waiting-limit",
+            "paused",
+          ],
+        },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation time.",
+        },
+      },
+    },
+  };
+
+  static const remoteUserTodoContract = {
+    "container": "taskSummary",
+    "field": "userTodos",
+    "optional": true,
+    "operation": "user-todo",
+    "tool": "worker_usertodo",
+    "path": "/user-todo",
+    "readMethod": "GET",
+    "writeMethod": "POST",
+    "schema": {
+      "\$defs": {
+        "UserTodoKind": {
+          "type": "string",
+          "enum": [
+            "decision",
+            "authorize",
+            "action",
+            "forward",
+          ],
+        },
+        "UserTodoOption": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "label",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160,
+            },
+            "detail": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 800,
+            },
+          },
+        },
+        "UserTodoSource": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "active",
+                "released",
+                "deleted",
+              ],
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Present only when the source session is readable by the caller.",
+            },
+            "turnId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Present only with the session ID.",
+            },
+            "onBehalfOf": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "label",
+              ],
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                },
+                "sessionId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "description": "Present only when the participant session is readable by the caller.",
+                },
+              },
+            },
+          },
+        },
+        "UserTodoChoice": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "optionId",
+              ],
+              "properties": {
+                "optionId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "text",
+              ],
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4000,
+                },
+              },
+            },
+          ],
+        },
+        "UserTodoDelivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "accepted",
+                "not-dispatched",
+                "unknown",
+                "skipped",
+              ],
+            },
+            "reason": {
+              "type": "string",
+            },
+            "queued": {
+              "type": "boolean",
+              "description": "The reply was durably queued by the normal send path.",
+            },
+          },
+        },
+        "UserTodoEntry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "workspaceId",
+            "number",
+            "revision",
+            "kind",
+            "title",
+            "body",
+            "urgency",
+            "source",
+            "state",
+            "deferred",
+            "createdAt",
+            "updatedAt",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid",
+            },
+            "workspaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+            },
+            "kind": {
+              "\$ref": "#/\$defs/UserTodoKind",
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160,
+            },
+            "body": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000,
+            },
+            "leadNote": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000,
+            },
+            "urgency": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "blocking",
+              ],
+            },
+            "blocks": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400,
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "\$ref": "#/\$defs/UserTodoOption",
+              },
+              "minItems": 2,
+              "maxItems": 6,
+            },
+            "recommended": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "optionId",
+                "reason",
+              ],
+              "properties": {
+                "optionId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 800,
+                },
+              },
+            },
+            "source": {
+              "\$ref": "#/\$defs/UserTodoSource",
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "open",
+                "chosen",
+                "done",
+                "withdrawn",
+                "stale",
+              ],
+            },
+            "deferred": {
+              "type": "boolean",
+              "description": "An open item kept for later. Excluded from the active count.",
+            },
+            "choice": {
+              "\$ref": "#/\$defs/UserTodoChoice",
+            },
+            "delivery": {
+              "\$ref": "#/\$defs/UserTodoDelivery",
+            },
+            "closedBy": {
+              "type": "string",
+              "enum": [
+                "user",
+                "lead",
+              ],
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time",
+            },
+            "closedAt": {
+              "type": "string",
+              "format": "date-time",
+            },
+          },
+        },
+        "UserTodoSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "count",
+            "entries",
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Open, non-deferred items in the caller's authorized workspaces.",
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "\$ref": "#/\$defs/UserTodoEntry",
+              },
+              "description": "Open items (including deferred) and chosen items. History is paginated separately.",
+            },
+          },
+        },
+        "UserTodoChooseRequest": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "revision",
+                "requestId",
+                "optionId",
+              ],
+              "properties": {
+                "action": {
+                  "const": "choose",
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "optionId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "revision",
+                "requestId",
+                "text",
+              ],
+              "properties": {
+                "action": {
+                  "const": "choose",
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4000,
+                },
+              },
+            },
+          ],
+        },
+        "UserTodoMutationRequest": {
+          "oneOf": [
+            {
+              "\$ref": "#/\$defs/UserTodoChooseRequest",
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "revision",
+                "requestId",
+              ],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "close",
+                    "reopen",
+                  ],
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "id",
+                "revision",
+                "requestId",
+                "on",
+              ],
+              "properties": {
+                "action": {
+                  "const": "defer",
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                },
+                "on": {
+                  "type": "boolean",
+                },
+              },
+            },
+          ],
+        },
+        "UserTodoMutationResult": {
+          "description": "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": true,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+                "reason",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": false,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+                "reason": {
+                  "const": "todo-changed",
+                },
+                "error": {
+                  "const": "todo-changed",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results.",
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+                "reason",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": false,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+                "reason": {
+                  "const": "todo-already-resolved",
+                },
+                "error": {
+                  "const": "todo-already-resolved",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results.",
+                },
+              },
+            },
+          ],
+        },
+        "UserTodoHistoryQuery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+          ],
+          "properties": {
+            "workspaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+            },
+            "kind": {
+              "\$ref": "#/\$defs/UserTodoKind",
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+            },
+          },
+        },
+        "UserTodoHistoryPage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entries",
+          ],
+          "properties": {
+            "entries": {
+              "type": "array",
+              "items": {
+                "\$ref": "#/\$defs/UserTodoEntry",
+              },
+            },
+            "nextCursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+            },
+          },
+        },
+      },
+    },
   };
 
   static const remoteSentAttachmentContract = {
@@ -970,6 +2584,7 @@ abstract final class AgentKibRemoteContract {
             "lease-change",
             "queue-change",
             "connection-change",
+            "host-restart",
           ],
         },
         "SessionControlRecovery": {
@@ -1061,7 +2676,7 @@ abstract final class AgentKibRemoteContract {
                   "items": {
                     "\$ref": "#/\$defs/SessionControlRecovery",
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
+                  "description": "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices.",
                 },
                 "detail": {
                   "type": "string",
@@ -2442,12 +4057,15 @@ abstract final class AgentKibRemoteContract {
     "claudeTerminalForegroundUnconfirmed": "claude-terminal-foreground-unconfirmed",
     "claudeTerminalHandoverModelUnconfirmed": "claude-terminal-handover-model-unconfirmed",
     "claudeTerminalHandoverNotResumed": "claude-terminal-handover-not-resumed",
+    "claudeHandoverInitializeUnconfirmed": "claude-handover-initialize-unconfirmed",
+    "claudeHandoverSettingsUnconfirmed": "claude-handover-settings-unconfirmed",
     "claudeTerminalHandoverPermissionUnconfirmed": "claude-terminal-handover-permission-unconfirmed",
     "claudeTerminalHandoverResumeUnconfirmed": "claude-terminal-handover-resume-unconfirmed",
     "claudeTerminalHandoverUnavailable": "claude-terminal-handover-unavailable",
     "claudeTerminalHandoverWorkspaceUnavailable": "claude-terminal-handover-workspace-unavailable",
     "claudeTerminalReportOwnerUnavailable": "claude-terminal-report-owner-unavailable",
     "claudeTerminalReportUnconfirmed": "claude-terminal-report-unconfirmed",
+    "claudeTranscriptMissing": "claude-transcript-missing",
     "clientLimit": "client_limit",
     "codexCliUnavailable": "codex-cli-unavailable",
     "codexCliVersionTooOld": "codex-cli-version-too-old",
@@ -2497,11 +4115,13 @@ abstract final class AgentKibRemoteContract {
     "backendClosing": "backend-closing",
     "workerBusy": "worker-busy",
     "workerQueuePaused": "worker-queue-paused",
+    "workerRemoved": "worker-removed",
     "workerCommandUnsupported": "worker-command-unsupported",
     "workerTaskRegistrationFailed": "worker-task-registration-failed",
     "workerControlRecordFailed": "worker-control-record-failed",
     "workerFailed": "worker-failed",
     "devinWorkspaceUntrusted": "devin-workspace-untrusted",
+    "devinWorkspaceTrustUnverified": "devin-workspace-trust-unverified",
     "dshAttachmentsUnavailable": "dsh-attachments-unavailable",
     "dshCommandAttachments": "dsh-command-attachments",
     "dshCommandFailed": "dsh-command-failed",
@@ -2628,6 +4248,7 @@ abstract final class AgentKibRemoteContract {
     "leadNotControllable": "lead-not-controllable",
     "leadRequiresManagedClaude": "lead-requires-managed-claude",
     "leadToolsUnavailable": "lead-tools-unavailable",
+    "leadTransferred": "lead-transferred",
     "leadUnavailable": "lead-unavailable",
     "livePreviewCrossSite": "live_preview_cross_site",
     "livePreviewDenied": "live_preview_denied",
@@ -2745,6 +4366,7 @@ abstract final class AgentKibRemoteContract {
     "sessionPinBusy": "session_pin_busy",
     "sessionPinUnavailable": "session_pin_unavailable",
     "sessionReleased": "session-released",
+    "sessionRetiring": "session-retiring",
     "sessionUnknown": "session_unknown",
     "sessionUnavailable": "session-unavailable",
     "sessionWorkspaceMismatch": "session_workspace_mismatch",
@@ -2755,6 +4377,12 @@ abstract final class AgentKibRemoteContract {
     "sourcePartial": "source-partial",
     "sourceUnavailable": "source-unavailable",
     "staleCursor": "stale_cursor",
+    "sendAdmissionUnsettled": "send-admission-unsettled",
+    "sendAdmissionRevisionUnavailable": "send-admission-revision-unavailable",
+    "turnInterleaved": "turn-interleaved",
+    "settingsChanged": "settings-changed",
+    "bindingChanged": "binding-changed",
+    "runtimeRestarted": "runtime-restarted",
     "staleState": "stale_state",
     "staleQueueOrder": "stale-queue-order",
     "stateUnavailable": "state_unavailable",
@@ -2776,6 +4404,9 @@ abstract final class AgentKibRemoteContract {
     "turnChanged": "turn-changed",
     "turnEnded": "turn-ended",
     "unpaired": "unpaired",
+    "userTodoChanged": "todo-changed",
+    "userTodoAlreadyResolved": "todo-already-resolved",
+    "userTodoLimitReached": "todo-limit-reached",
     "unsupportedCodexCliVersion": "unsupported-codex-cli-version",
     "unsupportedEffort": "unsupported_effort",
     "unsupportedEffortDetail": "unsupported-effort",
@@ -4112,6 +5743,30 @@ abstract final class AgentKibRemoteContract {
         "reason": "claude-terminal-handover-not-resumed",
       },
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "code": "claude-handover-initialize-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-initialize-unconfirmed",
+      },
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "code": "claude-handover-settings-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-settings-unconfirmed",
+      },
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",
@@ -4182,6 +5837,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "result",
         "field": "error",
         "reason": "claude-terminal-report-unconfirmed",
+      },
+    },
+    "claudeTranscriptMissing": {
+      "code": "claude-transcript-missing",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-transcript-missing",
       },
     },
     "clientLimit": {
@@ -4680,6 +6347,13 @@ abstract final class AgentKibRemoteContract {
         "kind": "none",
       },
     },
+    "workerRemoved": {
+      "code": "worker-removed",
+      "retry": "never",
+      "ipc": {
+        "kind": "none",
+      },
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",
@@ -4727,6 +6401,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "result",
         "field": "reason",
         "reason": "devin-workspace-untrusted",
+      },
+    },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified",
       },
     },
     "dshAttachmentsUnavailable": {
@@ -6141,6 +7827,18 @@ abstract final class AgentKibRemoteContract {
         "detail": "lead-tools-unavailable",
       },
     },
+    "leadTransferred": {
+      "code": "lead-transferred",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "lead-transferred",
+      },
+    },
     "leadUnavailable": {
       "code": "lead-unavailable",
       "retry": "unclassified",
@@ -7364,6 +9062,18 @@ abstract final class AgentKibRemoteContract {
         "reason": "session-released",
       },
     },
+    "sessionRetiring": {
+      "code": "session-retiring",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-retiring",
+      },
+    },
     "sessionUnknown": {
       "code": "session_unknown",
       "retry": "unclassified",
@@ -7461,6 +9171,84 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "TRANSCRIPT_CURSOR_STALE",
+      },
+    },
+    "sendAdmissionUnsettled": {
+      "code": "send-admission-unsettled",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-unsettled",
+      },
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "code": "send-admission-revision-unavailable",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-revision-unavailable",
+      },
+    },
+    "turnInterleaved": {
+      "code": "turn-interleaved",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "turn-interleaved",
+      },
+    },
+    "settingsChanged": {
+      "code": "settings-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "settings-changed",
+      },
+    },
+    "bindingChanged": {
+      "code": "binding-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "binding-changed",
+      },
+    },
+    "runtimeRestarted": {
+      "code": "runtime-restarted",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "runtime-restarted",
       },
     },
     "staleState": {
@@ -7686,6 +9474,44 @@ abstract final class AgentKibRemoteContract {
       },
       "ipc": {
         "kind": "none",
+      },
+    },
+    "userTodoChanged": {
+      "code": "todo-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "body": "UserTodoMutationResult",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "todo-changed",
+      },
+    },
+    "userTodoAlreadyResolved": {
+      "code": "todo-already-resolved",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "body": "UserTodoMutationResult",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "todo-already-resolved",
+      },
+    },
+    "userTodoLimitReached": {
+      "code": "todo-limit-reached",
+      "retry": "never",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "todo-limit-reached",
       },
     },
     "unsupportedCodexCliVersion": {
@@ -8703,7 +10529,8 @@ enum SessionRecoverySignal {
   stateProbe("state-probe"),
   leaseChange("lease-change"),
   queueChange("queue-change"),
-  connectionChange("connection-change");
+  connectionChange("connection-change"),
+  hostRestart("host-restart");
 
   const SessionRecoverySignal(this.value);
 
@@ -8848,7 +10675,7 @@ final class SessionControlDisabled extends SessionControlAvailability {
     return SessionControlDisabled(
       reason: SessionControlReason.fromJson(fields["reason"]),
       recoveries: List<SessionControlRecovery>.unmodifiable(
-        (fields["recoveries"] as List<Object?>).map((item) => SessionControlRecovery.fromJson(item)),
+        (fields["recoveries"] as List<Object?>).where((item) => !_isUnknownSessionRecovery(item)).map((item) => SessionControlRecovery.fromJson(item)),
       ),
       detail: fields["detail"] == null ? null : fields["detail"] as String,
     );
@@ -9135,6 +10962,21 @@ String _sessionStateString(Object? value, List<String> allowed) {
   throw FormatException("Invalid session state enum value", value);
 }
 
+bool _isUnknownSessionRecovery(Object? value) {
+  if (value is! Map<String, Object?>) return false;
+  final kind = value["kind"];
+  if (kind is! String || kind.isEmpty) return false;
+  if (!const ["action", "automatic", "terminal"].contains(kind)) return true;
+  if (value.length != 2) return false;
+  return switch ((kind, value["action"], value["signal"])) {
+    ("action", String name, _) when name.isNotEmpty =>
+        !SessionRecoveryAction.values.any((entry) => entry.value == name),
+    ("automatic", _, String name) when name.isNotEmpty =>
+        !SessionRecoverySignal.values.any((entry) => entry.value == name),
+    _ => false,
+  };
+}
+
 void _checkSessionStateContract(Map<String, Object?> fields) {
   final contract = AgentKibRemoteContract.remoteSessionStateContract;
   final schema = contract["schema"] as Map<String, Object?>;
@@ -9147,7 +10989,7 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
   for (final control in controls.values.cast<Map<String, Object?>>()) {
     if (control["state"] != "disabled") continue;
     final seen = <(Object?, Object?)>{};
-    final recoveries = (control["recoveries"] as List<Object?>).cast<Map<String, Object?>>();
+    final recoveries = (control["recoveries"] as List<Object?>).where((entry) => !_isUnknownSessionRecovery(entry)).cast<Map<String, Object?>>();
     for (final recovery in recoveries) {
       final kind = recovery["kind"];
       final key = (kind, kind == "action" ? recovery["action"] : recovery["signal"]);
@@ -9167,10 +11009,11 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
 bool _matchesSessionStateSchema(
   Map<String, Object?> schema,
   Object? value,
-  Map<String, Object?> definitions,
-) {
-  bool matches(Object? rule, Object? entry) => rule is Map<String, Object?> &&
-      _matchesSessionStateSchema(rule, entry, definitions);
+  Map<String, Object?> definitions, {
+  bool recoveryList = false,
+}) {
+  bool matches(Object? rule, Object? entry, {bool recoveryList = false}) => rule is Map<String, Object?> &&
+      _matchesSessionStateSchema(rule, entry, definitions, recoveryList: recoveryList);
   final reference = schema[r"$ref"];
   if (reference is String) {
     return matches(definitions[reference.split("/").last], value);
@@ -9214,12 +11057,14 @@ bool _matchesSessionStateSchema(
     final minItems = schema["minItems"];
     final maxItems = schema["maxItems"];
     if (minItems is int && value.length < minItems) return false;
-    if (maxItems is int && value.length > maxItems) return false;
-    if (schema["uniqueItems"] == true && value.toSet().length != value.length) return false;
+    // The wire list must be nonempty even when every choice is unknown to this client.
+    final known = recoveryList ? value.where((entry) => !_isUnknownSessionRecovery(entry)).toList() : value;
+    if (maxItems is int && known.length > maxItems) return false;
+    if (schema["uniqueItems"] == true && known.toSet().length != known.length) return false;
     final items = schema["items"];
-    if (items != null && !value.every((entry) => matches(items, entry))) return false;
+    if (items != null && !known.every((entry) => matches(items, entry))) return false;
     final contains = schema["contains"];
-    if (contains != null && !value.any((entry) => matches(contains, entry))) return false;
+    if (contains != null && !known.any((entry) => matches(contains, entry))) return false;
   }
   if (value is Map<String, Object?>) {
     final requiredFields = schema["required"];
@@ -9227,7 +11072,7 @@ bool _matchesSessionStateSchema(
     final properties = schema["properties"];
     for (final entry in value.entries) {
       final property = properties is Map<String, Object?> ? properties[entry.key] : null;
-      if (property != null ? !matches(property, entry.value) :
+      if (property != null ? !matches(property, entry.value, recoveryList: entry.key == "recoveries") :
           schema["additionalProperties"] == false) {
         return false;
       }

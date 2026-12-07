@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -16,6 +17,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
+import { assertClaudeHostRevision } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ClaudeSendClaims } from "../../../packages/backend/src/agents/claude/claude-send-claims";
+import { ClaudeSendHistory } from "../../../packages/backend/src/agents/claude/claude-send-history";
 import {
   catalogReadTraceEnabled,
   finishCatalogReadStage,
@@ -28,6 +32,8 @@ import {
   type CatalogReadCaller,
   type CatalogReadTraceEvent,
 } from "../../../packages/backend/src/catalog-read-trace";
+import { controlDeliveryTrace } from "../../../packages/backend/src/control-delivery-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import {
   LOCAL_RUNTIME_TRACE_FILE_BYTES,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
@@ -62,6 +68,201 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("retains only a fixed Devin usage failure stage and a numeric CLI version", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "devin-usage-probe",
+    stage: "quota-fetch-timeout",
+    cliVersion: "3000.16.11",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...row,
+      panel: "private terminal output",
+      account: "private account",
+      path: "private path",
+    }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, stage: "private terminal error" })).toBeUndefined();
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, cliVersion: "3000.16.11 private build output" }),
+  ).not.toHaveProperty("cliVersion");
+});
+
+it("correlates a runtime refusal with its precise Claude admission check", async () => {
+  const { root, files } = await fixture();
+  const diagnostics = startLocalRuntimeDiagnostics(root);
+  const requestId = randomUUID();
+  const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+  const request = {
+    operation: "send",
+    requestId,
+    sessionId: "private-session",
+    deviceId: "private-device",
+    text: "private-input",
+    expectedRevision: 10,
+  };
+  const history = new ClaudeSendHistory();
+  history.observe(request.sessionId, {
+    revision: 20,
+    boot: "private-boot",
+    binding: "private-binding",
+    managed: true,
+    source: "private-native-session",
+    workspace: "private-workspace",
+    settings: "private-settings",
+    turn: null,
+  });
+  const reason = REMOTE_ERROR_CODES.sendAdmissionRevisionUnavailable;
+  try {
+    const finish = diagnostics.activity.begin(RUNTIME_METHODS.sessionRequest, {
+      host: { request },
+    });
+    expect(() => history.assertReady(request.sessionId, request, { revision: 20 })).toThrow(reason);
+    finish?.({ result: { accepted: false, controlOutcome: "not-dispatched", reason } });
+    expect(() => history.assertReady(request.sessionId, request, { revision: 21 })).toThrow(reason);
+    expect(() =>
+      new ClaudeSendClaims(root, 1).pending(request.sessionId, {
+        ...request,
+        sendClaimSequence: 1,
+      }),
+    ).toThrow(reason);
+    expect(() =>
+      assertClaudeHostRevision({ ...request, operation: "queue-add" }, "private-workspace", {
+        revision: 11,
+      }),
+    ).toThrow(REMOTE_ERROR_CODES.staleClaudeRevision);
+    expect(() =>
+      assertClaudeHostRevision(
+        { ...request, operation: "queue-add", expectedQueueAppendScope: "a".repeat(64) },
+        "private-workspace",
+        { revision: 10, queueAppendScope: "b".repeat(64) },
+      ),
+    ).toThrow(REMOTE_ERROR_CODES.staleClaudeRevision);
+  } finally {
+    await diagnostics.close();
+  }
+  const content = await readFile(files[0]!, "utf8");
+  for (const secret of [
+    requestId,
+    request.text,
+    request.sessionId,
+    request.deviceId,
+    "private-boot",
+  ])
+    expect(content).not.toContain(secret);
+  const event = { kind: "control-delivery", requestFingerprint: fingerprint, operation: "send" };
+  expect(rows(content).filter((row) => row?.kind === "control-delivery")).toEqual(
+    [
+      { ...event, stage: "claude-admission", check: "expected-revision-unobserved" },
+      { ...event, stage: "runtime-refused", reason },
+      { ...event, stage: "claude-admission", check: "latest-observation-mismatch" },
+      { ...event, stage: "claude-admission", check: "claim-predecessor-missing" },
+      {
+        ...event,
+        operation: "queue-add",
+        stage: "claude-admission",
+        check: "exact-revision-mismatch",
+      },
+      {
+        ...event,
+        operation: "queue-add",
+        stage: "claude-admission",
+        check: "queue-scope-mismatch",
+      },
+    ].map((row) => ({ v: 1, at: expect.any(Number), ...row })),
+  );
+});
+
+it("only persists approved control metadata for a random request ID", () => {
+  const detail = { stage: "bridge", operation: "send", state: "not-dispatched" } as const;
+  const requestId = randomUUID();
+  const event = controlDeliveryTrace(requestId, detail);
+  expect(event?.requestFingerprint).toMatch(/^[0-9a-f]{16}$/);
+  expect(controlDeliveryTrace(requestId.toUpperCase(), detail)).toEqual(event);
+  expect(controlDeliveryTrace("private", detail)).toBeUndefined();
+  const row = { v: 1, at: 1, ...event };
+  expect(parseLocalRuntimeTraceRow({ ...row, expectedRevision: 10, leaseId: "private" })).toEqual(
+    row,
+  );
+  expect(parseLocalRuntimeTraceRow({ ...row, requestFingerprint: requestId })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, operation: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, state: "private" })).toBeUndefined();
+});
+
+it("keeps verified paired transport labels while accepting older trace rows", () => {
+  const arrival = {
+    v: 1,
+    at: 1,
+    kind: "control-delivery",
+    requestFingerprint: "0123456789abcdef",
+    stage: "host-received",
+    operation: "send",
+    source: "paired",
+  };
+  const receipt = {
+    v: 1,
+    at: 2,
+    kind: "control-delivery",
+    requestFingerprint: arrival.requestFingerprint,
+    stage: "receipt",
+    state: "missing",
+  };
+  const lan = { ...arrival, source: "lan" };
+  expect(parseLocalRuntimeTraceRow(arrival)).toEqual(arrival);
+  expect(parseLocalRuntimeTraceRow({ ...arrival, transport: "direct", remotePort: 1234 })).toEqual({
+    ...arrival,
+    transport: "direct",
+  });
+  expect(parseLocalRuntimeTraceRow({ ...arrival, transport: "192.0.2.1" })).toEqual(arrival);
+  expect(parseLocalRuntimeTraceRow({ ...lan, transport: "direct" })).toEqual(lan);
+  expect(parseLocalRuntimeTraceRow({ ...receipt, transport: "relay" })).toEqual({
+    ...receipt,
+    transport: "relay",
+  });
+  expect(parseLocalRuntimeTraceRow({ ...receipt, transport: "192.0.2.1" })).toEqual(receipt);
+});
+
+it("projects ownership probe failures without native details", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "claude-owner-probe",
+    reason: "registry-replaced",
+    temporary: true,
+    supplement: false,
+    durationMs: 20,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, pid: 12, path: "/private", error: "private" }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, reason: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, temporary: "true" })).toBeUndefined();
+});
+
+it("projects only the fixed Claude send timing fields", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "claude-send-timing",
+    durationMs: 20,
+    ownershipMs: 3,
+    retireMs: 2,
+    transcriptMs: 1,
+    spawnMs: 2,
+    initializeMs: 5,
+    getSettingsMs: 2,
+    stdinMs: 1,
+    receiptMs: 2,
+    spawned: true,
+    retireReason: "settings-changed",
+  };
+  expect(parseLocalRuntimeTraceRow({ ...row, path: "private", requestId: "private" })).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, retireReason: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, stdinMs: Infinity })).toBeUndefined();
+});
+
 it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-recover"])(
   "records the scheduled operation %s without identifiers or content",
   async (operation) => {
@@ -80,6 +281,64 @@ it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-rec
     expect(rows(output)).toEqual([expect.objectContaining({ operation })]);
   },
 );
+
+it("records a busy admission holder without content or identifiers", async () => {
+  const { files, trace } = await fixture();
+  const refusal = {
+    kind: "request",
+    method: LOCAL_RUNTIME_TRACE_HOST_METHOD,
+    operation: "send",
+    durationMs: 1,
+    stage: "host-admission",
+    outcome: "refused",
+    reason: REMOTE_ERROR_CODES.operationBusy,
+  } as const;
+  const startedAt = Date.now();
+  trace.record({
+    ...refusal,
+    lockHolder: {
+      operation: "schedule-dispatch",
+      startedAt,
+      sessionId: "private-session",
+      text: "private-prompt",
+    },
+  } as LocalRuntimeTraceEvent);
+  trace.record({ ...refusal, lockHolder: { operation: "private-name", startedAt } });
+  trace.record({ ...refusal, lockHolder: { operation: "send", startedAt: -1 } });
+  await trace.close();
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private-");
+  const base = { v: 1, at: expect.any(Number), ...refusal };
+  expect(rows(output)).toEqual([
+    { ...base, lockHolder: { operation: "schedule-dispatch", startedAt } },
+    base,
+    base,
+  ]);
+});
+
+it("exports only fixed review observations and counts", async () => {
+  const { files, trace } = await fixture();
+  trace.record({
+    kind: "worker-review",
+    observation: "duplicate",
+    count: 1,
+    exchange: "private-exchange",
+    subject: "private-subject",
+    text: "private-reply",
+  } as LocalRuntimeTraceEvent);
+  trace.record({
+    kind: "worker-review",
+    observation: "private-observation",
+    count: 1,
+  } as unknown as LocalRuntimeTraceEvent);
+  trace.record({ kind: "worker-review", observation: "late", count: -1 });
+  await trace.close();
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private-");
+  expect(rows(output)).toEqual([
+    { v: 1, at: expect.any(Number), kind: "worker-review", observation: "duplicate", count: 1 },
+  ]);
+});
 
 it("does not read the clock for catalog observation when diagnostics are inactive", () => {
   const now = vi.spyOn(performance, "now");

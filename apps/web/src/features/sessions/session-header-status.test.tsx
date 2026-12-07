@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { SessionHeaderStatus, webLayoutCopy } from "@agentkib/session-ui";
+import { sessionDisplayState } from "@/features/conversation/web-session-display";
 import type { UsageLimitNotice } from "@agentkib/web-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -26,6 +27,60 @@ afterEach(() => {
 });
 
 describe("session header status", () => {
+  it.each([
+    ["zh-CN", "需重启电脑"],
+    ["zh-Hant", "需重啟電腦"],
+    ["ja-JP", "コンピューターを再起動"],
+    ["en-US", "Restart computer"],
+  ] as const)(
+    "shows the %s restart badge only when the host explicitly enables it",
+    (locale, label) => {
+      const status = (available: boolean) =>
+        sessionDisplayState(
+          {
+            locale,
+            selected: "session",
+            current: undefined,
+            notice: undefined,
+            online: true,
+            controlReady: true,
+            busy: false,
+            canSend: false,
+            access: {
+              status: "approved",
+              protocolVersion: 2,
+              bootId: "boot",
+              csrfToken: "csrf",
+              experimentalEnabled: true,
+            },
+            live: {
+              sessionId: "session",
+              executionMode: "claude-managed",
+              status: "outcome-unknown",
+              sendEnabled: false,
+              revision: 2,
+              approvals: [],
+            },
+            capabilities: {
+              sessionId: "session",
+              executionMode: "claude-managed",
+              status: "outcome-unknown",
+              features: { "writer-cleanup-restart": { available } },
+            },
+          },
+          "web",
+        );
+      const view = render(
+        <SessionHeaderStatus locale={locale} reconnecting={false} status={status(true)} />,
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(label);
+      view.rerender(
+        <SessionHeaderStatus locale={locale} reconnecting={false} status={status(false)} />,
+      );
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+    },
+  );
+
   it("shows only a reconnect dot after two seconds even during a long interruption", () => {
     vi.useFakeTimers();
     const view = render(<SessionHeaderStatus locale={locale} status={offline} reconnecting />);

@@ -56,11 +56,11 @@
   --effort-fill: linear-gradient(90deg, #3545c5, #8061e9 25%, #bb8ef0 50%, #8061e9 75%, #3545c5);
 }
 
-[data-theme="dark"] .composer-model-popup {
+:where(.dark, [data-theme="dark"]) .composer-model-popup {
   --effort-color: #3486fa;
 }
 
-[data-theme="dark"] .composer-model-popup[data-peak] {
+:where(.dark, [data-theme="dark"]) .composer-model-popup[data-peak] {
   --effort-color: #b580ff;
 }
 

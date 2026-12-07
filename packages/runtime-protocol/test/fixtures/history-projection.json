@@ -70,6 +70,8 @@
         "report": {
           "workerName": "Worker A",
           "kind": "turn-ended",
+          "requiresUser": false,
+          "outcome": "completed",
           "count": 1
         },
         "pageCursor": "ho1-report-page-evidence"

@@ -14,6 +14,7 @@ import {
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { claudeTurnTokens } from "../../../packages/backend/src/agents/claude/claude-context-usage";
+import { claudePersonalSendQueuePolicy } from "../../../packages/backend/src/agents/claude/claude-personal-send-queue-policy";
 import {
   commitClaudeSettings,
   displayNativeHandoverModel,
@@ -43,6 +44,10 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 import { claudeScheduleListEntry } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
+import {
+  enqueuePersonalSend,
+  type PersonalSendAdmission,
+} from "../../../packages/backend/src/sessions/queue-personal-send";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -58,21 +63,34 @@ async function fixture() {
   return { directory, sessionId, store };
 }
 
+const policy = claudePersonalSendQueuePolicy();
+const readPersonalInput = () => ({ input: "Personal message", requiresAttachments: false });
+
+function queueAdmission(
+  store: ClaudeHostStateStore,
+  sessionId: string,
+  overrides: Partial<PersonalSendAdmission> = {},
+): PersonalSendAdmission {
+  const requestId = randomUUID();
+  return {
+    sessionId,
+    deviceId: "device-a",
+    requestId,
+    fingerprint: requestId,
+    runtimeBootId: store.bootId,
+    expectedRevision: store.read(sessionId).revision,
+    workspaceId: "workspace",
+    receiptEvidence: { executionMode: "claude-managed" },
+    ...overrides,
+  };
+}
+
 it("commits two devices' queued sends in ledger order and replays the same receipt", async () => {
   const { directory, sessionId, store } = await fixture();
   const first = queued({ input: "Already waiting" });
   store.update(sessionId, (state) => state.work.push(first));
   store.pause(sessionId, "usage-limit");
-  const admission = {
-    sessionId,
-    deviceId: "device-a",
-    requestId: randomUUID(),
-    fingerprint: "first-send",
-    runtimeBootId: store.bootId,
-    expectedRevision: 2,
-    workspaceId: "workspace",
-    receiptEvidence: { executionMode: "claude-managed" },
-  };
+  const admission = queueAdmission(store, sessionId);
   const second = {
     ...admission,
     deviceId: "device-b",
@@ -81,18 +99,25 @@ it("commits two devices' queued sends in ledger order and replays the same recei
   };
   const readFirst = () => ({ input: "First device", requiresAttachments: false });
   const readSecond = () => ({ input: "Second device", requiresAttachments: false });
-  const accepted = store.tryQueuePersonalSend(sessionId, admission, readFirst);
+  const accepted = store.tryQueuePersonalSend(sessionId, admission, readFirst, policy);
   const sameLedger = new ClaudeHostStateStore(directory, store.bootId);
-  expect(sameLedger.tryQueuePersonalSend(sessionId, second, readSecond)?.ack).toMatchObject({
-    status: "queued",
-    requestId: second.requestId,
-  });
-  expect(sameLedger.tryQueuePersonalSend(sessionId, admission, readFirst)).toEqual({
+  expect(sameLedger.tryQueuePersonalSend(sessionId, second, readSecond, policy)?.ack).toMatchObject(
+    {
+      status: "queued",
+      requestId: second.requestId,
+    },
+  );
+  expect(sameLedger.tryQueuePersonalSend(sessionId, admission, readFirst, policy)).toEqual({
     ack: accepted?.ack,
     appended: false,
   });
   expect(() =>
-    sameLedger.tryQueuePersonalSend(sessionId, { ...admission, fingerprint: "changed" }, readFirst),
+    sameLedger.tryQueuePersonalSend(
+      sessionId,
+      { ...admission, fingerprint: "changed" },
+      readFirst,
+      policy,
+    ),
   ).toThrow("request-id-reused-with-different-input");
   expect(sameLedger.read(sessionId)).toMatchObject({
     paused: false,
@@ -117,22 +142,127 @@ it("rejects a queued send whose request ID already identifies a queue item", asy
   expect(() =>
     store.tryQueuePersonalSend(
       sessionId,
-      {
-        sessionId,
-        deviceId: "device-a",
+      queueAdmission(store, sessionId, {
         requestId: first.id,
         fingerprint: "colliding-send",
-        runtimeBootId: store.bootId,
-        expectedRevision: before.revision,
-        workspaceId: "workspace",
-        receiptEvidence: { executionMode: "claude-managed" },
-      },
+      }),
       readInput,
+      policy,
     ),
   ).toThrow(REMOTE_ERROR_CODES.invalidInput);
   expect(readInput).not.toHaveBeenCalled();
   expect(store.read(sessionId)).toEqual(before);
   expect(replayManagedCommand(directory, first.id, "colliding-send")).toBeNull();
+});
+
+it.each(["user stop", "provider policy"] as const)(
+  "leaves the queue and receipt untouched when blocked by %s",
+  async (source) => {
+    const { directory, sessionId, store } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    if (source === "user stop") store.stopUserSchedule(sessionId);
+    const before = store.read(sessionId);
+    const admission = queueAdmission(store, sessionId);
+    const readInput = vi.fn(readPersonalInput);
+    const sendPolicy = source === "user stop" ? policy : { ...policy, blocks: () => true };
+    if (source === "user stop") expect(before).toMatchObject({ userScheduleStopped: true });
+
+    expect(store.tryQueuePersonalSend(sessionId, admission, readInput, sendPolicy)).toBeUndefined();
+    expect(readInput).not.toHaveBeenCalled();
+    expect(store.read(sessionId)).toEqual(before);
+    expect(replayManagedCommand(directory, admission.requestId, admission.fingerprint)).toBeNull();
+  },
+);
+
+it("clears quota recovery and pauses an active goal in the queued send transaction", async () => {
+  const { sessionId, store } = await fixture();
+  const waiting = queued();
+  const activeGoal = goal();
+  const resetsAt = Date.now() + 60_000;
+  store.update(sessionId, (state) => {
+    state.work.push(waiting);
+    state.goal = activeGoal;
+    state.paused = true;
+    state.reason = "usage-limit";
+    state.usageLimit = {
+      agent: "claude-code",
+      resetsAt,
+      continueAt: resetsAt,
+      kind: "five-hour",
+      scope: null,
+      message: "Synthetic quota hold",
+      manual: null,
+      autoContinues: 0,
+      deviceId: "device-a",
+      bootId: store.bootId,
+    };
+  });
+  expect(store.read(sessionId)).toMatchObject({
+    paused: true,
+    usageLimit: { continueAt: resetsAt },
+    goal: { status: "active" },
+  });
+  const admission = queueAdmission(store, sessionId);
+
+  expect(store.tryQueuePersonalSend(sessionId, admission, readPersonalInput, policy)).toMatchObject(
+    {
+      appended: true,
+      ack: { status: "queued" },
+    },
+  );
+  expect(store.read(sessionId)).toMatchObject({
+    paused: false,
+    reason: null,
+    usageLimit: null,
+    goal: { id: activeGoal.id, status: "paused", reason: "user-message" },
+    work: [
+      { id: waiting.id, status: "pending" },
+      { id: admission.requestId, status: "pending" },
+    ],
+  });
+});
+
+it("accepts the hundredth active entry and refuses a queued send beyond it", async () => {
+  const { directory, sessionId, store } = await fixture();
+  store.update(sessionId, (state) => {
+    state.work.push(queued({ status: "succeeded" }), ...Array.from({ length: 99 }, () => queued()));
+  });
+  const hundredth = queueAdmission(store, sessionId);
+  expect(
+    store.tryQueuePersonalSend(sessionId, hundredth, readPersonalInput, policy)?.appended,
+  ).toBe(true);
+  const before = store.read(sessionId);
+  expect(before.work.filter(({ status }) => status === "pending")).toHaveLength(100);
+  const overflow = queueAdmission(store, sessionId);
+  const readInput = vi.fn(readPersonalInput);
+
+  expect(() => store.tryQueuePersonalSend(sessionId, overflow, readInput, policy)).toThrow(
+    REMOTE_ERROR_CODES.queueLimit,
+  );
+  expect(readInput).not.toHaveBeenCalled();
+  expect(store.read(sessionId)).toEqual(before);
+  expect(replayManagedCommand(directory, overflow.requestId, overflow.fingerprint)).toBeNull();
+});
+
+it("refuses a queued send that would take the Claude ledger past 64 MiB", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const admission = queueAdmission(store, sessionId);
+  const state = store.read(sessionId);
+  const waiting = queued({ input: "" });
+  const overhead = Buffer.byteLength(JSON.stringify([waiting]));
+  waiting.input = "界".repeat(Math.floor((64 * 1024 * 1024 - overhead) / 3));
+  state.work.push(waiting);
+  const database = openManagedLedger(directory, true)!;
+  try {
+    // Keep the large, nearly full queue in memory. Refusal must never write the receipt.
+    expect(() =>
+      enqueuePersonalSend(database, state, admission, readPersonalInput, policy),
+    ).toThrow(REMOTE_ERROR_CODES.queueLimit);
+    expect(state.work).toHaveLength(1);
+    expect(replayManagedCommand(directory, admission.requestId, admission.fingerprint)).toBeNull();
+  } finally {
+    database.close();
+  }
 });
 
 it.each([true, false])(
@@ -142,21 +272,12 @@ it.each([true, false])(
     if (earlierInput)
       store.update(sessionId, (state) => state.work.push(queued({ input: "Already waiting" })));
     store.addReport(sessionId, "device-a", "Earlier report");
-    const requestId = randomUUID();
     expect(
       store.tryQueuePersonalSend(
         sessionId,
-        {
-          sessionId,
-          requestId,
-          deviceId: "device-a",
-          fingerprint: "personal-send",
-          runtimeBootId: store.bootId,
-          expectedRevision: 2,
-          workspaceId: "workspace",
-          receiptEvidence: { executionMode: "claude-managed" },
-        },
-        () => ({ input: "Personal message", requiresAttachments: false }),
+        queueAdmission(store, sessionId),
+        readPersonalInput,
+        policy,
       ),
     ).toMatchObject({ ack: { status: "queued" } });
     store.addReport(sessionId, "device-a", "Later report");

@@ -76,10 +76,7 @@ import {
   verifyClaudeCatalogSelection,
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
-import {
-  claudeLoginHoldSendQueuePolicy,
-  pauseClaudeGoalForUserMessage,
-} from "./claude-personal-send-queue-policy";
+import * as claudePersonalQueue from "./claude-personal-send-queue-policy";
 import { personalSendAdmission } from "../../sessions/queue-personal-send";
 import {
   CLAUDE_OWNER_DEVICES,
@@ -1182,9 +1179,10 @@ export class ClaudeManagedReadOwner {
       if (!queued) {
         // The person's direct message takes over from an armed continue after a usage limit.
         this.#hostState.personSent(id);
-        const host = this.#hostState.read(id);
-        if (host.goal?.status === "active")
-          this.#hostState.update(id, (state) => pauseClaudeGoalForUserMessage(state.goal!));
+        if (this.#hostState.read(id).goal?.status === "active")
+          this.#hostState.update(id, (state) =>
+            claudePersonalQueue.pauseClaudeGoalForUserMessage(state.goal!),
+          );
       }
       this.invalidateSchedulePermits(id);
     };
@@ -1216,11 +1214,13 @@ export class ClaudeManagedReadOwner {
           throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
         const queued = this.#hostState.tryQueuePersonalSend(
           id,
-          personalSendAdmission(value, receipt.fingerprint, record.workspaceId, {
-            executionMode: "claude-managed",
-          }),
+          personalSendAdmission(value, receipt.fingerprint, record.workspaceId, "claude-managed"),
           () => ({ input: content, requiresAttachments: Array.isArray(value.input) }),
-          loginHeld ? claudeLoginHoldSendQueuePolicy : undefined,
+          loginHeld
+            ? claudePersonalQueue.claudeLoginHoldSendQueuePolicy
+            : claudePersonalQueue.claudePersonalSendQueuePolicy(
+                this.continuation.userDelegationPaused,
+              ),
         );
         if (queued) {
           if (queued.appended && !loginHeld) notePersonSent(true);

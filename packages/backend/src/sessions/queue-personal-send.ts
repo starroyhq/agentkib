@@ -13,6 +13,12 @@ import {
   replayControlReceiptInTransaction,
 } from "./control-receipts";
 
+type PersonalSendReceiptEvidence = {
+  executionMode: "claude-managed" | "dsh-follower";
+  historyInputHash?: string;
+  publicInputHash?: string;
+};
+
 export type PersonalSendAdmission = {
   sessionId: string;
   deviceId: string;
@@ -21,7 +27,7 @@ export type PersonalSendAdmission = {
   runtimeBootId: string;
   workspaceId: string;
   expectedRevision: number;
-  receiptEvidence: Record<string, unknown>;
+  receiptEvidence: PersonalSendReceiptEvidence;
 };
 
 export type PersonalSendQueuePolicy = {
@@ -38,7 +44,7 @@ export function personalSendAdmission(
   value: Record<string, unknown>,
   fingerprint: string,
   workspaceId: string,
-  receiptEvidence: Record<string, unknown>,
+  executionMode: PersonalSendReceiptEvidence["executionMode"],
 ): PersonalSendAdmission {
   return {
     sessionId: String(value.sessionId),
@@ -49,7 +55,7 @@ export function personalSendAdmission(
     workspaceId,
     fingerprint,
     receiptEvidence: {
-      ...receiptEvidence,
+      executionMode,
       ...(typeof value.historyInputHash === "string" && {
         historyInputHash: value.historyInputHash,
       }),

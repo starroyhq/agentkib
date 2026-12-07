@@ -645,7 +645,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           requestId: send.requestId,
           deviceId: send.deviceId,
         }),
-      ).toMatchObject({ status: "accepted", ack: response });
+      ).toMatchObject({ status: "accepted", executionMode: "claude-managed", ack: response });
       expect(await f.owner.request(send)).toEqual(response);
       expect(store.peek(second)?.work).toMatchObject([
         ...(before?.work ?? []),

@@ -37,7 +37,6 @@ import {
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
 } from "../../sessions/queue-personal-send";
-import { claudePersonalSendQueuePolicy } from "./claude-personal-send-queue-policy";
 import type {
   ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
@@ -607,9 +606,7 @@ export class ClaudeHostStateStore {
     key: string,
     admission: PersonalSendAdmission,
     readInput: () => { input: unknown; requiresAttachments: boolean },
-    policy: PersonalSendQueuePolicy = claudePersonalSendQueuePolicy(
-      this.scheduling.userDelegationPaused,
-    ),
+    policy: PersonalSendQueuePolicy,
   ) {
     return this.#transaction(
       key,

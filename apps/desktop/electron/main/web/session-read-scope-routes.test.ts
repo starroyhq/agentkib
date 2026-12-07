@@ -853,6 +853,25 @@ it.each([false, true])(
   },
 );
 
+it("allows LAN dispatch jumps only to registered sessions with default reads", async () => {
+  const host = await fixture("lan");
+  const peer = { label: "Worker", sessionId: "dispatch-peer", messageId: "first-message" };
+  const card = { dispatchId: "dispatch", direction: "sent", source: "worker-send", peer };
+  const event = { id: "event", kind: "tool-summary", worker_dispatch: card };
+  host.setEvents([event]);
+  const read = async () => {
+    const response = await host.get("events");
+    expect(response.status).toBe(200);
+    return JSON.parse(response.body).events;
+  };
+  expect(await read()).toEqual([event]);
+  host.peer.registered = false;
+  host.state.attribution++;
+  expect(await read()).toEqual([
+    { ...event, worker_dispatch: { ...card, peer: { label: peer.label } } },
+  ]);
+});
+
 it("keeps an old dispatch jump out of history when its peer moves after the scoped lookup", async () => {
   const host = await fixture("restricted", false, [allowed, alsoAllowed]);
   host.state.enabled = true;

@@ -1,3 +1,4 @@
+import { registeredWorkspaces } from "./server-lifecycle";
 import type { WebAccessService } from "./service";
 import { prepareSessionSourceLinks } from "./session-source-links";
 
@@ -43,6 +44,19 @@ export async function prepareWorkerDispatchLinks<T>(
     if (peer && ("sessionId" in peer || "messageId" in peer)) hasLink = true;
   }
   if (!hasLink) return () => value;
-  const known = await prepareSessionSourceLinks(svc, hash, [...ids]);
+  // The LAN history grant covers registered workspaces. It has no paired-workspace allowlist.
+  let registered: ReturnType<typeof registeredWorkspaces> | undefined;
+  const readLanSession = async (id: string) => {
+    const session = await svc.catalogSession(id);
+    if (session?.id !== id) return false;
+    registered ??= registeredWorkspaces(svc);
+    return (await registered).some(({ id }) => id === session.workspace_id);
+  };
+  const known = await prepareSessionSourceLinks(
+    svc,
+    hash,
+    [...ids],
+    svc.options.mode === "lan" ? readLanSession : undefined,
+  );
   return () => projectLinks(value, known());
 }

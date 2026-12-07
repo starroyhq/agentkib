@@ -38,6 +38,7 @@ export async function prepareSessionSourceLinks(
   svc: WebAccessService,
   hash: string,
   ids: string[],
+  catalogRead = (id: string): Promise<unknown> => sessionScope(svc, id, hash, false),
 ): Promise<() => ReadonlySet<string>> {
   if (!ids.length) return () => new Set();
   const replica = svc.options.scopeReplica?.();
@@ -52,7 +53,7 @@ export async function prepareSessionSourceLinks(
         return await scoped.execute((claim) =>
           svc.runtime({ operation: "catalog-scope", sessionId: id }, undefined, claim),
         );
-      if (await sessionScope(svc, id, hash, false)) return "catalog";
+      if (await catalogRead(id)) return "catalog";
     } catch {
       // A scoped refusal cannot fall back to an unclaimed read.
     }

@@ -1,8 +1,22 @@
 // @vitest-environment node
+import { EventEmitter } from "node:events";
 import { REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
 import { RuntimeRequestError } from "../runtime-host";
-import { dispatchClaude, requestSessionWithTerminalDisplay } from "./claude-dispatch";
+import {
+  dispatchClaude,
+  dispatchSemanticClaudeSend,
+  requestSessionWithTerminalDisplay,
+  reserveWebTurn,
+  WEB_ADMISSION_RELEASED,
+} from "./claude-dispatch";
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 it("keeps the live read working when a same-version runtime rejects the display field", async () => {
   const input = { host: { request: { operation: "live", sessionId: "session" } } };
@@ -33,6 +47,95 @@ const params = {
   deviceId: "owner",
   runtimeBootId: "boot",
 };
+it.each(["dispatch", "revoked", "closed", "timeout"] as const)(
+  "uses the host's priority reentry after split Claude preparation (%s)",
+  async (outcome) => {
+    const acquiring = deferred<{
+      requestId: string;
+      priority: "front";
+      deadline: number;
+      signal: AbortSignal;
+    }>();
+    const granted = deferred<(() => void) | undefined>();
+    const release = vi.fn();
+    const events = new EventEmitter();
+    let held = true;
+    const releaseInitial = vi.fn(() => {
+      held = false;
+    });
+    const gate = {
+      releaseInitial,
+      events,
+      held: () => held,
+      set: (holder?: unknown) => {
+        held = holder !== undefined;
+        if (!held) events.emit(WEB_ADMISSION_RELEASED);
+      },
+      acquireUser: vi.fn((request: Parameters<typeof acquiring.resolve>[0]) => {
+        acquiring.resolve(request);
+        return granted.promise;
+      }),
+    };
+    const active = new Map();
+    const slot = reserveWebTurn(active, params.sessionId, "send", gate);
+    const dispatch = vi.fn().mockResolvedValue({ accepted: true });
+    const validate = vi.fn(() => (outcome === "revoked" ? "authorization-changed" : undefined));
+    const prepared = deferred<{ ready: true; grant: string }>();
+    const send = dispatchSemanticClaudeSend(params, slot, {
+      wait: () => prepared.promise,
+      dispatch,
+      validate,
+    });
+    expect(held).toBe(false);
+    expect(releaseInitial).toHaveBeenCalledOnce();
+    expect(active.has(params.sessionId)).toBe(true);
+    held = true; // A schedule acquired admission while Claude was preparing.
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const before = Date.now();
+      prepared.resolve({ ready: true, grant: "prepared-grant" });
+      const request = await Promise.race([
+        acquiring.promise,
+        send.then(() => {
+          throw new Error("send settled before reaching the shared arbiter");
+        }),
+      ]);
+      expect(request).toMatchObject({ requestId: params.requestId, priority: "front" });
+      expect(request.deadline - before).toBeGreaterThanOrEqual(5_000);
+      expect(request.deadline - Date.now()).toBeLessThanOrEqual(5_000);
+      expect(validate).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+
+      if (outcome === "closed") {
+        slot.release();
+        expect(request.signal.aborted).toBe(true);
+      }
+      if (outcome === "timeout") clock.mockReturnValue(request.deadline);
+      granted.resolve(release);
+      if (outcome === "dispatch") {
+        await expect(send).resolves.toEqual({ accepted: true });
+        expect(validate).toHaveBeenCalledOnce();
+        expect(dispatch).toHaveBeenCalledExactlyOnceWith({ grant: "prepared-grant" });
+      } else {
+        await expect(send).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(dispatch).not.toHaveBeenCalled();
+      }
+    } finally {
+      clock.mockRestore();
+      granted.resolve(undefined);
+      slot.release();
+      held = false;
+      events.emit(WEB_ADMISSION_RELEASED);
+      await send;
+    }
+    expect(release).toHaveBeenCalledOnce();
+    expect(active.size).toBe(0);
+  },
+);
+
 it.each(["web-busy", "stale-Claude-revision", "claude-bridge-disconnected"])(
   "confirms a %s preflight rejection without retrying the mutation",
   async (message) => {

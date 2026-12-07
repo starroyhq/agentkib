@@ -15,10 +15,19 @@ import { once, type EventEmitter } from "node:events";
 
 export const CLAUDE_SEND_ADMISSION_PHASES = "claude-send-admission-phases";
 export const WEB_ADMISSION_RELEASED = "admission-released";
-const ADMISSION_REENTRY_MS = 750;
+const ADMISSION_EVENT_WAIT_MS = 750;
+const ADMISSION_REENTRY_MS = 5_000;
+
+type WebAdmissionReentry = {
+  holder: LocalRuntimeTraceLockHolder;
+  requestId: string;
+  deadline: number;
+  signal: AbortSignal;
+  priority: "front";
+};
 
 export async function waitForWebAdmission(take: () => boolean, events: EventEmitter) {
-  const deadline = AbortSignal.timeout(ADMISSION_REENTRY_MS);
+  const deadline = AbortSignal.timeout(ADMISSION_EVENT_WAIT_MS);
   while (!deadline.aborted) {
     if (take()) return true;
     try {
@@ -35,31 +44,66 @@ export function reserveWebTurn(
   active: Map<string, LocalRuntimeTraceLockHolder>,
   sessionId: string | undefined,
   operation: string,
-  gate: { held(): boolean; set(holder?: LocalRuntimeTraceLockHolder): void; events: EventEmitter },
+  gate: { signal?: AbortSignal } & (
+    | {
+        held(): boolean;
+        set(holder?: LocalRuntimeTraceLockHolder): void;
+        events: EventEmitter;
+      }
+    | {
+        releaseInitial(): void;
+        acquireUser(input: WebAdmissionReentry): Promise<(() => void) | undefined>;
+      }
+  ),
 ) {
   const holder = webControlLock(operation);
-  gate.set(holder);
+  let releaseGlobal: (() => void) | undefined;
+  if ("releaseInitial" in gate) releaseGlobal = () => gate.releaseInitial();
+  else {
+    gate.set(holder);
+    releaseGlobal = () => gate.set();
+  }
   if (sessionId) active.set(sessionId, holder);
-  let globalHeld = true;
-  let released = false;
+  const closed = new AbortController();
+  const signal = gate.signal ? AbortSignal.any([closed.signal, gate.signal]) : closed.signal;
+  const isOpen = () => !signal.aborted;
   const yieldGlobal = () => {
-    if (!globalHeld) return;
-    globalHeld = false;
-    gate.set();
+    const release = releaseGlobal;
+    releaseGlobal = undefined;
+    release?.();
   };
   return {
     yieldGlobal,
-    isOpen: () => !released,
-    resumeGlobal: () =>
-      waitForWebAdmission(() => {
-        if (released || gate.held()) return false;
-        globalHeld = true;
-        gate.set(webControlLock(operation));
-        return true;
-      }, gate.events),
+    isOpen,
+    resumeGlobal: async (requestId: string) => {
+      if (!isOpen()) return false;
+      if (!("acquireUser" in gate))
+        return waitForWebAdmission(() => {
+          if (!isOpen() || gate.held()) return false;
+          gate.set(webControlLock(operation));
+          releaseGlobal = () => gate.set();
+          return true;
+        }, gate.events);
+      const deadline = Date.now() + ADMISSION_REENTRY_MS;
+      const waiting = AbortSignal.any([signal, AbortSignal.timeout(ADMISSION_REENTRY_MS)]);
+      const release = await gate.acquireUser({
+        holder: webControlLock(operation),
+        requestId,
+        deadline,
+        signal: waiting,
+        priority: "front",
+      });
+      if (!release) return false;
+      if (waiting.aborted || Date.now() >= deadline) {
+        release();
+        return false;
+      }
+      releaseGlobal = release;
+      return true;
+    },
     release: () => {
-      if (released) return;
-      released = true;
+      if (closed.signal.aborted) return;
+      closed.abort();
       if (sessionId) active.delete(sessionId);
       yieldGlobal();
     },
@@ -320,7 +364,8 @@ export async function dispatchSemanticClaudeSend(
     return prepared;
   if (!("grant" in prepared) || typeof prepared.grant !== "string")
     return unsettledClaudeSend(params);
-  if (!(await slot.resumeGlobal())) return unsettledClaudeSend(params);
+  if (typeof params.requestId !== "string" || !(await slot.resumeGlobal(params.requestId)))
+    return unsettledClaudeSend(params);
   const refusal = await options.validate();
   if (refusal || !slot.isOpen()) return unsettledClaudeSend(params, refusal || undefined);
   return options.dispatch({ grant: prepared.grant });

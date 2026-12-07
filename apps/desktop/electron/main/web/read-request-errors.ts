@@ -21,7 +21,6 @@ const runtimeReads = new Set([
   "events",
   "history-outline",
   "history-summary",
-  "history-projection-features",
   "goal",
   "live",
   "provider-options",

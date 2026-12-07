@@ -1,4 +1,5 @@
 import {
+  parseRemoteErrorCode,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT as errors,
   REMOTE_ROUTE,
@@ -6,11 +7,12 @@ import {
   type HistoryProjectionAccess,
   type HistoryProjectionFeatures,
 } from "@agentkib/runtime-protocol";
+import { snapshotField } from "../catalog-stream";
 import { HttpError } from "../http-error";
 import { runtimeReadDetail } from "../read-request-errors";
 import { scopedSessionRead } from "./session-reads";
 import { mapScopeFailure } from "../session-read-routes";
-import { supportsScopedHttpReads, type ScopedSessionRead } from "../session-read-exit";
+import { supportsScopedHttpReads } from "../session-read-exit";
 import type { RouteContext } from "../service-types";
 import type { ConversationResponse } from "../conversation-transport";
 import type { WebAccessService } from "../service";
@@ -53,21 +55,13 @@ export async function underHistoryScope(
   res: ConversationResponse,
   hash: string,
   request: { sessionId: string; operation: string },
-  existing?: ScopedSessionRead,
-  expectedWorkspace?: string,
 ) {
   svc.grant(hash);
   const stamp = svc.grantStamp(hash);
-  const pending =
-    existing ?? (await scopedSessionRead(svc, res, hash, request.sessionId, true, false, true));
+  const pending = await scopedSessionRead(svc, res, hash, request.sessionId, true, false, true);
   if (!pending) throw HttpError.fromContract(errors.accessChanged);
   try {
-    const read = await pending.execute((claim) =>
-      svc.runtime(request, undefined, {
-        ...claim,
-        ...(expectedWorkspace && { expect: { workspaceId: expectedWorkspace } }),
-      }),
-    );
+    const read = await pending.execute((claim) => svc.runtime(request, undefined, claim));
     read.assertCurrent();
     return read.result;
   } catch (error) {
@@ -90,29 +84,25 @@ export async function underHistoryScope(
   }
 }
 
-export async function readHistoryProjectionFeatures(
+export function sessionHistoryFeatures(
   svc: WebAccessService,
-  res: ConversationResponse,
-  hash: string,
-  sessionId: string,
-  workspaceId: string,
-  scoped?: ScopedSessionRead,
-): Promise<HistoryProjectionFeatures> {
-  if (Object.keys(historyProjectionAccess(svc)).length === 0) return {};
-  try {
-    return (await underHistoryScope(
-      svc,
-      res,
-      hash,
-      { sessionId, operation: "history-projection-features" },
-      scoped,
-      workspaceId,
-    )) as HistoryProjectionFeatures;
-  } catch (error) {
-    if (error instanceof HttpError && error.code === REMOTE_ERROR_CODES.workspaceNotAuthorized)
-      return {};
-    throw error;
+  result: unknown,
+): HistoryProjectionFeatures {
+  const access = historyProjectionAccess(svc);
+  const declared = snapshotField(result, "features");
+  const features: HistoryProjectionFeatures = {};
+  const keys = [
+    ...(access[contract.outline.capability] ? [contract.outline.feature] : []),
+    ...(access[contract.summary.capability] ? Object.values(contract.summary.features) : []),
+  ];
+  for (const key of keys) {
+    const row = snapshotField(declared, key);
+    const available = snapshotField(row, "available");
+    if (typeof available !== "boolean") continue;
+    const reason = parseRemoteErrorCode(snapshotField(row, "reason"));
+    features[key] = { available, ...(reason && { reason }) };
   }
+  return features;
 }
 
 export function matchHistoryProjection(

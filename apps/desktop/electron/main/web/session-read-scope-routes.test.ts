@@ -176,7 +176,14 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
       capabilities: {
         status: "idle",
         executionMode: "codex-managed",
-        features: { send: { available: true } },
+        features: {
+          send: { available: true },
+          ...(state.historyProjectionSession && {
+            historyOutline: { available: true },
+            historyChanges: { available: true },
+            historySources: { available: true },
+          }),
+        },
       },
       events: page,
       "desktop-events": state.desktopDirect ? { handled: true, page } : { handled: false },
@@ -186,13 +193,6 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
         ...projection,
         sources: { rows: [], available: true, total: 0, nextCursor: null },
       },
-      "history-projection-features": state.historyProjectionSession
-        ? {
-            historyOutline: { available: true },
-            historyChanges: { available: true },
-            historySources: { available: true },
-          }
-        : {},
     };
     if (typeof operation !== "string" || !Object.hasOwn(results, operation))
       throw new Error("Unexpected fixture read");

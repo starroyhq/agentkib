@@ -38,7 +38,6 @@ const sessionReads = new Set([
   "events",
   "history-outline",
   "history-summary",
-  "history-projection-features",
   "desktop-events",
   "catalog-scope",
   "capabilities",

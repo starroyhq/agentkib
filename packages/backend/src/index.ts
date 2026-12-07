@@ -4,7 +4,7 @@ import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/w
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
-import { requestHistoryProjection } from "./session-history-projection-routing";
+import * as historyProjection from "./session-history-projection-routing";
 import type { NativeHistoryWork } from "./native-history-work";
 import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
 import { withSessionActivities } from "./session-activities";
@@ -178,6 +178,7 @@ import {
   ownerReadMethods,
   readMethod,
   runtimeHandshake,
+  requestSessionNotification,
   runtimeInfo,
   runtimePreferences,
   updateRuntimeOnboarding,
@@ -2877,7 +2878,12 @@ export class TypeScriptBackend {
           this.#orchestration?.registry,
           host?.request ?? params,
           host?.standaloneDelete === true,
-          () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+          () =>
+            historyProjection.withHistoryProjectionFeatures(
+              this.#sessions!,
+              host?.request ?? params,
+              () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+            ),
         );
       });
     const dispatch = (check?: ScopeDispatchCheck) => {
@@ -2934,7 +2940,7 @@ export class TypeScriptBackend {
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
-    const history = requestHistoryProjection(this.#sessions!, request);
+    const history = historyProjection.requestHistoryProjection(this.#sessions!, request);
     if (history !== undefined) return history;
     if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
       return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
@@ -2957,29 +2963,12 @@ export class TypeScriptBackend {
       if (!approvalAudit) throw new Error("invalid-approval-audit-source");
       return this.#recordExpiredApproval(input, approvalAudit);
     }
-    if (!target && params.operation === "notification-lead-report-wait") {
-      const input = parameters(
-        z.strictObject({
-          operation: z.literal("notification-lead-report-wait"),
-          sessionId: z.string().min(1).max(256),
-          workspaceIds: z.array(z.string().min(1).max(256)).optional(),
-        }),
-        params,
-      );
-      return this.#orchestration?.notificationReportWait(input.sessionId, input.workspaceIds);
-    }
-    if (!target && params.operation === "notification-worker-status") {
-      const input = parameters(
-        z.strictObject({
-          operation: z.literal("notification-worker-status"),
-          sessionIds: z.array(z.string().min(1).max(256)).min(1).max(16),
-          kind: z.enum(["completed", "failed", "approval", "question"]),
-        }),
-        params,
-      );
-      if (!this.#orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
-      return this.#orchestration.workerNotificationStatus(input.sessionIds, input.kind);
-    }
+    if (
+      !target &&
+      (params.operation === "notification-lead-report-wait" ||
+        params.operation === "notification-worker-status")
+    )
+      return requestSessionNotification(params, this.#orchestration);
     if (!target && params.operation === "user-todo")
       return requestUserTodo(this.#orchestration?.userTodos, params);
     if (target === "claude-code") return this.#requestClaudeManaged(params);

@@ -3,11 +3,13 @@ import {
   PROTOCOL_VERSION,
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CONTRACT,
+  REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   type RuntimeHandshakeResult,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import type { Doctor } from "./doctor";
+import type { OrchestrationService } from "./orchestration-service";
 import type { Git } from "./git";
 import { userHome } from "./mcp-config-read";
 import {
@@ -18,7 +20,14 @@ import {
   writePreference,
 } from "./preferences";
 import type { QuotaOwner } from "./quota";
-import { invalidParams, objectParams, RpcFault, stringField, unsignedField } from "./rpc";
+import {
+  invalidParams,
+  objectParams,
+  parameters,
+  RpcFault,
+  stringField,
+  unsignedField,
+} from "./rpc";
 import type { RuntimeMethodRegistration } from "./runtime-method-scheduler";
 import type { BackendStore } from "./store";
 
@@ -219,4 +228,33 @@ export function runtimeInfo(
     ...preferences,
     boot,
   };
+}
+
+export function requestSessionNotification(
+  params: Record<string, unknown>,
+  orchestration?: Pick<OrchestrationService, "notificationReportWait" | "workerNotificationStatus">,
+) {
+  if (params.operation === "notification-lead-report-wait") {
+    const input = parameters(
+      z.strictObject({
+        operation: z.literal("notification-lead-report-wait"),
+        sessionId: z.string().min(1).max(256),
+        workspaceIds: z.array(z.string().min(1).max(256)).optional(),
+      }),
+      params,
+    );
+    return orchestration?.notificationReportWait(input.sessionId, input.workspaceIds);
+  }
+  if (params.operation === "notification-worker-status") {
+    const input = parameters(
+      z.strictObject({
+        operation: z.literal("notification-worker-status"),
+        sessionIds: z.array(z.string().min(1).max(256)).min(1).max(16),
+        kind: z.enum(["completed", "failed", "approval", "question"]),
+      }),
+      params,
+    );
+    if (!orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
+    return orchestration.workerNotificationStatus(input.sessionIds, input.kind);
+  }
 }

@@ -66,6 +66,53 @@ it("atomically saves one copy for 100 reads of the same running snapshot", () =>
   expect(io.syncs).toBe(process.platform === "win32" ? 100 : 2);
 });
 
+it("writes only a safe command title for background tasks", () => {
+  const { file, record } = fixture();
+  const backgroundTasks = [
+    { kind: "command", commandTitle: "sleep 30" },
+    {
+      kind: "command",
+      commandTitle: String.raw`curl --header 'Authorization: Bearer fixture-value' --config ../private.conf -o C:\private\result && cat '/private/file with spaces'`,
+    },
+    { kind: "command", commandTitle: "./private/runner.sh" },
+    { kind: "command", commandTitle: "npm run " + "測".repeat(200), extra: true },
+    { kind: "command", commandTitle: { unexpected: "fixture-value" } },
+    { kind: "command" },
+  ];
+  record.snapshot.backgroundTasks = backgroundTasks;
+  writeClaudeRecord(file, record);
+  const persistedTasks = [
+    { kind: "command", commandTitle: "sleep …" },
+    { kind: "command", commandTitle: "curl …" },
+    { kind: "command" },
+    { kind: "command", commandTitle: "npm …", extra: true },
+    { kind: "command" },
+    { kind: "command" },
+  ];
+  expect(JSON.parse(fs.readFileSync(file, "utf8")).snapshot.backgroundTasks).toEqual(
+    persistedTasks,
+  );
+  expect(readClaudeRecord(file, record.id)?.snapshot.backgroundTasks).toEqual(persistedTasks);
+  expect(backgroundTasks[0].commandTitle).toBe("sleep 30");
+});
+
+it("normalizes untrusted command titles when reading existing records", () => {
+  const { file, record } = fixture();
+  const backgroundTasks = [
+    { kind: "command", commandTitle: "bash /private/fixture.sh" },
+    { kind: "command", commandTitle: 42 },
+    { kind: "command", description: "Existing background task" },
+    { kind: "subagent", description: "Existing subagent", futureField: true },
+  ];
+  fs.writeFileSync(file, JSON.stringify({ ...record, snapshot: { backgroundTasks } }));
+  expect(readClaudeRecord(file, record.id)?.snapshot.backgroundTasks).toEqual([
+    { kind: "command", commandTitle: "bash …" },
+    { kind: "command" },
+    backgroundTasks[2],
+    backgroundTasks[3],
+  ]);
+});
+
 it("rewrites an externally changed record even if its size and modification time were restored", () => {
   const { file, record } = fixture();
   writeClaudeRecord(file, record);

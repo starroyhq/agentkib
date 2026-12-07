@@ -71,18 +71,18 @@ Native memory uses a separate local SQLite cache containing redacted text. The p
 
 Insights defaults to the last 30 local calendar days, including today. Select 7, 30 or 90 days, this year, the last 52 weeks, or a custom range; custom dates must be valid, ordered, no later than today, and span at most 366 days. The selected range is remembered locally. Totals, active days, the heatmap and trend charts follow the same range and Agent/workspace/repository filters. Trends support daily, weekly and monthly aggregation, using shorter intervals for shorter ranges. The current streak is counted backwards from today (or yesterday when today has no activity), independently of the selected dates but with the same filters; the longest streak is for the selected period.
 
-Quota collection runs independently of workspace refreshes and local cost scans, with at most two providers at once. Each provider publishes its result immediately and retains its last-good cache on failure. Unknown usage stays unknown, including Windows placeholder percentages. Diagnostics keep separate provider attempts, successes and errors; expired reset times request a refresh instead of showing a future countdown.
+Quota collection runs independently of workspace refreshes and local cost scans and reads Codex and Claude Code in parallel. Each provider publishes its result immediately and retains its last-good sample when a read fails. Unknown usage stays unknown. Diagnostics keep separate provider attempts, successes and errors; expired reset times request a refresh instead of showing a future countdown.
 
 The local usage estimate panel shows today's USD estimate and tokens, a rolling 30-day USD estimate, daily cost/token trends and model details. These are API-price estimates from this machine's native Codex/Claude logs, not the selected quota account's usage or actual bill. It excludes other tools' mirrored/imported histories. Dates use the collector machine's local timezone, shown in the panel. Unpriced models and incomplete history remain visible; missing days are not filled with invented zeroes. Cost cache, progress and errors are independent of quota. See [collector builds and validation](development/quota-collector.md).
 
-Quota collection is separate from Claude Code managed execution, which never reads credentials (see [Claude usage](agents/claude-code-managed.md)). Quotas come from a bundled third-party sidecar (patched CodexBarCLI 0.83.0 on macOS and Linux, patched Win-CodexBar 0.70.0 on Windows x64) that runs with your user environment, and only on a manual refresh or after you turn on "Automatically get quota" (off by default). AgentKib itself does not read provider credentials: it parses the sidecar's JSON, keeps the normalized windows, balances, reset times, account email and plan, and redacts credential-like text from errors. The sidecar, however, may read credentials. Depending on its configuration, the collector may use these Claude sources:
+Quota collection is separate from Claude Code managed execution, which never reads credentials (see [Claude usage](agents/claude-code-managed.md)). It runs only on a manual refresh or after you turn on "Automatically get quota" (off by default). AgentKib reads quotas through each official CLI and its existing sign-in, and does not read provider credentials itself:
 
-- The claude.ai `sessionKey` cookie, imported from a browser profile (the documented locations are macOS Safari, Chrome-family and Firefox) or supplied as a manual cookie header.
-- A probe that runs the `claude` CLI in a pseudo-terminal to read `/usage`.
-- Claude Code's OAuth credentials (CodexBar's own cache, `~/.claude/.credentials.json`, or the `Claude Code-credentials` Keychain item), used against `api.anthropic.com`.
-- For cost totals, a scan of local Claude Code session logs (`projects/**/*.jsonl`) for per-model token counts.
+- Codex: a temporary `codex app-server` answers `account/read` and `account/rateLimits/read`. Only ChatGPT sign-in is supported. The account, and the selected workspace when the app-server reports one, must match before and after the read.
+- Claude Code: `claude auth status --json` runs before and after a one-off `claude -p` session that only sends `/usage`, with no tools, hooks, MCP servers, setting sources or session persistence; the result must show no model turn. Only claude.ai sign-in with the first-party API provider is supported. The CLI runs with its own sign-in profile; inherited API credentials, runner settings and endpoint overrides are not passed to it.
 
-Provider authentication and source selection remain owned by the upstream collector and its configuration; AgentKib does not select a new credential source during this upgrade. When no CodexBar configuration exists on macOS/Linux, AgentKib only enables installed providers (Codex, Claude Code and Cursor). Existing CodexBar configuration or `CODEXBAR_CONFIG` takes precedence. Windows uses its own settings, including `CODEXBAR_CONFIG` or `%APPDATA%\CodexBar\settings.json`. Diagnostics show the configuration source. Quota uses the patched `dashboard --no-local-costs --provider …` path; unsupported external collectors retain cached data and ask for an update rather than falling back to mixed collection. Local costs use a separate native-only command.
+Each read stops after 15 seconds. A successful read replaces that provider's whole sample: windows, Codex credits or Claude extra usage, reset times, account email and plan. A temporary failure keeps the previous sample and its time, records the error and backs off for up to 15 minutes. Signed out, not installed or unsupported is saved as a status only. Organization IDs and in-process account keys stay out of the snapshot, IPC and diagnostics, and a failed read never presents an old email as the current sign-in. AgentKib no longer collects Cursor quotas or reads a CodexBar configuration.
+
+Local costs use the bundled collector (patched CodexBarCLI 0.83.0 on macOS and Linux, patched Win-CodexBar 0.70.0 on Windows x64). It only accepts the fixed native-only cost command for Codex or Claude, runs without `CODEXBAR_CONFIG`, and has no Windows ARM64 build.
 
 ### Inside a workspace
 
@@ -246,18 +246,18 @@ Platform setup and known limitations are documented in the [Windows guide](devel
 
 洞察默认展示包含今天的近 30 个本地自然日，可切换近 7／30／90 天、今年、近 52 周或自定义日期。自定义范围须为有效日期，开始不晚于结束、不能选择未来日期，最长 366 天；所选范围会在本机记住。总量、活跃天数、热力图和趋势图遵循相同时间范围及 Agent／工作区／仓库筛选。趋势可按日、周、月汇总，短范围默认采用更细粒度。当前连续活跃独立于所选日期，保留同样的筛选条件，从今天（今天无活动时从昨天）向前统计；最长连续活跃仅统计所选期间。
 
-额度采集不等待工作区刷新或本机费用扫描，最多并发两个 Provider，每个完成后立即显示。失败保留上次成功数据，未知用量保持未知，包括 Windows 的占位百分比。诊断分别保存各 Provider 的尝试、成功时间与错误；已过期的重置时间提示刷新。
+额度采集不等待工作区刷新或本机费用扫描，Codex 与 Claude Code 并行读取，每个完成后立即显示。读取失败保留上次成功数据，未知用量保持未知。诊断分别保存各 Provider 的尝试、成功时间与错误；已过期的重置时间提示刷新。
 
 “本机用量估算”显示今日 USD 估算费用和 Token、近 30 天费用、每日费用／Token 趋势和模型明细。数据仅来自本机原生 Codex/Claude 日志，排除其他工具镜像和导入记录；不归属当前额度账号，不是实际账单。日期按采集机器自然日计算，页面标明时区；未定价模型、不完整历史和未知值明确展示，缺失日期不补零。费用与额度分别缓存、更新和报错。构建与隔离验证见[采集器说明](development/quota-collector.md)。
 
-额度采集与 Claude Code 托管执行是两条独立路径，托管执行不读取凭据（见 [Claude 使用说明](agents/claude-code-managed.md)）。额度由随应用打包的第三方 sidecar 采集（macOS 与 Linux 为带补丁的 CodexBarCLI 0.83.0，Windows x64 为带补丁的 Win-CodexBar 0.70.0），它以你的用户环境运行，只在手动刷新或你开启“自动获取额度”（默认关闭）后启动。AgentKib 自身不读取各 Provider 的凭据：它解析 sidecar 输出的 JSON，保留标准化后的额度窗口、余额、重置时间、账号邮箱与套餐，并对错误信息脱敏；但 sidecar 可能读取凭据。依照采集器配置，Claude 可能使用以下来源：
+额度采集与 Claude Code 托管执行是两条独立路径，托管执行不读取凭据（见 [Claude 使用说明](agents/claude-code-managed.md)）。额度只在手动刷新或你开启“自动获取额度”（默认关闭）后运行。AgentKib 通过各家官方 CLI 及其现有登录读取额度，自身不读取各 Provider 的凭据：
 
-- claude.ai 的 `sessionKey` Cookie，从浏览器配置文件导入（文档列出的位置是 macOS 的 Safari、Chrome 系浏览器和 Firefox），或使用手动提供的 Cookie 头。
-- 在伪终端中运行 `claude` CLI 读取 `/usage` 的探测。
-- Claude Code 的 OAuth 凭据（CodexBar 自己的缓存、`~/.claude/.credentials.json`，或 Keychain 项 `Claude Code-credentials`），用于访问 `api.anthropic.com`。
-- 为统计费用，扫描本地 Claude Code 会话日志（`projects/**/*.jsonl`）里按模型记录的 Token 数量。
+- Codex：启动临时的 `codex app-server`，读取 `account/read` 和 `account/rateLimits/read`。只支持 ChatGPT 登录。读取前后的账号，以及 app-server 报告的所选工作区，必须一致。
+- Claude Code：在一次性的 `claude -p` 会话前后各运行一次 `claude auth status --json`。该会话只发送 `/usage`，不加载工具、hooks、MCP 服务和设置来源，也不保存会话，结果必须没有模型轮次。只支持 claude.ai 登录且使用官方 API 提供方。CLI 使用自己的登录配置，继承来的 API 凭据、运行器设置和端点覆盖不会传给它。
 
-Provider 的认证与来源选择继续由上游采集器及其配置决定，本次升级不替用户选择新的凭据来源。macOS/Linux 没有配置时，AgentKib 只启用已安装的 Codex、Claude Code、Cursor；已有配置或 `CODEXBAR_CONFIG` 优先。Windows 使用其设置，包括 `CODEXBAR_CONFIG` 或 `%APPDATA%\CodexBar\settings.json`，诊断显示实际配置来源。额度使用带补丁的 `dashboard --no-local-costs --provider …`；外部采集器不支持时保留缓存并提示更新，不退回混合采集。费用通过独立的严格原生来源命令统计。
+每次读取最长 15 秒。成功时替换该 Provider 的整份样本：额度窗口、Codex 余额或 Claude 额外用量、重置时间、账号邮箱与套餐。暂时读取失败时保留原样本和采样时间，记录错误并退避，最长 15 分钟。未登录、未安装或不支持时只保存该状态。组织 ID 和进程内账号键不进入快照、IPC 或诊断，读取失败也不会把旧邮箱当作当前登录账号。AgentKib 不再采集 Cursor 额度，也不读取 CodexBar 配置。
+
+本机费用使用随应用打包的采集器（macOS 与 Linux 为带补丁的 CodexBarCLI 0.83.0，Windows x64 为带补丁的 Win-CodexBar 0.70.0）。它只接受 Codex 或 Claude 的固定原生费用命令，运行时不带 `CODEXBAR_CONFIG`，Windows ARM64 没有对应构建。
 
 ### 工作区内
 

@@ -11,7 +11,20 @@
 // (under 2 MiB) and `sprint-evidence/`. Writes the shape to
 // `sprint-evidence/shape.json`. Defaults to 1 GiB.
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -24,36 +37,55 @@ if (args.length !== 1 || !Number.isSafeInteger(target) || target < 2 * 1024 ** 2
 const root = realpathSync(args[0]);
 const inside = (base, file) => {
   const relative = path.relative(base, file);
-  return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 };
-const bases = [realpathSync(tmpdir()), ...(process.platform === "darwin" ? [realpathSync("/tmp")] : [])];
-if (!bases.some((base) => inside(base, root))) throw new Error("The sandbox must be under the temporary directory");
+const bases = [
+  realpathSync(tmpdir()),
+  ...(process.platform === "darwin" ? [realpathSync("/tmp")] : []),
+];
+if (!bases.some((base) => inside(base, root)))
+  throw new Error("The sandbox must be under the temporary directory");
 
-const seed = JSON.parse(readFileSync(path.join(root, "sprint-fixture.json"), "utf8"));
+function sandboxPath(candidate, label) {
+  const resolved = realpathSync(candidate);
+  if (!inside(root, resolved)) throw new Error(`${label} is outside the sandbox`);
+  return resolved;
+}
+
+const marker = sandboxPath(path.join(root, "sprint-fixture.json"), "sprint-fixture.json");
+const seed = JSON.parse(readFileSync(marker, "utf8"));
 if (!seed.realTerminalReady || !seed.terminatedAt) throw new Error("Stop the terminal first");
-if (!inside(root, realpathSync(seed.dataDir))) throw new Error("dataDir is outside the sandbox");
-const evidence = realpathSync(path.join(root, "sprint-evidence"));
-if (!inside(root, evidence)) throw new Error("sprint-evidence is outside the sandbox");
+sandboxPath(seed.dataDir, "dataDir");
+const evidence = sandboxPath(path.join(root, "sprint-evidence"), "sprint-evidence");
 const evidenceFile = path.join(evidence, "shape.json");
 if (lstatSync(evidenceFile, { throwIfNoEntry: false })?.isSymbolicLink())
   throw new Error("shape.json must not be a symbolic link");
 if (!/^[a-f0-9-]{36}$/.test(seed.leadNativeId)) throw new Error("Invalid leadNativeId");
 const nativeId = seed.leadNativeId;
-const workspace = path.join(root, "workspace");
-const projects = path.join(root, "home/.claude/projects");
-const matches = readdirSync(projects)
-  .map((project) => path.join(projects, project, `${nativeId}.jsonl`))
-  .filter((file) => {
-    try {
-      return statSync(file).isFile();
-    } catch {
-      return false;
-    }
-  });
+const workspace = sandboxPath(path.join(root, "workspace"), "workspace");
+let projects = root;
+for (const component of ["home", ".claude", "projects"])
+  projects = sandboxPath(path.join(projects, component), component);
+
+const matches = [];
+for (const entry of readdirSync(projects, { withFileTypes: true })) {
+  if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+  const project = sandboxPath(path.join(projects, entry.name), "project directory");
+  if (!statSync(project).isDirectory()) continue;
+  const candidate = path.join(project, `${nativeId}.jsonl`);
+  if (!lstatSync(candidate, { throwIfNoEntry: false })) continue;
+  const transcript = sandboxPath(candidate, "bootstrap transcript");
+  if (statSync(transcript).isFile()) matches.push(transcript);
+}
 if (matches.length !== 1) throw new Error(`Expected one ${nativeId}.jsonl`);
-const filename = realpathSync(matches[0]);
-if (!inside(root, filename) || statSync(filename).size >= 2 * 1024 ** 2)
-  throw new Error("The bootstrap transcript must be in the sandbox and under 2 MiB; do not grow it twice");
+const filename = matches[0];
+if (statSync(filename).size >= 2 * 1024 ** 2)
+  throw new Error("The bootstrap transcript must be under 2 MiB; do not grow it twice");
 const bootstrap = readFileSync(filename, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 if (!bootstrap.length || bootstrap.some((row) => row.sessionId && row.sessionId !== nativeId))
   throw new Error("The bootstrap transcript belongs to another session");
@@ -146,9 +178,19 @@ try {
   closeSync(out);
 }
 renameSync(temporary, filename);
-writeFileSync(
-  evidenceFile,
-  `${JSON.stringify({ ...shape, beforeBytes: Number(seed.initialBytes), afterBytes: statSync(filename).size, bootstrapRows: bootstrap.length }, null, 2)}\n`,
-  { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW },
+// Replacing the directory entry leaves any existing hard-link target intact.
+const evidenceTemp = mkdtempSync(path.join(evidence, ".shape-"));
+try {
+  const output = path.join(evidenceTemp, "shape.json");
+  writeFileSync(
+    output,
+    `${JSON.stringify({ ...shape, beforeBytes: Number(seed.initialBytes), afterBytes: statSync(filename).size, bootstrapRows: bootstrap.length }, null, 2)}\n`,
+    { flag: "wx" },
+  );
+  renameSync(output, evidenceFile);
+} finally {
+  rmSync(evidenceTemp, { recursive: true, force: true });
+}
+console.log(
+  `${filename}: ${statSync(filename).size} bytes, ${shape.compactions} compactions, ${shape.toolResults} tool results`,
 );
-console.log(`${filename}: ${statSync(filename).size} bytes, ${shape.compactions} compactions, ${shape.toolResults} tool results`);

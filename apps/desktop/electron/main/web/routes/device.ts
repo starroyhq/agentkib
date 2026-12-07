@@ -16,7 +16,11 @@ import { RuntimeRequestError } from "../../runtime-host";
 import { catalogReadRequest, snapshotField } from "../catalog-stream";
 import type { PushSendInput, PushSendResult } from "../relay/manager";
 import { pushPublicKey } from "../../push/envelope";
-import { LEAD_REPORT_TIMEOUT_MS, leadReportCopy } from "../../push/lead-report-wait";
+import {
+  LEAD_REPORT_TIMEOUT_MS,
+  leadReportSummary,
+  type LeadReportNoticeWait,
+} from "../../push/lead-report-wait";
 import type { PushAlertContext, PushAlertKind, PushTarget } from "../../push/notifier";
 import { projectNotificationActivity, type NotificationActivitySession } from "../../push/activity";
 import {
@@ -158,9 +162,9 @@ export async function notificationAlertContext(
         sessionId: session.indexedSessionId ?? session.id,
         ...(svc.isFullAccess(device) ? {} : { workspaceIds: svc.config.allowedWorkspaceIds ?? [] }),
       })
-      .catch(() => undefined)) as { count: number; since: number } | undefined;
+      .catch(() => undefined)) as LeadReportNoticeWait | undefined;
     if (!isCurrent() || !wait?.count || Date.now() < wait.since + LEAD_REPORT_TIMEOUT_MS) return;
-    return { ...context, summary: leadReportCopy["en-US"](wait.count) };
+    return { ...context, summary: leadReportSummary(wait) };
   }
   if (
     credential.push.approvalActions !== 1 ||

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { completeNativeDeleteReceipt, isPendingNativeReceipt } from "../../control-receipt";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -53,9 +54,18 @@ type Host = {
   isShuttingDown(): boolean;
   queueHasWork(sessionId: string): boolean;
   forgetSession(sessionId: string): void;
+  sessionGone?(sessionId: string): Promise<void>;
   catalogChanged?(): void;
 };
 type RunnerState = { busy: boolean; revision: unknown };
+type DeleteProof = {
+  sessionId: string;
+  deviceId: string;
+  workspaceId: string;
+  workspace: string;
+  nativeId: string;
+  source: string;
+};
 const unavailable = (reason: string) => ({ available: false, reason });
 const available = (supported: boolean) =>
   supported ? { available: true } : unavailable("unsupported-operation");
@@ -64,6 +74,8 @@ const refusal = (reason: string) => new DevinManagementRefusal(reason);
 export class DevinManagementControls {
   #managing = new Set<string>();
   #sending = new Map<string, number>();
+  // The ledger binds the request; this boot alone observed its store before dispatch.
+  #deleteProofs = new Map<string, DeleteProof>();
   #client: DevinSessionManagement;
 
   constructor(
@@ -133,6 +145,60 @@ export class DevinManagementControls {
     );
   }
 
+  async receipt(value: unknown, deviceId: string): Promise<unknown> {
+    const { dataDir, runtimeBootId, sessions, store } = this.host;
+    if (
+      !isPendingNativeReceipt(value) ||
+      value.operation !== "delete" ||
+      value.executionMode !== DEVIN_EXECUTION_MODE ||
+      value.runtimeBootId !== runtimeBootId
+    )
+      return value;
+    const { requestId, sessionId, workspaceId } = value;
+    const proof = this.#deleteProofs.get(requestId);
+    if (
+      proof?.deviceId !== deviceId ||
+      proof.sessionId !== sessionId ||
+      proof.workspaceId !== workspaceId ||
+      this.isManaging(sessionId)
+    )
+      return value;
+    this.#managing.add(sessionId);
+    try {
+      const snapshot = await sessions.devinManagementSnapshot(proof.nativeId, proof.workspace);
+      if (snapshot?.state !== "absent" || snapshot.source !== proof.source) return value;
+      const current = store.sessions.get(sessionId);
+      if (
+        (current && (current.agent !== "devin" || current.workspace_id !== workspaceId)) ||
+        lexicalPathIdentity(canonicalize(store.workspacePath(workspaceId))) !==
+          lexicalPathIdentity(proof.workspace)
+      )
+        return value;
+      this.#cleanDeletedSession(sessionId, proof.nativeId);
+      await this.host.sessionGone?.(sessionId);
+      const settled = completeNativeDeleteReceipt(dataDir, deviceId, value);
+      if (!isPendingNativeReceipt(settled)) {
+        this.#deleteProofs.delete(requestId);
+        this.host.catalogChanged?.();
+      }
+      return settled;
+    } catch {
+      // Keep the original proof for the next receipt check if reads or cleanup fail.
+      return value;
+    } finally {
+      this.#managing.delete(sessionId);
+    }
+  }
+
+  #cleanDeletedSession(sessionId: string, nativeId: string) {
+    this.removed(sessionId);
+    this.host.store.sql.run("DELETE FROM conversation_pins WHERE session_id=?", sessionId);
+    new ReadStateLedger(this.host.dataDir).forget(
+      conversationReadKey("devin", devinSessionHome(this.host.environment), nativeId),
+    );
+    this.host.forgetSession(sessionId);
+  }
+
   async resumeCommand(id: string) {
     const target = await this.#target(id);
     return devinResumeCommand(target.workspace, target.nativeId, {
@@ -192,6 +258,7 @@ export class DevinManagementControls {
   async execute(request: Request, fingerprint: string, beforeNativeDispatch?: () => void) {
     const { sessionId, requestId, operation } = request;
     const { runtimeBootId, dataDir } = this.host;
+    const workspaceAtClaim = this.host.store.sessions.get(sessionId)?.workspace_id ?? null;
     const prior = claimManagedCommand(
       dataDir,
       requestId,
@@ -200,7 +267,7 @@ export class DevinManagementControls {
       request.deviceId ?? null,
       {
         operation,
-        workspaceId: this.host.store.sessions.get(sessionId)?.workspace_id ?? null,
+        workspaceId: workspaceAtClaim,
         runtimeBootId,
         expectedRevision: request.expectedRevision,
         executionMode: DEVIN_EXECUTION_MODE,
@@ -219,7 +286,10 @@ export class DevinManagementControls {
         ...(reason && { reason }),
         ...(accepted && operation === "delete" && { deleted: true }),
       };
-      if (outcome !== "unknown") finishManagedCommand(dataDir, requestId, result);
+      if (outcome !== "unknown") {
+        finishManagedCommand(dataDir, requestId, result);
+        this.#deleteProofs.delete(requestId);
+      }
       return result;
     };
     const assertCurrent = () => {
@@ -240,6 +310,7 @@ export class DevinManagementControls {
       const title = request.name?.trim();
       if (operation === "rename" && !title) return finish("not-dispatched", "invalid-request");
       const target = await this.#target(sessionId);
+      if (target.workspaceId !== workspaceAtClaim) throw refusal("session-workspace-mismatch");
       const read = () =>
         this.host.sessions.devinManagementSnapshot(target.nativeId, target.workspace);
       const before = await read();
@@ -270,6 +341,16 @@ export class DevinManagementControls {
             beforeNativeDispatch?.();
             dispatchManagedCommand(dataDir, requestId);
             dispatched = true;
+            if (operation === "delete" && request.deviceId) {
+              this.#deleteProofs.set(requestId, {
+                sessionId,
+                deviceId: request.deviceId,
+                workspaceId: target.workspaceId,
+                workspace: target.workspace,
+                nativeId: target.nativeId,
+                source: before.source,
+              });
+            }
           },
         );
       } catch (error) {
@@ -284,12 +365,7 @@ export class DevinManagementControls {
           : after.state === "readable" && after.title === title);
       if (!confirmed) return finish("unknown", uncertainReason);
       if (operation === "delete") {
-        this.removed(sessionId);
-        this.host.store.sql.run("DELETE FROM conversation_pins WHERE session_id=?", sessionId);
-        new ReadStateLedger(dataDir).forget(
-          conversationReadKey("devin", devinSessionHome(this.host.environment), target.nativeId),
-        );
-        this.host.forgetSession(sessionId);
+        this.#cleanDeletedSession(sessionId, target.nativeId);
       } else {
         this.host.store.sessions.sync(
           target.workspaceId,

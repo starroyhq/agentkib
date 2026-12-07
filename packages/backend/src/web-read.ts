@@ -236,6 +236,7 @@ export class WebReadRequests {
       Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
+    sessionGone?: (sessionId: string) => Promise<void>,
   ) {
     this.#codex = new CodexSessionProvider({
       store,
@@ -330,6 +331,7 @@ export class WebReadRequests {
       queueHasWork: (sessionId) => this.#serialQueue.hasWork(sessionId),
       forgetSession: (id) =>
         this.sessionIndex ? this.sessionIndex.forget([id]) : store.sessions.forget([id]),
+      sessionGone,
       userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, managedControlSchema, execute),
@@ -586,9 +588,13 @@ export class WebReadRequests {
     return provider.create({ ...fields, operation: provider.createOperation });
   }
 
-  #sessionProviderForSession(sessionId: string) {
+  #sessionAgent(sessionId: string) {
     // Newly created Codex sessions may only be present in the managed ledger until indexed.
-    return this.sessionProviders.get(this.store.sessions.get(sessionId)?.agent ?? "codex");
+    return this.store.sessions.get(sessionId)?.agent ?? "codex";
+  }
+
+  #sessionProviderForSession(sessionId: string) {
+    return this.sessionProviders.get(this.#sessionAgent(sessionId));
   }
 
   async workerSettingsObservation(sessionId: string, agent?: string, source?: "worker") {
@@ -735,14 +741,13 @@ export class WebReadRequests {
   }
 
   managedDelete(value: unknown) {
-    if (
-      isObject(value) &&
-      typeof value.sessionId === "string" &&
-      this.store.sessions.get(value.sessionId)?.agent === this.#devin.agent
-    ) {
-      return this.#runOperation(() => this.#devin.management.delete(value));
-    }
-    return this.#codex.managedDelete(value);
+    return this.#runOperation(async () => {
+      if (!isObject(value) || typeof value.sessionId !== "string")
+        throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+      const provider = this.#sessionProviderForSession(value.sessionId);
+      if (!provider?.managedDelete) throw new Error("unsupported-session-provider-operation");
+      return provider.managedDelete(value);
+    });
   }
 
   managedSettingsState(value: unknown) {
@@ -826,11 +831,7 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(
-          value,
-          delegated,
-          provider === this.#devin ? (id) => this.#devin.management.isManaging(id) : undefined,
-        );
+        return this.#serialQueue.control(value, delegated, provider.blocksQueueAdd?.bind(provider));
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
@@ -963,9 +964,10 @@ export class WebReadRequests {
     }
     if (request.operation === "context") return this.#codex.context(request.sessionId);
     if (request.operation === "resume-command")
-      return this.store.sessions.get(request.sessionId)?.agent === this.#devin.agent
-        ? this.#devin.resumeCommand(request.sessionId)
-        : this.#codex.resumeCommand(request.sessionId);
+      return this.sessionProviders.resumeCommand(
+        this.#sessionAgent(request.sessionId),
+        request.sessionId,
+      );
     if (request.operation === "usage") {
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");

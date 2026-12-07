@@ -16,9 +16,9 @@ const command = {
 };
 
 describe.each([
-  { agent: "codex", checkDevin: true },
-  { agent: "claude-code", checkDevin: false },
-] as const)("$agent resume command", ({ agent, checkDevin }) => {
+  { agent: "codex", otherWorkspaceProvider: "claude-code", checkDevin: true },
+  { agent: "claude-code", otherWorkspaceProvider: "codex", checkDevin: false },
+] as const)("$agent resume command", ({ agent, otherWorkspaceProvider, checkDevin }) => {
   describe.each(["local", "lan"] as const)("%s read-only resume-command authorization", (mode) => {
     let dir: string,
       root: string,
@@ -182,7 +182,7 @@ describe.each([
       },
     );
 
-    it.each(["revoke", "rebind", "replace-directory"])(
+    it.each(["revoke", "rebind", "rebind-provider", "replace-directory"])(
       "rechecks %s before disclosing the command",
       async (change) => {
         await pair();
@@ -202,6 +202,7 @@ describe.each([
         await started;
         if (change === "revoke") await service.request({ operation: "revoke", id: deviceId });
         if (change === "rebind") registered = [{ ...registered[0]!, path: dir }];
+        if (change === "rebind-provider") sessions[0]!.agent = otherWorkspaceProvider;
         if (change === "replace-directory") {
           await rename(root, `${root}-old`);
           await mkdir(root);

@@ -206,6 +206,7 @@ type DevinSessionHost = {
   catalogChanged?(): void;
   queueHasWork(sessionId: string): boolean;
   forgetSession(sessionId: string): void;
+  sessionGone?(sessionId: string): Promise<void>;
   indexGeneration(): bigint;
   indexEnabled(): boolean;
   recordResult(
@@ -381,6 +382,18 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
 
   resumeCommand(sessionId: string) {
     return this.management.resumeCommand(sessionId);
+  }
+
+  managedDelete(request: unknown) {
+    return this.management.delete(request);
+  }
+
+  blocksQueueAdd(sessionId: string): boolean {
+    return this.management.isManaging(sessionId);
+  }
+
+  receipt(value: unknown, deviceId: string) {
+    return this.management.receipt(value, deviceId);
   }
 
   /** A print turn owns its process. The next send starts a new process with the same native ID. */

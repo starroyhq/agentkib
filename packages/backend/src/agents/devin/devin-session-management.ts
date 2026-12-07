@@ -3,6 +3,7 @@ import { registerDevinAcpProcess, shutdownDevinAcp } from "./devin-acp-processes
 import { devinExecutable } from "./devin-executable";
 import { devinChildEnvironment, DevinRoleLogin } from "./devin-role-login";
 import { devinSessionLock } from "./devin-session-lock";
+import { devinUsesSqliteStore } from "./devin-session-store";
 
 export type DevinManagementOperation = "rename" | "delete";
 type Target = { workspace: string; nativeId: string };
@@ -59,9 +60,11 @@ export class DevinSessionManagement {
       });
       binding.probe = { expires: Date.now() + probeCacheMs, canDelete };
     }
+    const canDelete = await binding.probe.canDelete;
+    await this.#assertSqliteStore(environment);
     return {
       rename,
-      delete: (await binding.probe.canDelete) && !binding.unsupported.has("delete"),
+      delete: canDelete && !binding.unsupported.has("delete"),
     };
   }
 
@@ -80,6 +83,7 @@ export class DevinSessionManagement {
       if (operation === "delete" && !client.compatibility?.deleteSession)
         throw new DevinManagementRefusal("unsupported-operation");
       await verifySource();
+      await this.#assertSqliteStore(environment);
       const request = await (operation === "delete"
         ? client.deleteSession(target.nativeId, beforeDispatch)
         : client.extRequest(
@@ -105,8 +109,7 @@ export class DevinSessionManagement {
 
   async #ready(target: Target, fresh: boolean) {
     const environment = devinChildEnvironment({ ...process.env, ...this.environment });
-    if (environment.DEVIN_SESSION_STORE && environment.DEVIN_SESSION_STORE !== "sqlite")
-      throw new DevinManagementRefusal("session-unavailable");
+    await this.#assertSqliteStore(environment);
     await this.#checkLock(target, environment);
     const executable = devinExecutable(environment);
     const ready = await this.#login.readiness(executable, environment, this.launchRevision, fresh);
@@ -122,6 +125,11 @@ export class DevinSessionManagement {
       binding,
       canRename: !!executable && supportsRename(this.#login.observedCliVersion(executable)),
     };
+  }
+
+  async #assertSqliteStore(environment: NodeJS.ProcessEnv) {
+    if (!(await devinUsesSqliteStore(environment)))
+      throw new DevinManagementRefusal("session-unavailable");
   }
 
   async #checkLock(target: Target, environment: NodeJS.ProcessEnv) {
@@ -146,7 +154,8 @@ export class DevinSessionManagement {
       launch.binding.ticket(),
       launch.args,
       workspace,
-      environment,
+      // Keep the verified selection for this child even if its config changes during startup.
+      { ...environment, DEVIN_SESSION_STORE: "sqlite" },
       {
         timeout: operationMs,
         onSpawn: registerDevinAcpProcess,

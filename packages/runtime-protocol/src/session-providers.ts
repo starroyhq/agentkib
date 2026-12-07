@@ -494,6 +494,21 @@ export function sessionManagementCapabilities(
     : registered;
 }
 
+const resumeCommandScopes: Readonly<
+  Partial<Record<LiveSessionAgent, "workspace" | "desktop-local">>
+> = {
+  codex: "workspace",
+  "claude-code": "workspace",
+  devin: "desktop-local",
+};
+
+/** Host authorization policy, kept outside the Provider declaration sent to clients. */
+export function sessionResumeCommandScope(agent: unknown) {
+  return typeof agent === "string" && Object.hasOwn(resumeCommandScopes, agent)
+    ? resumeCommandScopes[agent as LiveSessionAgent]
+    : undefined;
+}
+
 /** The providers wired through the shared session registry. */
 export function sessionProviderCapabilities(
   agent: unknown,

@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import {
   chmodSync,
   copyFileSync,
@@ -87,7 +88,10 @@ function usageLine(label: string, used: number, resetsAt: number) {
  * and the model and permission mode set on it (as AgentKib names the mode); its interactive REPL
  * answers `/usage` with the panel in `usage-panel`, or says it has no data.
  */
-function fixture(userDelegationPaused?: (sessionId: string) => boolean) {
+function fixture(
+  userDelegationPaused?: (sessionId: string) => boolean,
+  sessionGone?: (sessionId: string) => Promise<void>,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, "workspace"),
@@ -191,7 +195,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       message: mode === "unsupported" ? "Method not found" : "This session is open in another client; close it there first",
     } });
     if (mode === "lost-before-write") return process.exit(0);
-    if (mode === "wait") return;
+    if (mode === "wait") {
+      const gate = require("node:net").connect(Number(read("management-gate")), "127.0.0.1");
+      gate.once("end", () => process.exit(0));
+      gate.resume();
+      return;
+    }
     const db = new (require("node:sqlite").DatabaseSync)(path.join(process.env.DEVIN_SESSIONS_DIR, "cli", "sessions.db"));
     if (method === "session/delete") db.prepare("DELETE FROM sessions WHERE id=?").run(params.sessionId);
     else db.prepare("UPDATE sessions SET title=? WHERE id=?").run(params.title, params.sessionId);
@@ -362,6 +371,9 @@ process.on("SIGHUP", () => process.exit(0));
         deferredCodexSendResult: () => undefined,
         userDelegationPaused,
       },
+      undefined,
+      undefined,
+      sessionGone,
     );
     cleanups.push(() => web.closeAsync());
     return web;
@@ -454,8 +466,8 @@ process.on("SIGHUP", () => process.exit(0));
   return f;
 }
 
-function managementFixture() {
-  const f = fixture();
+function managementFixture(sessionGone?: (sessionId: string) => Promise<void>) {
+  const f = fixture(undefined, sessionGone);
   f.version("devin 3000.16.11");
   const sessionHome = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli");
   mkdirSync(sessionHome, { recursive: true });
@@ -473,7 +485,16 @@ function managementFixture() {
   db.close();
   const mode = (name: string, value: string) =>
     writeFileSync(path.join(f.root, "bin", name), value);
-  return { ...f, mode };
+  const holdManagement = async () => {
+    const server = createServer();
+    const dispatched = once(server, "connection").then(([socket]) => socket as Socket);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    mode("management-gate", String((server.address() as { port: number }).port));
+    mode("management-result", "wait");
+    return { dispatched, close: () => server.close() };
+  };
+  return { ...f, mode, holdManagement };
 }
 
 describe.runIf(process.platform !== "win32")("Devin native session management", () => {
@@ -576,6 +597,64 @@ describe.runIf(process.platform !== "win32")("Devin native session management", 
     expect(f.store.sessions.get(f.id)?.title).toBe("Fix the build");
   });
 
+  it("reconciles a late delete from the original store and cleans up the original assignment", async () => {
+    const sessionGone = vi.fn(async (_id: string) => {});
+    const f = managementFixture(sessionGone);
+    f.mode("delete-capability", "1");
+    f.mode("management-result", "lost-response");
+    const { runtimeBootId, revision } = await f.live();
+    const request = {
+      operation: "delete",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "phone",
+      runtimeBootId,
+      expectedRevision: revision,
+      experimentalEnabled: true,
+    };
+    f.store.sql.run("INSERT INTO conversation_pins(session_id) VALUES(?)", f.id);
+    const read = f.readers.devinManagementSnapshot.bind(f.readers);
+    let readAfterDeletion = 0;
+    vi.spyOn(f.readers, "devinManagementSnapshot").mockImplementation(async (...args) => {
+      const snapshot = await read(...args);
+      if (snapshot?.state !== "absent") return snapshot;
+      readAfterDeletion++;
+      if (readAfterDeletion === 1) return null;
+      if (readAfterDeletion === 2) return { ...snapshot, source: "replacement-store" };
+      return snapshot;
+    });
+    const receipt = (deviceId = request.deviceId) => {
+      const recorded = readControlReceipt(f.root, { requestId: request.requestId, deviceId });
+      return f.web.sessionProviders.reconcileReceipt(recorded, deviceId);
+    };
+    expect(await f.web.managedDelete(request)).toMatchObject({ controlOutcome: "unknown" });
+    expect(await receipt("other-phone")).toMatchObject({ found: false });
+    expect(await receipt()).toMatchObject({ status: "unknown" });
+    const replacementWorkspace = path.join(f.root, "replacement-workspace");
+    mkdirSync(replacementWorkspace);
+    f.store.sql.run(
+      "UPDATE workspaces SET canonical_path=? WHERE id='workspace'",
+      replacementWorkspace,
+    );
+    expect(await receipt()).toMatchObject({ status: "unknown" });
+    f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id='workspace'", f.workspace);
+    expect(sessionGone).not.toHaveBeenCalled();
+    expect(f.store.sessions.get(f.id)).not.toBeNull();
+    const reconciled = await receipt();
+    expect(reconciled).toMatchObject({
+      status: "accepted",
+      completionObserved: true,
+      ack: { accepted: true, completed: true, deleted: true },
+    });
+    expect(await receipt()).toEqual(reconciled);
+    expect(sessionGone).toHaveBeenCalledExactlyOnceWith(f.id);
+    expect(f.store.sessions.get(f.id)).toBeNull();
+    expect(
+      f.store.sql.rows("SELECT session_id FROM conversation_pins WHERE session_id=?", f.id),
+    ).toEqual([]);
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+  });
+
   it("checks the native store when ACP reports an error that can follow a write", async () => {
     const f = managementFixture();
     f.mode("management-result", "reply-error");
@@ -626,31 +705,42 @@ describe.runIf(process.platform !== "win32")("Devin native session management", 
     expect(f.log("management.log")).toBe("");
   });
 
-  it("does not start management during a send or send during management", async () => {
+  it("does not start management during a send", async () => {
     const f = managementFixture();
-    f.turn({ hold: true });
-    try {
-      await f.send("Keep this turn running");
-      await expect(f.control("rename", { name: "Blocked" })).resolves.toMatchObject({
-        controlOutcome: "not-dispatched",
-        reason: "session-busy",
-      });
-      expect(f.log("management.log")).toBe("");
-    } finally {
-      f.turn();
-      await f.ended();
-    }
-    // Leave the native request unanswered while management holds the provider slot.
-    f.mode("management-result", "wait");
-    const rename = f.control("rename", { name: "Waiting" });
-    await vi.waitFor(() => expect(f.log("management.log")).toContain("Waiting"));
-    expect(await f.send("Do not start this turn")).toMatchObject({
+    f.requireApproval();
+    await f.send("Keep this turn running");
+    await expect(f.control("rename", { name: "Blocked" })).resolves.toMatchObject({
       controlOutcome: "not-dispatched",
       reason: "session-busy",
     });
-    expect(f.log("prompts.log")).not.toContain("Do not start this turn");
-    expect(await rename).toMatchObject({ controlOutcome: "unknown" });
-  }, 12_000);
+    expect(f.log("management.log")).toBe("");
+  });
+
+  it("does not start a send during management", async () => {
+    const f = managementFixture();
+    const gate = await f.holdManagement();
+    const rename = f.control("rename", { name: "Waiting" });
+    try {
+      const connection = await Promise.race([
+        gate.dispatched,
+        rename.then(() => {
+          throw new Error("Management settled before its dispatch signal");
+        }),
+      ]);
+      try {
+        expect(await f.send("Do not start this turn")).toMatchObject({
+          controlOutcome: "not-dispatched",
+          reason: "session-busy",
+        });
+        expect(f.log("prompts.log")).not.toContain("Do not start this turn");
+      } finally {
+        connection.end();
+      }
+      expect(await rename).toMatchObject({ controlOutcome: "unknown" });
+    } finally {
+      gate.close();
+    }
+  });
 });
 
 it("blocks disabled Devin at registered runtime and scheduler entry points", async () => {

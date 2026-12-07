@@ -116,6 +116,51 @@ export function acceptNativeControlReceipt(
   return readControlReceipt(dataDir, { requestId, deviceId });
 }
 
+/** Complete a dispatched deletion after its provider has verified the original source. */
+export function completeNativeDeleteReceipt(
+  dataDir: string,
+  deviceId: string,
+  receipt: PendingNativeReceipt,
+) {
+  const { requestId, sessionId, workspaceId, executionMode, runtimeBootId } = receipt;
+  if (typeof executionMode !== "string" || typeof runtimeBootId !== "string") return receipt;
+  const database = openManagedLedger(dataDir);
+  if (!database) return receipt;
+  try {
+    const { changes } = database
+      .prepare(`
+      UPDATE managed_commands SET phase='resolved',result=?
+      WHERE request_id=? AND session_id=? AND device_id=? AND phase='dispatched' AND result IS NULL
+        AND json_extract(evidence,'$.operation')='delete'
+        AND json_extract(evidence,'$.workspaceId')=?
+        AND json_extract(evidence,'$.executionMode')=?
+        AND json_extract(evidence,'$.runtimeBootId')=?`)
+      .run(
+        JSON.stringify({
+          accepted: true,
+          completed: true,
+          deleted: true,
+          reconciled: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+          requestId,
+          sessionId,
+          runtimeBootId,
+        }),
+        requestId,
+        sessionId,
+        deviceId,
+        workspaceId,
+        executionMode,
+        runtimeBootId,
+      );
+    if (changes) notifyManagedCommandResolution(dataDir, requestId);
+  } finally {
+    database.close();
+  }
+  return readControlReceipt(dataDir, { requestId, deviceId });
+}
+
 /** Persist native completion on the exact accepted stop without replacing its acknowledgement. */
 export function completeAcceptedStopReceipt(
   dataDir: string,

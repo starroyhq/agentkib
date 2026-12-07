@@ -51,6 +51,7 @@ export const LOCAL_RUNTIME_TRACE_MAX_ACTIVE = 8;
 export const LOCAL_RUNTIME_TRACE_HOST_METHOD = "host.request";
 export const LOCAL_RUNTIME_TRACE_REPORT_METHOD = "orchestration.report";
 export const LOCAL_RUNTIME_TRACE_WORKER_METHOD = "orchestration.worker";
+export const LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD = "codex.idle-retirement";
 const FILE_COUNT = 4;
 const QUEUE_LIMIT = 256;
 const BATCH_LIMIT = 64;
@@ -95,6 +96,7 @@ const traceStages = [
   "worker-control",
   "worker-transport",
   "worker-bookkeeping",
+  "lead-registration-read",
 ] as const;
 
 export type LocalRuntimeTraceStage = (typeof traceStages)[number];
@@ -360,6 +362,7 @@ const traceMethods = new Set<string>([
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+  LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD,
   BACKEND_DEFAULT_MANIFEST,
   BACKEND_INITIALIZE,
   BACKEND_INSPECT,

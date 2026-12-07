@@ -211,6 +211,7 @@ import {
   startupUnconfirmed,
   type ManagedRecord,
 } from "./managed-records";
+import { persistIdleCodexRetirement } from "./idle-retirement";
 import { sanitizeSessionText } from "../../session-handoff";
 
 const codexFollowerTextLimit = sessionRouteMessageLimit("codex-follower")!;
@@ -1919,6 +1920,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         assertActivityAllows(current, "release");
         if (current.reason || current.status !== "idle" || current.revision !== live.revision)
           throw new Error("session-busy");
+        if (runner.retiring || this.#managedRunners.get(request.sessionId) !== runner)
+          throw new Error("session-retiring");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         await this.#closeManagedRunner(request.sessionId, runner, () => {
           const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -7120,17 +7123,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
               (record) => record.id === id,
             );
-            if (latest) {
-              latest.released ||= !this.host.hasRegisteredLead?.(id);
-              latest.snapshot = {
-                ...latest.snapshot,
-                status: "idle",
-                executionLocation: null,
-                ownershipReason: null,
-                reason: null,
-              };
-              saveManagedRecord(this.host.dataDir, latest);
-            }
+            if (latest)
+              persistIdleCodexRetirement(this.host.dataDir, latest, this.host.hasRegisteredLead);
           });
         } catch {
           // The closing runner stays fenced until its real process-close event.

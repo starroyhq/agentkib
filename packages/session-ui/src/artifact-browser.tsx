@@ -87,6 +87,7 @@ export interface ArtifactBrowserControls {
   showTrigger?: boolean;
   alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
+  reference?: { serial: number; path: string };
 }
 
 export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
@@ -112,7 +113,7 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
   ]);
   return (
     <ArtifactBrowser
-      key={scope}
+      key={JSON.stringify([scope, controls.reference?.serial])}
       {...controls}
       session={session}
       surface={kind}
@@ -145,6 +146,7 @@ export function ArtifactBrowser({
   showTrigger = true,
   alternate,
   previewOnly,
+  reference,
   session,
   surface,
   components,
@@ -215,6 +217,7 @@ export function ArtifactBrowser({
   const media = useRef<HTMLMediaElement | null>(null);
   const playback = useRef({ time: 0, playing: false });
   const requests = useRef<AbortController | undefined>(undefined);
+  const openedReference = useRef(false);
   const message = useCallback(
     (e: unknown) => (e instanceof ApiError && e.status === 403 ? copy.denied : copy.loadError),
     [copy],
@@ -261,20 +264,57 @@ export function ArtifactBrowser({
       .then((result) => {
         if (abort.signal.aborted) return;
         setRoots(result.workspaces);
-        setWorkspaceId(
-          result.workspaces.find((w) => w.id === current?.workspace_id)?.id ??
-            result.workspaces[0]?.id ??
-            "",
-        );
+        const sessionWorkspace = result.workspaces.find((w) => w.id === current?.workspace_id);
+        if (reference && !sessionWorkspace) {
+          setError({ text: copy.unavailable });
+          return;
+        }
+        setWorkspaceId(sessionWorkspace?.id ?? result.workspaces[0]?.id ?? "");
       })
       .catch((e) => {
         if (!abort.signal.aborted)
           setError({ text: message(e), retry: () => setRootsRevision((value) => value + 1) });
       });
     return () => abort.abort();
-  }, [open, client, current?.workspace_id, resetPreview, message, rootsRevision, previewOnly]);
+  }, [
+    open,
+    client,
+    current?.workspace_id,
+    resetPreview,
+    message,
+    rootsRevision,
+    previewOnly,
+    reference,
+    locale,
+  ]);
+  const readPreview = useCallback(
+    async (item: ArtifactEntry, signal: AbortSignal, g: number) => {
+      setEntry(item);
+      if (item.previewKind === "text") {
+        const query = new URLSearchParams({
+          workspaceId,
+          artifactId: item.id,
+          revision: item.revision,
+        });
+        const result = await client.request<{ text: string }>(
+          `files/text?${query}`,
+          undefined,
+          signal,
+        );
+        if (g === generation.current) setText(result.text);
+      } else {
+        const result = await client.request<ArtifactTicket>(
+          "artifact-tickets",
+          { workspaceId, artifactId: item.id },
+          signal,
+        );
+        if (g === generation.current) setTicket(result);
+      }
+    },
+    [client, workspaceId],
+  );
   const load = useCallback(
-    async (directoryId?: string, older?: string): Promise<void> => {
+    async (directoryId?: string, older?: string, path?: string): Promise<void> => {
       requests.current?.abort();
       const abort = new AbortController();
       requests.current = abort;
@@ -298,6 +338,20 @@ export function ArtifactBrowser({
           if (workspaceId !== current?.workspace_id) {
             setArtifacts([]);
             setCursor(undefined);
+            return;
+          }
+          if (path) {
+            query.set("sessionId", selected);
+            query.set("reference", path);
+            const { artifact } = await client.request<{ artifact: ArtifactEntry | null }>(
+              `artifacts/resolve?${query}`,
+              undefined,
+              abort.signal,
+            );
+            if (g !== generation.current) return;
+            if (artifact) await readPreview(artifact, abort.signal, g);
+            else setError({ text: copy.unavailable });
+            if (g === generation.current) openedReference.current = true;
             return;
           }
           const result = await readSessionArtifacts(
@@ -335,24 +389,39 @@ export function ArtifactBrowser({
         }
       } catch (e) {
         if (g === generation.current && !abort.signal.aborted)
-          setError({ text: message(e), retry: () => void load(directoryId, older) });
+          setError({ text: message(e), retry: () => void load(directoryId, older, path) });
       } finally {
         if (g === generation.current) setLoading(false);
       }
     },
-    [client, workspaceId, tab, current?.workspace_id, selected, kind, oid, resetPreview, message],
+    [
+      client,
+      workspaceId,
+      tab,
+      current?.workspace_id,
+      selected,
+      kind,
+      oid,
+      resetPreview,
+      message,
+      readPreview,
+      copy.unavailable,
+    ],
   );
   useEffect(() => {
     setListing(undefined);
     setArtifacts([]);
     setDiff(undefined);
     setCursor(undefined);
-    if (open && workspaceId && !previewOnly) void load();
+    if (open && workspaceId && !previewOnly) {
+      const path = tab === "artifacts" && !openedReference.current ? reference?.path : undefined;
+      void load(undefined, undefined, path);
+    }
     return () => {
       generation.current++;
       requests.current?.abort();
     };
-  }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly]);
+  }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly, reference]);
   const preview = useCallback(
     async (item: ArtifactEntry) => {
       if (item.kind === "directory") return load(item.id);
@@ -363,29 +432,8 @@ export function ArtifactBrowser({
       setLoading(true);
       setError(undefined);
       resetPreview();
-      setEntry(item);
-      playback.current = { time: 0, playing: false };
       try {
-        if (item.previewKind === "text") {
-          const query = new URLSearchParams({
-            workspaceId,
-            artifactId: item.id,
-            revision: item.revision,
-          });
-          const result = await client.request<{ text: string }>(
-            `files/text?${query}`,
-            undefined,
-            abort.signal,
-          );
-          if (g === generation.current) setText(result.text);
-        } else {
-          const result = await client.request<ArtifactTicket>(
-            "artifact-tickets",
-            { workspaceId, artifactId: item.id },
-            abort.signal,
-          );
-          if (g === generation.current) setTicket(result);
-        }
+        await readPreview(item, abort.signal, g);
       } catch (e) {
         if (g === generation.current && !abort.signal.aborted)
           setError({ text: message(e), retry: () => void preview(item) });
@@ -393,7 +441,7 @@ export function ArtifactBrowser({
         if (g === generation.current) setLoading(false);
       }
     },
-    [client, workspaceId, load, resetPreview, message],
+    [load, resetPreview, readPreview, message],
   );
   useEffect(() => {
     if (open && workspaceId && previewOnly) void preview(previewOnly);
@@ -486,6 +534,7 @@ export function ArtifactBrowser({
     resetPreview();
     setLoading(false);
     setError(undefined);
+    if (reference && tab === "artifacts" && !artifacts.length) void load();
   }
   function previewContent(listBack: boolean) {
     if (!entry) return null;
@@ -800,12 +849,14 @@ export function ArtifactBrowser({
                       );
                     })}
                   </ul>
-                  {!loading && !(tab === "files" ? listing?.entries.length : artifacts.length) && (
-                    <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
-                      <FolderOpen className="size-5" aria-hidden="true" />
-                      <p className="text-xs">{copy.empty}</p>
-                    </div>
-                  )}
+                  {!error &&
+                    !loading &&
+                    !(tab === "files" ? listing?.entries.length : artifacts.length) && (
+                      <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
+                        <FolderOpen className="size-5" aria-hidden="true" />
+                        <p className="text-xs">{copy.empty}</p>
+                      </div>
+                    )}
                   {tab === "artifacts" && cursor && (
                     <div className="space-y-2 border-t pt-3">
                       <p className="text-xs leading-5 text-muted-foreground">{copy.earlierHint}</p>

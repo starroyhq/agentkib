@@ -601,6 +601,13 @@ export class WebAccessService {
     return localRequest(this, path, body, upload, readSignal);
   }
 
+  sendQueueVersion() {
+    if (this.options.acceptanceSessionId) return;
+    const scope = this.options.scopeRuntime;
+    if (!scope || scope()?.capabilities.includes(REMOTE_CAPABILITIES.access.sendQueueVersion))
+      return REMOTE_FEATURE_VERSIONS.sendQueueVersion;
+  }
+
   localSubscribe(
     sessionId: string,
     afterCursor: string | undefined,
@@ -1228,6 +1235,10 @@ export class WebAccessService {
         ...(device && !browser.ended
           ? { [REMOTE_CAPABILITIES.access.messageTextLimitBytes]: SESSION_MESSAGE_LIMITS.bytes }
           : {}),
+        ...(device &&
+          !browser.ended && {
+            [REMOTE_CAPABILITIES.access.sendQueueVersion]: this.sendQueueVersion(),
+          }),
         [REMOTE_CAPABILITIES.access.readStateVersion]: REMOTE_FEATURE_VERSIONS.readStateVersion,
         ...(device && !browser.ended && !this.options.acceptanceSessionId
           ? {

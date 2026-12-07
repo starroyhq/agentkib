@@ -96,6 +96,7 @@ import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
 import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
+import { installDesktopPermissions } from "./desktop-permissions";
 import { DesktopLivePreview } from "./desktop-live-preview";
 import {
   desktopArtifactScheme,
@@ -332,6 +333,7 @@ async function startStoreRuntime(): Promise<void> {
 
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
+  installDesktopPermissions(app, () => mainWindow?.webContents, devServerUrl);
   const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
   await registerRendererProtocol(desktopLivePreview);
   registerDesktopArtifactProtocol(protocol, () => webAccess?.desktopArtifactOrigin());
@@ -666,7 +668,6 @@ async function startApplication(): Promise<void> {
     onState: (state) => sendRendererEvent("agentkib:skills:sync-state-changed", state),
   });
   applyRuntimeClientRole();
-
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
@@ -699,7 +700,6 @@ async function startApplication(): Promise<void> {
     screenLocked = false;
     updatePowerActivity();
   });
-
   startupBenchmark.mark("runtime-spawn");
   void selectedRuntimeHost.start().catch((error: unknown) => {
     if (!startupBenchmark.enabled) return;
@@ -964,7 +964,7 @@ function registerShellIpc(): void {
     if (typeof height !== "number") throw new TypeError("height must be a number");
     nativeShell?.resizePopover(event.sender, height);
   });
-  handle("agentkib:shell:popover-material", () => nativeShell?.popoverMaterial() ?? "solid");
+  handle("agentkib:shell:popover-material", () => nativeShell?.activePopoverMaterial() ?? "solid");
   handle("agentkib:shell:quit", async (event, input: unknown) => {
     const trusted =
       event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;

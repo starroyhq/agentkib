@@ -1,6 +1,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { AntigravitySessions } from "./antigravity-sessions";
-import type { AntigravityLocalRecord } from "./antigravity-local-store";
+import { traceAntigravityAdmission } from "./admission-trace";
+import { AntigravityLocalHistoryRequired, AntigravitySessions } from "./antigravity-sessions";
+import { AntigravityLocalStore, type AntigravityLocalRecord } from "./antigravity-local-store";
 import {
   PREFIX,
   antigravityLocalRef,
@@ -26,6 +27,7 @@ export class AntigravityHistory {
   #acpEnabled: boolean;
   #readPermit: () => number | undefined;
   #history: AntigravityHistoryWorker;
+  #local: AntigravityLocalStore;
   constructor(
     env: NodeJS.ProcessEnv,
     options: {
@@ -34,11 +36,18 @@ export class AntigravityHistory {
     } = {},
   ) {
     this.#readPermit = antigravityReadPermit(env, options.providerPolicy);
-    this.#acp = new AntigravitySessions(env, this.#readPermit, async () => {
-      const reason = await this.writer.refusal(true);
-      if (reason) throw new Error(reason);
-    });
+    this.#acp = new AntigravitySessions(
+      env,
+      this.#readPermit,
+      async () => {
+        const reason = await this.writer.refusal(true);
+        if (reason) throw new Error(reason);
+      },
+      undefined,
+      (ref) => this.isAppIdeReference(ref),
+    );
     this.#acpEnabled = antigravityAcpEnabled(env);
+    this.#local = new AntigravityLocalStore(env);
     this.#history = new AntigravityHistoryWorker(env, options.workerFilename);
   }
   close() {
@@ -53,12 +62,27 @@ export class AntigravityHistory {
   get canReadAcp() {
     return this.#readPermit() !== undefined;
   }
+  async recoveryListComplete(workspace: string, permitted: () => boolean): Promise<boolean> {
+    if (!permitted() || !this.canReadAcp) return false;
+    const local = await this.#history.read("records", [workspace]);
+    if (local.incomplete || !permitted() || !this.canReadAcp || (await this.writer.refusal()))
+      return false;
+    if (!permitted() || !this.canReadAcp) return false;
+    const listing = await this.#acp.list(workspace, undefined, permitted);
+    return !listing.incomplete && !listing.noExecutable;
+  }
   readHandoff(ref: string) {
     if (!this.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (ref.startsWith(PREFIX)) throw new Error("Antigravity local history is read-only");
+    if (this.isAppIdeReference(ref)) throw new Error(REMOTE_ERROR_CODES.sessionOpenElsewhere);
     return this.writer.refusal(true).then((reason) => {
       if (reason) throw new Error(reason);
-      return this.#acp.readHandoff(ref);
+      if (this.isAppIdeReference(ref)) throw new Error(REMOTE_ERROR_CODES.sessionOpenElsewhere);
+      return this.#acp.readHandoff(ref).catch((error: unknown) => {
+        if (error instanceof AntigravityLocalHistoryRequired)
+          throw new Error(REMOTE_ERROR_CODES.sessionOpenElsewhere, { cause: error });
+        throw error;
+      });
     });
   }
   async readDocument(
@@ -68,13 +92,25 @@ export class AntigravityHistory {
   ) {
     if (this.canReadAcp && ref.startsWith(PREFIX) && !workspace)
       throw new Error("Antigravity local history cannot be exported as complete history");
-    if (this.canReadAcp && !ref.startsWith(PREFIX) && !(await this.writer.refusal(true))) {
+    if (
+      this.canReadAcp &&
+      !this.isAppIdeReference(ref) &&
+      !(await this.writer.refusal(true)) &&
+      !this.isAppIdeReference(ref)
+    ) {
       try {
         return await this.#acp.readDocument(ref, source, workspace);
       } catch (error) {
         if (!workspace) throw error;
       }
     }
+    return this.readLocalDocument(ref, source, workspace);
+  }
+  async readLocalDocument(
+    ref: string,
+    source: Parameters<AntigravitySessions["readDocument"]>[1],
+    workspace?: string,
+  ) {
     const document = await this.#history.read("readDocument", [ref, source, workspace]);
     // App/IDE history exposes visible text. A source loss requires the ordinary import review.
     if (!document.losses.some(({ code }) => code === "source-content-truncated"))
@@ -84,7 +120,9 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-  ): Promise<NativeListing & { retainUnlisted?: true }> {
+    resolve?: { hint: string | undefined },
+  ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
+    const hint = resolve?.hint;
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
@@ -107,16 +145,46 @@ export class AntigravityHistory {
       cwd: record.workspace,
       availability: record.availability,
     }));
+    if (
+      resolve &&
+      ((hint && this.isAppIdeReference(hint)) ||
+        sessions.some(
+          ({ native_ref }) => matches?.(native_ref) && this.isAppIdeReference(native_ref),
+        ))
+    )
+      return { sessions, incomplete: listing.incomplete, localOnly: true };
     const localListing = (acpEnabled: boolean) => ({
       sessions,
       incomplete: listing.incomplete || acpEnabled,
       ...(!acpEnabled && { retainUnlisted: true as const }),
       ...(listing.issues.length ? { issues: listing.issues } : {}),
     });
-    if (!this.canReadAcp) return localListing(false);
-    if (await this.writer.refusal()) return localListing(this.canReadAcp);
+    const started = performance.now();
+    const localOnly = !this.canReadAcp
+      ? "disabled"
+      : (await this.writer.refusal())
+        ? "writer-refused"
+        : null;
+    if (localOnly) {
+      traceAntigravityAdmission({ stage: "native-list", result: localOnly }, started);
+      return localListing(this.canReadAcp);
+    }
     try {
       const acp = await this.#acp.list(workspace);
+      if (matches)
+        traceAntigravityAdmission(
+          {
+            stage: "native-list",
+            result: acp.noExecutable
+              ? "unavailable"
+              : acp.sessions.some(({ native_ref }) => matches(native_ref))
+                ? "matched"
+                : acp.incomplete
+                  ? "incomplete"
+                  : "not-matched",
+          },
+          started,
+        );
       const issues = [...listing.issues, ...(acp.issues ?? [])];
       // Compatibility: prefer the existing catalog alias for a native ID also listed by ACP.
       const byId = new Map(
@@ -134,11 +202,12 @@ export class AntigravityHistory {
       });
       return {
         sessions: [...local, ...byId.values()],
-        ...(acp.noExecutable && { retainUnlisted: true as const }),
+        ...(acp.noExecutable && { retainUnlisted: true as const, noExecutable: true as const }),
         incomplete: listing.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
     } catch {
+      traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
       if (!this.canReadAcp) return localListing(false);
       return {
         sessions,
@@ -162,20 +231,27 @@ export class AntigravityHistory {
       [record.id, current, antigravityLocalRef(previousSurface, record.id)].find(matches) ?? current
     );
   }
+  isAppIdeReference(ref: string): boolean {
+    return (
+      ref.startsWith(PREFIX) ||
+      (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ref) &&
+        this.#local.trajectoryVersion(ref, false).appIde !== null)
+    );
+  }
   async readEvents(ref: string, cursor: string | null, limit: number, workspace?: string) {
     if (
       !ref.startsWith(PREFIX) &&
       this.canReadAcp &&
-      !cursor?.startsWith("antigravity-local-v1-")
+      (cursor ? !cursor.startsWith(PREFIX) : !this.isAppIdeReference(ref))
     ) {
       const reason = await this.writer.refusal(true);
-      if (!reason) {
+      if (!reason && (cursor || !this.isAppIdeReference(ref))) {
         try {
           return await this.#acp.readEvents(ref, cursor, limit, workspace);
         } catch (error) {
           if (cursor || !workspace) throw error;
         }
-      } else if (cursor) {
+      } else if (reason && cursor) {
         throw new Error(reason);
       }
     }

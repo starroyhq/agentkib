@@ -83,7 +83,9 @@ describe("question card", () => {
     const { answers } = renderQuestion(request);
     expect(screen.getByRole("heading", { name: "选择方案" })).toBeVisible();
     expect(screen.getByText("说明 A")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+    const available = screen.getByRole("button", { name: "方案 A" });
+    expect(available).not.toHaveAttribute("data-session-disabled-action");
+    fireEvent.click(available);
     expect(screen.getByRole("heading", { name: "选择功能" })).toBeVisible();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: "搜索" }));
@@ -169,7 +171,7 @@ describe("question card", () => {
     expect(onAnswer).not.toHaveBeenCalled();
   });
 
-  it("renders a terminal-occupied question with QuestionCard pagination, disabled dimmed options/custom row, and working handover button", () => {
+  it("renders a terminal-occupied question with QuestionCard pagination, disabled options with readable colors, and working handover button", () => {
     const onAnswer = vi.fn();
     const onHandover = vi.fn();
     const observed: UserQuestionRequest = {
@@ -182,7 +184,7 @@ describe("question card", () => {
           header: "手机打磨",
           question: "做哪些条目？",
           options: [
-            { label: "7 条都做", description: "包含全部必修项与小打磨" },
+            { label: "7 条都做", description: "包含全部必修项与小打磨", preview: "包含全部调整" },
             { label: "只做前 5 条", description: "先处理必修项" },
           ],
           multiSelect: false,
@@ -231,11 +233,17 @@ describe("question card", () => {
     const opt1 = within(card).getByRole("button", { name: "7 条都做" });
     expect(opt1).toBeDisabled();
     expect(opt1).toHaveAttribute("tabindex", "-1");
-    expect(opt1).toHaveClass("disabled:opacity-50");
+    expect(opt1).toHaveAttribute("data-session-disabled-action", "true");
+    expect(opt1).not.toHaveClass("disabled:opacity-50");
+    const preview = within(card).getByText("包含全部调整");
+    expect(preview.parentElement).toHaveClass("bg-muted");
+    expect(preview.parentElement).not.toHaveClass("opacity-60");
 
     const customInput = within(card).getByLabelText("做哪些条目？ · 或自行撰写回复");
     expect(customInput).toBeDisabled();
     expect(customInput).toHaveAttribute("tabindex", "-1");
+    expect(customInput.parentElement).toHaveClass("bg-muted");
+    expect(customInput.parentElement).not.toHaveClass("opacity-50");
 
     // Clicking disabled options, pressing number keys, or pressing Enter does not trigger onAnswer or advance.
     fireEvent.click(opt1);

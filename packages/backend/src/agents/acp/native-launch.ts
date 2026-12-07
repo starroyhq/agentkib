@@ -6,11 +6,21 @@ import {
   antigravityWriteEvidenceReady,
 } from "../antigravity/acp-enabled";
 
+import {
+  traceAntigravityAdmission,
+  traceAntigravityListCheck,
+} from "../antigravity/admission-trace";
+
 const ticketBrand = Symbol("ACP launch ticket");
 export type AcpLaunchTicket = { readonly [ticketBrand]: true };
 type FileIdentity = { path: string; version: string };
 type ReadPermit = () => number | undefined;
-type NativeLaunchClaim = { executable: FileIdentity; permit: ReadPermit; revision: number };
+type NativeLaunchClaim = {
+  executable: FileIdentity;
+  permit: ReadPermit;
+  revision: number;
+  traceList?: boolean;
+};
 const claims = new WeakMap<AcpLaunchTicket, NativeLaunchClaim>();
 const googleRequirement =
   'anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists';
@@ -31,10 +41,22 @@ function executableIdentity(candidate: string): FileIdentity {
   }
 }
 
-function identify(candidate: string, permit: ReadPermit): NativeLaunchClaim {
-  const revision = permit();
-  if (revision === undefined) throw new Error("session-unavailable");
-  return { executable: executableIdentity(candidate), permit, revision };
+function identify(candidate: string, permit: ReadPermit, traceList = false): NativeLaunchClaim {
+  const revision = traceAntigravityListCheck(
+    "list-ticket-permit",
+    () => {
+      const revision = permit();
+      if (revision === undefined) throw new Error("session-unavailable");
+      return revision;
+    },
+    traceList,
+  );
+  const executable = traceAntigravityListCheck(
+    "list-ticket-identity",
+    () => executableIdentity(candidate),
+    traceList,
+  );
+  return { executable, permit, revision, traceList };
 }
 
 function issue(claim: NativeLaunchClaim): AcpLaunchTicket {
@@ -44,14 +66,27 @@ function issue(claim: NativeLaunchClaim): AcpLaunchTicket {
 }
 
 function assertClaim(claim: NativeLaunchClaim): string {
-  if (claim.permit() !== claim.revision) throw new Error("session-unavailable");
-  const actual = executableIdentity(claim.executable.path);
-  if (actual.path !== claim.executable.path || actual.version !== claim.executable.version)
-    throw new Error("session-unavailable");
-  return actual.path;
+  traceAntigravityListCheck(
+    "list-spawn-permit",
+    () => {
+      if (claim.permit() !== claim.revision) throw new Error("session-unavailable");
+    },
+    !!claim.traceList,
+  );
+  return traceAntigravityListCheck(
+    "list-spawn-identity",
+    () => {
+      const actual = executableIdentity(claim.executable.path);
+      if (actual.path !== claim.executable.path || actual.version !== claim.executable.version)
+        throw new Error("session-unavailable");
+      return actual.path;
+    },
+    !!claim.traceList,
+  );
 }
 
-function verifyAntigravitySignature(file: string): Promise<void> {
+function verifyAntigravitySignature(file: string, traceList: boolean): Promise<void> {
+  const started = performance.now();
   return new Promise((resolve, reject) => {
     execFile(
       "/usr/bin/codesign",
@@ -63,7 +98,23 @@ function verifyAntigravitySignature(file: string): Promise<void> {
         file,
       ],
       { timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
-      (error) => (error ? reject(new Error("antigravity-cli-unavailable")) : resolve()),
+      (error) => {
+        if (traceList) {
+          const timedOut =
+            error?.killed &&
+            error.signal === "SIGKILL" &&
+            error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+          traceAntigravityAdmission(
+            {
+              stage: "codesign",
+              result: timedOut ? "timeout" : error ? "failed" : "ready",
+            },
+            started,
+          );
+        }
+        if (error) reject(new Error("antigravity-cli-unavailable"));
+        else resolve();
+      },
     );
   });
 }
@@ -80,10 +131,11 @@ const initialPermit = () => 0;
 export async function prepareAntigravityLaunch(
   candidate: string,
   permit: ReadPermit = initialPermit,
+  traceList = false,
 ): Promise<AcpLaunchTicket> {
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
-  const claim = identify(candidate, permit);
-  await verifyAntigravitySignature(claim.executable.path);
+  const claim = identify(candidate, permit, traceList);
+  await verifyAntigravitySignature(claim.executable.path, traceList);
   return issue(claim);
 }
 

@@ -46,6 +46,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
+import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
@@ -810,10 +811,13 @@ export class WebReadRequests {
     restrictNativePolicy = false,
     {
       delegated = false,
-      beforeAcpDispatch,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+      beforeWorkerDispatch,
+      report,
+    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
+      if (report && (delegated || beforeWorkerDispatch))
+        throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
@@ -841,15 +845,18 @@ export class WebReadRequests {
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
-        return delegated && value.operation === "send" && beforeAcpDispatch
-          ? antigravityWorkerDispatch(control, beforeAcpDispatch)
-          : observeSettings(control(beforeAcpDispatch));
+        return delegated && value.operation === "send" && beforeWorkerDispatch
+          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
+          : observeSettings(control(report?.beforeDispatch ?? beforeWorkerDispatch));
       }
       if (value.operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
-      return provider === this.#codex
-        ? this.#codex.control(value, restrictNativePolicy)
-        : provider.control(value);
+      if (provider === this.#codex)
+        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeDispatch)
+        return observeSettings(this.#devin.control(value, beforeDispatch));
+      return observeSettings(provider.control(value));
     });
   }
 

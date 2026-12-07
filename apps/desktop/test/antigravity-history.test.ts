@@ -498,6 +498,42 @@ describe("Antigravity read-only history aggregation", () => {
       expect(sources.acp.list).toHaveBeenCalledTimes(value === "1" ? 1 : 0);
     },
   );
+  it.each(["first page", "document"] as const)(
+    "does not enter ACP for a %s when the protobuf appears during the writer check",
+    async (read) => {
+      localRecords([record("app")]);
+      const history = new AntigravityHistory(acpOptIn, enabledPolicy);
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockImplementationOnce(async () => {
+        sources.local.trajectoryVersion.mockReturnValue({ appIde: "fixture-pb" });
+        return null;
+      });
+      sources.acp.readEvents.mockResolvedValue(page("ACP body"));
+      sources.acp.readDocument.mockResolvedValue({ turns: [{ content: "ACP body" }] });
+      try {
+        const result =
+          read === "first page"
+            ? await history.readEvents(ID, null, 20, workspace)
+            : await history.readDocument(
+                ID,
+                {
+                  agent: "antigravity",
+                  workspace_id: "fixture-workspace",
+                  title: null,
+                  created_at: null,
+                  updated_at: null,
+                  git_branch: null,
+                },
+                workspace,
+              );
+        expect(JSON.stringify(result)).toContain("offline preview");
+        expect(sources.acp.readEvents).not.toHaveBeenCalled();
+        expect(sources.acp.readDocument).not.toHaveBeenCalled();
+      } finally {
+        await history.close();
+      }
+    },
+  );
+
   it("leaves ACP identity routing intact and closes its subprocess provider", async () => {
     sources.acp.readEvents.mockResolvedValue(page("ACP body"));
     const history = new AntigravityHistory(acpOptIn, enabledPolicy);

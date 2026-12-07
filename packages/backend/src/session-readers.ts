@@ -399,6 +399,13 @@ export class SessionReaders {
   antigravityIsAppIdeReference(ref: string) {
     return this.#antigravity.isAppIdeReference(ref);
   }
+  antigravityLocalDocument(
+    ref: string,
+    source: Parameters<AntigravityHistory["readLocalDocument"]>[1],
+    workspace: string,
+  ) {
+    return this.#antigravity.readLocalDocument(ref, source, workspace);
+  }
   antigravityRecoveryListComplete(workspace: string, permitted: () => boolean) {
     return this.#antigravity.recoveryListComplete(workspace, permitted);
   }

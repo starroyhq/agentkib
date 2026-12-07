@@ -1459,6 +1459,91 @@ describe("Antigravity A3 over isolated ACP", () => {
     }
   });
 
+  it.each(["launch revision", "workspace path"] as const)(
+    "replaces a pending list recovery when the %s changes",
+    async (change) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let revision = 0;
+        vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+        const f = await fixture();
+        const { list, listing } = f.useNativeResolution();
+        const run = f.makeRuntime("replace-pending-directory-recovery");
+        const read = (sessionId: string) =>
+          run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId });
+        list.mockResolvedValue({ sessions: [], incomplete: true });
+        await expect(read(f.leadId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+        await vi.advanceTimersByTimeAsync(1_000);
+        const timers = vi.getTimerCount();
+        if (change === "launch revision") revision++;
+        else {
+          const moved = join(f.root, "moved");
+          await mkdir(moved);
+          f.store.sql.run(
+            "UPDATE workspaces SET canonical_path = ? WHERE id = ?",
+            moved,
+            workspaceId,
+          );
+        }
+        await expect(read(f.workerId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+        expect(vi.getTimerCount()).toBe(timers);
+        list.mockResolvedValue(listing);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(run.invalidations).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(list).toHaveBeenCalledTimes(3);
+        expect(list.mock.lastCall?.[0]).toBe(f.store.workspacePath(workspaceId));
+        expect(run.invalidations).toEqual([
+          { id: f.workerId, domains: ["capabilities", "settings"] },
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("queues a new list recovery behind an obsolete in-flight read", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let revision = 0;
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+      const f = await fixture();
+      const { list, listing } = f.useNativeResolution();
+      const run = f.makeRuntime("replace-active-directory-recovery");
+      const read = (sessionId: string) =>
+        run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId });
+      list.mockResolvedValue({ sessions: [], incomplete: true });
+      await expect(read(f.leadId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+      const started = Promise.withResolvers<void>();
+      const old = Promise.withResolvers<typeof listing>();
+      list.mockImplementationOnce(() => {
+        started.resolve();
+        return old.promise;
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await started.promise;
+      expect(list).toHaveBeenCalledTimes(2);
+      revision++;
+      await expect(read(f.workerId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+      list.mockResolvedValue(listing);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(run.invalidations).toEqual([]);
+      old.resolve(listing);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(run.invalidations).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(list).toHaveBeenCalledTimes(4);
+      expect(run.invalidations).toEqual([
+        { id: f.workerId, domains: ["capabilities", "settings"] },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     "exhausted",
     "complete-miss",

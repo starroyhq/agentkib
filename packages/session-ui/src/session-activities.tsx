@@ -306,7 +306,7 @@ export function SessionActivitiesProvider({
     };
   }, [canReadOutputs, client, online, scope, selected, workspaceId]);
 
-  const proposed = selection?.scope === scope && canRead && !modal ? selection.entry : undefined;
+  const proposed = selection?.scope === scope && canRead ? selection.entry : undefined;
   const valid =
     proposed?.kind === "output"
       ? canReadOutputs
@@ -329,7 +329,7 @@ export function SessionActivitiesProvider({
     <ActivityContext
       value={{
         outputs,
-        selected: active,
+        selected: modal ? undefined : active,
         select: (entry) => setSelection(entry ? { scope, entry } : undefined),
       }}
     >

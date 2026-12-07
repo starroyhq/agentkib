@@ -54,10 +54,12 @@ function activities({
   onStop,
   files = false,
   filesOpen = false,
+  modal = false,
 }: Partial<Omit<React.ComponentProps<typeof SessionActivityButton>, "capabilities" | "Button">> & {
   client?: WebClient;
   files?: boolean;
   filesOpen?: boolean;
+  modal?: boolean;
   capabilities?: SessionActivityCapabilities | null;
 } = {}) {
   const source = { sessionId, locale, capabilities: declared ?? undefined, live };
@@ -72,6 +74,7 @@ function activities({
       approvals: [],
     },
     online: true,
+    modal,
     selected: sessionId,
     access: {
       status: "approved" as const,
@@ -435,6 +438,24 @@ describe("session activities", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByText("References checked")).toBeNull();
     expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+  });
+
+  it("restores the same child history after a session modal closes", async () => {
+    const client = new WebClient(
+      vi.fn<typeof fetch>().mockImplementation(async () => childPage("References checked")),
+    );
+    const props = { client, live: { sessionId: parentId, activities: [child] } };
+    const { rerender } = render(activities(props));
+
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
+    expect(await screen.findByText("References checked")).toBeVisible();
+
+    rerender(activities({ ...props, modal: true }));
+    expect(screen.queryByText("References checked")).not.toBeInTheDocument();
+
+    rerender(activities(props));
+    expect(await screen.findByText("References checked")).toBeVisible();
   });
 
   it("restores the same file browser and selected tab when returning from a child record", async () => {

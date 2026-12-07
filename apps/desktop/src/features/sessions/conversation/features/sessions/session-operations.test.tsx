@@ -14,8 +14,21 @@ let session: SessionController;
 vi.mock("../../desktop-session-context", () => ({ useSession: () => session }));
 vi.mock("@agentkib/session-ui", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@agentkib/session-ui")>()),
-  SessionTools: ({ open, shortcuts }: { open: boolean; shortcuts: ReactNode }) =>
-    open ? <section>{shortcuts}</section> : null,
+  SessionTools: ({
+    open,
+    shortcuts,
+    sessionInfo,
+  }: {
+    open: boolean;
+    shortcuts: ReactNode;
+    sessionInfo?: ReactNode;
+  }) =>
+    open ? (
+      <section>
+        {shortcuts}
+        {sessionInfo}
+      </section>
+    ) : null,
 }));
 const navigate = vi.hoisted(() => vi.fn());
 vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => navigate }));
@@ -265,5 +278,46 @@ describe("registered host settings", () => {
     view.rerender(<View revision={1} />);
     expect(screen.getByRole("switch", { name: backgroundLabel })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
+  });
+
+  it("replaces the orphan info button with an inlined Session info group and collapsed More details", async () => {
+    session.locale = "zh-CN";
+    session.t = conversationWords("zh-CN");
+    session.current = {
+      id: "sess_01j9k8m4p2x7",
+      agent: "claude-code",
+      git_branch: "main",
+      workspace_id: "ws-1",
+      created_at: "2026-12-07T08:00:00Z",
+      updated_at: "2026-12-07T09:00:00Z",
+      origin: "interactive",
+    } as SessionController["current"];
+    session.selected = "sess_01j9k8m4p2x7";
+    session.currentWorkspace = {
+      id: "ws-1",
+      name: "agentkib",
+      path: "/workspace/agentkib",
+    } as SessionController["currentWorkspace"];
+    session.live = {
+      sessionId: "sess_01j9k8m4p2x7",
+      executionMode: "claude-managed",
+      cliVersion: "2.1.325",
+      model: "Opus 5.5",
+    } as SessionController["live"];
+    session.formatCatalogTime = (value) => value ?? "";
+    render(<View />);
+    expect(screen.queryByRole("button", { name: session.t.details })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行与控制" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "会话信息" })).toBeVisible();
+    expect(screen.getByText("Claude Code · 2.1.325")).toBeVisible();
+    expect(screen.getByText("Opus 5.5")).toBeVisible();
+    expect(screen.getByText("/workspace/agentkib")).toBeVisible();
+    expect(screen.getByText("main")).toBeVisible();
+    expect(screen.getByText("sess_01j9k8m4p2x7")).toBeVisible();
+    const more = screen.getByRole("button", { name: "更多详情" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("ws-1")).toBeVisible();
   });
 });

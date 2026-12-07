@@ -1,6 +1,5 @@
-import { Info, SlidersHorizontal } from "lucide-react";
+import { ChevronRight, SlidersHorizontal } from "lucide-react";
 import type { ReactNode } from "react";
-import { IconAction } from "./icon-action";
 import type { SessionPlatform } from "./session-platform";
 
 export function SessionDetailOperations({
@@ -12,62 +11,54 @@ export function SessionDetailOperations({
   embedded,
   controls,
   extra,
+  sessionInfo,
   buttonClassName,
-  Button,
   Dialog,
 }: {
   open: boolean;
   title: string;
-  labels: { details: string; preferences: string; close: string };
+  labels: { details?: string; preferences: string; close: string };
   onOpenChange: (open: boolean) => void;
   onShowModal: (modal: "metadata" | "preferences") => void;
   embedded?: boolean;
-  controls?: (shortcuts: ReactNode) => ReactNode;
+  controls?: (shortcuts: ReactNode, sessionInfo?: ReactNode) => ReactNode;
   extra?: ReactNode;
+  sessionInfo?: ReactNode;
   buttonClassName?: string;
-  Button: SessionPlatform["components"]["Button"];
+  Button?: SessionPlatform["components"]["Button"];
   Dialog: SessionPlatform["components"]["SessionDialog"];
 }) {
-  const openModal = (modal: "metadata" | "preferences") => {
+  const openPreferences = () => {
     onOpenChange(false);
-    onShowModal(modal);
+    onShowModal("preferences");
   };
-  const shortcutClassName = `relative min-w-9 after:invisible after:ps-6 after:content-[attr(aria-label)] [&>svg]:absolute ${buttonClassName ?? ""}`;
+  const preferencesRow = !embedded ? (
+    <div
+      data-operation-card=""
+      className="overflow-hidden rounded-xl border border-border/75 bg-card"
+    >
+      <button
+        type="button"
+        data-operation-row=""
+        className={`flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-sm text-foreground transition-colors hover:bg-muted/35 focus-visible:bg-muted/50 focus-visible:outline-none ${buttonClassName ?? ""}`}
+        onClick={openPreferences}
+      >
+        <span className="flex min-w-0 items-center gap-2.5">
+          <SlidersHorizontal aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{labels.preferences}</span>
+        </span>
+        <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+      </button>
+    </div>
+  ) : null;
   const shortcuts = (
     <>
-      <div className="flex flex-wrap gap-2">
-        <IconAction
-          label={labels.details}
-          render={
-            <Button
-              variant="outline"
-              className={shortcutClassName}
-              onClick={() => openModal("metadata")}
-            />
-          }
-        >
-          <Info aria-hidden="true" />
-        </IconAction>
-        {!embedded && (
-          <IconAction
-            label={labels.preferences}
-            render={
-              <Button
-                variant="outline"
-                className={shortcutClassName}
-                onClick={() => openModal("preferences")}
-              />
-            }
-          >
-            <SlidersHorizontal aria-hidden="true" />
-          </IconAction>
-        )}
-      </div>
       {extra}
+      {preferencesRow}
     </>
   );
   // Keep the execution controls' receipt reconciliation mounted when the panel closes.
-  if (controls) return controls(shortcuts);
+  if (controls) return controls(shortcuts, sessionInfo);
   if (!open) return null;
   return (
     <Dialog
@@ -75,9 +66,11 @@ export function SessionDetailOperations({
       title={title}
       closeLabel={labels.close}
       onClose={() => onOpenChange(false)}
-      bodyClassName="space-y-5 leading-5"
+      className="sm:max-w-[520px] md:max-w-[520px]"
+      bodyClassName="space-y-4 leading-5"
     >
       {shortcuts}
+      {sessionInfo}
     </Dialog>
   );
 }

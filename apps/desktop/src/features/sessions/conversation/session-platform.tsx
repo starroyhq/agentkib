@@ -1,4 +1,4 @@
-import { agentName } from "@agentkib/agent-identity";
+import { AgentMark, agentName } from "@agentkib/agent-identity";
 import { isSessionVisible } from "@agentkib/session-catalog";
 import type { SessionPlatform } from "@agentkib/session-ui";
 import type { WebClient } from "@agentkib/web-client";
@@ -80,6 +80,7 @@ const components: SessionPlatform["components"] = {
   Button,
   buttonClassName: ({ className, ...style }) => cn(buttonVariants(style), className),
   mergeClassNames: cn,
+  agentMark: (agent, size = 18) => <AgentMark agent={agent} size={size} />,
   collapsible: { Collapsible, CollapsibleContent, CollapsibleTrigger },
   Dialog,
   DialogClose,

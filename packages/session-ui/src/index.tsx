@@ -130,7 +130,10 @@ export { UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
 export { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 export { userTodoCopy } from "./user-todo/user-todo-copy";
 export { publishUserTodoUpdate } from "./user-todo/user-todo-observation";
-export { SessionDetailsDialog } from "./conversation/catalog/session-details-dialog";
+export {
+  SessionDetailsDialog,
+  SessionInfoGroup,
+} from "./conversation/catalog/session-details-dialog";
 export {
   SessionManagementRowMenu,
   SessionPinnedMark,
@@ -532,7 +535,11 @@ export {
 export { SessionActivities, SessionActivityButton } from "./session-activities";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
-export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";
+export {
+  formatShortRelativeTime,
+  projectAgentCopy,
+  type ProjectAgentCopy,
+} from "./project-agent-copy";
 export {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,

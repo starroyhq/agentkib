@@ -92,7 +92,7 @@ type SettingsFields = {
 };
 
 type ControlFields = {
-  send: MessageFields;
+  send: MessageFields & { allowQueue?: true };
   steer: MessageFields & { turnId: string };
   "queue-add": MessageFields;
   "queue-update": { queuedSubmissionId: string; text: string };

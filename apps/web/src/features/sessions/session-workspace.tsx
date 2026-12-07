@@ -392,6 +392,7 @@ function WorkspaceShell() {
                 className="ml-auto size-11 rounded-full p-0"
                 aria-label={newLabel}
                 disabled={newEntryDisabled}
+                data-session-disabled-action={newEntryDisabled || undefined}
                 onClick={goNew}
               >
                 <Plus className="size-5" />
@@ -438,8 +439,9 @@ function WorkspaceShell() {
                   type="button"
                   aria-current={creating && !newEntryStatus ? "page" : undefined}
                   disabled={newEntryDisabled}
+                  data-session-disabled-action={newEntryDisabled || undefined}
                   className={cn(
-                    "mt-1.5 flex h-9 min-h-9 w-full items-center gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] hover:bg-sidebar-accent/70 active:bg-sidebar-accent focus-visible:outline-sidebar-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent",
+                    "mt-1.5 flex h-9 min-h-9 w-full items-center gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] hover:bg-sidebar-accent/70 active:bg-sidebar-accent focus-visible:outline-sidebar-ring disabled:cursor-not-allowed",
                     creating &&
                       !newEntryStatus &&
                       "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",

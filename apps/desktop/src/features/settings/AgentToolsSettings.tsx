@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { useDelayedBusy } from "@agentkib/session-ui";
 import { useTranslation } from "react-i18next";
 import { useI18n } from "@/core/useI18n";
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -722,39 +722,6 @@ function AgentToolCard({
   );
 }
 
-const notesScrollDirection: Record<string, number> = {
-  ArrowUp: -1,
-  ArrowDown: 1,
-  PageUp: -1,
-  PageDown: 1,
-  Home: -1,
-  End: 1,
-};
-
-function scrollSettingsFromNotes(event: KeyboardEvent<HTMLDivElement>) {
-  if (event.altKey || event.ctrlKey || event.metaKey || (event.shiftKey && event.key !== " "))
-    return;
-  const key = event.key === " " ? (event.shiftKey ? "PageUp" : "PageDown") : event.key;
-  const direction = notesScrollDirection[key];
-  if (!direction) return;
-  const notes = event.currentTarget;
-  const atEdge =
-    direction < 0
-      ? notes.scrollTop <= 0
-      : notes.scrollTop + notes.clientHeight >= notes.scrollHeight - 1;
-  if (!atEdge) return;
-  const page = notes.closest<HTMLElement>(".page-scroll-container");
-  if (!page) return;
-  // Chromium keeps keyboard scrolling within the focused region at its boundary.
-  const step = key.startsWith("Arrow")
-    ? 40
-    : key.startsWith("Page")
-      ? page.clientHeight
-      : page.scrollHeight;
-  event.preventDefault();
-  page.scrollBy({ top: direction * step });
-}
-
 function AppUpdateSetting({
   currentVersion,
   updatesEnabled = true,
@@ -964,7 +931,6 @@ function AppUpdateSetting({
               role="region"
               aria-labelledby={updateNotesHeading}
               tabIndex={0}
-              onKeyDown={scrollSettingsFromNotes}
               className="max-h-[10lh] overflow-y-auto rounded-sm whitespace-pre-wrap break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
               {update.notes}

@@ -14,6 +14,10 @@ import {
   type ConversationReadResult,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import {
+  antigravityWorkerDispatch,
+  traceAntigravityAdmission,
+} from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
 import { readManagedRecords, type ManagedRecord } from "./agents/codex/managed-records";
@@ -40,6 +44,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
+import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
@@ -196,6 +201,8 @@ export class WebReadRequests {
   #operations = new Set<Promise<unknown>>();
   #bootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
+  // Only the live read for this dispatch may be consumed by its eligibility check.
+  readonly #antigravitySendSnapshots = new WeakSet<Record<string, unknown>>();
   readonly #devin: DevinSessionProvider;
   /** See `observeResults`. */
   #resultObserver?: (
@@ -228,7 +235,7 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
@@ -244,6 +251,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       isSessionObserved,
+      hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
       catalogChanged,
       hasLaneObserver: () => this.#laneObserver !== undefined,
       observeLane: (notify) => this.#observeLane(notify),
@@ -788,10 +796,13 @@ export class WebReadRequests {
     restrictNativePolicy = false,
     {
       delegated = false,
-      beforeAcpDispatch,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+      beforeWorkerDispatch,
+      report,
+    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
+      if (report && (delegated || beforeWorkerDispatch))
+        throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
@@ -811,13 +822,21 @@ export class WebReadRequests {
         ].includes(String(value.operation))
       )
         return this.#serialQueue.control(value, delegated);
-      if (provider === this.#antigravity)
-        return this.#antigravity.control(value, beforeAcpDispatch, restrictNativePolicy);
+      if (provider === this.#antigravity) {
+        const control = (check?: () => void) =>
+          this.#antigravity.control(value, check, restrictNativePolicy);
+        return delegated && value.operation === "send" && beforeWorkerDispatch
+          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
+          : control(report?.beforeDispatch ?? beforeWorkerDispatch);
+      }
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
-      return provider === this.#codex
-        ? this.#codex.control(value, restrictNativePolicy)
-        : provider.control(value);
+      if (provider === this.#codex)
+        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeDispatch)
+        return this.#devin.control(value, beforeDispatch);
+      return provider.control(value);
     });
   }
 
@@ -1174,8 +1193,49 @@ export class WebReadRequests {
     return result;
   }
 
-  antigravityWorkerRefusal(sessionId: string) {
-    return this.#antigravity.workerRefusal(sessionId);
+  async projectAgentWorkerSendLive(sessionId: string): Promise<Record<string, unknown>> {
+    if (this.#sessionProviderForSession(sessionId) !== this.#antigravity)
+      return this.request({ operation: "live", sessionId, experimentalEnabled: true }) as Promise<
+        Record<string, unknown>
+      >;
+    const started = performance.now();
+    try {
+      const live = await this.#runOperation(() => this.#antigravity.live(sessionId));
+      this.#antigravitySendSnapshots.add(live);
+      traceAntigravityAdmission(
+        { stage: "initial-live", result: live.status === "unsupported" ? "refused" : "read" },
+        started,
+      );
+      return live;
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "initial-live", result: "refused" }, started);
+      throw error;
+    }
+  }
+
+  async antigravityWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
+    if (!live || !this.#antigravitySendSnapshots.delete(live))
+      return this.#antigravity.workerRefusal(sessionId);
+    const started = performance.now();
+    let ready = false;
+    try {
+      if (live.sessionId !== sessionId || live.runtimeBootId !== this.#bootId)
+        return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
+      const summary = this.store.sessions.get(sessionId);
+      if (
+        this.#sessionProviderForSession(sessionId) !== this.#antigravity ||
+        live.workspaceId !== summary?.workspace_id
+      )
+        return REMOTE_ERROR_CODES.nativeSessionWorkspaceMismatch;
+      const refusal = await this.#antigravity.workerRefusal(sessionId, live);
+      ready = refusal === null;
+      return refusal;
+    } finally {
+      traceAntigravityAdmission(
+        { stage: "eligibility", result: ready ? "ready" : "refused" },
+        started,
+      );
+    }
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

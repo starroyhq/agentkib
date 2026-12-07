@@ -24,12 +24,14 @@ export async function startBackend({
   environment,
   indexSessions = false,
   reuseData = false,
+  projectAgentPlatform,
 }: {
   data: string;
   workspace: string;
   environment: NodeJS.ProcessEnv & { HOME: string };
   indexSessions?: boolean;
   reuseData?: boolean;
+  projectAgentPlatform?: NodeJS.Platform;
 }) {
   if (!reuseData) {
     await mkdir(data, { recursive: true });
@@ -61,19 +63,26 @@ export async function startBackend({
     vi.spyOn(HistorySearch.prototype, "clear").mockResolvedValue(),
   ];
   const home = environment.HOME;
-  const backend = new TypeScriptBackend({
-    USERPROFILE: home,
-    AGENTKIB_HOME: join(home, ".agentkib"),
-    AGENTKIB_DSH_PLUGIN_DIR: "",
-    AGENTKIB_ANTIGRAVITY_ACP_BIN: undefined,
-    CLAUDE_CONFIG_DIR: join(home, ".claude"),
-    CODEX_HOME: join(home, ".codex"),
-    DSH_HOME: join(home, ".dsh"),
-    DEVIN_SESSIONS_DIR: join(home, ".local", "share", "devin"),
-    XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_DATA_HOME: join(home, ".local", "share"),
-    ...environment,
-  });
+  const backend = new TypeScriptBackend(
+    {
+      USERPROFILE: home,
+      AGENTKIB_HOME: join(home, ".agentkib"),
+      AGENTKIB_DSH_PLUGIN_DIR: "",
+      AGENTKIB_ANTIGRAVITY_ACP_BIN: undefined,
+      CLAUDE_CONFIG_DIR: join(home, ".claude"),
+      CODEX_HOME: join(home, ".codex"),
+      DSH_HOME: join(home, ".dsh"),
+      DEVIN_SESSIONS_DIR: join(home, ".local", "share", "devin"),
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_DATA_HOME: join(home, ".local", "share"),
+      ...environment,
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    projectAgentPlatform,
+  );
   const rpc: Rpc = async (method, params) => {
     const response = await backend.handleAsync({
       jsonrpc: "2.0",
@@ -120,12 +129,14 @@ export async function startHost({
   enableClaudeScheduler = false,
   verifiedClaudeManaged = true,
   disabledSessionProviders,
+  projectAgentPlatform,
 }: {
   root: string;
   workspace: string;
   rpc: Rpc;
   enableClaudeScheduler?: boolean;
   verifiedClaudeManaged?: boolean;
+  projectAgentPlatform?: NodeJS.Platform;
   disabledSessionProviders?: ConstructorParameters<
     typeof WebAccessService
   >[0]["disabledSessionProviders"];
@@ -156,6 +167,7 @@ export async function startHost({
     verifiedClaudeManaged,
     verifiedAntigravityManaged: true,
     disabledSessionProviders,
+    projectAgentPlatform,
     verifiedDshFollower: true,
     verifiedDevinManaged: true,
     enableClaudeScheduler,

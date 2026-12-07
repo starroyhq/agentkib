@@ -22,6 +22,7 @@ const main = [
   "main/ipc/conversation.ts",
   "main/ipc/diagnostics.ts",
   "main/ipc/desktop-notifications.ts",
+  "main/ipc/artifact-actions.ts",
 ]
   .map(read)
   .join("\n");

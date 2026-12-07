@@ -169,7 +169,7 @@ it("retains a scoped model and Fast setting when an unconfirmed settings write o
   vi.mocked(state.client.sessionSettings).mockImplementation(() => new Promise(() => {}));
   render(<SessionComposerControls session={state} {...props} />);
   const entry = screen.getByRole("button", { name: /Native Model.*Fast mode/ });
-  expect(entry).toHaveTextContent(/^Native Model$/);
+  expect(entry).toHaveTextContent(/^Native Model Low$/);
   fireEvent.click(entry);
   const dialog = within(await screen.findByRole("dialog"));
   expect(dialog.getByRole("button", { name: "Reset default model" })).toBeDisabled();
@@ -193,7 +193,7 @@ it("keeps the remembered model and Fast setting while an accepted policy change 
   fireEvent.click(await screen.findByRole("menuitem", { name: "New policy" }));
   expect(await screen.findByRole("button", { name: /Execution policy: New policy/ })).toBeVisible();
   const entry = screen.getByRole("button", { name: /Native Model.*Fast mode/ });
-  expect(entry).toHaveTextContent(/^Native Model$/);
+  expect(entry).toHaveTextContent(/^Native Model Low$/);
   expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
     policyId: "new-policy",
   });
@@ -233,7 +233,7 @@ it("starts a revisited session with its model label while keeping settings tied 
   );
   render(<SessionComposerControls session={state} {...props} />);
   const entry = screen.getByRole("button", { name: /recorded-model/ });
-  expect(entry).toHaveTextContent(/^recorded-model$/);
+  expect(entry).toHaveTextContent(/^recorded-model Extra high$/);
   expect(entry).toHaveAccessibleName(/recorded-model · Extra high/);
   fireEvent.click(entry);
   const dialog = within(await screen.findByRole("dialog"));
@@ -340,7 +340,7 @@ it.each([
   });
   render(<SessionComposerControls session={state} {...props} />);
   const entry = await screen.findByRole("button", { name: new RegExp(name) });
-  expect(entry.textContent).toBe(name);
+  expect(entry.textContent).toBe(`${name} ${effortLabel}`);
   expect(entry).toHaveAttribute("aria-label", expect.stringContaining(`${name} · ${effortLabel}`));
   fireEvent.click(entry);
   const dialog = within(await screen.findByRole("dialog"));

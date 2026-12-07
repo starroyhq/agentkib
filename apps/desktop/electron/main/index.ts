@@ -20,6 +20,7 @@ import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime"
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
+import { registerArtifactActions } from "./ipc/artifact-actions";
 import { readClipboardAttachments } from "./clipboard-attachments";
 import { requireRemoteRequest } from "./ipc/remote-validation";
 import {
@@ -591,6 +592,7 @@ async function startApplication(): Promise<void> {
   if (usesSharedRuntime) lanWebAccess.setSharedRuntimePrimary(false);
   await lanWebAccess.initialize();
   registerConversationIpc({ service: webAccess, hub: conversationHub, assertTrustedRenderer });
+  registerArtifactActions(handle, () => mainWindow, webAccess);
   sessionSource = traySessionSource(
     webAccess,
     conversationHub,
@@ -667,7 +669,6 @@ async function startApplication(): Promise<void> {
     onState: (state) => sendRendererEvent("agentkib:skills:sync-state-changed", state),
   });
   applyRuntimeClientRole();
-
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
@@ -700,7 +701,6 @@ async function startApplication(): Promise<void> {
     screenLocked = false;
     updatePowerActivity();
   });
-
   startupBenchmark.mark("runtime-spawn");
   void selectedRuntimeHost.start().catch((error: unknown) => {
     if (!startupBenchmark.enabled) return;

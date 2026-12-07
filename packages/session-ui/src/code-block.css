@@ -1,4 +1,6 @@
 .session-code-block {
+  --code-surface: color-mix(in srgb, var(--muted) 62%, var(--card));
+  --code-control-surface: color-mix(in srgb, var(--muted) 45%, var(--code-surface));
   --syntax-comment: var(--muted-foreground);
   --syntax-keyword: #6842ab;
   --syntax-string: #167443;
@@ -12,7 +14,7 @@
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 0.875rem;
-  background: color-mix(in srgb, var(--muted) 62%, var(--card));
+  background: var(--code-surface);
   color: var(--foreground);
 }
 
@@ -44,7 +46,7 @@
   gap: 0.5rem;
   padding: 0.3rem 0.5rem 0.3rem 0.875rem;
   border-block-end: 1px solid var(--border);
-  background: color-mix(in srgb, var(--muted) 45%, transparent);
+  background: var(--code-control-surface);
 }
 
 .session-code-block-language {
@@ -120,11 +122,7 @@
   inset-inline: 0;
   inset-block-end: 0;
   block-size: 3.5rem;
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--muted) 62%, var(--card)) 10%,
-    transparent
-  );
+  background: linear-gradient(to top, var(--code-surface) 10%, transparent);
 }
 
 .session-code-block-fold {
@@ -135,7 +133,7 @@
   gap: 0.375rem;
   padding: 0.45rem 0.75rem;
   border-block-start: 1px solid var(--border);
-  background: color-mix(in srgb, var(--muted) 45%, transparent);
+  background: var(--code-control-surface);
   color: var(--muted-foreground);
   font-size: 0.75rem;
   font-weight: 500;

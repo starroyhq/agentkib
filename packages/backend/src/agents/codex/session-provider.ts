@@ -6394,8 +6394,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  /** Revalidate access on every poll, but parse unchanged indexed history only once.
-   * Managed sessions keep their event-ledger path, and live/control reads are never cached. */
+  /** Verify access on every poll. Managed sessions read through their event ledger. */
   indexedCodexHistoryVersion(sessionId: string): Promise<string | null> {
     return this.host.runOperation(async () => {
       const generation = this.host.indexGeneration();
@@ -6405,11 +6404,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (!before) return null;
       const source = await resolve();
       if (source.summary.agent !== "codex" || !source.transcript) return null;
-      const info = lstatSync(source.transcript, { bigint: true });
-      if (!info.isFile() || info.isSymbolicLink()) throw new Error("session-unavailable");
+      let info;
+      try {
+        info = lstatSync(source.transcript, { bigint: true });
+      } catch {
+        // Missing metadata disables cache reuse. The ordinary events read still checks access.
+      }
+      if (info && !info.isFile()) throw new Error("session-unavailable");
       const after = await this.#indexedCodexEventScope(sessionId, resolve);
-      if (before !== after || generation !== this.host.indexGeneration())
-        throw new Error("session-unavailable");
+      if (before !== after) throw new Error("session-unavailable");
+      if (!info || generation !== this.host.indexGeneration()) return null;
       return JSON.stringify([
         String(generation),
         before,
@@ -6417,11 +6421,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         source.native.native_ref,
         source.workspace,
         source.transcript,
-        String(info.dev),
-        String(info.ino),
-        String(info.size),
-        String(info.mtimeNs),
-        String(info.ctimeNs),
+        ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String),
       ]);
     });
   }

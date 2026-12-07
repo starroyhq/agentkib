@@ -1,3 +1,4 @@
+import { desktopApi } from "@/core/desktop";
 import { agentName } from "@agentkib/agent-identity";
 import { isSessionVisible } from "@agentkib/session-catalog";
 import type { SessionPlatform } from "@agentkib/session-ui";
@@ -236,6 +237,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
       preview: {
         canOpen: (access) => access?.device?.files === true,
         Panel: LivePreview,
+        bundledArtifactHost: true,
         browserLinkAction,
       },
       controls: {
@@ -268,6 +270,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
               : undefined,
             readClipboardFiles: isMacOS ? readDesktopClipboardFiles : undefined,
             openExternal: api.openExternal,
+            artifactAction: (request) => desktopApi().shell.artifactAction(request),
             components: desktopComponents,
           }
         : undefined,

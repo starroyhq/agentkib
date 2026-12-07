@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type ComponentType,
   type ReactNode,
   type RefObject,
@@ -56,7 +57,7 @@ export function ArtifactWorkspace({
 }: {
   children: ReactNode;
   browser: ReactNode;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: ComponentProps<typeof TranscriptFileLinks>["value"];
   onOpenWeb?: (url: URL, activation: TranscriptLinkActivation) => boolean;
   canPreviewWeb?: boolean;
   webPreviewOpen?: boolean;
@@ -88,7 +89,7 @@ export function ArtifactWorkspace({
             minSize="35%"
             className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
           >
-            <TranscriptFileLinks value={{ open: onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
+            <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
               {children}
             </TranscriptFileLinks>
           </ResizablePanel>

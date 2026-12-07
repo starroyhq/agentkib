@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "../../../packages/ui/src/material-accessibility.css";
 @source "./features/conversation";
 @source "../../../packages/session-ui/src";
 @source "../../../packages/ui/src";

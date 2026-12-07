@@ -1,4 +1,5 @@
 import {
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
@@ -121,7 +122,7 @@ export function assignedWorkersInput(
   }: ProjectAgentRequestScope,
   workspaceId: string | undefined,
 ): AssignWorkersInput {
-  const workers = projectSessionIds(params.workers, PROJECT_AGENT_MAX_WORKERS);
+  const workers = projectSessionIds(params.workers, PROJECT_AGENT_ASSIGN_BATCH_MAX);
   if (!workspaceId) throw new Error(REMOTE_ERROR_CODES.sessionWorkspaceUnavailable);
   return {
     sessionId,

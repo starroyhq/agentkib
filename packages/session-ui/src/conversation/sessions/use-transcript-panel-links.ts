@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Access } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
@@ -42,8 +42,9 @@ export function useTranscriptPanelLinks({
   const linkRequest = current && "url" in current && canPreview ? current : undefined;
 
   useEffect(() => {
-    if (!filesOpen || (target && target.scope !== scope)) setTarget(undefined);
-  }, [filesOpen, target, scope]);
+    if (!filesOpen || (target && (target.scope !== scope || ("path" in target && !canOpenFile))))
+      setTarget(undefined);
+  }, [filesOpen, target, scope, canOpenFile]);
 
   function openWeb(url: URL, activation: TranscriptLinkActivation): boolean {
     if (platform.kind === "desktop") {
@@ -74,14 +75,15 @@ export function useTranscriptPanelLinks({
     setFilesOpen(true);
     return true;
   }
+  const openFile = useCallback(
+    (path: string) => {
+      setTarget({ scope, path, sequence: ++sequence.current });
+      setFilesOpen?.(true);
+    },
+    [scope, setFilesOpen],
+  );
   return {
-    openFile:
-      canOpenFile && setFilesOpen
-        ? (path: string) => {
-            setTarget({ scope, path, sequence: ++sequence.current });
-            setFilesOpen(true);
-          }
-        : undefined,
+    openFile: canOpenFile && setFilesOpen ? openFile : undefined,
     openWeb,
     canPreviewWeb: canPreview,
     fileReference,

@@ -84,7 +84,7 @@ export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
 };
 
 export function SessionArtifactBrowser({ session, ...controls }: SessionArtifactBrowserProps) {
-  const { components, kind, preview } = useSessionPlatform();
+  const { components, kind, preview, desktop, notifications } = useSessionPlatform();
   const { access, client, locale, page, live } = session;
   const scope = JSON.stringify([
     session.origin,
@@ -102,6 +102,21 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
       session={session}
       surface={kind}
       components={{ ...components, ArtifactPanel }}
+      nativeFileAction={
+        desktop?.artifactAction && !session.origin
+          ? (action, entry) => {
+              const target = { sessionId: session.selected, artifactId: entry.id };
+              const request =
+                action === "open"
+                  ? { ...target, action, revision: entry.revision }
+                  : { ...target, action };
+              void desktop
+                .artifactAction?.(request)
+                .catch(() => notifications.error(artifactCopy(locale, kind).unavailable));
+            }
+          : undefined
+      }
+      isMacOS={desktop?.isMacOS}
       livePreview={
         preview.canOpen(access) ? (
           <preview.Panel
@@ -141,6 +156,8 @@ export function ArtifactBrowser({
   surface,
   components,
   livePreview,
+  nativeFileAction,
+  isMacOS,
 }: ArtifactBrowserControls & {
   session: {
     client: WebClient;
@@ -153,6 +170,8 @@ export function ArtifactBrowser({
   surface: SessionSurface;
   components: ArtifactBrowserUI;
   livePreview?: ReactNode;
+  nativeFileAction?: (action: "open" | "reveal", entry: ArtifactEntry) => void;
+  isMacOS?: boolean;
 }) {
   const { client, access, current, selected, locale, embedded } = session;
   const {
@@ -796,6 +815,27 @@ export function ArtifactBrowser({
                     <span className="block text-xs text-muted-foreground">
                       {entry.mime} · {formatFileSize(entry.size, locale)}
                     </span>
+                    {nativeFileAction &&
+                      entry.kind === "file" &&
+                      /\.(png|jpe?g|webp|gif|pdf)$/i.test(entry.name) && (
+                        <Button
+                          className="min-h-11"
+                          variant="outline"
+                          disabled={loading}
+                          onClick={() => nativeFileAction("open", entry)}
+                        >
+                          {copy.openDefault}
+                        </Button>
+                      )}
+                    {nativeFileAction && entry.kind === "file" && (
+                      <Button
+                        className="min-h-11"
+                        variant="outline"
+                        onClick={() => nativeFileAction("reveal", entry)}
+                      >
+                        {isMacOS ? copy.revealFinder : copy.revealFile}
+                      </Button>
+                    )}
                     <Button
                       className="min-h-11"
                       variant="outline"

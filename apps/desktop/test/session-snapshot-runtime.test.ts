@@ -94,8 +94,8 @@ async function fixture(managed = true, agent: "claude-code" | "codex" = "claude-
       (sessionId, cursor, limit, retainCursor) =>
         provider({ operation: "events", sessionId, cursor, limit, retainCursor }),
     );
-    vi.spyOn(ClaudeManagedReadOwner.prototype, "subagents").mockImplementation((_sessionId, value) =>
-      provider(value),
+    vi.spyOn(ClaudeManagedReadOwner.prototype, "subagents").mockImplementation(
+      (_sessionId, value) => provider(value),
     );
   }
   const backend = new TypeScriptBackend({ HOME: root, CLAUDE_CONFIG_DIR: config, PATH: bin });
@@ -253,6 +253,29 @@ describe("runtime indexed Codex snapshot history reuse", () => {
     await expect(f.subscribe()).rejects.toThrow("session-unavailable");
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
       1,
+    );
+  });
+
+  it("reads fresh history through a missing version before or after the authorized page read", async () => {
+    const f = await fixture(false, "codex");
+    await f.subscribe();
+    f.change("without earlier version");
+    f.versionRead.mockResolvedValueOnce(null);
+    const withoutEarlier = await f.subscribe();
+    expect(withoutEarlier.events[0].payload.items).toEqual([
+      { id: "message", content: "without earlier version" },
+    ]);
+
+    f.change("without later version");
+    f.versionRead.mockResolvedValueOnce("without later version").mockResolvedValueOnce(null);
+    const withoutLater = await f.subscribe();
+    expect(withoutLater.events[0].payload.items).toEqual([
+      { id: "message", content: "without later version" },
+    ]);
+
+    await f.subscribe();
+    expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
+      4,
     );
   });
 });

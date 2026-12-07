@@ -10,6 +10,7 @@ import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, transcriptWebUrl } from "./transcript-file-links";
 import { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
+import { InlineFileImageView, isInlineImageReference } from "./inline-file-image";
 
 const TranscriptLocale = createContext<string | undefined>(undefined);
 const InlineFileLinks = createContext(true);
@@ -73,7 +74,7 @@ function LocalPathChip({
   children: ReactNode;
 }) {
   const locale = useContext(TranscriptLocale);
-  const open = useContext(TranscriptFileLinks)?.open;
+  const { open, reveal } = useContext(TranscriptFileLinks) ?? {};
   const platform = useOptionalSessionPlatform();
   const { feedback, copyText } = useClipboardFeedback();
   const words = localPathCopy[normalizeLocale(locale)];
@@ -105,7 +106,10 @@ function LocalPathChip({
           type="button"
           className="min-w-0 hover:underline"
           title={displayedPath}
-          onClick={() => open(path)}
+          onClick={(event) => {
+            if (reveal && (event.metaKey || event.ctrlKey)) reveal(path);
+            else open(path);
+          }}
         >
           {children}
         </button>
@@ -203,16 +207,35 @@ const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, 
   return <code {...props}>{children}</code>;
 };
 
-const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src }) => {
+const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src, node }) => {
+  const { open, inlineImage } = useContext(TranscriptFileLinks) ?? {};
   const locale = useContext(TranscriptLocale);
   const label = alt || localPathCopy[normalizeLocale(locale)].image;
   const path = src && fileReferencePath(src);
-  if (src && path)
-    return (
+  if (src && path) {
+    const chip = (
       <LocalPathChip path={path} reference={src}>
         {label}
       </LocalPathChip>
     );
+    if (
+      open &&
+      inlineImage &&
+      node?.properties.inlineArtifactImage === true &&
+      isInlineImageReference(path)
+    )
+      return (
+        <InlineFileImageView
+          key={JSON.stringify([inlineImage.scope, path])}
+          source={inlineImage}
+          path={path}
+          alt={label}
+          chip={chip}
+          onOpen={() => open(path)}
+        />
+      );
+    return chip;
+  }
   return (
     <span
       role="img"
@@ -320,6 +343,31 @@ function keepAsWritten(node: MarkdownNode): void {
   );
 }
 
+type MarkdownElement = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: MarkdownElement[];
+};
+
+function markInlineImageReferences() {
+  return (tree: MarkdownElement) => {
+    let count = 0;
+    const visit = (node: MarkdownElement) => {
+      if (
+        node.type === "element" &&
+        node.tagName === "img" &&
+        typeof node.properties?.src === "string" &&
+        isInlineImageReference(node.properties.src)
+      ) {
+        node.properties.inlineArtifactImage = ++count <= 6;
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
 const remarkPlugins = [remarkGfm];
 const literalRemarkPlugins = [remarkGfm, remarkLiteral];
 
@@ -347,7 +395,7 @@ export function SafeMarkdown({
     <TranscriptLocale.Provider value={locale}>
       <Markdown
         remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
-        rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
+        rehypePlugins={[[rehypeSanitize, sanitizeSchema], markInlineImageReferences]}
         urlTransform={safeUrlTransform}
         components={markdownComponents}
       >

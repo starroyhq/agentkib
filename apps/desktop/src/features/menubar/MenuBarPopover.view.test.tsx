@@ -231,6 +231,44 @@ describe("menu bar popover", () => {
     });
   });
 
+  it("leaves an exhausted Claude source red and stale while the aggregate snapshot is fresh", () => {
+    const at = new Date().toISOString();
+    state.snapshot = {
+      schema_version: 1,
+      backend: "codex-bar-cli",
+      generated_at: at,
+      fetched_at: at,
+      stale_after_seconds: 300,
+      freshness: "fresh",
+      providers: [
+        {
+          id: "claude-code",
+          name: "Claude Code",
+          enabled: true,
+          updated_at: "2026-11-11T09:00:00Z",
+          refresh_state: "failed",
+          accounts: [],
+          windows: [
+            {
+              kind: "session",
+              label: "Session",
+              used_percent: 104,
+              remaining_percent: 0,
+              usage_known: true,
+            },
+          ],
+        },
+      ],
+    };
+    renderPopover();
+    const ring = screen.getByRole("button", { name: "Claude Code, 0% left" });
+    expect(ring).toHaveClass("menubar-pill-danger");
+    fireEvent.click(ring);
+    const panel = screen.getByRole("region", { name: "Claude Code" });
+    expect(panel).toHaveTextContent("0% remaining · Stale data");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+  });
+
   it("treats rounded 0% remaining quota as exhausted", () => {
     state.snapshot = {
       schema_version: 1,

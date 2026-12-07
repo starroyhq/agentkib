@@ -3,7 +3,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { QuotaProvider, QuotaSnapshot } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { cn } from "cn";
-import { flattenQuotaWindows } from "./quota";
+import { flattenQuotaWindows, quotaFreshness, quotaRemaining, quotaSample } from "./quota";
 import { useQuotaClock } from "./QuotaDisplay";
 
 const agents = [
@@ -28,19 +28,12 @@ function minimumWindow(providers: QuotaProvider[], agent: "codex" | "claude") {
       return provider.enabled && (id === agent || (agent === "claude" && id === "claude-code"));
     })
     .flatMap(flattenQuotaWindows)
-    .filter(
-      ({ window }) =>
-        window.usage_known !== false &&
-        typeof window.remaining_percent === "number" &&
-        Number.isFinite(window.remaining_percent) &&
-        window.remaining_percent >= 0 &&
-        window.remaining_percent <= 100,
-    )
-    .reduce<ReturnType<typeof flattenQuotaWindows>[number] | undefined>(
-      (minimum, item) =>
-        !minimum || Number(item.window.remaining_percent) < Number(minimum.window.remaining_percent)
-          ? item
-          : minimum,
+    .flatMap((item) => {
+      const remaining = quotaRemaining(item.window);
+      return remaining === undefined ? [] : [{ ...item, remaining }];
+    })
+    .reduce<(ReturnType<typeof flattenQuotaWindows>[number] & { remaining: number }) | undefined>(
+      (minimum, item) => (!minimum || item.remaining < minimum.remaining ? item : minimum),
       undefined,
     );
 }
@@ -59,27 +52,39 @@ export function QuotaNavigationButton({
   onClick: () => void;
 }) {
   const { tr } = useI18n();
-  const staleAt = snapshot
-    ? Date.parse(snapshot.generated_at) + snapshot.stale_after_seconds * 1000
-    : NaN;
-  const now = useQuotaClock(NaN, staleAt);
-  const stale = !!snapshot && (snapshot.freshness !== "fresh" || !(staleAt > now));
-  const segments = agents.map((agent) => {
+  const sampled = agents.map((agent) => {
     const item = minimumWindow(snapshot?.providers ?? [], agent.id);
+    const provider = snapshot?.providers.find(({ id }) => id === item?.providerId);
     return {
       ...agent,
       item,
-      remaining: item?.window.remaining_percent,
-      description:
-        item && typeof item.window.remaining_percent === "number"
-          ? `${tr("quota.remaining", { value: Math.round(item.window.remaining_percent) })} · ${tr("quota.lowestRemaining")}`
-          : tr("quota.unavailable"),
+      sample: snapshot && item ? quotaSample(snapshot, provider, item.account) : undefined,
     };
   });
-  const description = [
-    ...segments.map((segment) => `${segment.name}: ${segment.description}`),
-    ...(stale ? [tr("quota.freshness.stale")] : []),
-  ].join("; ");
+  const nextExpiry = Math.min(
+    ...sampled.map(({ sample }) => sample?.staleAt ?? NaN).filter((expiry) => expiry > Date.now()),
+  );
+  const now = useQuotaClock(NaN, Number.isFinite(nextExpiry) ? nextExpiry : NaN);
+  const segments = sampled.map(({ sample, item, ...agent }) => {
+    const remaining = item?.remaining;
+    const stale = !!sample && quotaFreshness(sample, now) !== "fresh";
+    return {
+      ...agent,
+      item,
+      remaining,
+      stale,
+      description:
+        remaining === undefined
+          ? tr("quota.unavailable")
+          : `${tr("quota.remaining", { value: Math.round(remaining) })} · ${tr("quota.lowestRemaining")}`,
+    };
+  });
+  const description = segments
+    .map(
+      (segment) =>
+        `${segment.name}: ${segment.description}${segment.stale ? ` · ${tr("quota.freshness.stale")}` : ""}`,
+    )
+    .join("; ");
   const codexLength = (segments[0].remaining ?? 0) / 2;
   return (
     <Tooltip>
@@ -124,7 +129,7 @@ export function QuotaNavigationButton({
                       r="10.5"
                       pathLength="100"
                       className={segment.stroke}
-                      opacity={stale ? 0.55 : 1}
+                      opacity={segment.stale ? 0.55 : 1}
                       strokeDasharray={`${length} ${100 - length}`}
                       strokeDashoffset={segment.id === "codex" ? 0 : -codexLength}
                     />
@@ -142,7 +147,10 @@ export function QuotaNavigationButton({
           <div key={segment.id} className="mt-2">
             <div className="flex items-center gap-2">
               <span
-                className={cn("size-1.5 shrink-0 rounded-full", segment.dot)}
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  segment.remaining === 0 ? "bg-[var(--red)]" : segment.dot,
+                )}
                 aria-hidden="true"
               />
               <span>
@@ -155,9 +163,11 @@ export function QuotaNavigationButton({
                 {segment.item.window.label || tr(`quota.window.${segment.item.window.kind}`)}
               </div>
             )}
+            {segment.stale && (
+              <div className="mt-0.5 pl-3.5 text-muted-foreground">{tr("quota.staleReset")}</div>
+            )}
           </div>
         ))}
-        {stale && <div className="mt-2 text-muted-foreground">{tr("quota.staleReset")}</div>}
       </TooltipContent>
     </Tooltip>
   );

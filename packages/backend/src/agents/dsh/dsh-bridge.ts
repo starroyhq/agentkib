@@ -61,9 +61,16 @@ import {
   idlePromptReply,
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import {
+  dshRefusal,
+  queueDshPlainSend,
+  stableDshWireValue as stable,
+  type DshPersonalSendQueue,
+} from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
+import { goalRefusal, preflightReason } from "./dsh-control-refusals";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   finishManagedCommand,
@@ -84,7 +91,7 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
-import { workerRefusal } from "../../orchestration-tool-results";
+import { workerRefusal, workerToolReason } from "../../orchestration-tool-results";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -628,20 +635,6 @@ export interface DshBridgeOptions {
   };
 }
 
-/** DSH's refusals that clients explain in their own words. */
-const dshRefusal = (error: string | undefined) =>
-  error === "session/writer-held" ? "dsh-session-in-use" : error;
-
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stable(v)}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
 const digest = (value: string) => createHash("sha256").update(value).digest();
 const canonical = (value: string) => {
   try {
@@ -652,25 +645,6 @@ const canonical = (value: string) => {
 };
 const within = (child: string, parent: string) =>
   child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
-/**
- * Why DSH's goal service refused a change. It checks the goal's own revision, so a goal changed
- * meanwhile in DSH's window is refused rather than overwritten.
- */
-const goalRefusal = (error: string | undefined) =>
-  error === "GOAL_STALE_REVISION" || error === "GOAL_NOT_FOUND" || error === "GOAL_ALREADY_EXISTS"
-    ? "goal-changed"
-    : error === "GOAL_INVALID_TRANSITION"
-      ? "goal-action-unavailable"
-      : error === "GOAL_INVALID_OBJECTIVE"
-        ? "invalid-objective"
-        : error;
-/** The reason a control was refused before it reached DSH. */
-const preflightReason = (error: unknown) =>
-  error instanceof z.ZodError
-    ? "invalid-managed-control"
-    : error instanceof Error
-      ? error.message
-      : "control-unavailable";
 const iso = (time: number | null) =>
   typeof time === "number" && Number.isFinite(time) ? new Date(time).toISOString() : null;
 
@@ -2803,8 +2777,20 @@ export class DshBridge {
     ["compact", this.#sessionControl],
   ]);
 
-  async request(value: Record<string, unknown>): Promise<unknown> {
+  async request(
+    value: Record<string, unknown>,
+    queueSend?: DshPersonalSendQueue,
+    beforeDecisionDispatch?: () => void,
+  ): Promise<unknown> {
     const { operation } = value;
+    if (beforeDecisionDispatch && (operation === "approve" || operation === "answer")) {
+      const { id, nativeId } = this.#sessionScope(value);
+      return this.#control(value, id, nativeId, beforeDecisionDispatch);
+    }
+    if (queueSend && operation === "send") {
+      const { id, nativeId } = this.#sessionScope(value);
+      return this.#control(value, id, nativeId, undefined, undefined, queueSend);
+    }
     const handler =
       typeof operation === "string" ? this.sessionOperations.get(operation) : undefined;
     if (handler) return handler(value);
@@ -4025,8 +4011,9 @@ export class DshBridge {
     value: Record<string, unknown>,
     id: string,
     nativeId: string,
-    beforeIdleDispatch?: () => void,
+    beforeDispatch?: () => void,
     idleSource?: DshIdlePromptSource,
+    queueSend?: DshPersonalSendQueue,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4150,7 +4137,7 @@ export class DshBridge {
       switch (value.operation) {
         case "send":
           if (live.sendEnabled !== true) throw new Error("session-busy");
-          if (!beforeIdleDispatch) {
+          if (!beforeDispatch) {
             command = message("queue");
             break;
           }
@@ -4450,6 +4437,8 @@ export class DshBridge {
     let prepared: ReturnType<typeof prepare>;
     try {
       prepared = prepare();
+      const queued = queueDshPlainSend(queueSend, value, receipt.fingerprint, prepared);
+      if (queued) return queued;
     } catch (error) {
       // Refused before anything reached DSH. Saying so keeps the client's draft and does not
       // fence the session as if the outcome were unknown.
@@ -4508,7 +4497,7 @@ export class DshBridge {
     this.#publish(nativeId);
     try {
       const idle =
-        command.type === "idle-prompt" && beforeIdleDispatch
+        command.type === "idle-prompt" && beforeDispatch
           ? new DshIdleAdmission(deviceId, command, () => {
               const row = this.#catalog.get(nativeId);
               if (
@@ -4520,7 +4509,7 @@ export class DshBridge {
                 this.options.workspaceFor(row.cwd)?.id !== live.workspaceId
               )
                 throw new Error("not-dispatched");
-              beforeIdleDispatch();
+              beforeDispatch();
               receipt.dispatch();
             })
           : undefined;
@@ -4528,7 +4517,12 @@ export class DshBridge {
         runtime,
         command,
         undefined,
-        idle ? undefined : receipt.dispatch,
+        idle
+          ? undefined
+          : () => {
+              beforeDispatch?.();
+              receipt.dispatch();
+            },
         idle,
       );
       if (idle) result = idlePromptReply(idle.issued, result.ok ? result.value : null);
@@ -4881,9 +4875,10 @@ export class DshBridge {
             if (!waiter) return false;
             try {
               waiter.onDelivered?.();
-            } catch {
+            } catch (error) {
               clearTimeout(waiter.timer);
-              waiter.settle({ ok: false, error: "not-dispatched" });
+              const reason = command.type === "answer" ? workerToolReason(error) : undefined;
+              waiter.settle({ ok: false, error: reason ?? "not-dispatched" });
               return false;
             }
             waiter.delivered = true;

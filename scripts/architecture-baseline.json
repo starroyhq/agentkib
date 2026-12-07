@@ -1469,6 +1469,7 @@
   },
   "desktopRuntime": {
     "apps/desktop/electron/main/native-shell-copy.ts": 4,
+    "apps/desktop/src/features/menubar/use-popover.ts": 1,
     "apps/desktop/src/features/remote/RemoteAccountSettings.tsx": 1,
     "apps/desktop/src/features/remote/WebAccessSettings.tsx": 1,
     "apps/desktop/src/features/remote/web-status.ts": 1
@@ -1583,6 +1584,7 @@
     "packages/backend/src/sessions/control-admission.ts -> agents/devin": 1,
     "packages/backend/src/sessions/provider-policy-work.ts -> agents/antigravity": 1,
     "packages/backend/src/sessions/provider-policy-work.ts -> agents/claude": 4,
+    "packages/backend/src/sessions/queue-personal-send.ts -> agents/claude": 4,
     "packages/backend/src/sessions/routing.ts -> agents/codex": 1,
     "packages/backend/src/sessions/serial-session-queue.ts -> agents/claude": 5,
     "packages/backend/src/sessions/worker-queue-withdrawal.ts -> agents/dsh": 1,

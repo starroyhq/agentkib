@@ -51,6 +51,7 @@ export const LOCAL_RUNTIME_TRACE_MAX_ACTIVE = 8;
 export const LOCAL_RUNTIME_TRACE_HOST_METHOD = "host.request";
 export const LOCAL_RUNTIME_TRACE_REPORT_METHOD = "orchestration.report";
 export const LOCAL_RUNTIME_TRACE_WORKER_METHOD = "orchestration.worker";
+export const LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD = "codex.idle-retirement";
 const FILE_COUNT = 4;
 const QUEUE_LIMIT = 256;
 const BATCH_LIMIT = 64;
@@ -95,6 +96,7 @@ const traceStages = [
   "worker-control",
   "worker-transport",
   "worker-bookkeeping",
+  "lead-registration-read",
 ] as const;
 
 export type LocalRuntimeTraceStage = (typeof traceStages)[number];
@@ -267,6 +269,23 @@ const claudeOwnerProbeFailures = [
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
+const devinUsageProbeFailures = [
+  "platform-unsupported",
+  "pty-unavailable",
+  "spawn-failed",
+  "workspace-trust-required",
+  "terminal-not-ready",
+  "terminal-exited",
+  "not-logged-in",
+  "no-quota-data",
+  "quota-fetch-timeout",
+  "response-timeout",
+  "panel-unrecognized",
+  "output-limit",
+  "cancelled",
+] as const;
+export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
+
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
 const antigravityAdmissionResults = {
@@ -336,6 +355,7 @@ export type LocalRuntimeTraceEvent =
   | RuntimeReadDeadlineTrace
   | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
+  | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
   | {
       kind: "claude-owner-probe";
       reason: ClaudeOwnerProbeFailure;
@@ -360,6 +380,7 @@ const traceMethods = new Set<string>([
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+  LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD,
   BACKEND_DEFAULT_MANIFEST,
   BACKEND_INITIALIZE,
   BACKEND_INSPECT,
@@ -511,6 +532,18 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   switch (value.kind) {
     case "control-delivery":
       return projectControlDeliveryTrace(value);
+    case "devin-usage-probe": {
+      const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
+      if (!stage) break;
+      const { cliVersion } = value;
+      return {
+        kind: "devin-usage-probe",
+        stage,
+        ...(typeof cliVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(cliVersion)
+          ? { cliVersion }
+          : {}),
+      };
+    }
     case "antigravity-worker-admission": {
       const { stage, result, durationMs } = value;
       const stages = Object.keys(

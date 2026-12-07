@@ -419,6 +419,40 @@ it("keeps Lead fault and urgent todo notices independent and dismisses a recover
   }
 });
 
+it.each([
+  ["zh-CN", 2, "主控在别处打开 · 2 条汇报待投"],
+  ["zh-Hant", 2, "主控已在別處開啟 · 2 條回報待投"],
+  ["en-US", 1, "Lead open elsewhere · 1 report pending"],
+  ["en-US", 2, "Lead open elsewhere · 2 reports pending"],
+  ["ja-JP", 2, "主担当が別で開かれています · 未送信の報告 2 件"],
+] as const)(
+  "alerts for occupied Lead reports in %s after the full wait",
+  async (locale, count, body) => {
+    vi.useFakeTimers();
+    const { platform } = fixture();
+    const since = Date.now();
+    const reportWait = { since, count, openElsewhere: true as const };
+    const notices = new DesktopProjectAgentNotices({
+      platform,
+      canDeliver: () => true,
+      openBlockingTodos: async () => new Set(),
+      isViewing: () => false,
+      silent: () => false,
+      locale: () => locale,
+    });
+    try {
+      notices.update([session("idle", { orchestration: { role: "lead", reportWait } })]);
+      await vi.advanceTimersByTimeAsync(LEAD_REPORT_TIMEOUT_MS - 1);
+      expect(platform.show).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(platform.show.mock.calls.map(([notice]) => notice.body)).toEqual([body]);
+    } finally {
+      notices.stop();
+      vi.useRealTimers();
+    }
+  },
+);
+
 it.each(["viewing", "quiet"] as const)(
   "verifies delayed blocking todos before delivery and dismisses them on resolution (%s)",
   async (hold) => {

@@ -812,7 +812,14 @@ export class DevinManagedRunner {
         throw new Error("stale-or-disabled-control");
       promptId = await acp.prompt(session, prompt, () => {
         binding.assertCurrent();
-        beforeDispatch();
+        try {
+          beforeDispatch();
+        } catch (error) {
+          // Preserve the host's refusal before ACP writes the prompt.
+          throw new AcpUndispatchedError(
+            error instanceof Error ? error.message : "control-preflight-rejected",
+          );
+        }
         startedAt = Date.now();
       });
     } catch (error) {
@@ -895,8 +902,7 @@ export class DevinManagedRunner {
       throw new Error("approval-unavailable");
     if (!approval.availableDecisions.includes(optionId))
       throw new Error("approval-option-unavailable");
-    beforeDispatch?.();
-    await acp.respondPermission(approval.id, optionId);
+    await acp.respondPermission(approval.id, optionId, beforeDispatch);
     this.#approvals.delete(requestId);
     this.#revision++;
     this.#publishState();

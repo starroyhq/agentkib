@@ -44,7 +44,7 @@ export function rendererContentSecurityPolicy(): string {
     `media-src blob: ${DESKTOP_ARTIFACT_ORIGIN}`,
     `frame-src ${DESKTOP_LIVE_PREVIEW_ORIGIN} ${DESKTOP_ARTIFACT_ORIGIN}`,
     "font-src 'self' data:",
-    "connect-src 'self'",
+    `connect-src 'self' ${DESKTOP_ARTIFACT_ORIGIN}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",

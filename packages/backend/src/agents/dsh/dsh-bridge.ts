@@ -152,7 +152,7 @@ export const DSH_NATIVE_TURN_OBSERVED = "dsh-native-turn-observed";
 const LOCAL_TURN_FRESH_MS = 30 * 60_000;
 const LOCAL_TURN_RETRY_GRACE_MS = 10_000;
 const CATALOG_LIMIT = 4096;
-const CURSOR_PREFIX = "dsh-v1:";
+export const CURSOR_PREFIX = "dsh-v1:";
 export { dshTurnOutcome };
 export const DSH_EXECUTION_MODE = "dsh-follower";
 const LOCAL_OWNER = "agentkib-local-owner";

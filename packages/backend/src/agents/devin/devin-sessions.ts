@@ -25,7 +25,7 @@ import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
 import { AUTO_CONTINUE_TEXT } from "../../usage-limit";
 import {
-  HistoryProjectionCache,
+  historyProjectionCache,
   isHistoryJump,
   type ProjectionRequest,
 } from "../../session-history-projection";
@@ -743,7 +743,6 @@ export class DevinSessions {
    * is kept briefly for an unchanged head; any new message or compaction moves the head.
    */
   #histories = new Map<string, { at: number; history: History; bytes: number }>();
-  #projectionCache = new HistoryProjectionCache();
   constructor(
     readonly environment: NodeJS.ProcessEnv,
     readonly filename = devinSessionDatabase(environment),
@@ -965,7 +964,7 @@ export class DevinSessions {
         secret,
         workspaceId,
         dataDir,
-        cache: this.#projectionCache,
+        cache: historyProjectionCache,
         history,
         readHistory: (branch) => this.#cachedHistory(source, branch),
         items: (entry) => {

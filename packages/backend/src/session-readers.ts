@@ -64,8 +64,10 @@ import {
   withSessionDirectory,
   type CatalogWorkspace,
   type DshSessionSource,
+  type HistoryProjectionSource,
   type NativeListing,
   type SessionHistoryContext,
+  type SessionHistoryProjection,
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { getSessionProviderReader } from "./sessions/providers";
@@ -186,6 +188,7 @@ export class SessionReaders {
     this.#devin = new DevinSessions(env);
     const context: SessionHistoryContext = {
       store,
+      environment: env,
       codex: this.#codex,
       claude: this.#claude,
       antigravity: this.#antigravity,
@@ -917,7 +920,7 @@ export class SessionReaders {
   }
   projectionFeatures(sessionId: string): HistoryProjectionFeatures {
     const row = this.store.get(sessionId);
-    if (!row || !this.nativeHistory || row.agent !== "devin" || sessionCollection(row.workspace_id))
+    if (!row || !this.#history.get(row.agent)?.projection || sessionCollection(row.workspace_id))
       return {};
     return row.availability === "readable"
       ? historyProjectionFeatures
@@ -934,36 +937,42 @@ export class SessionReaders {
       }),
       request,
     );
-    if (!this.projectionFeatures(sessionId).historyOutline?.available)
-      throw new Error(REMOTE_ERROR_CODES.historySourceStale);
-    const { native, workspace, summary } = await this.resolve(sessionId);
-    return this.nativeHistory!.read("devin-subagentEvents", [
-      this.#devin.database(),
-      native.native_ref,
-      workspace,
+    return this.#readHistoryProjection(
       sessionId,
-      subagentId,
-      cursor,
-      limit ?? 50,
-      { secret: this.#historyProjectionSecret, workspaceId: summary.workspace_id },
-    ]);
+      REMOTE_ERROR_CODES.historySourceStale,
+      (reader, source) => {
+        if (!reader.childJump) throw new Error(REMOTE_ERROR_CODES.historySourceStale);
+        return reader.childJump({ ...source, subagentId, cursor, limit: limit ?? 50 });
+      },
+    );
   }
 
   async historyProjection(value: Record<string, unknown>) {
     const request = parseProjectionRequest(value);
-    if (!this.projectionFeatures(request.sessionId).historyOutline?.available)
-      throw new Error(REMOTE_ERROR_CODES.historyProjectionUnavailable);
-    const source = await this.resolve(request.sessionId);
-    const result = await this.nativeHistory!.projectHistory([
-      this.#devin.database(),
-      source.native.native_ref,
-      source.workspace,
-      request,
-      this.#historyProjectionSecret,
-      source.summary.workspace_id,
-      this.providerPolicy?.dataDir,
-    ]);
-    const current = this.store.get(request.sessionId);
+    return this.#readHistoryProjection(
+      request.sessionId,
+      REMOTE_ERROR_CODES.historyProjectionUnavailable,
+      (reader, source) => reader.page(source, request),
+    );
+  }
+
+  async #readHistoryProjection<T>(
+    sessionId: string,
+    unavailable: string,
+    read: (reader: SessionHistoryProjection, source: HistoryProjectionSource) => T,
+  ) {
+    if (!this.projectionFeatures(sessionId).historyOutline?.available) throw new Error(unavailable);
+    const source = await this.resolve(sessionId);
+    const reader = this.#history.get(source.native.agent)?.projection;
+    if (!reader) throw new Error(unavailable);
+    const result = await read(reader, {
+      ...source,
+      sessionId,
+      workspaceId: source.summary.workspace_id,
+      secret: this.#historyProjectionSecret,
+      dataDir: this.providerPolicy?.dataDir,
+    });
+    const current = this.store.get(sessionId);
     if (
       !current ||
       current.agent !== source.summary.agent ||
@@ -1022,18 +1031,11 @@ export class SessionReaders {
       value,
     );
     if (isHistoryJump(cursor)) {
-      if (!this.projectionFeatures(sessionId).historyOutline?.available)
-        throw new Error(REMOTE_ERROR_CODES.historySourceStale);
-      const { native, workspace, summary } = await this.resolve(sessionId);
-      return this.nativeHistory!.read("devin-events", [
-        this.#devin.database(),
-        native.native_ref,
-        workspace,
-        cursor,
-        limit ?? 50,
-        undefined,
-        { sessionId, secret: this.#historyProjectionSecret, workspaceId: summary.workspace_id },
-      ]);
+      return this.#readHistoryProjection(
+        sessionId,
+        REMOTE_ERROR_CODES.historySourceStale,
+        (reader, source) => reader.jump({ ...source, cursor, limit: limit ?? 50 }),
+      );
     }
     const { native, workspace, transcript } = await this.resolve(sessionId);
     return this.#readEvents(

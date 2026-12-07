@@ -7,10 +7,24 @@ import { readCodexDocument } from "../../session-document-providers";
 import { currentTask } from "../../task-executor";
 import {
   withSessionDirectory,
+  type HistoryProjectionSource,
   type SessionHistoryContext,
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+
+function projectionInput(source: HistoryProjectionSource, unavailable: string) {
+  if (!source.transcript) throw new Error(unavailable);
+  return {
+    transcript: source.transcript,
+    nativeId: source.native.native_ref,
+    cwd: source.native.cwd ?? undefined,
+    workspace: source.workspace,
+    workspaceId: source.workspaceId,
+    secret: source.secret,
+    dataDir: source.dataDir,
+  };
+}
 
 async function withPlainRollout<T>(
   file: string,
@@ -57,6 +71,22 @@ export function createCodexHistoryReader({
   }
 
   return {
+    projection: nativeHistory
+      ? {
+          page: (source, request) =>
+            nativeHistory.projectHistory("codex-historyProjection", {
+              ...projectionInput(source, REMOTE_ERROR_CODES.historyProjectionUnavailable),
+              request,
+            }),
+          jump: (source) =>
+            nativeHistory.read("codex-historyJump", {
+              ...projectionInput(source, REMOTE_ERROR_CODES.historySourceStale),
+              sessionId: source.sessionId,
+              cursor: source.cursor,
+              limit: source.limit,
+            }),
+        }
+      : undefined,
     list(workspace, matches) {
       const listing = codex.list(workspace, { matches });
       return {

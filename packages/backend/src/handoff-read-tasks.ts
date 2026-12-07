@@ -30,6 +30,8 @@ import type {
 } from "./sessions/history-provider";
 import { sessionCatalogReadTasks } from "./sessions/providers";
 import { DevinSessions } from "./agents/devin/devin-sessions";
+import { projectCodexHistory, readCodexProjectionJump } from "./agents/codex/history-projection";
+import { projectDshHistory, readDshProjectionJump } from "./agents/dsh/dsh-history-projection";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
 import { readHistorySlice } from "./read-state-history";
@@ -74,7 +76,20 @@ type DevinTasks = {
     ReturnType<DevinSessions[K]>,
   ];
 };
-type Tasks = DevinTasks & {
+type FileProjectionTasks = {
+  "codex-historyProjection": typeof projectCodexHistory;
+  "codex-historyJump": typeof readCodexProjectionJump;
+  "dsh-historyProjection": typeof projectDshHistory;
+  "dsh-historyJump": typeof readDshProjectionJump;
+};
+type ProjectionTasks = {
+  [K in keyof FileProjectionTasks]: [
+    Parameters<FileProjectionTasks[K]>[0],
+    Awaited<ReturnType<FileProjectionTasks[K]>>,
+  ];
+};
+type Tasks = DevinTasks & ProjectionTasks & OtherTasks;
+type OtherTasks = {
   "native-import-list": [
     Parameters<typeof listNativeImportsAt>,
     ReturnType<typeof listNativeImportsAt>,
@@ -238,6 +253,18 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
       break;
     case "dsh-history":
       value = await readVerifiedDshHistory(...(input as Tasks["dsh-history"][0]));
+      break;
+    case "codex-historyProjection":
+      value = await projectCodexHistory(input as Tasks["codex-historyProjection"][0]);
+      break;
+    case "codex-historyJump":
+      value = await readCodexProjectionJump(input as Tasks["codex-historyJump"][0]);
+      break;
+    case "dsh-historyProjection":
+      value = await projectDshHistory(input as Tasks["dsh-historyProjection"][0]);
+      break;
+    case "dsh-historyJump":
+      value = await readDshProjectionJump(input as Tasks["dsh-historyJump"][0]);
       break;
     case "devin-list": {
       const [filename, ...args] = input as Tasks["devin-list"][0];

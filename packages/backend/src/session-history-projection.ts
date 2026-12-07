@@ -445,6 +445,8 @@ export class HistoryProjectionCache {
   }
 }
 
+export const historyProjectionCache = new HistoryProjectionCache();
+
 export function historyProjectionPage(
   snapshot: Snapshot,
   request: ProjectionRequest,

@@ -14,6 +14,48 @@ export function createDevinHistoryReader({
       catalogListing: () => nativeHistory.read("devin-list", [filename, null]),
       events: ({ native, workspace, offset, count }) =>
         nativeHistory.read("devin-events", [filename, native.native_ref, workspace, offset, count]),
+      projection: {
+        page: (source, request) =>
+          nativeHistory.projectHistory("devin-historyProjection", [
+            filename,
+            source.native.native_ref,
+            source.workspace,
+            request,
+            source.secret,
+            source.workspaceId,
+            source.dataDir,
+          ]),
+        jump: ({ native, workspace, sessionId, cursor, limit, secret, workspaceId }) =>
+          nativeHistory.read("devin-events", [
+            filename,
+            native.native_ref,
+            workspace,
+            cursor,
+            limit,
+            undefined,
+            { sessionId, secret, workspaceId },
+          ]),
+        childJump: ({
+          native,
+          workspace,
+          sessionId,
+          subagentId,
+          cursor,
+          limit,
+          secret,
+          workspaceId,
+        }) =>
+          nativeHistory.read("devin-subagentEvents", [
+            filename,
+            native.native_ref,
+            workspace,
+            sessionId,
+            subagentId,
+            cursor,
+            limit,
+            { secret, workspaceId },
+          ]),
+      },
       image: ({ native, workspace, imageId }) =>
         nativeHistory.read("devin-image", [filename, native.native_ref, workspace, imageId]),
       document: ({ native, workspace, summary, options }) =>

@@ -1632,7 +1632,7 @@ describe("Devin session history projection", () => {
     const { project, file, id } = fixture();
     const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
     try {
-      const outline = (await work.projectHistory([
+      const outline = (await work.projectHistory("devin-historyProjection", [
         file,
         id,
         project,

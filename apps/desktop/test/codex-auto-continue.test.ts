@@ -19,6 +19,11 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
+import {
+  validateSessionActionSnapshot,
+  type SessionActionSnapshot,
+} from "../electron/main/web/session-control-reasons";
 import {
   CodexAppServerError,
   CodexAppServerSession,
@@ -3157,20 +3162,51 @@ describe("Codex Plan mode", () => {
     },
   );
 
-  it("keeps a Codex settings form usable through token-usage updates at both admission checks", async () => {
+  it("uses the live Codex settings watermark at the Web gateway and the native write boundary", async () => {
     const f = fixture();
     expect(await control(f, "send")).toMatchObject({ accepted: true });
     const server = f.servers.at(-1)!;
     server.complete();
     const form = await settingsState(f);
+    const target = { sessionId: f.summary.id, workspaceId: f.summary.workspace_id };
+    const executionMode = "codex-managed";
+    expect(form).toMatchObject({
+      ...target,
+      executionMode,
+      runtimeBootId: (await f.live()).runtimeBootId,
+    });
+    expect(Number.isSafeInteger(form.settingsRevisionFloor)).toBe(true);
+    expect(form.settingsRevisionFloor).toBeLessThanOrEqual(form.revision);
+    const gateway = (snapshot: SessionActionSnapshot, expectedRevision: number) =>
+      validateSessionActionSnapshot(
+        { ...target, operation: "settings", body: { expectedRevision } },
+        snapshot,
+        { available: true },
+        executionMode,
+      );
     const updateUsage = (totalTokens: number) =>
       server.emit("notification", {
         method: "thread/tokenUsage/updated",
         params: { threadId: nativeId, tokenUsage: { total: { totalTokens } } },
       });
     updateUsage(10);
-    const observed = await f.live();
+    const observed = (await settingsState(f)) as SessionActionSnapshot;
     expect(observed.revision).toBeGreaterThan(form.revision);
+    expect(observed.settingsRevisionFloor).toBe(form.settingsRevisionFloor);
+    expect(() => gateway(observed, form.revision)).not.toThrow();
+    expect(
+      validateEmbeddedControl({
+        sessionId: target.sessionId,
+        executionMode,
+        request: {
+          operation: "settings",
+          legacyCodex: false,
+          settings: { body: { expectedRevision: form.revision, mode: "plan" }, state: observed },
+        },
+        verified: {},
+        fullAccess: true,
+      }),
+    ).toMatchObject({ result: { settings: { mode: "plan" } } });
     await expect(control(f, "send", { expectedRevision: form.revision })).rejects.toThrow(
       "stale-or-disabled-control",
     );
@@ -3185,6 +3221,15 @@ describe("Codex Plan mode", () => {
     expect(saved.settings).toMatchObject({ selected: { mode: "plan" } });
     expect(saved.revision).toBeGreaterThan(observed.revision);
     expect(await f.live()).toMatchObject({ tokenUsage: { total: { totalTokens: 20 } } });
+
+    f.intercept(() => undefined);
+    server.emit("notification", {
+      method: "thread/settings/updated",
+      params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+    });
+    const changed = (await settingsState(f)) as SessionActionSnapshot;
+    expect(changed.settingsRevisionFloor).toBeGreaterThan(saved.revision);
+    expect(() => gateway(changed, saved.revision)).toThrow(REMOTE_ERROR_CODES.staleState);
   });
 
   it("rejects Codex settings when the runtime changes settings during final admission", async () => {

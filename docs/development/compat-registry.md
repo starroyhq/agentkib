@@ -48,6 +48,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/user-todo-routes.test.ts` | `legacyCodex` | 待办 LAN 授权夹具使用现行路由上下文，覆盖汇总、档案和写入。 | 仍包含旧 Codex 入口标记的路由上下文。 | 移除路由字段时同步删除夹具字段。 |
 | `apps/desktop/test/user-todo-routes.test.ts` | `legacyOperation` | 待办 LAN 写路由夹具按通用入口构造 POST 上下文。 | 仍包含旧 Codex 操作标记的 POST 上下文。 | 移除路由字段时同步删除夹具字段。 |
 | `apps/desktop/test/antigravity-permission-catalog.test.ts` | `legacyCodex` | 按宿主现行的 Provider 设置入口核对原生档位校验和完全访问门槛。 | 共存的旧 Codex 路由与 Provider 路由 | 删除旧路由标记时更新夹具。 |
+| `apps/desktop/test/codex-auto-continue.test.ts` | `legacyCodex` | 按通用设置入口的校验请求传入托管 Codex 的真实快照，核对设置水位。 | 校验请求仍携带旧 Codex 路由标记的版本。 | 移除校验请求中的旧路由标记时同步删掉夹具字段。 |
 | `packages/backend/src/agents/claude/claude-host-state.ts` | `Legacy queue readers accept this optional field on version 1 records.` | `editedByDeviceId` 仅在编辑后写入，v1 旧行照常读取；旧版忽略该字段。原排队方继续用于撤回、汇报和原凭据核对。 | 桌面旧数据读写至 0.38.0（含） | 受支持的回退目标均识别该字段，且用含缺字段旧行的往返夹具验证后，移除旧读端兼容登记。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |
 | `apps/desktop/src/features/mcp/McpManagementPanel.tsx` | `Legacy backends only report the count.` | 旧后台只报告无法读取的服务数量，保留原有汇总状态。带条目身份的回包在各行显示状态和可用操作。 | 能与新桌面连接并返回服务计数的旧本机后台 | 所有仍可连接的后台都返回坏条目身份后，删除旧计数的界面回退。 |

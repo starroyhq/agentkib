@@ -1772,4 +1772,60 @@ describe("a session row's menu on the desktop", () => {
       expect(within(dialog).queryByText("Tools unconfirmed")).not.toBeInTheDocument();
     },
   );
+
+  it.each(["codex", "deepseek-harness", "claude-code"] as const)(
+    "omits the pin item on a paired host %s sidebar row without pinningAvailable",
+    (agent) => {
+      features({});
+      open(
+        {
+          ...summary(agent),
+          remote: {
+            host_id: "peer-1",
+            host_name: "Studio Mac",
+            original_id: "remote-1",
+            online: true,
+            last_synced_at: "",
+          },
+        },
+        {
+          canPin: false,
+          pinOnly: true,
+          remoteReadStateMarkSupported: false,
+          sidebar: { local: false },
+        },
+      );
+      const menu = screen.getByRole("menu");
+      expect(within(menu).queryByRole("menuitem", { name: /pin session/i })).toBeNull();
+      expect(within(menu).queryByRole("separator")).toBeNull();
+      expect(
+        within(menu).getByRole("menuitem", { name: "Copy AgentKib session ID" }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it.each(["codex", "deepseek-harness", "claude-code"] as const)(
+    "omits the pin item when a local %s sidebar row lacks pinningAvailable, even if pinned is present",
+    (agent) => {
+      features({});
+      open({ ...summary(agent), pinned: false }, { sidebar: {} });
+      expect(screen.queryByRole("menuitem", { name: /pin session/i })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["codex", false, "Pin session"],
+    ["codex", true, "Unpin session"],
+    ["deepseek-harness", false, "Pin session"],
+  ] as const)(
+    "shows a disabled pin item for %s (pinned=%s) when pinningAvailable is false",
+    (agent, pinned, label) => {
+      features({});
+      open({ ...summary(agent), pinned, pinningAvailable: false }, { sidebar: {} });
+      const item = screen.getByRole("menuitem", { name: label });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item);
+      expect(client.setSessionPinned).not.toHaveBeenCalled();
+    },
+  );
 });

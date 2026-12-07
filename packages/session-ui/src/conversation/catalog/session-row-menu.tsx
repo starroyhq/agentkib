@@ -27,7 +27,6 @@ import {
   sessionDetailCapabilities,
   sessionManagementCapabilities,
   sessionManagementFeatures,
-  sessionProviderDeclaration,
   type ConversationReadState,
   type ConversationReadStateMark,
   type ConversationSessionSummary,
@@ -178,10 +177,8 @@ export function manualReadStateTarget(
   };
 }
 
-export function hasSessionPinning(
-  session: Pick<ConversationSessionSummary, "pinned" | "pinningAvailable">,
-) {
-  return session.pinned !== undefined || session.pinningAvailable !== undefined;
+export function hasSessionPinning(session: Pick<ConversationSessionSummary, "pinningAvailable">) {
+  return session.pinningAvailable !== undefined;
 }
 
 export function SessionPinnedMark({ locale }: { locale: InteractionLocale }) {
@@ -384,8 +381,7 @@ export function SessionManagementRowMenu({
     command?: string | null;
   }>({ key: capKey, status: "idle" });
   const [resumeRetry, setResumeRetry] = useState(0);
-  const showPin =
-    hasSessionPinning(session) || (!!sidebar && !!sessionProviderDeclaration(agent)?.pinning);
+  const showPin = hasSessionPinning(session);
   const canManage = !pinOnly && !!managedAgentOf(agent);
   const currentFeatures =
     canManage && managementAllowed
@@ -892,9 +888,10 @@ export function SessionManagementRowMenu({
           {canManage && extraMenuItems?.(features, capabilityView)}
           {sidebar && (
             <>
-              {(offers("rename") || showPin || showReadStateMark || extraMenuItems) && (
-                <DropdownMenuSeparator />
-              )}
+              {(offers("rename") ||
+                showPin ||
+                showReadStateMark ||
+                (canManage && !!extraMenuItems)) && <DropdownMenuSeparator />}
               {offers("fork") && (
                 <DropdownMenuItem
                   disabled={confirmedUnavailable("fork") || !sidebar.onOpenFork}

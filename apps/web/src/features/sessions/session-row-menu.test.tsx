@@ -488,4 +488,18 @@ describe("a session row's menu in the browser", () => {
       expect(rename).not.toHaveAttribute("aria-disabled");
     },
   );
+
+  it("shows pin disabled when pinningAvailable is false and hides it when pinningAvailable is omitted", () => {
+    const first = render(
+      <SessionRowMenu session={{ ...summary("codex"), pinned: false, pinningAvailable: false }} />,
+    );
+    openMenu();
+    const disabledPin = screen.getByRole("menuitem", { name: "Pin session" });
+    expect(disabledPin).toHaveAttribute("aria-disabled", "true");
+    first.unmount();
+
+    render(<SessionRowMenu session={{ ...summary("codex"), pinned: false }} />);
+    openMenu();
+    expect(screen.queryByRole("menuitem", { name: /pin session/i })).not.toBeInTheDocument();
+  });
 });

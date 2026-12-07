@@ -14,6 +14,7 @@ import {
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAccessLevel } from "./service";
 import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
+import { withHostPlatform } from "../host-platform-fixture";
 
 // A Project Agent set up, read and managed from Web or a phone: what each device may do, and
 // that the backend hears it in that device's name.
@@ -207,28 +208,35 @@ describe("Project Agent from a paired device", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("publishes independent Project Agent and Worker declarations in the paired catalog", async () => {
-    await startService(false);
-    const device = await phone();
-    const result = await device.api("catalog");
-    expect(result.status).toBe(200);
-    expect(result.data.sessions).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "devin-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "antigravity-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "cursor-session",
-          projectAgent: { lead: false, worker: false },
-        }),
-      ]),
-    );
-  });
+  it.each([
+    ["darwin", true],
+    ["linux", false],
+    ["win32", false],
+  ] as const)(
+    "publishes independent project roles in the paired catalog on %s",
+    async (platform, supported) => {
+      await startService(false);
+      const device = await phone();
+      const result = await withHostPlatform(platform, () => device.api("catalog"));
+      expect(result.status).toBe(200);
+      expect(result.data.sessions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "devin-session",
+            projectAgent: { lead: true, worker: true },
+          }),
+          expect.objectContaining({
+            id: "antigravity-session",
+            projectAgent: { lead: supported, worker: supported },
+          }),
+          expect.objectContaining({
+            id: "cursor-session",
+            projectAgent: { lead: false, worker: false },
+          }),
+        ]),
+      );
+    },
+  );
 
   const assignmentPath = `managed/project-agent?sessionId=claude-session&operation=${assignment.optionsOperation}`;
   const assignWorkers = (workers: string[]) => ({

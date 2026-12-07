@@ -8,21 +8,47 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import * as runtimeProtocol from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
-import type { SessionProviderResponse } from "../../../../packages/backend/src/session-provider";
+import {
+  sessionResultProjectors,
+  type SessionProviderResponse,
+} from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { withHostPlatform } from "../../electron/main/host-platform-fixture";
 import { startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
 const localId = "antigravity-local-v1-app-baseline";
 const allowed = { available: true };
+
+it.each([
+  ["darwin", true],
+  ["linux", false],
+  ["win32", false],
+] as const)("projects host capabilities on %s", (platform, supported) =>
+  withHostPlatform(platform, () => {
+    const raw = { sessionId: nativeId, status: "idle", features: { send: allowed } };
+    const capabilities = sessionResultProjectors.capabilities;
+    expect(capabilities("antigravity", raw)).toMatchObject({
+      provider: { projectAgent: { lead: supported, worker: supported } },
+      features: raw.features,
+    });
+    expect(capabilities("codex", raw).provider?.projectAgent).toEqual({
+      lead: true,
+      worker: true,
+      workerServiceTiers: true,
+    });
+  }),
+);
+
 type Frame = {
   jsonrpc: "2.0";
   id?: number | string;
@@ -132,6 +158,10 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   };
 
   beforeEach(async () => {
+    const supportsPlatform = runtimeProtocol.sessionProjectAgentPlatformSupported;
+    vi.spyOn(runtimeProtocol, "sessionProjectAgentPlatformSupported").mockImplementation((agent) =>
+      supportsPlatform(agent, "darwin"),
+    );
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
       cli: "fixture",

@@ -1,6 +1,7 @@
 import {
   CODEX_MENU_COMMANDS,
   isSessionProviderAgent,
+  sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type HistoryReference,
@@ -392,7 +393,11 @@ function projectLive(agent: LiveSessionAgent, raw: unknown): LiveResult {
 
 function projectCapabilities(agent: LiveSessionAgent, raw: unknown): CapabilityResult {
   const value = parseResult(capabilities, raw);
-  const provider = sessionProviderDeclaration(agent);
+  const declaration = sessionProviderDeclaration(agent);
+  const provider =
+    declaration?.projectAgent && !sessionProjectAgentPlatformSupported(agent, process.platform)
+      ? { ...declaration, projectAgent: { lead: false, worker: false } }
+      : declaration;
   const commandMenu = projectCommandMenu(agent, value.commands);
   return {
     ...value,

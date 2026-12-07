@@ -26,6 +26,7 @@ import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./lega
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RelayManager } from "./relay/manager";
 import { SseParser, type ConversationTaskSummary } from "@agentkib/web-client";
+import { withHostPlatform } from "../host-platform-fixture";
 
 function deferred<Value>() {
   let resolve!: (value: Value) => void;
@@ -37,25 +38,32 @@ function deferred<Value>() {
   return { promise, resolve, reject };
 }
 
-it("projects Antigravity project roles in remote catalog rows on the host platform", () => {
-  const row = {
-    id: "agy",
-    workspace_id: "project",
-    agent: "antigravity",
-    title: "Antigravity",
-    origin: "interactive",
-    availability: "readable",
-    archived: false,
-    sidechain: false,
-  } as const;
-  const supported = process.platform === "darwin";
-  const projected = { ...row, projectAgent: { lead: supported, worker: supported } };
-  expect(projectCatalogForClient({ sessions: [row] }, true)).toEqual({ sessions: [projected] });
-  const update = { sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false, row };
-  expect(scopeCatalogPatch({ updates: [update] }, [row.workspace_id], false, 2)).toEqual({
-    updates: [{ ...update, row: projected }],
-  });
-});
+it.each([
+  ["darwin", true],
+  ["linux", false],
+  ["win32", false],
+] as const)(
+  "projects Antigravity project roles in remote catalog rows on %s",
+  (platform, supported) =>
+    withHostPlatform(platform, () => {
+      const row = {
+        id: "agy",
+        workspace_id: "project",
+        agent: "antigravity",
+        title: "Antigravity",
+        origin: "interactive",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+      } as const;
+      const projected = { ...row, projectAgent: { lead: supported, worker: supported } };
+      expect(projectCatalogForClient({ sessions: [row] }, true)).toEqual({ sessions: [projected] });
+      const update = { sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false, row };
+      expect(scopeCatalogPatch({ updates: [update] }, [row.workspace_id], false, 2)).toEqual({
+        updates: [{ ...update, row: projected }],
+      });
+    }),
+);
 
 describe("WebAccessService loopback security boundary", () => {
   let dir: string;

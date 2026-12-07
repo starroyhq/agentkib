@@ -13,6 +13,7 @@ import {
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -277,13 +278,15 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
   const makeRuntime = (boot: string, beforeWorkerControl?: (request: View) => Promise<void>) => {
     const views: Array<{ id: string; live: View }> = [];
     const events = new EventEmitter();
+    const invalidations: Array<{ id: string; domains: unknown }> = [];
     const web = new WebReadRequests(
       store,
       readers,
       root,
       () => 0n,
       environment,
-      (id, _, __, live) => {
+      (id, type, payload, live) => {
+        if (type === "invalidate") invalidations.push({ id, domains: payload.domains });
         if (!live) return;
         const item = { id, live };
         views.push(item);
@@ -357,6 +360,7 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       control,
       queue,
       orchestration,
+      invalidations,
       close,
       waitLive: (id: string, predicate: (live: View) => boolean) =>
         matching(views, events, (item) => item.id === id && predicate(item.live)).then(
@@ -417,6 +421,10 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       afterConfigure = behavior;
     },
     root,
+    store,
+    natives,
+    trajectory,
+    readers,
     leadId,
     workerId,
     makeRuntime,
@@ -966,7 +974,8 @@ it("checks for a newly opened App again after the next task passes eligibility",
       reason: "session-open-elsewhere",
       requestId: expect.any(String),
     });
-    expect(list).toHaveBeenCalledTimes(3);
+    // Initial live reuses its verified reader. Both write-phase checks still enumerate.
+    expect(list).toHaveBeenCalledTimes(2);
     expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
     expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
   } finally {
@@ -979,7 +988,6 @@ it("checks for a newly opened App again after the next task passes eligibility",
     ["native-list", "matched"],
     ["eligibility", "ready"],
     ["initial-live", "read"],
-    ["native-list", "matched"],
   ]);
 });
 
@@ -1164,6 +1172,436 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it("reads idle live, capabilities and settings from the resident when the native list is unavailable", async () => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-read");
+    const settings = () =>
+      run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const mounted = await settings();
+    const peers = [...f.peers];
+    list.mockClear().mockRejectedValue(new Error("synthetic list timeout"));
+    await expect(run.live(f.workerId)).resolves.toMatchObject({
+      status: "idle",
+      revision: mounted.revision,
+    });
+    await expect(
+      run.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.workerId,
+        experimentalEnabled: true,
+      }),
+    ).resolves.toMatchObject({ features: { "settings-state": { available: true } } });
+    await expect(settings()).resolves.toEqual(mounted);
+    await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBeNull();
+    await expect(run.web.antigravityWorkerEvents(f.workerId, 10)).resolves.toBeNull();
+    await expect(
+      (
+        run.web.antigravitySessionProvider() as AntigravitySessionProvider
+      ).workerSettingsObservation(f.workerId),
+    ).resolves.toMatchObject({ current: { model: "native-model" } });
+    expect(list).not.toHaveBeenCalled();
+    expect(f.peers).toEqual(peers);
+  });
+
+  it.each([
+    ["external writer", "session-open-elsewhere"],
+    ["App or IDE trajectory", "session-read-only"],
+    ["missing CLI database", "session-unavailable"],
+  ])("preserves the resident read rejection for %s", async (change, reason) => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-read-denial");
+    const settings = () =>
+      run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    await settings();
+    if (change === "external writer") f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+    else
+      f.trajectory.mockReturnValue({
+        cli: change === "missing CLI database" ? null : "fixture-v1",
+        cliDatabaseIdentity: change === "missing CLI database" ? null : "fixture-cli-db",
+        appIde: change === "App or IDE trajectory" ? "fixture-pb" : null,
+      });
+    list.mockClear();
+    await expect(run.live(f.workerId)).resolves.toMatchObject({
+      status: "unsupported",
+      reason,
+      sendEnabled: false,
+    });
+    await expect(settings()).resolves.toMatchObject({ available: false, reason });
+    expect(list).not.toHaveBeenCalled();
+    expect(f.peers).toHaveLength(1);
+  });
+
+  it.each([
+    "no hint",
+    "different hint",
+    "workspace moved",
+    "failed runner",
+    "new policy revision",
+    "policy disabled",
+  ])("does not skip the directory for a resident with %s", async (change) => {
+    let revision: number | undefined = 0;
+    vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-fast-path-scope");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    switch (change) {
+      case "no hint":
+      case "different hint":
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(
+          change === "no hint" ? undefined : "other-native",
+        );
+        break;
+      case "workspace moved": {
+        const newWorkspace = join(f.root, "moved");
+        await mkdir(newWorkspace);
+        f.store.sql.run(
+          "UPDATE workspaces SET canonical_path=? WHERE id=?",
+          newWorkspace,
+          workspaceId,
+        );
+        break;
+      }
+      case "failed runner": {
+        const snapshot = AntigravityManagedRunner.prototype.snapshot;
+        vi.spyOn(AntigravityManagedRunner.prototype, "snapshot").mockImplementation(
+          function (this: AntigravityManagedRunner) {
+            return { ...snapshot.call(this), status: "failed" };
+          },
+        );
+        break;
+      }
+      case "new policy revision":
+        revision = 1;
+        break;
+      case "policy disabled":
+        revision = undefined;
+        break;
+    }
+    list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    await expect(provider.live(f.workerId)).resolves.toMatchObject({
+      status: "unsupported",
+      reason: change === "policy disabled" ? "antigravity-acp-disabled" : "session-unavailable",
+    });
+    expect(list).toHaveBeenCalledTimes(change === "policy disabled" ? 0 : 1);
+  });
+
+  it("falls back to a fresh list when the checked runner disconnects before serving live", async () => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-disconnect");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const client = f.peer("test-worker").client;
+    const snapshot = AntigravityManagedRunner.prototype.snapshot;
+    vi.spyOn(AntigravityManagedRunner.prototype, "snapshot").mockImplementationOnce(
+      function (this: AntigravityManagedRunner) {
+        queueMicrotask(() => client.shutdown());
+        return snapshot.call(this);
+      },
+    );
+    list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    await expect(provider.live(f.workerId)).resolves.toMatchObject({
+      status: "unsupported",
+      reason: "session-unavailable",
+      sendEnabled: false,
+    });
+    expect(list).toHaveBeenCalledOnce();
+  });
+
+  it("falls back to a fresh list if the registered runner was replaced during the check", async () => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-replaced");
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    const settings = () => provider.settingsState({ sessionId: f.workerId });
+    const first = await settings();
+    const oldClient = f.peer("test-worker").client;
+    // Keep the old transport observable to prove that checking connectivity alone is insufficient.
+    const close = AntigravityManagedRunner.prototype.close;
+    vi.spyOn(AntigravityManagedRunner.prototype, "close").mockImplementationOnce(
+      function (this: AntigravityManagedRunner) {
+        if (this.client !== oldClient) close.call(this);
+      },
+    );
+    cleanups.push(() => oldClient.shutdown());
+    const checked = Promise.withResolvers<string | null>();
+    f.outsideWriter.mockReturnValueOnce(checked.promise);
+    const read = provider.live(f.workerId);
+    try {
+      f.updateCliVersion("replacement", "replacement-database");
+      const second = await settings();
+      expect(second.settingsScope).not.toBe(first.settingsScope);
+      expect(oldClient.transportOpen).toBe(true);
+      list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+    } finally {
+      checked.resolve(null);
+    }
+    await expect(read).resolves.toMatchObject({
+      status: "unsupported",
+      reason: "session-unavailable",
+    });
+    expect(list).toHaveBeenCalledOnce();
+  });
+
+  it("lists before the cold settings read and before replacing its runner after a database change", async () => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("settings-database-change");
+    const settings = () =>
+      run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const first = await settings();
+    expect(first.available).toBe(true);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(f.peers).toHaveLength(1);
+    list.mockClear();
+    f.updateCliVersion("new-file-stat", "different-database");
+    const second = await settings();
+    expect(second.available).toBe(true);
+    expect(second.settingsScope).not.toBe(first.settingsScope);
+    expect(f.peers).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps native list verification on writes and the existing active-runner controls", async () => {
+    const f = await fixture();
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("resident-write-validation");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    list.mockClear();
+    expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
+      accepted: true,
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+    list.mockClear();
+    expect(await run.direct(f.workerId, "send", { text: "proven write" })).toMatchObject({
+      accepted: true,
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+    list.mockClear();
+    const peer = f.peer("test-worker");
+    await peer.prompt();
+    peer.permit(9);
+    const { turnId } = await run.waitLive(
+      f.workerId,
+      ({ status }) => status === "waiting-approval",
+    );
+    expect(
+      await run.direct(f.workerId, "approve", { approvalId: "9", decision: "allow", turnId }),
+    ).toMatchObject({ accepted: true });
+    expect(list).toHaveBeenCalledTimes(2);
+    list.mockClear();
+    expect(await run.direct(f.workerId, "stop", { turnId })).toMatchObject({ accepted: true });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("recovers one workspace list after three sessions observed a temporary failure", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const f = await fixture();
+      const { list } = f.useNativeResolution();
+      const run = f.makeRuntime("list-recovery");
+      const sources = [f.natives[0]!, f.natives[1]!, { ...f.natives[1]!, native_ref: "third" }];
+      f.store.sessions.sync(workspaceId, "antigravity", sources);
+      const ids = sources.map(({ native_ref }) => f.store.sessions.id("antigravity", native_ref));
+      list.mockResolvedValue({ sessions: [], incomplete: true });
+      await Promise.all(
+        ids.map((sessionId) =>
+          expect(
+            run.web.managedQuery({ operation: "capabilities", sessionId }),
+          ).resolves.toMatchObject({
+            status: "unsupported",
+            reason: "antigravity-acp-list",
+            features: {
+              "settings-state": { available: false, reason: "antigravity-acp-list" },
+              settings: { available: false, reason: "antigravity-acp-list" },
+            },
+          }),
+        ),
+      );
+      expect(list).toHaveBeenCalledTimes(3);
+      list.mockResolvedValue({ sessions: sources, incomplete: false });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(list).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(list).toHaveBeenCalledTimes(4);
+      expect(run.invalidations).toHaveLength(ids.length);
+      for (const id of ids)
+        expect(run.invalidations).toContainEqual({ id, domains: ["capabilities", "settings"] });
+      await expect(
+        run.web.managedQuery({ operation: "capabilities", sessionId: ids[0]! }),
+      ).resolves.toMatchObject({
+        features: { "settings-state": { available: true } },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["launch revision", "workspace path"] as const)(
+    "replaces a pending list recovery when the %s changes",
+    async (change) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let revision = 0;
+        vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+        const f = await fixture();
+        const { list, listing } = f.useNativeResolution();
+        const run = f.makeRuntime("replace-pending-directory-recovery");
+        const read = (sessionId: string) =>
+          run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId });
+        list.mockResolvedValue({ sessions: [], incomplete: true });
+        await expect(read(f.leadId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+        await vi.advanceTimersByTimeAsync(1_000);
+        const timers = vi.getTimerCount();
+        if (change === "launch revision") revision++;
+        else {
+          const moved = join(f.root, "moved");
+          await mkdir(moved);
+          f.store.sql.run(
+            "UPDATE workspaces SET canonical_path = ? WHERE id = ?",
+            moved,
+            workspaceId,
+          );
+        }
+        await expect(read(f.workerId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+        expect(vi.getTimerCount()).toBe(timers);
+        list.mockResolvedValue(listing);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(run.invalidations).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(list).toHaveBeenCalledTimes(3);
+        expect(list.mock.lastCall?.[0]).toBe(f.store.workspacePath(workspaceId));
+        expect(run.invalidations).toEqual([
+          { id: f.workerId, domains: ["capabilities", "settings"] },
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("queues a new list recovery behind an obsolete in-flight read", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let revision = 0;
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+      const f = await fixture();
+      const { list, listing } = f.useNativeResolution();
+      const run = f.makeRuntime("replace-active-directory-recovery");
+      const read = (sessionId: string) =>
+        run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId });
+      list.mockResolvedValue({ sessions: [], incomplete: true });
+      await expect(read(f.leadId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+      const started = Promise.withResolvers<void>();
+      const old = Promise.withResolvers<typeof listing>();
+      list.mockImplementationOnce(() => {
+        started.resolve();
+        return old.promise;
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await started.promise;
+      expect(list).toHaveBeenCalledTimes(2);
+      revision++;
+      await expect(read(f.workerId)).resolves.toMatchObject({ reason: "antigravity-acp-list" });
+      list.mockResolvedValue(listing);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(run.invalidations).toEqual([]);
+      old.resolve(listing);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(run.invalidations).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(list).toHaveBeenCalledTimes(4);
+      expect(run.invalidations).toEqual([
+        { id: f.workerId, domains: ["capabilities", "settings"] },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    "exhausted",
+    "complete-miss",
+    "closed before timer",
+    "closed during read",
+    "disabled after failure",
+    "disabled during read",
+  ] as const)("does not keep retrying or publish a stale invalidation for %s", async (scenario) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let revision: number | undefined = 0;
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+      const f = await fixture();
+      const { list, listing } = f.useNativeResolution();
+      const run = f.makeRuntime("bounded-directory-recovery");
+      const completeMiss = scenario === "complete-miss";
+      list.mockResolvedValue({ sessions: [], incomplete: !completeMiss });
+      await expect(
+        run.web.sessionProviderSettingsState({
+          operation: "settings-state",
+          sessionId: f.workerId,
+        }),
+      ).resolves.toMatchObject({
+        available: false,
+        reason: completeMiss ? "session-unavailable" : "antigravity-acp-list",
+      });
+      expect(list).toHaveBeenCalledOnce();
+      if (scenario === "closed before timer") await run.close();
+      if (scenario === "disabled after failure") revision = undefined;
+      if (scenario === "exhausted") {
+        for (const [index, delay] of [2_000, 6_000, 18_000].entries()) {
+          await vi.advanceTimersByTimeAsync(delay - 1);
+          expect(list).toHaveBeenCalledTimes(index + 1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(list).toHaveBeenCalledTimes(index + 2);
+        }
+      } else if (scenario.endsWith("during read")) {
+        const started = Promise.withResolvers<void>();
+        const result = Promise.withResolvers<typeof listing>();
+        list.mockImplementationOnce(() => {
+          started.resolve();
+          return result.promise;
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+        await started.promise;
+        if (scenario === "closed during read") await run.close();
+        else revision = undefined;
+        result.resolve(listing);
+      }
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(list).toHaveBeenCalledTimes(
+        scenario === "exhausted" ? 4 : scenario.endsWith("during read") ? 2 : 1,
+      );
+      expect(run.invalidations).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("rejects an unscoped old revision after an option is removed", async () => {
     const f = await fixture();
     const run = f.makeRuntime("direct-settings-removal");

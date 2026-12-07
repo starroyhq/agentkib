@@ -61,6 +61,12 @@ import {
   idlePromptReply,
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import {
+  dshRefusal,
+  queueDshPlainSend,
+  stableDshWireValue as stable,
+  type DshPersonalSendQueue,
+} from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
@@ -628,20 +634,6 @@ export interface DshBridgeOptions {
   };
 }
 
-/** DSH's refusals that clients explain in their own words. */
-const dshRefusal = (error: string | undefined) =>
-  error === "session/writer-held" ? "dsh-session-in-use" : error;
-
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stable(v)}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
 const digest = (value: string) => createHash("sha256").update(value).digest();
 const canonical = (value: string) => {
   try {
@@ -2803,8 +2795,15 @@ export class DshBridge {
     ["compact", this.#sessionControl],
   ]);
 
-  async request(value: Record<string, unknown>): Promise<unknown> {
+  async request(
+    value: Record<string, unknown>,
+    queueSend?: DshPersonalSendQueue,
+  ): Promise<unknown> {
     const { operation } = value;
+    if (queueSend && operation === "send") {
+      const { id, nativeId } = this.#sessionScope(value);
+      return this.#control(value, id, nativeId, undefined, undefined, queueSend);
+    }
     const handler =
       typeof operation === "string" ? this.sessionOperations.get(operation) : undefined;
     if (handler) return handler(value);
@@ -4027,6 +4026,7 @@ export class DshBridge {
     nativeId: string,
     beforeIdleDispatch?: () => void,
     idleSource?: DshIdlePromptSource,
+    queueSend?: DshPersonalSendQueue,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4450,6 +4450,8 @@ export class DshBridge {
     let prepared: ReturnType<typeof prepare>;
     try {
       prepared = prepare();
+      const queued = queueDshPlainSend(queueSend, value, receipt.fingerprint, prepared);
+      if (queued) return queued;
     } catch (error) {
       // Refused before anything reached DSH. Saying so keeps the client's draft and does not
       // fence the session as if the outcome were unknown.

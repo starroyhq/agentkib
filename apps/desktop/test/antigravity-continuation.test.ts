@@ -84,6 +84,11 @@ function fixture() {
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
   let onIdle: (() => void) | undefined;
   const runner = {
+    client: {
+      get transportOpen() {
+        return state.connected;
+      },
+    },
     get connected() {
       return state.connected;
     },

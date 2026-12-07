@@ -553,7 +553,7 @@ describe("hosted LAN transport", () => {
   it("serves LAN catalog reads during write admission and still rejects malformed tokens", async () => {
     await bootstrap();
     await pair();
-    shared.admission = true;
+    shared.admissionState.arbiter.tryAcquireAutomatic({ operation: "send", startedAt: Date.now() });
     expect((await http("/catalog")).status).toBe(200);
     expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ operation: "catalog" }));
     const calls = runtime.mock.calls.length;

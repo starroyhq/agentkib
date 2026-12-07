@@ -19,7 +19,7 @@ import { webAdminReply } from "./web/admin-errors";
 import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime";
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
-import { registerConversationIpc } from "./ipc/conversation";
+import { registerConversationIpc, rendererLifetime } from "./ipc/conversation";
 import { readClipboardAttachments } from "./clipboard-attachments";
 import { requireRemoteRequest } from "./ipc/remote-validation";
 import {
@@ -1073,7 +1073,7 @@ function registerHomeIpc(): void {
   ipcMain.handle("agentkib:claude:request", (event, input: unknown) => {
     assertTrustedRenderer(event);
     if (!webAccess) throw new Error("runtime_unavailable");
-    return webAccess.localClaude(input);
+    return webAccess.localClaude(input, rendererLifetime(event.sender));
   });
   forward("agentkib:remote:request", RUNTIME_METHODS.remoteRequest, (input: unknown) =>
     requireRemoteRequest(input),

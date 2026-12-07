@@ -100,7 +100,7 @@ function scheduleRetryKey(session: ClaudeScheduledSession): string {
 export interface ClaudeScheduleAuthority {
   owns(deviceId: string, agent?: ClaudeScheduledSession["agent"]): boolean;
   authorize(session: ClaudeScheduledSession): Promise<void | { restrictNativePolicy: boolean }>;
-  reserve(sessionId: string): boolean;
+  reserve(sessionId: string, session?: ClaudeScheduledSession): boolean;
   release(sessionId: string): void;
   /** True once no attachment receipts still need verification. */
   settled(sessionId: string): Promise<boolean | void>;
@@ -437,7 +437,7 @@ export class ClaudeHostScheduler {
         this.authorities.has(authority) &&
         authority.owns(work.deviceId, session.agent) &&
         invalidation === this.invalidations.get(work.deviceId);
-      if (!authority.reserve(session.sessionId)) continue;
+      if (!authority.reserve(session.sessionId, session)) continue;
       let dispatched = false;
       let recovery: ScheduleRecovery | undefined;
       const recoverDispatch = (request: ScheduleRecovery) => {

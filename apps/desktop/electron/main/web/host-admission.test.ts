@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
-import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
+import { CLAUDE_SEND_ADMISSION_PHASES } from "./claude-dispatch";
+import type { AdmissionArbiter } from "./admission-arbiter";
 import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
 import {
   createWebControlState,
@@ -46,6 +47,24 @@ function deferred() {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+function observeAdmission(
+  arbiter: AdmissionArbiter,
+  matches: (input: Parameters<AdmissionArbiter["acquireUser"]>[0]) => boolean,
+) {
+  const entered = deferred();
+  const settled = deferred();
+  const acquire = arbiter.acquireUser.bind(arbiter);
+  const spy = vi.spyOn(arbiter, "acquireUser").mockImplementation((input) => {
+    const result = acquire(input);
+    if (matches(input)) {
+      entered.resolve();
+      void result.then(settled.resolve);
+    }
+    return result;
+  });
+  return { entered: entered.promise, settled: settled.promise, restore: () => spy.mockRestore() };
 }
 afterEach(async () => {
   try {
@@ -81,6 +100,7 @@ async function fixture({
     executionLocation?: "agentkib" | "external" | null;
     ownershipReason?: string | null;
     queueAppendScope?: string;
+    revision?: number;
     sendAdmissionVersion?: number;
     sendClaimSequence?: number;
     stopEnabled?: boolean;
@@ -316,7 +336,7 @@ async function fixture({
     let cookie: string | undefined;
     let csrf: string | undefined;
     let bearer: string | undefined;
-    function http(path: string, body?: Record<string, unknown>) {
+    function http(path: string, body?: Record<string, unknown>, signal?: AbortSignal) {
       return new Promise<{ status: number; body: ResponseBody }>((resolve, reject) => {
         const req = request(
           {
@@ -324,6 +344,7 @@ async function fixture({
             port,
             path: `/api/web/v1${path}`,
             method: body === undefined ? "GET" : "POST",
+            signal,
             headers: {
               Host: `${lan ? lanAddress : "127.0.0.1"}:${port}`,
               Origin: origin,
@@ -398,19 +419,24 @@ async function fixture({
           | "settings" = "queue-add",
         path = operation === "send" || operation === "stop" ? `/${operation}` : "/managed/action",
         extra: Record<string, unknown> = {},
+        signal?: AbortSignal,
       ) {
-        return http(path, {
-          operation,
-          agent: provider.agent === "codex" ? "devin" : "codex",
-          bootId: access.body.bootId,
-          expectedRevision: 4,
-          requestId: randomUUID(),
-          sessionId: `${provider.agent}:${workspaceId}`,
-          text: "A queued fixture message",
-          // The public body does not set the native DSH command grant.
-          commandAccess: "all",
-          ...extra,
-        });
+        return http(
+          path,
+          {
+            operation,
+            agent: provider.agent === "codex" ? "devin" : "codex",
+            bootId: access.body.bootId,
+            expectedRevision: 4,
+            requestId: randomUUID(),
+            sessionId: `${provider.agent}:${workspaceId}`,
+            text: "A queued fixture message",
+            // The public body does not set the native DSH command grant.
+            commandAccess: "all",
+            ...extra,
+          },
+          signal,
+        );
       },
     };
   }
@@ -654,6 +680,7 @@ describe("host session-control admission by provider and device", () => {
       });
       const firstDevice = await host.device("restricted");
       const secondDevice = await host.device("full");
+      const { arbiter } = host.sharedControl.admissionState;
       const first =
         source === "desktop"
           ? host.service.localClaude({
@@ -665,6 +692,7 @@ describe("host session-control admission by provider and device", () => {
             })
           : firstDevice.control(providers[1], "allowed", "send");
       let second: ReturnType<typeof secondDevice.control> | undefined;
+      let queued: ReturnType<typeof secondDevice.control> | undefined;
       try {
         await Promise.race([
           waiting.promise,
@@ -672,12 +700,8 @@ describe("host session-control admission by provider and device", () => {
             throw new Error("The original send finished before entering the runtime");
           }),
         ]);
-        expect(host.sharedControl.admission).toBe(false);
+        expect(arbiter.holder).toBeUndefined();
         expect(host.sharedControl.active.has("claude-code:allowed")).toBe(true);
-        expect(await firstDevice.control(providers[1], "allowed", "send")).toMatchObject({
-          status: 409,
-          body: { error: "operation_busy" },
-        });
         expect(
           await secondDevice.control(providers[1], "other", "stop", undefined, {
             turnId: "fixture-turn",
@@ -690,9 +714,36 @@ describe("host session-control admission by provider and device", () => {
             throw new Error("The other device could not enter the runtime");
           }),
         ]);
-        expect(host.sharedControl.admission).toBe(true);
+        expect(arbiter.holder?.operation).toBe("send");
+        if (source === "paired") {
+          expect(
+            await secondDevice.control(providers[1], "allowed", "stop", undefined, {
+              turnId: "fixture-turn",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+          expect(host.dispatched.at(-1)).toMatchObject({
+            operation: "stop",
+            sessionId: "claude-code:allowed",
+          });
+        }
+        const originalDispatchIndex = source === "paired" ? 3 : 2;
+        if (source !== "deadline") {
+          const queuedId = randomUUID();
+          const ordinary = observeAdmission(arbiter, (input) => input.requestId === queuedId);
+          queued = secondDevice.control(providers[0], "other", "send", undefined, {
+            requestId: queuedId,
+          });
+          await ordinary.entered;
+          ordinary.restore();
+        } else {
+          vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        }
+        const reentry = observeAdmission(arbiter, (input) => input.priority === "front");
         finishSend.resolve();
+        await reentry.entered;
+        reentry.restore();
         if (source === "deadline") {
+          await vi.advanceTimersByTimeAsync(5_000);
           expect(await first).toMatchObject({
             status: 409,
             body: {
@@ -701,16 +752,13 @@ describe("host session-control admission by provider and device", () => {
               controlOutcome: "not-dispatched",
             },
           });
-          expect(host.dispatched).toHaveLength(2);
+          expect(host.dispatched).toHaveLength(originalDispatchIndex);
           expect(host.sharedControl.active.has("claude-code:allowed")).toBe(false);
         } else {
-          await vi.waitFor(() =>
-            expect(host.sharedControl.events.listenerCount(WEB_ADMISSION_RELEASED)).toBe(1),
-          );
-          expect(host.dispatched).toHaveLength(2);
+          expect(host.dispatched).toHaveLength(originalDispatchIndex);
           expect(host.sharedControl.active.has("claude-code:allowed")).toBe(true);
         }
-        expect(host.sharedControl.admission).toBe(true);
+        expect(arbiter.holder?.operation).toBe("send");
         finishOtherSend.resolve();
         expect(await second).toMatchObject({ status: 200, body: { accepted: true } });
         if (source !== "deadline") {
@@ -720,26 +768,208 @@ describe("host session-control admission by provider and device", () => {
               throw new Error("The original send completed without reaching terminal dispatch");
             }),
           ]);
-          expect(host.sharedControl.admission).toBe(true);
-          expect(host.hostDispatches[2]?.claudeSendPhase).toEqual({ grant: "0:0" });
+          expect(arbiter.holder?.operation).toBe("send");
+          expect(host.dispatched).toHaveLength(originalDispatchIndex + 1);
+          expect(host.hostDispatches[originalDispatchIndex]?.claudeSendPhase).toEqual({
+            grant: "0:0",
+          });
           finishOriginalDispatch.resolve();
           expect(await first).toMatchObject(
             source === "desktop" ? { accepted: true } : { status: 200, body: { accepted: true } },
           );
+          expect(await queued).toMatchObject({ status: 200, body: { accepted: true } });
         }
-        expect(host.sharedControl.admission).toBe(false);
+        expect(arbiter.holder).toBeUndefined();
         expect(host.dispatched.slice(0, 2)).toMatchObject([
           { operation: "stop", sessionId: "claude-code:other", deviceId: secondDevice.id },
           { operation: "send", sessionId: "codex:allowed", deviceId: secondDevice.id },
         ]);
       } finally {
+        vi.useRealTimers();
         finishSend.resolve();
         finishOtherSend.resolve();
         finishOriginalDispatch.resolve();
-        await Promise.allSettled([first, second]);
+        await Promise.allSettled([first, second, queued]);
       }
     },
   );
+
+  it("hands admission directly from a schedule to waiting users in arrival order", async () => {
+    const host = await fixture();
+    const firstDevice = await host.device("full");
+    const secondDevice = await host.device("full");
+    const { arbiter, userRequests } = host.sharedControl.admissionState;
+    const schedule = { operation: "schedule-dispatch", startedAt: Date.now() };
+    const release = arbiter.tryAcquireAutomatic(schedule)!;
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    const sendFirst = () =>
+      firstDevice.control(providers[0], "allowed", "send", undefined, { requestId: firstId });
+    const firstWait = observeAdmission(arbiter, (input) => input.requestId === firstId);
+    const first = sendFirst();
+    let second: ReturnType<typeof secondDevice.control> | undefined;
+    try {
+      await firstWait.entered;
+      firstWait.restore();
+      const secondWait = observeAdmission(arbiter, (input) => input.requestId === secondId);
+      second = secondDevice.control(providers[1], "allowed", "send", undefined, {
+        requestId: secondId,
+      });
+      await secondWait.entered;
+      secondWait.restore();
+      expect(await sendFirst()).toMatchObject({
+        status: 409,
+        body: { error: "duplicate_request", controlOutcome: "unknown" },
+      });
+      expect([...userRequests]).toEqual([firstId, secondId]);
+      expect(host.dispatched).toEqual([]);
+      expect(arbiter.tryAcquireAutomatic(schedule)).toBeUndefined();
+
+      release();
+      expect(arbiter.holder?.operation).toBe("send");
+      expect(arbiter.tryAcquireAutomatic(schedule)).toBeUndefined();
+      expect(await first).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(await second).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(host.dispatched).toMatchObject([
+        { requestId: firstId, sessionId: "codex:allowed" },
+        { requestId: secondId, sessionId: "claude-code:allowed" },
+      ]);
+      expect(userRequests.size).toBe(0);
+    } finally {
+      release?.();
+      await Promise.allSettled([first, second]);
+    }
+  });
+
+  it("records a five-second busy refusal and never dispatches its request ID later", async () => {
+    const traceRequest = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+    const host = await fixture({ traceRequest });
+    const device = await host.device("full");
+    const { arbiter, userRequests } = host.sharedControl.admissionState;
+    const schedule = {
+      operation: "schedule-dispatch",
+      startedAt: Date.now(),
+      sessionFingerprint: "c".repeat(24),
+      agent: "claude-code",
+      itemKind: "queue",
+    } as const;
+    const release = arbiter.tryAcquireAutomatic({ ...schedule })!;
+    const requestId = randomUUID();
+    const submit = () => device.control(providers[0], "allowed", "send", undefined, { requestId });
+    const awaiting = observeAdmission(arbiter, (input) => input.requestId === requestId);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const pending = submit();
+    const busy = {
+      status: 409,
+      body: { error: "operation_busy", controlOutcome: "not-dispatched" },
+    };
+    try {
+      await awaiting.entered;
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(userRequests.has(requestId)).toBe(true);
+      expect(host.dispatched).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject(busy);
+      expect(userRequests.has(requestId)).toBe(false);
+      expect(traceRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "request",
+          operation: "send",
+          stage: "host-admission",
+          outcome: "refused",
+          reason: "operation_busy",
+          lockHolder: { ...schedule, heldMs: expect.any(Number) },
+          admissionWait: { queued: true, timedOut: true, waitedMs: 5_000 },
+        }),
+      );
+      vi.useRealTimers();
+      release();
+      expect(await device.http(`/requests/${requestId}`)).toMatchObject({
+        status: 200,
+        body: { found: true, requestId, status: "not-dispatched" },
+      });
+      expect(await submit()).toMatchObject(busy);
+      const freshId = randomUUID();
+      expect(
+        await device.control(providers[0], "allowed", "send", undefined, { requestId: freshId }),
+      ).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(host.dispatched).toMatchObject([{ requestId: freshId }]);
+    } finally {
+      vi.useRealTimers();
+      release?.();
+      await Promise.allSettled([pending]);
+    }
+  });
+
+  it("withdraws a disconnected paired send and returns a not-dispatched receipt", async () => {
+    const host = await fixture();
+    const device = await host.device("full");
+    const { arbiter, userRequests } = host.sharedControl.admissionState;
+    const release = arbiter.tryAcquireAutomatic({
+      operation: "schedule-dispatch",
+      startedAt: Date.now(),
+    })!;
+    const requestId = randomUUID();
+    const abort = new AbortController();
+    const waiting = observeAdmission(arbiter, (input) => input.requestId === requestId);
+    const pending = device.control(
+      providers[0],
+      "allowed",
+      "send",
+      undefined,
+      { requestId },
+      abort.signal,
+    );
+    try {
+      await waiting.entered;
+      const disconnected = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      abort.abort();
+      await disconnected;
+      await waiting.settled;
+      expect(userRequests.has(requestId)).toBe(false);
+      release();
+      expect(await device.http(`/requests/${requestId}`)).toMatchObject({
+        status: 200,
+        body: { found: true, requestId, status: "not-dispatched" },
+      });
+      expect(host.dispatched).toEqual([]);
+    } finally {
+      release?.();
+      await Promise.allSettled([pending]);
+    }
+  });
+
+  it.each([
+    { change: "access revocation", status: 401, error: "access_ended" },
+    { change: "a newer revision", status: 409, error: "stale_state" },
+  ] as const)("rechecks $change after the queued user acquires admission", async (test) => {
+    const claudeLive = { revision: 4 };
+    const host = await fixture({ claudeLive });
+    const device = await host.device("full");
+    const { arbiter } = host.sharedControl.admissionState;
+    const release = arbiter.tryAcquireAutomatic({
+      operation: "schedule-dispatch",
+      startedAt: Date.now(),
+    })!;
+    const requestId = randomUUID();
+    const waiting = observeAdmission(arbiter, (input) => input.requestId === requestId);
+    const pending = device.control(providers[1], "allowed", "send", undefined, { requestId });
+    try {
+      await waiting.entered;
+      if (test.change === "access revocation")
+        await host.service.request({ operation: "revoke", id: device.id });
+      else claudeLive.revision++;
+      release();
+      expect(await pending).toMatchObject({
+        status: test.status,
+        body: { error: test.error, controlOutcome: "not-dispatched" },
+      });
+      expect(host.dispatched).toEqual([]);
+    } finally {
+      release?.();
+      await Promise.allSettled([pending]);
+    }
+  });
 
   it("accepts a 200,000-character Claude queue append with its original text", async () => {
     const host = await fixture();
@@ -921,7 +1151,7 @@ describe("host session-control admission by provider and device", () => {
           throw new Error("The send settled before entering the runtime");
         }),
       ]);
-      expect(host.sharedControl.admission).toBe(true);
+      expect(host.sharedControl.admissionState.arbiter.holder?.operation).toBe("send");
       expect(
         await restricted.http("/managed/capabilities?sessionId=claude-code:allowed"),
       ).toMatchObject({
@@ -963,26 +1193,15 @@ describe("host session-control admission by provider and device", () => {
       expect(await host.service.localClaude({ operation: "background-tasks" })).toEqual({
         enabled: false,
       });
-      await expect(
-        host.service.localClaude({ operation: "background-tasks", enabled: true }),
-      ).rejects.toThrow("operation_busy");
       expect(
         await device.http("/managed/action", {
           operation: "inspect",
           sessionId: "claude-code:allowed",
         }),
       ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
-      expect(
-        await device.http("/managed/project-agent", {
-          operation: "designate",
-          sessionId: "claude-code:allowed",
-          scope: {},
-        }),
-      ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
-      expect(await device.control(providers[0], "allowed", "send")).toMatchObject({
-        status: 409,
-        body: { controlOutcome: "not-dispatched" },
-      });
+      expect([...host.sharedControl.admissionState.userRequests]).toEqual([
+        host.dispatched[0]!.requestId,
+      ]);
       expect(host.dispatched).toHaveLength(1);
     } finally {
       finish.resolve();

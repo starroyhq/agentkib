@@ -1338,12 +1338,15 @@ describe("shared Claude host scheduler", () => {
       const tick = first.scheduler.tick();
       try {
         await expect.poll(() => f.operations().at(-1)).toBe("schedule-prepare");
-        const refused = await first.service.localClaude({
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const response = first.service.localClaude({
           operation: "send",
           sessionId: "another-session",
           requestId: "blocked-send",
           text: "private-prompt",
         });
+        await vi.advanceTimersByTimeAsync(5_000);
+        const refused = await response;
         expect(refused).toMatchObject({
           accepted: false,
           controlOutcome: "not-dispatched",
@@ -1354,10 +1357,19 @@ describe("shared Claude host scheduler", () => {
           expect.objectContaining({
             operation: "send",
             reason: "operation_busy",
-            lockHolder: { operation: "schedule-dispatch", startedAt: expect.any(Number) },
+            lockHolder: expect.objectContaining({
+              operation: "schedule-dispatch",
+              agent: "claude-code",
+              itemKind: "queue",
+              startedAt: expect.any(Number),
+              heldMs: expect.any(Number),
+              sessionFingerprint: expect.stringMatching(/^[a-f0-9]{24}$/),
+            }),
+            admissionWait: expect.objectContaining({ queued: true, timedOut: true }),
           }),
         );
       } finally {
+        vi.useRealTimers();
         releasePrepare();
         await tick;
       }

@@ -299,18 +299,44 @@ it("records a busy admission holder without content or identifiers", async () =>
     lockHolder: {
       operation: "schedule-dispatch",
       startedAt,
+      agent: "devin",
+      itemKind: "queue",
+      sessionFingerprint: "1234abcd".repeat(3),
+      heldMs: 8_000,
       sessionId: "private-session",
       text: "private-prompt",
+      pid: 123456,
+      path: "private-path",
     },
+    admissionWait: { queued: true, waitedMs: 5_000, timedOut: true, text: "private-prompt" },
   } as LocalRuntimeTraceEvent);
-  trace.record({ ...refusal, lockHolder: { operation: "private-name", startedAt } });
+  trace.record({
+    ...refusal,
+    lockHolder: {
+      operation: "private-name",
+      startedAt,
+      sessionFingerprint: "private-session",
+    },
+    admissionWait: { queued: true, timedOut: true, waitedMs: -1 },
+  });
   trace.record({ ...refusal, lockHolder: { operation: "send", startedAt: -1 } });
   await trace.close();
   const output = await readFile(files[0]!, "utf8");
   expect(output).not.toContain("private-");
   const base = { v: 1, at: expect.any(Number), ...refusal };
   expect(rows(output)).toEqual([
-    { ...base, lockHolder: { operation: "schedule-dispatch", startedAt } },
+    {
+      ...base,
+      lockHolder: {
+        operation: "schedule-dispatch",
+        startedAt,
+        agent: "devin",
+        itemKind: "queue",
+        sessionFingerprint: "1234abcd".repeat(3),
+        heldMs: 8_000,
+      },
+      admissionWait: { queued: true, waitedMs: 5_000, timedOut: true },
+    },
     base,
     base,
   ]);

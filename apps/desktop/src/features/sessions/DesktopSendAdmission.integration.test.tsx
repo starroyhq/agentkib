@@ -622,6 +622,34 @@ it("keeps the original draft if the send refresh still shows a running turn", as
   expect(readPending(pendingScope("", device))).toEqual([]);
 });
 
+it.each([
+  { code: "operation_busy", reason: undefined, attempts: 1 },
+  { code: "stale_state", reason: "send-admission-unsettled", attempts: 2 },
+] as const)(
+  "keeps the draft manually sendable after $attempts refused $code attempts",
+  async ({ code, reason, attempts }) => {
+    let hostReady = false;
+    const host = await open({ ...nextRevision, hostSendAdmissionVersion: 2 }, async () => {
+      if (!hostReady) throw new ApiError(409, code, "not-dispatched", reason);
+      return { status: "accepted" };
+    });
+
+    await act(async () => host.send());
+    expect(host.writes).toHaveLength(attempts);
+    expect(host.view.result.current.message).toBe(draft);
+    expect(host.view.result.current.canSend).toBe(true);
+    expect(host.view.result.current.notice).toBe("notDispatched");
+    expect(readPending(pendingScope("", device))).toEqual([]);
+
+    hostReady = true;
+    await act(async () => host.send());
+    expect(host.writes).toHaveLength(attempts + 1);
+    expect(host.writes.at(-1)).toMatchObject({ text: draft, attachmentIds: [attachment] });
+    expect(new Set(host.writes.map(({ requestId }) => requestId)).size).toBe(attempts + 1);
+    expect(host.view.result.current.message).toBe("");
+  },
+);
+
 it.each([null, 1])(
   "leaves a pending control read out of v1 send admission (%s)",
   async (version) => {

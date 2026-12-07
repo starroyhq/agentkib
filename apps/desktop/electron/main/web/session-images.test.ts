@@ -158,7 +158,10 @@ describe("session image read boundary", () => {
   });
 
   it("lets read-only clients load images independently of uploads and control admission", async () => {
-    control.admission = true;
+    control.admissionState.arbiter.tryAcquireAutomatic({
+      operation: "send",
+      startedAt: Date.now(),
+    });
     const response = await http(route);
     expect(response.status).toBe(200);
     expect(response.data).toEqual(image);
@@ -171,7 +174,7 @@ describe("session image read boundary", () => {
     expect(control.requests.size).toBe(0);
     expect(control.active.size).toBe(0);
     expect(control.receiptObservation.size).toBe(0);
-    expect(control.admission).toBe(true);
+    expect(control.admissionState.arbiter.holder?.operation).toBe("send");
   });
 
   it("exposes the image GET through the trusted desktop conversation whitelist", async () => {

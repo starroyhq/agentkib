@@ -129,7 +129,10 @@ describe("read receipt host boundary", () => {
   const ack = { sessionId: "s", expectedVersion: "native:one", seenResultId: "turn-one" };
 
   it("lets read-only devices acknowledge without business admission, receipts or controls", async () => {
-    control.admission = true;
+    control.admissionState.arbiter.tryAcquireAutomatic({
+      operation: "send",
+      startedAt: Date.now(),
+    });
     runtime.mockClear();
     expect((await http("/read-state?sessionId=s")).status).toBe(200);
     const response = await http("/read-state", ack);
@@ -153,7 +156,7 @@ describe("read receipt host boundary", () => {
     expect(control.requests.size).toBe(0);
     expect(control.active.size).toBe(0);
     expect(control.receiptObservation.size).toBe(0);
-    expect(control.admission).toBe(true);
+    expect(control.admissionState.arbiter.holder?.operation).toBe("send");
   });
 
   it("advertises explicit marks to approved readers and maps them to the same account scope", async () => {

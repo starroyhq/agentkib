@@ -21,7 +21,10 @@ export class HttpError extends Error {
 }
 
 export class WebAdmissionBusyError extends HttpError {
-  constructor(readonly lockHolder?: LocalRuntimeTraceLockHolder) {
+  constructor(
+    readonly lockHolder?: LocalRuntimeTraceLockHolder,
+    readonly admissionWait = { queued: false, waitedMs: 0, timedOut: false },
+  ) {
     const { code, http } = REMOTE_ERROR_CONTRACT.operationBusy;
     super(http.status, code);
   }

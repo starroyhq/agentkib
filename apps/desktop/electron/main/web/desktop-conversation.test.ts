@@ -167,7 +167,13 @@ describe("trusted desktop conversation routes", () => {
           stage: "host-admission",
           outcome: "refused",
           reason: "operation_busy",
-          lockHolder: { operation: "send", startedAt: expect.any(Number) },
+          lockHolder: expect.objectContaining({
+            operation: "send",
+            startedAt: expect.any(Number),
+            heldMs: expect.any(Number),
+            sessionFingerprint: expect.stringMatching(/^[a-f0-9]{24}$/),
+          }),
+          admissionWait: expect.objectContaining({ queued: true, timedOut: true }),
         }),
       );
     } finally {
@@ -194,13 +200,11 @@ describe("trusted desktop conversation routes", () => {
       const pending = new Promise<void>((resolve) => {
         finishLookup = resolve;
       });
-      const receiptRequest = vi
-        .fn(async ({ requestId }: { requestId: string }) => {
-          notifyLookup();
-          await pending;
-          return { found: false, requestId };
-        })
-        .mockImplementationOnce(async ({ requestId }) => ({ found: false, requestId }));
+      const receiptRequest = vi.fn(async ({ requestId }: { requestId: string }) => {
+        notifyLookup();
+        await pending;
+        return { found: false, requestId };
+      });
       service = new WebAccessService({
         dataDir: directory,
         staticDir: directory,
@@ -214,7 +218,10 @@ describe("trusted desktop conversation routes", () => {
       const sessionId = "s";
       const requestId = randomUUID();
       service.active.set(sessionId, { operation: "send", startedAt: 1 });
-      if (hadGlobalHolder) service.setAdmissionHolder({ operation: "settings", startedAt: 2 });
+      const arbiter = service.admissionState.arbiter;
+      const old = hadGlobalHolder
+        ? arbiter.tryAcquireAutomatic({ operation: "settings", startedAt: 2 })
+        : undefined;
 
       const refused = service.localClaude({
         operation: "send",
@@ -224,10 +231,13 @@ describe("trusted desktop conversation routes", () => {
       });
       try {
         expect(await Promise.race([lookup.then(() => "lookup"), refused])).toBe("lookup");
-        const owner = { operation: "schedule-dispatch", startedAt: 3 };
-        service.setAdmissionHolder();
-        service.setAdmissionHolder(owner);
+        const owner = { operation: "schedule-dispatch", startedAt: 3, agent: "codex" as const };
+        old?.();
+        const release = arbiter.tryAcquireAutomatic(owner);
+        expect(release).toBeDefined();
+        vi.useFakeTimers();
         finishLookup();
+        await vi.advanceTimersByTimeAsync(5_000);
 
         expect(await refused).toEqual({
           accepted: false,
@@ -250,15 +260,17 @@ describe("trusted desktop conversation routes", () => {
             operation: "send",
             stage: "host-admission",
             reason: "operation_busy",
-            lockHolder: owner,
+            lockHolder: { ...owner, heldMs: expect.any(Number) },
+            admissionWait: { queued: true, waitedMs: 5_000, timedOut: true },
           }),
         ]);
         expect(managed).not.toHaveBeenCalled();
+        release?.();
       } finally {
+        vi.useRealTimers();
         finishLookup();
-        await refused;
         service.active.delete(sessionId);
-        service.setAdmissionHolder();
+        arbiter.advance();
       }
     },
   );
@@ -460,10 +472,14 @@ describe("trusted desktop conversation routes", () => {
     const preparing = service.localRequest("/managed/settings-prepare", body);
     try {
       await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
-      expect(await service.localRequest("/managed/settings-prepare", body)).toMatchObject({
-        status: 409,
-        body: { error: "operation_busy" },
-      });
+      vi.useFakeTimers();
+      try {
+        const same = service.localRequest("/managed/settings-prepare", body);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await same).toMatchObject({ status: 409, body: { error: "operation_busy" } });
+      } finally {
+        vi.useRealTimers();
+      }
       expect(await service.localRequest("/live?sessionId=other")).toMatchObject({ status: 200 });
       expect(
         await service.localRequest("/managed/settings-prepare", { ...body, sessionId: "other" }),

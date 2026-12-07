@@ -49,15 +49,19 @@ export class SessionSnapshotHistory {
     sessionId: string,
     version: () => Promise<string | null>,
     load: () => Promise<SnapshotHistory>,
+    signal?: AbortSignal,
   ): Promise<SnapshotHistory> {
+    signal?.throwIfAborted();
     const revision = this.#revision;
     let before: string | null;
     try {
       before = await version();
     } catch (error) {
+      signal?.throwIfAborted();
       this.#remove(sessionId);
       throw error;
     }
+    signal?.throwIfAborted();
     // A managed/unsupported source must use the regular authorized read path;
     // never reuse an indexed projection after its ownership changes.
     if (before === null) {
@@ -76,9 +80,12 @@ export class SessionSnapshotHistory {
     }
     this.#remove(sessionId);
     const value = await load();
+    signal?.throwIfAborted();
     // An append, replacement, index change or invalidation during the read must
     // not seed a later poll with an older projection under a newer identity.
-    if ((await version()) !== before || revision !== this.#revision) return value;
+    const after = await version();
+    signal?.throwIfAborted();
+    if (after !== before || revision !== this.#revision) return value;
     const bytes = Buffer.byteLength(JSON.stringify(value));
     if (bytes > MAX_BYTES) return value;
     this.#remove(sessionId);

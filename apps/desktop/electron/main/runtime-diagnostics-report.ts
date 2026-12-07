@@ -16,6 +16,7 @@ const RECENT_DELEGATION_PAUSES = 50;
 const RECENT_CONTROL_DELIVERY = 50;
 const RECENT_DEVIN_USAGE_PROBES = 50;
 const RECENT_READ_DEADLINES = 50;
+const RECENT_ANTIGRAVITY_ADMISSIONS = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
 const REQUEST_GROUPS = 32;
 const REQUEST_OUTCOME_GROUPS = 128;
@@ -25,6 +26,7 @@ type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" 
 type ControlDelivery = Extract<LocalRuntimeTraceRow, { kind: "control-delivery" }>;
 type DevinUsageProbe = Extract<LocalRuntimeTraceRow, { kind: "devin-usage-probe" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
+type AntigravityAdmission = Extract<LocalRuntimeTraceRow, { kind: "antigravity-worker-admission" }>;
 type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
 type Sqlite = Extract<LocalRuntimeTraceRow, { kind: "sqlite" }>;
@@ -146,6 +148,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentDevinUsageProbes: DevinUsageProbe[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
+  const recentAntigravityAdmissions: AntigravityAdmission[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
   const requests = new Map<string, RequestSummary>();
   const requestOutcomes = new Map<string, RequestOutcomeSummary>();
@@ -179,6 +182,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "claude-send-timing": 0,
     "devin-usage-probe": 0,
     "control-delivery": 0,
+    "antigravity-worker-admission": 0,
   };
   let ignoredLines = 0;
   let droppedRecords = 0;
@@ -218,6 +222,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentDevinUsageProbes, row, RECENT_DEVIN_USAGE_PROBES);
         if (row.kind === "read-deadline")
           keepRecent(recentReadDeadlines, row, RECENT_READ_DEADLINES);
+        if (row.kind === "antigravity-worker-admission")
+          keepRecent(recentAntigravityAdmissions, row, RECENT_ANTIGRAVITY_ADMISSIONS);
         if (row.kind === "event-loop-delay")
           keepRecent(recentEventLoopDelays, row, RECENT_EVENT_LOOP_DELAYS);
         if (row.kind === "dropped") droppedRecords += row.count;
@@ -329,6 +335,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentDevinUsageProbes,
     recentDelegationPauses,
     recentReadDeadlines,
+    recentAntigravityAdmissions,
     recentEventLoopDelays,
     trace: {
       filesRead: seenFiles.size,

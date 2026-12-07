@@ -954,11 +954,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return { nativeId, workspaceId, workspace };
   }
 
-  async workerRefusal(sessionId: string): Promise<string | null> {
+  async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const refusal = await this.host.sessions.antigravityWriter.refusal();
-    if (refusal) return refusal;
-    const live = await this.live(sessionId);
+    if (refusal || !this.acpEnabled) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
+    const live = snapshot ?? (await this.live(sessionId));
     if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
     return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
   }

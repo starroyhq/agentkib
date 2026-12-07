@@ -1,4 +1,5 @@
 import { prepareAntigravityLaunch } from "../acp/native-launch";
+import { traceAntigravityAdmission, traceAntigravityListCheck } from "./admission-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
@@ -214,11 +215,26 @@ export class AntigravitySessions {
     workspace: string,
     deadline = performance.now() + 30_000,
   ): Promise<NativeListing & { noExecutable?: true }> {
-    const command = this.optionalReadCommand();
+    const started = performance.now();
+    let command: AntigravityReadCommand | null;
+    try {
+      command = this.optionalReadCommand();
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "list-command", result: "failed" }, started);
+      throw error;
+    }
+    traceAntigravityAdmission(
+      {
+        stage: "list-command",
+        result: command === null ? "unavailable" : "ready",
+      },
+      started,
+    );
     // ACP is optional; its absence is not a failed history scan. Locally stored
     // App/IDE sessions are indexed independently of this provider.
     if (command === null) return { sessions: [], incomplete: false, noExecutable: true };
-    const collected = await this.#collect(command, workspace, deadline, this.#readPermit());
+    const permit = traceAntigravityListCheck("list-permit", () => this.#readPermit(), true);
+    const collected = await this.#collect(command, workspace, deadline, permit, true);
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),
       ...(collected.issues.length ? { issues: collected.issues } : {}),
@@ -307,11 +323,14 @@ export class AntigravitySessions {
     workspace: string | null,
     deadline: number,
     permit: () => number | undefined,
+    traceList = false,
   ) {
     const filter = workspace === null ? null : canonicalize(workspace),
       filterIdentity = filter === null ? null : lexicalPathIdentity(filter),
       cwd = filter ?? canonicalize(process.cwd()),
-      client = await this.#connect(command, cwd, deadline, permit);
+      client = await this.#connect(command, cwd, deadline, permit, traceList);
+    const started = performance.now();
+    let result: "ready" | "incomplete" | "failed" = "failed";
     try {
       if (!client.compatibility!.listSessions)
         throw new Error("Antigravity ACP does not support session/list");
@@ -359,6 +378,7 @@ export class AntigravitySessions {
               throw new Error("Antigravity ACP returned one session ID for multiple workspaces");
             unique.set(session.id, session);
           }
+          result = issues.some((issue) => issue.scope === "workspace") ? "incomplete" : "ready";
           return {
             sessions: [...unique.values()].sort((a, b) => compareUtf8(a.id, b.id)),
             issues,
@@ -373,6 +393,7 @@ export class AntigravitySessions {
       }
       throw new Error("Antigravity ACP session/list exceeds the page limit");
     } finally {
+      if (traceList) traceAntigravityAdmission({ stage: "list-rpc", result }, started);
       this.#release(client);
     }
   }
@@ -387,16 +408,32 @@ export class AntigravitySessions {
     cwd: string,
     deadline: number,
     permit: () => number | undefined,
+    traceList = false,
   ): Promise<AntigravityAcp> {
     const timeout = Math.min(10_000, deadline - performance.now());
     if (timeout <= 0) throw new Error("Antigravity ACP operation timed out before connection");
-    const ticket = await prepareAntigravityLaunch(command.executable, permit);
-    if (this.#closed) throw new Error("Antigravity session provider is closed");
-    const client = AntigravityAcp.spawn(ticket, command.args, canonicalize(cwd), this.env, {
-      timeout,
-      deadline,
-    });
+    const ticket = await prepareAntigravityLaunch(command.executable, permit, traceList);
+    const spawnStarted = performance.now();
+    let client: AntigravityAcp | undefined;
+    try {
+      if (this.#closed) throw new Error("Antigravity session provider is closed");
+      client = AntigravityAcp.spawn(ticket, command.args, canonicalize(cwd), this.env, {
+        timeout,
+        deadline,
+      });
+    } finally {
+      if (traceList)
+        traceAntigravityAdmission(
+          {
+            stage: "list-spawn",
+            result: client?.childPid === undefined ? "failed" : "ready",
+          },
+          spawnStarted,
+        );
+    }
     this.#clients.add(client);
+    const started = performance.now();
+    let result: "ready" | "failed" = "failed";
     try {
       const request = await client.initialize();
       const initialized = await this.#wait(
@@ -410,10 +447,13 @@ export class AntigravitySessions {
         acpObject(acpObject(initialized).agentInfo).name !== "Antigravity ACP Server"
       )
         throw new Error("Unverified Antigravity CLI ACP server identity");
+      result = "ready";
       return client;
     } catch (error) {
       this.#release(client);
       throw error;
+    } finally {
+      if (traceList) traceAntigravityAdmission({ stage: "list-initialize", result }, started);
     }
   }
   #release(client: AntigravityAcp): void {

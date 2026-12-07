@@ -35,11 +35,7 @@ import { replayClaudeAttachments } from "../claude-attachment-receipts";
 import { workspaceFileScope } from "../workspace-file-scope";
 import { isCodexMode } from "../session-capability-projection";
 import { resolvePendingInteractionDecision } from "../pending-interactions";
-import {
-  correlatedControlOutcome,
-  isProjectAgentAssignmentControl,
-  liveMessageLimitBytes,
-} from "../conversation-transport";
+import { isProjectAgentAssignmentControl, liveMessageLimitBytes } from "../conversation-transport";
 import { correlatedHandledElsewhere, interactionTarget } from "../interaction-decision-evidence";
 import { snapshotField } from "../catalog-stream";
 import {
@@ -764,20 +760,8 @@ export async function handleControlPost(
       const result = await (claude && svc.options.receiptRequest
         ? dispatchClaude(invoke, svc.options.receiptRequest, params)
         : invoke(params));
-      if (
-        target &&
-        !prior?.found &&
-        snapshot.runtimeBootId &&
-        snapshot.executionMode &&
-        correlatedControlOutcome(result, requestId, sessionId, snapshot.runtimeBootId) ===
-          "accepted"
-      )
-        svc.interactionDecisions.accept(
-          target,
-          snapshot.runtimeBootId,
-          snapshot.executionMode,
-          requestId,
-        );
+      if (!prior?.found)
+        svc.interactionDecisions.recordAccepted(target, snapshot, requestId, result);
       return result;
     };
     const stamp = svc.grantStamp(hash);

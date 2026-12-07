@@ -92,7 +92,21 @@ export class InteractionDecisionEvidence {
     return evidence;
   }
 
-  accept(target: Target, runtimeBootId: string, executionMode: string, requestId: string) {
+  recordAccepted(
+    target: Target | undefined,
+    observed: { runtimeBootId?: unknown; executionMode?: unknown },
+    requestId: string,
+    ack: unknown,
+  ) {
+    const { runtimeBootId, executionMode } = observed;
+    if (
+      !target ||
+      typeof runtimeBootId !== "string" ||
+      typeof executionMode !== "string" ||
+      !executionMode ||
+      correlatedControlOutcome(ack, requestId, target.sessionId, runtimeBootId) !== "accepted"
+    )
+      return;
     remember(
       this.#rememberSession(target.sessionId).accepted,
       JSON.stringify([executionMode, waitKey(target, runtimeBootId)]),

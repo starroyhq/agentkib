@@ -837,7 +837,6 @@ export class DshBridge {
   #activityChildren = new Map<string, { scope: string; ids: Map<string, string> }>();
   #childReads = new Map<string, { runtime: Runtime; promise: Promise<ChildListing | undefined> }>();
   readonly #subagentSalt = randomBytes(32);
-  #answered = new Map<string, { by: "native" | "agentkib" | "cancelled"; at: number }>();
   /** Pages by `<session>\n<cursor>`, oldest first. */
   #pages = new Map<string, { page: ConversationEventPage; chars: number }>();
   #pageChars = 0;
@@ -1985,7 +1984,6 @@ export class DshBridge {
       );
       for (const [id, item] of runtime.interactions)
         if (!next.has(id)) {
-          if (!this.#answered.has(id)) this.#answered.set(id, { by: "native", at: Date.now() });
           changed.add(item.sessionId);
           revised.add(item.sessionId);
         }
@@ -1995,8 +1993,6 @@ export class DshBridge {
           revised.add(item.sessionId);
         }
       runtime.interactions = next;
-      for (const [id, entry] of this.#answered)
-        if (Date.now() - entry.at > 10 * 60_000) this.#answered.delete(id);
     }
     // The turn end may be recorded after the state turned idle, and a session first seen idle
     // may have ended on the quota earlier; both are read once, never while a turn runs.
@@ -4582,16 +4578,12 @@ export class DshBridge {
         receipt.finish(outcome);
       } else if (result.ok) {
         if (command.type === "answer" && answerRefused) {
-          if (answer?.found === false)
-            this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
           const reason =
             value.operation === "approve" ? "approval-unavailable" : "question-unavailable";
           outcome = this.#result(id, requestId, "not-dispatched", reason);
         } else if (partial) {
           outcome = this.#result(id, requestId, "accepted", "dsh-settings-partial");
         } else {
-          if (command.type === "answer")
-            this.#answered.set(command.interactionId, { by: "agentkib", at: Date.now() });
           outcome = this.#result(id, requestId, "accepted");
           if (forked)
             outcome = { ...outcome, sessionId: this.options.sessionId(forked), completed: true };
@@ -4605,10 +4597,8 @@ export class DshBridge {
         this.#unknownSince.set(requestId, Date.now());
       } else {
         let reason = dshRefusal(result.error);
-        if (command.type === "answer" && result.error === "interaction-answered-elsewhere") {
-          this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
+        if (command.type === "answer" && result.error === "interaction-answered-elsewhere")
           reason = REMOTE_ERROR_CODES.interactionHandledElsewhere;
-        }
         outcome = this.#result(id, requestId, "not-dispatched", reason);
         receipt.finish(outcome);
       }

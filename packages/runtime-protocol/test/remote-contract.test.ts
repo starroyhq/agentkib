@@ -1310,6 +1310,34 @@ test("every error has a shared response example for its HTTP and IPC representat
   }
 });
 
+test("an interaction known to be handled elsewhere stays an expired, unreplayed write", () => {
+  assert.deepEqual(REMOTE_ERROR_CONTRACT.interactionHandledElsewhere, {
+    code: "interaction-handled-elsewhere",
+    retry: "after-refresh",
+    http: { status: 409, reasonFor: "interaction_expired" },
+    ipc: { kind: "none" },
+  });
+
+  const { scenarios } = JSON.parse(
+    readFileSync(new URL("./fixtures/interaction-refusals.json", import.meta.url), "utf8"),
+  );
+  const handledElsewhere = scenarios.find(
+    (scenario: { id: string }) => scenario.id === "expired-handled-elsewhere",
+  );
+  assert.deepEqual(handledElsewhere?.response, {
+    httpStatus: REMOTE_ERROR_CONTRACT.interactionHandledElsewhere.http.status,
+    error: REMOTE_ERROR_CODES.interactionExpired,
+    reason: REMOTE_ERROR_CODES.interactionHandledElsewhere,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+  });
+  assert.deepEqual(handledElsewhere?.expected, {
+    cardState: "handled-elsewhere",
+    automaticRetries: 0,
+    retryable: false,
+    reconcileOnly: false,
+  });
+});
+
 test("shared retry examples exercise every policy without changing response bodies", () => {
   const examples = Object.entries(fixture.errorRetryExamples) as [
     keyof typeof REMOTE_ERROR_CONTRACT,

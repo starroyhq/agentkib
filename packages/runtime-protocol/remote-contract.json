@@ -6186,6 +6186,17 @@
         "kind": "none"
       }
     },
+    "interactionHandledElsewhere": {
+      "code": "interaction-handled-elsewhere",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "interaction_expired"
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
     "interactionNoLongerPending": {
       "code": "interaction-no-longer-pending",
       "retry": "after-refresh",

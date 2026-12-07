@@ -4208,12 +4208,7 @@ export class DshBridge {
           const approval = this.#interactions(nativeId).find(
             (item) => item.kind === "approval" && item.id === value.approvalId,
           );
-          if (!approval)
-            throw new Error(
-              this.#answered.has(String(value.approvalId))
-                ? "interaction-answered-elsewhere"
-                : "approval-unavailable",
-            );
+          if (!approval) throw new Error("approval-unavailable");
           const decision = value.nativeDecision ?? value.decision;
           if (decision !== "accept" && decision !== "decline") throw new Error("invalid-decision");
           command = {
@@ -4228,12 +4223,7 @@ export class DshBridge {
           const question = this.#interactions(nativeId).find(
             (item) => item.kind === "question" && item.id === value.questionId,
           ) as Extract<DshBridgeInteraction, { kind: "question" }> | undefined;
-          if (!question)
-            throw new Error(
-              this.#answered.has(String(value.questionId))
-                ? "interaction-answered-elsewhere"
-                : "question-unavailable",
-            );
+          if (!question) throw new Error("question-unavailable");
           const answers = z
             .record(z.string(), z.array(z.string().max(16_000)).max(32))
             .parse(value.answers);
@@ -4554,6 +4544,15 @@ export class DshBridge {
       }
       if (!result.ok && command.type === "goal-control")
         result = { ...result, error: goalRefusal(result.error) };
+      const answer = result.value as { found?: boolean; settled?: boolean } | null;
+      const answerRefused = answer?.found === false || answer?.settled === false;
+      if (
+        command.type === "answer" &&
+        result.ok &&
+        !answerRefused &&
+        (answer?.found !== true || answer.settled !== true)
+      )
+        result = { ok: false, error: "unknown" };
       if (command.type === "cancel-turn") {
         const receipt = result.ok
           ? (result.value as { sessionId?: unknown; turn?: unknown; accepted?: unknown } | null)
@@ -4582,10 +4581,12 @@ export class DshBridge {
         outcome = this.#result(id, requestId, "not-dispatched", refused);
         receipt.finish(outcome);
       } else if (result.ok) {
-        const found = (result.value as { found?: boolean } | null)?.found;
-        if (command.type === "answer" && found === false) {
-          this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
-          outcome = this.#result(id, requestId, "not-dispatched", "interaction-answered-elsewhere");
+        if (command.type === "answer" && answerRefused) {
+          if (answer?.found === false)
+            this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
+          const reason =
+            value.operation === "approve" ? "approval-unavailable" : "question-unavailable";
+          outcome = this.#result(id, requestId, "not-dispatched", reason);
         } else if (partial) {
           outcome = this.#result(id, requestId, "accepted", "dsh-settings-partial");
         } else {
@@ -4603,7 +4604,12 @@ export class DshBridge {
         this.#unknownSessions.add(nativeId);
         this.#unknownSince.set(requestId, Date.now());
       } else {
-        outcome = this.#result(id, requestId, "not-dispatched", dshRefusal(result.error));
+        let reason = dshRefusal(result.error);
+        if (command.type === "answer" && result.error === "interaction-answered-elsewhere") {
+          this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
+          reason = REMOTE_ERROR_CODES.interactionHandledElsewhere;
+        }
+        outcome = this.#result(id, requestId, "not-dispatched", reason);
         receipt.finish(outcome);
       }
       this.#touch(nativeId);

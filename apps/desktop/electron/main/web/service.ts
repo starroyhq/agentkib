@@ -1,5 +1,6 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
+import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -258,6 +259,8 @@ export class WebAccessService {
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
   /** @internal */
+  interactionDecisions = new InteractionDecisionEvidence();
+  /** @internal */
   requests = new Set<string>();
   /** @internal */
   controlEvents = new EventEmitter().setMaxListeners(64);
@@ -360,6 +363,7 @@ export class WebAccessService {
     if (options.sharedControl) {
       this.active = options.sharedControl.active;
       this.receiptObservation = options.sharedControl.receiptObservation;
+      this.interactionDecisions = options.sharedControl.interactionDecisions;
       this.requests = options.sharedControl.requests;
       this.controlEvents = options.sharedControl.events;
     }

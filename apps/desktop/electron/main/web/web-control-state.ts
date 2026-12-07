@@ -1,6 +1,7 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { EventEmitter } from "node:events";
 import { ControlReceiptObservation } from "./control-receipt-observation";
+import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
 import type { ClaudeHostScheduler } from "./claude-scheduler";
 
 /**
@@ -31,6 +32,7 @@ export function createWebControlState() {
     admissionHolder: undefined as LocalRuntimeTraceLockHolder | undefined,
     active: new Map<string, LocalRuntimeTraceLockHolder>(),
     receiptObservation: new ControlReceiptObservation(),
+    interactionDecisions: new InteractionDecisionEvidence(),
     requests: new Set<string>(),
     events: new EventEmitter().setMaxListeners(64),
     claudeScheduler: undefined as ClaudeHostScheduler | undefined,

@@ -1,7 +1,14 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { readManagedRecord, saveManagedRecord } from "../../managed-ledger";
 import type { CodexAppServerSession } from "./codex-app-server";
+import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
 import { codexCredentialVersion } from "./codex-send-auth";
+
+export class CodexRunnerAccountChanged extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.sessionRetiring);
+  }
+}
 
 export class CodexRunnerCredentials {
   readonly #version: string | undefined;
@@ -16,25 +23,25 @@ export class CodexRunnerCredentials {
   }
 
   assertCurrent(): void {
-    if (this.changed()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+    if (this.changed()) throw new CodexRunnerAccountChanged();
   }
 
   retireWhenIdle(
-    session: Pick<CodexAppServerSession, "request">,
-    queuedThread: string | null,
+    session: Pick<CodexAppServerSession, "request" | "userAgent">,
+    threadId: string | null,
+    queueVerified: boolean | null,
     canRetire: () => boolean,
     retire: () => Promise<void>,
   ): Promise<void> | undefined {
     if (!this.changed() || !canRetire()) return;
     return (this.#retirement ??= (async () => {
-      if (queuedThread) {
+      // Compatibility: Codex 0.147.0 has no native queue.
+      const predatesQueue =
+        !queueVerified && codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION;
+      if (!predatesQueue) {
+        if (!threadId) return;
         const page = await session
-          .request(
-            "thread/queue/list",
-            { threadId: queuedThread, cursor: null, limit: 1 },
-            undefined,
-            2_500,
-          )
+          .request("thread/queue/list", { threadId, cursor: null, limit: 1 }, undefined, 2_500)
           .catch(() => null);
         if (
           !page ||

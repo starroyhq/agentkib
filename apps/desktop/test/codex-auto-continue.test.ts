@@ -3666,6 +3666,91 @@ describe("Codex Plan mode", () => {
     },
   );
 
+  it.each(["agentkib/0.167.0", null])(
+    "checks the old queue again before retiring a runner with an unreadable startup queue (%s)",
+    async (release) => {
+      const f = fixture();
+      f.setServerUserAgent(release);
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "synthetic first login");
+      let queueReads = 0;
+      let queued = true;
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        ++queueReads;
+        if (queueReads === 1) return new Error("temporary queue list failure");
+        return { data: queued ? [{ id: "original-user-item" }] : [], nextCursor: null };
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const original = f.servers.at(-1)!;
+      original.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+
+      writeFileSync(auth, "synthetic replacement login");
+      expect(await settingsState(f)).toMatchObject({
+        available: false,
+        reason: "session-retiring",
+      });
+      expect(original.connected).toBe(true);
+      expect(queueReads).toBeGreaterThan(1);
+
+      queued = false;
+      expect(await settingsState(f)).toMatchObject({ available: true });
+      expect(original.closed).toBe(true);
+    },
+  );
+
+  it("retires a verified 0.147.0 runner without a native queue", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.147.0");
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic first login");
+    let queueReads = 0;
+    f.intercept((method) => {
+      if (method !== "thread/queue/list") return;
+      ++queueReads;
+      return new Error("unsupported queue method");
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const original = f.servers.at(-1)!;
+    original.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+
+    writeFileSync(auth, "synthetic replacement login");
+    expect(await settingsState(f)).toMatchObject({ available: true });
+    expect(original.closed).toBe(true);
+    expect(queueReads).toBe(1);
+  });
+
+  it.each(["before enqueue", "before native write"] as const)(
+    "rejects the first native queue add when credentials change %s",
+    async (when) => {
+      const f = fixture();
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "synthetic first login");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const original = f.servers.at(-1)!;
+      const state = await f.live();
+      const replaceLogin = () => writeFileSync(auth, "synthetic replacement login");
+      if (when === "before enqueue") replaceLogin();
+      else
+        f.beforeNativeDispatch(async (method) => {
+          if (method === "thread/queue/add") replaceLogin();
+        });
+      const requestId = randomUUID();
+      expect(await f.sendWithState(state, { operation: "queue-add", requestId })).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: "account_unavailable",
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+      });
+      expect(f.methods).not.toContain("thread/queue/add");
+      expect(original.connected).toBe(true);
+    },
+  );
+
   it("refuses a settings write if the login changes while the resident model list is in flight", async () => {
     const f = fixture();
     const auth = path.join(f.home, "auth.json");
@@ -8642,7 +8727,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect(await enqueue()).toMatchObject({ accepted: true });
       replacement = true;
       writeFileSync(auth, "synthetic replacement login");
-      const refused = scenario === "replacement account";
+      const refused = scenario !== "same account";
       expect(await enqueue()).toMatchObject(
         refused
           ? { accepted: false, controlOutcome: "not-dispatched", error: "account_unavailable" }

@@ -4677,14 +4677,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       await runner.bridge.flush();
       const dispatchRunner = runner;
-      const changedAccount =
+      const assertQueueAccount =
         method === "thread/queue/add"
           ? await this.#usageLimits.prepareQueueAdmission(request.sessionId, runner.session)
           : undefined;
       // Read the live state synchronously at the write boundary; an awaited snapshot can
       // become stale before its caller resumes. Rejected writes must remain undispatched.
-      const assertDispatchable = () => {
-        if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
+      const assertSameTarget = () => {
         this.host.assertOpen();
         const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
           (item) => item.id === request.sessionId,
@@ -4759,11 +4758,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         )
           throw new Error("stale-or-disabled-control");
       };
+      const assertDispatchable = () => {
+        if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
+        assertSameTarget();
+      };
       const beforeDispatch = () => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
-        if (method === "thread/queue/add")
-          this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
+        assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         report?.beforeDispatch();
@@ -4819,6 +4821,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   params,
                   beforeDispatch,
                   assertDispatchable,
+                  assertSameTarget,
                   verify,
                 )
               : await runner.session.request(
@@ -7128,7 +7131,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #retireAccountRunner(id: string, runner = this.#managedRunners.get(id)) {
     return runner?.credentials.retireWhenIdle(
       runner.session,
-      runner.queueVerified ? runner.state.nativeId : null,
+      runner.state.nativeId,
+      runner.queueVerified,
       () => {
         if (
           this.#managedRunners.get(id) !== runner ||

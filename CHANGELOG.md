@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.37.10
+
+### English
+
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives. If an existing Codex Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating to resume delivery and deliver any waiting reports once.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-03710) for rollback behavior and known limits.
+
+### 简体中文
+
+- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。若某个 Codex 项目 Agent 在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收，此前待投的汇报会随后补送一次。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-03710)。
+
+### 繁體中文
+
+- 由 AgentKib 託管的 Codex 專案 Agent 在閒置回收背景程序後，仍可繼續接收 Worker 回報並自動接續原對話。若 Codex 專案 Agent 在 v0.36.3–v0.37.9 期間已停止接收回報，升級後向該對話傳送一則訊息即可恢復接收，先前等待投遞的回報之後會補送一次。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-03710)。
+
+### 日本語
+
+- AgentKib が管理する Codex プロジェクト Agent は、アイドル時にバックグラウンドプロセスが終了した後も Worker からの報告を受け取れます。報告が届くと元の会話を自動で再開します。v0.36.3–v0.37.9 で既存の Codex プロジェクト Agent が報告を受け取れなくなった場合は、更新後にその会話でメッセージを 1 件送信すると受信が再開し、保留中の報告が一度だけ届きます。
+
+ダウングレード時の動作と既知の制限は[アップグレードガイド](docs/UPGRADING.md#updating-to-03710)を参照してください。
+
 ## 0.37.9
 
 ### English

@@ -1,3 +1,4 @@
+import { PROJECT_AGENT_HOST_PLATFORM } from "@agentkib/backend/project-agent-platform";
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import {
   projectCatalogSourceIssues,
@@ -61,6 +62,7 @@ export function scopeCatalogPatch(
   workspaceIds: readonly string[],
   trustedLocal: boolean,
   version: 1 | 2 = 1,
+  platform = PROJECT_AGENT_HOST_PLATFORM,
 ): ConversationCatalogPatch | undefined {
   const allowed = new Set(workspaceIds);
   const updates = patch.updates
@@ -68,7 +70,9 @@ export function scopeCatalogPatch(
       (update) => allowed.has(update.workspaceId) && (trustedLocal || update.auxiliary === false),
     )
     .map((update) =>
-      !trustedLocal && update.row ? { ...update, row: projectRemoteRow(update.row) } : update,
+      !trustedLocal && update.row
+        ? { ...update, row: projectRemoteRow(update.row, platform) }
+        : update,
     );
   const scoped = { updates };
   // Legacy catalog patch v1 cannot represent all directory changes.
@@ -143,10 +147,10 @@ export function projectCatalogReadScope(
   return projection;
 }
 
-function projectRemoteRow<T>(session: T): T {
+function projectRemoteRow<T>(session: T, platform: NodeJS.Platform): T {
   const agent = snapshotField(session, "agent");
   if (typeof agent !== "string") return session;
-  const registration = sessionProjectAgentPlatformSupported(agent, process.platform)
+  const registration = sessionProjectAgentPlatformSupported(agent, platform)
     ? sessionProviderDeclaration(agent)?.projectAgent
     : undefined;
   const { orchestrationDeleteProtected: _deleteProtected, ...row } = session as Record<
@@ -160,20 +164,27 @@ function projectRemoteRow<T>(session: T): T {
 }
 
 /** Remote clients share Provider declarations and never receive auxiliary sessions. */
-export function projectRemoteCatalog(catalog: unknown): unknown {
+export function projectRemoteCatalog(
+  catalog: unknown,
+  platform = PROJECT_AGENT_HOST_PLATFORM,
+): unknown {
   const sessions = snapshotField(catalog, "sessions");
   if (!Array.isArray(sessions)) return catalog;
   return {
     ...(catalog as Record<string, unknown>),
     sessions: sessions
       .filter((session) => snapshotField(session, "origin") !== "auxiliary")
-      .map(projectRemoteRow),
+      .map((session) => projectRemoteRow(session, platform)),
   };
 }
 
 /** The backend's completeness flag spans all workspaces; clients see their own projection. */
-export function projectCatalogForClient(result: unknown, remote: boolean): unknown {
-  const value = remote ? projectRemoteCatalog(result) : result;
+export function projectCatalogForClient(
+  result: unknown,
+  remote: boolean,
+  platform = PROJECT_AGENT_HOST_PLATFORM,
+): unknown {
+  const value = remote ? projectRemoteCatalog(result, platform) : result;
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const catalog = { ...value } as Record<string, unknown>;
   delete catalog.taskSummarySourceCoverage;

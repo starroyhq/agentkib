@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
-import * as runtimeProtocol from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
@@ -22,7 +21,6 @@ import {
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
-import { withHostPlatform } from "../../electron/main/host-platform-fixture";
 import { startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
@@ -33,21 +31,21 @@ it.each([
   ["darwin", true],
   ["linux", false],
   ["win32", false],
-] as const)("projects host capabilities on %s", (platform, supported) =>
-  withHostPlatform(platform, () => {
-    const raw = { sessionId: nativeId, status: "idle", features: { send: allowed } };
-    const capabilities = sessionResultProjectors.capabilities;
-    expect(capabilities("antigravity", raw)).toMatchObject({
-      provider: { projectAgent: { lead: supported, worker: supported } },
-      features: raw.features,
-    });
-    expect(capabilities("codex", raw).provider?.projectAgent).toEqual({
-      lead: true,
-      worker: true,
-      workerServiceTiers: true,
-    });
-  }),
-);
+] as const)("projects host capabilities on %s", (platform, supported) => {
+  const raw = { sessionId: nativeId, status: "idle", features: { send: allowed } };
+  const capabilities = sessionResultProjectors.capabilities;
+  const antigravity = capabilities("antigravity", raw, platform);
+  expect(antigravity.provider).not.toHaveProperty("projectAgentPlatforms");
+  expect(antigravity).toMatchObject({
+    provider: { projectAgent: { lead: supported, worker: supported } },
+    features: raw.features,
+  });
+  expect(capabilities("codex", raw, platform).provider?.projectAgent).toEqual({
+    lead: true,
+    worker: true,
+    workerServiceTiers: true,
+  });
+});
 
 type Frame = {
   jsonrpc: "2.0";
@@ -138,6 +136,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   let nativeSessions: NativeSession[];
   let sessionId: string;
   let localSessionId: string;
+  const projectAgentPlatform = "darwin";
 
   const openBackend = (reuseData = false, enableAcp = true) => {
     const home = join(root, "home");
@@ -154,14 +153,11 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       },
       indexSessions: true,
       reuseData,
+      projectAgentPlatform,
     });
   };
 
   beforeEach(async () => {
-    const supportsPlatform = runtimeProtocol.sessionProjectAgentPlatformSupported;
-    vi.spyOn(runtimeProtocol, "sessionProjectAgentPlatformSupported").mockImplementation((agent) =>
-      supportsPlatform(agent, "darwin"),
-    );
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
       cli: "fixture",
@@ -213,7 +209,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     } finally {
       store.close();
     }
-    host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
+    host = await startHost({
+      root,
+      workspace,
+      rpc: backend.rpc,
+      enableClaudeScheduler: true,
+      projectAgentPlatform,
+    });
   });
 
   afterEach(async () => {
@@ -833,10 +835,15 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
     const initial = (await request("live")) as SessionProviderResponse<"live">;
     expect(acp.frames).toEqual([]);
-    const caps = await Promise.all([request("capabilities"), request("capabilities")]);
+    const caps = (await Promise.all([
+      request("capabilities"),
+      request("capabilities"),
+    ])) as SessionProviderResponse<"capabilities">[];
     for (const result of caps) {
+      expect(result.result.provider).not.toHaveProperty("projectAgentPlatforms");
       expect(result).toMatchObject({
         result: {
+          provider: { projectAgent: { lead: true, worker: true } },
           features: {
             attachments: {
               available: true,

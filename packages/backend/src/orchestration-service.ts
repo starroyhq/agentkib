@@ -1,3 +1,4 @@
+import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import type { LaneHost } from "./orchestration/lane-host";
@@ -438,7 +439,7 @@ export class OrchestrationService {
     if (
       !sessionProjectAgentPlatformSupported(
         agent,
-        this.lanes.projectAgentPlatform ?? process.platform,
+        this.lanes.projectAgentPlatform ?? PROJECT_AGENT_HOST_PLATFORM,
       )
     )
       return REMOTE_ERROR_CODES.platformUnsupported;

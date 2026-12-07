@@ -374,6 +374,7 @@ export class TypeScriptBackend {
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
     readonly claudeLogin?: ClaudeLoginCoordinator,
+    readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
   launchClaudeLogin(scope?: string) {
@@ -732,14 +733,15 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
-        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        const environment = { ...process.env, ...this.environment };
+        this.#providerPolicy = new ProviderPolicy(dataDir, environment, this.projectAgentPlatform);
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
-          ...process.env,
-          ...this.environment,
-        }));
+        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(
+          dataDir,
+          environment,
+        ));
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -769,10 +771,7 @@ export class TypeScriptBackend {
         this.#quota.setCostAutoRefresh(
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
-        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
         this.#insightRefresh = new InsightRefreshWorker(databasePath, {
           ...process.env,
           ...this.environment,
@@ -2635,6 +2634,7 @@ export class TypeScriptBackend {
       },
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
+      projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(

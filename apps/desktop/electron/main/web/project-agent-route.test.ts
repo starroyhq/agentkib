@@ -14,7 +14,6 @@ import {
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAccessLevel } from "./service";
 import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
-import { withHostPlatform } from "../host-platform-fixture";
 
 // A Project Agent set up, read and managed from Web or a phone: what each device may do, and
 // that the backend hears it in that device's name.
@@ -158,7 +157,7 @@ describe("Project Agent from a paired device", () => {
     verifiedClaudeManaged = true,
     options?: Pick<
       ConstructorParameters<typeof WebAccessService>[0],
-      "disabledSessionProviders" | "historyRequest"
+      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform"
     >,
   ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
@@ -215,9 +214,9 @@ describe("Project Agent from a paired device", () => {
   ] as const)(
     "publishes independent project roles in the paired catalog on %s",
     async (platform, supported) => {
-      await startService(false);
+      await startService(false, { projectAgentPlatform: platform });
       const device = await phone();
-      const result = await withHostPlatform(platform, () => device.api("catalog"));
+      const result = await device.api("catalog");
       expect(result.status).toBe(200);
       expect(result.data.sessions).toEqual(
         expect.arrayContaining([

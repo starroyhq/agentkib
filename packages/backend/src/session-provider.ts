@@ -17,6 +17,7 @@ import {
   type SessionQuestionReplyFields,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import { projectSessionExecution } from "./sessions/execution";
 import type { ProviderControlValidator } from "./sessions/validate/types";
 
@@ -391,13 +392,22 @@ function projectLive(agent: LiveSessionAgent, raw: unknown): LiveResult {
   };
 }
 
-function projectCapabilities(agent: LiveSessionAgent, raw: unknown): CapabilityResult {
-  const value = parseResult(capabilities, raw);
+function projectProvider(agent: LiveSessionAgent, platform: NodeJS.Platform) {
   const declaration = sessionProviderDeclaration(agent);
-  const provider =
-    declaration?.projectAgent && !sessionProjectAgentPlatformSupported(agent, process.platform)
-      ? { ...declaration, projectAgent: { lead: false, worker: false } }
-      : declaration;
+  if (!declaration) return;
+  const { projectAgentPlatforms: _localPlatforms, ...provider } = declaration;
+  if (provider.projectAgent && !sessionProjectAgentPlatformSupported(agent, platform))
+    provider.projectAgent = { lead: false, worker: false };
+  return provider;
+}
+
+function projectCapabilities(
+  agent: LiveSessionAgent,
+  raw: unknown,
+  platform = PROJECT_AGENT_HOST_PLATFORM,
+): CapabilityResult {
+  const { provider: _reportedProvider, ...value } = parseResult(capabilities, raw);
+  const provider = projectProvider(agent, platform);
   const commandMenu = projectCommandMenu(agent, value.commands);
   return {
     ...value,

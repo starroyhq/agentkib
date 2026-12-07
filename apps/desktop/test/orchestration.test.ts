@@ -7138,6 +7138,69 @@ describe("orchestration service", () => {
     ).toMatchObject({ accepted: false, reason: "worker-agent-unsupported" });
   });
 
+  it("can release an existing Antigravity lead and remove an existing Antigravity Worker on Linux", async () => {
+    const root = directory();
+    const agyLead = "agy-lead";
+    const agyWorker = "agy-worker";
+    const { lanes } = host();
+    const agy = { agent: "antigravity", workspaceId: "w1", title: null };
+    const hostWithAntigravity: LaneHost = {
+      ...lanes,
+      session: (id) => (id === agyLead || id === agyWorker ? agy : lanes.session(id)),
+      managed: async () => true,
+      antigravityAcpEnabled: true,
+    };
+    const before = service(
+      { ...hostWithAntigravity, projectAgentPlatform: "darwin" },
+      root,
+      "before",
+      undefined,
+      () => true,
+    );
+    await before.assignWorkers({ ...OWNER, sessionId: agyLead, workers: ["codex-branch"] });
+    await before.assignWorkers({ ...OWNER, workers: [agyWorker, WORKER] });
+    const parkedReport = {
+      reportId: "parked-agy-report",
+      text: "Parked Antigravity report",
+      sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
+    };
+    before.registry.update(LEAD, (lead) => {
+      lead.providerParkedReports = [parkedReport];
+    });
+    await before.close();
+
+    const deliver = vi.fn<OrchestrationService["sendReport"]>(() => true);
+    const linux = service(
+      { ...hostWithAntigravity, projectAgentPlatform: "linux" },
+      root,
+      "linux",
+      deliver,
+      () => true,
+    );
+    expect(linux.registry.get(agyLead)?.lanes.map(({ sessionId }) => sessionId)).toEqual([
+      "codex-branch",
+    ]);
+    expect(linux.registry.get(LEAD)?.lanes.map(({ sessionId }) => sessionId)).toEqual([
+      agyWorker,
+      WORKER,
+    ]);
+    expect(await linux.overview(agyLead)).toMatchObject({ paused: true });
+    expect(await linux.assignmentOptions(agyLead, "w1", [])).toMatchObject({
+      capable: false,
+      eligibility: { availability: { available: false, reason: "platform-unsupported" } },
+    });
+
+    linux.resume(LEAD, DEVICE);
+    await linux.catchUp();
+    expect(linux.registry.get(LEAD)?.providerParkedReports).toEqual([parkedReport]);
+    expect(deliver).not.toHaveBeenCalled();
+
+    expect(await linux.release(agyLead)).toBe(true);
+    expect(linux.registry.get(agyLead)).toBeNull();
+    linux.removeWorker(LEAD, agyWorker);
+    expect(linux.registry.get(LEAD)?.lanes.map(({ sessionId }) => sessionId)).toEqual([WORKER]);
+  });
+
   it("keeps Antigravity assignments dormant and does not dispatch their saved reports after restart", async () => {
     const root = directory();
     const agyLead = "agy-lead";

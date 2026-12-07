@@ -507,7 +507,7 @@ export class ClaudeHostScheduler {
           const safeReason = parseRemoteErrorCode(reason);
           authority.trace({
             kind: "schedule-result",
-            agent: session.agent ?? "claude",
+            agent: session.agent ?? "claude-code",
             itemKind: work.kind,
             itemFingerprint: scheduleItemFingerprint(work.itemId),
             ...(requestFingerprint && { requestFingerprint }),

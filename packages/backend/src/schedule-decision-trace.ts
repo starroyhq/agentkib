@@ -1,8 +1,12 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { parseRemoteErrorCode, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  isSessionProviderAgent,
+  parseRemoteErrorCode,
+  type RemoteErrorCode,
+  type SessionProviderAgent,
+} from "@agentkib/runtime-protocol";
 import type { SessionLockEvidence, SessionLockFacts } from "./session-lock-evidence";
 
-const agents = ["claude", "codex", "devin", "antigravity", "deepseek-harness"] as const;
 const itemKinds = ["queue", "goal", "report", "continue"] as const;
 const results = ["accepted", "user-action", "transient", "unknown"] as const;
 const factNames = [
@@ -16,7 +20,7 @@ const itemKey = randomBytes(32);
 
 export type ScheduleResultTrace = {
   kind: "schedule-result";
-  agent: (typeof agents)[number];
+  agent: SessionProviderAgent;
   itemKind: (typeof itemKinds)[number];
   itemFingerprint: string;
   requestFingerprint?: string;
@@ -64,13 +68,12 @@ export function projectSessionLockEvidence(value: unknown): SessionLockEvidence 
 export function projectScheduleResultTrace(
   value: Record<string, unknown>,
 ): ScheduleResultTrace | undefined {
-  const agent = agents.find((agent) => agent === value.agent);
   const itemKind = itemKinds.find((kind) => kind === value.itemKind);
   const result = results.find((result) => result === value.result);
   const stage = lockDecisionStage(value.stage);
-  const { itemFingerprint, requestFingerprint, attempt, durationMs, paused } = value;
+  const { agent, itemFingerprint, requestFingerprint, attempt, durationMs, paused } = value;
   if (
-    !agent ||
+    !isSessionProviderAgent(agent) ||
     !itemKind ||
     !result ||
     !stage ||

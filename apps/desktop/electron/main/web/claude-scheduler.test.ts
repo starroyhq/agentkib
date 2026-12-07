@@ -22,6 +22,14 @@ function useScheduleClock() {
   vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
 }
 
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  const promise = new Promise<Value>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
   const session: ClaudeScheduledSession = {
     sessionId: "session",
@@ -822,9 +830,9 @@ describe("shared Claude host scheduler", () => {
       const authorize = vi.mocked(f.authority.authorize);
       authorize.mockResolvedValueOnce(undefined);
       authorize.mockRejectedValueOnce(new Error(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code));
-      const lookupStarted = Promise.withResolvers<void>();
-      const lookup = Promise.withResolvers<{ status: "not-dispatched" }>();
-      const settled = Promise.withResolvers<void>();
+      const lookupStarted = deferred<void>();
+      const lookup = deferred<{ status: "not-dispatched" }>();
+      const settled = deferred<void>();
       f.authority.trace = vi.fn(() => settled.resolve());
       const invoke = f.invoke.getMockImplementation()!;
       f.invoke.mockImplementation(async (input) => {
@@ -893,11 +901,11 @@ describe("shared Claude host scheduler", () => {
     const authorize = vi.mocked(f.authority.authorize);
     authorize.mockResolvedValueOnce(undefined);
     authorize.mockRejectedValueOnce(new Error(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code));
-    const lookupStarted = Promise.withResolvers<void>();
-    const lookup = Promise.withResolvers<{ status: "not-dispatched" }>();
-    const pauseStarted = Promise.withResolvers<void>();
-    const pause = Promise.withResolvers<{ accepted: true }>();
-    const settled = Promise.withResolvers<void>();
+    const lookupStarted = deferred<void>();
+    const lookup = deferred<{ status: "not-dispatched" }>();
+    const pauseStarted = deferred<void>();
+    const pause = deferred<{ accepted: true }>();
+    const settled = deferred<void>();
     f.authority.trace = vi.fn(() => settled.resolve());
     const invoke = f.invoke.getMockImplementation()!;
     f.invoke.mockImplementation(async (input) => {

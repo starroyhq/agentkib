@@ -2030,7 +2030,7 @@ export class DshBridge {
     const goalChanged = new Set(report.goalChanged ?? []);
     const settingsChanged = new Set(report.settingsChanged ?? []);
     for (const id of new Set([...changed, ...historyChanged, ...goalChanged, ...settingsChanged])) {
-      if (revised.has(id)) this.#touch(id);
+      if (revised.has(id) || settingsChanged.has(id)) this.#touch(id);
       this.#publish(id, historyChanged.has(id), queueChanged.has(id), [
         ...(goalChanged.has(id) ? ["goal"] : []),
         ...(settingsChanged.has(id) ? ["settings"] : []),

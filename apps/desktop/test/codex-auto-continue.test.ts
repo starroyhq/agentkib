@@ -3157,6 +3157,95 @@ describe("Codex Plan mode", () => {
     },
   );
 
+  it("keeps a Codex settings form usable through token-usage updates at both admission checks", async () => {
+    const f = fixture();
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    server.complete();
+    const form = await settingsState(f);
+    const updateUsage = (totalTokens: number) =>
+      server.emit("notification", {
+        method: "thread/tokenUsage/updated",
+        params: { threadId: nativeId, tokenUsage: { total: { totalTokens } } },
+      });
+    updateUsage(10);
+    const observed = await f.live();
+    expect(observed.revision).toBeGreaterThan(form.revision);
+    await expect(control(f, "send", { expectedRevision: form.revision })).rejects.toThrow(
+      "stale-or-disabled-control",
+    );
+    f.intercept((method) => {
+      if (method === "model/list") updateUsage(20);
+    });
+
+    await expect(
+      control(f, "settings", { expectedRevision: form.revision, mode: "plan" }),
+    ).resolves.toMatchObject({ accepted: true });
+    const saved = await settingsState(f);
+    expect(saved.settings).toMatchObject({ selected: { mode: "plan" } });
+    expect(saved.revision).toBeGreaterThan(observed.revision);
+    expect(await f.live()).toMatchObject({ tokenUsage: { total: { totalTokens: 20 } } });
+  });
+
+  it("rejects Codex settings when the runtime changes settings during final admission", async () => {
+    const f = fixture();
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    server.complete();
+    const form = await settingsState(f);
+    f.intercept((method) => {
+      if (method === "model/list")
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+        });
+    });
+
+    await expect(
+      control(f, "settings", { expectedRevision: form.revision, mode: "plan" }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
+      mode: null,
+      native_settings: { model: "model-b" },
+    });
+  });
+
+  it.each(["settings", "turn", "owner", "target"] as const)(
+    "rejects a Codex settings form after a substantive %s change",
+    async (change) => {
+      const f = fixture();
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      server.complete();
+      const form = await settingsState(f);
+      if (change === "settings") {
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+        });
+      } else if (change === "turn") {
+        expect(await control(f, "send")).toMatchObject({ accepted: true });
+        server.complete();
+      } else {
+        const record = readManagedRecord(f.root, f.summary.id)!;
+        if (change === "owner") saveManagedRecord(f.root, { ...record, released: true });
+        else saveManagedRecord(f.root, { ...record, native_id: forkId });
+      }
+      let rejected: unknown;
+      try {
+        rejected = await control(f, "settings", { expectedRevision: form.revision, mode: "plan" });
+      } catch (error) {
+        rejected = error;
+      }
+      if (rejected instanceof Error)
+        expect(rejected.message).toMatch(
+          /stale-or-disabled-control|native-session-unconfirmed|session-unavailable/,
+        );
+      else expect(rejected).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({ mode: null });
+    },
+  );
+
   it("rolls back an attached Plan change when storing its accepted receipt fails", async () => {
     const f = fixture();
     expect(await control(f, "send")).toMatchObject({ accepted: true });

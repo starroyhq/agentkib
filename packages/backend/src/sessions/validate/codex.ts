@@ -24,7 +24,12 @@ export const validateCodexControl: ProviderControlValidator = (request, context)
             settings.state,
             follower
               ? { requireWriteScope: true }
-              : { clearEffort: true, clearMode: true, clearServiceTier: true },
+              : {
+                  clearEffort: true,
+                  clearMode: true,
+                  clearServiceTier: true,
+                  useRevisionFloor: true,
+                },
             context.requireFullAccess,
           ),
         }

@@ -27,7 +27,7 @@ import {
   type UserQuestionRequest,
   type WebClient,
 } from "@agentkib/web-client";
-import { isValidMessage } from "@agentkib/conversation-state";
+import { isValidMessage, publishSessionInvalidation } from "@agentkib/conversation-state";
 import { sessionMessageLimit } from "@agentkib/web-client";
 import {
   isWorkspaceResumeSend,
@@ -172,10 +172,29 @@ export function sessionControlRefusalReason(
       reason === "codex-desktop-ipc-unavailable",
   );
 }
-export function isWaitingForOwnerAcknowledgement(
-  value: { status?: string; reason?: string } | null | undefined,
+type SendAcknowledgement = NonNullable<
+  Extract<ControlReceipt, { found: true; sessionId: string }>["ack"]
+>;
+
+function isHostQueuedSend(value: SendAcknowledgement | null | undefined): boolean {
+  return (
+    value?.accepted === true &&
+    value.completed === false &&
+    value.status === "queued" &&
+    value.queuedSubmission?.status === "pending" &&
+    !!value.queuedSubmission.id &&
+    !!value.queuedSubmission.clientUserMessageId
+  );
+}
+
+export function isQueuedSendAcknowledgement(
+  value: SendAcknowledgement | null | undefined,
 ): boolean {
-  return value?.status === "waiting-for-owner" || value?.reason === "codex-waiting-for-owner";
+  return (
+    isHostQueuedSend(value) ||
+    value?.status === "waiting-for-owner" ||
+    value?.reason === "codex-waiting-for-owner"
+  );
 }
 
 export function clearNoticeOnHealthyRefresh<
@@ -330,11 +349,20 @@ export function useSendPreviews(
     scope: string,
     entry: SessionControlPending,
     result: Extract<ControlReceipt, { found: true }>,
+    client?: WebClient,
   ) => {
     if (!entry.sessionId || entry.kind !== "send") return;
     if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
       drop(entry.requestId, scope, entry.sessionId);
-    else if (result.ack?.nativeMessageId !== undefined)
+    else if (result.status === "accepted" && isHostQueuedSend(result.ack)) {
+      drop(entry.requestId, scope, entry.sessionId);
+      setPendingSend((pending) =>
+        pending?.sessionId === entry.sessionId && pending?.requestId === entry.requestId
+          ? undefined
+          : pending,
+      );
+      if (client) publishSessionInvalidation(client, entry.sessionId, ["queue"]);
+    } else if (result.ack?.nativeMessageId !== undefined)
       acknowledge(scope, entry.sessionId, entry.requestId, result.ack.nativeMessageId);
   };
   const visible = entries.flatMap((entry) =>
@@ -1117,11 +1145,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           }
         }
         enteredTransport = true;
-        return client.request<{
-          status?: string;
-          reason?: string;
-          nativeMessageId?: string | null;
-        }>(kind, {
+        return client.request<SendAcknowledgement>(kind, {
           sessionId: id,
           requestId,
           bootId: access.bootId,
@@ -1129,6 +1153,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           ...(kind === "send"
             ? {
                 ...sendFields,
+                // Compatibility: Omit queue opt-in unless the host advertises it.
+                ...(access.sendQueueVersion === 1 && { allowQueue: true }),
                 ...(workspaceResumeTickets && { workspaceResumeTickets }),
               }
             : kind === "stop"
@@ -1277,7 +1303,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
         if (durableScope.current === scope) durablePending.current = readPending(scope);
       }
       const acceptedPreview = previewForRequest(false);
-      if (kind === "send" && result?.nativeMessageId === null) {
+      const hostQueued = kind === "send" && isHostQueuedSend(result);
+      if (hostQueued) publishSessionInvalidation(client, id, ["queue"]);
+      if (kind === "send" && (hostQueued || result?.nativeMessageId === null)) {
         if (scope) sendPreviews.acknowledge(scope, id, requestId, null);
         if (g === generation.current) setPendingSend(undefined);
       } else if (scope && acceptedPreview && canRetainPreview) {
@@ -1301,7 +1329,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       // An accepted queue entry owns no native turn yet. The current owner may run its own turns.
       receipt.current =
-        kind === "send" && isWaitingForOwnerAcknowledgement(result)
+        kind === "send" && isQueuedSendAcknowledgement(result)
           ? undefined
           : {
               sessionId: id,

@@ -147,6 +147,19 @@ export function firstClaudeChildMessage(rows: Row[]): { title: string; startedAt
 }
 
 /** Runner-local task view. Only the display description and bounded command title are saved. */
+export function rememberClaudeTaskTitle(
+  block: Row,
+  commands: Map<string, string>,
+  tasks: ReadonlyMap<string, ClaudeBackgroundTask>,
+): void {
+  if (block.name !== "Bash" && block.name !== "Monitor") return;
+  const title = backgroundCommandTitle(block.input?.command);
+  if (!title) return;
+  commands.set(block.id, title);
+  for (const task of tasks.values())
+    if (task.kind === "command" && task.toolUseId === block.id) task.commandTitle = title;
+}
+
 export function trackedClaudeTask(
   id: string,
   kind: ClaudeBackgroundTask["kind"],

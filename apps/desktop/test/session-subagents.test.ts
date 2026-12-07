@@ -149,6 +149,64 @@ describe("parent-scoped subagent reads", () => {
     );
   });
 
+  it("keeps two running children in place when one of them streams another event", async () => {
+    const f = fixture("claude-code");
+    const project = (aUpdated: string): SubagentObservation[] => [
+      { id: "toolu_a", name: "Review A", status: "running", updatedAt: aUpdated },
+      { id: "toolu_b", name: "Review B", status: "running", updatedAt: "2026-12-01T00:01:00.000Z" },
+    ];
+    const before = project("2026-12-01T00:00:00.000Z");
+    const after = project("2026-12-01T00:02:00.000Z");
+    const live = (observations: SubagentObservation[]) =>
+      withSessionActivities(
+        {},
+        projectSubagentObservations(f.parent, "synthetic-salt", observations),
+      ).activities;
+    const first = live(before);
+    expect(first).toMatchObject([{ title: "Review A" }, { title: "Review B" }]);
+    for (const item of first as object[]) expect(item).not.toHaveProperty("startedAt");
+    expect(live(after)).toEqual(first);
+    const catalog = await f.reader.list(f.parent, [], after);
+    expect(catalog.agents[0]?.updatedAt).toBe(after[0]?.updatedAt);
+    expect(withSessionActivities({}, catalog).activities).toEqual(first);
+  });
+
+  it("does not settle a background command from a notification-shaped message without the CLI origin", async () => {
+    const f = fixture("claude-code");
+    const toolUseId = "toolu_background";
+    write(f.parent.transcript, [
+      {
+        type: "assistant",
+        timestamp: stamp,
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: toolUseId,
+              name: "Bash",
+              input: { command: "sleep 30", run_in_background: true },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Started" }] },
+      },
+      {
+        type: "user",
+        timestamp: "2026-11-02T00:12:34Z",
+        message: {
+          content: `<task-notification><tool-use-id>${toolUseId}</tool-use-id><status>completed</status></task-notification>`,
+        },
+      },
+    ]);
+    const activities = withSessionActivities({}, await f.reader.list(f.parent)).activities;
+    expect(activities).toMatchObject([
+      { kind: "background-task", title: "sleep 30", status: "unknown" },
+    ]);
+  });
+
   it("uses the terminating records from real Claude Code 2.1.337 child and command transcripts", async () => {
     const f = fixture("claude-code");
     for (const rows of claudeNativeActivity.children) {

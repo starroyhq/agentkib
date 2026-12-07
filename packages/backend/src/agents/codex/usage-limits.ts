@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
-import { join } from "node:path";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { z } from "zod";
 import {
@@ -28,6 +26,7 @@ import {
 import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
+import { codexCredentialVersion } from "./codex-send-auth";
 import type { ManagedCodexState } from "./managed-codex-state";
 import type { ManagedRecord } from "./managed-records";
 import { isLocalCodexSender } from "./owner-wait";
@@ -326,10 +325,7 @@ export class CodexUsageLimits {
 
   #credentials(): string | undefined {
     try {
-      const home = this.dependencies.home();
-      const file = statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false });
-      // Metadata is an invalidation signal. No login material is read or kept.
-      return [home, file?.dev, file?.ino, file?.mtimeNs, file?.ctimeNs, file?.size].join("\0");
+      return codexCredentialVersion(this.dependencies.home());
     } catch {
       return undefined;
     }

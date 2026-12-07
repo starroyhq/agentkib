@@ -75,7 +75,7 @@ function subagentActivities(catalog: SubagentCatalog): SessionActivity[] {
   const evidence = activityEvidence.get(catalog)?.children;
   return catalog.agents.map((child) => {
     const details = evidence?.get(child.id);
-    const startedAt = details?.startedAt ?? activityTime(child.updatedAt);
+    const startedAt = details?.startedAt;
     return {
       id: details?.id ?? child.id,
       kind: "subagent",

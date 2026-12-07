@@ -120,7 +120,7 @@ const historyProjection = JSON.parse(
 );
 const historyProjectionContract = REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT;
 
-test("history projections use independent opt-in capabilities and reserve read-only routes", () => {
+test("history projections use independent opt-in capabilities and mount read-only routes", () => {
   const { outline, summary } = historyProjectionContract;
   for (const route of [outline, summary]) {
     assert.equal(route.method, "GET");
@@ -128,7 +128,7 @@ test("history projections use independent opt-in capabilities and reserve read-o
     assert.equal(REMOTE_CAPABILITIES.access[route.capability], route.capability);
     assert.equal(historyProjection.legacyAccess[route.capability], undefined);
     assert.equal(historyProjection.capableAccess[route.capability], true);
-    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.GET, route.path), false);
+    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.GET, route.path), true);
     assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.POST, route.path), false);
   }
   assert.deepEqual(Object.keys(historyProjection.features), [
@@ -1061,6 +1061,14 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.ok(!matchesBodySchema(wire.oldClientAck, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, completed: true }, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, queuedSubmission: null }, queuedAck));
+  const { queuedSubmission, ...ackWithoutSubmission } = wire.queuedAck;
+  assert.ok(!matchesBodySchema(ackWithoutSubmission, queuedAck));
+  assert.ok(
+    !matchesBodySchema(
+      { ...wire.queuedAck, queuedSubmission: { ...queuedSubmission, status: "dispatched" } },
+      queuedAck,
+    ),
+  );
   assert.equal(wire.queuedAck.requestId, wire.optedInSend.requestId);
   assert.equal(wire.queuedAck.queuedSubmission.clientUserMessageId, wire.optedInSend.requestId);
   assert.deepEqual(wire.replayedAck, wire.queuedAck);

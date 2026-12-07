@@ -25,6 +25,8 @@ import {
 } from "../stream-termination";
 import type { ConversationTaskSummary } from "@agentkib/web-client";
 import { readUserTodos } from "./user-todos";
+import { isProjectedHistoryCursor } from "./history-projection";
+import { scopedSessionRead } from "./session-reads";
 import { projectTaskSummary } from "../task-summary";
 import { catalogDeadline, type CatalogHttpProjection } from "../catalog-read";
 import {
@@ -101,12 +103,19 @@ export async function handleStreams(
   const detailRead = liveRead || path === REMOTE_ROUTE.stream;
   const eventsLimit = Number(url.searchParams.get("limit") || 50);
   const eventsCursor = url.searchParams.get("cursor");
+  const projectedJump = eventsRead && isProjectedHistoryCursor(eventsCursor);
   const validLimit = Number.isInteger(eventsLimit) && eventsLimit >= 1 && eventsLimit <= 50;
   const pendingRead =
     sessionId &&
     (liveRead || (eventsRead && validLimit && (eventsCursor?.length ?? 0) <= 1024)) &&
-    svc.scopedSessionRead(res, hash, sessionId, true);
+    (projectedJump
+      ? scopedSessionRead(svc, res, hash, sessionId, true, false, true)
+      : svc.scopedSessionRead(res, hash, sessionId, true));
   const scopedRead = pendingRead && (await pendingRead);
+  if (projectedJump && !scopedRead && validLimit && (eventsCursor?.length ?? 0) <= 1024) {
+    svc.grant(hash);
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historySourceStale);
+  }
   const scopedDenial = (error: unknown) => {
     if (
       error instanceof HttpError &&
@@ -693,7 +702,7 @@ export async function handleStreams(
   if (historyFailure) {
     const { error } = historyFailure;
     if (error instanceof HttpError) throw error;
-    const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor);
+    const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor, projectedJump);
     throw new HttpError(failure.status, failure.code, undefined, failure.reason);
   }
   try {

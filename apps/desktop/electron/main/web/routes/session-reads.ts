@@ -16,6 +16,7 @@ import { isFinishedReceipt } from "../control-receipt-observation";
 import { HttpError } from "../http-error";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
+import { isProjectedHistoryCursor, underHistoryScope } from "./history-projection";
 import {
   canDeleteOwnerWait,
   codexPermission,
@@ -98,11 +99,11 @@ export function scopedSessionRead(
   sessionId: string,
   registeredLan = false,
   codexOnly = false,
+  requireProof = false,
 ) {
   const { scopeRuntime, scopeReplica, scopedSessionReads, sessionRequest } = svc.options;
   const runtime = scopeRuntime?.();
-  if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedHttpReads(runtime))
-    return;
+  if (!sessionRequest || !scopeRuntime || !supportsScopedHttpReads(runtime)) return;
   const authorize = () => {
     const device = svc.grant(hash);
     return {
@@ -118,7 +119,9 @@ export function scopedSessionRead(
   };
   svc.grant(hash);
   const requestedGrant = svc.grantStamp(hash);
-  return scopedSessionReads().then((enabled) => {
+  return (
+    requireProof ? Promise.resolve(true) : (scopedSessionReads?.() ?? Promise.resolve(false))
+  ).then((enabled) => {
     if (!enabled) return;
     // Only responses admitted by the old path can count toward observation.
     if (res) svc.options.scopeShadow?.cancel(res);
@@ -724,10 +727,15 @@ export function matchSessionRead(
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         return `${parent.agent}:${parent.workspace_id}`;
       };
-      const scope = await parentScope();
-      const params: Record<string, unknown> = {
+      const params = {
         operation: path === REMOTE_ROUTE.subagents ? "subagents" : "subagent-events",
         sessionId: parentId,
+      } as {
+        sessionId: string;
+        operation: string;
+        subagentId?: string;
+        cursor?: string | null;
+        limit?: number;
       };
       if (path === REMOTE_ROUTE.subagentEvents) {
         const childId = svc.field(url.searchParams.get("subagentId"));
@@ -742,7 +750,10 @@ export function matchSessionRead(
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidCursor);
         params.limit = limit;
         params.cursor = cursor;
+        if (isProjectedHistoryCursor(cursor))
+          return svc.json(res, 200, await underHistoryScope(svc, res, hash, params));
       }
+      const scope = await parentScope();
       if (svc.grant(hash).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       let result: unknown;

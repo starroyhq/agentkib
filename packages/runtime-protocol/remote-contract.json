@@ -3023,6 +3023,14 @@
           }
         }
       },
+      "historyOutline": {
+        "path": "/history/outline",
+        "methods": { "GET": { "lan": true } }
+      },
+      "historySummary": {
+        "path": "/history/summary",
+        "methods": { "GET": { "lan": true } }
+      },
       "historyStatus": {
         "path": "/history/status",
         "methods": {

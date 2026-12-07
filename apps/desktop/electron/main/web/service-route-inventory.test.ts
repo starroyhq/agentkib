@@ -55,6 +55,8 @@ const get = {
   approvalAudit: ["?limit=0", refusal(400, "invalid_approval_audit_query")],
   approvalRules: ["", refusal(404, "capability_unavailable")],
   historyStatus: ["", read(HISTORY_SEARCH_METHODS.status)],
+  historyOutline: sessionRead(refusal(404, "history-projection-unavailable")),
+  historySummary: sessionRead(refusal(404, "history-projection-unavailable")),
   attachments: sessionRead(ok({ attachments: [] })),
   codexCapabilities: sessionRead(read("capabilities")),
   codexQueue: sessionRead(ok({ sessionId, data: [] })),

@@ -3521,6 +3521,8 @@ abstract final class AgentKibRemoteContract {
     "pushActivity": "/push/activity",
     "approvalAudit": "/approval-audit",
     "approvalRules": "/approval-rules",
+    "historyOutline": "/history/outline",
+    "historySummary": "/history/summary",
     "historyStatus": "/history/status",
     "access": "/access",
     "info": "/info",
@@ -3597,6 +3599,8 @@ abstract final class AgentKibRemoteContract {
     "pushActivity": "push/activity",
     "approvalAudit": "approval-audit",
     "approvalRules": "approval-rules",
+    "historyOutline": "history/outline",
+    "historySummary": "history/summary",
     "historyStatus": "history/status",
     "access": "access",
     "info": "info",
@@ -3686,6 +3690,12 @@ abstract final class AgentKibRemoteContract {
         "lan": true,
       },
       "/approval-rules": {
+        "lan": true,
+      },
+      "/history/outline": {
+        "lan": true,
+      },
+      "/history/summary": {
         "lan": true,
       },
       "/history/status": {

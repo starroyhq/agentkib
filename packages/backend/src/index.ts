@@ -4,6 +4,7 @@ import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/w
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
+import * as historyProjection from "./session-history-projection-routing";
 import type { NativeHistoryWork } from "./native-history-work";
 import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
 import { withSessionActivities } from "./session-activities";
@@ -14,6 +15,7 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
+import type { ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
 import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
 import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
@@ -176,6 +178,7 @@ import {
   ownerReadMethods,
   readMethod,
   runtimeHandshake,
+  requestSessionNotification,
   runtimeInfo,
   runtimePreferences,
   updateRuntimeOnboarding,
@@ -372,7 +375,17 @@ export class TypeScriptBackend {
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
+    readonly claudeLogin?: ClaudeLoginCoordinator,
   ) {}
+
+  launchClaudeLogin(scope?: string) {
+    if (!this.#claudeManaged) throw new Error("backend-not-ready");
+    return this.#claudeManaged.launchLogin(scope);
+  }
+
+  async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
+    return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;
+  }
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
@@ -686,7 +699,12 @@ export class TypeScriptBackend {
 
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
     if (method === RUNTIME_METHODS.handshake)
-      return runtimeHandshake(params, this.environment, this.#scope.boot);
+      return runtimeHandshake(
+        params,
+        this.environment,
+        this.#scope.boot,
+        !!this.createNativeHistory,
+      );
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
       if (params.reason === "application-update")
@@ -983,6 +1001,7 @@ export class TypeScriptBackend {
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
+            login: this.claudeLogin,
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isProjectAgentMember: (id) => {
@@ -2593,10 +2612,8 @@ export class TypeScriptBackend {
       if (intent === "send")
         return this.#withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
       const request = { operation: "live", sessionId, experimentalEnabled: true };
-      return (await this.#withWebRead((owner) => owner.request(request))) as Record<
-        string,
-        unknown
-      >;
+      const snapshot = await this.#withWebRead((owner) => owner.request(request));
+      return snapshot as Record<string, unknown>;
     };
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
@@ -2861,7 +2878,12 @@ export class TypeScriptBackend {
           this.#orchestration?.registry,
           host?.request ?? params,
           host?.standaloneDelete === true,
-          () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+          () =>
+            historyProjection.withHistoryProjectionFeatures(
+              this.#sessions!,
+              host?.request ?? params,
+              () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+            ),
         );
       });
     const dispatch = (check?: ScopeDispatchCheck) => {
@@ -2918,6 +2940,8 @@ export class TypeScriptBackend {
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
+    const history = historyProjection.requestHistoryProjection(this.#sessions!, request);
+    if (history !== undefined) return history;
     if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
       return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
     if (isDesktopWorkspaceResumePreview({ target, request, ...options }))
@@ -2939,29 +2963,12 @@ export class TypeScriptBackend {
       if (!approvalAudit) throw new Error("invalid-approval-audit-source");
       return this.#recordExpiredApproval(input, approvalAudit);
     }
-    if (!target && params.operation === "notification-lead-report-wait") {
-      const input = parameters(
-        z.strictObject({
-          operation: z.literal("notification-lead-report-wait"),
-          sessionId: z.string().min(1).max(256),
-          workspaceIds: z.array(z.string().min(1).max(256)).optional(),
-        }),
-        params,
-      );
-      return this.#orchestration?.notificationReportWait(input.sessionId, input.workspaceIds);
-    }
-    if (!target && params.operation === "notification-worker-status") {
-      const input = parameters(
-        z.strictObject({
-          operation: z.literal("notification-worker-status"),
-          sessionIds: z.array(z.string().min(1).max(256)).min(1).max(16),
-          kind: z.enum(["completed", "failed", "approval", "question"]),
-        }),
-        params,
-      );
-      if (!this.#orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
-      return this.#orchestration.workerNotificationStatus(input.sessionIds, input.kind);
-    }
+    if (
+      !target &&
+      (params.operation === "notification-lead-report-wait" ||
+        params.operation === "notification-worker-status")
+    )
+      return requestSessionNotification(params, this.#orchestration);
     if (!target && params.operation === "user-todo")
       return requestUserTodo(this.#orchestration?.userTodos, params);
     if (target === "claude-code") return this.#requestClaudeManaged(params);

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import {
   CONVERSATION_PROTOCOL_VERSION,
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CONTRACT,
   SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
   SESSION_SCOPE_PROOF_CAPABILITY,
@@ -68,6 +69,8 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
   const lan = tier === "lan";
   const state = {
     enabled: false,
+    historyProjection: false,
+    historyProjectionSession: false,
     capability: true,
     refusalCapability: true,
     agent: "codex",
@@ -87,6 +90,12 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
   const scopeRuntime = () => ({
     boot,
     capabilities: [
+      ...(state.historyProjection
+        ? [
+            REMOTE_CAPABILITIES.access.sessionHistoryOutline,
+            REMOTE_CAPABILITIES.access.sessionSummary,
+          ]
+        : []),
       ...(state.capability ? [SESSION_SCOPE_PROOF_CAPABILITY] : []),
       ...(state.refusalCapability ? [SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY] : []),
     ],
@@ -154,7 +163,11 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
             scopeReadUnavailable: true,
           }),
       });
+    if (input.cursor === "ho1-before-host-restart")
+      throw scopeFault(REMOTE_ERROR_CONTRACT.historySourceStale.ipc);
+    if (input.cursor === "ho1-broken") throw scopeFault(REMOTE_ERROR_CONTRACT.invalidCursor.ipc);
     const page = { events: [], next_cursor: "older", warnings: [] };
+    const projection = { complete: true, historyVersion: "fixture-history", warnings: [] };
     const results: Record<string, unknown> = {
       "read-state": { readState: { status: "unread", version: "native:one" } },
       live: {
@@ -166,11 +179,23 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
       capabilities: {
         status: "idle",
         executionMode: "codex-managed",
-        features: { send: { available: true } },
+        features: {
+          send: { available: true },
+          ...(state.historyProjectionSession && {
+            historyOutline: { available: true },
+            historyChanges: { available: true },
+            historySources: { available: true },
+          }),
+        },
       },
       events: page,
       "desktop-events": state.desktopDirect ? { handled: true, page } : { handled: false },
       "session-image": { mimeType: "image/png", base64: "YWJj" },
+      "history-outline": { ...projection, items: [], nextCursor: null },
+      "history-summary": {
+        ...projection,
+        sources: { rows: [], available: true, total: 0, nextCursor: null },
+      },
     };
     if (typeof operation !== "string" || !Object.hasOwn(results, operation))
       throw new Error("Unexpected fixture read");
@@ -805,5 +830,105 @@ it.each([
     expect(await reading).toMatchObject({ status, body: JSON.stringify({ error: code }) });
     expect(host.calls).toHaveBeenCalledTimes(1);
     expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+  },
+);
+
+it.each(tiers)(
+  "negotiates history projection and requires native scope proof for %s devices",
+  async (tier) => {
+    const host = await fixture(tier);
+    const path = "/history/outline?sessionId=s";
+    const initialAccess = await host.http("/access");
+    expect(JSON.parse(initialAccess.body)).not.toHaveProperty("sessionHistoryOutline");
+    expect(await host.http(path)).toMatchObject({
+      status: 404,
+      body: '{"error":"history-projection-unavailable"}',
+    });
+    host.state.historyProjection = true;
+    expect(JSON.parse((await host.http("/access")).body)).toMatchObject({
+      sessionHistoryOutline: true,
+      sessionSummary: true,
+    });
+    host.calls.mockClear();
+    host.service.setAdmissionHolder({ operation: "send", startedAt: Date.now() });
+    try {
+      expect(await host.http(path)).toMatchObject({ status: 200 });
+    } finally {
+      host.service.setAdmissionHolder();
+    }
+    expect(host.calls.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          host: expect.objectContaining({
+            scope: { workspaces: tier === "restricted" ? [allowed] : "registered" },
+            request: { sessionId, operation: "history-outline" },
+          }),
+        }),
+      ],
+    ]);
+    expect(await host.http("/history/summary?sessionId=s&section=sources")).toMatchObject({
+      status: 200,
+      body: expect.stringContaining('"sources"'),
+    });
+    expect(await host.http("/history/summary?sessionId=s&cursor=page")).toMatchObject({
+      status: 400,
+    });
+    host.state.registered = false;
+    expect(await host.http(path)).toMatchObject(outsideScope);
+  },
+);
+
+it("discards an in-flight projection if the paired device is revoked", async () => {
+  const host = await fixture("restricted");
+  host.state.historyProjection = true;
+  const started = deferred<void>();
+  const finish = deferred<void>();
+  host.state.defer = () => {
+    started.resolve();
+    return finish.promise;
+  };
+  const pending = host.http("/history/outline?sessionId=s");
+  try {
+    await started.promise;
+    await host.revoke();
+  } finally {
+    finish.resolve();
+  }
+  const reply = await pending;
+  expect(reply.status).toBe(401);
+  expect(reply.body).not.toContain("fixture-history");
+});
+
+it("publishes per-session projection features only for a verified adapter", async () => {
+  const host = await fixture("full");
+  host.state.historyProjection = true;
+  const route = "/managed/capabilities?sessionId=s";
+  expect(JSON.parse((await host.http(route)).body).features).not.toHaveProperty("historyOutline");
+  host.state.historyProjectionSession = true;
+  expect(JSON.parse((await host.http(route)).body).features).toMatchObject({
+    historyOutline: { available: true },
+    historyChanges: { available: true },
+    historySources: { available: true },
+  });
+});
+
+it.each(["/events?sessionId=s", `/subagent/events?sessionId=s&subagentId=${"a".repeat(64)}`])(
+  "distinguishes an expired host jump from a malformed cursor on %s",
+  async (route) => {
+    const host = await fixture("restricted");
+    host.state.historyProjection = true;
+    expect(await host.http(route + "&cursor=ho1-before-host-restart")).toMatchObject({
+      status: 409,
+      body: '{"error":"history-source-stale"}',
+    });
+    expect(await host.http(route + "&cursor=ho1-broken")).toMatchObject({
+      status: 400,
+      body: '{"error":"invalid_cursor"}',
+    });
+    expect(
+      host.calls.mock.calls
+        .filter(([{ host }]) => host.request.cursor)
+        .every(([{ host }]) => !!host.scope),
+    ).toBe(true);
   },
 );

@@ -21,7 +21,10 @@ import {
   RUNTIME_METHODS,
   SESSION_HISTORY_LIMITS,
   SESSION_MESSAGE_LIMITS,
+  type HistoryOutlinePage,
+  type HistorySummaryPage,
   type SessionSubscription,
+  type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import {
   DevinSessions,
@@ -34,8 +37,14 @@ import { discoverConfiguredWorkspaces } from "../../../packages/backend/src/nati
 import { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
 import { conversationReadKey } from "../../../packages/backend/src/read-state-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { buildHistoryProjection } from "../../../packages/backend/src/session-history-projection";
+import type { ConversationEvent } from "../../../packages/backend/src/session-events";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import { startBackend } from "./session-baseline/harness";
 
 const cleanup: (() => void)[] = [];
@@ -1136,6 +1145,571 @@ describe("Devin sessions", () => {
         DEVIN_SESSIONS_DIR: path.dirname(path.dirname(file)),
       }).list(project).sessions,
     ).toHaveLength(1);
+  });
+});
+
+describe("Devin session history projection", () => {
+  const workspaceId = "fixture-workspace";
+  const secret = "local-fixture-secret";
+  const sessionId = "fixture-session";
+  const jump = { workspaceId, secret, sessionId };
+
+  it("groups adjacent report deliveries under the first anchor and ranks all their parts", () => {
+    const part = (
+      workerName: string,
+      requiresUser: boolean,
+      occurredAt: string,
+    ): WorkerReportPart => ({
+      workerName,
+      kind: "waiting-approval",
+      workerSessionId: workerName,
+      agent: "fixture",
+      requiresUser,
+      occurredAt,
+    });
+    const rows: ConversationEvent[] = [
+      [
+        part("Automatic", false, "2026-12-07T12:00:00Z"),
+        part("Later action", true, "2026-12-07T12:05:00Z"),
+      ],
+      [
+        part("First action", true, "2026-12-07T12:02:00Z"),
+        part("Tied action", true, "2026-12-07T12:02:00Z"),
+      ],
+      [],
+      [part("Separate report", true, "2026-12-07T12:06:00Z")],
+    ].map((parts, index) => ({
+      id: `event-${index}`,
+      kind: "user-message",
+      timestamp: null,
+      content: "Fixture",
+      tool_name: null,
+      tool_status: null,
+      duration_ms: null,
+      attachment_count: 0,
+      truncated: false,
+      ...(parts.length && { worker_reports: { reportId: `report-${index}`, parts } }),
+    }));
+    const snapshot = buildHistoryProjection({
+      sessionId,
+      version: "fixture-version",
+      count: rows.length,
+      partial: false,
+      read: (index) => ({ event: rows[index]!, pageCursor: `fixture-cursor-${index}` }),
+      locate: () => undefined,
+    });
+    expect(snapshot.items).toMatchObject([
+      {
+        kind: "report",
+        eventId: "event-0",
+        pageCursor: "fixture-cursor-0",
+        report: { workerName: "First action", count: 4 },
+      },
+      { kind: "user", eventId: "event-2" },
+      { kind: "report", eventId: "event-3", report: { workerName: "Separate report", count: 1 } },
+    ]);
+  });
+
+  it("opens the canonical history page after append and rejects a different active branch", () => {
+    const { project, home, file, readers, id } = fixture();
+    const request = { operation: "history-outline", sessionId } as const;
+    const initial = readers.historyProjection(
+      id,
+      project,
+      request,
+      secret,
+      workspaceId,
+    ) as HistoryOutlinePage;
+    expect(initial).toMatchObject({
+      complete: true,
+      items: [
+        {
+          eventId: "devin-m1",
+          kind: "user",
+          userPreview: "Fix the bug",
+          assistantPreview: "Done with the first part",
+        },
+        {
+          eventId: "devin-m4",
+          kind: "user",
+          userPreview: "Now refactor",
+          assistantPreview: "All done",
+        },
+      ],
+    });
+    const anchor = initial.items[0]!;
+    expect(anchor.pageCursor).toMatch(/^ho1-/u);
+
+    const db = new DatabaseSync(file);
+    try {
+      const insert = db.prepare("INSERT INTO message_nodes VALUES (NULL,?,?,?,?,?,NULL)");
+      const prompt = (node: number, parent: number, messageId: string, content: string) =>
+        insert.run(
+          id,
+          node,
+          parent,
+          JSON.stringify({
+            role: "user",
+            message_id: messageId,
+            content,
+            metadata: { is_user_input: true },
+          }),
+          1_794_400_000 + node,
+        );
+      const head = db.prepare("UPDATE sessions SET main_chain_id=? WHERE id=?");
+      prompt(13, 12, "m8", "Keep going");
+      head.run(13, id);
+
+      // Recreating this worker discards its caches but retains the current host signing key.
+      const reopened = new DevinSessions({ HOME: home });
+      const next = reopened.historyProjection(
+        id,
+        project,
+        request,
+        secret,
+        workspaceId,
+      ) as HistoryOutlinePage;
+      expect(next.historyVersion).not.toBe(initial.historyVersion);
+      expect(next.items.map(({ eventId }) => eventId)).toEqual([
+        "devin-m1",
+        "devin-m4",
+        "devin-m8",
+      ]);
+      expect(reopened.events(id, project, anchor.pageCursor, 1, undefined, jump).events).toEqual([
+        readers.events(id, project, null, 100).events[0],
+      ]);
+      // Identical displayed IDs are insufficient proof across a same-file change of branch.
+      prompt(14, 4, "m4", "Now refactor");
+      head.run(14, id);
+      expect(reopened.events(id, project, null, 100).events.map(({ id }) => id)).toContain(
+        "devin-m4",
+      );
+      expect(() => reopened.events(id, project, anchor.pageCursor, 1, undefined, jump)).toThrow(
+        "history-source-stale",
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("retires jump cursors when the host restarts with the same native store", async () => {
+    const { project, home, id } = fixture();
+    const environment = { HOME: home };
+    const store = new BackendStore(path.join(home, "projection-backend.db"));
+    const commands = new Commands();
+    const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const open = () =>
+      new SessionReaders(
+        store.sessions,
+        commands,
+        environment,
+        { profiles: () => [] },
+        undefined,
+        work,
+      );
+    const before = open();
+    const after = open();
+    try {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        workspaceId,
+        project,
+        "Fixture",
+        "healthy",
+        "2026-11-12T00:00:00Z",
+      );
+      store.sessions.sync(
+        workspaceId,
+        "devin",
+        new DevinSessions(environment).list(project).sessions,
+      );
+      const sessionId = store.sessions.id("devin", id);
+      const request = { operation: "history-outline", sessionId };
+      const first = (await before.historyProjection(request)) as HistoryOutlinePage;
+      const anchor = first.items[0]!;
+      const target = { sessionId, cursor: anchor.pageCursor, limit: 1 };
+      expect((await before.events(target)).events[0]?.id).toBe(anchor.eventId);
+      await expect(after.events(target)).rejects.toThrow("history-source-stale");
+      const invalid = `ho1-${Buffer.from("not JSON").toString("base64url")}.${"a".repeat(43)}`;
+      await expect(after.events({ ...target, cursor: invalid })).rejects.toThrow(
+        "TRANSCRIPT_CURSOR_INVALID",
+      );
+      const refreshed = (await after.historyProjection(request)) as HistoryOutlinePage;
+      const page = await after.events({ ...target, cursor: refreshed.items[0]!.pageCursor });
+      expect(page.events[0]?.id).toBe(anchor.eventId);
+    } finally {
+      before.close();
+      after.close();
+      await work.close();
+      await commands.close();
+      store.close();
+    }
+  });
+
+  it("binds the jump cursor to the session and workspace registration", () => {
+    const { project, file, readers, id } = fixture();
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare(
+        "INSERT INTO sessions SELECT ?, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, workspace_dirs, hidden, metadata FROM sessions WHERE id=?",
+      ).run("parallel", id);
+      db.prepare(
+        "INSERT INTO message_nodes SELECT NULL, ?, node_id, parent_node_id, chat_message, created_at, metadata FROM message_nodes WHERE session_id=?",
+      ).run("parallel", id);
+    } finally {
+      db.close();
+    }
+    const { items } = readers.historyProjection(
+      id,
+      project,
+      {
+        operation: "history-outline",
+        sessionId,
+      },
+      secret,
+      workspaceId,
+    ) as HistoryOutlinePage;
+    expect(readers.events("parallel", project, null, 100).events[0]?.id).toBe(items[0]?.eventId);
+    expect(() =>
+      readers.events("parallel", project, items[0]!.pageCursor, 1, undefined, jump),
+    ).toThrow("history-source-stale");
+    expect(() =>
+      readers.events(id, project, items[0]!.pageCursor, 1, undefined, {
+        ...jump,
+        workspaceId: "another-registration",
+      }),
+    ).toThrow("history-source-stale");
+  });
+
+  it("counts verified edits and resolves a nameless image from its event page", () => {
+    const { project, file, readers, id } = fixture();
+    const db = new DatabaseSync(file);
+    try {
+      const add = db.prepare("INSERT INTO message_nodes VALUES (NULL,?,?,?,?,?,NULL)");
+      const message = (node: number, type: string, fields: object) =>
+        add.run(
+          id,
+          node,
+          node - 1,
+          JSON.stringify({
+            role: type,
+            message_id: `m${node}`,
+            ...fields,
+          }),
+          1_794_400_000 + node,
+        );
+      message(13, "user", {
+        images: [{ mime_type: "image/png", base64_data: PNG }],
+        metadata: { is_user_input: true },
+      });
+      for (const [node, status] of [
+        [14, "failed"],
+        [16, "pending"],
+      ] as const) {
+        const tool = `edit-${status}`;
+        const filePath = path.join(project, `src/${status}.ts`);
+        message(node, "assistant", {
+          tool_calls: [
+            { id: tool, name: "edit", arguments: JSON.stringify({ file_path: filePath }) },
+          ],
+        });
+        message(node + 1, "tool", { tool_call_id: tool, content: "unconfirmed result" });
+        db.prepare("INSERT INTO tool_call_state VALUES (?,?,?,?,NULL)").run(
+          id,
+          tool,
+          JSON.stringify({
+            kind: "edit",
+            content: [{ type: "diff", path: filePath, oldText: "old\n", newText: "new\n" }],
+          }),
+          JSON.stringify({ status }),
+        );
+      }
+      message(18, "assistant", { tool_calls: [{ id: "delete", name: "delete" }] });
+      db.prepare("INSERT INTO tool_call_state VALUES (?,?,?,?,NULL)").run(
+        id,
+        "delete",
+        JSON.stringify({
+          kind: "delete",
+          locations: [{ path: path.join(project, "src/deleted.ts") }],
+        }),
+        JSON.stringify({ status: "completed" }),
+      );
+      db.prepare("UPDATE sessions SET main_chain_id=18 WHERE id=?").run(id);
+    } finally {
+      db.close();
+    }
+    const summary = readers.historyProjection(
+      id,
+      project,
+      {
+        operation: "history-summary",
+        sessionId,
+      },
+      secret,
+      workspaceId,
+    ) as HistorySummaryPage;
+    expect(summary.warnings).toContain("edit-result-unverified");
+    expect(summary.warnings).toContain("shell-edits-untracked");
+    expect(summary.changes).toMatchObject({
+      total: 2,
+      rows: [
+        {
+          root: "",
+          rootStatus: "outside-git",
+          branch: null,
+          files: 2,
+          added: 1,
+          removed: 1,
+          fileRows: [
+            { path: path.join("src", "a.ts"), added: 1, removed: 1, sessions: [{ sessionId }] },
+            { path: path.join("src", "deleted.ts"), added: 0, removed: 0, deleted: true },
+          ],
+        },
+      ],
+    });
+    expect(JSON.stringify(summary)).not.toContain(PNG);
+    const images = summary.sources?.rows.filter((source) => source.kind === "image");
+    expect(images).toHaveLength(2);
+    const image = images!.find(({ anchor }) => anchor.eventId === "devin-m13")!;
+    expect(image.title).toBe("");
+    expect(image).not.toHaveProperty("imageId");
+    const page = readers.events(id, project, image.anchor.pageCursor, 1, undefined, jump);
+    expect(page.events[0]?.id).toBe(image.anchor.eventId);
+    expect(readers.image(id, project, page.events[0]!.images![image.imageIndex]!.id)).toEqual({
+      mimeType: "image/png",
+      base64: PNG,
+    });
+  });
+
+  it("binds a child edit anchor to its own child history", () => {
+    const { project, file, readers, id } = fixture();
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`CREATE TABLE subagent_heads (
+        session_id TEXT NOT NULL, agent_id TEXT NOT NULL, chain_node_id INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, agent_id)
+      )`);
+      const insert = db.prepare("INSERT INTO message_nodes VALUES (NULL,?,?,?,?,?,NULL)");
+      insert.run(
+        id,
+        31,
+        null,
+        JSON.stringify({
+          role: "user",
+          message_id: "child-start",
+          content: "Make the change",
+          metadata: { is_user_input: true },
+        }),
+        1_794_400_031,
+      );
+      const filePath = path.join(project, "src", "from-child.ts");
+      insert.run(
+        id,
+        32,
+        31,
+        JSON.stringify({
+          role: "assistant",
+          message_id: "child-edit",
+          tool_calls: [
+            {
+              id: "child-tool",
+              name: "edit",
+              arguments: JSON.stringify({ file_path: filePath }),
+            },
+          ],
+        }),
+        1_794_400_032,
+      );
+      db.prepare("INSERT INTO tool_call_state VALUES (?,?,?,?,NULL)").run(
+        id,
+        "child-tool",
+        JSON.stringify({
+          kind: "edit",
+          content: [{ type: "diff", path: filePath, oldText: "old\n", newText: "new\n" }],
+        }),
+        JSON.stringify({ status: "completed" }),
+      );
+      const head = db.prepare("INSERT INTO subagent_heads VALUES (?,?,?,?)");
+      head.run(id, "first-child", 32, 1_794_400_040);
+      head.run(id, "sibling-child", 32, 1_794_400_039);
+    } finally {
+      db.close();
+    }
+    const { changes } = readers.historyProjection(
+      id,
+      project,
+      { operation: "history-summary", sessionId },
+      secret,
+      workspaceId,
+    ) as HistorySummaryPage;
+    const child = DevinSessions.subagentId(sessionId, "first-child");
+    const sibling = DevinSessions.subagentId(sessionId, "sibling-child");
+    const fileRow = changes?.rows
+      .flatMap(({ fileRows }) => fileRows)
+      .find(({ path: name }) => name === path.join("src", "from-child.ts"));
+    expect(fileRow).toMatchObject({
+      added: 1,
+      removed: 1,
+      sessions: [{ sessionId, subagentId: child }],
+      anchor: { sessionId, subagentId: child, eventId: "devin-tool-child-tool" },
+    });
+    const { eventId, pageCursor } = fileRow!.anchor!;
+    expect(
+      readers.subagentEvents(id, project, sessionId, child, pageCursor, 1, jump).events[0]?.id,
+    ).toBe(eventId);
+    expect(() =>
+      readers.subagentEvents(id, project, sessionId, sibling, pageCursor, 1, jump),
+    ).toThrow("history-source-stale");
+    expect(() => readers.events(id, project, pageCursor, 1, undefined, jump)).toThrow(
+      "history-source-stale",
+    );
+  });
+
+  it("updates an already cached outline when a Worker report gains native proof", () => {
+    const { home, project, readers, id } = fixture();
+    const request = { operation: "history-outline", sessionId } as const;
+    const outline = () =>
+      readers.historyProjection(
+        id,
+        project,
+        request,
+        secret,
+        workspaceId,
+        home,
+      ) as HistoryOutlinePage;
+    const text = "Now refactor";
+    const eventId = "devin-m4";
+    expect(outline().items.find((row) => row.eventId === eventId)).toMatchObject({
+      kind: "user",
+      userPreview: text,
+    });
+    const reportId = "fixture-report";
+    rememberWorkerReport(home, sessionId, {
+      reportId,
+      text,
+      parts: [
+        {
+          text,
+          meta: {
+            kind: "turn-ended",
+            workerSessionId: "proof-worker-session",
+            workerName: "Worker A",
+            agent: "devin",
+            occurredAt: "2026-11-12T00:00:05Z",
+            requiresUser: false,
+            outcome: "failed",
+            reply: "Private report reply",
+          },
+        },
+      ],
+    });
+    expect(
+      bindWorkerReportMessage(
+        home,
+        sessionId,
+        { type: "native-message", id: eventId },
+        [reportId],
+        text,
+      ),
+    ).toBe(true);
+    const proved = outline().items.find((item) => item.eventId === eventId);
+    expect(proved).toMatchObject({
+      kind: "report",
+      report: {
+        kind: "turn-ended",
+        workerName: "Worker A",
+        count: 1,
+        requiresUser: false,
+        outcome: "failed",
+      },
+    });
+    expect(proved).not.toHaveProperty("userPreview");
+    expect(JSON.stringify(proved)).not.toContain("Private report reply");
+    expect(JSON.stringify(proved)).not.toContain("proof-worker-session");
+  });
+
+  it("reads a projection and its existing event page through the bundled read workers", async () => {
+    const { project, file, id } = fixture();
+    const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    try {
+      const outline = (await work.projectHistory([
+        file,
+        id,
+        project,
+        { operation: "history-outline", sessionId },
+        secret,
+        workspaceId,
+      ])) as HistoryOutlinePage;
+      const first = outline.items[0]!;
+      const page = await work.read("devin-events", [
+        file,
+        id,
+        project,
+        first.pageCursor,
+        1,
+        undefined,
+        jump,
+      ]);
+      expect(page.events[0]?.id).toBe(first.eventId);
+    } finally {
+      await work.close();
+    }
+  });
+
+  it("pages a thousand turns under the public bounds and jumps to the first prompt", () => {
+    const root = temp();
+    const project = path.join(root, "work");
+    mkdirSync(project);
+    const file = path.join(root, "sessions.db");
+    const db = database(file);
+    try {
+      db.session("long", project, 2_000);
+      for (let node = 1; node <= 2_000; node++)
+        db.message("long", {
+          node,
+          parent: node === 1 ? null : node - 1,
+          role: node % 2 ? "user" : "assistant",
+          input: node % 2 === 1,
+          content: node % 2 ? `Prompt ${node}` : `Reply ${node}`,
+        });
+    } finally {
+      db.close();
+    }
+
+    const reader = new DevinSessions({}, file);
+    const request = { operation: "history-outline", sessionId } as const;
+    const load = (cursor?: string) =>
+      reader.historyProjection(
+        "long",
+        project,
+        { ...request, cursor },
+        secret,
+        workspaceId,
+      ) as HistoryOutlinePage;
+    const started = performance.now();
+    const first = load();
+    if (process.env.AGENTKIB_READ_BENCHMARK)
+      console.info({ devinOutlineTurns: 1_000, initialProjectionMs: performance.now() - started });
+    const ids: string[] = [];
+    let page = first;
+    for (let index = 0; index < 5; index++) {
+      expect(page).toMatchObject({ historyVersion: first.historyVersion, complete: true });
+      expect(page.items).toHaveLength(200);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(
+        SESSION_HISTORY_LIMITS.pageBytes,
+      );
+      ids.push(...page.items.map(({ eventId }) => eventId));
+      if (index < 4) {
+        expect(page.nextCursor).not.toBeNull();
+        page = load(page.nextCursor!);
+      }
+    }
+    expect(page.nextCursor).toBeNull();
+    expect(new Set(ids).size).toBe(1_000);
+    expect(
+      reader.events("long", project, first.items[0]!.pageCursor, 1, undefined, jump).events[0]
+        ?.content,
+    ).toBe("Prompt 1");
   });
 });
 

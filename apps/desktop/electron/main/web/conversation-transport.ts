@@ -412,8 +412,10 @@ export function isHistoryReadConversationPath(path: string): boolean {
   if (path.includes("\\")) return false;
   if (!path.startsWith("/")) path = `/${path}`;
   const url = new URL(path, "http://local");
-  if (url.origin !== "http://local" || url.search || url.hash) return false;
+  if (url.origin !== "http://local" || url.hash) return false;
   const name = relativeConversationPath(url.pathname);
+  if (name === REMOTE_ROUTE.historyOutline || name === REMOTE_ROUTE.historySummary) return true;
+  if (url.search) return false;
   return [
     REMOTE_ROUTE.historySearch,
     REMOTE_ROUTE.historyLocate,
@@ -463,6 +465,8 @@ export function isConversationPath(path: string, post: boolean) {
         REMOTE_ROUTE.approvalRules,
         REMOTE_ROUTE.readState,
         REMOTE_ROUTE.historyStatus,
+        REMOTE_ROUTE.historyOutline,
+        REMOTE_ROUTE.historySummary,
         REMOTE_ROUTE.access,
         REMOTE_ROUTE.info,
         REMOTE_ROUTE.catalog,

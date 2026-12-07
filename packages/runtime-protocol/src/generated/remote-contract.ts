@@ -3113,6 +3113,8 @@ export const REMOTE_ROUTE = {
   pushActivity: "/push/activity",
   approvalAudit: "/approval-audit",
   approvalRules: "/approval-rules",
+  historyOutline: "/history/outline",
+  historySummary: "/history/summary",
   historyStatus: "/history/status",
   access: "/access",
   info: "/info",
@@ -3189,6 +3191,8 @@ export const REMOTE_REQUEST_PATH = {
   pushActivity: "push/activity",
   approvalAudit: "approval-audit",
   approvalRules: "approval-rules",
+  historyOutline: "history/outline",
+  historySummary: "history/summary",
   historyStatus: "history/status",
   access: "access",
   info: "info",
@@ -3280,6 +3284,12 @@ export const REMOTE_ROUTE_SPECS: Readonly<
       lan: true,
     },
     "/approval-rules": {
+      lan: true,
+    },
+    "/history/outline": {
+      lan: true,
+    },
+    "/history/summary": {
       lan: true,
     },
     "/history/status": {

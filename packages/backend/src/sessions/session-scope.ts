@@ -36,6 +36,8 @@ const workspaceHostOptions: Partial<Record<NonNullable<HostSessionRequest["targe
 const sessionReads = new Set([
   "live",
   "events",
+  "history-outline",
+  "history-summary",
   "desktop-events",
   "catalog-scope",
   "capabilities",

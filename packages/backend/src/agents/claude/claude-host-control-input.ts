@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
 import { validHistoryControl } from "../../history-control-schema";
 import {
   REMOTE_ERROR_CODES,
@@ -5,10 +7,15 @@ import {
   type ClaudeCommandEntry,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { validateClaudeContent } from "./claude-managed-io";
 import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import { claudeManagedSessionIdPattern } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
-import { claudeWorkerQueueAdmission, type ClaudeSchedulePermit } from "./claude-schedule-recovery";
+import {
+  active,
+  claudeWorkerQueueAdmission,
+  type ClaudeSchedulePermit,
+} from "./claude-schedule-recovery";
 import {
   assertClaudeWorkerTaskWrite,
   registeredClaudeTaskAllowed,
@@ -138,7 +145,7 @@ export function claudeWorkerQueueBlocked(value: Record<string, unknown>, host: C
   );
 }
 
-export function claudeWorkerQueueProof(
+function claudeWorkerQueueProof(
   value: Record<string, unknown>,
   host: ClaudeHostState,
   database: DatabaseSync,
@@ -165,6 +172,38 @@ export function claudeWorkerQueueProof(
       refusal: { accepted: false, completed: false, controlOutcome: "not-dispatched", reason },
     };
   return { workerReview };
+}
+
+export function appendClaudeQueuedInput(
+  value: Record<string, unknown>,
+  host: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+  commands: readonly ClaudeCommandEntry[],
+  readInput: () => unknown,
+) {
+  const { refusal, workerReview } = claudeWorkerQueueProof(value, host, database, sessionId);
+  if (refusal) return refusal;
+  if (host.work.filter(active).length >= 100) throw new Error("queue-limit");
+  const input = readInput();
+  validateClaudeContent(input);
+  const deviceId = value.deviceId as string;
+  assertClaudeCommandAllowed(input, deviceId, commands);
+  return {
+    completed: false,
+    queuedSubmission: appendSessionQueueInput(
+      host,
+      {
+        id: randomUUID(),
+        originRequestId: value.requestId as string,
+        ...(workerReview && { workerReview }),
+        deviceId,
+        input,
+        requiresAttachments: Array.isArray(value.input),
+      },
+      "queue-storage-limit",
+    ),
+  };
 }
 
 export function claudeNativeDispatch(
@@ -204,10 +243,12 @@ export function assertClaudeScheduleDispatchPermit(
   permit: ClaudeSchedulePermit | undefined,
   id: string,
   value: Record<string, unknown>,
+  generation: string,
 ): asserts permit is ClaudeSchedulePermit {
   if (
     !permit ||
     permit.sessionId !== id ||
+    permit.generation !== generation ||
     permit.item.id !== value.itemId ||
     permit.item.requestId !== value.requestId ||
     permit.item.deviceId !== value.deviceId ||

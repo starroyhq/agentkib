@@ -8,7 +8,8 @@ export interface AntigravityHistory {
   replay(
     nativeRef: string,
     deadline: number,
-    workspace?: string,
+    workspace: string | undefined,
+    preserveCursorSource: boolean,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }>;
 }
 interface Snapshot {
@@ -126,7 +127,12 @@ export class AntigravityPaging {
         return result;
       }
     }
-    const { session, updates } = await this.history.replay(nativeRef, deadline, workspace),
+    const { session, updates } = await this.history.replay(
+        nativeRef,
+        deadline,
+        workspace,
+        position.type !== "latest",
+      ),
       parsed = parseAntigravityReplay(updates, deadline);
     check();
     const end = position.type === "latest" ? BigInt(parsed.events.length) : position.end;

@@ -312,6 +312,58 @@ describe("Worker review state", () => {
     expect(finishWorkerReview(checking, "cancelled", 4).terminalReport).toBeUndefined();
   });
 
+  const sha1 = "abcdef0123456789".repeat(3).slice(0, 40);
+  const sha256 = "fedcba9876543210".repeat(4);
+
+  it.each([
+    [sha1.slice(0, 9), sha1],
+    [sha256.slice(0, 7), sha256],
+    [sha1, sha1.toUpperCase()],
+    [sha1, sha1],
+  ])("approves a pinned Git head when the full hash matches (%s)", (expected, head) => {
+    const checking = started(open({ head: expected }));
+    const result = closeTurn(checking, verdict(checking, { result: "approve", head }));
+    expect(result).toMatchObject({
+      observation: "finished",
+      report: "suppress",
+      review: { outcome: "approved", head, conclusions: [{ head }] },
+    });
+  });
+
+  it("advances a changes verdict and pins its matching full hash for the next step", () => {
+    const checking = started(open({ head: sha1.slice(0, 7).toUpperCase() }));
+    const result = closeTurn(
+      checking,
+      verdict(checking, { result: "changes", count: 1, head: sha1 }),
+    );
+    expect(result).toMatchObject({
+      observation: "advanced",
+      review: { waitingFor: "author", head: sha1 },
+    });
+    expect(result.review.delivery.text).toContain(sha1);
+    expect(result.review.terminalReport).toBeUndefined();
+  });
+
+  it.each([
+    [sha1.slice(0, 9), "f" + sha1.slice(1)],
+    [sha1, sha1.slice(0, 9)],
+    [sha1, sha1.slice(0, -1) + "f"],
+    [sha1.slice(0, 6), sha1],
+    [sha1.slice(0, 9), sha1.slice(0, 12)],
+    [sha1, sha1 + "f".repeat(24)],
+    ["release", "release-candidate"],
+  ])("treats distinct or unconfirmed heads as changed (%s, %s)", (expected, received) => {
+    const checking = started(open({ head: expected }));
+    const result = closeTurn(checking, verdict(checking, { result: "approve", head: received }));
+    expect(result.review.outcome).toBe("head-changed");
+  });
+
+  it("honors an explicit head-changed verdict even when its hash matches the pin", () => {
+    const checking = started(open({ head: sha1.slice(0, 9) }));
+    const result = closeTurn(checking, verdict(checking, { result: "head-changed", head: sha1 }));
+    expect(result.review.outcome).toBe("head-changed");
+  });
+
   it("pins both participants to lead membership and rejects a changed workspace", () => {
     expect(() => open({ author: reviewer })).toThrow("worker-review-participant-unavailable");
     expect(() => open({ author: { ...author, workspaceId: "moved" } })).toThrow(

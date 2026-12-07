@@ -305,6 +305,7 @@ export class ElectronRefreshCoordinator {
       if (kind === "quota") {
         this.#quotaLastAttemptAt = startedAt;
         await this.#persistQuotaSchedule();
+        return await this.#refreshQuota(record, requestId, previousQuotaAttempt);
       }
 
       if (kind === "gateways") await this.#refreshGateways(record);
@@ -322,9 +323,7 @@ export class ElectronRefreshCoordinator {
         error: undefined,
         next_allowed_at: undefined,
       };
-      if (kind === "quota") await this.#persistQuotaSchedule();
       this.#emit(record.status);
-      if (kind === "quota") this.#publishLatestQuotaSnapshot();
       return {
         kind,
         disposition: "queued",
@@ -367,7 +366,10 @@ export class ElectronRefreshCoordinator {
     return result;
   }
 
-  #requestRuntimeRefresh(kind: Exclude<RefreshKind, "gateways">, force: boolean): Promise<unknown> {
+  #requestRuntimeRefresh(
+    kind: Exclude<RefreshKind, "gateways" | "quota">,
+    force: boolean,
+  ): Promise<unknown> {
     if (kind === "doctor")
       return this.#options.runtime().request(RUNTIME_METHODS.refreshDoctorSummaries, {
         ...(force ? {} : { maxAgeMs: DOCTOR_MAX_AGE_MS }),
@@ -375,10 +377,35 @@ export class ElectronRefreshCoordinator {
     const method = {
       discovery: RUNTIME_METHODS.refreshDiscovery,
       insights: RUNTIME_METHODS.refreshInsights,
-      quota: RUNTIME_METHODS.refreshQuota,
       storage: RUNTIME_METHODS.refreshStorage,
     }[kind];
     return this.#options.runtime().request(method, {});
+  }
+
+  async #refreshQuota(
+    record: JobRecord,
+    requestId: string,
+    previousAttempt: string | undefined,
+  ): Promise<RefreshReceipt> {
+    const receipt = await this.#options
+      .runtime()
+      .request<RefreshReceipt>(RUNTIME_METHODS.refreshQuota, {});
+    const { status } = receipt;
+    if (status.state === "backoff") this.#quotaLastAttemptAt = previousAttempt;
+    else if (status.state === "failed") record.failures++;
+    else if (status.state === "succeeded") record.failures = 0;
+    record.status = {
+      ...record.status,
+      ...status,
+      request_id: requestId,
+      finished_at: status.finished_at ?? new Date().toISOString(),
+      error: status.error ?? undefined,
+      next_allowed_at: status.next_allowed_at ?? undefined,
+    };
+    await this.#persistQuotaSchedule();
+    this.#emit(record.status);
+    if (status.state !== "backoff") this.#publishLatestQuotaSnapshot();
+    return { ...receipt, request_id: requestId, status: { ...record.status } };
   }
 
   async #refreshGateways(record: JobRecord): Promise<void> {

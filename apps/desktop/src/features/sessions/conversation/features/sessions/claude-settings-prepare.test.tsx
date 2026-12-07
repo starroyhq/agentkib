@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import userEvent from "@testing-library/user-event";
 import { createRef, type RefObject } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -11,9 +12,15 @@ import {
   rememberSessionModelDisplay,
   sessionProviderCapabilities,
   type SessionGoalState,
+  type SessionQueue,
   type SessionSettings,
 } from "@agentkib/web-client";
-import { SessionComposerControls, type ComposerControlsHandle } from "@agentkib/session-ui";
+import {
+  SessionComposerControls,
+  SessionTools,
+  sessionQueuePanel,
+  type ComposerControlsHandle,
+} from "@agentkib/session-ui";
 import { useSession } from "../../desktop-session-context";
 import { sessionAgentCopy } from "@agentkib/session-ui";
 import { sessionCopy } from "../../session-copy";
@@ -456,7 +463,7 @@ describe("Claude settings preparation", () => {
     render(<SessionComposerControls session={state} {...props} />);
     await waitFor(() => expect(state.client.sessionGoals).toHaveBeenCalled());
     expect(
-      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Maximum" }),
+      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Max" }),
     ).toBeVisible();
     expect(state.client.prepareSessionSettings).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
@@ -1568,5 +1575,68 @@ it.each(["history", "cache", "defaults", "explicit", "uncertain"] as const)(
     expect(state.client.prepareSessionSettings).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
     expect(state.control).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["plain", "lead"] as const)(
+  "shows and clears the running Claude composer queue (%s)",
+  async (role) => {
+    const text = "Synthetic follow-up for the queue";
+    const data: SessionQueue["data"] = [];
+    const read = vi.fn(async () => ({ sessionId: "session", available: true, data: [...data] }));
+    state.current = {
+      ...state.current!,
+      ...(role === "lead" && {
+        orchestration: { role: "lead", workers: 0, paused: false },
+      }),
+    };
+    state.t = { message: "Message", send: "Send" } as typeof state.t;
+    state.message = text;
+    state.setMessage = vi.fn();
+    state.controlReady = true;
+    state.access = {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: { ...state.access!.device!, advancedControl: true, send: true },
+    };
+    state.client.sessionQueue = read;
+    state.live = { ...state.live!, status: "running", turnId: "turn-1" };
+    state.capabilities = {
+      ...state.capabilities!,
+      features: {
+        "queue-add": { available: true },
+        "queue-list": { available: true },
+      },
+    };
+    vi.mocked(state.runSessionAction).mockImplementation(async (action) => {
+      expect(action).toBe("queue-add");
+      data.push({ id: "queued-probe", text, status: "pending" });
+      publishSessionInvalidation(state.client, "session", ["queue"]);
+      return {
+        accepted: true,
+        queuedSubmission: { id: "queued-probe", status: "pending" },
+      } as Awaited<ReturnType<typeof state.runSessionAction>>;
+    });
+    localStorage.setItem("agentkib.send-while-running", "queue");
+    const composer = render(<SessionComposer />);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /queue for automatic execution/i }));
+    } finally {
+      localStorage.removeItem("agentkib.send-while-running");
+    }
+    await waitFor(() => expect(state.runSessionAction).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(text, { selector: "li *" })).toBeInTheDocument();
+
+    data.length = 0;
+    act(() => publishSessionInvalidation(state.client, "session", ["queue"]));
+    await waitFor(() =>
+      expect(screen.queryByText(text, { selector: "li *" })).not.toBeInTheDocument(),
+    );
+    composer.unmount();
+    data.push({ id: "queued-probe", text, status: "pending" });
+    render(<SessionTools session={state} onNavigate={vi.fn()} open />);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(sessionQueuePanel("claude-code", undefined, "claude-follower")).toBeUndefined();
   },
 );

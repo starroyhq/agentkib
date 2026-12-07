@@ -37,9 +37,12 @@ import { HermesSessions } from "../../../packages/backend/src/hermes-sessions";
 import { OpenClawSessions } from "../../../packages/backend/src/openclaw-sessions";
 import { OpenCodeSessions } from "../../../packages/backend/src/opencode-sessions";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigravity/antigravity-local-history";
 import { prepareCursorIdePayload } from "../../../packages/backend/src/cursor-ide-sessions";
 import { stableNativeRef } from "../../../packages/backend/src/session-history";
 import { canonicalize } from "../../../packages/backend/src/paths";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import type { SessionDocument } from "../../../packages/backend/src/session-model";
 import {
   assistant,
@@ -100,6 +103,7 @@ function fixture(agent: NativeSession["agent"], nativeRef = "synthetic-native") 
     },
     workspacePath: project,
     environment: { HOME: root, USERPROFILE: root, PATH: root },
+    providerPolicyDataDir: root,
     identitySalt,
     profiles: [],
   };
@@ -1470,10 +1474,109 @@ describe("complete history search source extraction", () => {
     expect(result.status).toBe("ready");
   });
 
+  it.each([
+    "prefixed App/IDE history",
+    "unprefixed App/IDE history",
+    "App/IDE history appearing at the writer check",
+    "occupied CLI history",
+  ])("uses the local document for %s with ACP enabled", async (source) => {
+    const id = "ae1263cb-0250-4919-8928-d0cc6fefc13b";
+    const isLocal = source !== "occupied CLI history";
+    const nativeRef =
+      source === "prefixed App/IDE history"
+        ? antigravityLocalRef("app", id)
+        : isLocal
+          ? id
+          : "indexed-acp-id";
+    const f = fixture("antigravity", nativeRef);
+    const arrivesDuringCheck = source === "App/IDE history appearing at the writer check";
+    const createProtobuf = () => {
+      const directory = path.join(f.input.environment.HOME!, ".gemini/antigravity/conversations");
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(path.join(directory, id + ".pb"), "fixture");
+    };
+    if (source === "unprefixed App/IDE history") createProtobuf();
+    f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    f.resolve();
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
+    const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockImplementation(async () => {
+      if (arrivesDuringCheck) createProtobuf();
+      return isLocal ? null : "session-open-elsewhere";
+    });
+    const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay");
+    const sentinel = new Error("Read local document fixture");
+    const document = vi.spyOn(SessionReaders.prototype, "document").mockRejectedValue(sentinel);
+    const localDocument = vi
+      .spyOn(SessionReaders.prototype, "antigravityLocalDocument")
+      .mockRejectedValue(sentinel);
+    await expect(f.read()).rejects.toThrow(sentinel);
+    expect(replay).not.toHaveBeenCalled();
+    if (isLocal) {
+      expect(localDocument).toHaveBeenCalledExactlyOnceWith(
+        nativeRef,
+        expect.objectContaining({ agent: "antigravity" }),
+        f.project,
+      );
+      expect(document).not.toHaveBeenCalled();
+      expect(writer).toHaveBeenCalledTimes(arrivesDuringCheck ? 1 : 0);
+    } else {
+      expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
+      expect(localDocument).not.toHaveBeenCalled();
+    }
+  });
+
+  it("uses the host policy ledger before attempting ACP replay in search", async () => {
+    const f = fixture("antigravity", "indexed-acp-id");
+    f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    f.resolve();
+    vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
+    const local = new Error("local document fixture");
+    const document = vi.spyOn(SessionReaders.prototype, "document").mockRejectedValue(local);
+    const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+      session: {
+        id: f.native.native_ref,
+        workspace: f.project,
+        title: null,
+        created_at: null,
+        updated_at: null,
+      },
+      updates: [
+        {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Synthetic ACP answer" },
+        },
+      ],
+    });
+    const policy = new ProviderPolicy(f.root, f.input.environment);
+    policy.change("antigravity", false, () => {});
+    await expect(f.read()).rejects.toThrow(local);
+    expect(replay).not.toHaveBeenCalled();
+    expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
+
+    policy.change("antigravity", true, () => {});
+    await expect(f.read()).resolves.toMatchObject({
+      records: [expect.objectContaining({ content: "Synthetic ACP answer" })],
+    });
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(document).toHaveBeenCalledTimes(1);
+  });
+
   it("replays ACP updates with full merged messages and tools without resource attachments", async () => {
     const f = fixture("antigravity");
     f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
     f.resolve();
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
     vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
       session: {
         id: f.native.native_ref,
@@ -1538,7 +1641,12 @@ describe("complete history search source extraction", () => {
     async (sessionUpdate) => {
       const f = fixture("antigravity");
       f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
       f.resolve();
+      vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+        executable: "synthetic",
+        args: ["acp"],
+      });
       vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
         session: {
           id: f.native.native_ref,
@@ -1616,7 +1724,12 @@ describe("complete history search source extraction", () => {
     async (sessionUpdate) => {
       const f = fixture("antigravity");
       f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
       f.resolve();
+      vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+        executable: "synthetic",
+        args: ["acp"],
+      });
       vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
         session: {
           id: f.native.native_ref,

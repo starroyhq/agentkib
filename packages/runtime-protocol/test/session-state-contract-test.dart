@@ -57,12 +57,59 @@ void main() {
         throw StateError('Cleanup recovery choices lost their order');
       }
     }
+    if (sample.key == 'writerCleanupHostRestartWithFork' ||
+        sample.key == 'writerCleanupHostRestartOnly') {
+      final mayFork = sample.key == 'writerCleanupHostRestartWithFork';
+      final send = state!.controls.send as SessionControlDisabled;
+      if (send.reason != SessionControlReason.writerUnconfirmed ||
+          send.recoveries.length != (mayFork ? 2 : 1) ||
+          (send.recoveries.last as SessionControlAutomaticRecovery).signal !=
+              SessionRecoverySignal.hostRestart ||
+          (state.controls.fork is SessionControlEnabled) != mayFork ||
+          (mayFork &&
+              (send.recoveries.first as SessionControlActionRecovery).action !=
+                  SessionRecoveryAction.fork)) {
+        throw StateError('Host restart or authorized fork recovery was lost');
+      }
+    }
   }
 
   final worker = states['managedWorker'] as Map<String, Object?>;
   final live = worker['live'] as Map<String, Object?>;
   final state = live['state'] as Map<String, Object?>;
   final controls = state['controls'] as Map<String, Object?>;
+  final futureRecoveries = fixture('session-state-future-recoveries');
+  for (final entry in futureRecoveries.entries) {
+    final sample = entry.value as Map<String, Object?>;
+    final send = sample['send'] as Map<String, Object?>;
+    final value = {
+      ...state,
+      'controls': {...controls, 'send': send},
+    };
+    final parsed = SessionState.tryParse(value);
+    final actual = parsed?.controls.send;
+    if (actual is! SessionControlDisabled ||
+        actual.reason.value != send['reason'] ||
+        jsonEncode([
+              for (final recovery in actual.recoveries)
+                switch (recovery) {
+                  SessionControlActionRecovery(:final action) => {
+                    'kind': recovery.kind,
+                    'action': action.value,
+                  },
+                  SessionControlAutomaticRecovery(:final signal) => {
+                    'kind': recovery.kind,
+                    'signal': signal.value,
+                  },
+                  SessionControlTerminalRecovery() => {'kind': recovery.kind},
+                },
+            ]) !=
+            jsonEncode(sample['expected'])) {
+      throw StateError(
+        '${entry.key}: changed state or kept an unknown recovery',
+      );
+    }
+  }
   final invalid = fixture('session-state-invalid');
   for (final entry in invalid.entries) {
     final fields = entry.value as Map<String, Object?>;
@@ -77,6 +124,6 @@ void main() {
     }
   }
   stdout.writeln(
-    '${states.length + invalid.length} session-state cases passed',
+    '${states.length + invalid.length + futureRecoveries.length} session-state cases passed',
   );
 }

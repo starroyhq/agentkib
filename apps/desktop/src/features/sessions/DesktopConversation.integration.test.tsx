@@ -30,6 +30,10 @@ import { deferred } from "@/test/deferred";
 import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/conversation-state";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import {
+  DesktopConversationWindowProvider,
+  useDesktopConversationWindow,
+} from "./DesktopConversationWindow";
+import {
   createDesktopConversationAdapter,
   type DesktopConversationBridge,
   type DesktopConversationResponse,
@@ -1033,6 +1037,176 @@ describe("desktop embedded conversation", () => {
       expect(await screen.findByText("Existing Claude history")).toBeVisible();
       return fixture;
     }
+
+    it("moves a locked draft and attachment out of the original desktop session", async ({
+      onTestFinished,
+    }) => {
+      vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+      const initial = { ...live(), runtimeBootId: "runtime" };
+      const source = initial.sessionId;
+      const branch = "claude-branch";
+      const { bridge } = claudeBridge(initial);
+      let forked = false;
+      let revision = 1;
+      const stateFor = (id: string): Live => ({
+        ...initial,
+        sessionId: id,
+        revision: id === source ? revision : 1,
+        ...(id === source && revision === 2
+          ? { status: "outcome-unknown", sendEnabled: false }
+          : {}),
+      });
+      const request = vi.mocked(bridge.request).getMockImplementation()!;
+      vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+        const { pathname, searchParams } = new URL(path, "https://desktop.invalid");
+        const id = searchParams.get("sessionId") ?? source;
+        const state = stateFor(id);
+        const locked = state.status === "outcome-unknown";
+        if (pathname === "/live") return { status: 200, body: state };
+        if (pathname === "/managed/capabilities")
+          return {
+            status: 200,
+            body: {
+              sessionId: id,
+              executionMode: state.executionMode,
+              status: state.status,
+              features: {
+                send: { available: state.sendEnabled },
+                attachments: { available: true },
+                fork: { available: locked },
+                "writer-cleanup-restart": { available: locked },
+                "recovery-fork": { available: locked },
+              },
+            },
+          };
+        if (
+          pathname === "/managed/action" &&
+          (body as { operation?: unknown })?.operation === "fork"
+        ) {
+          forked = true;
+          return { status: 200, body: { accepted: true, sessionId: branch } };
+        }
+        const response = await request(path, body);
+        if (pathname === "/access") {
+          const access = response.body as Access;
+          return {
+            ...response,
+            body: { ...access, device: { ...access.device, attachments: true } },
+          };
+        }
+        if (pathname === "/catalog" && forked) {
+          const catalog = response.body as ConversationCatalog;
+          return {
+            ...response,
+            body: {
+              ...catalog,
+              sessions: [...catalog.sessions, { ...catalog.sessions[0]!, id: branch }],
+            },
+          };
+        }
+        return response;
+      });
+      const subscribe = vi.mocked(bridge.subscribe).getMockImplementation()!;
+      vi.mocked(bridge.subscribe).mockImplementation(async (id) => {
+        const subscription = await subscribe(id);
+        const subscriptionId = `stream-${id}`;
+        return {
+          ...subscription,
+          subscriptionId,
+          events: subscription.events.map((event) =>
+            event.type === "snapshot"
+              ? { ...event, subscriptionId, payload: { ...event.payload, live: stateFor(id) } }
+              : event,
+          ),
+        };
+      });
+      vi.mocked(bridge.upload).mockImplementation(async ({ sessionId, name, mime, data }) => ({
+        status: 200,
+        body: { id: `attachment-${sessionId}`, name, mime, size: data.byteLength, version: "1" },
+      }));
+      vi.stubGlobal("desktopConversation", bridge);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+
+      const onSessionChange = vi.fn();
+      function WindowConversation({
+        sessionId,
+        refreshRevision,
+      }: {
+        sessionId: string;
+        refreshRevision: number;
+      }) {
+        const { client } = useDesktopConversationWindow()!;
+        return (
+          <EmbeddedConversation
+            client={client}
+            sessionId={sessionId}
+            refreshRevision={refreshRevision}
+            locale="en-US"
+            onSessionChange={onSessionChange}
+          />
+        );
+      }
+      const conversation = (sessionId: string, refreshRevision = revision) => (
+        <DesktopConversationWindowProvider>
+          <WindowConversation sessionId={sessionId} refreshRevision={refreshRevision} />
+        </DesktopConversationWindowProvider>
+      );
+      const view = render(conversation(source));
+      const activeEditor = async () => {
+        await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+        return screen.getByRole("textbox", { name: "Send a message" });
+      };
+      const editor = await activeEditor();
+      const draft = "Unsent desktop draft";
+      const attachment = {
+        name: "draft.txt",
+        mime: "text/plain",
+        data: new Uint8Array([1, 2]).buffer,
+      };
+      const file = Object.assign(
+        new File([attachment.data], attachment.name, { type: attachment.mime }),
+        {
+          arrayBuffer: async () => attachment.data,
+        },
+      );
+      const removeAttachment = { name: "Remove attachment: draft.txt" };
+      fireEvent.change(editor, { target: { value: draft } });
+      fireEvent.paste(editor, { clipboardData: { files: [file] } });
+      expect(await screen.findByRole("button", removeAttachment)).toBeVisible();
+      await waitFor(() =>
+        expect(bridge.upload).toHaveBeenNthCalledWith(1, { ...attachment, sessionId: source }),
+      );
+
+      revision = 2;
+      view.rerender(conversation(source));
+      fireEvent.click(await screen.findByRole("button", { name: "Fork session" }));
+      await waitFor(() => expect(onSessionChange).toHaveBeenCalledWith(branch));
+      view.rerender(conversation(branch));
+      expect(await activeEditor()).toHaveValue(draft);
+      expect(await screen.findByRole("button", removeAttachment)).toBeVisible();
+      await waitFor(() =>
+        expect(bridge.upload).toHaveBeenNthCalledWith(2, { ...attachment, sessionId: branch }),
+      );
+      expect(bridge.request).toHaveBeenCalledWith("attachments/delete", {
+        sessionId: source,
+        attachmentId: `attachment-${source}`,
+        version: "1",
+      });
+
+      view.rerender(conversation(source));
+      await screen.findByRole("button", { name: "Fork session" });
+      revision = 3;
+      view.rerender(conversation(source));
+      expect(await activeEditor()).toHaveValue("");
+      expect(screen.queryByRole("button", removeAttachment)).not.toBeInTheDocument();
+
+      view.rerender(conversation(branch));
+      expect(await activeEditor()).toHaveValue(draft);
+      expect(await screen.findByRole("button", removeAttachment)).toBeVisible();
+      expect(bridge.upload).toHaveBeenCalledTimes(2);
+    });
 
     it.each(["answer", "approve"] as const)(
       "keeps a missing approval receipt on its card after a second %s receipt goes missing",
@@ -2125,7 +2299,7 @@ describe("desktop embedded conversation", () => {
 
         // No manual check button; automatic receipt check runs for the original request ID.
         await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
-        expect(screen.getByText("交还结果未确认")).toBeVisible();
+        expect(await screen.findByText("交还结果未确认")).toBeVisible();
         expect(screen.queryByRole("button", { name: "核对交还结果" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
         expect(release).toHaveBeenCalledTimes(1);
@@ -2740,7 +2914,7 @@ describe("desktop embedded conversation", () => {
     );
 
     const forbiddenNotice =
-      /auto[:：]|dontAsk[:：]|don't-ask|分类器审批|分類器審批|classifier approves|不弹出审批|不彈出審批|no approval prompts|权限模式未确认|權限模式未確認|Mode unconfirmed|権限モード未確認|権限チェックを省略/i;
+      /auto[:：]|dontAsk[:：]|don't-ask|分类器审批|分類器審批|分類器核准|classifier approves|不弹出审批|不彈出審批|不彈出核准|no approval prompts|权限模式未确认|權限模式未確認|Mode unconfirmed|権限モード未確認|権限チェックを省略/i;
 
     function expectNoPermissionNotice() {
       for (const status of screen.queryAllByRole("status")) {

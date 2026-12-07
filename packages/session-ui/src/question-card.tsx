@@ -28,11 +28,12 @@ import {
   type InteractionQuestionRequest,
 } from "./interaction-model";
 import type { SessionSurface } from "./session-surface-copy";
-
-const questionOptionBase =
-  "group flex w-full items-start gap-2.5 px-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50";
-const questionGroup =
-  "overflow-hidden rounded-xl border border-border bg-background divide-y divide-border/60";
+import {
+  inactiveQuestionNumber,
+  questionGroup,
+  questionNumber,
+  questionOptionBase,
+} from "./question-option-styles";
 
 type Question = InteractionQuestionRequest["questions"][number];
 
@@ -64,10 +65,6 @@ function QuestionPrompt({
   );
 }
 
-const questionNumber =
-  "mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-md border text-[11px] font-medium leading-none tabular-nums";
-const inactiveQuestionNumber = "border-border/80 bg-card text-muted-foreground";
-
 function QuestionPreviewBlock({
   preview,
   label,
@@ -81,8 +78,10 @@ function QuestionPreviewBlock({
 }) {
   return (
     <div
-      className={`min-w-0 overflow-hidden rounded-xl border border-border/70 bg-foreground/[0.03] ${
-        dimmed ? "opacity-60" : ""
+      className={`min-w-0 overflow-hidden rounded-xl border ${
+        dimmed
+          ? "border-border bg-muted text-muted-foreground"
+          : "border-border/70 bg-foreground/[0.03] text-foreground"
       }`}
     >
       {label && (
@@ -90,7 +89,7 @@ function QuestionPreviewBlock({
           {label}
         </div>
       )}
-      <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words px-3 py-2.5 font-mono text-xs leading-5 text-foreground">
+      <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words px-3 py-2.5 font-mono text-xs leading-5">
         {preview}
       </pre>
       {footer}
@@ -133,6 +132,7 @@ function QuestionOptions({
             aria-label={recommended ? `${label} · ${t.recommended}` : label}
             disabled={disabled}
             data-question-option
+            data-session-disabled-action={disabled || undefined}
             tabIndex={disabled ? -1 : undefined}
             className={`${questionOptionBase} ${embedded ? "py-2" : "py-2.5"} ${
               checked
@@ -171,9 +171,7 @@ function QuestionOptions({
               </span>
             )}
             <span className="min-w-0 flex-1 break-words">
-              <span className="text-[13.5px] font-medium leading-[22px] text-foreground">
-                {label}
-              </span>
+              <span className="text-[13.5px] font-medium leading-[22px]">{label}</span>
               {recommended && (
                 <span className="ml-1.5 inline-flex h-[18px] items-center rounded-[5px] bg-primary/10 px-1.5 align-middle text-[11px] font-semibold leading-none text-primary-text">
                   {t.recommended}
@@ -663,7 +661,7 @@ export function QuestionCard({
         event.preventDefault();
         if (canContinue) advance(choices, custom, notes);
       }}
-      className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground disabled:cursor-default"
+      className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground disabled:cursor-default disabled:text-muted-foreground"
     />
   );
   const browsingLockedPages = locked && questions.length > 1;
@@ -681,7 +679,7 @@ export function QuestionCard({
         <div
           className={`group flex min-w-0 items-center gap-2.5 px-3.5 focus-within:bg-primary/[0.055] dark:focus-within:bg-primary/[0.12] ${
             embedded ? "py-2" : "py-2.5"
-          } ${locked ? "opacity-50" : ""}`}
+          } ${locked ? "bg-muted" : ""}`}
         >
           {q.options.length > 0 && (
             <span
@@ -817,7 +815,7 @@ export function QuestionCard({
                           <div
                             className={
                               locked
-                                ? "flex min-w-0 cursor-default items-center gap-2 border-t border-border/60 bg-background/50 px-3 py-2 opacity-60"
+                                ? "flex min-w-0 cursor-default items-center gap-2 border-t border-border bg-muted px-3 py-2"
                                 : "flex min-w-0 items-center gap-2 border-t border-border/60 bg-background px-3 py-2 transition-colors focus-within:bg-background focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/35"
                             }
                           >
@@ -843,7 +841,7 @@ export function QuestionCard({
                                 event.preventDefault();
                                 if (canContinue) advance(choices, custom, notes);
                               }}
-                              className="min-w-0 flex-1 bg-transparent text-xs leading-5 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-default"
+                              className="min-w-0 flex-1 bg-transparent text-xs leading-5 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-default disabled:text-muted-foreground"
                             />
                           </div>
                         ) : undefined
@@ -876,7 +874,7 @@ export function QuestionCard({
             {index > 0 && (
               <button
                 type="button"
-                className="h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors hover:bg-foreground/[0.04] disabled:opacity-40"
+                className="h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors enabled:hover:bg-foreground/[0.04] disabled:text-muted-foreground"
                 disabled={busy || sending}
                 onClick={() => setIndex(index - 1)}
               >
@@ -886,7 +884,7 @@ export function QuestionCard({
             {browsingLockedPages && !last ? (
               <button
                 type="button"
-                className="ml-auto h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors hover:bg-foreground/[0.04] disabled:opacity-40"
+                className="ml-auto h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors enabled:hover:bg-foreground/[0.04] disabled:text-muted-foreground"
                 disabled={busy || sending}
                 onClick={() => setIndex(index + 1)}
               >
@@ -897,7 +895,7 @@ export function QuestionCard({
                 <button
                   type="button"
                   tabIndex={locked ? -1 : undefined}
-                  className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground transition-opacity enabled:hover:opacity-90 disabled:cursor-default disabled:bg-foreground/10 disabled:text-muted-foreground disabled:opacity-50"
+                  className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground transition-opacity enabled:hover:opacity-90 disabled:cursor-default disabled:bg-muted disabled:text-muted-foreground"
                   disabled={locked || !canContinue}
                   onClick={() => advance(choices, custom, notes)}
                 >

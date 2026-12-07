@@ -1094,6 +1094,42 @@ describe("shared Claude host scheduler", () => {
     },
   );
 
+  it("backs off a definitely unsent serial queue item while retaining the same head", async () => {
+    useScheduleClock();
+    const f = fixture("deepseek-harness");
+    const invoke = f.invoke.getMockImplementation()!;
+    let refusals = 0;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "schedule-dispatch" && refusals < 2) {
+        f.session.next!.requestId = `attempt-${++refusals}`;
+        return {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "worker-busy",
+        };
+      }
+      return invoke(input);
+    });
+    const sends = () =>
+      f.invoke.mock.calls
+        .map(([input]) => input as Record<string, unknown>)
+        .filter(({ operation }) => operation === "schedule-dispatch");
+    await f.scheduler.tick();
+    for (const [index, delay] of [5_000, 10_000].entries()) {
+      vi.setSystemTime(Date.now() + delay - 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 1);
+      vi.setSystemTime(Date.now() + 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 2);
+    }
+    expect(sends()).toMatchObject([
+      { itemId: "work", requestId: "request" },
+      { itemId: "work", requestId: "attempt-1" },
+      { itemId: "work", requestId: "attempt-2" },
+    ]);
+  });
+
   it("retains the existing unknown dispatch pause for the other schedulers", async () => {
     const f = fixture("codex");
     const invoke = f.invoke.getMockImplementation()!;
@@ -1265,6 +1301,7 @@ describe("shared Claude host scheduler", () => {
     f.unregister();
     f.session.next!.deviceId = "agentkib-local-owner";
     f.session.next!.requiresAttachments = false;
+    const traceRequest = vi.fn();
     const make = (profile: string, primary: boolean) => {
       const control = createWebControlState();
       const service = new WebAccessService({
@@ -1273,6 +1310,8 @@ describe("shared Claude host scheduler", () => {
         runtimeRequest: async () => ({}),
         workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: root }],
         claudeManagedRequest: f.invoke,
+        receiptRequest: async ({ requestId }) => ({ found: false, requestId }),
+        traceRequest,
         enableClaudeScheduler: true,
         verifiedClaudeManaged: true,
         sharedControl: control,
@@ -1287,7 +1326,41 @@ describe("shared Claude host scheduler", () => {
       await second.service.initialize();
       await second.scheduler.tick();
       expect(f.operations()).toEqual(["schedule-list"]);
-      await first.scheduler.tick();
+      const invoke = f.invoke.getMockImplementation()!;
+      let releasePrepare!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        releasePrepare = resolve;
+      });
+      f.invoke.mockImplementation(async (input) => {
+        if ((input as { operation: string }).operation === "schedule-prepare") await paused;
+        return invoke(input);
+      });
+      const tick = first.scheduler.tick();
+      try {
+        await expect.poll(() => f.operations().at(-1)).toBe("schedule-prepare");
+        const refused = await first.service.localClaude({
+          operation: "send",
+          sessionId: "another-session",
+          requestId: "blocked-send",
+          text: "private-prompt",
+        });
+        expect(refused).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "operation_busy",
+        });
+        expect(refused).not.toHaveProperty("lockHolder");
+        expect(traceRequest).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "send",
+            reason: "operation_busy",
+            lockHolder: { operation: "schedule-dispatch", startedAt: expect.any(Number) },
+          }),
+        );
+      } finally {
+        releasePrepare();
+        await tick;
+      }
       expect(f.operations().slice(1)).toEqual([
         "schedule-list",
         "schedule-prepare",

@@ -1,5 +1,5 @@
 import { ApiError, type Access, type WebClient } from "@agentkib/web-client";
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { clearMessageImageCache, type MessageImageLoader } from "../../message-image-cache";
 import type { SessionPlatform } from "../../session-platform";
 import { capabilityAccessBinding } from "../../use-session-capabilities";
@@ -14,6 +14,7 @@ type Owner = {
   indexEnabled: boolean;
   verified: boolean;
   accessProof?: number;
+  failedAccessProof?: number;
   readAfterPending: boolean;
   mounts: number;
   verify?: () => void;
@@ -30,9 +31,31 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
   let nextNonce = 0;
   let installedWindow: Window | undefined;
   let verificationScheduled = false;
+  let accessReadOrder = 0;
   let imageInvalidationSource: object | undefined;
   let stopImageInvalidation: (() => void) | undefined;
   const sessionScopes = new Map<string, SessionScope>();
+  const accessListeners = new Set<() => void>();
+
+  function sessionImageAccessState(client: WebClient) {
+    if (!owner || owner.client !== client || !owner.mounts) return;
+    if (owner.verified) return "verified";
+    return owner.failedAccessProof === revision ? "failed" : "verifying";
+  }
+  function publishImageAccess() {
+    for (const listener of accessListeners) listener();
+  }
+  function subscribeImageAccess(listener: () => void) {
+    accessListeners.add(listener);
+    return () => {
+      accessListeners.delete(listener);
+    };
+  }
+  function setAccessFailure(current: Owner, proof: number | undefined) {
+    if (current.failedAccessProof === proof) return;
+    current.failedAccessProof = proof;
+    publishImageAccess();
+  }
 
   function connectionKey(client: WebClient) {
     return JSON.stringify([kind, client.connection.type, client.origin || location.origin]);
@@ -108,6 +131,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     }
     clearMessageImageCache();
     sessionScopes.clear();
+    publishImageAccess();
   }
   function externalBoundary() {
     invalidateSessionImages();
@@ -162,6 +186,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     const current = owner!;
     current.mounts++;
     current.verify = verify;
+    publishImageAccess();
     return () => {
       if (owner !== current) return;
       current.mounts--;
@@ -171,6 +196,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
         if (current.private) clearPrivateScopes(current.binding);
         if (client.connection.type === "lan-http") current.readAfterPending = true;
         current.verify = undefined;
+        publishImageAccess();
       }
     };
   }
@@ -178,26 +204,41 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     return owner && owner.client === client ? revision : -1;
   }
   async function readSessionImageAccess(client: WebClient): Promise<Access> {
-    const current = owner,
+    const current = owner?.client === client ? owner : undefined,
       proof = revision;
-    let access = await client.access();
-    if (
-      current?.client === client &&
-      current === owner &&
-      proof === revision &&
-      current.readAfterPending &&
-      access.status === "approved"
-    ) {
-      // LAN access() may share a read started before the owner boundary.
-      await Promise.resolve();
-      access = await client.access();
+    const order = current && ++accessReadOrder;
+    if (current) setAccessFailure(current, undefined);
+    try {
+      let access = await client.access();
+      if (
+        current &&
+        current === owner &&
+        proof === revision &&
+        current.readAfterPending &&
+        access.status === "approved"
+      ) {
+        // LAN access() may share a read started before the owner boundary.
+        await Promise.resolve();
+        access = await client.access();
+      }
+      if (current && current === owner && proof === revision) current.readAfterPending = false;
+      return access;
+    } catch (error) {
+      if (
+        current &&
+        current === owner &&
+        current.mounts &&
+        !current.verified &&
+        proof === revision &&
+        order === accessReadOrder
+      )
+        setAccessFailure(current, proof);
+      throw error;
     }
-    if (current?.client === client && current === owner && proof === revision)
-      current.readAfterPending = false;
-    return access;
   }
   function acceptSessionImageAccess(client: WebClient, access: Access) {
     if (owner?.client !== client || !owner.mounts) return;
+    const previous = sessionImageAccessState(client);
     const next = authority(client, access);
     const blocked =
       next && !next.reusable && owner.private && owner.authority === next.key
@@ -220,8 +261,10 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
         : JSON.stringify(["private-proof", ++nextNonce, next.key])
       : undefined;
     owner.accessProof = revision;
+    owner.failedAccessProof = undefined;
     owner.verified = !!next && owner.indexEnabled;
     for (const id of blocked) sessionScope(owner.binding!, id).blocked = true;
+    if (previous !== sessionImageAccessState(client)) publishImageAccess();
   }
   function setSessionImageIndexEnabled(client: WebClient, enabled: boolean) {
     if (owner?.client !== client) return;
@@ -312,6 +355,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     isCurrent: () => boolean,
   ): MessageImageLoader {
     const cacheScope = sessionImageCacheScope(client, access, sessionId, indexEnabled);
+    const currentOwner = owner;
     const awaitingAccess =
       !cacheScope &&
       !!owner &&
@@ -321,6 +365,19 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
       !!sessionId &&
       indexEnabled &&
       access?.status === "approved";
+    const retryAccess =
+      awaitingAccess && currentOwner?.verify && currentOwner.failedAccessProof === revision
+        ? () => {
+            if (
+              currentOwner !== owner ||
+              currentOwner.failedAccessProof !== revision ||
+              !isCurrent()
+            )
+              return;
+            setAccessFailure(currentOwner, undefined);
+            currentOwner.verify?.();
+          }
+        : undefined;
     return Object.assign(
       async (imageId: string, signal: AbortSignal) => {
         const proof = revision;
@@ -344,13 +401,15 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
           throw error;
         }
       },
-      { cacheScope, awaitingAccess },
+      { cacheScope, awaitingAccess, retryAccess },
     );
   }
   return {
     invalidateSessionImages,
     mountSessionImages,
     sessionImageRevision,
+    sessionImageAccessState,
+    subscribeImageAccess,
     readSessionImageAccess,
     acceptSessionImageAccess,
     setSessionImageIndexEnabled,
@@ -386,6 +445,12 @@ export function useSessionImageLoader({
   // The authority and visit revision can change while the input objects stay the same.
   "use no memo";
   const revision = images.sessionImageRevision(client);
+  const readAccessState = () => images.sessionImageAccessState(client);
+  const accessState = useSyncExternalStore(
+    images.subscribeImageAccess,
+    readAccessState,
+    readAccessState,
+  );
   const version = requestVersion?.();
   const cacheScope = images.sessionImageCacheScope(
     client,
@@ -417,6 +482,7 @@ export function useSessionImageLoader({
     getScope,
     scopeKey,
     revision,
+    accessState,
     cacheScope,
   ]);
 }

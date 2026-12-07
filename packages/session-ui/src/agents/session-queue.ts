@@ -25,6 +25,8 @@ export type QueuePanelDescriptor = {
   pendingWithoutStatus: boolean;
   legacyRead?: "approved" | "features";
   automatic?: boolean;
+  /** Apply the same item-level action gates as the operations queue. */
+  strictItemActions?: true;
   runningSteer?: boolean;
   title?(locale: InteractionLocale): string;
 };
@@ -92,6 +94,25 @@ export function queueAccessGranted(access?: Access | null) {
   return access?.status === "approved" && access.device?.advancedControl === true;
 }
 
+export function lockedClaudeQueue(live?: Live) {
+  return live?.executionMode === "claude-managed" && live.status === "outcome-unknown";
+}
+
+export function canDeleteLockedQueue(
+  live?: Live,
+  capabilities?: SessionCapabilities,
+  access?: Access | null,
+) {
+  return (
+    lockedClaudeQueue(live) &&
+    !live?.ownershipReason &&
+    capabilities?.sessionId === live?.sessionId &&
+    capabilities?.features["queue-delete"]?.available === true &&
+    queueAccessGranted(access) &&
+    access?.device?.send === true
+  );
+}
+
 export function queueActionGranted(
   panel: SessionQueuePanel | undefined,
   action: SessionQueueAction,
@@ -128,6 +149,17 @@ export function canReadSessionQueue(
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {
   return item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus);
+}
+
+const workerTaskSeparator = "\n\nTask from your Project Agent:\n";
+
+/** Queue readers receive the existing Worker message envelope as plain text. */
+export function queueItemPreview(text?: string) {
+  if (!text?.startsWith("Project Agent notice:\n") && !text?.startsWith('Worker role: "'))
+    return text;
+  const task = text.indexOf(workerTaskSeparator);
+  if (task < 0) return text;
+  return text.slice(task + workerTaskSeparator.length).trimStart() || text;
 }
 
 export function reorderableQueueItems(

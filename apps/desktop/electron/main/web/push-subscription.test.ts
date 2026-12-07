@@ -13,6 +13,7 @@ import { PushNotifier } from "../push/notifier";
 import { NotificationPolicyStore } from "../push/policy";
 import type { PushInteractionProjection } from "../push/actions";
 import { ConversationHub } from "../conversation-hub";
+import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 
 let directory: string, service: WebAccessService, relay: RelayManager, origin: string;
 let conversationHub: ConversationHub;
@@ -74,6 +75,7 @@ function useRelay(accountContext: boolean) {
 async function pairBoundPhone(
   level: "read" | "full" = "read",
   phoneBinding: RemoteAccountBinding = binding,
+  workspaceScoped = false,
 ) {
   useRelay(true);
   const initial = await access();
@@ -91,8 +93,11 @@ async function pairBoundPhone(
       })
     ).data,
   ).toEqual({ bound: true });
-  const code = (await service.request({ operation: "generate-code", access: level })).code!.value;
-  expect((await request("pair", { name: "Synthetic phone", code })).status).toBe(200);
+  if (workspaceScoped) await approveLegacyBrowser(service, cookie);
+  else {
+    const code = (await service.request({ operation: "generate-code", access: level })).code!.value;
+    expect((await request("pair", { name: "Synthetic phone", code })).status).toBe(200);
+  }
   expect((await access()).data.status).toBe("approved");
 }
 
@@ -580,3 +585,55 @@ describe("notification approval action admission", () => {
     expect(approvalsSent()).toHaveLength(1);
   });
 });
+
+it.each([false, true])(
+  "rechecks eligibility and includes the paired reader's workspace filter for a Lead alert (occupied: %s)",
+  async (occupied) => {
+    const { workspace_id: workspaceId } = waitingSession;
+    const workspace = { id: workspaceId, name: "Fixture", path: directory };
+    let since = Date.now() - 9 * 60_000;
+    nativeCalls.mockImplementation(async ({ operation }) =>
+      operation === "notification-lead-report-wait"
+        ? { count: 2, since, ...(occupied && { openElsewhere: true }) }
+        : { workspaces: [workspace], sessions: [waitingSession] },
+    );
+    await service.request({
+      operation: "configure",
+      enabled: true,
+      port: Number(new URL(origin).port),
+      externalOrigin: "",
+      allowedWorkspaceIds: [workspaceId],
+      experimentalEnabled: true,
+    });
+    await pairBoundPhone("read", binding, true);
+    expect((await request("push/subscribe", subscription)).status).toBe(200);
+    const [target] = service.pushTargets();
+    expect(target).toBeDefined();
+    const row = { ...waitingSession, indexedSessionId: "indexed-lead" };
+    expect(
+      await service.notificationAlertContext(target!, row, "lead-unreachable"),
+    ).toBeUndefined();
+    since = Date.now() - 11 * 60_000;
+    expect(await service.notificationAlertContext(target!, row, "lead-unreachable")).toMatchObject({
+      summary: occupied ? "Lead open elsewhere · 2 reports pending" : "2 reports pending",
+    });
+    expect(
+      nativeCalls.mock.calls
+        .map(([input]) => input)
+        .filter(({ operation }) => operation === "notification-lead-report-wait"),
+    ).toEqual(
+      Array.from({ length: 2 }, () => ({
+        operation: "notification-lead-report-wait",
+        sessionId: "indexed-lead",
+        workspaceIds: [workspaceId],
+      })),
+    );
+    expect(
+      await service.notificationAlertContext(
+        target!,
+        { ...row, workspace_id: "outside-the-grant" },
+        "lead-unreachable",
+      ),
+    ).toBeUndefined();
+  },
+);

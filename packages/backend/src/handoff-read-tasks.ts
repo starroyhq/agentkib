@@ -45,6 +45,7 @@ type Source = {
   profiles: Profile[];
   environment: NodeJS.ProcessEnv;
   identitySalt: string;
+  providerPolicyDataDir?: string;
   options?: DocumentOptions;
 };
 type CursorRead = {
@@ -306,16 +307,17 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
         id: (agent: Parameters<SessionStore["id"]>[0], ref: string) =>
           sessionIdentity(source.identitySalt, agent, ref),
       };
-      const reader = new SessionReaders(
+      const { readers } = SessionReaders.forReadWorker(
         store,
         commands,
         source.environment,
         cursorReader(source.profiles, source.workspace).bridge,
+        source.providerPolicyDataDir,
       );
       try {
-        value = await reader.document(source.sessionId, source.options);
+        value = await readers.document(source.sessionId, source.options);
       } finally {
-        reader.close();
+        readers.close();
       }
       break;
     }

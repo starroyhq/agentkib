@@ -1,5 +1,160 @@
 # Changelog
 
+## 0.37.10
+
+### English
+
+- On macOS, after you install and sign in to the official CLI, you can create an Antigravity session or open a verified CLI-only session, then assign it as a Worker from the Project Agent panel. Quit Antigravity App, its IDE and external `agy` processes first. App/IDE and dual-store sessions remain read-only, as does Antigravity history on Windows and Linux. Antigravity cannot be a Project Agent. The update pauses pending Antigravity work that predates activation; choose **Resume** for the work you want to send.
+- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel. To-dos have their own count, which is included in the total. You can handle Decision, Approval, Action and Forward to-dos and read resolved to-dos by workspace. A read-only device can view and copy to-dos and open sources it is allowed to open.
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives. If an existing Codex Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating to resume delivery and deliver any waiting reports once.
+- If **End terminal session and take over** fails and the terminal exits later, the managed Claude Code conversation can keep sending. A managed Codex conversation no longer shows its reply twice after a turn ends. When a Project Agent queues a task for a running Codex Worker and AgentKib refuses it before sending, the Project Agent learns that it was not dispatched and can check the result later by the original request ID.
+- The desktop menu bar popover is more compact. Running sessions collapse into one summary line that expands in place, unread results show at most three items, and **New** opens the new-session area on Home. Quota percentages use the main window’s color thresholds. Remote access, Settings and Quit move into the **⋯** menu. On macOS the popover uses the native system material, and on Windows it uses a solid background.
+- Claude Code and Codex quotas are read from their official CLIs. A temporary read failure keeps the last reading, and a CLI that is signed out or not installed only shows its status. AgentKib no longer reads Cursor quotas or an external CodexBar configuration, and the bundled cost collector only queries local Codex and Claude Code usage.
+- Long release notes in desktop update settings show up to 10 lines and scroll within their area. When you browse **Files and folders** in the composer, the loading placeholder replaces the previous list at once. The reasoning effort labeled **Maximum** now reads **Max**.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-03710) for rollback behavior and known limits.
+
+### 简体中文
+
+- macOS 上安装并登录官方 CLI 后，可以在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派为 Worker。使用前先退出 Antigravity App、IDE 和外部 `agy`。App／IDE 会话、同时存在于两类存储中的会话，以及 Windows 和 Linux 上的 Antigravity 历史仅供浏览。Antigravity 暂不可担任项目 Agent。升级会暂停激活前的待发项，在会话内点「恢复」继续需要发送的项。
+- 桌面和配对 Web 可从首页、会话顶栏和项目 Agent 面板打开待办。待办单独计数，并计入总数。可以处理拍板、授权、动手和转发四类待办，按工作区查看已结档案。只读设备可以查看和复制待办，并打开有权打开的来源。
+- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。若某个 Codex 项目 Agent 在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收，此前待投的汇报会随后补送一次。
+- 「结束终端并接管」失败、终端随后退出时，托管 Claude Code 会话仍可继续发送。托管 Codex 会话一轮结束后不再重复显示回复。主控给运行中的 Codex Worker 排队的任务在发出前被 AgentKib 拒绝时，主控会得知任务未派发，并可按原请求号核对结果。
+- 桌面菜单栏弹窗改为紧凑布局。进行中的会话收成一行摘要，可原地展开；未读结果最多显示 3 条；「新建」打开首页的新建会话区。额度百分比沿用主窗口的颜色阈值。远程访问、设置和退出收进「⋯」菜单。macOS 上弹窗使用系统原生材质，Windows 上使用实色背景。
+- Claude Code 和 Codex 的额度改由官方 CLI 读取。暂时读取失败时保留上次读数，未登录或未安装时只显示状态。AgentKib 不再读取 Cursor 额度和外部 CodexBar 配置，随包费用采集只查询本机 Codex 和 Claude Code 的用量。
+- 桌面更新设置中的长更新说明最多显示 10 行，可在区内滚动。在输入栏浏览「文件和文件夹」时，加载占位会立即替换原列表。推理强度的「更高」改为「极高」，Ultra 档在各处都显示为「Ultra」。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-03710)。
+
+### 繁體中文
+
+- macOS 上安裝並登入官方 CLI 後，可在 AgentKib 新增 Antigravity 對話，或開啟歸屬已核實的 CLI 獨有對話，再從專案 Agent 面板指派為 Worker。使用前請先結束 Antigravity App、IDE 和外部 `agy`。App／IDE 對話、同時存在於兩類儲存中的對話，以及 Windows 和 Linux 上的 Antigravity 歷史僅供瀏覽。Antigravity 暫不可擔任專案 Agent。更新會暫停啟用前的待發項目，請在對話內按「恢復」繼續需要傳送的項目。
+- 桌面和配對 Web 可從首頁、對話頂端和專案 Agent 面板開啟待辦。待辦單獨計數，並計入總數。可以處理拍板、授權、動手和轉發四類待辦，依工作區查看已結檔案。唯讀裝置可以查看和複製待辦，並開啟有權開啟的來源。
+- 由 AgentKib 託管的 Codex 專案 Agent 在閒置回收背景程序後，仍可繼續接收 Worker 回報並自動接續原對話。若 Codex 專案 Agent 在 v0.36.3–v0.37.9 期間已停止接收回報，升級後向該對話傳送一則訊息即可恢復接收，先前等待投遞的回報之後會補送一次。
+- 「結束終端並接管」失敗、終端隨後結束時，託管的 Claude Code 對話仍可繼續傳送。託管的 Codex 對話一輪結束後不再重複顯示回覆。主控為執行中的 Codex Worker 排入的任務在送出前遭 AgentKib 拒絕時，主控會得知任務未派發，並可依原請求編號核對結果。
+- 桌面選單列彈出視窗改為精簡版面。進行中的對話收成一行摘要，可原地展開；未讀結果最多顯示 3 則；「新增」會開啟首頁的新增對話區。額度百分比沿用主視窗的顏色門檻。遠端存取、設定和結束收進「⋯」選單。macOS 上彈出視窗使用系統原生材質，Windows 上使用實色背景。
+- Claude Code 和 Codex 的額度改由官方 CLI 讀取。暫時讀取失敗時保留上次讀數，未登入或未安裝時只顯示狀態。AgentKib 不再讀取 Cursor 額度和外部 CodexBar 設定，隨附的費用收集只查詢本機 Codex 和 Claude Code 的用量。
+- 桌面更新設定中的長更新說明最多顯示 10 行，可在區域內捲動。在輸入欄瀏覽「檔案和資料夾」時，載入中的佔位畫面會立即取代原清單。推理強度的「更高」改為「極高」，Ultra 檔在各處都顯示為「Ultra」。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-03710)。
+
+### 日本語
+
+- macOS で公式 CLI をインストールしてサインインすると、AgentKib で Antigravity セッションを新規作成するか、所有元を確認済みの CLI 専用セッションを開いて、プロジェクト Agent パネルから Worker として割り当てられます。先に Antigravity App、IDE、外部の `agy` を終了してください。App／IDE のセッション、両方の保存先にあるセッション、Windows と Linux の Antigravity 履歴は閲覧のみです。Antigravity はプロジェクト Agent になれません。有効化より前の送信待ちは更新時に一時停止されるので、送信したい項目はセッション内の「再開」で続けてください。
+- デスクトップとペアリング済みの Web では、ホーム、会話のヘッダー、プロジェクト Agent パネルから「やること」を開けます。やることは個別に件数を表示し、合計にも含めます。判断・承認・手動対応・転送の各項目に対応でき、ワークスペースごとに完了履歴を読めます。読み取り専用のデバイスでも、やることの表示とコピー、開く権限がある元の会話を開くことができます。
+- AgentKib が管理する Codex プロジェクト Agent は、アイドル時にバックグラウンドプロセスが終了した後も Worker からの報告を受け取れます。報告が届くと元の会話を自動で再開します。v0.36.3–v0.37.9 で既存の Codex プロジェクト Agent が報告を受け取れなくなった場合は、更新後にその会話でメッセージを 1 件送信すると受信が再開し、保留中の報告が一度だけ届きます。
+- 「ターミナルを終了して引き継ぐ」が失敗し、その後ターミナルが終了しても、管理下の Claude Code セッションから送信を続けられます。管理下の Codex セッションでは、ターンの終了後に返信が二重に表示されなくなります。実行中の Codex Worker にプロジェクト Agent がキューに入れたタスクを AgentKib が送信前に拒否した場合、プロジェクト Agent には未送信として伝わり、元のリクエスト ID で結果を確認できます。
+- デスクトップのメニューバーのポップオーバーがコンパクトになります。実行中のセッションは 1 行の概要にまとまり、その場で展開できます。未読の結果は最大 3 件まで表示し、「新規」ではホームの新規セッション作成欄が開きます。クォータの残量はメインウィンドウと同じ色の基準で表示します。リモートアクセス、設定、終了は「⋯」メニューにまとまります。macOS ではシステムのネイティブ素材を使い、Windows では単色の背景を使います。
+- Claude Code と Codex のクォータは公式 CLI から読み取ります。一時的に読み取れない場合は前回の値を残し、サインインしていない場合や未インストールの場合は状態だけを表示します。Cursor のクォータと外部の CodexBar 設定は読み取らなくなり、同梱のコスト集計はローカルの Codex と Claude Code の使用量だけを照会します。
+- デスクトップの更新設定にある長いリリースノートは最大 10 行まで表示し、領域内でスクロールできます。入力欄で「ファイルとフォルダー」を閲覧するとき、読み込み中の表示がすぐに元の一覧と置き換わります。推論の強度「より高い」は「超高」に、Ultra は各所で「Ultra」と表示されます。
+
+ダウングレード時の動作と既知の制限は[アップグレードガイド](docs/UPGRADING.md#updating-to-03710)を参照してください。
+
+
+## 0.37.9
+
+### English
+
+- On desktop and paired Web, the first queued message carries the pause or resume icon at its right edge. A temporary queue read failure offers **Retry**. Keyboard Enter saves an edit, while a touch keyboard can still insert a line break. The model picker follows the dark theme.
+- A conversation index on desktop and paired Web jumps to turns already loaded and offers a way to load earlier turns. The composer keeps its controls during background refreshes. When you branch from a write-locked Claude Code conversation, the new branch receives the draft and its attachments after confirmation. You can still remove unclaimed queued messages from the locked conversation.
+- Project Agents with multiple Workers group ordinary reports in a 60-second window. Urgent reports can close the window early. An unreachable Project Agent with reports waiting for more than 10 minutes triggers one notification through the question category. A finished Worker review can still report its result after a participant is removed. If an older report cannot safely be separated from a removed Worker’s content, the Project Agent receives a separate message without the original text.
+- Deleting a Project Agent conversation shows the effect on its Workers. Removing a Worker or releasing a Project Agent withdraws its undispatched tasks. A late result from the old assignment cannot reach the new Project Agent. Worker reviews can continue when a participant’s usage limit resets.
+- Project Agent tools can create user to-dos with options or a written response. A blocking to-do can trigger a desktop notification. Supported clients can read a to-do and its history within their allowed workspaces. A source link appears only when that client can open the source conversation.
+- A compatible Claude Code terminal bridge shows a Project Agent report as a card from the first readable frame. DeepSeek Harness’s native queue runs before AgentKib’s queue. If AgentKib cannot confirm that a previously moved item was removed from the native queue, it puts its copy back into a paused queue for review.
+- The desktop app uses Electron 44.12.1. Claude Code sending diagnostics can tie together a send and its receipt using a short request fingerprint, and distinguish a paired device’s direct and relay routes. They omit message text and original IDs.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0379) for rollback behavior and known limits.
+
+### 简体中文
+
+- 桌面和配对 Web 的待发队列在首项最右侧显示暂停或恢复图标。暂时读不到队列时可点「重试」。用实体键盘编辑待发消息时按回车保存，触屏键盘可用回车换行。模型选择器跟随深色主题。
+- 桌面和配对 Web 的会话索引可跳到已加载的轮次，也可从索引加载更早的轮次。后台刷新期间保留已显示的输入栏控件。从写入锁定的 Claude Code 会话建立分支时，确认后把草稿和附件移到分支。锁定会话中尚未被认领的待发项仍可移除。
+- 项目 Agent 指派多个 Worker 时，在 60 秒窗口内合并常规汇报。紧急汇报可提前结束等待。主控不可达且汇报待投超过 10 分钟时，经「提问」分类提醒一次。参与者移出后，已经结束的 Worker 审查仍可汇报结果。旧汇报若无法和已移出的 Worker 正文安全拆开，主控会收到一条独立消息，里面没有旧汇报正文。
+- 删除项目 Agent 会话时会确认对 Worker 的影响。移出 Worker 或取消项目 Agent 会撤回它原先尚未派发的任务，旧任务的迟到结果不会投给新主控。Worker 审查可在参与者的额度恢复后继续。
+- 项目 Agent 可以用工具向用户添加待办，提供选项或接收自填答案。阻塞待办可触发电脑通知。支持该功能的客户端可读取授权工作区的待办和档案，有权打开来源会话时才显示链接。
+- 使用兼容的 Claude Code 终端插件时，主控汇报从首个可读帧就显示为卡片。DeepSeek Harness 的原生待发先执行。迁回待发项时若无法核实它已从原生队列移除，AgentKib 会把副本放回宿主队列并暂停，等用户查看。
+- 桌面版使用 Electron 44.12.1。Claude Code 发送诊断用短指纹关联发送和回执，并区分配对设备经直连还是中继到达。导出不含消息正文或原始 ID。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-0379)。
+
+### 繁體中文
+
+- 桌面和配對 Web 的待發佇列在首項最右側顯示暫停或恢復圖示。暫時讀不到佇列時可按「重試」。使用實體鍵盤編輯待發訊息時，按 Enter 儲存，觸控鍵盤仍可用 Enter 換行。模型選擇器會跟隨深色主題。
+- 桌面和配對 Web 的對話索引可跳到已載入的輪次，也可載入更早的輪次。背景更新期間會保留已顯示的輸入欄控制項。從寫入鎖定的 Claude Code 對話建立分支時，確認後會將草稿和附件移到分支。鎖定對話中尚未被認領的待發項目仍可移除。
+- 專案 Agent 指派多個 Worker 時，會在 60 秒內合併一般回報。緊急回報可提前結束等待。主控無法連線且有回報等候超過 10 分鐘時，透過「提問」類別提醒一次。參與者移除後，已結束的 Worker 審查仍可回報結果。舊回報若無法和已移除 Worker 的正文安全拆開，主控會收到一則獨立訊息，裡面沒有舊回報正文。
+- 刪除專案 Agent 對話時會確認對 Worker 的影響。移除 Worker 或取消專案 Agent 會撤回原先尚未派發的任務，舊任務的遲到結果不會送給新主控。Worker 審查可在參與者的用量上限重設後繼續。
+- 專案 Agent 可透過工具為使用者新增待辦，提供選項或接收自填答案。阻塞待辦可觸發電腦通知。支援此功能的用戶端可讀取已授權工作區的待辦和封存記錄，具備開啟來源對話的權限時才會顯示連結。
+- 使用相容的 Claude Code 終端機外掛時，主控回報從第一個可讀取的畫面就顯示為卡片。DeepSeek Harness 的原生待發會優先執行。若無法確認移回的待發項目已從原生佇列移除，AgentKib 會將副本放回主機佇列並暫停，等使用者檢查。
+- 桌面版使用 Electron 44.12.1。Claude Code 傳送診斷用短指紋關聯傳送和回執，並區分配對裝置經直連或中繼抵達。匯出不含訊息正文或原始 ID。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-0379)。
+
+### 日本語
+
+- デスクトップとペアリング済みの Web では、送信待ちキューの先頭項目の右端に、一時停止または再開のアイコンが表示されます。キューを一時的に読み取れない場合は再試行できます。物理キーボードの Enter で編集を保存し、タッチキーボードの Enter では改行できます。モデル選択画面はダークテーマに対応します。
+- デスクトップとペアリング済みの Web の会話インデックスから、読み込み済みのターンに移動したり、以前のターンを読み込んだりできます。バックグラウンドで更新しても入力欄の操作ボタンが残ります。書き込みがロックされた Claude Code セッションから分岐すると、確定後に下書きと添付ファイルが分岐先に移ります。元のセッションでも、処理が始まっていないキュー項目は削除できます。
+- 複数の Worker を割り当てると、プロジェクト Agent への通常の報告が 60 秒の間にまとめられます。緊急の報告が来た場合は早く送信されます。プロジェクト Agent に接続できず、報告が 10 分を超えて待機すると、「質問」カテゴリで一度通知します。参加者を外した後も、完了した Worker レビューの結果は届きます。外した Worker の内容を分離できない旧形式の報告については、元の本文を含まない別メッセージが届きます。
+- プロジェクト Agent のセッションを削除するときに、Worker への影響を確認できます。Worker の割り当て解除やプロジェクト Agent の解除では、まだ送られていない元のタスクが取り消されます。遅れて届いた結果が新しいプロジェクト Agent に送られることはありません。参加者の使用上限がリセットされると Worker レビューを再開できます。
+- プロジェクト Agent のツールからユーザーの ToDo を作成できます。選択肢または自由入力で回答でき、作業を止めている ToDo はデスクトップに通知できます。対応するクライアントは許可されたワークスペース内の ToDo と履歴を読み取り、元の会話を開く権限がある場合にリンクを表示します。
+- 対応する Claude Code ターミナルプラグインでは、プロジェクト Agent への報告が最初に読み取れる時点からカードとして表示されます。DeepSeek Harness 側の送信待ちが先に処理されます。移行中に元のキューから削除されたことを確認できない項目は、確認できるように AgentKib の一時停止中のキューに戻します。
+- デスクトップアプリは Electron 44.12.1 を使用します。Claude Code の送信診断は短い指紋で送信と受領記録を関連付け、ペアリング済みデバイスの直接接続とリレーを区別します。エクスポートにはメッセージ本文や元の ID は含まれません。
+
+ダウングレード時の動作と既知の制限は[アップグレードガイド](docs/UPGRADING.md#updating-to-0379)を参照してください。
+
+## 0.37.8
+
+### English
+
+- The default Project Agent policy reminds you every 25 consecutive automatic turns and keeps delegation running. Custom limits still pause delegation. Later tasks can carry just the Worker’s role name when its instructions are still in context. A Worker continuation can be tried again after AgentKib confirms the previous attempt was never dispatched.
+- When a paired Claude Code terminal takes over the same Project Agent session and is verified as its only writer, it can get the Worker tools and reports that have yet to be sent while earlier work is still being checked. Supported terminal plugins can set the Project Agent notice and reload in place while idle.
+- On macOS, a managed Claude Code session that needs a restart to clear its write lock shows the requirement in the composer and header. The conversation can stay closed during recovery on the same Mac. See the [upgrade guide](docs/UPGRADING.md#updating-to-0378).
+- Desktop and paired Web show the outgoing queue above the composer in managed Claude Code sessions. Queue previews show the actual Worker task, editing preserves line breaks, and **Pause queue** is separate from individual message actions. The managed Codex queue control stays in place when temporarily unavailable, and a queued Codex input appears before its tool calls and reply.
+- Desktop and paired Web question cards show recommended choices and progress while you answer. Answered cards open as summaries and can be expanded to review the choices. You can also retry loading a sent image when its read check fails.
+- The desktop Worker assignment dialog updates eligibility while open and preserves other selections. Devin checks its own workspace trust list after a restart. Antigravity sessions that can only be read are labelled **View only**.
+- Desktop lists keep the selected detail while you search, filter, or page. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place. Scan progress alone no longer shows a failure notice when the session directory is usable. The app still reports read failures or incomplete coverage after a scan stops.
+- A covered desktop window keeps its conversation stream, and a paused stream resubscribes as soon as the window returns. On macOS, system sleep no longer counts toward Worker offline or no-progress timers.
+- Compatible DeepSeek Harness sessions keep messages queued from AgentKib in its outgoing queue. When quitting or switching to a newer host would interrupt DeepSeek Harness messages still waiting in its own queue, AgentKib asks before continuing.
+- Computer linking, host registration, and recovery of interrupted work use consistent status wording when the outcome is unconfirmed.
+
+### 简体中文
+
+- 项目 Agent 默认每满 25 个连续自动轮次提醒一次，委派继续。自设上限到达时仍会暂停。确认 Worker 的上下文里还保有职责说明时，后续任务可以只附职责名称。Worker 续发确认上一次未派发后可以再试。
+- 已配对的 Claude Code 终端接回同一个项目 Agent 会话，且核实为唯一写入端时，早先待办仍在核对期间也可以拿回 Worker 工具和从未送出的汇报。支持的终端插件可以设置项目 Agent 公告，并在空闲时原地重新载入。
+- macOS 上，托管 Claude Code 会话的写入锁需要重启时，输入区和顶栏会提示。用原来的 Mac 恢复时，可以始终关着原会话。见[升级指南](docs/UPGRADING.md#更新至-0378)。
+- 托管 Claude Code 的输入框上方可在桌面和配对网页查看待发队列。队列预览显示 Worker 的任务正文，编辑保留换行，「暂停队列」与单项操作分开。托管 Codex 的队列暂不可用时，入口保留在原位，排队输入会显示在同一轮的工具调用和回复之前。
+- 桌面和配对网页的提问卡作答时显示推荐选项和进度。已答卡默认显示摘要，展开可查看选项。已发送图片读取核验失败后也可以重新加载。
+- 桌面指派弹窗打开时会更新 Worker 资格，并保留其他勾选。重启后仍会检查 Devin 自己的工作区信任清单。只读 Antigravity 会话显示「仅可查看」。
+- 在桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。目录可用时，扫描进度本身不再触发失败提示。读取失败或扫描停止后覆盖仍不完整时，应用仍会提示。
+- 桌面窗口被遮挡时保持会话连接，回到窗口后立即恢复已暂停的会话流。macOS 系统睡眠不计入 Worker 的离线和无进展时长。
+- 兼容的 DeepSeek Harness 会话可将从 AgentKib 加入的消息留在 AgentKib 的待发队列。退出或切换到新版后台会中断 DeepSeek Harness 自己的待发消息时，AgentKib 会先询问。
+- 电脑绑定、宿主登记和退出后恢复任务等场景统一了「结果未确认」相关状态用词。
+
+### 繁體中文
+
+- 專案 Agent 預設每滿 25 個連續自動回合提醒一次，委派繼續。達到自訂上限時仍會暫停。確認 Worker 的上下文仍保有職責說明時，後續任務可以只附職責名稱。確認上一次續發未派送後，可以再試一次。
+- 已配對的 Claude Code 終端機接回同一個專案 Agent 對話，且確認為唯一寫入端時，先前的待辦仍在核對期間也能取回 Worker 工具和從未送出的回報。支援的終端機外掛可以設定專案 Agent 公告，並在閒置時就地重新載入。
+- macOS 上，受管理的 Claude Code 對話需要重新啟動才能解除寫入鎖定時，輸入區和頂端會顯示提示。在原本的 Mac 上復原時，可以一直關著原對話。請參閱[升級指南](docs/UPGRADING.md#更新至-0378)。
+- 桌面與配對網頁可在受管理的 Claude Code 輸入框上方查看待發佇列。預覽顯示 Worker 的任務本文，編輯保留換行，「暫停佇列」與個別操作分開。受管理的 Codex 佇列暫時無法使用時，入口仍留在原處，排入佇列的輸入會顯示在同一回合的工具呼叫和回覆之前。
+- 桌面與配對網頁的提問卡在作答時顯示推薦選項和進度。已答卡預設顯示摘要，可展開查看選項。已傳送的圖片讀取驗證失敗後也能重新載入。
+- 桌面指派視窗開啟時會更新 Worker 資格，並保留其他勾選。重新啟動後仍會檢查 Devin 自己的工作區信任清單。唯讀的 Antigravity 對話會顯示「僅可查看」。
+- 在桌面清單搜尋、篩選或換頁時會保留選取的詳細資料。在桌面與配對網頁往上閱讀時，輸入草稿不會移動可見的本文。目錄可用時，掃描進度本身不再觸發失敗提示。讀取失敗或掃描停止後涵蓋範圍仍不完整時，應用程式仍會顯示提示。
+- 桌面視窗被遮住時保持對話連線，回到視窗後立即恢復已暫停的對話串流。macOS 系統睡眠不計入 Worker 的離線和無進展時間。
+- 相容的 DeepSeek Harness 對話可將從 AgentKib 加入的訊息保留在 AgentKib 的待發佇列。結束或切換至較新的主機會中斷 DeepSeek Harness 自己的待發訊息時，AgentKib 會先詢問。
+- 電腦綁定、主機登記與結束後繼續任務等情況統一了「結果未確認」相關狀態用語。
+
+### 日本語
+
+- プロジェクト Agent は既定で自動ターンが連続して 25 回に達するたびに通知し、委任を続けます。カスタム上限に達した場合は一時停止します。役割の説明が Worker のコンテキストに残っている場合、その後のタスクには役割名だけが付きます。前回の再開要求が未送信と確認できた場合は、もう一度試せます。
+- ペアリング済みの Claude Code ターミナルに同じプロジェクト Agent セッションを戻し、そのターミナルだけが書き込めると確認できた場合、先行タスクを確認中でも Worker ツールと未送信の報告を受け取れます。対応するターミナルプラグインでは、プロジェクト Agent の告知を設定でき、待機中に同じセッションで再読み込みできます。
+- macOS で管理下の Claude Code セッションの書き込みロックを解除するのに再起動が必要な場合は、入力欄とヘッダーに表示します。同じ Mac で復旧するときは、対象のセッションを閉じたままで進められます。[アップグレードガイド](docs/UPGRADING.md#updating-to-0378)を参照してください。
+- デスクトップとペアリング済みの Web では、管理下の Claude Code の入力欄の上に送信待ちのキューを表示します。プレビューには Worker のタスク本文が表示され、編集しても改行が保持されます。「キューを一時停止」は個別の操作から分かれました。管理下の Codex のキューは一時的に使えない場合も同じ位置に表示され、キューから送られた入力は同じターンのツール呼び出しと回答より前に並びます。
+- デスクトップとペアリング済みの Web では、質問への回答中におすすめの選択肢と進捗が表示されます。回答済みカードは要約で表示され、展開すると選択肢を確認できます。送信済み画像の読み取り確認に失敗した場合は再試行できます。
+- デスクトップの Worker 割り当て画面は、開いたままでも候補の状態を更新し、ほかの選択を保持します。再起動後も Devin 自身のワークスペース信頼リストを確認します。閲覧のみの Antigravity セッションには「閲覧のみ」と表示します。
+- デスクトップの一覧で検索、絞り込み、ページ移動をしても、選択した詳細は保持されます。デスクトップやペアリング済みの Web で過去のメッセージを読みながら下書きを入力しても、表示中の本文は動きません。セッション一覧が利用可能な場合、スキャンの進捗だけで読み取り失敗は表示されません。読み取りに失敗した場合やスキャン停止後も読み込みが不完全な場合は、引き続き通知します。
+- デスクトップのウィンドウが覆われてもセッションの接続を維持し、ウィンドウに戻ると一時停止していたストリームをすぐに再開します。macOS のスリープ時間は Worker のオフライン時間や進捗がない時間に含めません。
+- 対応する DeepSeek Harness セッションでは、AgentKib からキューに入れたメッセージは AgentKib に残ります。終了や新しいホストへの切り替えで DeepSeek Harness 側の送信待ちのメッセージが中断される場合は、先に確認を表示します。
+- パソコンの関連付け、ホストの登録、終了時に中断した作業の再開で、結果が未確認の場合の表示を統一しました。
+
 ## 0.37.7
 
 ### English

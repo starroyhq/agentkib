@@ -94,9 +94,7 @@ export const ANTIGRAVITY_CLI_CONTROL_VERSION = "1.5.14";
 export function verifyAcpControlIdentity(value: unknown): void {
   const agent = acpObject(acpObject(value).agentInfo);
   const raw = typeof agent.version === "string" ? agent.version : "";
-  const legacy = /^agy_acp_server_(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
   const cli = /^(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
-  if (agent.name === "antigravity-acp" && legacy && versionAtLeast(legacy, "1.1.1")) return;
   if (
     agent.name === "Antigravity ACP Server" &&
     cli &&
@@ -273,6 +271,15 @@ export class AntigravityAcp {
   get compatibility(): AcpCompatibility | null {
     return this.#compatibility;
   }
+  get transportOpen(): boolean {
+    return (
+      !this.#closed &&
+      !this.reader.destroyed &&
+      !this.reader.readableEnded &&
+      !this.writer.destroyed &&
+      !this.writer.writableEnded
+    );
+  }
   get childPid(): number | undefined {
     return this.#child?.pid;
   }
@@ -308,8 +315,13 @@ export class AntigravityAcp {
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null);
     });
   }
-  loadSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers);
+  loadSession(
+    value: string,
+    cwd: string,
+    mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
+    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
   }
   resumeSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
     return this.#attach("session/resume", value, cwd, mcpServers);
@@ -319,6 +331,7 @@ export class AntigravityAcp {
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -326,11 +339,21 @@ export class AntigravityAcp {
         throw new Error(`ACP capability is not supported: ${method}`);
       sessionId(value);
       if (this.#active.has(value)) throw new Error("ACP session has an active turn");
-      return this.#request(method, { sessionId: value, cwd: absolute(cwd), mcpServers }, value);
+      return this.#request(
+        method,
+        { sessionId: value, cwd: absolute(cwd), mcpServers },
+        value,
+        beforeDispatch,
+      );
     });
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */
-  setConfigOption(value: string, configId: string, option: string): Promise<AcpId> {
+  setConfigOption(
+    value: string,
+    configId: string,
+    option: string,
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
     return this.#serialize(() => {
       this.#ready();
       if (!this.#sessions.has(value)) throw new Error("ACP session is not attached");
@@ -339,6 +362,7 @@ export class AntigravityAcp {
         "session/set_config_option",
         { sessionId: value, configId, value: option },
         value,
+        beforeDispatch,
       );
     });
   }

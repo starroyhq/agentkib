@@ -1,6 +1,31 @@
-import { createHash, randomUUID } from "node:crypto";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  leadReportBatchMatches,
+  type LeadReportBatch,
+  type LeadReportTarget,
+  type LeadReportTransferState,
+} from "./orchestration/lead-report-transfer-types";
+import { messageText } from "./session-events";
+import {
+  leadReportAttemptId,
+  leadReportWithdrawalId,
+} from "./orchestration/lead-report-identities";
+import type { LeadReportOptions } from "./report-delivery";
+import { randomUUID } from "node:crypto";
 import { readControlReceipt } from "./control-receipt";
-import { appendWorkerReportMessage, bindWorkerReportMessage } from "./worker-report-ledger";
+import { withManagedLedgerReader } from "./managed-ledger";
+import {
+  appendWorkerReportMessage,
+  bindWorkerReportMessage,
+  readWorkerReportMessageIds,
+} from "./worker-report-ledger";
+
+export type LeadReportDispatch = {
+  /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
+  beforeDispatch(): void;
+};
+
+type LeadMessageQueue = { data?: Array<Record<string, unknown>>; nextCursor?: unknown };
 
 type LeadMessageReceipt = {
   found: boolean;
@@ -10,6 +35,11 @@ type LeadMessageReceipt = {
   ack?: unknown;
 };
 
+function ownerWaitStatus(ack: unknown) {
+  if (typeof ack !== "object" || !ack || !("status" in ack)) return;
+  if (ack.status === "waiting-for-owner" || ack.status === "cancelled") return ack.status;
+}
+
 /**
  * What a Project Agent's reports go through when they are messages to it: AgentKib's own controls
  * of a Codex session it runs, or of a DeepSeek Harness session through the DSH bridge.
@@ -17,9 +47,13 @@ type LeadMessageReceipt = {
 export type LeadMessageControls = {
   dataDir?(): string | undefined;
   live(sessionId: string): Promise<Record<string, unknown>>;
-  control(value: Record<string, unknown>): Promise<Record<string, unknown>>;
-  queue(sessionId: string): Promise<{ data?: Array<Record<string, unknown>> } | null>;
+  control(
+    value: Record<string, unknown>,
+    report?: LeadReportDispatch,
+  ): Promise<Record<string, unknown>>;
+  queue(sessionId: string): Promise<LeadMessageQueue | null>;
   receipt?(requestId: string, deviceId: string): LeadMessageReceipt | Promise<LeadMessageReceipt>;
+  transferReceipt?(requestId: string, deviceId: string): LeadMessageReceipt;
 };
 
 /** The provider has not applied a report, so it can be retried safely. */
@@ -33,6 +67,40 @@ export function leadReportReceiptReader(dataDirectory: () => string | undefined)
   };
 }
 
+/** Transfer planning cannot settle old receipts or initialize the ledger. */
+export function leadReportTransferReceiptReader(dataDirectory: () => string | undefined) {
+  return (requestId: string, deviceId: string): LeadMessageReceipt => {
+    const dataDir = dataDirectory();
+    if (!dataDir) throw new Error("report-receipt-unavailable");
+    const receipt = withManagedLedgerReader<LeadMessageReceipt>(dataDir, (database) => {
+      const row = database
+        .prepare(
+          "SELECT session_id, device_id, phase, evidence, result FROM managed_commands WHERE request_id=?",
+        )
+        .get(requestId);
+      if (!row) return { found: false };
+      if (row.device_id !== deviceId) throw new Error("report-receipt-mismatch");
+      const evidence = typeof row.evidence === "string" ? JSON.parse(row.evidence) : null;
+      const ack = typeof row.result === "string" ? JSON.parse(row.result) : null;
+      let status = "unknown";
+      if (row.phase === "resolved") {
+        if (ack?.controlOutcome === "accepted" && ack.accepted === true) status = "accepted";
+        if (ack?.controlOutcome === "not-dispatched" && ack.accepted === false)
+          status = "not-dispatched";
+      }
+      return {
+        found: true,
+        sessionId: String(row.session_id),
+        operation: evidence?.operation,
+        status,
+        ack,
+      };
+    });
+    if (!receipt) throw new Error("report-receipt-unavailable");
+    return receipt;
+  };
+}
+
 /** A native usage hold was observed before sending any controls. */
 export class LeadReportUsageLimit extends LeadReportNotDispatched {
   constructor(
@@ -43,16 +111,15 @@ export class LeadReportUsageLimit extends LeadReportNotDispatched {
   }
 }
 
-function attemptId(reportId: string, attempt: number): string {
-  if (attempt === 0) return reportId;
-  const bytes = createHash("sha256")
-    .update(`agentkib-lead-report\0${reportId}\0${attempt}`)
-    .digest()
-    .subarray(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+export function leadReportUsageHold(
+  limited: boolean | "manual-resume",
+  allowManual: boolean | undefined,
+): LeadReportUsageLimit | undefined {
+  if (!limited || (limited === "manual-resume" && allowManual)) return;
+  return new LeadReportUsageLimit(
+    "usage-limit",
+    limited === "manual-resume" ? "user" : "native-reset",
+  );
 }
 
 /**
@@ -76,11 +143,12 @@ export class MessageLeadReports {
     text: string,
     canSend?: () => boolean,
     reportId?: string,
+    options?: LeadReportOptions,
   ): Promise<boolean> {
     // Normal and quit reports can both become deliverable at once. Read the next
     // control revision only after the previous report's send or update settles.
     const previous = this.#sending.get(sessionId);
-    const send = () => this.#send(sessionId, deviceId, text, canSend, reportId);
+    const send = () => this.#send(sessionId, deviceId, text, canSend, reportId, options);
     const pending = previous ? previous.then(send, send) : send();
     this.#sending.set(sessionId, pending);
     try {
@@ -90,24 +158,58 @@ export class MessageLeadReports {
     }
   }
 
-  async #delivery(sessionId: string, deviceId: string, reportId: string) {
-    for (let attempt = 0; ; attempt++) {
-      const requestId = attemptId(reportId, attempt);
-      let receipt: LeadMessageReceipt | undefined;
-      try {
-        receipt = await this.controls.receipt?.(requestId, deviceId);
-      } catch {
-        throw new Error("report-receipt-unavailable");
-      }
+  async #delivery(
+    sessionId: string,
+    deviceId: string,
+    reportId: string,
+    {
+      receiptReader = this.controls.receipt,
+      deleting = false,
+      withdrawWaiting,
+    }: {
+      receiptReader?: LeadMessageControls["receipt"];
+      deleting?: boolean;
+      withdrawWaiting?: (requestId: string) => Promise<boolean>;
+    } = {},
+  ) {
+    const read = async (requestId: string) => {
+      const receipt = await receiptReader?.(requestId, deviceId);
       if (!receipt) throw new Error("report-receipt-unavailable");
+      return receipt;
+    };
+    for (let attempt = 0; ; attempt++) {
+      const requestId = leadReportAttemptId(reportId, attempt);
+      const receipt = await read(requestId).catch(() => {
+        throw new Error("report-receipt-unavailable");
+      });
       if (!receipt.found) return { requestId };
       const operation = receipt.operation;
       if (
         receipt.sessionId !== sessionId ||
-        (operation !== "send" && operation !== "queue-add" && operation !== "queue-update")
+        (deleting
+          ? operation !== "queue-delete"
+          : operation !== "send" && operation !== "queue-add" && operation !== "queue-update")
       )
         throw new Error("report-receipt-mismatch");
-      if (receipt.status === "accepted") return { requestId, operation };
+      if (receipt.status === "accepted") {
+        const waiting = operation === "send" && ownerWaitStatus(receipt.ack);
+        if (!waiting) return { requestId, operation };
+        if (waiting === "cancelled") continue;
+        if (await withdrawWaiting?.(requestId)) {
+          // A queue deletion can also dismiss a submission interrupted during dispatch.
+          // Only a cancellation on the original receipt proves that it never sent.
+          const original = await read(requestId).catch(() => undefined);
+          if (
+            original?.found &&
+            original.sessionId === sessionId &&
+            original.operation === "send" &&
+            original.status === "accepted" &&
+            ownerWaitStatus(original.ack) === "cancelled"
+          )
+            continue;
+        }
+        throw new Error("control-outcome-unconfirmed");
+      }
       if (
         receipt.status !== "not-dispatched" ||
         !receipt.ack ||
@@ -119,16 +221,133 @@ export class MessageLeadReports {
     }
   }
 
+  #batch(sessionId: string, row: Record<string, unknown>): LeadReportBatch | undefined {
+    const requestId = row.clientUserMessageId;
+    const text = messageText(row.input);
+    const dataDir = this.controls.dataDir?.();
+    if (!dataDir || typeof requestId !== "string" || !text) return;
+    const ids = readWorkerReportMessageIds(dataDir, sessionId, requestId, text);
+    const [id, ...mergedIds] = ids ?? [];
+    if (id) return { id, text, mergedIds };
+  }
+
+  async transferQueued(sessionId: string): Promise<readonly LeadReportBatch[]> {
+    const queue = await this.controls.queue(sessionId);
+    if (!queue?.data || queue.nextCursor) throw new Error("report-queue-unavailable");
+    return queue.data.flatMap((row) => this.#batch(sessionId, row) ?? []);
+  }
+
+  async checkTransferredReport(
+    target: LeadReportTarget,
+    reportId: string,
+    deviceId: string,
+    withdraw: boolean,
+    expected: LeadReportBatch,
+  ): Promise<LeadReportTransferState> {
+    const { sessionId, requestId } = target;
+    try {
+      const receiptReader = this.controls.transferReceipt ?? this.controls.receipt;
+      const removal = await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
+        receiptReader,
+        deleting: true,
+      });
+      if (removal.operation === "queue-delete") return "clear";
+      const delivery = await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
+      if (delivery.operation === "send") return "delivered";
+      const live = withdraw ? await this.controls.live(sessionId) : undefined;
+      const queue = await this.controls.queue(sessionId);
+      const row = queue?.data?.find((entry) => {
+        const batch = this.#batch(sessionId, entry);
+        return batch && (batch.id === reportId || batch.mergedIds?.includes(reportId));
+      });
+      if (!row) {
+        if (queue?.data?.some((entry) => entry.clientUserMessageId === delivery.requestId))
+          return "unknown";
+        if (delivery.operation) return queue?.data && !queue.nextCursor ? "delivered" : "unknown";
+        return "clear";
+      }
+      const batch = this.#batch(sessionId, row);
+      if (
+        !batch ||
+        !leadReportBatchMatches({ ...expected, independent: undefined }, batch) ||
+        (row.status !== "pending" && row.status !== undefined)
+      )
+        return "unknown";
+      if (!withdraw) return "withdrawable";
+      if (typeof row.id !== "string" || !live) return "unknown";
+      const reply = await this.controls.control({
+        operation: "queue-delete",
+        sessionId,
+        deviceId,
+        requestId: removal.requestId,
+        queuedSubmissionId: row.id,
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        experimentalEnabled: true,
+      });
+      return reply.accepted === true ? "clear" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+
   async #send(
     sessionId: string,
     deviceId: string,
     text: string,
     canSend: (() => boolean) | undefined,
     reportId: string | undefined,
+    options: LeadReportOptions | undefined,
   ): Promise<boolean> {
-    const delivery = reportId ? await this.#delivery(sessionId, deviceId, reportId) : undefined;
+    const control = async (live: Record<string, unknown>, value: Record<string, unknown>) => {
+      if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
+      const request = {
+        sessionId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        ...value,
+      };
+      if (!canSend) return this.controls.control(request);
+      let refusal: { error: unknown } | undefined;
+      const result = await this.controls.control(request, {
+        beforeDispatch() {
+          try {
+            if (canSend()) return;
+          } catch (error) {
+            refusal = { error };
+            throw error;
+          }
+          refusal = { error: new LeadReportNotDispatched("report-authorization-changed") };
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        },
+      });
+      if (refusal && result?.accepted !== true && result?.controlOutcome === "not-dispatched")
+        throw refusal.error;
+      return result;
+    };
+    const baseId = options?.requestId ?? reportId;
+    const delivery = baseId
+      ? await this.#delivery(sessionId, deviceId, baseId, {
+          withdrawWaiting: async (requestId) => {
+            try {
+              const live = await this.controls.live(sessionId);
+              const result = await control(live, {
+                operation: "queue-delete",
+                ownerWaitOnly: true,
+                requestId: leadReportWithdrawalId(requestId),
+                queuedSubmissionId: requestId,
+              });
+              return result?.accepted === true;
+            } catch {
+              return false;
+            }
+          },
+        })
+      : undefined;
     if (delivery?.operation !== undefined) {
-      if (delivery.operation === "queue-update") {
+      if (options?.independent || delivery.operation === "queue-update") {
         // If the queue update's response was lost, our in-memory text could predate it.
         this.#waiting.delete(sessionId);
       }
@@ -141,18 +360,7 @@ export class MessageLeadReports {
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
     const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
-    const control = (value: Record<string, unknown>) => {
-      if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
-      return this.controls.control({
-        sessionId,
-        deviceId,
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-        ...value,
-      });
-    };
-    const waiting = running ? this.#waiting.get(sessionId) : undefined;
+    const waiting = running && !options?.independent ? this.#waiting.get(sessionId) : undefined;
     const dataDir = this.controls.dataDir?.();
     if (waiting) {
       const queue = await this.controls.queue(sessionId).catch(() => null);
@@ -165,10 +373,10 @@ export class MessageLeadReports {
             sessionId,
             waiting.requestId,
             waiting.text,
-            reportId,
+            options?.reportIds ?? [reportId],
             joined,
           );
-        const updated = await control({
+        const updated = await control(live, {
           operation: "queue-update",
           requestId: delivery?.requestId ?? randomUUID(),
           queuedSubmissionId: row.id,
@@ -193,16 +401,29 @@ export class MessageLeadReports {
         dataDir,
         sessionId,
         { type: "request", id: requestId },
-        [reportId],
+        options?.reportIds ?? [reportId],
         text,
       );
-    const result = await control({ operation: running ? "queue-add" : "send", requestId, text });
+    const result = await control(live, {
+      operation: running ? "queue-add" : "send",
+      requestId,
+      text,
+    });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
-      if (result?.controlOutcome === "not-dispatched") throw new LeadReportNotDispatched(reason);
+      if (result?.controlOutcome === "not-dispatched") {
+        const occupied =
+          reason === REMOTE_ERROR_CODES.sessionOpenElsewhere ||
+          reason === REMOTE_ERROR_CODES.codexOwnerBusy ||
+          reason === REMOTE_ERROR_CODES.codexWaitingForOwner;
+        throw new LeadReportNotDispatched(
+          occupied ? REMOTE_ERROR_CODES.sessionOpenElsewhere : reason,
+        );
+      }
       throw new Error(reason);
     }
-    if (running) this.#waiting.set(sessionId, { requestId, text });
+    if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
+    if (running && !options?.independent) this.#waiting.set(sessionId, { requestId, text });
     else this.#waiting.delete(sessionId);
     return false;
   }

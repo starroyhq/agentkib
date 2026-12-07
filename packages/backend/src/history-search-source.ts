@@ -22,8 +22,12 @@ import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { dshSearchRecords } from "./agents/dsh/dsh-document";
-import { AntigravitySessions } from "./agents/antigravity/antigravity-sessions";
-import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
+import {
+  AntigravityLocalHistoryRequired,
+  AntigravitySessions,
+} from "./agents/antigravity/antigravity-sessions";
+import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
+import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
@@ -139,7 +143,13 @@ export async function readHistorySearchSource(
       return input.profiles;
     },
   };
-  const readers = new SessionReaders(store, commands, input.environment, bridge);
+  const { readers, providerPolicy } = SessionReaders.forReadWorker(
+    store,
+    commands,
+    input.environment,
+    bridge,
+    input.providerPolicyDataDir,
+  );
   const hash = createHash("sha256");
   const limitations = new Set<string>();
   const seen = new Map<string, string>();
@@ -462,21 +472,56 @@ export async function readHistorySearchSource(
         break;
       }
       case "antigravity": {
-        if (!antigravityAcpEnabled(input.environment)) {
-          const document = await readSourceSnapshot(sink, () => readers.document(input.sessionId));
+        const writer = new AntigravityWriter();
+        const permit = antigravityReadPermit(input.environment, providerPolicy);
+        const ref = native.native_ref;
+        const appHistory = () => readers.antigravityIsAppIdeReference(ref);
+        const provider = new AntigravitySessions(
+          input.environment,
+          permit,
+          async () => {
+            const refusal = await writer.refusal(true);
+            if (appHistory()) throw new AntigravityLocalHistoryRequired();
+            if (refusal) throw new Error(refusal);
+          },
+          undefined,
+          appHistory,
+        );
+        const cancel = () => provider.close();
+        const indexDocument = async (local: boolean) => {
+          const document = await readSourceSnapshot(sink, () =>
+            local
+              ? readers.antigravityLocalDocument(
+                  ref,
+                  { ...input.summary, agent: native.agent },
+                  workspace,
+                )
+              : readers.document(input.sessionId),
+          );
           sink.limit("unsupported-text-content");
           sink.limit("unsupported-tool-content");
           await emitTurns(document.turns, sink);
-          break;
-        }
-        const provider = new AntigravitySessions(input.environment);
-        const cancel = () => provider.close();
+        };
         options.signal?.addEventListener("abort", cancel, { once: true });
         try {
+          const canReplay =
+            permit() !== undefined && !appHistory() && !(await writer.refusal(true));
+          const local = appHistory();
+          if (!canReplay || local || provider.optionalReadCommand() === null) {
+            await indexDocument(local);
+            break;
+          }
           const deadline = performance.now() + 15_000;
           const snapshot = await readSourceSnapshot(sink, () =>
-            provider.readReplay(native.native_ref, deadline),
-          );
+            provider.readReplay(ref, deadline),
+          ).catch((error: unknown) => {
+            if (error instanceof AntigravityLocalHistoryRequired) return null;
+            throw error;
+          });
+          if (!snapshot) {
+            await indexDocument(true);
+            break;
+          }
           if (pathIdentity(snapshot.session.workspace) !== pathIdentity(canonicalize(workspace)))
             throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
           sink.fingerprint(stringifyAcpJson(snapshot.updates));
@@ -524,6 +569,7 @@ export async function readHistorySearchSource(
         } finally {
           options.signal?.removeEventListener("abort", cancel);
           provider.close();
+          writer.close();
         }
         break;
       }

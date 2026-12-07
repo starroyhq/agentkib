@@ -472,6 +472,29 @@ describe("a session row's menu on the desktop", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
+  it("shows pending Project Agent reports in the sidebar delete confirmation", async () => {
+    features({ delete: { available: true } });
+    open({
+      ...summary("claude-code"),
+      orchestration: { role: "lead", workers: 0, reports: 2, paused: false },
+    });
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
+    const dialog = await screen.findByRole("alertdialog");
+    const consequence =
+      "This also stops it from being a Project Agent, and 2 pending reports are discarded.";
+    expect(within(dialog).getByText(consequence)).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(`${copy.deleteClaudeDetail} ${consequence}`);
+    expect(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([copy.cancel, copy.deleteConfirm]);
+    expect(client.sessionAction).not.toHaveBeenCalled();
+  });
+
   it("is not offered for agents AgentKib does not manage", () => {
     render(
       <AppDialogProvider>

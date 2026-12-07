@@ -16,6 +16,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
+D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
+
 ## 错误与回执
 
 HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以区分明确未派发和结果未知。IPC 可能通过 JSON-RPC 错误、结果中的拒绝字段或传输错误传递。客户端按固定码处理，本地化提示独立于错误码。
@@ -46,6 +48,14 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。分页游标陈旧仍返回 409 `stale_cursor`。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
 
 CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分类的既有条目可以保留 `unclassified`，因此它的总数只能减少。新增或修改的条目需要已核实的恢复条件，已分类条目不能改回 `unclassified`。
+
+### 发送可入队
+
+获授权设备在 `/access` 读到 `sendQueueVersion: 1` 后，可在 `send` 携带 `allowQueue: true`。桌面和 Web 每次发送都按该标志声明能力。具备能力的运行时按会话状态决定直接派发或原子地追加队尾。字段缺失则照常发送。无法确认运行时支持时，宿主省略能力标志，并沿用现有发送路径。
+
+`queue-add` 也接受 `allowQueue: true`。第一阶段 Web 主机在转交运行时前丢弃该字段，操作沿用原有回执。两条路由都只接受字面值 `true` 或省略该字段。
+
+直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
 ### 流重连和限流
 
@@ -94,9 +104,61 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 远端候选可带宿主目录中的 `agent`。主机按 `/access` 的 `disabledSessionProviders` 过滤值为 `session-unavailable` 的 Agent。旧宿主可以省略 `agent`，旧客户端可以忽略这个字段，无需协商新版本。
 
+### 主控移交
+
+宿主准备好移交时，可在项目 Agent 能力中声明 `lead-transfer`，并为当前主控投影可选的 `transferRevision`。请求在 `POST /api/web/v1/managed/project-agent` 使用 `operation: "lead-transfer"`，携带源会话、目标会话、请求号和用户确认时的主控代次。换键与成功回执在同一账本事务内写入。断线后先查同号回执。旧宿主省略能力和修订字段，协议版本沿用原值。
+
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+## 继续 Worker 的上一件任务
+
+项目 Agent 概览里的 `lead.workers[].continuation` 是可选能力。字段缺失时隐藏入口，`null` 时置灰。有值时把 `turnId`、`runtimeBootId`、Worker 会话 ID 和新的 UUID 一起提交给既有的 `POST /api/web/v1/managed/project-agent`，操作名为 `continue-worker`。可选 `locale` 决定这条「继续」的语言。桌面使用对应的 `lead-worker-continue` 主机操作。
+
+回包带同一个 `requestId` 和 `controlOutcome`。结果未知时，通过 Worker 会话的发送回执核对这个请求号。宿主会复核用户权限、指派、运行代及上一轮，并在正常发送路径派发。旧宿主的概览不带该能力，旧客户端可忽略它。
+
+`lead.autoTurnWarning` 可选，包含 `reason: "auto-turn-milestone"`、`turns` 和提醒 `id`。客户端按 `id` 去重。默认里程碑不进入暂停状态。实际自动轮次过快时使用暂停原因 `auto-turn-runaway`。旧客户端仍可按现有的 `paused` 渲染暂停。
+
+
 Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主是否需要用户处理才能接收新的排队派工。字段缺失时客户端沿用旧宿主的暂停显示。可自动恢复的暂停仍可接收派工，等待原有调度条件成立后发送。需要用户处理时，宿主在入队事务里返回 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
+
+## 给用户的待办
+
+支持待办的宿主在任务汇总的 `taskSummary` 下附带 `userTodos`。缺字段时隐藏入口，空列表表示功能可用。现有六个 `groups` 原样解析。待办列表含 `open` 和 `chosen`，`count` 只包括未暂缓的 `open` 条目。来源导航 ID 仅在设备有对应读取权限时提供。
+
+配对 Web 用 `POST /api/web/v1/user-todo` 提交 `choose / close / reopen / defer`，每次带条目 `id`、`revision` 和新的 UUID `requestId`。选择提交 `optionId` 或自定义 `text`，暂不决定用 `defer` 的 `on`。返回当前条目时，以 `delivery.state` 分辨持久受理、明确未派发和结果未知。版本过期回 `todo-changed`，另一设备已选回 `todo-already-resolved`。结果未知时用原请求号核对。
+
+`todo-changed` 和 `todo-already-resolved` 在 HTTP 上返回 409，响应为 `{ accepted: false, error, reason, todo? }`。`error` 和 `reason` 同值。有权读取当前条目时可用 `todo` 刷新内容，再由用户确认。IPC 结果用 `reason`，成功结果只使用 `accepted` 和可选的 `todo`。
+
+已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
+
+## 会话活动
+
+详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时，可以只用同一父会话中可用的旧 `live.subagents` 目录。只呈现目录已有的状态，有 `readable: true` 才提供该子代理的历史入口。旧目录可保留已报告的时序，客户端不从历史猜测终态。显式 `[]` 即便同时带了旧目录也保持为空。有 `activities` 时不把旧目录拼进去。旧宿主也可能发同形状的 `activities`，字段存在不保证主机已归并历史或补齐标题。
+
+宿主数组分两类：
+
+- 进行中（`starting`、`running`、`waiting-input`、`waiting-approval`）在前；
+- 其他（`completed`、`failed`、`stopped`、`unknown`）在后。
+
+同类内按活动时间倒序。活动时间取 `endedAt`，没有时取 `startedAt`。
+
+时间只用可核验的原生记录，不得用最后更新时间、观察时间或读取时间代替。没有可核验时间的活动排在本类最后；时间相同的保持宿主顺序。客户端不按时间重排。
+
+子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略，旧宿主的 `null` 同样视为缺少时间。
+
+桌面、Web 和手机按同一规则展示活动面板。产物来自原有产物接口，有产物时先展示「输出内容」。随后在「子代理」区域先展示 `subagent`，再展示 `background-task` 和 `terminal`。后两种共用一个顺序。客户端只做稳定分组，各组保持主机数组的相对顺序。共享样例中的 `panelOrder` 是分组后的预期活动 ID，仅用于验证展示顺序。
+
+`childId` 只在该子代理记录可读时给出，客户端以有无 `childId` 决定是否提供历史入口。它不必等于活动 `id`。
+
+同一次宿主启动内，一个活动从出现到结束只用一个 `id`：实时与历史之间、转录写入前后都不变。
+
+宿主重启后，同样的原生证据得出同样的 `id`。只有缺少调用 ID 的兜底情形，允许重启后变化一次。
+
+终端跟随的 `id` 只在一次绑定内稳定，不带 `childId`。
+
+选中项的 `id` 消失时，客户端关闭对应视图，不按名称或时间猜测对应关系。
+
+`actions.stop.available` 表示该项当前可请求停止，执行时仍由主机核权。终端事件沿用既有形状，产物继续走原有的产物读取接口。会话协议版本、旧子代理接口和活动字段形状均沿用原值。 [Claude Code、Codex 与 DeepSeek Harness 样例](../../packages/runtime-protocol/test/fixtures/session-activities.json)
 
 ## Worker 汇报事件
 

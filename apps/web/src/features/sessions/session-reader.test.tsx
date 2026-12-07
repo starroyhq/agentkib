@@ -1,14 +1,16 @@
-import { SessionSendQueue } from "@agentkib/session-ui";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { useSession } from "@/features/conversation/web-session-context";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import { claudeConnectionReason } from "@agentkib/session-ui";
 import { sessionReason } from "@/features/conversation/session-copy";
+import { sessionDisplayState } from "@/features/conversation/web-session-display";
 
 vi.mock("@/features/conversation/web-session-context", () => ({
   useSession: vi.fn(),
@@ -39,6 +41,236 @@ beforeEach(() => {
   vi.mocked(useSession).mockImplementation(() => state);
 });
 afterEach(cleanup);
+
+it("replaces the Web composer during a verified restart and restores text and attachments", async () => {
+  state = {
+    ...state,
+    online: true,
+    controlReady: true,
+    busy: false,
+    canSend: true,
+    canStop: false,
+    message: "Saved draft",
+    setMessage: vi.fn(),
+    control: vi.fn(),
+    client: {
+      uploadAttachment: vi.fn(async (_: string, file: File) => ({
+        id: "staged-file",
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "1",
+      })),
+    } as never,
+    capabilities: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "idle",
+      features: { attachments: { available: true } },
+    },
+    current: { ...state.current!, agent: "claude-code" },
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        approve: false,
+        attachments: true,
+      },
+    },
+    live: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+    },
+  };
+  const view = render(<SessionReader />);
+  const editor = screen.getByRole("textbox", { name: state.t.message });
+  expect(editor).toHaveValue("Saved draft");
+  const attachment = new File(["notes"], "notes.txt", { type: "text/plain" });
+  fireEvent.paste(editor, { clipboardData: { files: [attachment] } });
+  const staged = await screen.findByRole("button", { name: "移除附件: notes.txt" });
+  (editor as HTMLTextAreaElement).setSelectionRange(1, 4);
+  state.live = { ...state.live!, status: "outcome-unknown", revision: 2, sendEnabled: false };
+  state.capabilities = {
+    sessionId: "first",
+    executionMode: "claude-managed",
+    status: "outcome-unknown",
+    features: { ...state.capabilities?.features, "writer-cleanup-restart": { available: true } },
+  };
+  view.rerender(<SessionReader />);
+  const lock = screen.getByText("写入锁定 · 需重启电脑");
+  expect(lock.closest("[data-session-composer-lock]")).toBeVisible();
+  expect(lock.closest(".reader-composer")).not.toBeNull();
+  expect(editor).not.toBeVisible();
+  expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "草稿已保留" }));
+  const draftPreview = screen.getByRole("dialog", { name: "草稿已保留" });
+  expect(draftPreview).toHaveTextContent("Saved draft");
+  expect(draftPreview).toHaveTextContent("notes.txt");
+  expect(staged).not.toBeVisible();
+
+  // The live snapshot can clear the lock before the capabilities refresh arrives.
+  state.live = { ...state.live, status: "idle", revision: 3, sendEnabled: true };
+  view.rerender(<SessionReader />);
+  expect(screen.queryByText("写入锁定 · 需重启电脑")).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: state.t.message })).toBe(editor);
+  expect(editor).toHaveValue("Saved draft");
+  expect(editor).toHaveProperty("selectionStart", 1);
+  expect(editor).toHaveProperty("selectionEnd", 4);
+  expect(staged).toBeVisible();
+  expect(screen.queryByRole("dialog", { name: "草稿已保留" })).not.toBeInTheDocument();
+});
+
+it.each([false, true])(
+  "keeps a device without send permission read-only during a write lock (advanced control: %s)",
+  (advancedControl) => {
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: false,
+      message: "",
+      client: {} as ReturnType<typeof useSession>["client"],
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: {
+          id: "browser",
+          name: "Browser",
+          accessMode: "full",
+          send: false,
+          approve: false,
+          advancedControl,
+        },
+      },
+      current: { ...state.current!, agent: "claude-code" },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        revision: 2,
+        sendEnabled: false,
+        approvals: [],
+      },
+      capabilities: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        features: { "writer-cleanup-restart": { available: true } },
+      },
+    };
+    render(
+      <>
+        <header>
+          <SessionHeaderStatus
+            locale={state.locale}
+            reconnecting={false}
+            status={sessionDisplayState(state, "web")}
+          />
+        </header>
+        <SessionReader />
+      </>,
+    );
+    expect(screen.getByText("仅可查看").closest(".reader-composer")).toBeVisible();
+    expect(screen.getByRole("banner")).toHaveTextContent("需重启电脑");
+    expect(screen.getAllByText("需重启电脑")).toHaveLength(1);
+    expect(document.querySelector("[data-session-composer-lock]")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  },
+);
+
+it("keeps the queue visible outside the writer lock and lets only pending items be removed", async () => {
+  const statuses = ["pending", "claimed", "dispatched", "unknown"] as const;
+  const queue = statuses.map((status) => ({
+    id: status,
+    status,
+    text: `Queued ${status}`,
+    actions: { delete: { available: true } },
+  }));
+  const runSessionAction = vi.fn(async () => ({ accepted: true }));
+  state = {
+    ...state,
+    online: true,
+    controlReady: false,
+    message: "",
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        approve: false,
+        advancedControl: true,
+        manage: true,
+      },
+    },
+    current: { ...state.current!, agent: "claude-code" },
+    live: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      revision: 2,
+      sendEnabled: false,
+      approvals: [],
+      questions: [],
+    },
+    capabilities: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      features: {
+        "writer-cleanup-restart": { available: true },
+        "end-process": { available: true },
+        "queue-list": { available: true },
+        "queue-delete": { available: true },
+        "queue-reorder": { available: true },
+        "queue-update": { available: true },
+      },
+    },
+    runSessionAction,
+    client: {
+      sessionQueue: vi.fn(async () => ({ sessionId: "first", data: queue, paused: true })),
+    } as never,
+  };
+  render(<SessionReader />);
+  const lock = screen.getByText("写入锁定 · 需重启电脑").closest("[data-session-composer-lock]")!;
+  const list = await screen.findByRole("list");
+  expect(list).toBeVisible();
+  expect(lock).not.toContainElement(list);
+  expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+  const rows = within(list).getAllByRole("listitem");
+  for (const [index, status] of statuses.entries()) {
+    const row = within(rows[index]!);
+    expect(row.getByText(`Queued ${status}`)).toBeVisible();
+    const remove = row.getByRole("button", { name: "移除" });
+    if (status === "pending") expect(remove).toBeEnabled();
+    else {
+      expect(remove).toBeDisabled();
+      expect(remove).not.toHaveAttribute("title");
+    }
+    expect(row.getAllByRole("button")).toEqual([remove]);
+  }
+  await act(async () => fireEvent.click(within(rows[0]!).getByRole("button", { name: "移除" })));
+  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
+    queuedSubmissionId: "pending",
+  });
+});
 
 function viewport(height = 1200) {
   const node = state.scroll.current!;
@@ -195,14 +427,7 @@ it.each([
   },
 );
 
-it("resumes a retired uncertain send from the empty queue panel", async () => {
-  const queue = vi.fn(async () => ({
-    sessionId: "first",
-    paused: true,
-    requiresResume: true,
-    data: [],
-  }));
-  const runSessionAction = vi.fn(async () => ({ accepted: true }));
+it("previews the assigned task in the Web queue without its project notice", async () => {
   const session = {
     selected: "first",
     locale: "en-US",
@@ -214,23 +439,92 @@ it("resumes a retired uncertain send from the empty queue panel", async () => {
       experimentalEnabled: true,
       device: { id: "device", advancedControl: true, send: true },
     },
-    live: {
-      sessionId: "first",
-      schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
+    live: { sessionId: "first" },
+    capabilities: { sessionId: "first", features: { "queue-list": { available: true } } },
+    client: {
+      sessionQueue: vi.fn(async () => ({
+        sessionId: "first",
+        data: [
+          {
+            id: "queued",
+            status: "pending",
+            text: "Project Agent notice:\nRelease status.\n\nTask from your Project Agent:\nRun tests.",
+          },
+        ],
+      })),
     },
-    capabilities: {
-      sessionId: "first",
-      features: { "queue-list": { available: true }, "queue-resume": { available: true } },
-    },
-    client: { sessionQueue: queue },
-    runSessionAction,
   } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
   render(<SessionSendQueue session={session} agent="devin" />);
-  const resume = await screen.findByRole("button", { name: "Resume" });
-  expect(resume).toBeEnabled();
-  await act(async () => fireEvent.click(resume));
-  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", undefined);
+  expect(await screen.findByText("Run tests.")).toHaveAttribute("title", "Run tests.");
+  expect(screen.queryByText(/Release status/)).not.toBeInTheDocument();
 });
+
+it.each([false, true])(
+  "offers one queue recovery action when inline items are visible: %s",
+  async (hasItems) => {
+    const queue = vi.fn(async () => ({
+      sessionId: "first",
+      paused: true,
+      requiresResume: true,
+      data: hasItems ? [{ id: "pending", status: "pending", text: "Queued task" }] : [],
+    }));
+    const runSessionAction = vi.fn(async () => ({ accepted: true }));
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: true,
+      message: "",
+      setMessage: vi.fn(),
+      current: { ...state.current!, agent: "claude-code" },
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: { id: "device", advancedControl: true, send: true },
+      },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        revision: 3,
+        approvals: [],
+        schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
+      },
+      capabilities: {
+        sessionId: "first",
+        features: { "queue-list": { available: true }, "queue-resume": { available: true } },
+      },
+      client: { sessionQueue: queue },
+      runSessionAction,
+    } as unknown as ReturnType<typeof useSession>;
+    render(<SessionReader />);
+    const resumeName = hasItems ? "恢复队列" : "恢复";
+    const resume = await screen.findByRole("button", { name: resumeName });
+    expect(resume).toBeEnabled();
+    if (hasItems) {
+      const list = screen.getByRole("list", { name: "待发队列" });
+      expect(list).toHaveTextContent("Queued task");
+      expect(list).not.toContainElement(resume);
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      queue.mockRejectedValueOnce(new Error("queue read failed"));
+      act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
+      const retry = await screen.findByRole("button", { name: "重试" });
+      expect(list).toHaveTextContent("Queued task");
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      await act(async () => fireEvent.click(retry));
+      await screen.findByRole("button", { name: resumeName });
+    } else {
+      expect(screen.queryByRole("list", { name: "待发队列" })).not.toBeInTheDocument();
+    }
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: resumeName })));
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-resume",
+      ...(hasItems ? [undefined] : []),
+    );
+  },
+);
 
 describe("conversation reading position", () => {
   it("shows the source of an observed DSH turn and removes the spinner when observation ends", () => {

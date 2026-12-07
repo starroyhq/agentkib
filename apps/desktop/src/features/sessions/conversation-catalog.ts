@@ -7,6 +7,7 @@ import {
   ApiError,
   applyConversationCatalogPatch,
   conversationCatalogPatch,
+  hasOnlyCatalogScanProgress,
   rememberConversationCatalogPatch,
   type ConversationCatalog,
   type ConversationCatalogPatch,
@@ -27,6 +28,7 @@ import {
   mergeCatalogSessions,
   retryStaleCatalogRead,
   SESSION_CATALOG_RUNTIME_CHANGED,
+  SESSION_CATALOG_TODOS_CHANGED,
   type IncompleteSessionSource,
 } from "./session-query";
 
@@ -615,6 +617,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
               (event.type === "invalidate" && event.payload.domains.includes("catalog")))
           ) {
             const patch = event.type === "invalidate" && conversationCatalogPatch(event.payload);
+            if (!patch) window.dispatchEvent(new Event(SESSION_CATALOG_TODOS_CHANGED));
             if (patch) applyCatalogPatch(patch);
             else if (event.type !== "snapshot" || !pending) scheduleCatalogRefresh();
           }
@@ -667,6 +670,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     ready:
       !enabled || !indexEnabled || !bridge || (currentHost && catalogObservers > 0 && state.ready),
     complete: !enabled || !indexEnabled || !bridge || (currentHost && state.complete),
+    progressOnly: currentHost && hasOnlyCatalogScanProgress(state.incompleteSources),
     sourceIssues: enabled && indexEnabled && currentHost ? visible.issues : undefined,
   };
 }

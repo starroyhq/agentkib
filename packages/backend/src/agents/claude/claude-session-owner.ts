@@ -374,10 +374,14 @@ export class ClaudeSessionOwnerProbe {
     share?: ClaudeOwnerObservationShare,
     managedPid: number | null = null,
     workspace?: string,
+    refuseOtherOwners = false,
   ): Promise<ClaudeForegroundProcess | undefined> {
     const report = await (share ? (share.current ??= this.observe()) : this.observe());
     const owner = this.#evaluate(report, nativeId, managedPid);
-    if (owner.kind !== "interactive") return;
+    if (owner.kind !== "interactive") {
+      if (refuseOtherOwners && owner.kind !== "idle") throw new Error("claude-owner-busy");
+      return;
+    }
     const processRow = report.processes?.get(owner.pid);
     if (!processRow) return;
     const foreground = report.registry.entries.some(
@@ -392,12 +396,17 @@ export class ClaudeSessionOwnerProbe {
         typeof value.procStart === "string" &&
         normalizedStart(value.procStart) === processRow.start,
     );
-    if (
-      !foreground ||
-      this.#evaluate(report, nativeId, workspace === undefined ? owner.pid : managedPid, owner.pid)
-        .kind !== "idle"
-    )
+    if (!foreground) return;
+    const other = this.#evaluate(
+      report,
+      nativeId,
+      workspace === undefined ? owner.pid : managedPid,
+      owner.pid,
+    );
+    if (other.kind !== "idle") {
+      if (refuseOtherOwners) throw new Error("claude-owner-busy");
       return;
+    }
     return { pid: owner.pid, start: processRow.start };
   }
 

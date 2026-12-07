@@ -1,4 +1,13 @@
-import { antigravityOptionChoices } from "./antigravity-config-options";
+import {
+  antigravityAdoptNativeMode,
+  antigravityConfigOptionsOf,
+  antigravityModeUpdate,
+  antigravityOptionChoices,
+  antigravityObserveModelEcho,
+  antigravityOptionsChanged,
+  type AntigravityOptionWrite,
+  antigravitySettingsInOrder,
+} from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -17,7 +26,11 @@ import {
   MAX_ACP_PROMPT_BYTES,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
-import { stringifyAcpJson } from "../../acp-json";
+import {
+  CONFIGURED_MCP_TOOL,
+  isCliMcpToolName,
+  normalizeCliToolCall,
+} from "./antigravity-cli-tool-call";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   antigravityAcpReportProof,
@@ -26,7 +39,7 @@ import {
 } from "../../acp-worker-report-prompt";
 import type { AcpPromptBlock } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
-import { antigravityAcpArgs } from "./antigravity-sessions";
+import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import {
   createContextUsageGeneration,
   projectContextUsage,
@@ -39,7 +52,6 @@ const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
 const MAX_APPROVAL_DETAILS_BYTES = 64 * 1024;
 const MAX_UPDATES = 4096;
-const CONFIGURED_MCP_TOOL = "call_mcp_tool";
 const DISPATCHING_TURN_ID = "agentkib-prompt-dispatch-in-progress";
 const PROMPT_STOP_REASONS = new Set([
   "end_turn",
@@ -67,7 +79,7 @@ type ReportableSend = {
 type AntigravityTurnObserver = {
   started?(requestId: string): void;
   waiting(turnId: string): void;
-  ended(turnId: string, outcome: string, durationMs: number, replyText: string | null): void;
+  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
 };
 
 function acpIdText(value: AcpId): string {
@@ -93,22 +105,17 @@ function isRecord(value: unknown): value is JsonRecord {
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeAttach?(): Promise<void>;
-  beforeConfigure?(): Promise<void>;
+  beforeConfigure?(sessionId: string): Promise<void>;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
   create?: boolean;
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
+  confirmSettings?: boolean;
+  onIdle?(): void;
+  onNativeMode?(mode: string): void;
 };
-
-/** The ACP options (`configOptions`) a session response or update carries. */
-export function configOptionsOf(value: unknown): JsonRecord[] | undefined {
-  if (!isRecord(value) || !Array.isArray(value.configOptions)) return undefined;
-  return value.configOptions.filter(
-    (option): option is JsonRecord => isRecord(option) && typeof option.id === "string",
-  );
-}
 
 /** Why Antigravity could not run a turn, in the reason codes clients explain. */
 export function antigravityTurnFailure(message: string): string {
@@ -124,7 +131,12 @@ export class AntigravityManagedRunner {
   #cli = false;
   /** The session's own ACP options (model, thought level, mode), as Antigravity last told. */
   #configOptions: JsonRecord[] = [];
-  #confirmedMode?: string;
+  #confirmedConfig: readonly JsonRecord[] = [];
+  #expectedSettings?: Record<string, string>;
+  #onIdle?: () => void;
+  #onNativeMode?: (mode: string) => void;
+  #settingOptions = false;
+  #settingWrite?: AntigravityOptionWrite;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
@@ -132,6 +144,7 @@ export class AntigravityManagedRunner {
   >();
   #status = "idle";
   #revision = 0;
+  #settingsRevisionFloor = 0;
   #turnId: string | null = null;
   #completedTurn: string | null = null;
   #planProgress: SessionPlanProgress | null = null;
@@ -175,7 +188,7 @@ export class AntigravityManagedRunner {
       payload: JsonRecord,
       live: JsonRecord,
     ) => void,
-    private readonly recoverHistory?: () => Promise<JsonRecord[]>,
+    private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
     private readonly observeTurn?: AntigravityTurnObserver,
   ) {}
 
@@ -252,19 +265,21 @@ export class AntigravityManagedRunner {
             : await client.loadSession(sessionId, workspace, mcpServers);
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
-      await options.beforeConfigure?.();
+      await options.beforeConfigure?.(runner.sessionId);
       runner.#readConfig(attached);
-      // The person's choices apply before the next message: Antigravity keeps a session's model
-      // and mode, but a resumed session starts again at the default thought level.
-      for (const [id, value] of Object.entries(options.config ?? {})) {
+      // A new ACP process can report defaults after loading an existing session.
+      const settings = options.confirmSettings
+        ? runner.#attachmentSettings(options.config)
+        : (options.config ?? {});
+      for (const [id, value] of antigravitySettingsInOrder(settings)) {
         const verify = options.create && id === "mode";
-        if (runner.option(id) === value) continue;
+        const restore = options.confirmSettings && !options.create && options.config?.[id];
+        if (!restore && runner.option(id) === value) continue;
         if (
           verify &&
           !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
         )
           throw new Error("create-permission-unconfirmed");
-
         let changed: unknown;
         try {
           changed = await runner.#waitForResponse(
@@ -280,6 +295,12 @@ export class AntigravityManagedRunner {
         if (verify && runner.option("mode") !== value)
           throw new Error("create-permission-unconfirmed");
       }
+      if (options.confirmSettings) {
+        runner.#verifySettings(settings);
+        runner.#expectedSettings = settings;
+      }
+      runner.#onIdle = options.onIdle;
+      runner.#onNativeMode = options.onNativeMode;
       // Attachment replays native history. It establishes the baseline, not a live turn.
       runner.#items.clear();
       runner.#messageText.clear();
@@ -288,7 +309,7 @@ export class AntigravityManagedRunner {
       runner.#updateCount = 0;
       runner.#legacyMessageIndex = 0;
       runner.#status = "idle";
-      runner.#revision = initialRevision;
+      runner.#settingsRevisionFloor = runner.#revision = initialRevision;
       runner.#publishSnapshot();
       runner.#pump = runner.#consume();
       return runner;
@@ -332,44 +353,101 @@ export class AntigravityManagedRunner {
   }
 
   option(id: string): string | undefined {
-    if (id === "mode") return this.#confirmedMode;
-    const value = this.#configOptions.find((option) => option.id === id)?.currentValue;
-    return typeof value === "string" ? value : undefined;
+    const value = this.#confirmedConfig.find((option) => option.id === id)?.currentValue;
+    return typeof value === "string" && value ? value : undefined;
   }
 
   #readConfig(result: unknown): void {
-    const config = configOptionsOf(result);
+    const config = antigravityConfigOptionsOf(result);
     this.#configOptions = config ?? this.#configOptions;
-    // A setting can reset other choices. An old catalog cannot confirm the effective mode.
-    const mode = config?.find(({ id }) => id === "mode")?.currentValue;
-    this.#confirmedMode = typeof mode === "string" ? mode : undefined;
+    // A settings change can reset other choices. A previous catalog cannot confirm any value.
+    this.#confirmedConfig = config ?? [];
+  }
+
+  #attachmentSettings(config?: Record<string, string>): Record<string, string> {
+    const model = config?.model ?? this.option("model");
+    const mode = config?.mode ?? this.option("mode");
+    if (!model || !mode) throw new AcpUndispatchedError("session-unavailable");
+    return { model, mode, ...config };
+  }
+
+  #verifySettings(expected: Record<string, string>): void {
+    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
+    this.close();
+    throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  get confirmedSettings(): Readonly<Record<string, string>> {
+    return this.#expectedSettings ?? {};
   }
 
   /** Sets the session's own ACP options while no turn runs; the next turn uses them. */
   async setOptions(
     changes: Record<string, string>,
     expectedRevision: number,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (id: string, value: string) => void,
+    allowDisplayDrift = false,
   ): Promise<void> {
     this.#checkRevision(expectedRevision);
-    if (this.#status !== "idle" || this.#turnId !== null || this.#recoveringHistory)
-      throw new Error("session-busy");
-    const pending = Object.entries(changes).filter(([id, value]) => this.option(id) !== value);
-    if (!pending.length) return;
-    beforeDispatch?.();
+    if (!this.#idleForWrite()) throw new Error("session-busy");
+    const expected = { ...this.#expectedSettings, ...changes };
+    const floor = this.#settingsRevisionFloor;
+    let written = false;
+    this.#settingOptions = true;
     try {
-      for (const [id, value] of pending) {
-        this.#confirmedMode = undefined;
-        const request = await this.client.setConfigOption(this.sessionId, id, value);
+      for (const [id, value] of antigravitySettingsInOrder(expected)) {
+        if (this.option(id) === value) continue;
+        const request = await this.client.setConfigOption(this.sessionId, id, value, () => {
+          if (
+            floor !== this.#settingsRevisionFloor ||
+            (!written && !allowDisplayDrift && expectedRevision !== this.#revision)
+          )
+            throw new AcpUndispatchedError("stale-or-disabled-control");
+          beforeDispatch?.(id, value);
+          written = true;
+          this.#settingWrite = { id, value };
+        });
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
+        const priorOptions = this.#confirmedConfig;
         this.#readConfig(result);
+        this.#verifySettings({ [id]: value });
+        if (antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite))
+          throw new AcpUndispatchedError("stale-or-disabled-control");
+        this.#settingWrite = undefined;
       }
+      this.#verifySettings(expected);
+      if (floor !== this.#settingsRevisionFloor)
+        throw new AcpUndispatchedError("stale-or-disabled-control");
+      if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
-      this.#revision += 1;
-      this.#publishSnapshot();
+      this.#settingWrite = undefined;
+      this.#settingOptions = false;
+      if (written) this.invalidateSettingsScope();
     }
+  }
+
+  #idleForWrite(): boolean {
+    return (
+      this.#status === "idle" &&
+      this.#turnId === null &&
+      !this.#recoveringHistory &&
+      !this.#settingOptions
+    );
+  }
+
+  invalidateSettingsScope(): void {
+    this.#settingsRevisionFloor = ++this.#revision;
+    this.#publishSnapshot();
+  }
+
+  get settingsRevisionFloor(): number {
+    return this.#settingsRevisionFloor;
+  }
+
+  acceptsSettingsRevision(revision: number): boolean {
+    return this.#settingsRevisionFloor <= revision && revision <= this.#revision;
   }
 
   snapshot(): JsonRecord {
@@ -389,12 +467,7 @@ export class AntigravityManagedRunner {
         { ...this.#usage, reportGeneration: this.#usageGeneration },
         this.#revision,
       ),
-      sendEnabled:
-        !this.#closed &&
-        this.#status === "idle" &&
-        this.#turnId === null &&
-        !this.#recoveringHistory &&
-        !this.#liveCompactionIds.size,
+      sendEnabled: !this.#closed && this.#idleForWrite() && !this.#liveCompactionIds.size,
       stopEnabled:
         !this.#closed &&
         this.#turnId !== null &&
@@ -443,13 +516,11 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#liveCompactionIds.size) throw new AcpUndispatchedError();
-    if (this.#status !== "idle" || this.#turnId !== null || this.#recoveringHistory)
-      throw new Error("session-busy");
+    if (!this.#idleForWrite()) throw new Error("session-busy");
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
     this.#pendingUsage();
-    this.#revision += 1;
-    this.#publishSnapshot();
+    this.invalidateSettingsScope();
     try {
       const startedAt = performance.now();
       const reportableTurn = reporting && {
@@ -502,14 +573,12 @@ export class AntigravityManagedRunner {
       };
       this.#items.set(String(item.id), item);
       this.#reason = null;
-      this.#revision += 1;
-      this.#publishSnapshot();
+      this.invalidateSettingsScope();
     } catch (error) {
       if (error instanceof AcpUndispatchedError) {
         this.#turnId = null;
         this.#status = "idle";
-        this.#revision += 1;
-        this.#publishSnapshot();
+        this.invalidateSettingsScope();
         throw error;
       }
       this.#fail(error);
@@ -535,8 +604,7 @@ export class AntigravityManagedRunner {
       if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";
-      this.#revision += 1;
-      this.#publishSnapshot();
+      this.invalidateSettingsScope();
     } catch (error) {
       if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
@@ -571,8 +639,7 @@ export class AntigravityManagedRunner {
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
-      this.#revision += 1;
-      this.#publishSnapshot();
+      this.invalidateSettingsScope();
     } catch (error) {
       if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
@@ -632,11 +699,25 @@ export class AntigravityManagedRunner {
     let changed = false;
     let outcome: string | undefined;
     const previousStatus = this.#status;
+    const previousCompacting = this.#liveCompactionIds.size > 0;
+    let settingsChanged = false;
     if (event.type === "session-update") {
       // Antigravity announces a new session's commands before `session/new` names it.
       if (!this.sessionId && replay) return;
       if (event.sessionId !== this.sessionId) throw new Error("ACP session identity changed");
-      this.#applyUpdate(event.update, replay);
+      const update = event.update;
+      const configChanged =
+        update.sessionUpdate === "config_option_update" ||
+        update.sessionUpdate === "current_mode_update";
+      const priorOptions = this.#confirmedConfig;
+      const displayOnly =
+        ["available_commands_update", "usage_update", "session_info_update"].includes(
+          String(update.sessionUpdate),
+        ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
+      this.#applyUpdate(update, replay);
+      settingsChanged = configChanged
+        ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)
+        : !displayOnly;
       if (event.update.sessionUpdate === "plan") {
         // Load/replay does not identify the prompt a plan belongs to.
         if (
@@ -649,7 +730,7 @@ export class AntigravityManagedRunner {
         const plan = acpPlanUpdate(event.update, this.#turnId, this.#planProgress);
         if (plan) {
           this.#planProgress = plan;
-          this.#revision += 1;
+          this.#revision++;
           this.publish?.(
             "state",
             { planProgress: plan, revision: this.#revision },
@@ -699,14 +780,25 @@ export class AntigravityManagedRunner {
       this.#cancellingAt = null;
       this.#approvals.clear();
       this.#historySyncPending = true;
+      if (!replay) this.#onIdle?.();
       this.#recoveringHistory = Boolean(
         this.recoverHistory && this.client.compatibility?.loadSession,
       );
       changed = true;
     }
     if (!replay && changed) {
-      this.#revision += 1;
+      this.#revision++;
+      if (
+        settingsChanged ||
+        this.#status !== previousStatus ||
+        previousCompacting !== this.#liveCompactionIds.size > 0
+      )
+        this.#settingsRevisionFloor = this.#revision;
       this.#publishSnapshot();
+      const recovery =
+        outcome !== undefined && this.#recoveringHistory && this.recoverHistory
+          ? this.#recoverNativeHistory(this.recoverHistory)
+          : undefined;
       const turn = this.#reportableTurn;
       const observer = this.observeTurn;
       if (turn) {
@@ -716,9 +808,10 @@ export class AntigravityManagedRunner {
           this.#reportableTurn = undefined;
           const durationMs = performance.now() - turn.startedAt;
           const replyText = Array.from(this.#messageText.values()).at(-1) ?? null;
-          const terminalOutcome = outcome;
+          const terminalOutcome = outcome,
+            endedAt = Date.now();
           const nativeUserMessage = turn.prompt?.match();
-          void turn.accepted.then((accepted) => {
+          void turn.accepted.then(async (accepted) => {
             if (!accepted) return;
             if (nativeUserMessage)
               turn.onNativeUserMessage?.(antigravityAcpReportProof(nativeUserMessage));
@@ -728,7 +821,9 @@ export class AntigravityManagedRunner {
                 turn_id: turn.requestId,
                 content: replyText,
               };
-            observer?.ended(turn.requestId, terminalOutcome, durationMs, replyText);
+            // A Lead can dispatch as soon as this report arrives.
+            await recovery;
+            observer?.ended(turn.requestId, terminalOutcome, durationMs, replyText, endedAt);
           });
         } else if (previousStatus !== "waiting-approval" && this.#status === "waiting-approval") {
           void turn.accepted.then((accepted) => {
@@ -737,14 +832,6 @@ export class AntigravityManagedRunner {
         }
       }
     }
-    if (
-      !replay &&
-      changed &&
-      event.type === "response" &&
-      event.method === "session/prompt" &&
-      this.#recoveringHistory
-    )
-      void this.#recoverNativeHistory();
   }
 
   #applyUpdate(update: JsonRecord, replay: boolean): void {
@@ -755,12 +842,13 @@ export class AntigravityManagedRunner {
       turn.prompt.observe(update);
       turn.nativeStart(turn.prompt.match());
     }
-    if (update.sessionUpdate === "config_option_update") {
-      this.#readConfig(update);
-      return;
-    }
-    if (update.sessionUpdate === "current_mode_update") {
-      if (update.currentModeId !== this.#confirmedMode) this.#confirmedMode = undefined;
+    if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
+      if (update.sessionUpdate === "config_option_update") this.#readConfig(update);
+      else
+        this.#confirmedConfig = antigravityModeUpdate(this.#confirmedConfig, update.currentModeId);
+      // Explicit writes must be confirmed by their own response, not a notification.
+      if (!replay && !this.#settingOptions)
+        antigravityAdoptNativeMode(this.#expectedSettings, this.option("mode"), this.#onNativeMode);
       return;
     }
     const wasCompacting = this.#liveCompactionIds.size > 0;
@@ -782,7 +870,7 @@ export class AntigravityManagedRunner {
       }
       return;
     }
-    if (["current_model_update", "config_option_update"].includes(String(update.sessionUpdate))) {
+    if (update.sessionUpdate === "current_model_update") {
       this.#awaitingOrdinaryContext = true;
       this.#usage = {
         ...this.#usage,
@@ -1015,9 +1103,9 @@ export class AntigravityManagedRunner {
     this.#status = "waiting-approval";
   }
 
-  async #recoverNativeHistory(): Promise<void> {
+  async #recoverNativeHistory(read: () => Promise<JsonRecord[] | undefined>): Promise<void> {
     try {
-      const items = await this.recoverHistory?.();
+      const items = await boundAntigravityHistoryRecovery(read);
       if (items) {
         let bytes = 0;
         for (const item of items) {
@@ -1041,8 +1129,7 @@ export class AntigravityManagedRunner {
     } finally {
       if (this.#closed) return;
       this.#recoveringHistory = false;
-      this.#revision += 1;
-      this.#publishSnapshot();
+      this.invalidateSettingsScope();
     }
   }
 
@@ -1074,8 +1161,7 @@ export class AntigravityManagedRunner {
       state: this.#usage.available ? "stale" : "unavailable",
       reason: "connection-unavailable",
     };
-    this.#revision += 1;
-    this.#publishSnapshot();
+    this.invalidateSettingsScope();
   }
 
   #publishSnapshot(): void {
@@ -1201,13 +1287,6 @@ function permissionLocationsMatch(
   );
 }
 
-function isCliMcpToolName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^mcp_[A-Za-z0-9][A-Za-z0-9_-]*_[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)
-  );
-}
-
 function configuredMcpDetails(input: JsonRecord) {
   const { Arguments: args, ServerName: server, ToolName: tool } = input;
   const label = /^[A-Za-z0-9_.-]{1,256}$/;
@@ -1222,49 +1301,6 @@ function configuredMcpDetails(input: JsonRecord) {
     return null;
   // The orchestrator may delegate shell approvals to a lead, but not MCP approvals.
   return { kind: "other", title: `${server} / ${tool}`, rawInput: args };
-}
-
-/**
- * The CLI's `agy acp` (1.5.14) names its tools' inputs its own way (`CommandLine`; `Path`,
- * `Target` and `Replacement` beside a diff) and repeats them as `args`. They are mapped onto the
- * shapes checked below; an edit is shown by its diff alone, whose paths the CLI also lists as
- * locations under another spelling of the same directory.
- */
-function normalizeCliToolCall(source: JsonRecord): JsonRecord {
-  const { sessionUpdate: _update, args: _args, ...call } = source;
-  const input = isRecord(source.rawInput)
-    ? source.rawInput
-    : isRecord(source.args)
-      ? source.args
-      : undefined;
-  // Locally configured MCP calls use kind "execute" but do not run a shell command.
-  if (
-    source.name === CONFIGURED_MCP_TOOL ||
-    (source.kind === "other" && isCliMcpToolName(source.name))
-  ) {
-    const matching =
-      source.rawInput == null ||
-      source.args == null ||
-      stringifyAcpJson(source.rawInput) === stringifyAcpJson(source.args);
-    return { ...call, rawInput: matching ? input : undefined };
-  }
-  if (source.kind === "execute" && input && typeof input.CommandLine === "string") {
-    const cwd = typeof input.Cwd === "string" ? input.Cwd : undefined;
-    return { ...call, rawInput: { command: input.CommandLine, ...(cwd ? { cwd } : {}) } };
-  }
-  if (source.kind === "edit" && Array.isArray(source.content) && source.content.length) {
-    const { rawInput: _input, locations: _locations, ...rest } = call;
-    return {
-      ...rest,
-      // A new file's diff has no old text.
-      content: source.content.map((part) =>
-        isRecord(part) && part.type === "diff" && part.oldText === undefined
-          ? { ...part, oldText: null }
-          : part,
-      ),
-    };
-  }
-  return call;
 }
 
 function projectPermissionToolCall(

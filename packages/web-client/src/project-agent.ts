@@ -2,6 +2,10 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as TEAM,
+  type ProjectAgentTeamCoverInput,
+  type ProjectAgentTeamSaveInput,
+  type ProjectAgentTeamSettings,
   REMOTE_REQUEST_PATH,
 } from "@agentkib/runtime-protocol";
 import { ApiError } from "./api-error";
@@ -19,7 +23,15 @@ export type {
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
+  ProjectAgentTeamCoverInput,
+  ProjectAgentTeamOverview,
+  ProjectAgentTeamPositionAssignment,
+  ProjectAgentTeamSaveInput,
+  ProjectAgentTeamSettings,
+  ProjectAgentTeamTemplate,
   ProjectAgentWorkerEligibility,
+  ProjectAgentWorkerContinuation,
+  ProjectAgentAutoTurnWarning,
   RemoteErrorCode,
   RemoteErrorRetry,
   WorkerRole,
@@ -36,6 +48,9 @@ import type {
   ProjectAgentNotice,
   ProjectAgentReviewSummary,
   ProjectAgentWorkerEligibility,
+  ProjectAgentWorkerContinuation,
+  ProjectAgentAutoTurnWarning,
+  ProjectAgentTeamOverview,
 } from "@agentkib/runtime-protocol";
 
 /** A session's part in delegation (docs/agents/project-agent.md). */
@@ -52,6 +67,7 @@ export type SessionOrchestration =
       reports?: number;
       /** The host could not verify pending report counts. */
       reportsUnavailable?: true;
+      autoTurnWarning?: ProjectAgentAutoTurnWarning;
       /** Delegation requires the user's attention. */
       requiresUser?: true;
     }
@@ -93,6 +109,33 @@ export interface ManageProjectAgentInput {
   role?: WorkerRoleInput | null;
 }
 
+export interface ContinueProjectAgentWorkerInput extends ProjectAgentWorkerContinuation {
+  operation: "continue-worker";
+  sessionId: string;
+  worker: string;
+  requestId: string;
+  locale?: string;
+}
+
+export interface ContinueProjectAgentWorkerResult {
+  accepted: boolean;
+  requestId: string;
+  controlOutcome: "accepted" | "not-dispatched" | "unknown";
+  reason?: RemoteErrorCode;
+}
+
+export function continueProjectAgentWorker(
+  client: Pick<import("./index").WebClient, "request">,
+  body: ContinueProjectAgentWorkerInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ContinueProjectAgentWorkerResult>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    body,
+    signal,
+  );
+}
+
 export interface WorkerModelSettings {
   model: { id: string; label: string } | null;
   reasoningEffort: string | null;
@@ -123,6 +166,43 @@ export function projectAgentAssignmentPath(sessionId?: string): string {
   return REMOTE_REQUEST_PATH.managedProjectAgent + "?" + query;
 }
 
+export function readProjectAgentTeam(
+  client: Pick<import("./index").WebClient, "request">,
+  sessionId: string,
+  signal?: AbortSignal,
+) {
+  const query = new URLSearchParams({ sessionId, operation: TEAM.readQueryOperation });
+  return client.request<ProjectAgentTeamSettings>(
+    `${REMOTE_REQUEST_PATH.managedProjectAgent}?${query}`,
+    undefined,
+    signal,
+  );
+}
+
+export function saveProjectAgentTeam(
+  client: Pick<import("./index").WebClient, "request">,
+  input: ProjectAgentTeamSaveInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ProjectAgentTeamSettings>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    { ...input, operation: TEAM.saveWireOperation },
+    signal,
+  );
+}
+
+export function setProjectAgentTeamCover(
+  client: Pick<import("./index").WebClient, "request">,
+  input: ProjectAgentTeamCoverInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ProjectAgentState>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    { ...input, operation: TEAM.coverWireOperation },
+    signal,
+  );
+}
+
 export async function verifyProjectAgentAssignment(
   result: Promise<ProjectAgentAssignWorkersResult>,
 ): Promise<ProjectAgentAssignWorkersResult> {
@@ -143,12 +223,14 @@ export interface ProjectAgentState {
   sessionId: string;
   /** Absent on older hosts and when no notice is active. */
   readonly notice?: ProjectAgentNotice;
+  team?: ProjectAgentTeamOverview;
   paused: boolean;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
   reason: string | null;
   scope: ProjectAgentScope;
   pendingReports: number;
+  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   /** Worker role edits, oldest first. Absent on hosts without role editing. */
   roleChanges?: WorkerRoleChange[];
   /** Active reviews whose participants are both visible to this client. */
@@ -160,9 +242,13 @@ export interface ProjectAgentState {
     stateReason?: RemoteErrorCode;
     /** Whether a turn runs that the person can stop from the panel; absent on older hosts. */
     stopEnabled?: boolean;
+    /** Absent for unsupported Workers. Null means supported and currently disabled. */
+    continuation?: ProjectAgentWorkerContinuation | null;
     eligibility?: ProjectAgentWorkerEligibility;
     title: string | null;
     role?: WorkerRole;
+    roleId?: string;
+    positionId?: string;
     lastReportAt: string | null;
     /** The host's current Worker model settings, when available. */
     settings?: WorkerModelSettings;

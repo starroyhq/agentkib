@@ -157,6 +157,93 @@ describe("composer model picker", () => {
     },
   );
 
+  it.each([
+    [
+      "en-US",
+      {
+        none: "None",
+        off: "Off",
+        minimal: "Minimal",
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "Extra high",
+        max: "Max",
+        ultra: "Ultra",
+      },
+    ],
+    [
+      "zh-CN",
+      {
+        none: "无",
+        off: "关闭",
+        minimal: "最低",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "极高",
+        max: "最高",
+        ultra: "Ultra",
+      },
+    ],
+    [
+      "zh-Hant",
+      {
+        none: "無",
+        off: "關閉",
+        minimal: "最低",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "極高",
+        max: "最高",
+        ultra: "Ultra",
+      },
+    ],
+    [
+      "ja-JP",
+      {
+        none: "なし",
+        off: "オフ",
+        minimal: "最小",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "超高",
+        max: "最大",
+        ultra: "Ultra",
+      },
+    ],
+  ] as const)(
+    "aligns all reasoning effort labels in %s across composerModelCopy, composerTerm, and picker",
+    async (locale, expected) => {
+      expect(composerModelCopy[locale].efforts).toEqual(expected);
+      for (const [level, label] of Object.entries(expected)) {
+        expect(composerTerm(locale, level)).toBe(label);
+      }
+
+      for (const level of ["xhigh", "max"] as const) {
+        const value = settings();
+        value.current = { modelId: "sol", effort: level };
+        value.options.models[0]!.efforts = ["minimal", "low", "medium", "high", "xhigh", "max"];
+        props.locale = locale;
+        props.settings = value;
+        props.selection = { modelId: "sol", effort: level };
+        render(<ComposerModelPicker {...props} />);
+
+        const trigger = screen.getByRole("button", {
+          name: `${composerModelCopy[locale].chooseEffort}: GPT Sol · ${expected[level]}`,
+        });
+        expect(trigger).toBeVisible();
+        const popup = await openPicker();
+        expect(
+          within(popup).getByRole("slider", { name: composerModelCopy[locale].chooseEffort }),
+        ).toHaveAttribute("aria-valuetext", expected[level]);
+        cleanup();
+      }
+    },
+  );
+
   it("keeps a single effort and the service tier visible without disabled-reason tooltips", async () => {
     const catalog = settings();
     catalog.options.models[0].efforts = ["high"];

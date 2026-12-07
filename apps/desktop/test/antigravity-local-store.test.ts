@@ -329,7 +329,13 @@ describe("Antigravity App ownership without a per-session lock", () => {
   );
   it
     .runIf(process.platform !== "win32")
-    .each(["first page", "document", "search", "ACP cursor"] as const)(
+    .each([
+      "first page",
+      "document",
+      "search",
+      "search after writer refusal",
+      "ACP cursor",
+    ] as const)(
     "uses the correct source for %s when a protobuf appears before native load",
     async (read) => {
       const f = fixture();
@@ -343,6 +349,11 @@ describe("Antigravity App ownership without a per-session lock", () => {
         providerPolicy: new ProviderPolicy(f.home, environment),
       });
       const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+      if (read === "search after writer refusal")
+        writer.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+          renameSync(saved, trajectory);
+          return "session-open-elsewhere";
+        });
       if (read === "ACP cursor") renameSync(saved, trajectory);
       const loadSession = AntigravityAcp.prototype.loadSession;
       const load = vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementation(function (
@@ -413,6 +424,10 @@ describe("Antigravity App ownership without a per-session lock", () => {
           );
           expect(result.status).toBe("partial");
           expect(records).toEqual(["你好\n", "Reply\n", "Second", "Done"]);
+          if (read === "search after writer refusal") {
+            expect(writer).toHaveBeenCalledTimes(2);
+            expect(load).not.toHaveBeenCalled();
+          }
         }
         expect(readFileSync(log, "utf8")).toContain("session/list");
         expect(readFileSync(log, "utf8")).not.toContain("session/load");

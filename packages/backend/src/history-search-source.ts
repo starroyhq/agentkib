@@ -481,6 +481,7 @@ export async function readHistorySearchSource(
           permit,
           async () => {
             const refusal = await writer.refusal(true);
+            if (appHistory()) throw new AntigravityLocalHistoryRequired();
             if (refusal) throw new Error(refusal);
           },
           undefined,

@@ -332,8 +332,7 @@ async function startStoreRuntime(): Promise<void> {
 
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
-  const renderer = () => mainWindow?.webContents;
-  installDesktopPermissions(app, session.defaultSession, renderer, devServerUrl);
+  installDesktopPermissions(app, () => mainWindow?.webContents, devServerUrl);
   const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
   await registerRendererProtocol(desktopLivePreview);
   registerDesktopArtifactProtocol(protocol, () => webAccess?.desktopArtifactOrigin());

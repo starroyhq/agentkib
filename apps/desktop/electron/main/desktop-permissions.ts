@@ -1,10 +1,10 @@
-import type { App, Session, WebContents } from "electron";
+import { session, type App, type Session, type WebContents } from "electron";
 
 export function installDesktopPermissions(
   app: Pick<App, "on">,
-  defaultSession: Session,
   mainRenderer: () => WebContents | undefined,
   devServerUrl?: string,
+  defaultSession = session.defaultSession,
 ): void {
   const configured = new WeakSet<Session>();
   const developmentOrigin = devServerUrl ? new URL(devServerUrl).origin : undefined;

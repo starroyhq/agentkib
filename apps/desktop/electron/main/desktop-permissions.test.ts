@@ -19,8 +19,9 @@ it("denies permission checks and requests outside the main renderer's copy contr
   const on = vi.fn();
   installDesktopPermissions(
     { on } as Pick<App, "on">,
-    browserSession as unknown as Session,
     () => main,
+    undefined,
+    browserSession as unknown as Session,
   );
   const [event, onCreated] = on.mock.calls[0]!;
   expect(event).toBe("web-contents-created");

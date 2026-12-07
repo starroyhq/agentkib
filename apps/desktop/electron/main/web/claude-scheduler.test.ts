@@ -666,6 +666,83 @@ describe("shared Claude host scheduler", () => {
     await f.scheduler.invalidate("desktop-local", "access-downgraded");
     expect(f.operations()).toEqual([]);
   });
+  it.each([1, 2])(
+    "pauses a Claude item after workspace authorization check %d refuses",
+    async (check) => {
+      useScheduleClock();
+      const f = fixture();
+      const reason = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code;
+      const authorize = vi.mocked(f.authority.authorize);
+      if (check === 2) authorize.mockResolvedValueOnce(undefined);
+      authorize.mockRejectedValue(new Error(reason));
+      const invoke = f.invoke.getMockImplementation()!;
+      f.invoke.mockImplementation(async (input) => {
+        const { operation } = input as { operation: string };
+        if (operation === "schedule-recover") return { status: "not-dispatched" };
+        if (operation === "schedule-pause-refusal") {
+          f.session.paused = true;
+          return { accepted: true };
+        }
+        return invoke(input);
+      });
+
+      await f.scheduler.tick();
+      expect(f.operations()).toEqual([
+        "schedule-list",
+        ...(check === 2 ? ["schedule-prepare", "schedule-recover"] : []),
+        "schedule-pause-refusal",
+      ]);
+      if (check === 2)
+        expect(f.invoke).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "schedule-recover",
+            permitId: "permit",
+            itemId: "work",
+            requestId: "request",
+          }),
+        );
+      expect(f.invoke).toHaveBeenLastCalledWith({
+        operation: "schedule-pause-refusal",
+        sessionId: "session",
+        runtimeBootId: "runtime",
+        itemId: "work",
+        requestId: "request",
+        deviceId: "phone",
+        reason,
+      });
+      f.scheduler.authorizationChanged();
+      vi.setSystemTime(Date.now() + 600_000);
+      await f.scheduler.tick();
+      expect(authorize).toHaveBeenCalledTimes(check);
+    },
+  );
+
+  it("keeps recovering the exact Claude permit after a workspace refusal and an unavailable lookup", async () => {
+    const f = fixture();
+    const authorize = vi.mocked(f.authority.authorize);
+    authorize.mockResolvedValueOnce(undefined);
+    authorize.mockRejectedValue(new Error(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code));
+    const invoke = f.invoke.getMockImplementation()!;
+    const recover = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "unavailable" })
+      .mockResolvedValueOnce({ status: "unknown" });
+    f.invoke.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "schedule-recover"
+        ? recover(input)
+        : invoke(input),
+    );
+
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-recover"]);
+    await f.scheduler.tick();
+    expect(recover).toHaveBeenCalledTimes(2);
+    expect(recover.mock.calls[1]).toEqual(recover.mock.calls[0]);
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(f.operations()).not.toContain("schedule-dispatch");
+    expect(f.operations()).not.toContain("schedule-pause-refusal");
+  });
+
   it("backs off authorization failures and wakes only for a relevant grant change", async () => {
     useScheduleClock();
     const f = fixture();

@@ -229,6 +229,31 @@ it("keeps the operation in the legacy path authoritative", async () => {
   );
   expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
 });
+it.each(["/codex/queue-add", "/managed/action"])(
+  "accepts the queue opt-in on %s without forwarding it or changing the acknowledgement",
+  async (route) => {
+    await pair({ advancedControl: true });
+    const request = { ...action(), operation: "queue-add", allowQueue: true };
+    const result = await http(route, request);
+    expect(result.status).toBe(200);
+    expect(result.data).not.toHaveProperty("status", "queued");
+    const calls = runtime.mock.calls
+      .map(([input]) => input as Record<string, unknown>)
+      .filter((input) => input.operation === "queue-add");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toHaveProperty("allowQueue");
+    for (const allowQueue of [false, "true"]) {
+      const invalid = await http(route, { ...request, requestId: randomUUID(), allowQueue });
+      expect(invalid).toMatchObject({ status: 400, data: { error: "invalid_input" } });
+    }
+    expect(
+      runtime.mock.calls.filter(
+        ([input]) => (input as Record<string, unknown>).operation === "queue-add",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
 it.each(["delete", "compact", "terminals-clean", "usage-limit-cancel", "usage-limit-continue"])(
   "rejects the retired Codex %s alias without dispatching",
   async (operation) => {
@@ -666,6 +691,28 @@ it("keeps uploads when the backend did not delete", async () => {
     controlOutcome: "not-dispatched",
   });
   expect((await http("/attachments?sessionId=session")).data.attachments).toHaveLength(1);
+});
+it("preserves the Codex release refusal when idle retirement wins", async () => {
+  await pair({ manage: true });
+  vi.spyOn(service.options, "managedRequest").mockImplementation(async (input) => {
+    expect(input).toMatchObject({ operation: "release", sessionId: "session" });
+    return {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-retiring",
+      requestId: (input as { requestId: string }).requestId,
+    };
+  });
+  const result = await http("/managed/release", {
+    sessionId: "session",
+    bootId,
+    requestId: randomUUID(),
+  });
+  expect(result).toMatchObject({
+    status: 409,
+    data: { error: "session-retiring", controlOutcome: "not-dispatched" },
+  });
 });
 it("deletes a Claude session through the generic action with its public input hash", async () => {
   await pair({ organize: true });

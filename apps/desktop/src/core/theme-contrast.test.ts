@@ -157,6 +157,35 @@ function contrast(foreground: Color, background: Color) {
   return (high + 0.05) / (low + 0.05);
 }
 
+describe("inline queue control bay", () => {
+  const css = readFileSync(
+    new URL(
+      "../../../../packages/session-ui/src/conversation/sessions/inline-send-queue.css",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const [regular, enhanced] = css.split("@media (prefers-contrast: more) {");
+  const regularRules = blocks(regular);
+  const enhancedRules = blocks(enhanced);
+
+  it.each([
+    ["light", ".inline-send-queue", "#9ca3af", "#64748b"],
+    ["dark", ':where(.dark, [data-theme="dark"]) .inline-send-queue', "#64748b", "#7c8a9e"],
+  ])("distinguishes disabled controls in enhanced %s contrast", (_, selector, normal, high) => {
+    const normalColors = regularRules.find((entry) => entry.selector === selector)!.values;
+    const highColors = enhancedRules.find((entry) => entry.selector === selector)!.values;
+    expect(normalColors["--queue-disabled"]).toBe(normal);
+    expect(highColors["--queue-disabled"]).toBe(high);
+    expect(rule(regular, ".inline-queue-control > button:disabled").color).toBe(
+      "var(--queue-disabled)",
+    );
+    const disabled = color(highColors["--queue-disabled"], {});
+    const enabled = color(highColors["--queue-action"], {});
+    expect(contrast(disabled, enabled)).toBeGreaterThanOrEqual(3);
+  });
+});
+
 for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
   describe(name, () => {
     const get = (token: string) => color(palette[token], palette);
@@ -227,6 +256,109 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
     });
   });
 }
+
+const disabledActionCss = readFileSync(
+  new URL("../../../../packages/session-ui/src/disabled-action.css", import.meta.url),
+  "utf8",
+);
+const disabledAction = rule(disabledActionCss, "[data-session-disabled-action]");
+const disabledSurface = rule(
+  disabledActionCss,
+  '[data-session-disabled-action]:not([aria-checked="true"]):not([aria-pressed="true"])',
+);
+const disabledMark = rule(disabledActionCss, "[data-session-disabled-action]::before");
+
+describe.each([...desktopPalettes, ...webPalettes])("$name", ({ name, palette }) => {
+  const get = (token: string) => color(palette[token], palette);
+
+  it("separates disabled actions from enabled surfaces without fading the text", () => {
+    const text = color(disabledAction.color, palette);
+    const fill = color(disabledSurface["background-color"], palette);
+    const mark = /^2px dashed (.+)$/.exec(disabledMark["border-inline-start"]);
+    expect(mark).not.toBeNull();
+    const ink = color(mark![1], palette);
+
+    expect(disabledAction.opacity).toBe("1");
+    expect(fill[3]).toBe(1);
+    expect(ink[3]).toBe(1);
+    expect(contrast(text, fill)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(ink, fill)).toBeGreaterThanOrEqual(3);
+    const selected = over(
+      mix(get("--primary"), [0, 0, 0, 0], name.endsWith("/dark") ? 0.12 : 0.055),
+      get("--background"),
+    );
+    expect(contrast(text, selected)).toBeGreaterThanOrEqual(4.5);
+
+    for (const surface of ["--background", "--sidebar", "--popover"]) {
+      const enabledFill = get(palette[surface] ? surface : "--background");
+      expect(contrast(ink, enabledFill), surface).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("keeps plain attachment type labels readable on available and unavailable cards", () => {
+    const muted = get("--muted");
+    const available = over(mix(muted, [0, 0, 0, 0], 0.35), get("--background"));
+    expect(contrast(get("--muted-foreground"), muted)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(get("--muted-foreground"), available)).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
+describe("circular disabled icon buttons", () => {
+  const [regularCss, enhancedCss = ""] = disabledActionCss.split(
+    "@media (prefers-contrast: more) {",
+  );
+  const darkSelector = ".dark [data-session-disabled-icon]";
+
+  it("uses a solid muted fill and faded icon without opacity or dashed marks", () => {
+    const light = rule(regularCss, "[data-session-disabled-icon]");
+    const dark = rule(regularCss, darkSelector);
+    const enhancedLight = rule(enhancedCss, "[data-session-disabled-icon]");
+    const enhancedDark = rule(enhancedCss, darkSelector);
+
+    expect(light["background-color"]).toBe("var(--muted)");
+    expect(light.opacity).toBe("1");
+    expect(light.color).toBe("#9ca3af");
+    expect(dark.color).toBe("#64748b");
+    expect(enhancedLight.color).toBe("#64748b");
+    expect(enhancedDark.color).toBe("#7c8a9e");
+    expect(enhancedLight.outline).toMatch(/^1px solid /);
+    expect(disabledActionCss).not.toMatch(/\[data-session-disabled-icon\][^{]*::before/);
+    for (const values of [light, dark, enhancedLight, enhancedDark]) {
+      expect(Object.values(values).join(" ")).not.toContain("dashed");
+    }
+  });
+
+  it.each(webPalettes)(
+    "$name stays within the disabled icon contrast bands",
+    ({ name, palette }) => {
+      const isDark = name.endsWith("/dark");
+      const fill = color(
+        rule(regularCss, "[data-session-disabled-icon]")["background-color"],
+        palette,
+      );
+      const normalIcon = color(
+        rule(regularCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+      const highContrastIcon = color(
+        rule(enhancedCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+
+      expect(fill[3]).toBe(1);
+      expect(normalIcon[3]).toBe(1);
+      expect(highContrastIcon[3]).toBe(1);
+
+      const normalRatio = contrast(normalIcon, fill);
+      expect(normalRatio).toBeGreaterThanOrEqual(2.2);
+      expect(normalRatio).toBeLessThanOrEqual(3.5);
+
+      const highContrastRatio = contrast(highContrastIcon, fill);
+      expect(highContrastRatio).toBeGreaterThanOrEqual(4.2);
+      expect(highContrastRatio).toBeLessThanOrEqual(4.8);
+    },
+  );
+});
 
 describe.each(desktopPalettes)("$name achievement cards", ({ palette }) => {
   const get = (token: string) => color(palette[token], palette);

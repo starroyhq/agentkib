@@ -232,7 +232,10 @@ export interface QuitRequest {
   resumeByDefault?: boolean;
 }
 
-export type PopoverMaterial = "vibrancy" | "acrylic" | "solid";
+export type PopoverMaterial = "glass" | "vibrancy" | "acrylic" | "solid";
+
+/** Continuous corner radius shared by macOS 26 NSGlassEffectView and Tier 1 popover CSS. */
+export const POPOVER_GLASS_CORNER_RADIUS = 24;
 
 export interface DesktopApi {
   paths: { displayContext(): Promise<{ homeDirectory: string }> };

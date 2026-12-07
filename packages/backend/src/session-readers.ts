@@ -396,6 +396,19 @@ export class SessionReaders {
   antigravityControlExecutable(): string {
     return this.#antigravity.controlExecutable();
   }
+  antigravityIsAppIdeReference(ref: string) {
+    return this.#antigravity.isAppIdeReference(ref);
+  }
+  antigravityLocalDocument(
+    ref: string,
+    source: Parameters<AntigravityHistory["readLocalDocument"]>[1],
+    workspace: string,
+  ) {
+    return this.#antigravity.readLocalDocument(ref, source, workspace);
+  }
+  antigravityRecoveryListComplete(workspace: string, permitted: () => boolean) {
+    return this.#antigravity.recoveryListComplete(workspace, permitted);
+  }
   devinSessionModel(nativeRef: string) {
     return this.nativeHistory
       ? this.nativeHistory.read("devin-model", [this.#devin.database(), nativeRef])
@@ -770,6 +783,7 @@ export class SessionReaders {
     selection: {
       matches?: (nativeRef: string) => boolean;
       indexedSessionIds?: readonly string[];
+      antigravityResolve?: { hint: string | undefined };
     } = {},
   ): Promise<NativeListing> {
     const collection = sessionCollection(workspace);
@@ -782,8 +796,10 @@ export class SessionReaders {
         }
       );
     if (reader) {
-      if (agent !== "antigravity" || !selection.indexedSessionIds?.length)
-        return reader.list(workspace, selection.matches);
+      if (agent !== "antigravity") return reader.list(workspace, selection.matches);
+      if (selection.antigravityResolve)
+        return this.#antigravity.list(workspace, selection.matches, selection.antigravityResolve);
+      if (!selection.indexedSessionIds?.length) return reader.list(workspace, selection.matches);
       const previous = new Set(selection.indexedSessionIds);
       const salt = this.store.identitySalt();
       const idOf = (nativeRef: string) => sessionIdentity(salt, agent, nativeRef);
@@ -863,20 +879,31 @@ export class SessionReaders {
       if (!source) throw new Error("Conversation transcript is no longer available");
       return { summary, ...source };
     }
+    const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
-    const listing = await this.list(
-      agent as SessionAgent,
-      workspace,
-      agent === "antigravity" ? { matches } : undefined,
-    );
+    let listing;
+    try {
+      listing = await this.list(
+        agent as SessionAgent,
+        workspace,
+        antigravity
+          ? { matches, antigravityResolve: { hint: this.store.nativeRefHint?.(id) } }
+          : undefined,
+      );
+    } catch (error) {
+      if (!antigravity) throw error;
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+    }
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
-    if (!native)
-      throw new Error(
-        agent === "antigravity" && !this.#antigravity.canReadAcp
-          ? ANTIGRAVITY_ACP_DISABLED
-          : "Conversation transcript is no longer available",
-      );
+    if (!native) {
+      if (!antigravity) throw new Error("Conversation transcript is no longer available");
+      if (!("localOnly" in listing) && !this.#antigravity.canReadAcp)
+        throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (listing.incomplete || ("noExecutable" in listing && listing.noExecutable === true))
+        throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+      throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    }
     return { summary, native, workspace };
   }
   /** Read a verified local transcript without retaining a client history cursor. */

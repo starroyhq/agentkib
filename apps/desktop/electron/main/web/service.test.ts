@@ -972,7 +972,7 @@ describe("WebAccessService loopback security boundary", () => {
           for (const directive of [
             "default-src 'self'",
             "script-src 'self'",
-            "connect-src 'self'",
+            `connect-src 'self' ${service.previewOrigin}`.trim(),
             "frame-ancestors 'none'",
             "base-uri 'none'",
             "form-action 'self'",

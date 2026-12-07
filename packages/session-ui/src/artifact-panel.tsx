@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type ComponentProps,
   type ComponentType,
   type ReactNode,
   type RefObject,
@@ -41,7 +42,7 @@ export function ArtifactWorkspace({
 }: {
   children: ReactNode;
   browser: ReactNode;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: ComponentProps<typeof TranscriptFileLinks>["value"];
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   const width = useRef(360);

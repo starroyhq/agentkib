@@ -30,14 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.37.9 更新
+## 0.37.10 更新
 
-- 桌面和配对 Web 在待发队列首项旁显示暂停或恢复，队列暂时读不到时可点「重试」。会话索引可在已加载的轮次间跳转。
-- 项目 Agent 会合并常规 Worker 汇报，汇报积压时可发出提醒。移出 Worker 会撤回尚未派发的任务，已结束的审查仍可汇报结果。
-- 项目 Agent 可以用工具添加用户待办。支持该功能的客户端能读取授权工作区的待办，并在有权限时打开来源会话。
-- 从写入锁定的 Claude Code 会话分支时可转移草稿和附件。DeepSeek Harness 先执行自己的原生待发，再执行 AgentKib 的队列。
+- macOS 上可以新建或打开归属已核实的 Antigravity CLI 会话，并指派为 Worker。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。
+- 桌面和配对 Web 可从首页、会话顶栏和项目 Agent 面板打开待办。
+- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。
+- Claude Code 和 Codex 的额度改由官方 CLI 读取。桌面菜单栏弹窗改为紧凑布局。
 
-详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0379)。
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-03710)。
 
 ## 第一次使用
 

@@ -3948,6 +3948,7 @@ export const REMOTE_ERROR_CODES = {
   sessionPinBusy: "session_pin_busy",
   sessionPinUnavailable: "session_pin_unavailable",
   sessionReleased: "session-released",
+  sessionRetiring: "session-retiring",
   sessionUnknown: "session_unknown",
   sessionUnavailable: "session-unavailable",
   sessionWorkspaceMismatch: "session_workspace_mismatch",
@@ -8641,6 +8642,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "session-released",
+    },
+  },
+  sessionRetiring: {
+    code: "session-retiring",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "session-retiring",
     },
   },
   sessionUnknown: {

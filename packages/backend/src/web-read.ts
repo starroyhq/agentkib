@@ -4,7 +4,6 @@ import {
 } from "./agents/codex/workspace-role-resume";
 import type { OrchestrationService } from "./orchestration-service";
 import { randomUUID } from "node:crypto";
-import path from "node:path";
 import { z } from "zod";
 import {
   projectCatalogSourceIssues,
@@ -328,6 +327,9 @@ export class WebReadRequests {
       isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
       launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
+      queueHasWork: (sessionId) => this.#serialQueue.hasWork(sessionId),
+      forgetSession: (id) =>
+        this.sessionIndex ? this.sessionIndex.forget([id]) : store.sessions.forget([id]),
       userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, managedControlSchema, execute),
@@ -733,6 +735,13 @@ export class WebReadRequests {
   }
 
   managedDelete(value: unknown) {
+    if (
+      isObject(value) &&
+      typeof value.sessionId === "string" &&
+      this.store.sessions.get(value.sessionId)?.agent === this.#devin.agent
+    ) {
+      return this.#runOperation(() => this.#devin.management.delete(value));
+    }
     return this.#codex.managedDelete(value);
   }
 
@@ -817,7 +826,11 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value, delegated);
+        return this.#serialQueue.control(
+          value,
+          delegated,
+          provider === this.#devin ? (id) => this.#devin.management.isManaging(id) : undefined,
+        );
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
@@ -949,7 +962,10 @@ export class WebReadRequests {
       return provider.live(request.sessionId, request.experimentalEnabled === true);
     }
     if (request.operation === "context") return this.#codex.context(request.sessionId);
-    if (request.operation === "resume-command") return this.#codex.resumeCommand(request.sessionId);
+    if (request.operation === "resume-command")
+      return this.store.sessions.get(request.sessionId)?.agent === this.#devin.agent
+        ? this.#devin.resumeCommand(request.sessionId)
+        : this.#codex.resumeCommand(request.sessionId);
     if (request.operation === "usage") {
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");

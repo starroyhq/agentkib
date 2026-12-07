@@ -466,7 +466,7 @@ const MANAGEMENT_CAPABILITIES = {
   codex: ["rename", "archive", "unarchive", "delete", "fork"],
   "claude-code": ["rename", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
-  devin: [],
+  devin: ["rename", "delete"],
   antigravity: [],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 

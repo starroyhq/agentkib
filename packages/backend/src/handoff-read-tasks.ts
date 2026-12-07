@@ -65,6 +65,7 @@ type DevinRead =
   | "subagentEvents"
   | "activitySubagents"
   | "model"
+  | "managementSnapshot"
   | "lastContextInput"
   | "readStateReply";
 type DevinTasks = {
@@ -276,6 +277,11 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
     case "devin-model": {
       const [filename, ...args] = input as Tasks["devin-model"][0];
       value = devinReader(filename).model(...args);
+      break;
+    }
+    case "devin-managementSnapshot": {
+      const [filename, ...args] = input as Tasks["devin-managementSnapshot"][0];
+      value = devinReader(filename).managementSnapshot(...args);
       break;
     }
     case "devin-lastContextInput": {

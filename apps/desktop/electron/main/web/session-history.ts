@@ -532,20 +532,16 @@ export async function historyTargetScope(svc: WebAccessService, sessionId: strin
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
 }
 
-export async function codexResumeCommandScope(
-  svc: WebAccessService,
-  sessionId: string,
-  hash: string,
-) {
+export async function resumeCommandScope(svc: WebAccessService, sessionId: string, hash: string) {
   const access = await historyAccessScope(svc, hash);
+  const agents = ["codex", "claude-code"];
+  if (hash === "desktop-local") agents.push("devin");
   const catalog = (await svc.scopeCatalog()) as {
     sessions?: { id: string; workspace_id: string; agent: string; availability: string }[];
   };
   const session = catalog.sessions?.find(
     (item) =>
-      item.id === sessionId &&
-      ["codex", "claude-code"].includes(item.agent) &&
-      item.availability === "readable",
+      item.id === sessionId && agents.includes(item.agent) && item.availability === "readable",
   );
   const workspace = (await registeredWorkspaces(svc)).find(
     (item) => item.id === session?.workspace_id && access.workspaces.includes(item.id),
@@ -557,7 +553,7 @@ export async function codexResumeCommandScope(
     directory = await realpath(workspace.path);
     const info = await stat(directory);
     if (!info.isDirectory()) throw new Error("not_directory");
-    identity = JSON.stringify([workspace.id, directory, info.dev, info.ino]);
+    identity = JSON.stringify([session?.agent, workspace.id, directory, info.dev, info.ino]);
   } catch {
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
   }

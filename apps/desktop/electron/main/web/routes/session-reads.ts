@@ -36,7 +36,7 @@ import {
   historyScope,
   approvalAuditPage,
   approvalRuleRequest,
-  codexResumeCommandScope,
+  resumeCommandScope,
   historyCall,
   assertHistoryScope,
   historyRead,
@@ -642,14 +642,14 @@ export function matchSessionRead(
   if (path === REMOTE_ROUTE.managedResumeCommand)
     return async () => {
       const sessionId = svc.field(url.searchParams.get("sessionId"));
-      const scope = await codexResumeCommandScope(svc, sessionId, hash);
+      const scope = await resumeCommandScope(svc, sessionId, hash);
       const result = (await svc.runtime({ operation: "resume-command", sessionId })) as {
         available?: unknown;
         command?: unknown;
         shell?: unknown;
         runOn?: unknown;
       } | null;
-      if ((await codexResumeCommandScope(svc, sessionId, hash)) !== scope)
+      if ((await resumeCommandScope(svc, sessionId, hash)) !== scope)
         throw new HttpError(
           REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
           REMOTE_ERROR_CODES.accessChanged,

@@ -15,7 +15,10 @@ const command = {
   runOn: "host",
 };
 
-describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) => {
+describe.each([
+  { agent: "codex", checkDevin: true },
+  { agent: "claude-code", checkDevin: false },
+] as const)("$agent resume command", ({ agent, checkDevin }) => {
   describe.each(["local", "lan"] as const)("%s read-only resume-command authorization", (mode) => {
     let dir: string,
       root: string,
@@ -235,5 +238,21 @@ describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) =>
         expect(await service.localRequest(endpoint)).toEqual({ status: 200, body: command });
       else expect((await http(endpoint, "OPTIONS")).status).toBe(204);
     });
+
+    if (checkDevin)
+      it("discloses Devin's resume command only to the desktop IPC caller", async () => {
+        sessions[0]!.agent = "devin";
+        if (mode === "local") {
+          expect(await service.localRequest(endpoint)).toEqual({ status: 200, body: command });
+          expect(resume).toHaveBeenCalledExactlyOnceWith({
+            operation: "resume-command",
+            sessionId: "session",
+          });
+          resume.mockClear();
+        }
+        await pair();
+        expect((await http(endpoint)).status).toBe(403);
+        expect(resume).not.toHaveBeenCalled();
+      });
   });
 });

@@ -31,6 +31,7 @@ export class AcpUndispatchedError extends Error {
 export interface AcpCompatibility {
   loadSession: boolean;
   listSessions: boolean;
+  deleteSession: boolean;
   resumeSession: boolean;
   promptAttachments: AcpPromptAttachmentSupport | undefined;
 }
@@ -79,6 +80,7 @@ export function acpCompatibility(value: unknown): AcpCompatibility {
   return {
     loadSession: caps.loadSession === true,
     listSessions: object(sessions) && object((sessions as Record<string, unknown>).list),
+    deleteSession: object(sessions) && object((sessions as Record<string, unknown>).delete),
     resumeSession: object(sessions) && object((sessions as Record<string, unknown>).resume),
     promptAttachments: acpPromptAttachmentSupport(value),
   };
@@ -312,6 +314,20 @@ export class AntigravityAcp {
         { ...(cwd === null ? {} : { cwd: absolute(cwd) }), ...(cursor === null ? {} : { cursor }) },
         null,
       );
+    });
+  }
+  deleteSession(value: string, beforeDispatch?: () => void): Promise<AcpId> {
+    return this.#serialize(() => {
+      if (!this.#ready().deleteSession) throw new AcpUndispatchedError("unsupported-operation");
+      sessionId(value);
+      return this.#request("session/delete", { sessionId: value }, null, beforeDispatch);
+    });
+  }
+  extRequest(method: string, params: Record<string, unknown>, beforeDispatch?: () => void) {
+    return this.#serialize(() => {
+      this.#ready();
+      if (!method.startsWith("_")) throw new AcpUndispatchedError("unsupported-operation");
+      return this.#request(method, params, null, beforeDispatch);
     });
   }
   newSession(cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {

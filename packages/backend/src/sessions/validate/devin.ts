@@ -15,6 +15,8 @@ export const validateDevinControl: ProviderControlValidator = (request, context)
   return {
     available:
       operation === "settings" ||
+      operation === "rename" ||
+      operation === "delete" ||
       // Devin's permission requests over ACP, answered while its turn waits.
       operation === "approve" ||
       operation === "usage-limit-cancel" ||

@@ -27,6 +27,7 @@ import {
 import {
   importReportKeys,
   readReportKeys,
+  readWorkerQuotaTurns,
   REPORT_KEYS_TABLE,
   reportKeyWriter,
 } from "./orchestration-report-keys";
@@ -288,7 +289,17 @@ function retainReportedTurns(turns: string[], now: number): string[] {
       limitKey = key;
     }
   }
-  if (limitKey && !recent.includes(limitKey)) recent[0] = limitKey;
+  const lastQuotaKey = [...turns].reverse().find((key) => key.startsWith("limit:"));
+  const pendingUnknown =
+    lastQuotaKey &&
+    /^limit:(unknown:|turn:)/.test(lastQuotaKey) &&
+    !lastQuotaKey.endsWith(":cleared")
+      ? lastQuotaKey
+      : undefined;
+  let retained = 0;
+  for (const key of [limitKey, pendingUnknown]) {
+    if (key && !recent.includes(key)) recent[retained++] = key;
+  }
   return recent;
 }
 
@@ -797,6 +808,14 @@ export class LeadRegistry {
       withManagedLedgerReader(this.dataDir, (database) =>
         readReportKeys(database, lead, lane, candidates),
       ) ?? new Set()
+    );
+  }
+
+  unresolvedWorkerQuotaTurns(leadId: string, laneId: string): string[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        readWorkerQuotaTurns(database, leadId, laneId),
+      ) ?? []
     );
   }
 

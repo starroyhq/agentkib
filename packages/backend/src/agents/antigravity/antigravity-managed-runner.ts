@@ -768,12 +768,10 @@ export class AntigravityManagedRunner {
       )
         throw new Error("Antigravity prompt response has no valid stop reason");
       if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
-      outcome = event.error
-        ? "failed"
-        : result.stopReason === "end_turn"
-          ? "completed"
-          : String(result.stopReason);
-      if (event.error) this.#reason = antigravityTurnFailure(event.error.message);
+      if (event.error) {
+        this.#reason = antigravityTurnFailure(event.error.message);
+        outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
+      } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
       this.#status = "idle";

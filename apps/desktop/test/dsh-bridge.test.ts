@@ -6297,6 +6297,9 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
         message: "Request quota exhausted.",
       },
     });
+    expect(await f.bridge.endedTurns("ak-session-a")).toMatchObject([
+      { turnId: "dsh-turn-1", outcome: "usage-limit" },
+    ]);
     // A later turn clears it, and a turn that ends normally does not bring it back.
     f.dsh.append("session-a", "turn/start", { turn: 2 });
     agent.status = "running";

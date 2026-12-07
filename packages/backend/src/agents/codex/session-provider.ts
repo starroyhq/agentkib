@@ -6039,7 +6039,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             )
           ) {
             const turn = params.turn;
-            const outcome = codexTurnMeta(turn)?.outcome;
+            const outcome =
+              current.limitedTurn?.turnId === turn.id
+                ? "usage-limit"
+                : codexTurnMeta(turn)?.outcome;
             // Paginated resume reads public history from the rollout, which may not have
             // this item yet. The bridge already persisted the completed reply before this callback.
             this.host.observeLane((observer) => {

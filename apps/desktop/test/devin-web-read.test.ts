@@ -1364,13 +1364,24 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         let paused = pauseDelegation;
         const f = fixture(() => paused);
         const taskStarted = vi.fn();
-        f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
+        const turnEnded = vi.fn();
+        f.web.observeLanes({ taskStarted, turnEnded, waiting: vi.fn() });
         const resetsAt = minuteAfter(60 * 60_000);
         f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
         f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
         expect(await f.send("Hello")).toMatchObject({ accepted: true });
         const { completedTurnId } = await f.ended();
         expect(completedTurnId).toEqual(expect.any(String));
+        expect(turnEnded).toHaveBeenCalledExactlyOnceWith(
+          f.id,
+          completedTurnId,
+          "usage-limit",
+          expect.any(Number),
+          undefined,
+          null,
+          undefined,
+          true,
+        );
         // Read the first completed state for this turn even if /usage has already updated the live view.
         const firstCompleted = f.events.find(
           ({ sessionId, type, payload }) =>

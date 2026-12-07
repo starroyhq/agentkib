@@ -644,7 +644,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     this.host.turnEnded(
       sessionId,
       end.turnId,
-      end.outcome,
+      end.outcome === "failed" && end.usageLimit ? "usage-limit" : end.outcome,
       Math.max(0, Date.parse(end.endedAt) - Date.parse(end.startedAt)),
       end.observedHistoryTurnId,
       end.observedReplyText ?? null,

@@ -8641,6 +8641,10 @@ describe("a managed Codex turn that meets the usage limit", () => {
       },
     );
     cleanups.push(() => lead.close());
+    f.web.observeLanes({
+      turnEnded: (...args) => void lead.laneTurnEnded(...args),
+      waiting: () => undefined,
+    });
     await lead.assignWorkers({
       sessionId: leadId,
       deviceId: "fixture",
@@ -8651,6 +8655,14 @@ describe("a managed Codex turn that meets the usage limit", () => {
       JSON.parse((await lead.call(leadId, name, { worker: "worker-1", ...fields })).text);
     expect(await f.send()).toMatchObject({ accepted: true });
     const runner = f.servers.at(-1)!;
+    runner.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: nativeId,
+        turnId: "new-turn",
+        item: { type: "agentMessage", id: "partial-reply", text: "Partial reply before quota." },
+      },
+    });
     meetLimit(f);
     const usageLimit = { kind: "weekly", resetsAt, continueAt: resetsAt + 30_000, manual: null };
     await vi.waitFor(async () =>
@@ -8659,6 +8671,8 @@ describe("a managed Codex turn that meets the usage limit", () => {
     await lead.catchUp();
     expect(reports).toHaveLength(1);
     expect(reports[0]).toContain("AgentKib will continue at");
+    expect(reports[0]).toContain("Partial reply before quota.");
+    expect(reports[0]).not.toContain("turn ended: failed");
 
     f.leave();
     await vi.advanceTimersByTimeAsync(1000);
@@ -8680,7 +8694,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       await lead.catchUp();
     }
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
-    expect(lead.status(leadId)?.lanes[0]?.reportedTurns).toEqual([`limit:${resetsAt}`]);
+    expect(lead.status(leadId)?.lanes[0]?.reportedTurns).toEqual(["new-turn", `limit:${resetsAt}`]);
     expect(reports).toHaveLength(1);
   });
 

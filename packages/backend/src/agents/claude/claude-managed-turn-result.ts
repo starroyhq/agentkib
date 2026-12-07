@@ -92,7 +92,7 @@ export function finishClaudeManagedTurn(
   if (!authFailure)
     context.report(
       turnId,
-      outcome,
+      outcome === "failed" && runner.state.usageLimit ? "usage-limit" : outcome,
       observation.durationMs,
       observation.itemId,
       observation.replyText,

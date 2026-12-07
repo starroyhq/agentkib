@@ -17,12 +17,31 @@ export const REPORT_KEYS_TABLE = `
   ) WITHOUT ROWID;
 `;
 
+/** Internal evidence for a quota terminal whose hold notice has not been settled yet. */
+const QUOTA_TURN_PREFIX = "quota-turn:";
+export const workerQuotaTurnKey = (turnId: string) => QUOTA_TURN_PREFIX + turnId;
+
+export function readWorkerQuotaTurns(database: DatabaseSync, leadId: string, laneId: string) {
+  return database
+    .prepare(
+      `SELECT event_key FROM orchestration_report_keys
+       WHERE lead_id=? AND lane_id=? AND event_key >= ? AND event_key < ? LIMIT 64`,
+    )
+    .all(leadId, laneId, QUOTA_TURN_PREFIX, "quota-turn;")
+    .flatMap(({ event_key }) =>
+      typeof event_key === "string" ? [event_key.slice(QUOTA_TURN_PREFIX.length)] : [],
+    );
+}
+
 export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   const exists = database.prepare(
     "SELECT 1 FROM orchestration_report_keys WHERE lead_id=? AND lane_id=? AND event_key=?",
   );
   const insert = database.prepare(
     "INSERT OR IGNORE INTO orchestration_report_keys(lead_id,lane_id,event_key) VALUES(?,?,?)",
+  );
+  const remove = database.prepare(
+    "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id=? AND event_key=?",
   );
   const has = (lane: Lane, key: string | null) =>
     key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
@@ -37,6 +56,8 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
     has,
     remember,
     rememberDurable,
+    forgetQuotaTurn: (lane: Lane, turnId: string) =>
+      remove.run(leadId, lane.id, workerQuotaTurnKey(turnId)),
     turnKeys(
       lane: Lane,
       key: string,

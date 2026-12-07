@@ -31,6 +31,7 @@ import {
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
   REMOTE_SEND_QUEUE_CONTRACT,
+  REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
   REMOTE_VERSIONS,
@@ -112,6 +113,203 @@ test("peer history uses shared message, page and controller cache budgets", () =
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
   assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
   assert.equal(SESSION_HISTORY_LIMITS.cacheBytes, 32 * 1024 * 1024);
+});
+
+const historyProjection = JSON.parse(
+  readFileSync(new URL("./fixtures/history-projection.json", import.meta.url), "utf8"),
+);
+const historyProjectionContract = REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT;
+
+test("history projections use independent opt-in capabilities and reserve read-only routes", () => {
+  const { outline, summary } = historyProjectionContract;
+  for (const route of [outline, summary]) {
+    assert.equal(route.method, "GET");
+    assert.equal(route.lan, true);
+    assert.equal(REMOTE_CAPABILITIES.access[route.capability], route.capability);
+    assert.equal(historyProjection.legacyAccess[route.capability], undefined);
+    assert.equal(historyProjection.capableAccess[route.capability], true);
+    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.GET, route.path), false);
+    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.POST, route.path), false);
+  }
+  assert.deepEqual(Object.keys(historyProjection.features), [
+    outline.feature,
+    ...Object.values(summary.features),
+  ]);
+  assert.equal(outline.path, "/history/outline");
+  assert.equal(summary.path, "/history/summary");
+});
+
+test("history outline keeps an issued jump cursor valid across append and uses the existing history queries", () => {
+  const { outline, outlineAfterAppend, summary, parentJump, childJump } = historyProjection;
+  const row = outline.response.items[0];
+  const anchor = summary.response.changes.rows[0].fileRows[0].anchor;
+  assert.equal(outline.response.complete, false);
+  assert.equal(outlineAfterAppend.complete, true);
+  assert.notEqual(outline.response.historyVersion, outlineAfterAppend.historyVersion);
+  assert.deepEqual(outlineAfterAppend.items[0], row);
+  assert.notEqual(outline.response.nextCursor, row.pageCursor);
+  for (const { userPreview, assistantPreview, pageCursor } of outlineAfterAppend.items) {
+    for (const [preview, limit] of [
+      [userPreview, historyProjectionContract.outline.userPreview],
+      [assistantPreview, historyProjectionContract.outline.assistantPreview],
+    ] as const) {
+      if (preview === undefined) continue;
+      assert.ok([...preview].length <= limit.characters);
+      assert.ok(preview.split("\n").length <= limit.lines);
+    }
+    assert.ok(pageCursor.startsWith(historyProjectionContract.jumpCursorPrefix));
+    assert.ok(Buffer.byteLength(pageCursor) <= historyProjectionContract.cursorBytes);
+  }
+  assert.equal(parentJump.path, REMOTE_ROUTE.events);
+  assert.deepEqual(parentJump.query, {
+    sessionId: outline.request.sessionId,
+    cursor: row.pageCursor,
+  });
+  assert.ok(parentJump.response.events.some(({ id }) => id === row.eventId));
+  assert.equal(childJump.path, REMOTE_ROUTE.subagentEvents);
+  assert.deepEqual(childJump.query, {
+    sessionId: anchor.sessionId,
+    subagentId: anchor.subagentId,
+    cursor: anchor.pageCursor,
+  });
+  assert.ok(childJump.response.events.some(({ id }) => id === anchor.eventId));
+});
+
+test("history outline represents the same group of reports as its event page", () => {
+  const { outlineAfterAppend, reportJump } = historyProjection;
+  const report = outlineAfterAppend.items.find(({ kind }) => kind === "report");
+  assert.equal(reportJump.path, REMOTE_ROUTE.events);
+  assert.equal(reportJump.query.cursor, report.pageCursor);
+  const event = reportJump.response.events.find(({ id }) => id === report.eventId);
+  const parts = event.worker_reports.parts;
+  const { workerName, kind, requiresUser, outcome } = parts[2];
+  assert.equal(workerName, "Worker C");
+  assert.deepEqual(report.report, {
+    workerName,
+    kind,
+    requiresUser,
+    ...(outcome && { outcome }),
+    count: parts.length,
+  });
+  assert.equal(report.userPreview, undefined);
+});
+
+test("history sources resolve only the indexed image through their event page", () => {
+  const { outlineAfterAppend, summary, imageJump, unavailableImageReferences } = historyProjection;
+  const image = summary.response.sources.rows.find(({ kind }) => kind === "image");
+  const row = outlineAfterAppend.items.find(({ eventId }) => eventId === image.anchor.eventId);
+  assert.equal(row.userPreview, "screenshot.png");
+  assert.equal(image.title, "");
+  assert.equal(image.imageId, undefined);
+  assert.deepEqual(imageJump.query, { sessionId: image.anchor.sessionId, cursor: row.pageCursor });
+  const event = imageJump.response.events.find(({ id }) => id === image.anchor.eventId);
+  assert.equal(image.imageIndex, 1);
+  assert.equal(
+    event.images[image.imageIndex].id,
+    "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+  );
+  for (const { imageIndex, images } of unavailableImageReferences) {
+    assert.ok(images[0].id);
+    assert.equal(images[imageIndex]?.id, undefined);
+  }
+});
+
+test("history summary distinguishes groups outside Git and missing worktrees with deletion counts", () => {
+  const { summary, changesWithDeletedFiles } = historyProjection;
+  const { changes } = changesWithDeletedFiles;
+  const [outside, missing] = changes.rows;
+  assert.deepEqual(
+    changes.rows.map(({ rootStatus }) => rootStatus),
+    historyProjectionContract.summary.rootStatuses,
+  );
+  assert.equal(outside.root, "");
+  assert.equal(outside.branch, null);
+  assert.deepEqual([outside.files, outside.added, outside.removed], [1, 0, 0]);
+  assert.ok(missing.root && missing.branch);
+  assert.deepEqual([missing.files, missing.added, missing.removed], [1, 0, 12]);
+  assert.ok(
+    missing.fileRows[0].anchor.pageCursor.startsWith(historyProjectionContract.jumpCursorPrefix),
+  );
+  for (const group of changes.rows) {
+    assert.equal(group.files, group.fileRows.length);
+    assert.deepEqual(
+      group.fileRows.map(({ deleted, added, removed }) => [deleted, added, removed]),
+      [[true, group.added, group.removed]],
+    );
+  }
+  assert.equal(changes.total, 2);
+  assert.equal(summary.response.changes.rows[0].rootStatus, undefined);
+  assert.equal(summary.response.changes.rows[0].fileRows[0].deleted, undefined);
+});
+
+test("history summary pages keep group totals and distinguish coverage warnings from route errors", () => {
+  const { summary, changesNextPage, partiallyAvailable, antigravityWithoutAcp } = historyProjection;
+  const first = summary.response;
+  const next = changesNextPage.response;
+  assert.equal(changesNextPage.request.section, "changes");
+  assert.equal(changesNextPage.request.cursor, first.changes.nextCursor);
+  assert.equal(first.historyVersion, next.historyVersion);
+  assert.equal(next.sources, undefined);
+  assert.equal(next.changes.nextCursor, null);
+  const [{ fileRows, ...group }] = first.changes.rows;
+  const [{ fileRows: moreFiles, ...nextGroup }] = next.changes.rows;
+  assert.deepEqual(group, nextGroup);
+  const files = [...fileRows, ...moreFiles];
+  assert.equal(fileRows[0].sessions.length, 2);
+  assert.equal(new Set(files.map(({ path }) => path)).size, first.changes.total);
+  assert.equal(
+    files.reduce((sum, file) => sum + file.added, 0),
+    group.added,
+  );
+  assert.equal(
+    files.reduce((sum, file) => sum + file.removed, 0),
+    group.removed,
+  );
+  assert.deepEqual(
+    first.sources.rows.map(({ kind }) => kind),
+    historyProjectionContract.summary.sourceKinds,
+  );
+  for (const page of [first, next, partiallyAvailable]) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= SESSION_HISTORY_LIMITS.pageBytes);
+    assert.ok(
+      page.warnings.every((warning: string) =>
+        historyProjectionContract.warnings.some((registered) => registered === warning),
+      ),
+    );
+  }
+  assert.deepEqual(partiallyAvailable.sources, {
+    available: false,
+    reason: REMOTE_ERROR_CODES.historyProjectionUnavailable,
+    total: 0,
+    rows: [],
+    nextCursor: null,
+  });
+  assert.equal(
+    historyProjectionContract.unavailableError,
+    REMOTE_ERROR_CODES.historyProjectionUnavailable,
+  );
+  assert.equal(
+    antigravityWithoutAcp.status,
+    REMOTE_ERROR_CONTRACT.historyProjectionUnavailable.http.status,
+  );
+  assert.equal(antigravityWithoutAcp.body.error, historyProjectionContract.unavailableError);
+  assert.equal(historyProjectionContract.staleError, REMOTE_ERROR_CODES.historySourceStale);
+  for (const result of [
+    historyProjection.stalePage,
+    historyProjection.staleJumpAfterBranchSwitch,
+    historyProjection.staleJumpAfterRestart,
+  ]) {
+    assert.equal(result.status, REMOTE_ERROR_CONTRACT.historySourceStale.http.status);
+    assert.equal(result.body.error, historyProjectionContract.staleError);
+  }
+});
+
+test("history jump examples distinguish a stale signed cursor from malformed input", () => {
+  const { parentJump, staleJumpAfterRestart, invalidJumpFormat } = historyProjection;
+  assert.deepEqual(staleJumpAfterRestart.query, parentJump.query);
+  assert.ok(invalidJumpFormat.query.cursor.startsWith(historyProjectionContract.jumpCursorPrefix));
+  assert.equal(invalidJumpFormat.status, REMOTE_ERROR_CONTRACT.invalidCursor.http.status);
+  assert.equal(invalidJumpFormat.body.error, REMOTE_ERROR_CODES.invalidCursor);
 });
 
 type SessionStateSample = {
@@ -877,6 +1075,14 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.ok(!matchesBodySchema(wire.oldClientAck, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, completed: true }, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, queuedSubmission: null }, queuedAck));
+  const { queuedSubmission, ...ackWithoutSubmission } = wire.queuedAck;
+  assert.ok(!matchesBodySchema(ackWithoutSubmission, queuedAck));
+  assert.ok(
+    !matchesBodySchema(
+      { ...wire.queuedAck, queuedSubmission: { ...queuedSubmission, status: "dispatched" } },
+      queuedAck,
+    ),
+  );
   assert.equal(wire.queuedAck.requestId, wire.optedInSend.requestId);
   assert.equal(wire.queuedAck.queuedSubmission.clientUserMessageId, wire.optedInSend.requestId);
   assert.deepEqual(wire.replayedAck, wire.queuedAck);

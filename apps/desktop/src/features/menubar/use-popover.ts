@@ -5,7 +5,7 @@ import { changeLocale } from "@/core/i18n";
 import { applyAccentTheme, applyTheme } from "@/core/theme";
 import type { EffectiveTheme, RuntimeInfo } from "@/core/types";
 import { useAppStore } from "@/stores/app-store";
-import type { PopoverMaterial } from "../../../electron/api";
+import { POPOVER_GLASS_CORNER_RADIUS, type PopoverMaterial } from "../../../electron/api";
 
 const isOpen = () => document.visibilityState === "visible" && document.hasFocus();
 
@@ -27,22 +27,28 @@ function initialPopoverMaterial(): PopoverMaterial {
 }
 
 /**
- * Tracks the popover's native material mode ("vibrancy" | "acrylic" | "solid") from Electron's
- * main process and Chromium accessibility media queries, updating live when OS settings change.
+ * Tracks the popover's native material mode ("glass" | "vibrancy" | "acrylic" | "solid") from
+ * Electron's main process and Chromium accessibility media queries, updating live when OS settings
+ * change. When running inside a transparent macOS 26 glass window, keeps the glass corner radius
+ * locked while visible even if accessibility settings switch the palette to solid.
  */
 export function usePopoverMaterial(): PopoverMaterial {
   const [hostMaterial, setHostMaterial] = useState<PopoverMaterial>(initialPopoverMaterial);
+  const [glassWindow, setGlassWindow] = useState<boolean>(false);
   const [mediaSolid, setMediaSolid] = useState<boolean>(mediaPrefersSolid);
 
   useEffect(() => {
     let disposed = false;
     const desktop = globalThis.window?.agentkibDesktop;
-    const unsubscribe = desktop?.events?.onPopoverMaterialChanged?.((next) => {
-      if (!disposed) setHostMaterial(next);
-    });
+    const applyHostMaterial = (next: PopoverMaterial) => {
+      if (disposed) return;
+      if (next === "glass") setGlassWindow(true);
+      setHostMaterial(next);
+    };
+    const unsubscribe = desktop?.events?.onPopoverMaterialChanged?.(applyHostMaterial);
     void desktop?.shell?.popoverMaterial?.().then(
       (value) => {
-        if (!disposed && value) setHostMaterial(value);
+        if (value) applyHostMaterial(value);
       },
       () => undefined,
     );
@@ -65,11 +71,17 @@ export function usePopoverMaterial(): PopoverMaterial {
 
   const material: PopoverMaterial = mediaSolid ? "solid" : hostMaterial;
   useLayoutEffect(() => {
-    document.documentElement.dataset.popoverMaterial = material;
+    const root = document.documentElement;
+    root.dataset.popoverMaterial = material;
+    root.style.setProperty("--mb-glass-radius", `${POPOVER_GLASS_CORNER_RADIUS}px`);
+    if (glassWindow) root.dataset.popoverGlassWindow = "true";
+    else delete root.dataset.popoverGlassWindow;
     return () => {
-      delete document.documentElement.dataset.popoverMaterial;
+      delete root.dataset.popoverMaterial;
+      delete root.dataset.popoverGlassWindow;
+      root.style.removeProperty("--mb-glass-radius");
     };
-  }, [material]);
+  }, [glassWindow, material]);
 
   return material;
 }

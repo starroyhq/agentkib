@@ -503,3 +503,25 @@ export async function launchDevinTerminal(
   );
   return { terminal: terminalName(terminal) };
 }
+
+/** Starts the official login for the configuration directory selected by the host. */
+export async function launchClaudeLoginTerminal(
+  executable: string,
+  configDirectory: string | null,
+  cwd: string,
+  commands: Commands,
+  env: NodeJS.ProcessEnv,
+): Promise<{ terminal: string }> {
+  const terminal = await resolveTerminal(commands, env);
+  await openTerminal(
+    terminal,
+    {
+      executable,
+      arguments: ["auth", "login"],
+      cwd,
+      environment: { CLAUDE_CONFIG_DIR: configDirectory },
+    },
+    env,
+  );
+  return { terminal: terminalName(terminal) };
+}

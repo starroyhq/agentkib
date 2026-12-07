@@ -3111,6 +3111,25 @@
         }
       }
     },
+    "historyProjectionUnavailable": {
+      "http": {
+        "status": 404,
+        "body": {
+          "error": "history-projection-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "history-projection-unavailable"
+          }
+        }
+      }
+    },
     "imageChanged": {
       "http": {
         "status": 409,

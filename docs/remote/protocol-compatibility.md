@@ -16,6 +16,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
+D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
+
 ## 错误与回执
 
 HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以区分明确未派发和结果未知。IPC 可能通过 JSON-RPC 错误、结果中的拒绝字段或传输错误传递。客户端按固定码处理，本地化提示独立于错误码。
@@ -46,6 +48,14 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。分页游标陈旧仍返回 409 `stale_cursor`。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
 
 CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分类的既有条目可以保留 `unclassified`，因此它的总数只能减少。新增或修改的条目需要已核实的恢复条件，已分类条目不能改回 `unclassified`。
+
+### 发送可入队
+
+获授权设备在 `/access` 读到 `sendQueueVersion: 1` 后，可在 `send` 携带 `allowQueue: true`。桌面和 Web 每次发送都按该标志声明能力。具备能力的运行时按会话状态决定直接派发或原子地追加队尾。字段缺失则照常发送。无法确认运行时支持时，宿主省略能力标志，并沿用现有发送路径。
+
+`queue-add` 也接受 `allowQueue: true`。第一阶段 Web 主机在转交运行时前丢弃该字段，操作沿用原有回执。两条路由都只接受字面值 `true` 或省略该字段。
+
+直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
 ### 流重连和限流
 

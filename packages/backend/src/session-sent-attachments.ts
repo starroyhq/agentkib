@@ -20,6 +20,7 @@ import {
   sentAttachmentFileAvailable,
   type SentAttachmentFile,
 } from "./session-sent-attachment-files";
+import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
 import { projectWorkerReports } from "./worker-report-ledger";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -281,7 +282,8 @@ export class SessionSentAttachments {
   }
 
   projectConversation<T>(sessionId: unknown, value: T): T {
-    return this.project(sessionId, projectWorkerReports(this.dataDir, sessionId, value));
+    const reports = projectWorkerReports(this.dataDir, sessionId, value);
+    return this.project(sessionId, projectWorkerDispatches(this.dataDir, sessionId, reports));
   }
 
   response(request: Record<string, unknown> | undefined, result: unknown) {
@@ -292,7 +294,7 @@ export class SessionSentAttachments {
     if (request?.operation === "desktop-events")
       return Promise.resolve(result).then((response) =>
         record(response) && response.handled === true
-          ? { ...response, page: this.project(request.sessionId, response.page) }
+          ? { ...response, page: this.projectConversation(request.sessionId, response.page) }
           : response,
       );
   }

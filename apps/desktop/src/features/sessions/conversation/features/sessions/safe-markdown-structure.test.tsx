@@ -16,6 +16,7 @@ const transcript = [
   '<base href="/examples/">',
   "<form><label>Example <input name=sample></label></form>",
   "![Markdown image](./sample.png)",
+  "![Remote image](https://example.test/image.png)",
   '```html\n<img alt="Code example">\n```',
 ].join("\n\n");
 
@@ -25,7 +26,10 @@ it.each([false, true])(
     const { container } = render(<SafeMarkdown text={transcript} literal={literal} />);
     expect(container.querySelectorAll("img, iframe, style, script, base, form")).toHaveLength(0);
     expect(screen.getByRole("heading", { name: "Transcript" })).toBeVisible();
-    expect(screen.getByRole("img", { name: "Markdown image" })).toHaveTextContent("Markdown image");
+    const image = screen.getByText("Markdown image", { exact: true });
+    expect(image).toHaveAttribute("data-local-path", "./sample.png");
+    expect(image).toBeVisible();
+    expect(screen.getByRole("img", { name: "Remote image" })).toHaveTextContent("Remote image");
     expect(container.querySelector("pre code")).toHaveTextContent('<img alt="Code example">');
   },
 );

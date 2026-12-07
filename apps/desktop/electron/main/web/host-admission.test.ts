@@ -62,6 +62,9 @@ async function fixture({
   verifiedClaudeManaged = true,
   claudeFollowerMode = false,
   claudeLive,
+  antigravitySettings,
+  onSettingsRead,
+  onAcpCapabilityRead,
   onSendWait,
   onDispatch,
   claudeQueueRefusal,
@@ -83,6 +86,9 @@ async function fixture({
     stopEnabled?: boolean;
     turnId?: string;
   };
+  antigravitySettings?: Record<string, unknown>;
+  onSettingsRead?: () => Promise<void>;
+  onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
   onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
@@ -111,6 +117,8 @@ async function fixture({
     })),
   );
   const hostDispatches: HostSessionRequest["host"][] = [];
+  let settingsReads = 0;
+  let acpCapabilityReads = 0;
   const queues = new Map<string, Record<string, unknown>[]>();
   const queueReads: Record<string, unknown>[] = [];
   const queueReceipts = new Map<
@@ -168,16 +176,31 @@ async function fixture({
       if (!session) throw new Error("unknown-fixture-session");
       if (input.operation === "events")
         return { events: [{ id: "fixture-event", kind: "user-message", content: "Fixture" }] };
-      if (input.operation === "settings-state") return { current: { model: "fixture-model" } };
+      if (input.operation === "settings-state") {
+        if (session.executionMode === "acp-managed" && antigravitySettings) {
+          settingsReads++;
+          await onSettingsRead?.();
+          return antigravitySettings;
+        }
+        return { current: { model: "fixture-model" } };
+      }
       if (input.operation === "usage") return {};
       if (input.operation === "read-state") return { version: "fixture-version" };
       if (input.operation === "read-state-update") return { version: "fixture-updated" };
-      if (input.operation === "capabilities")
+      if (input.operation === "capabilities") {
+        if (session.executionMode === "acp-managed") {
+          acpCapabilityReads++;
+          await onAcpCapabilityRead?.();
+        }
         return {
           executionMode: session.executionMode,
           features: {
             "queue-add": { available: true },
             compact: { available: true },
+            ...(antigravitySettings &&
+              session.executionMode === "acp-managed" && {
+                settings: { available: true },
+              }),
             ...(queues.has(session.id) && {
               "queue-list": { available: true },
               "queue-delete": { available: true },
@@ -185,6 +208,7 @@ async function fixture({
           },
           ...(queues.has(session.id) && { ownerWaitQueue: true }),
         };
+      }
       if (input.operation === "queue-list") {
         queueReads.push(input);
         return { data: queues.get(session.id) ?? [] };
@@ -206,7 +230,9 @@ async function fixture({
           }),
         };
       if (
-        !["queue-add", "queue-delete", "send", "stop", "compact"].includes(String(input.operation))
+        !["queue-add", "queue-delete", "send", "stop", "compact", "settings"].includes(
+          String(input.operation),
+        )
       )
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
@@ -353,6 +379,7 @@ async function fixture({
       await approveLegacyBrowser(service, cookie!, {
         send: kind !== "queue-only",
         advancedControl: kind !== "send-only",
+        settings: antigravitySettings !== undefined,
       });
     }
     const paired = await http("/access");
@@ -362,7 +389,13 @@ async function fixture({
       control(
         provider: ProviderCase,
         workspaceId: string,
-        operation: "queue-add" | "queue-delete" | "send" | "stop" | "compact" = "queue-add",
+        operation:
+          | "queue-add"
+          | "queue-delete"
+          | "send"
+          | "stop"
+          | "compact"
+          | "settings" = "queue-add",
         path = operation === "send" || operation === "stop" ? `/${operation}` : "/managed/action",
         extra: Record<string, unknown> = {},
       ) {
@@ -394,13 +427,166 @@ async function fixture({
       if (!session) throw new Error("unknown-fixture-session");
       session.workspace_id = workspaceId;
     },
+    get acpCapabilityReads() {
+      return acpCapabilityReads;
+    },
+    get settingsReads() {
+      return settingsReads;
+    },
     get dispatched() {
       return hostDispatches.map(({ request }) => request);
     },
   };
 }
 
+function acpSettingsFixture() {
+  return {
+    available: true,
+    sessionId: "antigravity:allowed",
+    workspaceId: "allowed",
+    executionMode: "acp-managed",
+    runtimeBootId: "fixture-runtime",
+    revision: 12,
+    settingsRevisionFloor: 4,
+    settingsScope: randomUUID(),
+    current: { model: "neon" },
+    models: [{ id: "hydrogen" }],
+    permissionModes: [{ id: "turbo" }, { id: "plan" }],
+    writable: { model: { available: true }, permissionMode: { available: true } },
+  };
+}
+
 describe("host session-control admission by provider and device", () => {
+  it("uses the assembled Antigravity settings snapshot after the live revision advances", async () => {
+    const settings = acpSettingsFixture();
+    const settingsScope = settings.settingsScope;
+    const host = await fixture({ antigravitySettings: settings });
+    const device = await host.device("full");
+    const options = { model: "hydrogen", text: undefined, expectedRevision: 4 };
+    const submit = (extra = {}) =>
+      device.control(providers[4], "allowed", "settings", "/managed/action", {
+        ...options,
+        ...extra,
+      });
+
+    const publicSettings = await device.http("/managed/settings?sessionId=antigravity:allowed");
+    expect(publicSettings).toMatchObject({ status: 200, body: { revision: 12 } });
+    expect(publicSettings.body).not.toHaveProperty("settingsScope");
+    expect(publicSettings.body).not.toHaveProperty("settingsRevisionFloor");
+    expect(await submit()).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toMatchObject([
+      {
+        expectedRevision: 4,
+        expectedSettingsScope: settingsScope,
+        runtimeBootId: "fixture-runtime",
+        model: "hydrogen",
+      },
+    ]);
+
+    const refused = {
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    };
+    expect(await submit({ expectedRevision: 13 })).toMatchObject(refused);
+    settings.settingsRevisionFloor = 5;
+    expect(await submit()).toMatchObject(refused);
+    settings.workspaceId = "other";
+    expect(await submit({ expectedRevision: 12 })).toMatchObject(refused);
+    expect(host.dispatched).toHaveLength(1);
+  });
+
+  it("keeps exact ACP settings revisions when the runtime omits the watermark", async () => {
+    const {
+      settingsScope: _scope,
+      settingsRevisionFloor: _floor,
+      ...settings
+    } = acpSettingsFixture();
+    const host = await fixture({ antigravitySettings: settings });
+    const device = await host.device("full");
+    const submit = () =>
+      device.control(providers[4], "allowed", "settings", "/managed/action", {
+        text: undefined,
+        model: "hydrogen",
+      });
+    expect(await submit()).toMatchObject({
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    });
+    expect(host.dispatched).toEqual([]);
+
+    settings.revision = 4;
+    expect(await submit()).toMatchObject({ status: 200 });
+    expect(host.dispatched).toHaveLength(1);
+    expect(host.dispatched[0]).not.toHaveProperty("expectedSettingsScope");
+  });
+
+  it.each([{ restoreDefaults: true }, { permissionMode: "turbo" }])(
+    "rejects full-access Antigravity settings before reading native state (%j)",
+    async (body) => {
+      const host = await fixture({ antigravitySettings: acpSettingsFixture() });
+      const device = await host.device("restricted");
+      const submit = (fields: Record<string, unknown>) =>
+        device.control(providers[4], "allowed", "settings", "/managed/action", {
+          text: undefined,
+          ...fields,
+        });
+      expect(await submit(body)).toMatchObject({
+        status: 403,
+        body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+      });
+      expect(host.settingsReads).toBe(0);
+      expect(host.acpCapabilityReads).toBe(0);
+      expect(host.dispatched).toEqual([]);
+
+      expect(await submit({ permissionMode: "plan" })).toMatchObject({ status: 200 });
+      expect(host.settingsReads).toBe(1);
+      expect(host.dispatched).toMatchObject([{ permissionMode: "plan" }]);
+    },
+  );
+
+  it.each(["capabilities", "settings-state"] as const)(
+    "rechecks a revoked Antigravity settings grant after %s",
+    async (phase) => {
+      const started = deferred();
+      const finish = deferred();
+      const interruptRead = () => {
+        started.resolve();
+        return finish.promise;
+      };
+      const host = await fixture({
+        antigravitySettings: acpSettingsFixture(),
+        ...(phase === "capabilities"
+          ? { onAcpCapabilityRead: interruptRead }
+          : { onSettingsRead: interruptRead }),
+      });
+      const device = await host.device("full");
+      const pending = device.control(providers[4], "allowed", "settings", "/managed/action", {
+        text: undefined,
+        permissionMode: "turbo",
+      });
+      try {
+        await Promise.race([
+          started.promise,
+          pending.then(() => {
+            throw new Error("Expected an ACP read");
+          }),
+        ]);
+        await host.service.request({ operation: "revoke", id: device.id });
+        finish.resolve();
+        expect(await pending).toMatchObject({
+          status: 401,
+          body: { error: "access_ended", controlOutcome: "not-dispatched" },
+        });
+        expect(host.acpCapabilityReads).toBe(1);
+        expect(host.settingsReads).toBe(phase === "capabilities" ? 0 : 1);
+        expect(host.dispatched).toEqual([]);
+      } finally {
+        finish.resolve();
+        await pending;
+      }
+    },
+  );
+
   it("does not dispatch a semantic send if the paired device is revoked during the wait", async () => {
     const started = deferred();
     const finish = deferred();
@@ -1128,6 +1314,24 @@ describe("host session-control admission by provider and device", () => {
       }
     },
   );
+
+  it("ignores report-only control options in a paired device request", async () => {
+    const host = await fixture();
+    const device = await host.device("full");
+    expect(
+      await device.control(providers[0], "allowed", "send", "/send", {
+        report: { beforeDispatch: "claimed report callback" },
+        requireManaged: true,
+        host: { report: true, requireManaged: true },
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.hostDispatches).toHaveLength(1);
+    const dispatch = host.hostDispatches[0]!;
+    for (const key of ["report", "requireManaged", "host"]) {
+      expect(dispatch).not.toHaveProperty(key);
+      expect(dispatch.request).not.toHaveProperty(key);
+    }
+  });
 
   it("does not restrict Codex native policy for the trusted desktop sender", async () => {
     const host = await fixture({ elevatedCodexPolicy: true });

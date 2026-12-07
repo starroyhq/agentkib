@@ -279,16 +279,79 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   // The native projection is ordered even when its bounded window does not
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
+  const nativeIds = pagination?.rawHistoryIds;
+  const ordered = coverage.preserveItemsOutsideCoverage
+    ? keepLateStreamToolsInPlace(visible, native, pagination)
+    : { visible, native };
   const merged = mergeOrderedPersistedHistory(
-    visible,
-    native,
+    ordered.visible,
+    ordered.native,
     "latest",
     coverage.preserveItemsOutsideCoverage,
   );
-  const nativeIds = pagination?.rawHistoryIds;
   return source && nativeIds && (snapshotSource === undefined || sameNativeSnapshot)
     ? orderTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
     : merged;
+}
+
+function isTurnOpening(item: ConversationEvent) {
+  // A live user echo can open the next turn before it has a turn ID.
+  return item.kind === "user-message" && !item.ephemeral;
+}
+
+/** A late upsert outside native history can update a displayed tool after the stream window moves. */
+function keepLateStreamToolsInPlace(
+  visible: ConversationEvent[],
+  native: ConversationEvent[],
+  pagination: HistoryPagination | undefined,
+) {
+  let opening: ConversationEvent | undefined;
+  let openingInPage = -1;
+  let positions: Map<string, number> | undefined;
+  const persisted = pagination?.rawHistoryIds ?? pagination?.persisted;
+  if (!persisted) return { visible, native };
+  const turnStarts = new Map<string, number>();
+  const updates = new Map<string, ConversationEvent>();
+  for (const [index, item] of native.entries()) {
+    if (item.turn_id && !item.ephemeral && !turnStarts.has(item.turn_id))
+      turnStarts.set(item.turn_id, index);
+    if (isTurnOpening(item)) {
+      opening = item;
+      openingInPage = index;
+    }
+    if (
+      !opening ||
+      item.kind !== "tool-summary" ||
+      item.ephemeral ||
+      !item.turn_id ||
+      item.turn_id === opening.turn_id ||
+      persisted.has(item.id)
+    )
+      continue;
+    positions ??= new Map(visible.map(({ id }, index) => [id, index]));
+    const toolIndex = positions.get(item.id);
+    const openingIndex = positions.get(opening.id);
+    if (toolIndex === undefined) continue;
+    const beforeOpening =
+      openingIndex === undefined
+        ? (turnStarts.get(item.turn_id) ?? Infinity) < openingInPage
+        : toolIndex < openingIndex && visible[openingIndex]?.turn_id === opening.turn_id;
+    if (!beforeOpening) continue;
+    const existing = visible[toolIndex]!;
+    if (
+      !existing.ephemeral &&
+      existing.kind === item.kind &&
+      existing.turn_id === item.turn_id &&
+      eventKey(existing) === eventKey(item)
+    )
+      updates.set(item.id, item);
+  }
+  return updates.size
+    ? {
+        visible: visible.map((item) => updates.get(item.id) ?? item),
+        native: native.filter((item) => !updates.has(item.id)),
+      }
+    : { visible, native };
 }
 
 function orderTurnOpeners(
@@ -466,17 +529,39 @@ export function mergeOrderedPersistedHistory(
     return historyResult(direction === "older" ? [...page, ...retained] : [...retained, ...page]);
   }
 
-  // Uncovered rows between anchors stay with the preceding anchor. The loaded
-  // suffix stays after the entire incoming page, including its new final rows.
+  // Preserve the gaps between shared anchors. Rows from earlier proved turns
+  // in the loaded suffix stay before newer turns in the incoming page.
   const suffix = gaps.get(anchor)!;
   gaps.delete(anchor);
+  let trailing = suffix;
+  if (suffix.length && anchor !== eventKey(page[page.length - 1]!)) {
+    const anchorIndex = page.findIndex((item) => eventKey(item) === anchor);
+    const turnEnds = new Map<string, number>();
+    let latestTurnBoundary = -1;
+    for (const [index, item] of page.entries()) {
+      if (item.ephemeral) continue;
+      if (item.turn_id) turnEnds.set(item.turn_id, index);
+      if (item.turn_id || isTurnOpening(item)) latestTurnBoundary = index;
+    }
+    trailing = suffix.filter((item) => {
+      const end = !item.ephemeral && item.turn_id ? turnEnds.get(item.turn_id) : undefined;
+      if (end === undefined) return true;
+      const boundary = Math.max(anchorIndex, end);
+      if (boundary >= latestTurnBoundary) return true;
+      const key = eventKey(page[boundary]!);
+      const rows = gaps.get(key);
+      if (rows) rows.push(item);
+      else gaps.set(key, [item]);
+      return false;
+    });
+  }
   const merged = prefix;
   for (const item of page) {
     const key = eventKey(item);
     merged.push(nativeBeforePreview.get(key) ?? item);
     for (const retainedItem of gaps.get(key) ?? []) merged.push(retainedItem);
   }
-  for (const item of suffix) merged.push(item);
+  for (const item of trailing) merged.push(item);
   return historyResult(merged);
 }
 export function isValidMessage(message: string, hasAttachments = false, limitBytes?: number) {

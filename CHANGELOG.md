@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.37.10
+
+### English
+
+- On macOS, after you install and sign in to the official CLI, you can create an Antigravity session or open a verified CLI-only session, then assign it as a Worker from the Project Agent panel. Quit Antigravity App, its IDE and external `agy` processes first. App/IDE and dual-store sessions remain read-only, as does Antigravity history on Windows and Linux. Antigravity cannot be a Project Agent. The update pauses pending Antigravity work that predates activation; choose **Resume** for the work you want to send.
+- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel. To-dos have their own count, which is included in the total. You can handle Decision, Approval, Action and Forward to-dos and read resolved to-dos by workspace. A read-only device can view and copy to-dos and open sources it is allowed to open.
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives. If an existing Codex Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating to resume delivery and deliver any waiting reports once.
+- If **End terminal session and take over** fails and the terminal exits later, the managed Claude Code conversation can keep sending. A managed Codex conversation no longer shows its reply twice after a turn ends. When a Project Agent queues a task for a running Codex Worker and AgentKib refuses it before sending, the Project Agent learns that it was not dispatched and can check the result later by the original request ID.
+- The desktop menu bar popover is more compact. Running sessions collapse into one summary line that expands in place, unread results show at most three items, and **New** opens the new-session area on Home. Quota percentages use the main window’s color thresholds. Remote access, Settings and Quit move into the **⋯** menu. On macOS the popover uses the native system material, and on Windows it uses a solid background.
+- Claude Code and Codex quotas are read from their official CLIs. A temporary read failure keeps the last reading, and a CLI that is signed out or not installed only shows its status. AgentKib no longer reads Cursor quotas or an external CodexBar configuration, and the bundled cost collector only queries local Codex and Claude Code usage.
+- Long release notes in desktop update settings show up to 10 lines and scroll within their area. When you browse **Files and folders** in the composer, the loading placeholder replaces the previous list at once. The reasoning effort labeled **Maximum** now reads **Max**.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-03710) for rollback behavior and known limits.
+
+### 简体中文
+
+- macOS 上安装并登录官方 CLI 后，可以在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派为 Worker。使用前先退出 Antigravity App、IDE 和外部 `agy`。App／IDE 会话、同时存在于两类存储中的会话，以及 Windows 和 Linux 上的 Antigravity 历史仅供浏览。Antigravity 暂不可担任项目 Agent。升级会暂停激活前的待发项，在会话内点「恢复」继续需要发送的项。
+- 桌面和配对 Web 可从首页、会话顶栏和项目 Agent 面板打开待办。待办单独计数，并计入总数。可以处理拍板、授权、动手和转发四类待办，按工作区查看已结档案。只读设备可以查看和复制待办，并打开有权打开的来源。
+- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。若某个 Codex 项目 Agent 在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收，此前待投的汇报会随后补送一次。
+- 「结束终端并接管」失败、终端随后退出时，托管 Claude Code 会话仍可继续发送。托管 Codex 会话一轮结束后不再重复显示回复。主控给运行中的 Codex Worker 排队的任务在发出前被 AgentKib 拒绝时，主控会得知任务未派发，并可按原请求号核对结果。
+- 桌面菜单栏弹窗改为紧凑布局。进行中的会话收成一行摘要，可原地展开；未读结果最多显示 3 条；「新建」打开首页的新建会话区。额度百分比沿用主窗口的颜色阈值。远程访问、设置和退出收进「⋯」菜单。macOS 上弹窗使用系统原生材质，Windows 上使用实色背景。
+- Claude Code 和 Codex 的额度改由官方 CLI 读取。暂时读取失败时保留上次读数，未登录或未安装时只显示状态。AgentKib 不再读取 Cursor 额度和外部 CodexBar 配置，随包费用采集只查询本机 Codex 和 Claude Code 的用量。
+- 桌面更新设置中的长更新说明最多显示 10 行，可在区内滚动。在输入栏浏览「文件和文件夹」时，加载占位会立即替换原列表。推理强度的「更高」改为「极高」，Ultra 档在各处都显示为「Ultra」。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-03710)。
+
+### 繁體中文
+
+- macOS 上安裝並登入官方 CLI 後，可在 AgentKib 新增 Antigravity 對話，或開啟歸屬已核實的 CLI 獨有對話，再從專案 Agent 面板指派為 Worker。使用前請先結束 Antigravity App、IDE 和外部 `agy`。App／IDE 對話、同時存在於兩類儲存中的對話，以及 Windows 和 Linux 上的 Antigravity 歷史僅供瀏覽。Antigravity 暫不可擔任專案 Agent。更新會暫停啟用前的待發項目，請在對話內按「恢復」繼續需要傳送的項目。
+- 桌面和配對 Web 可從首頁、對話頂端和專案 Agent 面板開啟待辦。待辦單獨計數，並計入總數。可以處理拍板、授權、動手和轉發四類待辦，依工作區查看已結檔案。唯讀裝置可以查看和複製待辦，並開啟有權開啟的來源。
+- 由 AgentKib 託管的 Codex 專案 Agent 在閒置回收背景程序後，仍可繼續接收 Worker 回報並自動接續原對話。若 Codex 專案 Agent 在 v0.36.3–v0.37.9 期間已停止接收回報，升級後向該對話傳送一則訊息即可恢復接收，先前等待投遞的回報之後會補送一次。
+- 「結束終端並接管」失敗、終端隨後結束時，託管的 Claude Code 對話仍可繼續傳送。託管的 Codex 對話一輪結束後不再重複顯示回覆。主控為執行中的 Codex Worker 排入的任務在送出前遭 AgentKib 拒絕時，主控會得知任務未派發，並可依原請求編號核對結果。
+- 桌面選單列彈出視窗改為精簡版面。進行中的對話收成一行摘要，可原地展開；未讀結果最多顯示 3 則；「新增」會開啟首頁的新增對話區。額度百分比沿用主視窗的顏色門檻。遠端存取、設定和結束收進「⋯」選單。macOS 上彈出視窗使用系統原生材質，Windows 上使用實色背景。
+- Claude Code 和 Codex 的額度改由官方 CLI 讀取。暫時讀取失敗時保留上次讀數，未登入或未安裝時只顯示狀態。AgentKib 不再讀取 Cursor 額度和外部 CodexBar 設定，隨附的費用收集只查詢本機 Codex 和 Claude Code 的用量。
+- 桌面更新設定中的長更新說明最多顯示 10 行，可在區域內捲動。在輸入欄瀏覽「檔案和資料夾」時，載入中的佔位畫面會立即取代原清單。推理強度的「更高」改為「極高」，Ultra 檔在各處都顯示為「Ultra」。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-03710)。
+
+### 日本語
+
+- macOS で公式 CLI をインストールしてサインインすると、AgentKib で Antigravity セッションを新規作成するか、所有元を確認済みの CLI 専用セッションを開いて、プロジェクト Agent パネルから Worker として割り当てられます。先に Antigravity App、IDE、外部の `agy` を終了してください。App／IDE のセッション、両方の保存先にあるセッション、Windows と Linux の Antigravity 履歴は閲覧のみです。Antigravity はプロジェクト Agent になれません。有効化より前の送信待ちは更新時に一時停止されるので、送信したい項目はセッション内の「再開」で続けてください。
+- デスクトップとペアリング済みの Web では、ホーム、会話のヘッダー、プロジェクト Agent パネルから「やること」を開けます。やることは個別に件数を表示し、合計にも含めます。判断・承認・手動対応・転送の各項目に対応でき、ワークスペースごとに完了履歴を読めます。読み取り専用のデバイスでも、やることの表示とコピー、開く権限がある元の会話を開くことができます。
+- AgentKib が管理する Codex プロジェクト Agent は、アイドル時にバックグラウンドプロセスが終了した後も Worker からの報告を受け取れます。報告が届くと元の会話を自動で再開します。v0.36.3–v0.37.9 で既存の Codex プロジェクト Agent が報告を受け取れなくなった場合は、更新後にその会話でメッセージを 1 件送信すると受信が再開し、保留中の報告が一度だけ届きます。
+- 「ターミナルを終了して引き継ぐ」が失敗し、その後ターミナルが終了しても、管理下の Claude Code セッションから送信を続けられます。管理下の Codex セッションでは、ターンの終了後に返信が二重に表示されなくなります。実行中の Codex Worker にプロジェクト Agent がキューに入れたタスクを AgentKib が送信前に拒否した場合、プロジェクト Agent には未送信として伝わり、元のリクエスト ID で結果を確認できます。
+- デスクトップのメニューバーのポップオーバーがコンパクトになります。実行中のセッションは 1 行の概要にまとまり、その場で展開できます。未読の結果は最大 3 件まで表示し、「新規」ではホームの新規セッション作成欄が開きます。クォータの残量はメインウィンドウと同じ色の基準で表示します。リモートアクセス、設定、終了は「⋯」メニューにまとまります。macOS ではシステムのネイティブ素材を使い、Windows では単色の背景を使います。
+- Claude Code と Codex のクォータは公式 CLI から読み取ります。一時的に読み取れない場合は前回の値を残し、サインインしていない場合や未インストールの場合は状態だけを表示します。Cursor のクォータと外部の CodexBar 設定は読み取らなくなり、同梱のコスト集計はローカルの Codex と Claude Code の使用量だけを照会します。
+- デスクトップの更新設定にある長いリリースノートは最大 10 行まで表示し、領域内でスクロールできます。入力欄で「ファイルとフォルダー」を閲覧するとき、読み込み中の表示がすぐに元の一覧と置き換わります。推論の強度「より高い」は「超高」に、Ultra は各所で「Ultra」と表示されます。
+
+ダウングレード時の動作と既知の制限は[アップグレードガイド](docs/UPGRADING.md#updating-to-03710)を参照してください。
+
+
 ## 0.37.9
 
 ### English

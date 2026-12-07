@@ -35,6 +35,7 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
   localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
 import {
+  PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES as codes,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
 } from "@agentkib/runtime-protocol";
@@ -67,6 +68,10 @@ import { projectCatalogRoles } from "../../../packages/backend/src/orchestration
 import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import {
+  assignedWorkersInput,
+  authorizedLeadWorkspaces,
+} from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import { leadReportWait } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
@@ -7142,7 +7147,12 @@ describe("orchestration service", () => {
     };
     expect(orchestration.designate({ ...OWNER, scope: legacyScope })).toMatchObject({
       paused: false,
-      scope: { workspaceIds: ["w1"], policies: [], maxLanes: 10, maxAutoTurns: 12 },
+      scope: {
+        workspaceIds: ["w1"],
+        policies: [],
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
+        maxAutoTurns: 12,
+      },
     });
   });
 
@@ -7608,10 +7618,33 @@ describe("orchestration service", () => {
       const saved = database
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(LEAD) as { record: string };
-      expect(JSON.parse(saved.record).lanes.at(-1)).toMatchObject({
+      const persisted = JSON.parse(saved.record);
+      const future = persisted.lanes.at(-1);
+      expect(future).toMatchObject({
         agent: "future-agent",
         id: "future",
       });
+      const firstNumber = persisted.lanes.length + 1;
+      for (let number = firstNumber; number <= PROJECT_AGENT_MAX_WORKERS; number++)
+        persisted.lanes.push({
+          ...future,
+          id: `future-${number}`,
+          sessionId: `future-${number}`,
+          name: `worker-${number}`,
+        });
+      database
+        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+        .run(JSON.stringify(persisted), LEAD);
+      const candidate = "unassigned-codex";
+      agents.set(candidate, "codex");
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [candidate])).toMatchObject({
+        capable: true,
+        remaining: 0,
+        candidates: [{ sessionId: candidate, reason: null }],
+      });
+      await expect(orchestration.assignWorkers({ ...OWNER, workers: [candidate] })).rejects.toThrow(
+        codes.workerLimitReached,
+      );
     } finally {
       database.close();
     }
@@ -7674,7 +7707,7 @@ describe("orchestration service", () => {
       scope: {
         workspaceIds: ["w1", "w2"],
         policies: [],
-        maxLanes: 10,
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
         maxAutoTurns: 14,
         approvals: ["file-change"],
         answers: true,
@@ -7697,7 +7730,7 @@ describe("orchestration service", () => {
       scope: { maxAutoTurns: 14 },
     });
     restored.resume(LEAD, "other-device", ["w1", "w2"]);
-    expect(await restored.assignmentOptions(LEAD, "w1", [])).toMatchObject({ remaining: 9 });
+    expect(await restored.assignmentOptions(LEAD, "w1", [])).toMatchObject({ remaining: 10 });
   });
 
   it.each([true, false])(
@@ -8166,7 +8199,7 @@ describe("orchestration service", () => {
         ]),
       ).toMatchObject({
         capable: true,
-        remaining: 8,
+        remaining: 10,
         candidates: [
           { sessionId: "existing-api", reason: "session-is-a-worker", assigned: true },
           { sessionId: "elsewhere", reason: null },
@@ -8187,36 +8220,95 @@ describe("orchestration service", () => {
       expect(calls).toEqual([]);
     });
 
-    it("allows ten workers in one assignment and refuses an eleventh without partial changes", async () => {
-      const sessions = Array.from({ length: 11 }, (_, index) => `existing-${index + 1}`);
+    it("limits each assignment to ten and fills the Worker capacity in batches", async () => {
+      const sessions = Array.from({ length: 33 }, (_, index) => `existing-${index + 1}`);
       const { lanes, calls } = host({
         session: (id) =>
           sessions.includes(id) ? { agent: "codex", workspaceId: "w1", title: null } : null,
       });
       const orchestration = service(lanes);
-      expect(await orchestration.assignmentOptions(LEAD, "w1", [])).toMatchObject({
-        capable: true,
-        remaining: 10,
-      });
-      await expect(orchestration.assignWorkers({ ...OWNER, workers: sessions })).rejects.toThrow(
-        "worker-limit-reached",
+      const remaining = async () =>
+        (await orchestration.assignmentOptions(LEAD, "w1", [])).remaining;
+      const assign = (start: number, end: number) =>
+        orchestration.assignWorkers({ ...OWNER, workers: sessions.slice(start, end) });
+      expect(await remaining()).toBe(10);
+      const scope = { sessionId: LEAD, deviceId: DEVICE };
+      expect(assignedWorkersInput({ workers: sessions.slice(0, 10) }, scope, "w1").workers).toEqual(
+        sessions.slice(0, 10),
       );
+      expect(() => assignedWorkersInput({ workers: sessions.slice(0, 11) }, scope, "w1")).toThrow(
+        codes.invalidLeadRequest,
+      );
+      await expect(assign(0, 11)).rejects.toThrow(codes.workerLimitReached);
       expect(orchestration.status(LEAD)).toBeNull();
 
-      const workers = sessions.slice(0, 10);
-      await expect(orchestration.assignWorkers({ ...OWNER, workers })).resolves.toEqual({
-        designated: true,
-      });
-      const lead = orchestration.status(LEAD);
-      expect(lead?.lanes.map((lane) => lane.sessionId)).toEqual(workers);
-      expect(await orchestration.assignmentOptions(LEAD, "w1", [])).toMatchObject({
-        remaining: 0,
-      });
-      await expect(
-        orchestration.assignWorkers({ ...OWNER, workers: sessions.slice(10) }),
-      ).rejects.toThrow("worker-limit-reached");
-      expect(orchestration.status(LEAD)).toEqual(lead);
+      await expect(assign(0, 5)).resolves.toEqual({ designated: true });
+      expect(await remaining()).toBe(10);
+      await expect(assign(5, 10)).resolves.toEqual({ designated: false });
+      expect(await remaining()).toBe(10);
+      await expect(assign(10, 20)).resolves.toEqual({ designated: false });
+      await expect(assign(20, 25)).resolves.toEqual({ designated: false });
+      expect(await remaining()).toBe(7);
+      await expect(assign(25, 31)).resolves.toEqual({ designated: false });
+      const beforeOverflow = orchestration.status(LEAD);
+      await expect(assign(31, 33)).rejects.toThrow(codes.workerLimitReached);
+      expect(orchestration.status(LEAD)).toEqual(beforeOverflow);
+      expect(await remaining()).toBe(1);
+
+      await expect(assign(31, 32)).resolves.toEqual({ designated: false });
+      expect(orchestration.status(LEAD)?.lanes.map((lane) => lane.sessionId)).toEqual(
+        sessions.slice(0, 32),
+      );
+      expect(await remaining()).toBe(0);
+      await expect(assign(32, 33)).rejects.toThrow(codes.workerLimitReached);
+      expect(orchestration.status(LEAD)?.lanes).toHaveLength(32);
+      orchestration.removeWorker(LEAD, sessions[31]!);
+      expect(await remaining()).toBe(1);
+      await expect(assign(32, 33)).resolves.toEqual({ designated: false });
       expect(calls).toEqual([]);
+    });
+
+    it("accepts a restricted device's full scope when Workers span twelve workspaces", async () => {
+      const authorizedWorkspaceIds = Array.from({ length: 12 }, (_, index) => `w${index + 1}`);
+      const workers = authorizedWorkspaceIds.map((id) => `worker-in-${id}`);
+      const { lanes } = host({
+        workspaces: () => authorizedWorkspaceIds.map((id) => ({ id, name: id })),
+        session: (id) => {
+          const workspaceId = authorizedWorkspaceIds[workers.indexOf(id)];
+          return workspaceId ? { agent: "codex", workspaceId, title: null } : null;
+        },
+      });
+      const orchestration = service(lanes);
+      await orchestration.assignWorkers({ ...OWNER, workers: workers.slice(0, 10) });
+      await orchestration.assignWorkers({ ...OWNER, workers: workers.slice(10) });
+      expect(orchestration.status(LEAD)?.scope.workspaceIds).toEqual(authorizedWorkspaceIds);
+
+      const update = (ids: string[]) =>
+        orchestration.update({
+          ...OWNER,
+          deviceId: "restricted-device",
+          scope: { maxAutoTurns: 20 },
+          authorizedWorkspaceIds: authorizedLeadWorkspaces({
+            operation: "lead-update",
+            authorizedWorkspaceIds: ids,
+          }),
+        });
+      await expect(update(authorizedWorkspaceIds.slice(0, -1))).rejects.toThrow(
+        codes.workspaceNotAuthorized,
+      );
+      await expect(update(authorizedWorkspaceIds)).resolves.toBe(false);
+      expect(orchestration.status(LEAD)).toMatchObject({
+        deviceId: "restricted-device",
+        scope: { maxAutoTurns: 20 },
+      });
+      const maxScope = Array.from(
+        { length: PROJECT_AGENT_MAX_WORKERS + 1 },
+        (_, index) => `w${index + 1}`,
+      );
+      const parseScope = (ids: string[]) =>
+        authorizedLeadWorkspaces({ operation: "lead-update", authorizedWorkspaceIds: ids });
+      expect(parseScope(maxScope)).toEqual(maxScope);
+      expect(() => parseScope([...maxScope, "another"])).toThrow(codes.invalidLeadRequest);
     });
 
     it("rolls back the entire first assignment if a selected session already leads", async () => {
@@ -9445,10 +9537,12 @@ describe("orchestration service", () => {
   });
 
   describe("workers the person manages", () => {
-    it("only lets the person remove an assigned worker and free its place", async () => {
+    it("only lets the person remove a Worker and make it eligible for assignment again", async () => {
       const orchestration = service(host().lanes);
       const session = await assignWorker(orchestration);
-      const before = await orchestration.assignmentOptions(LEAD, "w1", []);
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [session])).toMatchObject({
+        candidates: [{ sessionId: session, reason: codes.sessionIsAWorker, assigned: true }],
+      });
       const refused = await orchestration.call(LEAD, "worker_close", { worker: "worker-1" });
       expect(refused.isError).toBe(true);
       expect(parse(refused)).toEqual({
@@ -9461,9 +9555,10 @@ describe("orchestration service", () => {
       orchestration.removeWorker(LEAD, session);
       expect(orchestration.roles().get(session)).toBeUndefined();
       expect((await orchestration.overview(LEAD))!.workers).toEqual([]);
-      expect((await orchestration.assignmentOptions(LEAD, "w1", [])).remaining).toBe(
-        before.remaining + 1,
-      );
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [session])).toMatchObject({
+        remaining: 10,
+        candidates: [{ sessionId: session, reason: null }],
+      });
       expect(() => orchestration.removeWorker(LEAD, session)).toThrow("worker-not-assigned");
       expect(orchestration.status(LEAD)!.records.at(-1)).toMatchObject({
         kind: "close",
@@ -9554,7 +9649,12 @@ describe("orchestration service", () => {
       expect(await orchestration.leadTools(LEAD)).toEqual(before);
       expect(orchestration.status(LEAD)).toMatchObject({
         deviceId: DEVICE,
-        scope: { workspaceIds: ["w1", "w2"], maxLanes: 10, maxAutoTurns: 10, approvals: [] },
+        scope: {
+          workspaceIds: ["w1", "w2"],
+          maxLanes: PROJECT_AGENT_MAX_WORKERS,
+          maxAutoTurns: 10,
+          approvals: [],
+        },
       });
       // Deciding approvals changes its tools. The CLI running now keeps its endpoint until the
       // next one asks for its tools.
@@ -9593,7 +9693,7 @@ describe("orchestration service", () => {
       expect(orchestration.status(LEAD)?.scope).toMatchObject({
         workspaceIds: ["w1", "w2"],
         policies: [],
-        maxLanes: 10,
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
         maxAutoTurns: 10,
         approvals: ["command"],
       });

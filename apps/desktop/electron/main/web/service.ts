@@ -741,8 +741,8 @@ export class WebAccessService {
     return save(this, config, remotePairingInitialized, credentials, revoking);
   }
   /** @internal */
-  start(connectRelay?: boolean, wakeScheduledDevices?: boolean) {
-    return start(this, connectRelay, wakeScheduledDevices);
+  start(connectRelay?: boolean, wakeSchedules?: boolean) {
+    return start(this, connectRelay, wakeSchedules);
   }
   /** Also called on OS resume and when settings request their current status. */
   checkLanAddress(): Promise<void> {

@@ -16,7 +16,7 @@ import {
   useSendPreviews,
   useRefusedSends,
   type OutcomeDraftItems,
-  isWaitingForOwnerAcknowledgement,
+  isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
   type ControlKind,
@@ -31,6 +31,7 @@ import {
   recordRefreshedHistory,
   historyBeforeRefresh,
   isOlderSourcePage,
+  mergeRefreshedHistoryEvents,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -97,13 +98,11 @@ import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
-  mergeConversationItems,
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
   mergeOpeningHistory,
   mergeOrderedPersistedHistory,
-  removePersistedOverlays,
   retainHistoryForSource,
   observeNativeHistorySource,
   mergeNativeCoverage,
@@ -1061,7 +1060,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
-            sendPreviews.settleReceipt(scope, entry, result);
+            sendPreviews.settleReceipt(scope, entry, result, client);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
             if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
@@ -1107,7 +1106,7 @@ export function useSessionController<Words extends ControllerWords>(
               // A receipt confirms admission, never resolves or removes native approvals.
               if (result.status === "accepted")
                 receipt.current =
-                  entry.kind === "send" && isWaitingForOwnerAcknowledgement(result.ack)
+                  entry.kind === "send" && isQueuedSendAcknowledgement(result.ack)
                     ? undefined
                     : {
                         sessionId: result.sessionId,
@@ -1318,13 +1317,12 @@ export function useSessionController<Words extends ControllerWords>(
               // item content or drop a reply appended while that read was pending.
               const result = {
                 ...merged,
-                events: mergeConversationItems(
+                events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  removePersistedOverlays(
-                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
-                    history.events,
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
+                  previousItems,
+                  history.events,
+                  sameDelivery,
+                  coverage.preserveItemsOutsideCoverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(

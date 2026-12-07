@@ -346,6 +346,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
           ),
         };
       }
+      if (args[0] === "auth") {
+        expect(args).toEqual(["auth", "status", "--json"]);
+        return { success: true, exitCode: 0, bytes: Buffer.from('{"loggedIn":true}') };
+      }
       expect(args).toEqual(["--version"]);
       return { success: true, bytes: Buffer.from(`${version} (Claude Code)\n`) };
     }),

@@ -170,7 +170,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     title: "專案 Agent",
     hint: "這個對話可以給你指派的 Worker 派任務，並接收它們的回報。",
     designate: "設為專案 Agent…",
-    designatePermission: "設為專案 Agent 需要此裝置具備完全存取、傳送、會話管理和進階控制權限。",
+    designatePermission: "設為專案 Agent 需要此裝置具備完全存取、傳送、對話管理和進階控制權限。",
     decides: "專案 Agent 可以替你決定",
     approveFiles: "Worker 修改檔案的核准",
     approveCommands: "Worker 在沙箱外執行指令的核准",

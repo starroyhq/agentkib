@@ -548,6 +548,51 @@ describe("AppRuntimeBridge", () => {
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("ocean-breeze");
   });
 
+  it("persists Graphite Neutral (minimal-neutral) on fresh Desktop installs without overwriting existing users", async () => {
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: null,
+    });
+    setAccentThemePreference.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "minimal-neutral",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(setAccentThemePreference).toHaveBeenCalledWith("minimal-neutral"));
+    expect(document.documentElement.dataset.accentTheme).toBe("minimal-neutral");
+  });
+
+  it("preserves an existing user's saved vtron preference instead of force-switching to minimal-neutral", async () => {
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "dark",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "vtron",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(document.documentElement.dataset.accentTheme).toBe("vtron"));
+    expect(setAccentThemePreference).not.toHaveBeenCalled();
+  });
+
   it("restores sidebar width and rejects a focus response older than the completed save", async () => {
     const initial = {
       effective_theme: "light",

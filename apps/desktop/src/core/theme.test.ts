@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ACCENT_THEME_IDS,
   accentThemePreference,
   applyAccentTheme,
   applyTheme,
   cacheAccentTheme,
   cacheEffectiveTheme,
   cachedEffectiveTheme,
+  resolveRuntimeAccentTheme,
+  saveRendererAccentTheme,
   systemTheme,
 } from "./theme";
 
@@ -16,6 +19,17 @@ describe("theme runtime", () => {
     document.documentElement.removeAttribute("data-accent-theme");
     document.documentElement.style.colorScheme = "";
     window.localStorage.clear();
+  });
+
+  it("exposes the 5 unified themes plus Sakura as the 6th theme in canonical order", () => {
+    expect(ACCENT_THEME_IDS).toEqual([
+      "minimal-neutral",
+      "vtron",
+      "claude",
+      "violet",
+      "ocean-breeze",
+      "sakura",
+    ]);
   });
 
   it("uses the browser system appearance when no saved preference exists", () => {
@@ -34,29 +48,49 @@ describe("theme runtime", () => {
     expect(document.documentElement.style.colorScheme).toBe("dark");
   });
 
-  it("restores a valid saved accent and falls back without overwriting an unknown value", () => {
+  it("defaults fresh Desktop installs to Graphite Neutral (minimal-neutral)", () => {
+    expect(accentThemePreference()).toBe("minimal-neutral");
+  });
+
+  it("restores a valid saved accent and falls back to minimal-neutral without overwriting unknown values", () => {
     window.localStorage.setItem("agentkib.accent-theme", "sakura");
     expect(accentThemePreference()).toBe("sakura");
 
+    window.localStorage.setItem("agentkib.accent-theme", "violet");
+    expect(accentThemePreference()).toBe("violet");
+
     window.localStorage.setItem("agentkib.accent-theme", "unknown");
-    expect(accentThemePreference()).toBe("vtron");
+    expect(accentThemePreference()).toBe("minimal-neutral");
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("unknown");
   });
 
   it.each([
     ["black", "minimal-neutral"],
+    ["neutral", "minimal-neutral"],
     ["sky", "vtron"],
+    ["blue", "vtron"],
     ["claude", "claude"],
-    ["violet", "sakura"],
+    ["terracotta", "claude"],
+    ["violet", "violet"],
     ["emerald", "ocean-breeze"],
-  ] as const)("migrates the legacy accent %s to %s", (legacy, current) => {
-    window.localStorage.setItem("agentkib.accent-theme", legacy);
+    ["teal", "ocean-breeze"],
+    ["green", "ocean-breeze"],
+    ["sakura", "sakura"],
+    ["rose", "sakura"],
+  ] as const)("maps saved accent %s to %s without forced reset", (stored, current) => {
+    window.localStorage.setItem("agentkib.accent-theme", stored);
 
-    const migrated = accentThemePreference();
-    cacheAccentTheme(migrated);
+    const resolved = accentThemePreference();
+    cacheAccentTheme(resolved);
 
-    expect(migrated).toBe(current);
+    expect(resolved).toBe(current);
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe(current);
+  });
+
+  it("retains local Iris (violet) choice bound to the current Runtime accent and yields when Runtime changes", () => {
+    saveRendererAccentTheme("violet", "minimal-neutral");
+    expect(resolveRuntimeAccentTheme("minimal-neutral")).toBe("violet");
+    expect(resolveRuntimeAccentTheme("vtron")).toBe("vtron");
   });
 
   it("applies and caches the selected accent independently", () => {

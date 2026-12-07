@@ -16,9 +16,12 @@ type PreferenceLabel =
   | "light"
   | "dark"
   | "accent"
+  | "neutral"
   | "blue"
+  | "terracotta"
   | "violet"
-  | "green"
+  | "teal"
+  | "sakura"
   | "sendWhileRunning"
   | "sendWhileRunningQueue"
   | "sendWhileRunningSteer"
@@ -79,9 +82,12 @@ export function PreferencesDialog({
         <label>
           {t.accent}
           <NativeSelect value={accent} onChange={(e) => onAccentChange(e.target.value)}>
+            <option value="neutral">{t.neutral}</option>
             <option value="blue">{t.blue}</option>
+            <option value="terracotta">{t.terracotta}</option>
             <option value="violet">{t.violet}</option>
-            <option value="green">{t.green}</option>
+            <option value="teal">{t.teal}</option>
+            <option value="sakura">{t.sakura}</option>
           </NativeSelect>
         </label>
         <fieldset className="grid gap-2">

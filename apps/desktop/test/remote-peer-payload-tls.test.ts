@@ -45,9 +45,18 @@ it("carries each indexed Agent through TLS to the catalog parser", async () => {
   const parsed = parseRemoteCatalog(catalog);
   expect(
     parsed.sessions
-      .map(({ id, agent, workspace_id }) => ({ id, agent, workspace_id }))
+      .map(({ id, agent, workspace_id, pinningAvailable }) => ({
+        id,
+        agent,
+        workspace_id,
+        pinningAvailable,
+      }))
       .sort((a, b) => a.id.localeCompare(b.id)),
-  ).toEqual(expected.sort((a, b) => a.id.localeCompare(b.id)));
+  ).toEqual(
+    expected
+      .map((row) => ({ ...row, pinningAvailable: false }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  );
 });
 
 it("carries all conversation event kinds from native history through TLS to the history parser", async () => {

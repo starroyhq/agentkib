@@ -1385,7 +1385,7 @@ export class RemoteAgent {
       sessions: (this.readStates?.project(sessions, "local", null) ?? sessions).map(
         (row, index) => {
           const worktree = facts?.sessions[index];
-          return worktree ? { ...row, worktree } : row;
+          return { ...row, pinningAvailable: false, ...(worktree && { worktree }) };
         },
       ),
     };

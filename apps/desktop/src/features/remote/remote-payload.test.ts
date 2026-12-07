@@ -44,6 +44,25 @@ describe("remote payload validation", () => {
     expect(parseRemoteCatalogResponse(response)).toEqual(response);
   });
 
+  it("preserves the peer pinning refusal while keeping omitted or invalid fields optional", () => {
+    const directory = {
+      workspaces: [workspace],
+      sessions: [
+        session,
+        { ...session, id: "unpinnable", pinningAvailable: false },
+        { ...session, id: "invalid", pinningAvailable: true },
+      ],
+    };
+    expect(
+      parseRemoteCatalog(directory).sessions.map(({ pinningAvailable }) => pinningAvailable),
+    ).toEqual([undefined, false, undefined]);
+    expect(parseCatalog037(directory).sessions.map(({ id }) => id)).toEqual([
+      "s",
+      "unpinnable",
+      "invalid",
+    ]);
+  });
+
   it.each([
     { notModified: true },
     { notModified: true, catalogVersion: "wrong" },

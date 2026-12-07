@@ -10,6 +10,7 @@ import {
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
+import { leadReportWithdrawalId } from "../../../packages/backend/src/orchestration/lead-report-identities";
 
 describe("a Codex Project Agent's reports", () => {
   it("go at once when it is idle, queue while it works, and join a report still queued", async () => {
@@ -447,5 +448,65 @@ describe("a Codex Project Agent's reports", () => {
     });
     await expect(restarted.send("lead", "phone", "once", undefined, reportId)).resolves.toBe(false);
     expect(control).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["missing row", "removal acknowledged without cancellation proof"])(
+    "retains the report and original attempt after %s",
+    async (failure) => {
+      const reportId = randomUUID();
+      const receipt = vi.fn((_requestId: string) => ({
+        found: true,
+        sessionId: "lead",
+        operation: "send",
+        status: "accepted",
+        ack: { accepted: true, completed: false, status: "waiting-for-owner" },
+      }));
+      const control = vi.fn(async (_request: Record<string, unknown>) => {
+        if (failure === "missing row") throw new Error("queue-item-not-found");
+        return { accepted: true, completed: true };
+      });
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 7 }),
+        control,
+        queue: async () => null,
+        receipt,
+      });
+
+      for (const _attempt of [0, 1]) {
+        const result = reports.send("lead", "desktop-local", "Held report", () => true, reportId);
+        await expect(result).rejects.not.toBeInstanceOf(LeadReportNotDispatched);
+        await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+      }
+      expect(control).toHaveBeenCalledTimes(2);
+      for (const call of control.mock.calls)
+        expect(call[0]).toMatchObject({
+          operation: "queue-delete",
+          ownerWaitOnly: true,
+          queuedSubmissionId: reportId,
+          requestId: leadReportWithdrawalId(reportId),
+        });
+      expect(receipt.mock.calls.map(([id]) => id)).toEqual(
+        Array.from({ length: failure === "missing row" ? 2 : 4 }, () => reportId),
+      );
+    },
+  );
+
+  it("does not settle a report from an owner-wait acknowledgement returned by the control", async () => {
+    const reportId = randomUUID();
+    const control = vi.fn(async () => ({
+      accepted: true,
+      completed: false,
+      status: "waiting-for-owner",
+    }));
+    const reports = new MessageLeadReports({
+      live: async () => ({ status: "idle" }),
+      control,
+      queue: async () => null,
+      receipt: () => ({ found: false }),
+    });
+    await expect(
+      reports.send("lead", "desktop-local", "Held report", () => true, reportId),
+    ).rejects.toThrow("control-outcome-unconfirmed");
+    expect(control).toHaveBeenCalledOnce();
   });
 });

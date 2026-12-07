@@ -73,7 +73,10 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import * as reportDelivery from "../../../packages/backend/src/report-delivery";
-import { leadReportAttemptId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import {
+  leadReportAttemptId,
+  leadReportWithdrawalId,
+} from "../../../packages/backend/src/orchestration/lead-report-identities";
 import {
   LeadReportNotDispatched,
   MessageLeadReports,
@@ -2067,6 +2070,126 @@ describe("a Codex Project Agent's thread", () => {
         ack: { reason: "codex-waiting-for-owner" },
       });
       expect(f.methods).not.toContain("turn/start");
+    },
+  );
+
+  it.each(["waiting", "interrupted", "cancelled"] as const)(
+    "settles a matching %s legacy Codex owner wait before sending its terminal report",
+    async (status) => {
+      const f = fixture(true);
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      const state = await f.live();
+      expect(state).toMatchObject({ status: "idle" });
+      const reportId = randomUUID();
+      const requestId = leadReportAttemptId(reportId, 0);
+      const nextRequestId = leadReportAttemptId(reportId, 1);
+      const deviceId = "desktop-local";
+      const text = "Continue with the queued terminal report";
+      const waiting = new CodexOwnerWait({
+        dataDir: f.root,
+        bootId: "earlier-boot",
+        deliver: vi.fn(),
+        canDeliver: () => "ready",
+        changed: () => {},
+        report: () => {},
+      });
+      cleanups.push(() => waiting.stop());
+      expect(
+        waiting.accept(
+          {
+            request: {
+              operation: "send",
+              sessionId: f.summary.id,
+              requestId,
+              deviceId,
+              runtimeBootId: String(state.runtimeBootId),
+              expectedRevision: Number(state.revision),
+              text,
+              experimentalEnabled: true,
+            },
+            nativeId,
+            workspaceId: f.summary.workspace_id,
+            home: f.home,
+            lock: path.join(f.home, "thread-writer-locks", nativeId + ".lock"),
+            acceptedAt: Date.now(),
+            restrictNativePolicy: false,
+          },
+          "queued report fingerprint",
+          { operation: "send" },
+        ),
+      ).toMatchObject({ status: "waiting-for-owner" });
+      waiting.stop();
+      const read = (id: string) => readControlReceipt(f.root, { requestId: id, deviceId });
+      expect(read(requestId)).toMatchObject({ ack: { status: "waiting-for-owner" } });
+      if (status === "cancelled") expect(waiting.cancel(waiting.read(f.summary.id)!)).toBe(true);
+      if (status === "interrupted") {
+        const database = openManagedLedger(f.root)!;
+        try {
+          expect(
+            database
+              .prepare("UPDATE codex_owner_wait SET delivering=1 WHERE request_id=?")
+              .run(requestId).changes,
+          ).toBe(1);
+        } finally {
+          database.close();
+        }
+      }
+
+      const control = vi.spyOn(f.web, "managedControl");
+      const send = () => reportControls(f).send(f.summary.id, deviceId, text, () => true, reportId);
+      const nativeStarts = () => f.requests.filter(({ method }) => method === "turn/start");
+      const previousStarts = nativeStarts().length;
+      let originalAtWrite: unknown;
+      f.beforeNativeDispatch((method) => {
+        if (method === "turn/start") originalAtWrite = read(requestId);
+        return undefined;
+      });
+      if (status === "interrupted") {
+        await expect(send()).rejects.toThrow("control-outcome-unconfirmed");
+        expect(read(requestId)).toMatchObject({ found: true, requestId, status: "unknown" });
+        await expect(send()).rejects.toThrow("control-outcome-unconfirmed");
+        expect(read(nextRequestId)).toMatchObject({ found: false });
+        expect(nativeStarts()).toHaveLength(previousStarts);
+      } else {
+        await send();
+        expect(originalAtWrite).toMatchObject({ ack: { status: "cancelled", completed: true } });
+        expect(read(nextRequestId)).toMatchObject({ found: true, status: "accepted" });
+        expect(nativeStarts()).toHaveLength(previousStarts + 1);
+        expect(nativeStarts().at(-1)?.params).toMatchObject({ clientUserMessageId: nextRequestId });
+        await send();
+        expect(nativeStarts()).toHaveLength(previousStarts + 1);
+      }
+      expect(f.methods).not.toContain("thread/queue/delete");
+      expect(waiting.read(f.summary.id)).toBeUndefined();
+      const withdrawalId = leadReportWithdrawalId(requestId);
+      const withdraw = expect.objectContaining({
+        operation: "queue-delete",
+        requestId: withdrawalId,
+        ownerWaitOnly: true,
+        queuedSubmissionId: requestId,
+      });
+      const deliver = expect.objectContaining({ operation: "send", requestId: nextRequestId });
+      expect(control.mock.calls.map(([value]) => value)).toEqual(
+        {
+          waiting: [withdraw, deliver],
+          interrupted: [withdraw],
+          cancelled: [deliver],
+        }[status],
+      );
+      if (status === "waiting") {
+        const receipt = read(withdrawalId);
+        expect(receipt).toMatchObject({
+          found: true,
+          operation: "queue-delete",
+          status: "accepted",
+        });
+        const first = await control.mock.results[0]!.value;
+        await expect(f.web.managedControl(...control.mock.calls[0]!)).resolves.toEqual(first);
+        expect(read(withdrawalId)).toEqual(receipt);
+        expect(waiting.read(f.summary.id)).toBeUndefined();
+        expect(nativeStarts()).toHaveLength(previousStarts + 1);
+      }
     },
   );
 

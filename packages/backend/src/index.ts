@@ -2509,7 +2509,6 @@ export class TypeScriptBackend {
     });
   }
 
-  /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
     receipt: leadReportReceiptReader(() => this.#dataDir),
@@ -2718,7 +2717,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeWorkerDispatch) => {
+      control: (value, intent, interaction, beforeDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
@@ -2734,28 +2733,20 @@ export class TypeScriptBackend {
           );
         }
         const sessionId = value.sessionId;
-        return this.#auditApprovalDecision(
-          value,
-          { source: { kind: "project-agent" } },
-          () => {
-            const bridge = dsh(sessionId);
-            if (bridge)
-              return this.#dshSessionProvider.orchestrationRequest(
-                { ...value, sessionId },
-                true,
-                beforeWorkerDispatch,
-              );
-            if (session(sessionId)?.agent === "claude-code")
-              return this.#claudeSessionProvider!.native(
-                claudeWorkerControlInput(value),
-                beforeWorkerDispatch,
-              );
-            return this.#withWebRead((owner) =>
-              owner.managedControl(value, false, { delegated: true, beforeWorkerDispatch }),
-            );
-          },
-          interaction,
-        );
+        const dispatch = () => {
+          if (dsh(sessionId)) {
+            const request = { ...value, sessionId };
+            return this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch);
+          }
+          if (session(sessionId)?.agent === "claude-code") {
+            const request = claudeWorkerControlInput(value);
+            return this.#claudeSessionProvider!.native(request, beforeDispatch);
+          }
+          const options = { delegated: true, beforeWorkerDispatch: beforeDispatch };
+          return this.#withWebRead((owner) => owner.managedControl(value, false, options));
+        };
+        const source = { kind: "project-agent" as const };
+        return this.#auditApprovalDecision(value, { source }, dispatch, interaction);
       },
       workerReceipt: (receipt, deviceId) =>
         this.#webRead?.codexSessionProvider().receipt(receipt, deviceId),

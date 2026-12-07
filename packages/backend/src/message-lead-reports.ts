@@ -35,6 +35,11 @@ type LeadMessageReceipt = {
   ack?: unknown;
 };
 
+function ownerWaitStatus(ack: unknown) {
+  if (typeof ack !== "object" || !ack || !("status" in ack)) return;
+  if (ack.status === "waiting-for-owner" || ack.status === "cancelled") return ack.status;
+}
+
 /**
  * What a Project Agent's reports go through when they are messages to it: AgentKib's own controls
  * of a Codex session it runs, or of a DeepSeek Harness session through the DSH bridge.
@@ -157,18 +162,26 @@ export class MessageLeadReports {
     sessionId: string,
     deviceId: string,
     reportId: string,
-    receiptReader = this.controls.receipt,
-    deleting = false,
+    {
+      receiptReader = this.controls.receipt,
+      deleting = false,
+      withdrawWaiting,
+    }: {
+      receiptReader?: LeadMessageControls["receipt"];
+      deleting?: boolean;
+      withdrawWaiting?: (requestId: string) => Promise<boolean>;
+    } = {},
   ) {
+    const read = async (requestId: string) => {
+      const receipt = await receiptReader?.(requestId, deviceId);
+      if (!receipt) throw new Error("report-receipt-unavailable");
+      return receipt;
+    };
     for (let attempt = 0; ; attempt++) {
       const requestId = leadReportAttemptId(reportId, attempt);
-      let receipt: LeadMessageReceipt | undefined;
-      try {
-        receipt = await receiptReader?.(requestId, deviceId);
-      } catch {
+      const receipt = await read(requestId).catch(() => {
         throw new Error("report-receipt-unavailable");
-      }
-      if (!receipt) throw new Error("report-receipt-unavailable");
+      });
       if (!receipt.found) return { requestId };
       const operation = receipt.operation;
       if (
@@ -178,7 +191,25 @@ export class MessageLeadReports {
           : operation !== "send" && operation !== "queue-add" && operation !== "queue-update")
       )
         throw new Error("report-receipt-mismatch");
-      if (receipt.status === "accepted") return { requestId, operation };
+      if (receipt.status === "accepted") {
+        const waiting = operation === "send" && ownerWaitStatus(receipt.ack);
+        if (!waiting) return { requestId, operation };
+        if (waiting === "cancelled") continue;
+        if (await withdrawWaiting?.(requestId)) {
+          // A queue deletion can also dismiss a submission interrupted during dispatch.
+          // Only a cancellation on the original receipt proves that it never sent.
+          const original = await read(requestId).catch(() => undefined);
+          if (
+            original?.found &&
+            original.sessionId === sessionId &&
+            original.operation === "send" &&
+            original.status === "accepted" &&
+            ownerWaitStatus(original.ack) === "cancelled"
+          )
+            continue;
+        }
+        throw new Error("control-outcome-unconfirmed");
+      }
       if (
         receipt.status !== "not-dispatched" ||
         !receipt.ack ||
@@ -215,16 +246,13 @@ export class MessageLeadReports {
   ): Promise<LeadReportTransferState> {
     const { sessionId, requestId } = target;
     try {
-      const receipt = this.controls.transferReceipt ?? this.controls.receipt;
-      const removal = await this.#delivery(
-        sessionId,
-        deviceId,
-        leadReportWithdrawalId(requestId),
-        receipt,
-        true,
-      );
+      const receiptReader = this.controls.transferReceipt ?? this.controls.receipt;
+      const removal = await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
+        receiptReader,
+        deleting: true,
+      });
       if (removal.operation === "queue-delete") return "clear";
-      const delivery = await this.#delivery(sessionId, deviceId, requestId, receipt);
+      const delivery = await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
       if (delivery.operation === "send") return "delivered";
       const live = withdraw ? await this.controls.live(sessionId) : undefined;
       const queue = await this.controls.queue(sessionId);
@@ -271,23 +299,7 @@ export class MessageLeadReports {
     reportId: string | undefined,
     options: LeadReportOptions | undefined,
   ): Promise<boolean> {
-    const baseId = options?.requestId ?? reportId;
-    const delivery = baseId ? await this.#delivery(sessionId, deviceId, baseId) : undefined;
-    if (delivery?.operation !== undefined) {
-      if (options?.independent || delivery.operation === "queue-update") {
-        // If the queue update's response was lost, our in-memory text could predate it.
-        this.#waiting.delete(sessionId);
-      }
-      return delivery.operation === "queue-update";
-    }
-    const live = await this.controls.live(sessionId).catch((error: unknown) => {
-      throw new LeadReportNotDispatched(String(error), { cause: error });
-    });
-    // A Codex automatic continue in flight still has its live limit; a queue-add would clear it.
-    if (live.executionMode === "codex-managed" && live.usageLimit != null)
-      throw new LeadReportUsageLimit("usage-limit");
-    const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
-    const control = async (value: Record<string, unknown>) => {
+    const control = async (live: Record<string, unknown>, value: Record<string, unknown>) => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
       const request = {
         sessionId,
@@ -315,6 +327,39 @@ export class MessageLeadReports {
         throw refusal.error;
       return result;
     };
+    const baseId = options?.requestId ?? reportId;
+    const delivery = baseId
+      ? await this.#delivery(sessionId, deviceId, baseId, {
+          withdrawWaiting: async (requestId) => {
+            try {
+              const live = await this.controls.live(sessionId);
+              const result = await control(live, {
+                operation: "queue-delete",
+                ownerWaitOnly: true,
+                requestId: leadReportWithdrawalId(requestId),
+                queuedSubmissionId: requestId,
+              });
+              return result?.accepted === true;
+            } catch {
+              return false;
+            }
+          },
+        })
+      : undefined;
+    if (delivery?.operation !== undefined) {
+      if (options?.independent || delivery.operation === "queue-update") {
+        // If the queue update's response was lost, our in-memory text could predate it.
+        this.#waiting.delete(sessionId);
+      }
+      return delivery.operation === "queue-update";
+    }
+    const live = await this.controls.live(sessionId).catch((error: unknown) => {
+      throw new LeadReportNotDispatched(String(error), { cause: error });
+    });
+    // A Codex automatic continue in flight still has its live limit; a queue-add would clear it.
+    if (live.executionMode === "codex-managed" && live.usageLimit != null)
+      throw new LeadReportUsageLimit("usage-limit");
+    const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
     const waiting = running && !options?.independent ? this.#waiting.get(sessionId) : undefined;
     const dataDir = this.controls.dataDir?.();
     if (waiting) {
@@ -331,7 +376,7 @@ export class MessageLeadReports {
             options?.reportIds ?? [reportId],
             joined,
           );
-        const updated = await control({
+        const updated = await control(live, {
           operation: "queue-update",
           requestId: delivery?.requestId ?? randomUUID(),
           queuedSubmissionId: row.id,
@@ -359,7 +404,11 @@ export class MessageLeadReports {
         options?.reportIds ?? [reportId],
         text,
       );
-    const result = await control({ operation: running ? "queue-add" : "send", requestId, text });
+    const result = await control(live, {
+      operation: running ? "queue-add" : "send",
+      requestId,
+      text,
+    });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
       if (result?.controlOutcome === "not-dispatched") {
@@ -373,6 +422,7 @@ export class MessageLeadReports {
       }
       throw new Error(reason);
     }
+    if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
     if (running && !options?.independent) this.#waiting.set(sessionId, { requestId, text });
     else this.#waiting.delete(sessionId);
     return false;

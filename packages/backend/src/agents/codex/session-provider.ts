@@ -4036,6 +4036,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ))
       )
         throw new Error("session-unavailable");
+      report?.beforeDispatch();
       const prior = claimManagedCommand(
         this.host.dataDir,
         request.requestId,

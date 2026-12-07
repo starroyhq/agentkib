@@ -14,7 +14,6 @@ import {
   type ConversationReadResult,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
-import { AcpUndispatchedError } from "./agents/antigravity/antigravity-acp";
 import {
   antigravityWorkerDispatch,
   traceAntigravityAdmission,
@@ -834,18 +833,9 @@ export class WebReadRequests {
         return provider.updateSettings(value);
       if (provider === this.#codex)
         return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
-      const beforeNativeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
-      if (provider === this.#devin && beforeNativeDispatch)
-        return this.#devin.control(value, () => {
-          try {
-            beforeNativeDispatch();
-          } catch (error) {
-            // Devin otherwise translates a local refusal into an ACP execution failure.
-            throw new AcpUndispatchedError(
-              error instanceof Error ? error.message : "control-preflight-rejected",
-            );
-          }
-        });
+      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeDispatch)
+        return this.#devin.control(value, beforeDispatch);
       return provider.control(value);
     });
   }

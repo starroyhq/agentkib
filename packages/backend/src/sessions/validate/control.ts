@@ -18,6 +18,7 @@ export type {
   HostControlValidationResult,
   ProviderValidation,
 } from "./types";
+export { settingsRevisionMatches } from "./settings";
 export { serialQueueMode as isSerialQueueMode, serialQueueRequiresSend } from "./serial-queue";
 
 export const hostControlValidationSchema = z.strictObject({

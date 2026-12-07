@@ -66,6 +66,12 @@ function subscribe<T>(channel: string, listener: (value: T) => void): () => void
   return () => ipcRenderer.removeListener(channel, ipcListener);
 }
 
+const windowActivityChannel = "agentkib:window-activity";
+let windowActivity: boolean | undefined;
+subscribe<boolean>(windowActivityChannel, (active) => {
+  windowActivity = active;
+});
+
 // Only a real paste in this renderer can request native file references.
 let lastPasteAt = -Infinity;
 if (typeof window !== "undefined")
@@ -92,8 +98,11 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:account:status", listener),
   }),
   events: Object.freeze({
-    onWindowActivity: (listener: (active: boolean) => void) =>
-      subscribe("agentkib:window-activity", listener),
+    onWindowActivity: (listener: (active: boolean) => void) => {
+      const unsubscribe = subscribe(windowActivityChannel, listener);
+      if (windowActivity !== undefined) listener(windowActivity);
+      return unsubscribe;
+    },
     onQuitRequested: (listener: (request: QuitRequest) => void) =>
       subscribe("agentkib:quit-requested", (value: unknown) => {
         // 先回执再处理：主进程据此区分"renderer 正在询问用户"和"renderer 已卡死"。
@@ -104,6 +113,8 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:home:quit-work-results-changed", listener),
     onThemeChanged: (listener: (theme: "light" | "dark") => void) =>
       subscribe("agentkib:theme-changed", listener),
+    onPopoverMaterialChanged: (listener: (material: "vibrancy" | "acrylic" | "solid") => void) =>
+      subscribe("agentkib:popover-material-changed", listener),
     onRefreshState: (listener: (status: RefreshJobStatus) => void) =>
       subscribe("agentkib:electron-refresh-state", listener),
     onSkillSyncState: (listener: (status: SkillSyncCoordinatorState) => void) =>
@@ -413,6 +424,7 @@ const desktopApi = Object.freeze({
     openMain: (request?: unknown) => ipcRenderer.invoke("agentkib:shell:open-main", request),
     setPopoverHeight: (height: number) =>
       ipcRenderer.invoke("agentkib:shell:popover-height", height),
+    popoverMaterial: () => ipcRenderer.invoke("agentkib:shell:popover-material"),
     hideWindow: () => ipcRenderer.invoke("agentkib:shell:hide-window"),
     quit: (decision?: QuitWorkDecision) => ipcRenderer.invoke("agentkib:shell:quit", decision),
     cancelQuit: (ticket: string) => ipcRenderer.invoke("agentkib:shell:cancel-quit", ticket),

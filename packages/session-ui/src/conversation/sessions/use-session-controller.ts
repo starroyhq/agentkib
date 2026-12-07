@@ -16,7 +16,7 @@ import {
   useSendPreviews,
   useRefusedSends,
   type OutcomeDraftItems,
-  isWaitingForOwnerAcknowledgement,
+  isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
   type ControlKind,
@@ -31,12 +31,14 @@ import {
   recordRefreshedHistory,
   historyBeforeRefresh,
   isOlderSourcePage,
+  mergeRefreshedHistoryEvents,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
 import {
   completedForkReceipt,
-  canRecoverByFork as canFork,
+  canActDuringRecovery,
+  sessionActionConnectionReady,
   dispatchSessionAction,
   describeSettingsWrite,
   closeSettingsWriteFeedback,
@@ -55,7 +57,13 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
-import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
+import {
+  useContinuationDraft,
+  useForkNavigation,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
+import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
 import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
@@ -89,20 +97,17 @@ import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
-  mergeConversationItems,
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
   mergeOpeningHistory,
   mergeOrderedPersistedHistory,
-  removePersistedOverlays,
   retainHistoryForSource,
   observeNativeHistorySource,
   mergeNativeCoverage,
   hasAppliedNewerHistory,
   type NativeCoverage,
   createHistoryPagination,
-  historyPaginationCursor,
   recordLatestHistoryPage,
   publishSessionInvalidation,
   subscribeSessionInvalidation,
@@ -169,8 +174,6 @@ import type {
 } from "./session-controller-types";
 export type { SessionOptions, SettingsNotice } from "./session-controller-types";
 
-type CatalogStatus = "loading" | "ready" | "error";
-
 export function useSessionController<Words extends ControllerWords>(
   {
     origin: legacyOrigin = "",
@@ -207,6 +210,10 @@ export function useSessionController<Words extends ControllerWords>(
   const { kind: surface, retention: platformRetention } = usePlatform(client);
   const desktop = surface === "desktop";
   const { warmStreams, window: retention } = platformRetention.useSessionRetention(client);
+  const [localAttachmentDrafts] = useState(() =>
+    createComposerAttachmentDrafts({ forkOnly: true }),
+  );
+  const movedText = useRef(new Map<string, string>());
   const verifiedWindowRevision = useRef<number | undefined>(undefined);
   const selectedWindowRevision = useRef<number | undefined>(undefined);
   const canRetainPage = useCallback(
@@ -265,14 +272,15 @@ export function useSessionController<Words extends ControllerWords>(
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
-    [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
+    [catalogStatus, setCatalogStatus] = useState<"loading" | "ready" | "error">("loading"),
     [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
-    [{ page, historyDetailTurnId }, publishPage] = useState<{
+    [{ page, historyDetailTurnId, historyPaginationReady }, publishPage] = useState<{
       page?: ConversationEventPage;
       historyDetailTurnId?: string;
-    }>({}),
+      historyPaginationReady: boolean;
+    }>({ historyPaginationReady: false }),
     [loadingEarlier, setLoadingEarlier] = useState(false),
     [live, publishLive] = useState<Live>(),
     [controlReady, publishControlReady] = useState(false),
@@ -300,6 +308,7 @@ export function useSessionController<Words extends ControllerWords>(
     (text: string) => {
       const id = selection.current;
       if (id && canRetainPage()) retention?.setDraft(id, text);
+      if (movedText.current.has(id)) movedText.current.set(id, text);
       publishMessage(text);
       setConnectionNotice((prev) => {
         if (prev.notice !== "notDispatched" || !isDraftBoundControl(prev.source)) return prev;
@@ -319,7 +328,7 @@ export function useSessionController<Words extends ControllerWords>(
     [retention, warmStreams, warmScope],
   );
   const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilities, capabilityScope, verifyCapabilities, clearCapabilities } =
+  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
     useSessionCapabilities({
       client,
       selected,
@@ -328,13 +337,13 @@ export function useSessionController<Words extends ControllerWords>(
       live,
       epoch: capabilitiesEpoch,
     });
+  const { capabilities } = capabilityView;
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
-  const settingsBinding = capabilityScope;
-  const settingsChangedHere = !!settingsBinding && settingsIntentBinding === settingsBinding;
+  const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
   const [actionUnavailable, setActionUnavailable] = useState<{ binding: string; reason: string }>();
   const actionUnavailableReason =
-    actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
+    actionUnavailable?.binding === capabilityScope ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
@@ -394,9 +403,7 @@ export function useSessionController<Words extends ControllerWords>(
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
-    // History and pagination are one accepted projection. Resolve updates once
-    // against the latest page, before publishing React state; React may replay
-    // state updaters, which must not consume pagination tickets or reset coverage.
+    // Resolve history and pagination before publishing so React cannot replay their updates.
     const next = typeof update === "function" ? update(pageValue.current) : update;
     pageValue.current = next;
     const coverage = nativeCoverage.current;
@@ -411,16 +418,17 @@ export function useSessionController<Words extends ControllerWords>(
       earlierFlight.current = undefined;
       setLoadingEarlier(false);
     }
-
     const detailTurnId = pagination && oldestIncompleteHistoryTurn(next, pagination);
+    const historyPaginationReady = pagination?.initialized === true;
     publishPage((state) =>
-      state.page === next && state.historyDetailTurnId === detailTurnId
+      state.page === next &&
+      state.historyDetailTurnId === detailTurnId &&
+      state.historyPaginationReady === historyPaginationReady
         ? state
-        : { page: next, historyDetailTurnId: detailTurnId },
+        : { page: next, historyDetailTurnId: detailTurnId, historyPaginationReady },
     );
   }, []);
-  // Reopening a recent session shows cached history while its fresh read runs. Retention is
-  // bounded by bytes as well as count; the current reader still owns its complete history.
+  // The byte- and count-bounded cache fills the reader while its fresh history loads.
   const [pageCache] = useState(
     () => retention?.pageCache ?? createTranscriptPageCache<ConversationEventPage>(),
   );
@@ -486,26 +494,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const continuationDraft = useRef<
-    | {
-        sessionId: string;
-        generation: number;
-        draft: ContinuationDraft;
-      }
-    | undefined
-  >(undefined);
-  const takeContinuationDraft = useCallback((sessionId: string) => {
-    const pending = continuationDraft.current;
-    if (
-      !pending ||
-      pending.sessionId !== sessionId ||
-      selection.current !== sessionId ||
-      pending.generation !== generation.current
-    )
-      return;
-    continuationDraft.current = undefined;
-    return pending.draft;
-  }, []);
   const continuationCheck = useRef({
     sessionId: "",
     generation: -1,
@@ -517,6 +505,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
+  const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
   const earlierAnchor = useRef<{ scope: EarlierHistoryFlight; restore: () => void }>(undefined);
   useLayoutEffect(() => {
     const anchor = earlierAnchor.current;
@@ -524,35 +513,15 @@ export function useSessionController<Words extends ControllerWords>(
     anchor?.restore();
   }, [page, selected]);
   const imageRequestVersion = useCallback(() => generation.current, []);
-  const forkNavigation = useRef<ForkNavigation | undefined>(undefined);
-  const cancelForkNavigation = useCallback(() => {
-    forkNavigation.current?.resolve(undefined);
-    forkNavigation.current = undefined;
-  }, []);
-  const observeForkNavigation = useCallback(() => {
-    const intent = forkNavigation.current;
-    if (!intent) return;
-    if (
-      intent.sourceId !== selection.current ||
-      intent.generation !== generation.current ||
-      intent.accessBinding !== capabilityAccessBinding(accessRef.current) ||
-      (intent.runtimeBootId !== undefined &&
-        intent.runtimeBootId !== liveValue.current?.runtimeBootId)
-    ) {
-      cancelForkNavigation();
-      return;
-    }
-    if (intent.childId && excludedIds.current.has(intent.childId)) intent.resolve(undefined);
-    else if (
-      intent.childId &&
-      catalogSessions.current.some(
-        (session) => session.id === intent.childId && session.availability === "readable",
-      )
-    )
-      intent.resolve(intent.childId);
-  }, [cancelForkNavigation]);
-  useEffect(observeForkNavigation, [live?.runtimeBootId, observeForkNavigation]);
-  useEffect(() => cancelForkNavigation, [cancelForkNavigation]);
+  const { forkNavigation, cancelForkNavigation, observeForkNavigation } = useForkNavigation({
+    selection,
+    generation,
+    accessRef,
+    liveValue,
+    runtimeBootId: live?.runtimeBootId,
+    catalogSessions,
+    excludedIds,
+  });
   const {
     read: readInteractionOutcome,
     record: recordInteractionOutcome,
@@ -691,6 +660,8 @@ export function useSessionController<Words extends ControllerWords>(
   const clear = useCallback(() => {
     warmStreams.clear();
     retention?.clearPresentation();
+    localAttachmentDrafts.clear();
+    movedText.current.clear();
     warmNavigation.current.resume = undefined;
     cancelForkNavigation();
     generation.current++;
@@ -747,9 +718,11 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     warmStreams,
     pageCache,
     retention,
+    localAttachmentDrafts,
     desktop,
     setControlReady,
     resetOutcomeDrafts,
@@ -796,6 +769,7 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     parkSelectedSession,
     desktop,
     setControlReady,
@@ -872,7 +846,8 @@ export function useSessionController<Words extends ControllerWords>(
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
       acceptCatalog(catalog.sessions, catalog, { updates });
-      setCatalogMeta({ complete: catalog.complete, sourceIssues: catalog.sourceIssues });
+      const { complete, incompleteSources, sourceIssues } = catalog;
+      setCatalogMeta({ complete, incompleteSources, sourceIssues });
       setWorkspaces(catalog.workspaces);
     },
     [client, clear, acceptCatalog, sessionImages],
@@ -1085,7 +1060,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
-            sendPreviews.settleReceipt(scope, entry, result);
+            sendPreviews.settleReceipt(scope, entry, result, client);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
             if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
@@ -1131,7 +1106,7 @@ export function useSessionController<Words extends ControllerWords>(
               // A receipt confirms admission, never resolves or removes native approvals.
               if (result.status === "accepted")
                 receipt.current =
-                  entry.kind === "send" && isWaitingForOwnerAcknowledgement(result.ack)
+                  entry.kind === "send" && isQueuedSendAcknowledgement(result.ack)
                     ? undefined
                     : {
                         sessionId: result.sessionId,
@@ -1211,6 +1186,7 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice,
       setMessage,
       observeForkNavigation,
+      forkNavigation,
       awaitsReceiptResponse,
       setControlReady,
       recordInteractionOutcome,
@@ -1341,13 +1317,12 @@ export function useSessionController<Words extends ControllerWords>(
               // item content or drop a reply appended while that read was pending.
               const result = {
                 ...merged,
-                events: mergeConversationItems(
+                events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  removePersistedOverlays(
-                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
-                    history.events,
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
+                  previousItems,
+                  history.events,
+                  sameDelivery,
+                  coverage.preserveItemsOutsideCoverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(
@@ -1525,6 +1500,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (access?.status !== "approved" || access.protocolVersion !== 2) return;
     const observation = observeSessionCatalog({
       client,
+      taskSummary: !desktop && access?.taskSummaryVersion === 1,
       current: () =>
         accessRef.current?.status === "approved" &&
         accessRef.current.protocolVersion === 2 &&
@@ -1727,6 +1703,7 @@ export function useSessionController<Words extends ControllerWords>(
     access?.protocolVersion,
     access?.bootId,
     access?.device?.id,
+    access?.taskSummaryVersion,
     observeCatalog,
     client,
     syncAccess,
@@ -1885,7 +1862,7 @@ export function useSessionController<Words extends ControllerWords>(
     readSettingsControls,
   });
   const choose = useCallback(
-    async (id: string, initialDraft?: string) => {
+    async (id: string, initialDraft?: string | ((workspaceId: string) => string | undefined)) => {
       if (selection.current === id) return;
       const record = catalogSessions.current.find((session) => session.id === id);
       if (isHiddenSelection(record, showExecutionValue.current, excludedIds.current.has(id))) {
@@ -1894,6 +1871,8 @@ export function useSessionController<Words extends ControllerWords>(
         return;
       }
       if (record?.availability !== "readable") return;
+      const draft =
+        typeof initialDraft === "function" ? initialDraft(record.workspace_id) : initialDraft;
       parkSelectedSession(id);
       warmNavigation.current.resume = undefined;
       cancelForkNavigation();
@@ -1924,7 +1903,11 @@ export function useSessionController<Words extends ControllerWords>(
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
       setMessage(
-        initialDraft ?? restored ?? (canRetainPage() ? retention?.getDraft(id) : undefined) ?? "",
+        draft ??
+          restored ??
+          (canRetainPage() ? retention?.getDraft(id) : undefined) ??
+          movedText.current.get(id) ??
+          "",
       );
       setPendingSend(undefined);
       setHistoryReferences([]);
@@ -2049,6 +2032,7 @@ export function useSessionController<Words extends ControllerWords>(
       setOnline,
       leaveSession,
       cancelForkNavigation,
+      continuationDraft,
       parkSelectedSession,
       pageCache,
       canRetainPage,
@@ -2267,9 +2251,7 @@ export function useSessionController<Words extends ControllerWords>(
       !access ||
       !live ||
       settingsLocked(live) ||
-      (action !== "inspect" &&
-        action !== "resume" &&
-        (!online || (!controlReady && action !== "fork"))) ||
+      !sessionActionConnectionReady(action, { online, controlReady, capabilities, live, access }) ||
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
@@ -2373,7 +2355,8 @@ export function useSessionController<Words extends ControllerWords>(
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
-        ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
+        ((!canActDuringRecovery(action, checked, next, accessRef.current) &&
+          (refreshRequired.current || !streamReady.current)) ||
           blocksOutcome(id, action)))
     ) {
       if (sameVisit()) {
@@ -2389,7 +2372,7 @@ export function useSessionController<Words extends ControllerWords>(
         if (settingsContext && (!desktop || !outcomeUnknown))
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
-          setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
+          setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
           retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
             sessionId: id,
@@ -2406,7 +2389,7 @@ export function useSessionController<Words extends ControllerWords>(
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
-      setSettingsIntentBinding(settingsBinding);
+      setSettingsIntentBinding(capabilityScope);
     const sessionAgent = sessions.find((session) => session.id === id)?.agent;
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
@@ -2605,7 +2588,7 @@ export function useSessionController<Words extends ControllerWords>(
         );
         if (ended && stillCurrent()) {
           retryAction.clear();
-          setActionUnavailable({ binding: settingsBinding, reason: "steer-turn-ended" });
+          setActionUnavailable({ binding: capabilityScope, reason: "steer-turn-ended" });
         }
       }
       return undefined;
@@ -2710,7 +2693,10 @@ export function useSessionController<Words extends ControllerWords>(
     const timer = setInterval(() => void checkContinuation(), 4000);
     return () => clearInterval(timer);
   }, [online, selected, live?.sessionId, live?.ownershipReason, live?.reason, checkContinuation]);
-  async function forkContinuation(composerDraft?: ContinuationComposerDraft) {
+  async function forkContinuation(
+    composerDraft?: ContinuationComposerDraft,
+    moveAttachments?: MoveForkAttachments,
+  ) {
     const id = selected,
       g = generation.current,
       draft = message;
@@ -2764,7 +2750,18 @@ export function useSessionController<Words extends ControllerWords>(
         return;
       // Selection starts bounded reads; navigation need not wait for them. Their
       // selected generation still protects eventual history/live completion.
-      void choose(childId, draft);
+      void choose(
+        childId,
+        moveAttachments
+          ? (workspaceId) => {
+              moveAttachments(childId, workspaceId);
+              const text = messageValue.current;
+              setMessage("");
+              if (!retention) movedText.current.set(childId, text);
+              return text;
+            }
+          : draft,
+      );
       const targetGeneration = generation.current;
       if (selection.current !== childId || targetGeneration === g) return;
       continuationDraft.current = {
@@ -2825,14 +2822,14 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferences,
     setHistoryReferences,
     resourceDraft,
-    attachmentDrafts: retention?.attachmentDrafts,
+    attachmentDrafts: retention?.attachmentDrafts ?? localAttachmentDrafts,
     addHistoryReference,
     usageEpoch,
     settingsObservation,
     liveContentVersion,
     client,
     embedded,
-    capabilities,
+    ...capabilityView,
     forkCheckAvailable: !!(
       online &&
       access?.status === "approved" &&
@@ -2943,6 +2940,7 @@ export function useSessionController<Words extends ControllerWords>(
     post,
     pair,
     earlier,
+    historyPaginationReady,
     historyDetailTurnId,
     loadingEarlier,
     control,

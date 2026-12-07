@@ -1,5 +1,6 @@
 import {
   PROJECT_AGENT_MAX_WORKERS,
+  REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES as codes,
   REMOTE_ERROR_CONTRACT as errors,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
@@ -373,11 +374,14 @@ export async function requestProjectAgent(
 ) {
   const listing = body.operation === assignment.optionsOperation;
   const assigning = body.operation === assignment.assignOperation;
-  const fields = listing
-    ? ["sessionId", "operation"]
-    : assigning
-      ? ["sessionId", "operation", "workers"]
-      : ["sessionId", "operation", "scope", "worker", "role"];
+  const continuing = body.operation === "continue-worker";
+  const fields = continuing
+    ? ["sessionId", "operation", "worker", "requestId", "runtimeBootId", "turnId", "locale"]
+    : listing
+      ? ["sessionId", "operation"]
+      : assigning
+        ? ["sessionId", "operation", "workers"]
+        : ["sessionId", "operation", "scope", "worker", "role"];
   if (Object.keys(body).some((key) => !fields.includes(key)))
     throw HttpError.fromContract(errors.invalidInput);
   const sessionId = deps.field(body.sessionId);
@@ -443,6 +447,53 @@ export async function requestProjectAgent(
     deps.grant("approve");
   }
 
+  if (continuing) {
+    const access = deps.accessIdentity();
+    const { workspaces, token } = await deps.scope();
+    const target = await deps.worker(worker!);
+    if (!workspaces.includes(session.workspace_id) || !workspaces.includes(target.workspace_id))
+      throw HttpError.fromContract(errors.workspaceNotAuthorized);
+    const currentScope = await deps.scope();
+    if (
+      authorizedDevice().id !== device.id ||
+      deps.accessIdentity() !== access ||
+      currentScope.token !== token
+    )
+      throw HttpError.fromContract(errors.accessChanged);
+    const requestId = deps.field(body.requestId, 128);
+    const receipt = await deps.request({
+      operation: spec.backend,
+      sessionId,
+      deviceId: device.id,
+      worker,
+      requestId,
+      runtimeBootId: deps.field(body.runtimeBootId, 256),
+      turnId: deps.field(body.turnId, 256),
+      locale: body.locale === undefined ? undefined : deps.field(body.locale, 24),
+      authorizedWorkspaceIds: workspaces,
+    });
+    const outcome = snapshotField(receipt, "controlOutcome");
+    if (
+      snapshotField(receipt, "requestId") !== requestId ||
+      (outcome !== "accepted" &&
+        outcome !== REMOTE_CONTROL_OUTCOMES.notDispatched &&
+        outcome !== REMOTE_CONTROL_OUTCOMES.unknown)
+    ) {
+      return {
+        accepted: false,
+        requestId,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+        reason: codes.controlOutcomeUnconfirmed,
+      };
+    }
+    const reason = parseRemoteErrorCode(snapshotField(receipt, "reason"));
+    return {
+      accepted: outcome === "accepted",
+      requestId,
+      controlOutcome: outcome,
+      ...(reason && { reason }),
+    };
+  }
   const result = await deps
     .request({
       operation: spec.backend,

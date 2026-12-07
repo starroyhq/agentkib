@@ -4,14 +4,18 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  WebClient,
+  type Access,
   type ConversationEvent,
   type ConversationSentAttachment,
 } from "@agentkib/web-client";
 import {
   SessionTranscript,
   clearMessageImageCache,
+  createSessionImageScope,
   formatAttachmentSize,
   sentAttachmentCopy,
+  useSessionImageLoader,
 } from "@agentkib/session-ui";
 import sentAttachmentsFixture from "../../../../../../../../packages/runtime-protocol/test/fixtures/conversation-sent-attachments.json";
 
@@ -151,6 +155,55 @@ describe("sent message attachments", () => {
     expect(verified).toHaveBeenCalledOnce();
   });
 
+  it("rechecks host access from the image Retry button after a verification failure", async () => {
+    const client = new WebClient();
+    const access: Access = {
+      status: "approved",
+      protocolVersion: 2,
+      csrfToken: "fixture",
+      bootId: "boot",
+      experimentalEnabled: true,
+      device: { id: "device", name: "Fixture", send: true, approve: true },
+    };
+    const images = createSessionImageScope("desktop", {
+      getImageSnapshot: () => ({ ready: true, identityKey: "reader" }),
+    });
+    let restoreAccess!: (access: Access) => void;
+    const accessRead = vi
+      .spyOn(client, "access")
+      .mockRejectedValueOnce(new Error("network"))
+      .mockImplementationOnce(() => new Promise((resolve) => (restoreAccess = resolve)));
+    const imageRead = vi.spyOn(client, "sessionImage").mockResolvedValue(pngData);
+    const verify = async () =>
+      images.acceptSessionImageAccess(client, await images.readSessionImageAccess(client));
+    const release = images.mountSessionImages(client, () => void verify().catch(() => {}));
+    function Viewer() {
+      const imageLoader = useSessionImageLoader({ images, client, access, sessionId: "session" });
+      return <SessionTranscript {...props} events={[justSent]} imageLoader={imageLoader} />;
+    }
+    try {
+      render(<Viewer />);
+      expect(screen.getByRole("button", { name: "View image: image.png" })).toBeDisabled();
+      await act(async () => {
+        await expect(verify()).rejects.toThrow("network");
+      });
+      const retry = screen.getByRole("button", { name: "Retry image: image.png" });
+      expect(retry).toBeEnabled();
+      expect(imageRead).not.toHaveBeenCalled();
+
+      fireEvent.click(retry);
+      expect(accessRead).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "View image: image.png" })).toBeDisabled();
+      expect(imageRead).not.toHaveBeenCalled();
+      await act(async () => restoreAccess(access));
+      const img = await screen.findByRole("img", { name: "image.png" });
+      fireEvent.load(img);
+      expect(imageRead).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+  });
+
   it.each([
     { error: new ApiError(404, "image_unavailable"), reads: 2 },
     { error: new ApiError(403, "forbidden"), reads: 1 },
@@ -231,14 +284,24 @@ describe("sent message attachments", () => {
     // 2. Readable file attachment renders named file card with badge and byte size
     expect(cards[1]).toHaveAttribute("data-sent-attachment-state", "file");
     expect(cards[1]).toHaveTextContent("log.txt");
-    expect(cards[1]).toHaveTextContent("TXT");
+    expect(within(cards[1] as HTMLElement).getByText("TXT")).not.toHaveClass(
+      "bg-foreground/[0.07]",
+    );
     expect(cards[1]).toHaveTextContent("122 B");
 
     // 3. Unavailable attachment preserves filename as muted file card without fetching
     expect(cards[2]).toHaveAttribute("data-sent-attachment-state", "unavailable");
     expect(cards[2]).toHaveTextContent("older-screenshot.png");
-    expect(cards[2]).toHaveTextContent("PNG");
+    expect(within(cards[2] as HTMLElement).getByText("PNG")).not.toHaveClass(
+      "bg-foreground/[0.07]",
+    );
     expect(cards[2]).toHaveTextContent("22 KB");
+    const card = within(cards[2] as HTMLElement);
+    expect(card.getByText("22 KB")).toHaveClass("text-muted-foreground");
+    expect(card.getByText("22 KB").closest(".opacity-60")).toBeNull();
+    expect(card.getByText("older-screenshot.png").parentElement).toHaveClass(
+      "text-muted-foreground",
+    );
     expect(within(cards[2] as HTMLElement).queryByRole("button")).toBeNull();
 
     // No redundant attachment count pill when structured attachments cover all items

@@ -687,28 +687,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 );
 
 describe("ACP native compatibility and compaction", () => {
-  it.each(["agy_acp_server_1.1.1", "agy_acp_server_1.1.10", "agy_acp_server_2.0.0"])(
-    "accepts compatible server %s",
+  it.each(["1.5.14", "1.5.21", "2.0.0"])("accepts the verified CLI identity at %s", (version) =>
+    expect(() =>
+      verifyAcpControlIdentity({ agentInfo: { name: "Antigravity ACP Server", version } }),
+    ).not.toThrow(),
+  );
+  it.each(["1.5.13", "1.5.14-beta", "x1.5.14", "1.5", "9007199254740992.0.0"])(
+    "rejects unverified CLI version %s",
     (version) =>
       expect(() =>
-        verifyAcpControlIdentity({ agentInfo: { name: "antigravity-acp", version } }),
-      ).not.toThrow(),
-  );
-  it.each([
-    "agy_acp_server_1.1.0",
-    "agy_acp_server_1.1.1-beta",
-    "xagy_acp_server_1.1.1",
-    "agy_acp_server_1.1",
-    "agy_acp_server_9007199254740992.0.0",
-  ])("rejects unverified version %s", (version) =>
-    expect(() =>
-      verifyAcpControlIdentity({ agentInfo: { name: "antigravity-acp", version } }),
-    ).toThrow(),
+        verifyAcpControlIdentity({ agentInfo: { name: "Antigravity ACP Server", version } }),
+      ).toThrow(),
   );
   it("preserves protocol and identity gates independently of app version", () => {
     expect(() =>
-      verifyAcpControlIdentity({ agentInfo: { name: "other", version: "agy_acp_server_2.0.0" } }),
+      verifyAcpControlIdentity({ agentInfo: { name: "other", version: "1.5.14" } }),
     ).toThrow();
+    expect(() =>
+      verifyAcpControlIdentity({
+        agentInfo: { name: "antigravity-acp", version: "agy_acp_server_2.0.0" },
+      }),
+    ).toThrow("Unverified");
     expect(() => acpCompatibility({ protocolVersion: 2n, agentCapabilities: {} })).toThrow(
       "requires ACP v1",
     );
@@ -805,7 +804,7 @@ async function acpFixture(replayUpdates: Record<string, unknown>[] = []) {
         id: request.id,
         result: {
           protocolVersion: 1n,
-          agentInfo: { name: "antigravity-acp", version: "agy_acp_server_1.2.0" },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
           agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
         },
       });

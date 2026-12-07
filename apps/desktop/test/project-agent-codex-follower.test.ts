@@ -14,7 +14,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES as codes, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
-import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import {
+  CodexAppServerReader,
+  CodexAppServerSession,
+} from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
@@ -79,6 +82,8 @@ class ReleasedWorkerServer extends EventEmitter {
         return { data: [], nextCursor: null };
       case "thread/goal/get":
         return { goal: null };
+      case "account/read":
+        return { account: { type: "chatgpt" } };
       case "thread/resume":
         return {
           thread: {
@@ -319,6 +324,11 @@ async function fixture(
     reason: null,
   });
   const fakeDesktop = owner === "no-desktop-owner" || owner === "old-desktop";
+  const nativeRead = CodexAppServerReader.prototype.request;
+  vi.spyOn(CodexAppServerReader.prototype, "request").mockImplementation(function (...args) {
+    if (args[3] === "account/read") return Promise.resolve({ account: { type: "chatgpt" } });
+    return nativeRead.call(this, ...args);
+  });
   vi.spyOn(CodexDesktopApp.prototype, "running").mockResolvedValue(fakeDesktop);
   const openThread = vi.spyOn(CodexDesktopApp.prototype, "openThread").mockResolvedValue(false);
   vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(owner !== "missing");
@@ -1618,6 +1628,30 @@ it("opens an ownerless desktop thread only for the admitted Worker send", async 
   expect(f.writer).not.toHaveBeenCalled();
 });
 
+it("leaves an attached Worker untouched when the official account read reports logged out", async () => {
+  const f = await fixture("no-desktop-owner", false);
+  f.desktop!.exposeOwner();
+  const reader = vi.mocked(CodexAppServerReader.prototype.request);
+  reader.mockResolvedValueOnce({ account: null });
+
+  await expect(
+    f.call("worker_send", { ...worker, text: "Do not dispatch" }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "account_unavailable",
+  });
+  expect(reader).toHaveBeenCalledWith(
+    expect.any(String),
+    f.workspace,
+    expect.any(String),
+    "account/read",
+    { refreshToken: false },
+  );
+  expect(f.desktop!.startTurn).not.toHaveBeenCalled();
+  expect(f.writer).not.toHaveBeenCalled();
+});
+
 it("waits on an unavailable desktop socket and can cancel without interrupting the desktop", async () => {
   const f = await fixture("no-desktop-owner", false);
   f.desktop!.connect.mockRejectedValue(
@@ -1734,6 +1768,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
         expect.stringContaining("ChatGPT ran other turns while it waited"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       );
     },
     { timeout: 4_000 },
@@ -1758,6 +1797,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
       ),
       expect.any(Function),
       expect.any(String),
+      {
+        count: 1,
+        since: expect.any(Number),
+        sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+      },
     );
   });
   expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toHaveLength(1);
@@ -1792,6 +1836,11 @@ it("reports native policy refusal at delivery without starting a writer", async 
         expect.stringContaining("native-policy-approval-policy-mismatch"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       ),
     { timeout: 4_000 },
   );

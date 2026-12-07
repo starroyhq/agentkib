@@ -18,7 +18,7 @@ type Platform = Pick<ReturnType<typeof createDesktopNotificationPlatform>, "show
 const interactionKinds = ["approval", "question"] as const;
 const notificationCopy = {
   "zh-CN": ["未命名会话", "等待审批", "等待回答", "已完成", "失败"],
-  "zh-Hant": ["未命名會話", "等待審批", "等待回答", "已完成", "失敗"],
+  "zh-Hant": ["未命名對話", "等待核准", "等待回答", "已完成", "失敗"],
   "en-US": [
     "Untitled session",
     "Waiting for approval",
@@ -28,6 +28,12 @@ const notificationCopy = {
   ],
   "ja-JP": ["名前のないセッション", "承認待ち", "回答待ち", "完了", "失敗"],
 } as const;
+const automaticTurnsCopy = {
+  "zh-CN": (turns: number) => `已自动运行 ${turns} 轮，委派继续。`,
+  "zh-Hant": (turns: number) => `已自動執行 ${turns} 輪，委派繼續。`,
+  "en-US": (turns: number) => `${turns} automatic turns. Delegation continues.`,
+  "ja-JP": (turns: number) => `自動で ${turns} ターン実行しました。委任は続行します。`,
+};
 const stateIndex = { approval: 1, question: 2, completed: 3, failed: 4 } as const;
 
 /** Local delivery uses the verified catalog but never needs a remote subscription. */
@@ -36,6 +42,7 @@ export class DesktopSessionNotifier {
   #states = new Map<string, NotificationState>();
   #pendingInteractions = new Map<string, InteractionNotice>();
   #pendingResults = new Map<string, ResultNotice>();
+  #pendingMilestones = new Map<string, { id: string; turns: number }>();
   #shown = new Map<string, Notice>();
   #inFlight = new Map<string, Promise<void>>();
   #removals = new Map<string, Promise<void>>();
@@ -74,6 +81,10 @@ export class DesktopSessionNotifier {
     for (const id of this.#results.keys()) if (!rows.has(id)) this.#results.delete(id);
     for (const [id, row] of rows) {
       if (!this.#available(id)) continue;
+      const warning = row.orchestration?.role === "lead" && row.orchestration.autoTurnWarning;
+      const beforeWarning = previous?.get(id)?.orchestration?.autoTurnWarning;
+      if (warning && previous?.has(id) && warning.id !== beforeWarning?.id)
+        this.#pendingMilestones.set(id, warning);
       const state = this.#states.get(id);
       const read = row.readState;
       const before = this.#results.get(id);
@@ -160,6 +171,7 @@ export class DesktopSessionNotifier {
     if (this.#stopped) return Promise.resolve();
     if (!this.options.enabled()) {
       this.#pendingResults.clear();
+      this.#pendingMilestones.clear();
       this.invalidateInteractions();
       for (const id of this.#shown.keys()) void this.#dismiss(id);
     } else if (this.options.permitted()) {
@@ -167,6 +179,39 @@ export class DesktopSessionNotifier {
       for (const id of ids) {
         const notice = this.#next(id);
         if (notice && this.#available(id) && !this.#inFlight.has(id)) this.#start(id, notice);
+      }
+      for (const [id, warning] of this.#pendingMilestones) {
+        const row = this.#available(id);
+        if (
+          row?.orchestration?.autoTurnWarning?.id !== warning.id ||
+          row.orchestration.paused ||
+          !this.options.delivery("question")
+        ) {
+          this.#pendingMilestones.delete(id);
+          continue;
+        }
+        if (this.#shown.has(id) || this.#next(id) || this.#inFlight.has(id)) continue;
+        this.#pendingMilestones.delete(id);
+        const locale = this.options.locale();
+        const posted = this.options.platform
+          .show(
+            {
+              sessionId: id,
+              title: notificationTitle(row, notificationCopy[locale][0]),
+              body: automaticTurnsCopy[locale](warning.turns),
+              silent: this.options.silent(),
+            },
+            () =>
+              !this.#stopped &&
+              this.options.permitted() &&
+              this.#available(id)?.orchestration?.autoTurnWarning?.id === warning.id &&
+              !this.#next(id),
+          )
+          .catch(() => false);
+        const running = posted.then(() => {
+          this.#inFlight.delete(id);
+        });
+        this.#inFlight.set(id, running);
       }
     }
     return Promise.all([...this.#inFlight.values(), ...this.#removals.values()]).then(() => {});
@@ -194,6 +239,7 @@ export class DesktopSessionNotifier {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#pendingMilestones.clear();
     this.#pendingInteractions.clear();
     this.#pendingResults.clear();
     const delivered = [...this.#shown.keys()];

@@ -1807,3 +1807,88 @@ describe("push Live Activity", () => {
     expect(test.take()).toEqual([]);
   });
 });
+
+it("holds an overdue Lead report while present, then sends one redacted alert per fault", async () => {
+  const h = harness();
+  h.context.present = true;
+  const lead = { ...session("lead", "idle", "Release Lead"), notificationTitle: "Release Lead" };
+  const since = h.now() + MINUTE;
+  const blocked = (count: number): HomeSession => ({
+    ...lead,
+    orchestration: { role: "lead", reportWait: { since, count } },
+  });
+  h.notifier.update([blocked(2)]);
+  h.advance(11 * MINUTE - 1);
+  h.notifier.refresh();
+  expect(h.sent).toEqual([]);
+  h.advance(1);
+  h.notifier.refresh();
+  expect(h.sent).toEqual([]);
+  h.notifier.update([lead]);
+  h.context.present = false;
+  h.notifier.refresh();
+  await settle();
+  expect(h.sent).toEqual([]);
+  h.notifier.update([blocked(2)]);
+  await settle();
+  expect(h.take().map(alertOf)).toEqual([
+    expect.objectContaining({
+      kind: "lead-unreachable",
+      title: "Release Lead",
+      summary: "2 reports pending",
+    }),
+  ]);
+  h.notifier.update([blocked(3)]);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  await h.notifier.stop();
+});
+
+it("keeps the mobile alert kind while identifying an occupied Lead", async () => {
+  const h = harness();
+  const reportWait = { since: h.now(), count: 2, openElsewhere: true as const };
+  h.notifier.update([{ ...session("lead", "idle"), orchestration: { role: "lead", reportWait } }]);
+  h.advance(10 * MINUTE - 1);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  h.advance(1);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take().map(alertOf)).toEqual([
+    expect.objectContaining({
+      kind: "lead-unreachable",
+      summary: "Lead open elsewhere · 2 reports pending",
+    }),
+  ]);
+  await h.notifier.stop();
+});
+
+it("waits the full ten minutes while away and defers delivery while the Lead is being viewed", async () => {
+  let viewing = false;
+  const h = harness(undefined, { isViewing: (id) => id === "lead" && viewing });
+  const since = h.now();
+  h.notifier.update([
+    {
+      ...session("lead", "idle"),
+      orchestration: { role: "lead", reportWait: { since, count: 2 } },
+    },
+  ]);
+  h.advance(10 * MINUTE - 1);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  h.advance(1);
+  viewing = true;
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  viewing = false;
+  h.notifier.refresh();
+  await settle();
+  expect(h.take().map(alertOf)).toEqual([
+    expect.objectContaining({ kind: "lead-unreachable", summary: "2 reports pending" }),
+  ]);
+  await h.notifier.stop();
+});

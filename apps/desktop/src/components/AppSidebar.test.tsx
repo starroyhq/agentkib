@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { UserTodoProvider } from "@agentkib/session-ui";
+import { WebClient } from "@agentkib/web-client";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
@@ -359,6 +361,74 @@ describe("AppSidebar v8 navigation", () => {
     expect(onNavigate).toHaveBeenCalledWith("home");
     await userEvent.setup().click(search);
     expect(onOpenSearch).toHaveBeenCalledOnce();
+  });
+
+  it("badges Home with both to-dos and sessions waiting for the person", async () => {
+    const client = new WebClient(undefined, { type: "same-origin" });
+    const empty = { count: 0, entries: [] };
+    const asking = {
+      sessionId: "lead",
+      workspaceId: "w1",
+      time: null,
+      summary: "Question",
+      agent: "codex",
+    };
+    vi.spyOn(client, "taskSummary").mockResolvedValue({
+      version: "1",
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: { count: 1, entries: [asking] },
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      coverage: { complete: true, sources: [] },
+      userTodos: {
+        count: 1,
+        entries: [
+          {
+            id: "todo",
+            workspaceId: "w1",
+            number: 1,
+            revision: 1,
+            kind: "action",
+            title: "Confirm the test result",
+            body: "Test body",
+            urgency: "normal",
+            source: { state: "active", sessionId: "lead" },
+            state: "open",
+            deferred: false,
+            createdAt: "2026-12-05T12:00:00Z",
+            updatedAt: "2026-12-05T12:01:00Z",
+          },
+        ],
+      },
+    });
+    render(
+      <UserTodoProvider
+        client={client}
+        access={{
+          status: "approved",
+          csrfToken: "csrf",
+          bootId: "boot",
+          experimentalEnabled: true,
+          taskSummaryVersion: 1,
+          device: { id: "owner", name: "Desktop", send: true, approve: true },
+        }}
+      >
+        <AppSidebar
+          active="home"
+          entries={createGlobalNavigation(0)}
+          onNavigate={vi.fn()}
+          onSettings={vi.fn()}
+          collapsed={false}
+        />
+      </UserTodoProvider>,
+    );
+    const home = screen.getByRole("button", { name: tr("nav.home") });
+    await waitFor(() => expect(home.querySelector("em")?.textContent).toBe("2"));
+    expect(home.getAttribute("aria-description")).toBe(tr("home.itemCount", { count: 2 }));
   });
 
   it("exposes settings and remote connection actions directly in the activity bar", async () => {

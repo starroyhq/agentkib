@@ -153,9 +153,28 @@ describe("local attachment preview", () => {
       expect(signal?.aborted).toBe(true);
       expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith("blob:local-preview-1");
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      if (action === "revoke") {
+        const item = screen.getByRole("listitem");
+        expect(within(item).getByText("image.png")).toBeVisible();
+        expect(within(item).getByRole("button", { name: "重试" })).toBeDisabled();
+        expect(item).not.toHaveAttribute("aria-busy", "true");
+      }
       await act(async () => resolve(uploaded));
       expect(screen.queryByRole("button", { name: "预览附件: image.png" })).not.toBeInTheDocument();
       expect(screen.queryByText("100%")).not.toBeInTheDocument();
+      if (action === "revoke") {
+        state = {
+          ...state,
+          access: { ...state.access!, device: { ...state.access!.device!, attachments: true } },
+        };
+        view.rerender(<SessionComposer />);
+        const retry = screen.getByRole("button", { name: "重试" });
+        expect(retry).toBeEnabled();
+        vi.mocked(state.client.uploadAttachment).mockResolvedValueOnce(uploaded);
+        fireEvent.click(retry);
+        await waitForUploads();
+        expect(state.client.uploadAttachment).toHaveBeenCalledTimes(2);
+      }
     },
   );
 

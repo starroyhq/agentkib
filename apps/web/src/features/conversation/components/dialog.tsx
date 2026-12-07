@@ -5,6 +5,7 @@ import {
   Dialog as DialogRoot,
   DialogClose,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@agentkib/ui/dialog";
@@ -16,6 +17,7 @@ export function Dialog({
   children,
   panel = false,
   footer,
+  showCloseButton = true,
   className,
   bodyClassName,
   description,
@@ -27,6 +29,7 @@ export function Dialog({
   children: ReactNode;
   panel?: boolean;
   footer?: ReactNode;
+  showCloseButton?: boolean;
   className?: string;
   bodyClassName?: string;
   description?: ReactNode;
@@ -62,25 +65,27 @@ export function Dialog({
         <DialogHeader
           surface="web"
           className={cn(
-            "flex-row items-center justify-between gap-3 pr-10",
-            panel && "relative shrink-0 border-b p-4 pr-16",
+            "flex-row items-center justify-between gap-3",
+            showCloseButton && "pr-10",
+            panel && "relative shrink-0 border-b p-4",
+            panel && showCloseButton && "pr-16",
           )}
         >
           <DialogTitle surface="web" className="min-w-0 flex-1">
             {title}
           </DialogTitle>
           {headerAdornment && <div className="mr-10 shrink-0">{headerAdornment}</div>}
-          <DialogClose
-            className="absolute top-2.5 right-3 grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground pointer-coarse:top-1.5 pointer-coarse:right-2 pointer-coarse:size-11"
-            aria-label={closeLabel}
-          >
-            <XIcon aria-hidden="true" className="size-4" />
-          </DialogClose>
+          {showCloseButton && (
+            <DialogClose
+              className="absolute top-2.5 right-3 grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground pointer-coarse:top-1.5 pointer-coarse:right-2 pointer-coarse:size-11"
+              aria-label={closeLabel}
+            >
+              <XIcon aria-hidden="true" className="size-4" />
+            </DialogClose>
+          )}
         </DialogHeader>
         {description && (
-          <p className="min-w-0 px-4 pt-1 text-xs wrap-anywhere text-muted-foreground">
-            {description}
-          </p>
+          <DialogDescription className="px-4 pt-1 text-xs">{description}</DialogDescription>
         )}
         <div
           className={cn(

@@ -1,6 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, ConversationSessionSummary, Live } from "@agentkib/web-client";
+import {
+  WebClient,
+  type Access,
+  type Approval,
+  type ConversationSessionSummary,
+  type ConversationTaskSummary,
+  type Live,
+  type UserTodoEntry,
+} from "@agentkib/web-client";
 import {
   catalogCopy,
   homeSessionCopy,
@@ -10,6 +18,7 @@ import {
   readPending,
   rememberPending,
   sessionContinuationListState,
+  UserTodoProvider,
 } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -110,6 +119,7 @@ function setup({
   list = sessions,
   answerNotesVersion,
   catalogStatus = "ready",
+  todoSnapshot,
 }: {
   wide?: boolean;
   device?: { send: boolean; manage: boolean };
@@ -117,6 +127,7 @@ function setup({
   list?: ConversationSessionSummary[];
   answerNotesVersion?: 1;
   catalogStatus?: "ready" | "error";
+  todoSnapshot?: ConversationTaskSummary;
 } = {}) {
   const fake = client();
   window.matchMedia = vi.fn(() => ({
@@ -147,13 +158,27 @@ function setup({
     refresh: vi.fn(),
   };
   const showAll = vi.fn();
-  render(
+  const view = (
     <HomeAttentionProvider>
       <HomeViewContext value={{ showAll }}>
         <SessionHome />
       </HomeViewContext>
-    </HomeAttentionProvider>,
+    </HomeAttentionProvider>
   );
+  if (todoSnapshot) {
+    const todoClient = new WebClient(undefined, { type: "same-origin" });
+    vi.spyOn(todoClient, "taskSummary").mockResolvedValue(todoSnapshot);
+    render(
+      <UserTodoProvider
+        client={todoClient}
+        access={{ ...(fixture.session.access as Access), taskSummaryVersion: 1 }}
+      >
+        {view}
+      </UserTodoProvider>,
+    );
+  } else {
+    render(view);
+  }
   return { fake, showAll };
 }
 const row = (name: RegExp) => screen.getByRole("button", { name });
@@ -164,6 +189,57 @@ describe("Web home", () => {
     fixture.navigate.mockReset();
   });
   afterEach(cleanup);
+
+  it("puts a read-only to-do group between waiting sessions and running turns", async () => {
+    const todo: UserTodoEntry = {
+      id: "todo",
+      workspaceId: "north",
+      number: 1,
+      revision: 1,
+      kind: "decision",
+      title: "Decide the fixture plan",
+      body: "Original request from the test Lead",
+      urgency: "blocking",
+      options: [
+        { id: "a", label: "Keep both groups" },
+        { id: "b", label: "Use one group" },
+      ],
+      source: { state: "active", sessionId: "lead-outside-directory", turnId: "source-turn" },
+      state: "open",
+      deferred: false,
+      createdAt: minutesAgo(2),
+      updatedAt: minutesAgo(1),
+    };
+    const empty = { count: 0, entries: [] };
+    setup({
+      device: { send: false, manage: false },
+      todoSnapshot: {
+        version: "1",
+        groups: {
+          pendingApproval: empty,
+          pendingAnswer: empty,
+          running: empty,
+          needsReview: empty,
+          failed: empty,
+          completed: empty,
+        },
+        coverage: { complete: true, sources: [] },
+        userTodos: { count: 1, entries: [todo] },
+      },
+    });
+    const needsYou = screen.getByRole("region", { name: home.needsYou });
+    const todos = await screen.findByRole("region", { name: /To-dos/ });
+    const running = screen.getByRole("region", { name: home.inProgress });
+    expect(screen.getAllByRole("region").slice(0, 3)).toEqual([needsYou, todos, running]);
+    expect(within(todos).getByText(todo.body)).toBeInTheDocument();
+    expect(within(todos).getByRole("button", { name: /Keep both groups/ })).toBeDisabled();
+    fireEvent.click(within(todos).getByRole("button", { name: /View thread/ }));
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "lead-outside-directory" },
+    });
+    expect(fixture.session.refresh).toHaveBeenCalledWith(false, true);
+  });
 
   it("shows the three groups on a wide home, with no inline composer or recent sessions", () => {
     setup();

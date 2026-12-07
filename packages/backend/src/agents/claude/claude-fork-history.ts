@@ -12,7 +12,12 @@ export function completedClaudeForkResult(stopReason: unknown): boolean {
   return stopReason === "end_turn" || stopReason === "stop_sequence";
 }
 
-type ForkAnchor = { type: "user" | "assistant"; uuid: string; stopReason: unknown };
+type ForkAnchor = {
+  type: "user" | "assistant";
+  uuid: string;
+  stopReason: unknown;
+  timestamp?: string;
+};
 type ForkHistory = { anchor?: ForkAnchor; userUuid: unknown };
 
 /** Read backwards in bounded blocks, stopping when enough native rows prove a cutoff. */
@@ -21,6 +26,7 @@ export async function readClaudeForkHistory(
   nativeId: string,
   validUuid: RegExp,
   idle: boolean,
+  exactCutoff?: string,
 ): Promise<ForkHistory> {
   const expected = await lstat(file, { bigint: true });
   if (!expected.isFile() || isReparseOrSymlink(file, expected))
@@ -49,6 +55,7 @@ export async function readClaudeForkHistory(
       const row = item as Record<string, unknown>;
       if (row.sessionId !== nativeId || (row.type !== "user" && row.type !== "assistant"))
         return false;
+      if (exactCutoff !== undefined && row.uuid !== exactCutoff) return false;
       if (row.type === "user" && !sawUser) {
         userUuid = row.uuid;
         sawUser = true;
@@ -59,12 +66,21 @@ export async function readClaudeForkHistory(
           message && typeof message === "object" && "stop_reason" in message
             ? message.stop_reason
             : undefined;
-        if (idle || (row.type === "assistant" && completedClaudeForkResult(stopReason)))
+        if (
+          exactCutoff !== undefined ||
+          idle ||
+          (row.type === "assistant" && completedClaudeForkResult(stopReason))
+        ) {
           anchor = { type: row.type, uuid: row.uuid, stopReason };
+          if (typeof row.timestamp === "string") anchor.timestamp = row.timestamp;
+        }
       }
       return (
         anchor &&
-        (anchor.type === "user" || completedClaudeForkResult(anchor.stopReason) || sawUser)
+        (exactCutoff !== undefined ||
+          anchor.type === "user" ||
+          completedClaudeForkResult(anchor.stopReason) ||
+          sawUser)
       );
     };
     readTail: for (let end = size; end > floor;) {

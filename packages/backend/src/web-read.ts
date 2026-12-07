@@ -14,6 +14,10 @@ import {
   type ConversationReadResult,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import {
+  antigravityWorkerDispatch,
+  traceAntigravityAdmission,
+} from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
 import { readManagedRecords, type ManagedRecord } from "./agents/codex/managed-records";
@@ -25,6 +29,8 @@ import {
 } from "./agents/codex/managed-session-catalog";
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
+import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
+import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -38,13 +44,14 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
+import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
-import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
@@ -188,11 +195,14 @@ export class WebReadRequests {
   #controlSessions = new Map<string, { count: number; observed: boolean }>();
   #laneObserver?: LaneObserver;
   readonly #serialQueue: SerialSessionQueue;
+  readonly #dshQueue?: DshHostQueue;
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
   #bootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
+  // Only the live read for this dispatch may be consumed by its eligibility check.
+  readonly #antigravitySendSnapshots = new WeakSet<Record<string, unknown>>();
   readonly #devin: DevinSessionProvider;
   /** See `observeResults`. */
   #resultObserver?: (
@@ -218,14 +228,14 @@ export class WebReadRequests {
     readonly sessionIndex?: SessionIndex,
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
-    dshProvider = new DshSessionProvider(),
+    private readonly dshProvider = new DshSessionProvider(),
     personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
@@ -241,6 +251,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       isSessionObserved,
+      hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
       catalogChanged,
       hasLaneObserver: () => this.#laneObserver !== undefined,
       observeLane: (notify) => this.#observeLane(notify),
@@ -272,7 +283,7 @@ export class WebReadRequests {
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
-        ended: (turnId, outcome, durationMs, replyText) =>
+        ended: (turnId, outcome, durationMs, replyText, endedAt) =>
           this.#observeLane((observer) =>
             observer.turnEnded(
               sessionId,
@@ -281,7 +292,7 @@ export class WebReadRequests {
               durationMs,
               undefined,
               replyText,
-              undefined,
+              endedAt,
               true,
             ),
           ),
@@ -309,8 +320,8 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
-      taskStarted: (sessionId, requestId, turnId) =>
-        this.#observeAcpTaskStart(sessionId, requestId, turnId),
+      taskStarted: (sessionId, requestId, turnId, continuation) =>
+        this.#observeAcpTaskStart(sessionId, requestId, turnId, continuation),
       turnEnded: (...args) =>
         this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
       laneWaiting: (sessionId, turnId) =>
@@ -356,14 +367,16 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy),
+      (value, beforeDispatch, restrictNativePolicy, item) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
     );
+    if (dshProvider.bridge)
+      this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
   }
 
   close(): void {
@@ -380,6 +393,7 @@ export class WebReadRequests {
     this.#shuttingDown = true;
     this.#codex.stopTimers();
     this.#devin.beginShutdown();
+    this.#dshQueue?.close();
     this.#codex.closeDiscovery();
     return (this.#closing = this.#close());
   }
@@ -597,6 +611,14 @@ export class WebReadRequests {
 
   #serialQueueTarget(sessionId: string, receiptsOnly = false) {
     const summary = this.store.sessions.get(sessionId);
+    const dsh = this.dshProvider.bridge?.queueIdentity(sessionId);
+    if (
+      dsh &&
+      (!summary ||
+        (!summary.archived && !summary.sidechain && summary.workspace_id === dsh.workspaceId)) &&
+      (receiptsOnly || this.providerPolicy.isEnabled("deepseek-harness"))
+    )
+      return { agent: this.dshProvider.agent, ...dsh } as const;
     if (
       !summary ||
       summary.archived ||
@@ -614,7 +636,9 @@ export class WebReadRequests {
   }
 
   async #serialQueueLive(sessionId: string): Promise<Record<string, unknown>> {
-    switch (this.#serialQueueTarget(sessionId)?.agent) {
+    const agent = this.#serialQueueTarget(sessionId)?.agent;
+    if (agent === this.dshProvider.agent && this.#dshQueue) return this.#dshQueue.live(sessionId);
+    switch (agent) {
       case "devin":
         return this.#devin.live(sessionId);
       case "antigravity":
@@ -628,6 +652,7 @@ export class WebReadRequests {
     value: Record<string, unknown>,
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
+    item: ClaudeHostWork,
   ) {
     return this.#runOperation(() => {
       const target =
@@ -635,13 +660,40 @@ export class WebReadRequests {
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
       if (target.agent === "antigravity")
         return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
+      if (target.agent === this.dshProvider.agent && this.#dshQueue)
+        return this.#dshQueue.dispatch(value, beforeDispatch, item);
       return this.#devin.control(value, beforeDispatch);
     });
   }
 
-  #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
+  dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
+    return this.#runOperation(() => {
+      if (!this.#dshQueue) throw new Error("session-unavailable");
+      return this.#dshQueue.request(value, delegated);
+    });
+  }
+
+  async dshQueueLive(sessionId: string) {
+    if (!this.#dshQueue) throw new Error("session-unavailable");
+    const live = await this.#dshQueue.live(sessionId);
+    return { ...live, workerRoleContextGeneration: live.connectionGeneration };
+  }
+
+  observeDshQueue(sessionId: string) {
+    this.#dshQueue?.observe(sessionId);
+  }
+
+  #observeAcpTaskStart(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    continuation?: boolean,
+  ) {
     this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
-      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin, turnId)),
+      this.#observeLane((observer) => {
+        if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
+        else observer.taskStarted?.(sessionId, origin, turnId);
+      }),
     );
   }
 
@@ -744,16 +796,20 @@ export class WebReadRequests {
     restrictNativePolicy = false,
     {
       delegated = false,
-      beforeAcpDispatch,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+      beforeWorkerDispatch,
+      report,
+    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
+      if (report && (delegated || beforeWorkerDispatch))
+        throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (provider === this.dshProvider) return this.dshProvider.control(value);
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [
@@ -766,13 +822,21 @@ export class WebReadRequests {
         ].includes(String(value.operation))
       )
         return this.#serialQueue.control(value, delegated);
+      if (provider === this.#antigravity) {
+        const control = (check?: () => void) =>
+          this.#antigravity.control(value, check, restrictNativePolicy);
+        return delegated && value.operation === "send" && beforeWorkerDispatch
+          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
+          : control(report?.beforeDispatch ?? beforeWorkerDispatch);
+      }
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
-      if (provider === this.#antigravity)
-        return this.#antigravity.control(value, beforeAcpDispatch, restrictNativePolicy);
-      return provider === this.#codex
-        ? this.#codex.control(value, restrictNativePolicy)
-        : provider.control(value);
+      if (provider === this.#codex)
+        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeDispatch)
+        return this.#devin.control(value, beforeDispatch);
+      return provider.control(value);
     });
   }
 
@@ -1015,9 +1079,7 @@ export class WebReadRequests {
         : null;
       const taskSummarySourceCoverage = sourceCoverage(registered);
       const incompleteSources = enabled
-        ? taskSummarySourceCoverage.sources.flatMap(({ reasons, workspaceId, agent }) =>
-            reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
-          )
+        ? projectIncompleteSessionSources(taskSummarySourceCoverage.sources)
         : [];
       const sourceIssues = projectCatalogSourceIssues(
         taskSummarySourceCoverage.sources,
@@ -1131,8 +1193,49 @@ export class WebReadRequests {
     return result;
   }
 
-  antigravityWorkerAvailable(sessionId: string) {
-    return this.#antigravity.workerAvailable(sessionId);
+  async projectAgentWorkerSendLive(sessionId: string): Promise<Record<string, unknown>> {
+    if (this.#sessionProviderForSession(sessionId) !== this.#antigravity)
+      return this.request({ operation: "live", sessionId, experimentalEnabled: true }) as Promise<
+        Record<string, unknown>
+      >;
+    const started = performance.now();
+    try {
+      const live = await this.#runOperation(() => this.#antigravity.live(sessionId));
+      this.#antigravitySendSnapshots.add(live);
+      traceAntigravityAdmission(
+        { stage: "initial-live", result: live.status === "unsupported" ? "refused" : "read" },
+        started,
+      );
+      return live;
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "initial-live", result: "refused" }, started);
+      throw error;
+    }
+  }
+
+  async antigravityWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
+    if (!live || !this.#antigravitySendSnapshots.delete(live))
+      return this.#antigravity.workerRefusal(sessionId);
+    const started = performance.now();
+    let ready = false;
+    try {
+      if (live.sessionId !== sessionId || live.runtimeBootId !== this.#bootId)
+        return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
+      const summary = this.store.sessions.get(sessionId);
+      if (
+        this.#sessionProviderForSession(sessionId) !== this.#antigravity ||
+        live.workspaceId !== summary?.workspace_id
+      )
+        return REMOTE_ERROR_CODES.nativeSessionWorkspaceMismatch;
+      const refusal = await this.#antigravity.workerRefusal(sessionId, live);
+      ready = refusal === null;
+      return refusal;
+    } finally {
+      traceAntigravityAdmission(
+        { stage: "eligibility", result: ready ? "ready" : "refused" },
+        started,
+      );
+    }
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

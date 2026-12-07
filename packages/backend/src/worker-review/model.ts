@@ -32,15 +32,10 @@ export type ReviewStopReason =
 export function reviewLeadPause(
   lead: Pick<Lead, "paused" | "reason">,
 ): ReviewStopReason | undefined {
-  if (!lead.paused || lead.reason === "usage-limit") return;
-  const { reason } = lead;
-  if (
-    reason === "user-paused" ||
-    reason === "authorization-changed" ||
-    reason === "auto-turn-limit"
-  )
-    return reason;
-  return "lead-paused";
+  if (!lead.paused || lead.reason === "usage-limit" || lead.reason === "auto-turn-limit") return;
+  return lead.reason === "user-paused" || lead.reason === "authorization-changed"
+    ? lead.reason
+    : "lead-paused";
 }
 
 export type ReviewDelivery = {
@@ -110,6 +105,8 @@ export type WorkerReview = {
   previousShortened?: true;
   delivery: ReviewDelivery;
   hold?: ReviewStopReason | "participant-usage-limit";
+  /** Start of the current step's quota hold, even if a user pause takes display precedence. */
+  quotaHeldAt?: number;
   finishedAt?: number;
   outcome?: ReviewFinish;
   /** Persisted with the closing transition. The report sink deduplicates by this ID. */

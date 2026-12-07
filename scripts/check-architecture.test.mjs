@@ -749,12 +749,30 @@ test("assembly files hand on imported Agent code only as counted exports", () =>
     assert.equal(errors.length, 1, source);
     assert.match(errors[0], /:2: .* -> agents\/(codex|claude) /, source);
   }
-  // Elsewhere the import itself is already counted; handing it on adds nothing.
+  // Public files count both the import and the export of that runtime name.
   const shared = "packages/backend/src/sessions/web-read.ts";
   const forwarded = 'import { find } from "../agents/codex/executable";\nexport { find };';
   assert.deepEqual(captureBaseline(scan({ ...sources, [shared]: forwarded })).agentCoupling, {
-    [`${shared} -> agents/codex`]: 1,
+    [`${shared} -> agents/codex`]: 2,
   });
+});
+
+test("counts assembly exports through one local const binding", () => {
+  const target = "packages/backend/src/agents/codex/executable.ts";
+  const registry = "packages/backend/src/sessions/providers.ts";
+  const sources = { [target]: "export const find = 1;" };
+
+  for (const [importLine, binding] of [
+    ['import { find } from "../agents/codex/executable";', "const alias = (find as number);"],
+    ['import * as codex from "../agents/codex/executable";', "const alias = codex.find;"],
+    ['import * as codex from "../agents/codex/executable";', "const { find: alias } = codex;"],
+  ]) {
+    const local = `${importLine}\n${binding}`;
+    assert.deepEqual(none({ ...sources, [registry]: local }), []);
+    const errors = none({ ...sources, [registry]: `${local}\nexport { alias };` });
+    assert.equal(errors.length, 1, local);
+    assert.match(errors[0], /providers\.ts:3: .* -> agents\/codex reaches/, local);
+  }
 });
 
 test("an Agent's session-provider exports only the Provider class it declares", () => {

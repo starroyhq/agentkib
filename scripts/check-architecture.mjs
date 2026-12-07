@@ -92,7 +92,6 @@ const providerRegistration =
  * The Provider registry wires every Agent's readers; the backend entry may import each Agent's
  * session-provider. Re-exporting an Agent's code through either file still counts.
  */
-const assemblyFiles = new Set([providerRegistry, backendEntry]);
 const assemblyAllows = (file, target, reexport) =>
   !reexport &&
   (file === providerRegistry || (file === backendEntry && providerRegistration.test(target)));
@@ -264,13 +263,30 @@ export function scanSource(file, source) {
       increment(markers, "identifier", name, node.start);
     }
   });
-  // Exports without a source that hand on an imported name: export { a }, export default a,
-  // export const b = a.c.
+  // Direct hand-offs through an identifier or a member of the imported value.
   const handedOn = (expression) => {
     while (expressionWrappers.has(expression?.type)) expression = expression.expression;
     if (expression?.type === "MemberExpression") return handedOn(expression.object);
     return expression?.type === "Identifier" ? importedFrom.get(expression.name) : undefined;
   };
+  // Resolve one local const binding using only the original imports. Calls and other wrappers
+  // can change what is exported, so this does not try to trace their values.
+  const aliases = new Map();
+  for (const statement of program.body) {
+    const declaration = statement.declaration ?? statement;
+    if (declaration.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
+    for (const { id, init } of declaration.declarations) {
+      const source = handedOn(init);
+      if (!source) continue;
+      const bindings =
+        id.type === "ObjectPattern"
+          ? id.properties.filter((part) => part.type === "Property").map((part) => part.value)
+          : [id];
+      for (const binding of bindings)
+        if (binding.type === "Identifier") aliases.set(binding.name, source);
+    }
+  }
+  for (const [name, source] of aliases) importedFrom.set(name, source);
   for (const statement of program.body) {
     const sources = [];
     if (statement.type === "ExportNamedDeclaration" && !statement.source) {
@@ -462,8 +478,6 @@ export function dependencyFacts(files) {
     const ownAgent = agentOf(file);
     for (const entry of imports) {
       const { specifier, start, type, dynamic, reexport, whole, localExport } = entry;
-      // Handing on an imported name only matters where the import itself was not counted.
-      if (localExport && !assemblyFiles.has(file)) continue;
       const target = importTarget(file, specifier, known, exports);
       if (!target) continue;
       const to = packageOf(target);

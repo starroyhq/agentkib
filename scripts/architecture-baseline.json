@@ -1506,7 +1506,7 @@
     "packages/backend/src/agents/antigravity/antigravity-sessions.ts -> agents/codex": 1,
     "packages/backend/src/agents/claude/claude-sessions.ts -> agents/codex": 1,
     "packages/backend/src/agents/devin/devin-executable.ts -> agents/codex": 1,
-    "packages/backend/src/agents/devin/devin-managed-runner.ts -> agents/antigravity": 4,
+    "packages/backend/src/agents/devin/devin-managed-runner.ts -> agents/antigravity": 5,
     "packages/backend/src/agents/devin/devin-sessions.ts -> agents/codex": 1,
     "packages/backend/src/agents/dsh/dsh-queue-migration.ts -> agents/claude": 3,
     "packages/backend/src/agents/lead-report-routing.ts -> agents/claude": 1,
@@ -1573,7 +1573,7 @@
     "packages/backend/src/session-readers.ts -> agents/claude": 1,
     "packages/backend/src/session-readers.ts -> agents/codex": 1,
     "packages/backend/src/session-readers.ts -> agents/devin": 1,
-    "packages/backend/src/session-source-reasons.ts -> agents/antigravity": 1,
+    "packages/backend/src/session-source-reasons.ts -> agents/antigravity": 2,
     "packages/backend/src/session-store.ts -> agents/antigravity": 1,
     "packages/backend/src/session-subagents.ts -> agents/codex": 4,
     "packages/backend/src/sessions/approval-rule-providers.ts -> agents/antigravity": 1,
@@ -1597,5 +1597,5 @@
     "packages/backend/src/web-read.ts -> agents/devin": 1,
     "packages/backend/src/web-read.ts -> agents/dsh": 2
   },
-  "backendTopLevel": 243
+  "backendTopLevel": 245
 }

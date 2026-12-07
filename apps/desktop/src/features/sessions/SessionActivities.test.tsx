@@ -17,6 +17,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
+import { deferred } from "@/test/deferred";
 
 const parentId = "parent";
 const childId = "a".repeat(64);
@@ -52,9 +53,11 @@ function activities({
   client = defaultClient,
   onStop,
   files = false,
+  filesOpen = false,
 }: Partial<Omit<React.ComponentProps<typeof SessionActivityButton>, "capabilities" | "Button">> & {
   client?: WebClient;
   files?: boolean;
+  filesOpen?: boolean;
   capabilities?: SessionActivityCapabilities | null;
 } = {}) {
   const source = { sessionId, locale, capabilities: declared ?? undefined, live };
@@ -90,9 +93,9 @@ function activities({
   return (
     <SessionActivitiesProvider session={session}>
       <SessionActivityButton {...source} Button={Button} onStop={onStop} />
-      <SessionActivitySidebar session={session} open={false} />
+      <SessionActivitySidebar session={session} open={filesOpen} />
       <div aria-label="Transcript" tabIndex={0}>
-        <button type="button">Outside</button>
+        <textarea aria-label="Composer" />
       </div>
     </SessionActivitiesProvider>
   );
@@ -115,6 +118,7 @@ function childPage(content: string, sessionId = parentId) {
 afterEach(() => {
   cleanup();
   localStorage.removeItem(panelOpenKey);
+  vi.unstubAllGlobals();
 });
 
 describe("session activities", () => {
@@ -182,7 +186,7 @@ describe("session activities", () => {
     expect(screen.queryByText("Unknown")).toBeNull();
   });
 
-  it("closes on Esc or an outside click and stays open through scrolling and live updates", async () => {
+  it("keeps the panel through scrolling and live updates, then preserves typing on outside close", async () => {
     const user = userEvent.setup();
     const { rerender } = render(activities({ live: { sessionId: parentId, activities: [task] } }));
     const button = screen.getByRole("button", { name: label });
@@ -192,14 +196,15 @@ describe("session activities", () => {
     rerender(activities({ live: { sessionId: parentId, activities: [task, child] } }));
     expect(screen.getByText(child.title)).toBeInTheDocument();
 
-    await user.keyboard("{Escape}");
+    const composer = screen.getByRole("textbox", { name: "Composer" });
+    await user.click(composer);
     expect(button).toHaveAttribute("aria-expanded", "false");
-    await waitFor(() => expect(button).toHaveFocus());
-    await user.click(button);
-    expect(button).toHaveAttribute("aria-expanded", "true");
-    await user.click(screen.getByRole("button", { name: "Outside" }));
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    await waitFor(() => expect(button).toHaveFocus());
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
+    );
+    await user.keyboard("abc");
+    expect(composer).toHaveFocus();
+    expect(composer).toHaveValue("abc");
   });
 
   it("keeps the trigger hidden for empty or unrelated activities and only opens on request", () => {
@@ -284,40 +289,85 @@ describe("session activities", () => {
     expect(screen.getByText("AgentKib took over after the terminal exited")).toBeInTheDocument();
   });
 
-  it("persists both open and closed states across session switches and remounts", () => {
+  it("starts closed when switching between sessions with activities or remounting", () => {
     const live = { sessionId: parentId, activities: [child] };
+    const another = { sessionId: "another-parent", activities: [task] };
     const first = render(activities({ live }));
     fireEvent.click(screen.getByRole("button", { name: label }));
-    expect(localStorage.getItem(panelOpenKey)).toBe("true");
-    first.rerender(activities({ sessionId: "another-parent" }));
-    expect(screen.queryByRole("button", { name: label })).toBeNull();
-    expect(screen.queryByText(child.title)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "true");
+    first.rerender(activities({ sessionId: another.sessionId, live: another }));
+    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument();
+    first.rerender(activities({ live }));
+    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: label }));
     first.unmount();
-
-    const second = render(activities({ live }));
-    expect(screen.getByRole("dialog", { name: label })).toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("dialog", { name: label }), { key: "Escape" });
-    expect(localStorage.getItem(panelOpenKey)).toBe("false");
-    second.rerender(activities({ sessionId: "another-parent" }));
-    expect(screen.queryByRole("button", { name: label })).toBeNull();
-    second.unmount();
-
     render(activities({ live }));
     expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument();
   });
 
-  it("moves focus into the panel and back to the trigger when opened and closed by keyboard", async () => {
+  it.each(["cleared activities", "old saved state"] as const)(
+    "keeps the composer focused when activities arrive after %s",
+    (initial) => {
+      if (initial === "old saved state") localStorage.setItem(panelOpenKey, "true");
+      const live = { sessionId: parentId, activities: [child] };
+      const empty = { sessionId: parentId, activities: [] };
+      const { rerender } = render(
+        activities({ live: initial === "old saved state" ? empty : live }),
+      );
+      if (initial === "cleared activities") {
+        fireEvent.click(screen.getByRole("button", { name: label }));
+        rerender(activities({ live: empty }));
+      }
+      expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+      const composer = screen.getByRole("textbox", { name: "Composer" });
+      act(() => composer.focus());
+      rerender(activities({ live }));
+      expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument();
+      expect(composer).toHaveFocus();
+    },
+  );
+
+  it.each(["Escape", "trigger"] as const)(
+    "restores trigger focus after closing with %s",
+    async (close) => {
+      const user = userEvent.setup();
+      render(activities({ live: { sessionId: parentId, activities: [child] } }));
+      const button = screen.getByRole("button", { name: label });
+      button.focus();
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(screen.getByRole("dialog", { name: label })).toHaveFocus());
+      if (close === "Escape") await user.keyboard("{Escape}");
+      else await user.click(button);
+      await waitFor(() => expect(button).toHaveFocus());
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
+      );
+    },
+  );
+
+  it("keeps the closing panel inert until its exit animation completes", async () => {
     const user = userEvent.setup();
     render(activities({ live: { sessionId: parentId, activities: [child] } }));
     const button = screen.getByRole("button", { name: label });
-    button.focus();
-    await user.keyboard("{Enter}");
-    await waitFor(() => expect(screen.getByRole("dialog", { name: label })).toHaveFocus());
+    await user.click(button);
+    const popup = screen.getByRole("dialog", { name: label });
+    const animation = deferred<void>();
+    const started = deferred<void>();
+    Object.defineProperty(popup, "getAnimations", {
+      value: () => {
+        started.resolve();
+        return [{ finished: animation.promise }];
+      },
+    });
     await user.keyboard("{Escape}");
-    await waitFor(() => expect(button).toHaveFocus());
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
-    );
+    await started.promise;
+    expect(popup).toBeInTheDocument();
+    expect(popup).toHaveAttribute("inert");
+    await act(async () => animation.resolve());
+    expect(popup).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
   });
 
   it("uses the activity kind when the title is blank", () => {
@@ -385,6 +435,43 @@ describe("session activities", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByText("References checked")).toBeNull();
     expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+  });
+
+  it("restores the same file browser and selected tab when returning from a child record", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 1280px)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const client = new WebClient(
+      vi.fn<typeof fetch>().mockResolvedValue(childPage("References checked")),
+    );
+    const request = client.request.bind(client);
+    vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
+      if (path === "files/workspaces")
+        return { workspaces: [{ id: "workspace", name: "Project" }] };
+      if (path.startsWith("files/list?")) return { directoryId: "root", entries: [] };
+      if (path.startsWith("artifacts?")) return { artifacts: [] };
+      return request(path, body, signal);
+    });
+    render(
+      activities({
+        client,
+        files: true,
+        filesOpen: true,
+        live: { sessionId: parentId, activities: [child] },
+      }),
+    );
+    const files = await screen.findByRole("tab", { name: "Project files" });
+    fireEvent.click(files);
+    expect(files).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
+    expect(await screen.findByText("References checked")).toBeInTheDocument();
+    expect(files).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.queryByText("References checked")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Project files", selected: true })).toBe(files);
   });
 
   it("discards late child history when the parent changes", async () => {

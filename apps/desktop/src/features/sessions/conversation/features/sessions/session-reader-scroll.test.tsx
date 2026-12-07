@@ -198,7 +198,6 @@ it("updates activities for the displayed session without showing another session
     title: "Review changes",
     status: "running",
   } as const;
-  localStorage.setItem("agentkib.session-activities.open", "true");
   const content = () => (
     <SessionActivitiesProvider session={state}>
       <SessionActivityButton
@@ -220,6 +219,10 @@ it("updates activities for the displayed session without showing another session
 
   state = { ...state, live: { ...state.live!, activities: [activity] } };
   view.rerender(content());
+  const activityButton = screen.getByRole("button", { name: "Session activities" });
+  expect(activityButton).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+  fireEvent.click(activityButton);
   const panel = screen.getByRole("dialog", { name: "Session activities" });
   expect(view.container.querySelector("section.reader-scroll")).not.toContainElement(panel);
   expect(screen.getByText(activity.title)).toBeInTheDocument();
@@ -236,7 +239,6 @@ it("updates activities for the displayed session without showing another session
   view.rerender(content());
   expect(screen.queryByText(activity.title)).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
-  localStorage.removeItem("agentkib.session-activities.open");
 });
 
 it.each(["live-first", "history-first"])(

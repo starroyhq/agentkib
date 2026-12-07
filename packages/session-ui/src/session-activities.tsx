@@ -24,10 +24,6 @@ import {
 import { Popover } from "@base-ui/react/popover";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { readSessionArtifacts } from "./artifact-browser";
-import {
-  setActivityPanelOpen,
-  useActivityPanelOpen,
-} from "./conversation/preferences/activity-panel";
 import type { InteractionLocale } from "./interaction-model";
 import type { SessionPlatform } from "./session-platform";
 
@@ -363,12 +359,15 @@ export function SessionActivityButton({
   const context = useSessionActivitySelection();
   const activities = activityRows(source);
   const outputs = context?.outputs ?? noOutputs;
-  const open = useActivityPanelOpen();
+  const hasContent = !!context && (outputs.length > 0 || activities.length > 0);
+  const [openSession, setOpenSession] = useState<string>();
+  const open = hasContent && openSession === source.sessionId;
+  if (openSession !== undefined && !open) setOpenSession(undefined);
   const triggerId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
-  const openingRecord = useRef(false);
-  if (!context || (!outputs.length && !activities.length)) return null;
+  const restoreFocus = useRef(false);
+  if (!hasContent) return null;
   const active = activities.filter(({ status }) => inProgress.has(status));
   const first = active[0];
   const group = first && active.every(({ kind }) => kind === first.kind) ? first.kind : "mixed";
@@ -380,21 +379,31 @@ export function SessionActivityButton({
       )
     : undefined;
   function openRecord(entry: SidebarEntry) {
-    openingRecord.current = true;
-    setActivityPanelOpen(false);
+    restoreFocus.current = false;
+    setOpenSession(undefined);
     context?.select(entry);
   }
   return (
     <Popover.Root
+      key={source.sessionId}
       modal={false}
       open={open}
       triggerId={open ? triggerId : undefined}
       onOpenChangeComplete={(next) => {
-        if (!next && !openingRecord.current) trigger.current?.focus();
+        if (next || !restoreFocus.current) return;
+        const button = trigger.current;
+        const active = button?.ownerDocument.activeElement;
+        if (
+          button &&
+          (active === button.ownerDocument.body || popup.current?.contains(active ?? null))
+        )
+          button.focus({ preventScroll: true });
       }}
-      onOpenChange={(next) => {
-        openingRecord.current = false;
-        setActivityPanelOpen(next);
+      onOpenChange={(next, { reason }) => {
+        restoreFocus.current =
+          !next &&
+          (reason === "escape-key" || reason === "trigger-press" || reason === "outside-press");
+        setOpenSession(next ? source.sessionId : undefined);
       }}
     >
       <Popover.Trigger
@@ -424,7 +433,7 @@ export function SessionActivityButton({
             ref={popup}
             aria-label={copy.label}
             initialFocus={popup}
-            finalFocus={() => (openingRecord.current ? false : trigger.current)}
+            finalFocus={false}
             inert={!open}
             className="flex max-h-[var(--available-height)] w-[22rem] max-w-[var(--available-width)] flex-col rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none transition-[translate,opacity] duration-180 data-[ending-style]:duration-140 data-[starting-style]:translate-x-4 data-[ending-style]:translate-x-4 data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:translate-x-0 motion-reduce:data-[ending-style]:translate-x-0"
           >

@@ -63,8 +63,10 @@ import {
   codexServerVersion,
 } from "./codex-runtime-preflight";
 import { CodexCatalogCache, codexCatalogKey } from "./codex-catalog-cache";
+import { CodexFollowerRename } from "./follower-rename";
 import { codexLeadAdoptionReason, type CodexLeadReadiness } from "./lead-adoption";
 import {
+  assertCodexSessionName,
   boundedText,
   codexCommandEvidence,
   followerInput,
@@ -508,6 +510,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #transientSessions = new Set<CodexAppServerSession>();
   #subagentObservers = new WeakMap<object, { identity: string; id: string }>();
   readonly #desktopFollower: CodexDesktopFollower;
+  readonly #followerRename: CodexFollowerRename;
   readonly #ownerWait: CodexOwnerWait;
 
   constructor(private readonly host: CodexSessionHost) {
@@ -528,6 +531,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         host.publishConversationEvent?.(sessionId, type, payload, live, item),
       hasLaneObserver: () => host.hasLaneObserver(),
       observeLane: (notify) => host.observeLane(notify),
+    });
+    this.#followerRename = new CodexFollowerRename(host, this.#codex, this.#preflight, {
+      home: (record) => this.#assertManagedHome(record),
+      cwd: (record) => this.#managedCwd(record),
+      stillFollowing: (record, follower) =>
+        !this.#managedRunners.has(record.id) &&
+        this.#desktopFollower.attached(record) === follower &&
+        this.#codexWriterOwnership(record, true) === "codex-owner-busy",
+      userRenamed: (id) => this.#titleThreads.userRenamed(id),
     });
     this.#ownerWait = new CodexOwnerWait({
       dataDir: host.dataDir,
@@ -3114,7 +3126,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             followerUnavailable("queue-delete"),
             followerUnavailable("queue-reorder"),
             followerUnavailable("queue-start"),
-            followerUnavailable("rename"),
             followerUnavailable("archive"),
             followerUnavailable("unarchive"),
             ["settings", await this.#codexFollowerSettingsFeature(source, controls)],
@@ -3148,8 +3159,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                     reason: unknown ? "control-outcome-unconfirmed" : "no-supported-approval",
                   },
             ],
-            [
-              "fork",
+            ...["fork", "rename"].map((operation) => [
+              operation,
               forkable
                 ? { available: true }
                 : {
@@ -3158,7 +3169,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                       checked.reason ??
                       (typeof f.reason === "string" ? f.reason : "codex-owner-busy"),
                   },
-            ],
+            ]),
             ["inspect", { available: !!checked.executable, reason: checked.reason ?? undefined }],
             ...["settings-state", "goal", "resources"].map((operation) => [
               operation,
@@ -4215,6 +4226,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ownerWaitDispatch || ticket ? undefined : this.#desktopFollower.attached(inactive);
       const owner = observedFollower ? this.#codexWriterOwnership(inactive, true) : null;
       const follower = owner === "codex-owner-busy" ? observedFollower : undefined;
+      if (request.operation === "rename" && observedFollower)
+        return this.#followerRename.run(request, fingerprint, inactive, observedFollower);
       if (observedFollower && owner && !follower) return rejectInactive(owner);
       if (follower) {
         if (request.operation === "settings")
@@ -4484,14 +4497,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         }
       } else if (request.operation === "rename") {
         if (snapshot.status !== "idle") throw new Error("session-busy");
-        if (
-          !request.name?.trim() ||
-          [...request.name].some((character) => {
-            const code = character.charCodeAt(0);
-            return code < 32 || code === 127;
-          })
-        )
-          throw new Error("invalid-session-name");
+        assertCodexSessionName(request.name);
         params = { threadId: record.native_id, name: request.name };
         method = "thread/name/set";
         // The person's name wins over a title still being made for the thread.

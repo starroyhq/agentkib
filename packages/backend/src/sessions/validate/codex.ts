@@ -7,7 +7,7 @@ export const validateCodexControl: ProviderControlValidator = (request, context)
   if (
     operation === "open-model-picker" ||
     (context.executionMode !== "codex-managed" &&
-      !(follower && (operation === "fork" || operation === "settings")))
+      !(follower && ["fork", "rename", "settings"].includes(operation)))
   )
     return { available: false };
 

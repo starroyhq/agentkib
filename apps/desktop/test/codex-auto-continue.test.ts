@@ -7624,7 +7624,7 @@ describe("Codex Desktop follow", () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
-  it.each(["settings", "rename", "compact", "steer", "answer"])(
+  it.each(["settings", "archive", "compact", "steer", "answer"])(
     "rejects %s while following without dispatching",
     async (operation) => {
       const { f, bridge } = followerFixture({ revision: 5 });
@@ -7648,6 +7648,140 @@ describe("Codex Desktop follow", () => {
       expect(f.methods).not.toContain("thread/resume");
     },
   );
+
+  function renameWhileFollowing(
+    f: ReturnType<typeof fixture>,
+    state: Awaited<ReturnType<ReturnType<typeof fixture>["live"]>>,
+    fields: Record<string, unknown> = {},
+  ) {
+    return f.web.managedControl({
+      operation: "rename",
+      sessionId: f.summary.id,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: state.runtimeBootId,
+      expectedRevision: state.revision,
+      experimentalEnabled: true,
+      name: "Follower title",
+      ...fields,
+    });
+  }
+
+  it("renames an externally held follower by metadata and replays its receipt", async () => {
+    const { f, bridge } = followerFixture({ revision: 5 });
+    const state = await f.live();
+    const requestId = randomUUID();
+    let title = "Original";
+    f.setServerUserAgent("agentkib/0.147.0");
+    f.intercept((method, params) => {
+      if (method === "thread/name/set") {
+        title = String(params.name);
+        return {};
+      }
+      if (method === "thread/read")
+        return { thread: { id: nativeId, cwd: f.workspace, name: title } };
+    });
+    const result = await renameWhileFollowing(f, state, { requestId });
+    expect(result).toMatchObject({ accepted: true, completed: true, requestId });
+    expect(await renameWhileFollowing(f, state, { requestId })).toEqual(result);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      found: true,
+      status: "accepted",
+      executionMode: "codex-follower",
+    });
+    expect(f.requests).toEqual([
+      { method: "thread/read", params: { threadId: nativeId, includeTurns: false } },
+      { method: "thread/name/set", params: { threadId: nativeId, name: "Follower title" } },
+      { method: "thread/read", params: { threadId: nativeId, includeTurns: false } },
+    ]);
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(f.catalogChanged).toHaveBeenCalled();
+    expect(
+      managedSessionLocks.existingFileLeaseBusy(
+        path.join(f.home, "thread-writer-locks", `${nativeId}.lock`),
+      ),
+    ).toBe(true);
+  });
+
+  it("refuses a follower rename when its revision advances before the native write", async () => {
+    const { f, setSnapshot } = followerFixture({ revision: 5 });
+    const state = await f.live();
+    f.setServerUserAgent("agentkib/0.147.0");
+    f.beforeNativeDispatch((method) => {
+      if (method === "thread/name/set") setSnapshot(6);
+      return undefined;
+    });
+    expect(await renameWhileFollowing(f, state)).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(f.methods).not.toContain("thread/name/set");
+    expect(f.methods).not.toContain("thread/resume");
+  });
+
+  it("refuses a follower rename if the observed owner releases the writer lock", async () => {
+    const { f, release } = followerFixture({ revision: 0 });
+    const state = await f.live();
+    expect(state.executionMode).toBe("codex-follower");
+    release();
+    expect(await renameWhileFollowing(f, state)).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("does not write a follower name when native thread/read returns a different workspace", async () => {
+    const { f } = followerFixture({ revision: 5 });
+    const state = await f.live();
+    f.setServerUserAgent("agentkib/0.147.0");
+    f.setReadCwd(f.root);
+    expect(await renameWhileFollowing(f, state)).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "session-workspace-mismatch",
+    });
+    expect(f.methods).toEqual(["thread/read"]);
+  });
+
+  it("keeps follower rename unavailable when the Codex CLI cannot be verified", async () => {
+    const { f } = followerFixture({ revision: 5 });
+    const state = await f.live();
+    f.version.mockResolvedValue({ reason: "codex-cli-version-unavailable" });
+    expect(
+      await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({ features: { rename: { available: false } } });
+    expect(await renameWhileFollowing(f, state)).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "codex-cli-version-unavailable",
+    });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps a follower rename uncertain if the native readback shows a competing name", async () => {
+    const { f } = followerFixture({ revision: 5 });
+    const state = await f.live();
+    const requestId = randomUUID();
+    f.setServerUserAgent("agentkib/0.147.0");
+    f.intercept((method) => {
+      if (method === "thread/name/set") return {};
+      if (method === "thread/read")
+        return { thread: { id: nativeId, cwd: f.workspace, name: "Title from Codex" } };
+    });
+    const result = await renameWhileFollowing(f, state, { requestId });
+    expect(result).toMatchObject({
+      controlOutcome: "unknown",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(await renameWhileFollowing(f, state, { requestId })).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(f.methods.filter((method) => method === "thread/name/set")).toHaveLength(1);
+    expect(f.methods).not.toContain("thread/resume");
+  });
 
   it("rejects a stale expected revision while following", async () => {
     const { f, bridge } = followerFixture({ revision: 2 });
@@ -7778,6 +7912,7 @@ describe("Codex Desktop follow", () => {
       reason: "no-supported-approval",
     });
     expect(capabilities.features.fork).toEqual({ available: true });
+    expect(capabilities.features.rename).toEqual({ available: true });
     expect(capabilities.features.delete).toEqual({
       available: false,
       reason: "codex-owner-busy",
@@ -7787,7 +7922,6 @@ describe("Codex Desktop follow", () => {
       "resume",
       "steer",
       "queue-add",
-      "rename",
       "archive",
       "settings",
       "compact",

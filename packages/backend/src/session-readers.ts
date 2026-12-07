@@ -399,6 +399,9 @@ export class SessionReaders {
   antigravityIsAppIdeReference(ref: string) {
     return this.#antigravity.isAppIdeReference(ref);
   }
+  antigravityRecoveryListComplete(workspace: string, permitted: () => boolean) {
+    return this.#antigravity.recoveryListComplete(workspace, permitted);
+  }
   devinSessionModel(nativeRef: string) {
     return this.nativeHistory
       ? this.nativeHistory.read("devin-model", [this.#devin.database(), nativeRef])

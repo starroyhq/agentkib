@@ -214,6 +214,7 @@ export class AntigravitySessions {
   async list(
     workspace: string,
     deadline = performance.now() + 30_000,
+    canStart: () => boolean = () => true,
   ): Promise<NativeListing & { noExecutable?: true }> {
     const started = performance.now();
     let command: AntigravityReadCommand | null;
@@ -234,7 +235,13 @@ export class AntigravitySessions {
     // App/IDE sessions are indexed independently of this provider.
     if (command === null) return { sessions: [], incomplete: false, noExecutable: true };
     const permit = traceAntigravityListCheck("list-permit", () => this.#readPermit(), true);
-    const collected = await this.#collect(command, workspace, deadline, permit, true);
+    const collected = await this.#collect(
+      command,
+      workspace,
+      deadline,
+      () => (canStart() ? permit() : undefined),
+      true,
+    );
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),
       ...(collected.issues.length ? { issues: collected.issues } : {}),

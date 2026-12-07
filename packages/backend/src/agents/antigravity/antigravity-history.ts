@@ -56,6 +56,15 @@ export class AntigravityHistory {
   get canReadAcp() {
     return this.#readPermit() !== undefined;
   }
+  async recoveryListComplete(workspace: string, permitted: () => boolean): Promise<boolean> {
+    if (!permitted() || !this.canReadAcp) return false;
+    const local = await this.#history.read("records", [workspace]);
+    if (local.incomplete || !permitted() || !this.canReadAcp || (await this.writer.refusal()))
+      return false;
+    if (!permitted() || !this.canReadAcp) return false;
+    const listing = await this.#acp.list(workspace, undefined, permitted);
+    return !listing.incomplete && !listing.noExecutable;
+  }
   readHandoff(ref: string) {
     if (!this.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (ref.startsWith(PREFIX)) throw new Error("Antigravity local history is read-only");

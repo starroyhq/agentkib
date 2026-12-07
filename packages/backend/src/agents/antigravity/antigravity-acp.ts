@@ -271,6 +271,15 @@ export class AntigravityAcp {
   get compatibility(): AcpCompatibility | null {
     return this.#compatibility;
   }
+  get transportOpen(): boolean {
+    return (
+      !this.#closed &&
+      !this.reader.destroyed &&
+      !this.reader.readableEnded &&
+      !this.writer.destroyed &&
+      !this.writer.writableEnded
+    );
+  }
   get childPid(): number | undefined {
     return this.#child?.pid;
   }

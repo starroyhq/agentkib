@@ -309,6 +309,7 @@ export {
   type InteractionDockProps,
   type InteractionNotice,
   type InteractionNoticeTone,
+  type InteractionStaleState,
   type QuestionDockItem,
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";

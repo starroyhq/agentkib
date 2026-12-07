@@ -10,7 +10,6 @@ import {
   sessionInteractionItems,
 } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
-import { sessionReason } from "@/features/sessions/conversation/session-copy";
 import type { HomeReplies } from "./home-replies";
 
 /**
@@ -106,11 +105,7 @@ export function HomeInteraction({
         setFailure(copy.requestGone);
         return false;
       }
-      const reason =
-        result.status === "not-dispatched"
-          ? sessionReason(locale, result.reason.replaceAll("_", "-"))
-          : undefined;
-      setFailure(reason && !reason.technical ? reason.text : t.sendFailed);
+      setFailure(t.sendFailed);
       return false;
     } finally {
       setBusy(false);

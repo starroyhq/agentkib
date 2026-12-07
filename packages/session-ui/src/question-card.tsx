@@ -6,7 +6,11 @@ import type { InteractionNotice, QuestionDockItem } from "./interaction-card";
 import {
   Frame,
   Icon,
+  InlineFailure,
+  InlineOutcome,
   NoticeLine,
+  resolveInteractionStaleLabel,
+  StalePill,
   TerminalHandoverBar,
   ghostIcon,
   spinner,
@@ -103,6 +107,10 @@ function QuestionOptions({
   disabled,
   autoAdvance = true,
   embedded = false,
+  failedLabel,
+  outcomeLabel,
+  outcome,
+  showChecking = false,
   t,
   onPick,
   children,
@@ -112,6 +120,10 @@ function QuestionOptions({
   disabled: boolean;
   autoAdvance?: boolean;
   embedded?: boolean;
+  failedLabel?: string;
+  outcomeLabel?: string;
+  outcome?: "checking" | "unconfirmed";
+  showChecking?: boolean;
   t: InteractionCardCopy;
   onPick?: (label: string) => void;
   children?: ReactNode;
@@ -121,6 +133,8 @@ function QuestionOptions({
     <div role="group" aria-label={question.question} className={questionGroup}>
       {question.options.map((option, optionIndex) => {
         const checked = selected?.includes(option.label) ?? false;
+        const isFailed = failedLabel === option.label;
+        const isOutcomeOption = outcome !== undefined && outcomeLabel === option.label;
         const { label, recommended } = splitRecommendedOptionLabel(option.label);
         return (
           <button
@@ -135,9 +149,11 @@ function QuestionOptions({
             data-session-disabled-action={disabled || undefined}
             tabIndex={disabled ? -1 : undefined}
             className={`${questionOptionBase} ${embedded ? "py-2" : "py-2.5"} ${
-              checked
-                ? "bg-primary/[0.055] dark:bg-primary/[0.12]"
-                : "enabled:hover:bg-foreground/[0.04]"
+              isFailed
+                ? "bg-destructive/[0.06] enabled:hover:bg-destructive/[0.09] dark:bg-destructive/[0.11] dark:enabled:hover:bg-destructive/[0.15]"
+                : checked || isOutcomeOption
+                  ? "bg-primary/[0.055] dark:bg-primary/[0.12]"
+                  : "enabled:hover:bg-foreground/[0.04]"
             }`}
             onClick={(event) => {
               if (!question.multiSelect && autoAdvance)
@@ -162,9 +178,11 @@ function QuestionOptions({
               <span
                 aria-hidden="true"
                 className={`${questionNumber} ${
-                  checked
-                    ? "border-primary bg-primary font-semibold text-primary-foreground"
-                    : inactiveQuestionNumber
+                  isFailed
+                    ? "border-destructive/55 bg-background text-destructive-text"
+                    : checked || isOutcomeOption
+                      ? "border-primary bg-primary font-semibold text-primary-foreground"
+                      : inactiveQuestionNumber
                 }`}
               >
                 {optionIndex + 1}
@@ -183,11 +201,26 @@ function QuestionOptions({
                 </span>
               )}
             </span>
-            {!checked && !question.multiSelect && autoAdvance && !disabled && onPick && (
-              <Icon
-                name="arrow"
-                className="mt-1 size-3.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+            {isFailed ? (
+              <InlineFailure text={t.sendFailed} icon="retry" className="ml-auto" />
+            ) : isOutcomeOption && outcome ? (
+              <InlineOutcome
+                outcome={outcome}
+                showChecking={showChecking}
+                t={t}
+                className="ml-auto"
               />
+            ) : (
+              !checked &&
+              !question.multiSelect &&
+              autoAdvance &&
+              !disabled &&
+              onPick && (
+                <Icon
+                  name="arrow"
+                  className="mt-1 size-3.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                />
+              )
             )}
           </button>
         );
@@ -454,6 +487,7 @@ export function QuestionCard({
   busy,
   sending,
   failure,
+  onClearFailure,
   terminalAction,
   pager,
   onCollapse,
@@ -467,6 +501,7 @@ export function QuestionCard({
   busy: boolean;
   sending: boolean;
   failure?: string;
+  onClearFailure?: () => void;
   terminalAction?: ReactNode;
   pager: FrameProps["pager"];
   onCollapse: () => void;
@@ -482,9 +517,27 @@ export function QuestionCard({
   const [custom, setCustom] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [revealedQuestion, setRevealedQuestion] = useState<string>();
+  const [lastSubmission, setLastSubmission] = useState<{
+    mode: "direct" | "submit";
+    questionId?: string;
+    optionLabel?: string;
+  }>();
   const inputId = useId();
   const customInput = useRef<HTMLInputElement>(null);
-  const locked = !answerable || !item.enabled || busy || sending;
+  const staleLabel = resolveInteractionStaleLabel(
+    item.stale,
+    item.notice,
+    item.outcome,
+    item.terminalOwned,
+    t,
+  );
+  const inlineOutcome =
+    !staleLabel && (item.outcome === "checking" || item.outcome === "unconfirmed")
+      ? item.outcome
+      : undefined;
+  const showChecking = useDelayedBusy(inlineOutcome === "checking");
+  const locked =
+    !answerable || !item.enabled || busy || sending || Boolean(staleLabel) || Boolean(item.outcome);
   const notesSupported = item.answerNotes === true;
   const showSending = useDelayedBusy(sending);
   useEffect(() => {
@@ -535,8 +588,15 @@ export function QuestionCard({
       : [];
   const hasActivePreview =
     !!selectedPreviewOption || readOnlyPreviews.length > 0 || multiSelectPreviews.length > 0;
-  const submit = (nextAnswers: Record<string, string[]>, nextNotes: Record<string, string>) => {
+  const submit = (
+    nextAnswers: Record<string, string[]>,
+    nextNotes: Record<string, string>,
+    submission: { mode: "direct" | "submit"; questionId?: string; optionLabel?: string } = {
+      mode: "submit",
+    },
+  ) => {
     if (locked) return;
+    setLastSubmission(submission);
     const cleanNotes = notesSupported
       ? sanitizedAnswerNotes(request, nextAnswers, nextNotes)
       : undefined;
@@ -552,6 +612,7 @@ export function QuestionCard({
     nextChoices: Record<string, string[]>,
     nextCustom: Record<string, string>,
     nextNotes: Record<string, string> = notes,
+    submission?: { mode: "direct" | "submit"; questionId?: string; optionLabel?: string },
   ) => {
     if (locked) return;
     const nextAnswers = answersFor(questions, nextChoices, nextCustom);
@@ -561,10 +622,11 @@ export function QuestionCard({
     }
     const missing = questions.findIndex((question) => !(nextAnswers[question.id] ?? []).length);
     if (missing >= 0) setIndex(missing);
-    else if (!checkProblem(nextAnswers, nextNotes)) submit(nextAnswers, nextNotes);
+    else if (!checkProblem(nextAnswers, nextNotes)) submit(nextAnswers, nextNotes, submission);
   };
   const pick = (label: string) => {
     if (locked || !q) return;
+    onClearFailure?.();
     if (q.multiSelect) {
       const current = ownValue(choices, q.id) ?? [];
       setChoices({
@@ -583,7 +645,11 @@ export function QuestionCard({
     setCustom(nextCustom);
     if (previousChoice !== label) setNotes(nextNotes);
     if (questionHasPreview) return;
-    advance(nextChoices, nextCustom, nextNotes);
+    advance(nextChoices, nextCustom, nextNotes, {
+      mode: last && questions.length === 1 ? "direct" : "submit",
+      questionId: q.id,
+      optionLabel: label,
+    });
   };
   const canContinue = answerable && !!q && answered(q) && !problem && (last ? complete : true);
   const multiple = questions.length > 1;
@@ -626,11 +692,23 @@ export function QuestionCard({
       </span>
     </div>
   );
+  const showFailure = Boolean(failure) && !staleLabel && !item.outcome;
+  const directTargetOption =
+    q &&
+    !q.multiSelect &&
+    !questionHasPreview &&
+    !typed.trim() &&
+    lastSubmission?.mode === "direct" &&
+    lastSubmission.questionId === q.id &&
+    lastSubmission.optionLabel &&
+    q.options.some((option) => option.label === lastSubmission.optionLabel)
+      ? lastSubmission.optionLabel
+      : undefined;
+  const directFailedLabel = showFailure ? directTargetOption : undefined;
+  const directOutcomeLabel = inlineOutcome ? directTargetOption : undefined;
   // Observed terminal questions report allowCustom=false even though Claude Code offers a free-text option.
   const showCustomInput =
-    !item.outcome &&
-    !!q &&
-    (q.allowCustom || !q.options.length || (!!item.terminalOwned && !answerable));
+    !!q && (q.allowCustom || !q.options.length || (!!item.terminalOwned && !answerable));
   const customInputNumber =
     showCustomInput && !q.multiSelect && q.options.length ? q.options.length + 1 : undefined;
   const textInput = showCustomInput && q && (
@@ -648,6 +726,7 @@ export function QuestionCard({
       value={typed}
       onChange={(event) => {
         if (locked) return;
+        onClearFailure?.();
         const value = event.target.value;
         setCustom({ ...custom, [q.id]: value });
         if (!q.multiSelect && value.trim()) {
@@ -665,7 +744,7 @@ export function QuestionCard({
     />
   );
   const browsingLockedPages = locked && questions.length > 1;
-  const optionsNode = !item.outcome && q && (
+  const optionsNode = q && (
     <QuestionOptions
       question={q}
       selected={ownValue(choices, q.id)}
@@ -673,6 +752,10 @@ export function QuestionCard({
       t={t}
       embedded={embedded}
       autoAdvance={!questionHasPreview}
+      failedLabel={directFailedLabel}
+      outcomeLabel={directOutcomeLabel}
+      outcome={inlineOutcome}
+      showChecking={showChecking}
       onPick={locked ? undefined : pick}
     >
       {textInput && (
@@ -733,14 +816,17 @@ export function QuestionCard({
       heading={heading}
       headingTone="kind"
       frameTone={item.terminalOwned ? "terminal" : "active"}
+      stale={Boolean(staleLabel)}
       questionVariant={embedded ? "embedded" : "session"}
       badge={
         item.terminalOwned ? (
           <span className="shrink-0 text-xs text-muted-foreground">{t.terminalOccupied}</span>
+        ) : staleLabel ? (
+          <StalePill text={staleLabel} />
         ) : undefined
       }
       pager={pager}
-      onCollapse={onCollapse}
+      onCollapse={staleLabel ? undefined : onCollapse}
       hidden={hidden}
       onKeyDown={(event) => {
         if (locked || event.nativeEvent.isComposing) return;
@@ -797,10 +883,14 @@ export function QuestionCard({
       ) : (
         <>
           <QuestionPrompt question={{ question: q.question }} />
-          {!item.terminalOwned && item.notice && item.notice.tone !== "lock" && (
-            <NoticeLine notice={item.notice} />
-          )}
-          <div className="min-h-0 overflow-y-auto">
+          {!item.terminalOwned &&
+            !staleLabel &&
+            !item.outcome &&
+            item.notice &&
+            item.notice.tone !== "lock" && <NoticeLine notice={item.notice} />}
+          <div
+            className={`min-h-0 overflow-y-auto ${staleLabel ? "pointer-events-none opacity-45" : ""}`}
+          >
             {hasActivePreview ? (
               <div className="grid min-w-0 grid-cols-1 gap-3 @[36rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] @[36rem]:items-start">
                 {optionsNode}
@@ -870,13 +960,18 @@ export function QuestionCard({
               optionsNode
             )}
           </div>
-          <div className="flex shrink-0 items-center justify-between gap-2">
+          <div
+            className={`flex shrink-0 items-center justify-between gap-2 ${staleLabel ? "pointer-events-none opacity-45" : ""}`}
+          >
             {index > 0 && (
               <button
                 type="button"
                 className="h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors enabled:hover:bg-foreground/[0.04] disabled:text-muted-foreground"
-                disabled={busy || sending}
-                onClick={() => setIndex(index - 1)}
+                disabled={busy || sending || Boolean(staleLabel)}
+                onClick={() => {
+                  onClearFailure?.();
+                  setIndex(index - 1);
+                }}
               >
                 {t.back}
               </button>
@@ -885,24 +980,30 @@ export function QuestionCard({
               <button
                 type="button"
                 className="ml-auto h-8 rounded-full border border-border/80 bg-background px-3.5 text-[13px] font-medium transition-colors enabled:hover:bg-foreground/[0.04] disabled:text-muted-foreground"
-                disabled={busy || sending}
+                disabled={busy || sending || Boolean(staleLabel)}
                 onClick={() => setIndex(index + 1)}
               >
                 {t.nextQuestion}
               </button>
             ) : (
-              !item.outcome && (
+              <div className="ml-auto flex items-center gap-2.5">
+                {showFailure && !directFailedLabel && (
+                  <InlineFailure text={t.sendFailed} icon="alert" />
+                )}
+                {inlineOutcome && !directOutcomeLabel && (
+                  <InlineOutcome outcome={inlineOutcome} showChecking={showChecking} t={t} />
+                )}
                 <button
                   type="button"
                   tabIndex={locked ? -1 : undefined}
-                  className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground transition-opacity enabled:hover:opacity-90 disabled:cursor-default disabled:bg-muted disabled:text-muted-foreground"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground transition-opacity enabled:hover:opacity-90 disabled:cursor-default disabled:bg-muted disabled:text-muted-foreground"
                   disabled={locked || !canContinue}
                   onClick={() => advance(choices, custom, notes)}
                 >
                   {showSending && <span aria-hidden="true" className={spinner} />}
                   {last ? t.send : t.nextQuestion}
                 </button>
-              )
+              </div>
             )}
           </div>
           {problem && (
@@ -910,7 +1011,6 @@ export function QuestionCard({
               {problem}
             </p>
           )}
-          {failure && <NoticeLine notice={{ tone: "danger", text: failure }} />}
           {item.terminalOwned && (!answerable || !item.enabled || !!item.notice) && (
             <TerminalHandoverBar notice={terminalNotice} action={terminalAction} />
           )}

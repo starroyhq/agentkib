@@ -79,7 +79,7 @@ describe.each(["desktop", "web"] as const)(
   "DSH requests answered in DeepSeek Harness on %s",
   (surface) => {
     const explainReason = (reason: string) => sessionReason("en-US", reason, surface).text;
-    const handledThere = explainReason("interaction-answered-elsewhere");
+    const handledThere = "Handled in DeepSeek Harness";
     const dock = () => (
       <SessionInteractionDock
         session={state}
@@ -110,7 +110,10 @@ describe.each(["desktop", "web"] as const)(
       view.rerender(dock());
       const card = screen.getByRole("region", { name: "Approval required" });
       expect(within(card).getByText(handledThere)).toBeVisible();
-      expect(within(card).queryByRole("button", { name: "Allow once" })).not.toBeInTheDocument();
+      const allow = within(card).getByRole("button", { name: "Allow once" });
+      expect(allow).toBeDisabled();
+      fireEvent.click(allow);
+      expect(state.control).not.toHaveBeenCalled();
     });
 
     it("uses the declared connection and live owner even without the legacy execution mode", () => {

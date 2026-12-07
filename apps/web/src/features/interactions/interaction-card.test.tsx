@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Approval, UserQuestionRequest } from "@agentkib/web-client";
 import {
   answerRequestBody,
   approvalCardModel,
   displayCommand,
+  interactionCardCopy,
   InteractionDock,
   sessionInteractionItems,
   type AnswerContext,
@@ -1047,14 +1048,235 @@ describe("approval card", () => {
     expect(within(card).getByRole("button", { name: "允许" })).toBeEnabled();
   });
 
-  it("says on the card when the host refused its decision", async () => {
-    renderApprovals([command], {
-      result: undefined,
-      failure: "未能发送你的决定。请检查网络连接后重试。",
+  it("shows inline '未送达' on the failed approval choice without a red banner, allows retry, and clears on choosing another option", async () => {
+    const onChoose = renderApprovals([command], {
+      result: false,
+      failure: "未送达",
     });
-    fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("未能发送你的决定");
-    expect(screen.getByRole("button", { name: "拒绝" })).toBeEnabled();
+    const deny = screen.getByRole("button", { name: "拒绝" });
+    const allow = screen.getByRole("button", { name: "允许一次" });
+    fireEvent.click(deny);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("未送达");
+    expect(deny.contains(alert)).toBe(true);
+    expect(allow.contains(alert)).toBe(false);
+    expect(alert.tagName).not.toBe("P");
+    expect(deny).toBeEnabled();
+    expect(allow).toBeEnabled();
+
+    // Clicking the same option resends that decision.
+    fireEvent.click(deny);
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(2));
+    expect(onChoose.mock.calls[1]?.[1]).toMatchObject({ key: "decline" });
+
+    // Clicking another option moves/clears the failed marker from the old row.
+    onChoose.mockReturnValueOnce(true);
+    fireEvent.click(allow);
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["zh-CN", "未送达", "已失效", "已在别处处理", "核对中", "结果未确认"],
+    ["zh-Hant", "未送達", "已失效", "已在別處處理", "核對中", "結果未確認"],
+    ["ja-JP", "未送信", "期限切れ", "他で対応済み", "確認中", "結果未確認"],
+    ["en-US", "Not delivered", "Expired", "Handled elsewhere", "Checking", "Outcome unconfirmed"],
+  ] as const)(
+    "provides U211 four-locale interaction status copy for %s",
+    (locale, sendFailed, requestExpired, handledElsewhere, uncertain, outcomeUnconfirmed) => {
+      const t = interactionCardCopy(locale);
+      expect(t.sendFailed).toBe(sendFailed);
+      expect(t.requestExpired).toBe(requestExpired);
+      expect(t.handledElsewhere).toBe(handledElsewhere);
+      expect(t.uncertain).toBe(uncertain);
+      expect(t.outcomeUnconfirmed).toBe(outcomeUnconfirmed);
+    },
+  );
+
+  it("shows inline '未送达' on the chosen single-select question option and beside Send for button-submitted questions", async () => {
+    const onAnswer = vi.fn().mockResolvedValue(false);
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[{ kind: "question", key: "q-single", request: single, enabled: true }]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    const optA = screen.getByRole("button", { name: "方案 A" });
+    const optB = screen.getByRole("button", { name: "方案 B" });
+    fireEvent.click(optA);
+    const inlineAlert = await screen.findByRole("alert");
+    expect(inlineAlert).toHaveTextContent("未送达");
+    expect(optA.contains(inlineAlert)).toBe(true);
+    expect(optB.contains(inlineAlert)).toBe(false);
+    expect(optA).toBeEnabled();
+
+    // Clicking the failed single-select option again retries it.
+    fireEvent.click(optA);
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(2));
+
+    // Clicking another option clears the old row marker and submits the new choice.
+    onAnswer.mockResolvedValueOnce(true);
+    fireEvent.click(optB);
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    view.unmount();
+
+    // Multi-select question (button-submitted): places '未送达' beside the Send button.
+    const onMultiAnswer = vi.fn().mockResolvedValue(false);
+    const multiOnly: UserQuestionRequest = {
+      ...request,
+      requestId: "q-multi",
+      questions: [request.questions[1]],
+    };
+    render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[{ kind: "question", key: "q-multi", request: multiOnly, enabled: true }]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onMultiAnswer}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "搜索" }));
+    const sendButton = screen.getByRole("button", { name: "发送" });
+    fireEvent.click(sendButton);
+    const footerAlert = await screen.findByRole("alert");
+    expect(footerAlert).toHaveTextContent("未送达");
+    expect(footerAlert.tagName).not.toBe("P");
+    expect(sendButton).toBeEnabled();
+    expect(sendButton).toHaveTextContent("发送");
+    expect(sendButton.parentElement?.contains(footerAlert)).toBe(true);
+
+    // Clicking Send again resends the exact same answers.
+    fireEvent.click(sendButton);
+    await waitFor(() => expect(onMultiAnswer).toHaveBeenCalledTimes(2));
+    expect(onMultiAnswer.mock.calls[1]?.[1]).toEqual({ two: ["搜索"] });
+  });
+
+  it("dims stale approval and question cards in place with a neutral top-right pill", () => {
+    const onChoose = vi.fn();
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[
+          {
+            kind: "approval",
+            key: "a-expired",
+            model: model(command, "zh-CN"),
+            enabled: false,
+            stale: "expired",
+          },
+        ]}
+        busy={false}
+        onChoose={onChoose}
+        onAnswer={vi.fn()}
+      />,
+    );
+    const approvalCard = screen.getByRole("region", { name: "等待审批" });
+    const badge = within(approvalCard).getByRole("status");
+    expect(badge).toHaveTextContent("已失效");
+    expect(badge).toHaveAttribute("data-interaction-stale");
+    const allow = within(approvalCard).getByRole("button", { name: "允许一次" });
+    expect(allow).toBeVisible();
+    expect(allow).toBeDisabled();
+    expect(within(approvalCard).queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(allow);
+    expect(onChoose).not.toHaveBeenCalled();
+    view.unmount();
+
+    const onAnswer = vi.fn();
+    render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[
+          {
+            kind: "question",
+            key: "q-elsewhere",
+            request: single,
+            enabled: false,
+            stale: "handled-elsewhere",
+          },
+        ]}
+        busy={false}
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    const questionCard = screen.getByRole("region", { name: "有问题待回答" });
+    expect(within(questionCard).getByRole("status")).toHaveTextContent("已在别处处理");
+    const optA = within(questionCard).getByRole("button", { name: "方案 A" });
+    expect(optA).toBeVisible();
+    expect(optA).toBeDisabled();
+    fireEvent.click(optA);
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  it("shows U118 outcome checking (>=300ms) and static unconfirmed status inline on the chosen option without auto-retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const onChoose = vi.fn().mockResolvedValue(undefined);
+      const baseItem: InteractionDockItem = {
+        kind: "approval",
+        key: "a-u118",
+        model: model(command, "zh-CN"),
+        enabled: true,
+      };
+      const view = render(
+        <InteractionDock
+          locale="zh-CN"
+          items={[baseItem]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      const allow = screen.getByRole("button", { name: "允许一次" });
+      fireEvent.click(allow);
+      await vi.waitFor(() => expect(onChoose).toHaveBeenCalledTimes(1));
+
+      // Transition to checking: silent before 300ms, then shows inline '核对中' on the chosen option.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...baseItem, enabled: false, outcome: "checking" }]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(320);
+      });
+      const checkingStatus = screen.getByText("核对中");
+      expect(screen.getByRole("button", { name: "允许一次" }).contains(checkingStatus)).toBe(true);
+      expect(screen.getByRole("button", { name: "允许一次" })).toBeDisabled();
+
+      // Transition to unconfirmed: static amber indicator inline on the chosen option, no retry button, no replay.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...baseItem, enabled: false, outcome: "unconfirmed" }]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      const unconfirmedStatus = screen.getByText("结果未确认");
+      expect(screen.getByRole("button", { name: "允许一次" }).contains(unconfirmedStatus)).toBe(
+        true,
+      );
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /重试|核对|刷新/ })).not.toBeInTheDocument();
+      expect(onChoose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

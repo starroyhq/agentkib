@@ -1,0 +1,114 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  acpAttachmentFeature,
+  type AcpPromptAttachmentSupport,
+} from "../../acp-prompt-attachments";
+import type { SessionQuery } from "../../session-provider";
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function projectAntigravityQuery(
+  request: SessionQuery,
+  live: Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport },
+  acpEnabled: boolean,
+  runtimeBootId: string,
+) {
+  const experimental = request.experimentalEnabled === true;
+  if (live.status === "unsupported") {
+    if (request.operation !== "capabilities") return live;
+    const operations = [
+      "send",
+      "stop",
+      "approve",
+      "answer",
+      "inspect",
+      "resume",
+      "usage",
+      "attachments",
+    ];
+    if (acpEnabled && live.reason === REMOTE_ERROR_CODES.antigravityAcpList)
+      operations.push("settings-state", "settings");
+    if (!acpEnabled)
+      operations.push(
+        "settings-state",
+        "settings",
+        "fork",
+        "queue",
+        "queue-list",
+        "queue-add",
+        "queue-update",
+        "queue-delete",
+        "queue-reorder",
+        "queue-pause",
+        "queue-resume",
+        "queue-steer",
+      );
+    return {
+      ...live,
+      features: {
+        ...Object.fromEntries(
+          operations.map((operation) => [operation, { available: false, reason: live.reason }]),
+        ),
+        ...(!acpEnabled && typeof live.workspaceId === "string"
+          ? { inspect: { available: true }, "queue-list": { available: true } }
+          : {}),
+      },
+    };
+  }
+  const approvals = Array.isArray(live.approvals) ? live.approvals : [];
+  const reason = experimental ? live.reason : "control-disabled";
+  const canSend = experimental && live.status === "idle" && live.sendEnabled === true;
+  const features = {
+    send: canSend
+      ? { available: true }
+      : {
+          available: false,
+          reason:
+            live.activity === "compacting" ? "session-compacting" : (reason ?? "session-busy"),
+        },
+    stop:
+      experimental && live.stopEnabled === true
+        ? { available: true }
+        : { available: false, reason: reason ?? "session-not-running" },
+    approve:
+      experimental && approvals.some((item) => isObject(item) && item.supported === true)
+        ? { available: true }
+        : { available: false, reason: reason ?? "no-supported-approval" },
+    answer: { available: false, reason: "unsupported-operation" },
+    attachments: canSend
+      ? acpAttachmentFeature(live.promptAttachments)
+      : { available: false, reason: reason ?? "session-busy" },
+    "settings-state": { available: true },
+    settings:
+      experimental && live.status === "idle" && live.turnId === null
+        ? { available: true }
+        : { available: false, reason: reason ?? "session-busy" },
+    inspect: { available: true },
+    resume: { available: false, reason: "unsupported-operation" },
+    usage:
+      isObject(live.usage) && live.usage.available === true
+        ? { available: true }
+        : { available: false, reason: "usage-not-reported" },
+  };
+  if (request.operation === "capabilities")
+    return {
+      sessionId: request.sessionId,
+      executionMode: "acp-managed",
+      runtimeBootId,
+      status: live.status,
+      reason: live.reason,
+      features,
+    };
+  return {
+    sessionId: request.sessionId,
+    executionMode: "acp-managed",
+    runtimeBootId,
+    status: live.status,
+    revision: live.revision,
+    turnId: live.turnId,
+    approvals,
+    reason: live.reason,
+  };
+}

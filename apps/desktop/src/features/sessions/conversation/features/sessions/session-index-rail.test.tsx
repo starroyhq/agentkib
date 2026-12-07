@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionDetail } from "@agentkib/session-ui";
@@ -8,6 +10,31 @@ import type { ConversationEvent, ConversationSentAttachment } from "@agentkib/we
 import { SessionIndexRail } from "../../../../../../../../packages/session-ui/src/session-index-rail";
 import type { SessionIndexEntry } from "../../../../../../../../packages/session-ui/src/session-index-source";
 import reportFixture from "../../../../../../../../packages/runtime-protocol/test/fixtures/worker-reports.json";
+
+const railCss = readFileSync(
+  join(__dirname, "../../../../../../../../packages/session-ui/src/session-index-rail.css"),
+  "utf8",
+);
+
+/** Width declarations of every rule that styles an index line outside hover and the current turn. */
+function restingWidths() {
+  return [...railCss.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selector]) =>
+      selector!
+        .split(",")
+        .some(
+          (part) =>
+            part.includes(".session-index-line") &&
+            !part.includes("data-distance") &&
+            !part.includes("aria-current"),
+        ),
+    )
+    .flatMap(([, selector, body]) =>
+      [...body!.matchAll(/(width|--index-line)\s*:\s*([^;]+);/g)].map(
+        ([, property, value]) => `${selector!.trim()} { ${property}: ${value!.trim()} }`,
+      ),
+    );
+}
 
 const label = "Session index";
 let width: number;
@@ -216,6 +243,69 @@ describe("loaded session index", () => {
     expect(container.querySelector("[data-session-index-preview]")?.textContent).toBe("trace.json");
     fireEvent.mouseLeave(screen.getByRole("navigation", { name: label }));
     act(() => vi.advanceTimersByTime(120));
+    expect(container.querySelector("[data-session-index-preview]")).toBeNull();
+  });
+
+  it("rests user and Worker report lines at one length, told apart only by ink", () => {
+    expect(restingWidths()).toEqual([".session-index-line { width: var(--index-line, 8px) }"]);
+    const { container } = detail(history);
+    const lines = [...container.querySelectorAll(".session-index-line")];
+    expect(new Set(lines.map((line) => line.getAttribute("data-kind")))).toEqual(
+      new Set(["user", "report"]),
+    );
+    expect(lines.filter((line) => line.hasAttribute("data-distance"))).toEqual([]);
+  });
+
+  it("drops the hover ripple as soon as the pointer leaves the index", () => {
+    vi.useFakeTimers();
+    const { container } = detail(history);
+    const nav = screen.getByRole("navigation", { name: label });
+    const turn = within(nav).getByRole("button", { name: "Could you check this?" });
+    fireEvent.mouseEnter(turn);
+    act(() => vi.advanceTimersByTime(80));
+    expect(turn.querySelector(".session-index-line")).toHaveAttribute("data-distance", "0");
+    expect(container.querySelectorAll("[data-distance]").length).toBeGreaterThan(1);
+
+    fireEvent.mouseLeave(nav);
+    expect(container.querySelectorAll("[data-distance]")).toHaveLength(0);
+    expect(container.querySelector("[data-session-index-preview]")).not.toBeNull();
+    act(() => vi.advanceTimersByTime(120));
+    expect(container.querySelector("[data-session-index-preview]")).toBeNull();
+    expect(container.querySelectorAll("[data-distance]")).toHaveLength(0);
+  });
+
+  it("keeps the hover on the previewed line while the pointer is on its preview", () => {
+    vi.useFakeTimers();
+    const { container } = detail(history);
+    const nav = screen.getByRole("navigation", { name: label });
+    const turn = within(nav).getByRole("button", { name: "Could you check this?" });
+    fireEvent.mouseEnter(turn);
+    act(() => vi.advanceTimersByTime(80));
+    fireEvent.mouseLeave(nav);
+    const card = container.querySelector("[data-session-index-preview]")!;
+    fireEvent.mouseEnter(card);
+    act(() => vi.advanceTimersByTime(500));
+    expect(container.querySelector("[data-session-index-preview]")).not.toBeNull();
+    expect(turn.querySelector(".session-index-line")).toHaveAttribute("data-distance", "0");
+    expect(container.querySelectorAll("[data-distance]").length).toBeGreaterThan(1);
+
+    fireEvent.mouseLeave(card);
+    expect(container.querySelectorAll("[data-distance]")).toHaveLength(0);
+    act(() => vi.advanceTimersByTime(120));
+    expect(container.querySelector("[data-session-index-preview]")).toBeNull();
+  });
+
+  it("closes a lingering preview on Escape at once", () => {
+    vi.useFakeTimers();
+    const { container } = detail(history);
+    const nav = screen.getByRole("navigation", { name: label });
+    const turn = within(nav).getByRole("button", { name: "Could you check this?" });
+    fireEvent.mouseEnter(turn);
+    act(() => vi.advanceTimersByTime(80));
+    fireEvent.mouseLeave(nav);
+    act(() => vi.advanceTimersByTime(60));
+    expect(container.querySelector("[data-session-index-preview]")).not.toBeNull();
+    fireEvent.keyDown(turn, { key: "Escape" });
     expect(container.querySelector("[data-session-index-preview]")).toBeNull();
   });
 

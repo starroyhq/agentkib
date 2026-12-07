@@ -49,6 +49,11 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 - **Existing Antigravity work.** Review the outgoing queue and choose **Resume** for the work you want to send. The update pauses pending work that predates activation and makes existing quota continuations manual. Reports held for an existing Project Agent require **Resume delegation** in its panel. Already accepted or unconfirmed inputs are never replayed by the update.
 - **Going back to 0.37.9.** Finish active turns, quit AgentKib, and back up its data before reinstalling. The older host has no Antigravity write or assignment entry point. When you return to 0.37.10, review pending work before resuming.
 
+#### Known limitations
+
+- **Existing Codex Project Agents.** If a Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating. Delivery resumes and any waiting reports are delivered once.
+- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.38.0. To stop receiving reports, pause or cancel the Project Agent.
+
 <a id="updating-to-0379"></a>
 
 ### Updating to 0.37.9
@@ -196,6 +201,11 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 - **macOS 上的 Antigravity Worker。** 安装并登录官方 CLI，退出 Antigravity App、IDE 和外部 `agy`。在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。Antigravity 暂不可担任项目 Agent。[Antigravity 指南](agents/antigravity.md)
 - **遗留的 Antigravity 工作。** 请核对遗留队列，在会话内点「恢复」继续需要发送的项。升级会暂停激活前的待发项，把已有额度续跑转为手动。已停放的汇报需要在项目 Agent 面板恢复委派。已接受或结果未确认的旧项不会由升级重发。
 - **退回 0.37.9。** 等当前轮次完成，退出 AgentKib 并备份数据，再安装旧包。旧宿主没有 Antigravity 写入与指派入口。升回 0.37.10 后，请先检查遗留工作再恢复。
+
+#### 已知限制
+
+- **存量 Codex 项目 Agent。** 如果某个会话在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收。此前待投的汇报会随后补送一次。
+- **闲置回收后交还 Codex 项目 Agent。** 0.37.10 会拒绝在后台进程闲置回收后交还会话。0.38.0 起，回收结束后可以直接交还。已经交还的会话会保留待投汇报，接回原会话后继续投递。
 
 <a id="更新至-0379"></a>
 

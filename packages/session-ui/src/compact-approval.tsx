@@ -86,7 +86,7 @@ export function CompactApprovalCard({
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          className={`mr-auto rounded-md px-1 font-medium text-primary-text underline-offset-4 hover:underline ${focusRing}`}
+          className={`mr-auto rounded-md px-1 font-medium text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline ${focusRing}`}
           onClick={onMore}
         >
           <span className="text-xs">{t.moreOptions}</span>

@@ -22,7 +22,7 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--foreground);
-  --color-popover: var(--background);
+  --color-popover: var(--popover);
   --color-popover-foreground: var(--foreground);
   --color-primary: var(--primary);
   --color-primary-text: var(--primary-text);
@@ -53,6 +53,7 @@
   --background: #ffffff;
   --foreground: #242427;
   --card: #ffffff;
+  --popover: var(--background);
   --primary: #242427;
   --primary-text: var(--primary);
   --tab-inactive-foreground: var(--muted-foreground);

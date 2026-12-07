@@ -138,6 +138,9 @@ export async function admitSessionAction(
 ) {
   const actions = generic ? REMOTE_MANAGED_ACTION_OPERATIONS : REMOTE_LEGACY_CODEX.postOperations;
   if (!actions.includes(operation)) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
+  // queue-add accepts the declaration at this boundary; its runtime request is projected below.
+  if (body.allowQueue !== undefined && (operation !== "queue-add" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const opensPicker = operation === "open-model-picker";
   const settingsControl = operation === "settings" || opensPicker;
   if (
@@ -1413,6 +1416,7 @@ export async function manage(
         REMOTE_ERROR_CODES.sessionBusy,
         REMOTE_ERROR_CODES.sessionCompacting,
         REMOTE_ERROR_CODES.sessionReleased,
+        REMOTE_ERROR_CODES.sessionRetiring,
         REMOTE_ERROR_CODES.staleClaudeRevision,
         REMOTE_ERROR_CODES.codexOwnerBusy,
         REMOTE_ERROR_CODES.codexCliVersionTooOld,

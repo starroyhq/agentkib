@@ -174,7 +174,8 @@ export class DesktopProjectAgentNotices {
     } else {
       const wait = leadReportWait(session);
       if (!wait) return false;
-      body = `${copy.lead} · ${leadReportCopy[locale](wait.count)}`;
+      const prefix = wait.openElsewhere ? copy.leadOpenElsewhere : copy.lead;
+      body = `${prefix} · ${leadReportCopy[locale](wait.count)}`;
     }
     const posted = await this.options.platform.show(
       {

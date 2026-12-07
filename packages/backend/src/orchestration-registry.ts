@@ -1,3 +1,4 @@
+import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
@@ -355,6 +356,7 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
+      const previousRoles = roleSnapshot(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
@@ -421,6 +423,7 @@ export class LeadRegistry {
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
@@ -1031,6 +1034,22 @@ export class LeadRegistry {
     });
   }
 
+  /** Old-session UI callers must scope the destination independently of the retired source. */
+  transferredLeadTarget(sessionId: string, canRead: (id: string) => boolean): string | null {
+    const leads = this.list();
+    if (leads.some((lead) => lead.sessionId === sessionId)) return null;
+    const target = leads
+      .filter((lead) => lead.previousLeadSessionId === sessionId && lead.transferredAt)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.sessionId;
+    return target && canRead(target) ? target : null;
+  }
+
+  missingLeadToolReason(sessionId: string) {
+    return this.transferredLeadTarget(sessionId, () => true)
+      ? REMOTE_ERROR_CODES.leadTransferred
+      : "not-a-project-agent";
+  }
+
   transfer(
     request: ProjectAgentLeadTransferInput,
     context: LeadTransferContext,
@@ -1039,14 +1058,21 @@ export class LeadRegistry {
     this.#assertRoleAdmission(request.sessionId);
     this.#assertRoleAdmission(request.targetSessionId);
     const database = this.#open();
+    let moved: { before: Map<string, string>; after: Map<string, string> } | undefined;
     try {
-      return commitLeadTransfer(
+      const result = commitLeadTransfer(
         database,
         request,
         context,
         (id) => this.#hasWorker(database, id),
-        prepare,
+        (source, next, connection, todos) => {
+          const before = roleSnapshot(source);
+          prepare?.(source, next, connection, todos);
+          moved = { before, after: roleSnapshot(next) };
+        },
       );
+      if (moved) publishRoleChanges(this.dataDir, moved.before, moved.after);
+      return result;
     } finally {
       database.close();
     }

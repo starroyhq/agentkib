@@ -16,6 +16,7 @@ import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-re
 
 const failureCodes = [
   "session-unavailable",
+  "session-open-elsewhere",
   "report-queue-full",
   "report-too-long",
   "report-storage-unavailable",
@@ -47,6 +48,7 @@ const traceStages = {
 } satisfies Record<ReportFailurePhase, LocalRuntimeTraceStage>;
 const traceReasons = {
   "session-unavailable": REMOTE_ERROR_CODES.reportTargetUnavailable,
+  "session-open-elsewhere": REMOTE_ERROR_CODES.sessionOpenElsewhere,
   "report-queue-full": REMOTE_ERROR_CODES.reportQueueFull,
   "report-too-long": REMOTE_ERROR_CODES.reportTooLong,
   "report-storage-unavailable": REMOTE_ERROR_CODES.reportStorageUnavailable,
@@ -310,7 +312,8 @@ export function reportFailure(error: unknown, phase?: ReportFailurePhase): Repor
     };
   return {
     phase: phase ?? "confirmation",
-    code: fixed ?? "outcome-unknown",
+    // Occupancy only follows a refusal that is known to have made no native write.
+    code: fixed && fixed !== "session-open-elsewhere" ? fixed : "outcome-unknown",
   };
 }
 

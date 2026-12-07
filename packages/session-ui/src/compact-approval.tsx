@@ -6,7 +6,7 @@ import {
 } from "./interaction-model";
 
 /** How many lines of a command or a file list the compact card shows. */
-const BLOCK_LINES = 3;
+const BLOCK_LINES = 1;
 
 const focusRing =
   "outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-0";
@@ -46,72 +46,71 @@ export function CompactApprovalCard({
     model.choices.find((choice) => choice.quick === "stop");
   const lines = model.block?.lines ?? [];
   const shown = lines.slice(0, BLOCK_LINES);
+  const hasBody = shown.length > 0 || Boolean(model.message) || Boolean(notice && !allow && !deny);
   const disabled = !item.enabled || busy;
   return (
-    <div className="grid gap-2.5" aria-busy={busy || undefined}>
-      <p className="text-sm font-semibold leading-5">{model.title}</p>
+    <div className="grid gap-2" aria-busy={busy || undefined}>
+      {!hasBody && (
+        <p className="truncate text-xs font-medium text-muted-foreground">{model.title}</p>
+      )}
       {shown.length > 0 && (
         <div
           aria-label={model.block?.label}
-          className="grid gap-0.5 rounded-lg bg-muted/70 px-3 py-2 font-mono text-[12.5px] leading-5"
+          className="flex min-w-0 items-center gap-1.5 rounded-lg bg-muted/70 px-2.5 py-1.5 font-mono text-xs leading-4.5"
         >
-          {shown.map((line, index) => (
-            <p key={index} className="line-clamp-2 whitespace-pre-wrap break-all">
-              {line}
-            </p>
-          ))}
+          <p className="min-w-0 flex-1 truncate">{shown[0]}</p>
           {lines.length > shown.length && (
-            <p className="font-sans text-xs text-muted-foreground">
+            <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
               {model.icon === "files"
                 ? t.moreFiles.replace("{count}", String(lines.length - shown.length))
                 : "…"}
-            </p>
+            </span>
           )}
         </div>
       )}
       {model.message && (
-        <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+        <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs leading-4.5 text-muted-foreground">
           {model.message}
         </p>
       )}
       {notice && !allow && !deny && (
-        <p role="status" className="text-xs leading-5 text-muted-foreground">
+        <p role="status" className="text-xs leading-4.5 text-muted-foreground">
           {notice.text}
         </p>
       )}
       {failure && (
-        <p role="alert" className="text-xs leading-5 text-destructive-text">
+        <p role="alert" className="text-xs leading-4.5 text-destructive-text">
           {failure}
         </p>
       )}
-      <div className="flex items-center gap-2">
-        {allow && (
-          <button
-            type="button"
-            disabled={disabled || allow.disabled}
-            className={`inline-flex h-8 items-center rounded-full bg-primary px-3.5 font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground ${focusRing}`}
-            onClick={() => void onChoose(allow)}
-          >
-            <span className="text-[13px]">{allow.label}</span>
-          </button>
-        )}
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          className={`mr-auto rounded-md px-1 font-medium text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline ${focusRing}`}
+          onClick={onMore}
+        >
+          <span className="text-xs">{t.moreOptions}</span>
+        </button>
         {deny && (
           <button
             type="button"
             disabled={disabled || deny.disabled}
-            className={`inline-flex h-8 items-center rounded-full border border-border bg-background px-3.5 font-medium transition-colors hover:bg-muted disabled:text-muted-foreground disabled:hover:bg-background ${focusRing}`}
+            className={`inline-flex h-7 items-center rounded-full border border-border bg-background px-3 font-medium transition-colors hover:bg-muted disabled:text-muted-foreground disabled:hover:bg-background ${focusRing}`}
             onClick={() => void onChoose(deny)}
           >
-            <span className="text-[13px]">{deny.label}</span>
+            <span className="text-xs">{deny.label}</span>
           </button>
         )}
-        <button
-          type="button"
-          className={`ml-auto rounded-md px-1 font-medium text-primary-text underline-offset-4 hover:underline ${focusRing}`}
-          onClick={onMore}
-        >
-          <span className="text-[13px]">{t.moreOptions}</span>
-        </button>
+        {allow && (
+          <button
+            type="button"
+            disabled={disabled || allow.disabled}
+            className={`inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground ${focusRing}`}
+            onClick={() => void onChoose(allow)}
+          >
+            <span className="text-xs">{allow.label}</span>
+          </button>
+        )}
       </div>
     </div>
   );

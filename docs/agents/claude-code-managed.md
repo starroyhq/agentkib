@@ -44,7 +44,8 @@
 
 - **环境变量只有 AgentKib 进程自己的那一份。** 托管 CLI 继承 AgentKib 启动时的环境，只覆盖上文那一个变量。从程序坞、访达、`open -a` 或桌面启动器打开的 AgentKib 不经过登录 shell，`~/.zshrc` 等文件里 `export` 的 `ANTHROPIC_API_KEY` 传不过来；只有在终端里直接运行 AgentKib 的可执行文件时才会继承。AgentKib 不会为此读取或执行登录 shell。可靠的做法是在终端运行 `claude` 用 `/login` 登录（凭据由 CLI 存进钥匙串），或把 key 写进 `~/.claude/settings.json` 的 `env`，或配置 `apiKeyHelper`。设置里的 `apiKeyHelper` 在设置预览中只显示“已配置”。
 - **重试可见。** 请求失败时 CLI 自己按退避重试，并为每次重试发出 `system/api_retry`；AgentKib 把最新一次放进实时状态的 `apiRetry`（次数、上限、HTTP 状态、错误类别），桌面与 Web 的输入区显示“正在重试（第 3/10 次，HTTP 401）”，401 时附认证提示，可以随时停止本轮。2.1.311 对被拒的 key 会重试 10 次、约 3 分钟才结束本轮。
-- **认证失败可恢复。** 未登录时 CLI 立即以“Not logged in · Please run /login”结束本轮，key 被拒时最后是“Invalid API key · Fix external API key”；这两条都作为 Agent 消息留在会话里。AgentKib 把本轮记为失败、会话保持可发送，输入区说明可行的修复方式，技术详情保留 CLI 原文和 `system/init` 报告的 `apiKeySource`（claude.ai 登录时为 `none`）。后台巡检随即回收这个进程，下次发送用新进程重新读取登录和设置，不需要新建会话。
+- **认证失败可恢复。** CLI 会结束当前轮次，宿主可从原生结果区分未登录和 API key 被拒。启用宿主登录保持后，同一 Claude 登录配置的待发项停在宿主。支持排队发送的客户端可把新消息加到队尾，登录保持继续生效。旧客户端直接发送时会收到登录失效的拒绝。确认开轮未执行的项用新的派发号回原位，中途已有进展的项在恢复时先续跑。官方状态能核实同一账号时自动恢复，无法核实或换号时仍需确认。自带 API key 的配置沿用失败结清，下次启动新进程读取设置。
+- **桌面「去登录」** 打开系统终端执行 Claude Code 的官方登录。显式配置继续使用托管会话的配置目录，原生默认登录继续用默认模式，保留已有钥匙串登录域。
 - 真实 API key 和第三方供应商没有在本期验收；上面的帧形态来自 2.1.311 对本地 API 桩的离线核对，见 `qa/claude-code-followups-2026-10-27.md`。
 
 ## 额度采集与凭据
@@ -104,7 +105,7 @@
 
 停止之后，会话进入“结果未确认”。已派发的插话缺少启动帧或完整的结果 UUID 时，确认旧进程树已退出后可在会话页点“核对”。Linux 由独立监督进程回收已脱离进程组的后代，内核确认没有子进程后才记录退出证明。Windows 由 Job Object 确认受监督进程全部退出。Windows 核对时还按进程实例和原生会话检查外部写入者，只结算退出证明覆盖的插话回执。原插话的结果保留未知，其他回执和队列状态各凭自己的证据处理。支持发送的会话在安全检查通过后可发新消息。证据暂缺时可用“刷新状态”。原因会写入会话状态，在后端重启后保留。
 
-认证失败是例外：它不停止会话。主线程 `assistant` 帧带 `error: "authentication_failed"`，或错误 `result` 的 `api_error_status` 为 401 时，本轮按已知失败结束，会话保持空闲、可以发送，原因码 `claude-auth-failed` 后附 CLI 原文、HTTP 状态和 `apiKeySource`（见下文“登录与 API key”）。其他带 `is_error` 的 `result` 仍按上面的规则进入“结果待核对”。
+主线程 `assistant` 帧带 `error: "authentication_failed"`，或错误 `result` 的 `api_error_status` 为 401，且收到完整终态时，会结束该轮并保留会话。技术详情随 `claude-auth-failed` 提供。宿主登录保持只在原生帧证明尚未执行时重新派发，缺少终态的工作继续核对原回执。其他带 `is_error` 的 `result` 仍按上面的规则进入“结果待核对”。
 
 托管会话对帧的处理验证到 `2.1.299`；更新版本只作说明，不作门控，失败原因会注明 CLI 版本。2026-10-14 用真实 CLI 2.1.299 和 Haiku 5.5 做了真机验收（启动、一轮后空闲 20 秒、Bash 审批、前台子代理、MCP 工具审批、释放后用同一 UUID 续接），结果见 `qa/claude-live-acceptance-2026-10-14.md`。已确认：设置该变量后子代理前台运行；子代理帧的 `parent_tool_use_id` 形态；`can_use_tool` 的真实字段（`tool_name`、`display_name`、`input`、`description`、`permission_suggestions`、`blocked_path`、`tool_use_id`，子代理另有 `agent_id`，MCP 工具另有 `mcp_server: {name, source}` 与 `server_policy_ask_only`）；`echo` 等只读命令由 CLI 自己放行，不会发出 `can_use_tool`，要写文件的命令才会；一轮结束后空闲 20 秒内没有任何帧，也没有 `background_tasks_changed`；真实运行里出现过 `command_lifecycle`、`rate_limit_event`、`hook_started`/`hook_response` 等帧，均未影响会话。仍待确认：CLI 对 `error` 类型控制响应的反应、`requires_user_interaction` 的工具被拒绝之后的表现，以及 `ambient` 类后台任务是否会在更长的会话里出现（本次只跑了短会话）。后台任务完成后的自发轮次已在 2026-11-13 核对，见下文“后台任务”。
 

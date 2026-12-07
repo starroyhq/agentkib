@@ -174,15 +174,16 @@ export function MenuBarTodoItem({
                 const checked = currentOptionId === option.id;
                 const recommendation = todo.recommended?.optionId === option.id && todo.recommended;
                 return (
-                  <button
+                  <Button
                     key={option.id}
-                    type="button"
+                    variant="bare"
+                    size="content"
                     aria-pressed={checked}
                     disabled={disabled}
                     className={cn(
-                      "flex w-full items-start gap-2 px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50",
+                      "flex w-full items-start justify-start gap-2 px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50",
                       checked
-                        ? "bg-primary/[0.08] dark:bg-primary/[0.16]"
+                        ? "bg-primary/[0.08] hover:bg-primary/[0.08] dark:bg-primary/[0.16] dark:hover:bg-primary/[0.16]"
                         : "enabled:hover:bg-[var(--mb-tile-hover)]",
                     )}
                     onClick={() => setDraft({ optionId: option.id })}
@@ -213,7 +214,7 @@ export function MenuBarTodoItem({
                         </span>
                       )}
                     </span>
-                  </button>
+                  </Button>
                 );
               })}
             </div>
@@ -223,8 +224,9 @@ export function MenuBarTodoItem({
           )}
           <div className="flex items-center gap-1.5">
             {showSource && (
-              <button
-                type="button"
+              <Button
+                variant="bare"
+                size="content"
                 className={cn(
                   "mr-auto rounded-md px-1 font-medium text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline",
                   focusRing,
@@ -232,7 +234,7 @@ export function MenuBarTodoItem({
                 onClick={() => model.onOpenSource(todo)}
               >
                 <span className="text-xs">{copy.viewSource}</span>
-              </button>
+              </Button>
             )}
             <div className={cn("flex items-center gap-1.5", !showSource && "ml-auto")}>
               {status && (
@@ -244,11 +246,12 @@ export function MenuBarTodoItem({
                 </span>
               )}
               {open && !unknown && (
-                <button
-                  type="button"
+                <Button
+                  variant="bare"
+                  size="content"
                   disabled={disabled || !canChoose}
                   className={cn(
-                    "inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground",
+                    "inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-opacity hover:bg-primary hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground",
                     focusRing,
                   )}
                   onClick={() => {
@@ -257,7 +260,7 @@ export function MenuBarTodoItem({
                   }}
                 >
                   <span className="text-xs">{copy.submit}</span>
-                </button>
+                </Button>
               )}
             </div>
           </div>

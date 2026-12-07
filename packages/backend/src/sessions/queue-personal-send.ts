@@ -31,11 +31,12 @@ export type PersonalSendAdmission = {
 };
 
 export type PersonalSendQueuePolicy = {
-  resumes?: (state: ClaudeHostState) => boolean;
+  preservePause?: true;
+  allowsWhilePaused?: (state: ClaudeHostState) => boolean;
   blocks?: (state: ClaudeHostState) => boolean;
-  hasEarlierWork?: (unpaused: ClaudeHostState, sessionId: string) => boolean;
+  requiresQueue?: (unpaused: ClaudeHostState, sessionId: string) => boolean;
   storageLimitReason?: string;
-  afterQueue?: (state: ClaudeHostState, resumed: boolean) => void;
+  afterQueue?: (state: ClaudeHostState, wasPaused: boolean) => void;
 };
 
 /** Binding already validated by the sending provider, before admitting its native operation. */
@@ -116,12 +117,12 @@ export function enqueuePersonalSend(
   const previous = replayControlReceiptInTransaction(database, requestId, fingerprint, false);
   if (previous) return { ack: previous, appended: false };
 
-  const resumes = state.paused && policy.resumes?.(state) === true;
-  const resumed = { ...state, paused: false };
+  const wasPaused = state.paused && policy.allowsWhilePaused?.(state) === true;
+  const unpaused = { ...state, paused: false };
   if (
-    (state.paused && !resumes) ||
+    (state.paused && !wasPaused) ||
     policy.blocks?.(state) ||
-    claudeScheduleBlocksWork(resumed, "queue")
+    (!policy.preservePause && claudeScheduleBlocksWork(unpaused, "queue"))
   )
     return;
 
@@ -132,7 +133,7 @@ export function enqueuePersonalSend(
       !item.requiresUpgradeResume,
   );
   const held = pausedClaudeWorkerItems(database, sessionId, waiting);
-  if (!policy.hasEarlierWork?.(resumed, sessionId) && !waiting.some(({ id }) => !held.has(id)))
+  if (!policy.requiresQueue?.(unpaused, sessionId) && !waiting.some(({ id }) => !held.has(id)))
     return;
   if (state.work.some(({ id }) => id === requestId))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
@@ -144,7 +145,7 @@ export function enqueuePersonalSend(
     { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
     policy.storageLimitReason,
   );
-  policy.afterQueue?.(state, resumes);
+  policy.afterQueue?.(state, wasPaused);
   state.revision++;
 
   const ack = {

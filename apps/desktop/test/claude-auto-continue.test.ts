@@ -815,6 +815,88 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual([]);
     });
 
+    it.each([true, false])(
+      "does not add a quota continue ahead of stopped personal work: %s",
+      async (personalQueued) => {
+        const { f, id, store, holdLogin, resumeLogin, prepare } = takeoverFixture();
+        const older = "Older queue item";
+        const personal = "Personal input during login hold";
+        await f.control(id, "queue-add", { text: older });
+        store.stopUserSchedule(id);
+        const deadline = Date.now() + 60_000;
+        store.update(id, (state) => {
+          state.paused = true;
+          state.reason = "usage-limit";
+          state.usageLimit = {
+            agent: "claude-code",
+            resetsAt: deadline,
+            continueAt: deadline,
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic quota hold",
+            manual: null,
+            autoContinues: 0,
+            deviceId: "agentkib-local-owner",
+            bootId: f.owner.bootId,
+          };
+        });
+        holdLogin();
+        if (personalQueued)
+          await expect(
+            f.control(id, "send", { text: personal, allowQueue: true }),
+          ).resolves.toMatchObject({
+            status: "queued",
+          });
+        expect(store.read(id).usageLimit?.continueAt).toBe(deadline);
+        expect(f.frames()).toEqual([]);
+        await resumeLogin();
+        store.update(id, (state) => {
+          state.usageLimit!.resetsAt = Date.now() - 1;
+          state.usageLimit!.continueAt = state.usageLimit!.resetsAt;
+        });
+        await expect(
+          f.owner.request({ operation: "schedule-continue", sessionId: id }),
+        ).resolves.toEqual({
+          accepted: true,
+          outcome: "continued",
+        });
+        const after = store.read(id);
+        expect(after).toMatchObject({
+          paused: true,
+          reason: "cancelled",
+          userScheduleStopped: true,
+          usageLimit: { continueAt: null },
+        });
+        expect(after.work.map(({ kind }) => kind)).toEqual(
+          personalQueued ? ["queue", "queue"] : ["queue", "continue"],
+        );
+        expect(f.frames()).toEqual([]);
+        if (!personalQueued) return;
+
+        await f.control(id, "queue-resume");
+        for (const input of [older, personal]) {
+          const permit = await prepare();
+          const finished = f.nextState(
+            id,
+            (state) => state.turnId === permit.requestId && state.lastOutcome === "succeeded",
+          );
+          await expect(
+            f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+          ).resolves.toMatchObject({
+            accepted: true,
+          });
+          await finished;
+          expect(
+            f
+              .frames()
+              .filter(({ type }) => type === "user")
+              .at(-1)?.message.content,
+          ).toBe(input);
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
+      },
+    );
+
     it("releases a Lead turn-limit hold during login hold and sends the personal input first after recovery", async () => {
       const { f, id, store, holdLogin, resumeLogin, prepare, pauseLeadWithReport, reportQueued } =
         takeoverFixture();

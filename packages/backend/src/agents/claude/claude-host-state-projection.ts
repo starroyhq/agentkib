@@ -9,6 +9,7 @@ import {
   claudeModelOption,
   isClaudePermissionMode,
 } from "@agentkib/runtime-protocol";
+import type { ConversationEventPage } from "../../session-events";
 import { stableJson } from "../../sessions/control-admission";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
 import type { ClaudeRecord } from "./claude-managed-record";
@@ -122,6 +123,7 @@ export function projectClaudeManagedLiveSource(
 export function projectClaudeQueue(
   state: ClaudeHostState,
   released = false,
+  publishedInputId?: string,
 ): Record<string, unknown> {
   const unconfirmedItemIds = state.work
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
@@ -152,13 +154,58 @@ export function projectClaudeQueue(
         requestId: item.requestId,
         deviceId: item.deviceId,
         input: typeof item.input === "string" ? [{ type: "text", text: item.input }] : item.input,
-        status: item.status,
+        // The ledger has to fence edits before writing to stdin. Readers can hide the
+        // queue row only after the corresponding user row has been published.
+        status:
+          item.status === "dispatched" && item.requestId !== publishedInputId
+            ? "claimed"
+            : item.status,
         createdAt: item.createdAt,
         requiresAttachments: item.requiresAttachments,
         actions: { steer: { available: canSteerClaudeQueueItem(item) } },
         queueSteerDeviceId: item.deviceId,
       })),
     nextCursor: null,
+  };
+}
+
+export function projectClaudeManagedHistory(
+  runner: ClaudeManagedRunnerProcess | undefined,
+  history: ConversationEventPage | null,
+  count: number,
+  streamSnapshot: boolean,
+): Record<string, unknown> | ConversationEventPage {
+  const firstTurn = runner?.firstTurnItems() ?? [];
+  const native = history?.events ?? [];
+  let events: Array<Record<string, unknown> | (typeof native)[number]> = native;
+  let pendingFirstTurn = false;
+  if (firstTurn.length && (!history || history.next_cursor === null)) {
+    const ids = new Set(native.map((item) => item.id));
+    const pending = firstTurn.filter((item) => !ids.has(String(item.id)));
+    if (pending.length) {
+      pendingFirstTurn = true;
+      // The verified file may already have the prompt and still be waiting for its reply.
+      events = [
+        ...pending.filter((item) => item.kind === "user-message"),
+        ...native,
+        ...pending.filter((item) => item.kind === "agent-message"),
+      ].slice(-count);
+    } else runner?.forgetFirstTurnItems();
+  }
+  // A reader joining after the upsert can show the same user row while the transcript
+  // catches up. Keep the native cursor and let a verified row with that UUID win.
+  const input = streamSnapshot ? runner?.publishedUserInput : undefined;
+  if (input && !events.some((item) => item.id === input.id)) {
+    const turnStart = events.findIndex((item) => item.turn_id === input.id);
+    const index = turnStart < 0 ? events.length : turnStart;
+    events = [...events.slice(0, index), input, ...events.slice(index)];
+  }
+  if (history && !pendingFirstTurn) return { ...history, events };
+  // A first turn assembled from live items does not establish a native page boundary.
+  return {
+    events,
+    warnings: history?.warnings ?? [],
+    ...(history?.block_source_scope && { block_source_scope: history.block_source_scope }),
   };
 }
 

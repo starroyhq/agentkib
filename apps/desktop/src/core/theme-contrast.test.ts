@@ -303,6 +303,63 @@ describe.each([...desktopPalettes, ...webPalettes])("$name", ({ name, palette })
   });
 });
 
+describe("circular disabled icon buttons", () => {
+  const [regularCss, enhancedCss = ""] = disabledActionCss.split(
+    "@media (prefers-contrast: more) {",
+  );
+  const darkSelector = ".dark [data-session-disabled-icon]";
+
+  it("uses a solid muted fill and faded icon without opacity or dashed marks", () => {
+    const light = rule(regularCss, "[data-session-disabled-icon]");
+    const dark = rule(regularCss, darkSelector);
+    const enhancedLight = rule(enhancedCss, "[data-session-disabled-icon]");
+    const enhancedDark = rule(enhancedCss, darkSelector);
+
+    expect(light["background-color"]).toBe("var(--muted)");
+    expect(light.opacity).toBe("1");
+    expect(light.color).toBe("#9ca3af");
+    expect(dark.color).toBe("#64748b");
+    expect(enhancedLight.color).toBe("#64748b");
+    expect(enhancedDark.color).toBe("#7c8a9e");
+    expect(enhancedLight.outline).toMatch(/^1px solid /);
+    expect(disabledActionCss).not.toMatch(/\[data-session-disabled-icon\][^{]*::before/);
+    for (const values of [light, dark, enhancedLight, enhancedDark]) {
+      expect(Object.values(values).join(" ")).not.toContain("dashed");
+    }
+  });
+
+  it.each(webPalettes)(
+    "$name stays within the disabled icon contrast bands",
+    ({ name, palette }) => {
+      const isDark = name.endsWith("/dark");
+      const fill = color(
+        rule(regularCss, "[data-session-disabled-icon]")["background-color"],
+        palette,
+      );
+      const normalIcon = color(
+        rule(regularCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+      const highContrastIcon = color(
+        rule(enhancedCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+
+      expect(fill[3]).toBe(1);
+      expect(normalIcon[3]).toBe(1);
+      expect(highContrastIcon[3]).toBe(1);
+
+      const normalRatio = contrast(normalIcon, fill);
+      expect(normalRatio).toBeGreaterThanOrEqual(2.2);
+      expect(normalRatio).toBeLessThanOrEqual(3.5);
+
+      const highContrastRatio = contrast(highContrastIcon, fill);
+      expect(highContrastRatio).toBeGreaterThanOrEqual(4.2);
+      expect(highContrastRatio).toBeLessThanOrEqual(4.8);
+    },
+  );
+});
+
 describe.each(desktopPalettes)("$name achievement cards", ({ palette }) => {
   const get = (token: string) => color(palette[token], palette);
   // The wall uses bg-muted/20 over its card; unlocked cards replace bg-card
@@ -456,4 +513,76 @@ describe.each([
       ).toBeGreaterThanOrEqual(4.5);
     }
   });
+});
+
+const materialAccessibilityCss = readFileSync(
+  new URL("../../../../packages/ui/src/material-accessibility.css", import.meta.url),
+  "utf8",
+);
+const contrastMediaCss = materialAccessibilityCss.split(
+  "@media (prefers-contrast: more), (forced-colors: active) {",
+)[1];
+const contrastColors = blocks(contrastMediaCss).find(
+  ({ values }) => values["--border"] && values["--muted-foreground"],
+)!;
+
+// Theme rules use a single :root compound with optional attributes and an html type.
+function rootSpecificity(selector: string) {
+  const rootAndAttributes = selector.match(/:root|\[[^\]]+\]/g)?.length ?? 0;
+  return 10 * rootAndAttributes + Number(selector.startsWith("html"));
+}
+
+it.each(desktopPalettes)(
+  "$name strengthens edges and secondary text in high contrast",
+  ({ name, palette }) => {
+    const [, accent, mode] = name.split("/");
+    const overridden = [
+      "--border",
+      "--border-subtle",
+      "--input",
+      "--sidebar-border",
+      "--muted-foreground",
+    ];
+    const competingSelectors = desktopBlocks
+      .filter(({ values }) => overridden.some((token) => values[token]))
+      .flatMap(({ selector }) => selector.replace(/\/\*[\s\S]*?\*\//g, "").split(","))
+      .map((selector) => selector.trim())
+      .filter((selector) => {
+        if (selector === ":root") return true;
+        const match = /^:root\[data-theme="([^"]+)"\](?:\[data-accent-theme="([^"]+)"\])?$/.exec(
+          selector,
+        );
+        return match?.[1] === mode && (!match[2] || match[2] === accent);
+      });
+    expect(competingSelectors).toContain(`:root[data-theme="${mode}"]`);
+    if (accent !== "vtron") {
+      expect(competingSelectors).toContain(
+        `:root[data-theme="${mode}"][data-accent-theme="${accent}"]`,
+      );
+    }
+    const selector = contrastColors.selector.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+    expect(selector).toContain(':not([data-surface="menubar"])');
+    for (const competitor of competingSelectors) {
+      expect(rootSpecificity(selector), competitor).toBeGreaterThan(rootSpecificity(competitor));
+    }
+
+    const highContrast = { ...palette, ...contrastColors.values };
+    const get = (token: string) => color(highContrast[token], highContrast);
+    const background = get("--background");
+    for (const token of overridden.slice(0, -1)) {
+      expect(contrast(get(token), background), token).toBeGreaterThanOrEqual(3);
+    }
+    expect(get("--muted-foreground")).toEqual(get("--foreground"));
+    expect(contrast(get("--muted-foreground"), background)).toBeGreaterThanOrEqual(7);
+  },
+);
+
+it("draws composer and index separators with borders in forced colors", () => {
+  const sharedMedia = materialAccessibilityCss.split("@media")[1];
+  expect(sharedMedia).toContain("(forced-colors: active)");
+  expect(rule(sharedMedia, "& .reader-composer")["border-top"]).toBe("1px solid var(--border)");
+  const rail = rule(sharedMedia, "& .session-index-list");
+  expect(rail["border-block"]).toBe("solid var(--border)");
+  expect(rail["border-block-width"]).toContain("var(--session-index-top, 0px)");
+  expect(rail["border-block-width"]).toContain("var(--session-index-bottom, 0px)");
 });

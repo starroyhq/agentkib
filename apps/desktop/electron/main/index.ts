@@ -95,6 +95,7 @@ import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
 import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
+import { installDesktopPermissions } from "./desktop-permissions";
 import { DesktopLivePreview } from "./desktop-live-preview";
 import {
   desktopArtifactScheme,
@@ -331,6 +332,7 @@ async function startStoreRuntime(): Promise<void> {
 
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
+  installDesktopPermissions(app, () => mainWindow?.webContents, devServerUrl);
   const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
   await registerRendererProtocol(desktopLivePreview);
   registerDesktopArtifactProtocol(protocol, () => webAccess?.desktopArtifactOrigin());

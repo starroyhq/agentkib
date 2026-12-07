@@ -45,6 +45,8 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { readPendingManagedCommands } from "../../../packages/backend/src/managed-ledger";
+import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
 import {
   DshHostQueue,
   routeDshHostQueue,
@@ -3244,6 +3246,70 @@ describe("DeepSeek Harness bridge", () => {
       controlOutcome: "not-dispatched",
       reason: "interaction-answered-elsewhere",
     });
+  });
+
+  it("keeps a delegated answer undispatched when the lead loses authorization before poll delivery", async () => {
+    const f = await fixture();
+    const provider = new DshSessionProvider(f.bridge);
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const pending = f.dsh.ctx.waterfall(
+      { scoped: agent },
+      "user-questions/request",
+      {
+        agent,
+        questions: [{ id: "q1", question: "Which?", options: [{ label: "A" }, { label: "B" }] }],
+      },
+      () => Promise.reject(new Error("no answerer")),
+    );
+    const sessionId = "ak-session-a";
+    const live = await until(() => {
+      const current = f.bridge.live(sessionId, true);
+      return (current.questions as unknown[]).length > 0 && current;
+    });
+    const [question] = live.questions as Record<string, unknown>[];
+    const request = {
+      operation: "answer",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "device-1",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      turnId: question?.turnId,
+      questionId: question?.requestId,
+      answers: { q1: ["B"] },
+    };
+    let authorized = true;
+    const check = vi.fn(() => {
+      expect(readPendingManagedCommands(f.bridge.options.dataDir, sessionId)).toMatchObject([
+        { requestId: request.requestId, phase: "prepared" },
+      ]);
+      if (!authorized) throw new Error("delegation-paused");
+    });
+    const dispatch = provider.orchestrationRequest(request, true, check);
+    expect(check).not.toHaveBeenCalled();
+    authorized = false;
+    const refusal = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "delegation-paused",
+    };
+    await expect(dispatch).resolves.toMatchObject(refusal);
+    expect(check).toHaveBeenCalledOnce();
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        deviceId: request.deviceId,
+        requestId: request.requestId,
+      }),
+    ).toMatchObject({ status: "not-dispatched", ack: refusal });
+    await expect(provider.orchestrationRequest(request, true, check)).resolves.toMatchObject(
+      refusal,
+    );
+    expect(check).toHaveBeenCalledOnce();
+    const native = f.dsh.nativeAnswers[0]!;
+    expect(native.request.signal.aborted).toBe(false);
+    native.resolve({ answers: [{ id: "q1", selected: ["A"] }] });
+    await expect(pending).resolves.toMatchObject({ answers: [{ id: "q1", selected: ["A"] }] });
   });
 
   it.each(["approval", "question"] as const)(

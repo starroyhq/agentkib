@@ -629,7 +629,10 @@ describe("a session row's menu on the desktop", () => {
     expect(within(dialog).queryByText("Untitled session")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Codex")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("DeepSeek Harness")).not.toBeInTheDocument();
-    expect(within(dialog).getByText("10 Worker slots remaining")).toBeVisible();
+    expect(within(dialog).queryByText(/Worker slots? remaining/)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
     expect(dialog.querySelector("[data-lead-tools-ready]")).toBeNull();
     expect(otherLead).toBeDisabled();
     expect(existingWorker).toBeDisabled();
@@ -642,7 +645,10 @@ describe("a session row's menu on the desktop", () => {
     act(() => eligible.focus());
     await user.keyboard(" ");
     expect(eligible).toHaveAttribute("aria-pressed", "true");
-    expect(within(dialog).getByText("9 Worker slots remaining")).toBeVisible();
+    expect(within(dialog).queryByText(/Worker slots? remaining/)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Assign" }));
     expect(claudeRequest.mock.calls).toEqual([
       [
@@ -1463,7 +1469,8 @@ describe("a session row's menu on the desktop", () => {
       );
 
       const dialog = await screen.findByRole("dialog");
-      await within(dialog).findByText("4 Worker slots remaining");
+      await within(dialog).findByText("There are no other sessions in this project.");
+      expect(within(dialog).queryByText(/Worker slots? remaining/)).not.toBeInTheDocument();
       const labels = dialog.querySelectorAll("[data-lead-tools-ready]");
       if (toolsReady === false) {
         expect([...labels].map((label) => label.textContent)).toEqual(["Tools not ready"]);
@@ -1473,4 +1480,334 @@ describe("a session row's menu on the desktop", () => {
       expect(within(dialog).queryByText("Tools unconfirmed")).not.toBeInTheDocument();
     },
   );
+
+  it("shows the performance notice only when assigned plus selected exceeds 10 and never blocks submit", async () => {
+    const user = userEvent.setup();
+    const lead = {
+      ...summary("claude-code"),
+      id: "lead",
+      title: "Release lead",
+      orchestration: { role: "lead" as const, workers: 10, paused: false },
+    };
+    const assignedWorkers = Array.from({ length: 10 }, (_, index) => ({
+      ...summary("codex"),
+      id: `assigned-${index + 1}`,
+      title: `Assigned ${index + 1}`,
+      orchestration: { role: "worker" as const, leadId: "lead", name: `w${index + 1}` },
+    }));
+    const eleventh = { ...summary("codex"), id: "candidate-11", title: "Candidate 11" };
+    const twelfth = { ...summary("codex"), id: "candidate-12", title: "Candidate 12" };
+    claudeRequest
+      .mockResolvedValueOnce({
+        capable: true,
+        remaining: 10,
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: true },
+          toolsReady: true,
+        },
+        candidates: [
+          ...assignedWorkers.map((row) => ({
+            sessionId: row.id,
+            reason: "session-is-a-worker",
+            assigned: true,
+          })),
+          { sessionId: eleventh.id, reason: null },
+          { sessionId: twelfth.id, reason: null },
+        ],
+      })
+      .mockResolvedValueOnce({ lead: { sessionId: "lead" } });
+
+    const onClose = vi.fn();
+    const onChanged = vi.fn();
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, ...assignedWorkers, eleventh, twelfth]}
+          onClose={onClose}
+          onChanged={onChanged}
+        />
+      </AppDialogProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    const eleventhButton = await within(dialog).findByRole("button", { name: "Candidate 11" });
+    await waitFor(() => expect(eleventhButton).toBeEnabled());
+
+    // 10 assigned + 0 selected = 10 -> notice hidden, old remaining count absent.
+    expect(within(dialog).queryByText(/Worker slots? remaining/)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
+
+    // 10 assigned + 1 selected = 11 -> notice visible, no confirm dialog, submit enabled.
+    await user.click(eleventhButton);
+    const notice = within(dialog).getByRole("status");
+    expect(notice).toHaveTextContent("More than 10 Workers may affect computer performance");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    const submit = within(dialog).getByRole("button", { name: "Assign" });
+    expect(submit).toBeEnabled();
+
+    // Uncheck -> back to 10 -> notice hides again.
+    await user.click(eleventhButton);
+    expect(
+      within(dialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
+
+    // Re-check and submit directly without any extra confirmation dialog.
+    await user.click(eleventhButton);
+    await user.click(submit);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(claudeRequest).toHaveBeenCalledWith({
+      operation: "lead-assign-workers",
+      sessionId: "lead",
+      workers: ["candidate-11"],
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(onChanged).toHaveBeenCalledOnce();
+  });
+
+  it("counts Workers assigned outside this project and updates after in-dialog removal", async () => {
+    const user = userEvent.setup();
+    const lead = {
+      ...summary("claude-code"),
+      id: "lead",
+      title: "Cross-project lead",
+      orchestration: { role: "lead" as const, workers: 10, paused: false },
+    };
+    // 8 assigned in this project + 2 outside this project = 10 total.
+    const projectAssigned = Array.from({ length: 8 }, (_, index) => ({
+      ...summary("codex"),
+      id: `local-${index + 1}`,
+      title: `Local Worker ${index + 1}`,
+      orchestration: { role: "worker" as const, leadId: "lead", name: `l${index + 1}` },
+    }));
+    const candidate = { ...summary("codex"), id: "extra", title: "Extra Worker" };
+    claudeRequest
+      .mockResolvedValueOnce({
+        capable: true,
+        remaining: 10,
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: true },
+          toolsReady: true,
+        },
+        candidates: [
+          ...projectAssigned.map((row) => ({
+            sessionId: row.id,
+            reason: "session-is-a-worker",
+            assigned: true,
+          })),
+          { sessionId: candidate.id, reason: null },
+        ],
+      })
+      .mockResolvedValueOnce({ lead: { sessionId: "lead" } })
+      .mockResolvedValueOnce({
+        capable: true,
+        remaining: 10,
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: true },
+          toolsReady: true,
+        },
+        candidates: [
+          { sessionId: projectAssigned[0]!.id, reason: null },
+          ...projectAssigned.slice(1).map((row) => ({
+            sessionId: row.id,
+            reason: "session-is-a-worker",
+            assigned: true,
+          })),
+          { sessionId: candidate.id, reason: null },
+        ],
+      });
+
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, ...projectAssigned, candidate]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    const extraButton = await within(dialog).findByRole("button", { name: "Extra Worker" });
+    await waitFor(() => expect(extraButton).toBeEnabled());
+
+    // 10 total + 1 selected = 11 -> notice visible.
+    await user.click(extraButton);
+    expect(
+      within(dialog).getByText("More than 10 Workers may affect computer performance"),
+    ).toBeVisible();
+
+    // Remove one local Worker (total drops to 9 before the catalog prop refreshes).
+    await user.click(within(dialog).getByRole("button", { name: "Local Worker 1" }));
+    const confirm = await screen.findByRole("alertdialog");
+    await user.click(within(confirm).getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: "Local Worker 1" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      ),
+    );
+
+    // 9 total + 1 selected = 10 -> notice stays hidden.
+    await user.click(within(dialog).getByRole("button", { name: "Extra Worker" }));
+    expect(
+      within(dialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides the notice at 0 assigned plus 10 selected, shows it when already over 10, and keeps Worker limit reached at remaining=0", async () => {
+    const user = userEvent.setup();
+    const freshLead = { ...summary("claude-code"), id: "fresh-lead", title: "Fresh lead" };
+    const elevenCandidates = Array.from({ length: 11 }, (_, index) => ({
+      ...summary("codex"),
+      id: `c-${index + 1}`,
+      title: `Fresh Worker ${index + 1}`,
+    }));
+    claudeRequest.mockResolvedValueOnce({
+      capable: true,
+      remaining: 10,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      candidates: elevenCandidates.map((row) => ({ sessionId: row.id, reason: null })),
+    });
+
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={freshLead}
+          sessions={[freshLead, ...elevenCandidates]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const freshDialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(freshDialog).getByRole("button", { name: "Fresh Worker 1" })).toBeEnabled(),
+    );
+    for (let index = 1; index <= 10; index += 1) {
+      await user.click(within(freshDialog).getByRole("button", { name: `Fresh Worker ${index}` }));
+    }
+    // 0 + 10 = 10 -> hidden, 11th disabled by batch cap without extra notice.
+    expect(
+      within(freshDialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
+    expect(within(freshDialog).queryByText("Limit reached")).not.toBeInTheDocument();
+    expect(within(freshDialog).getByRole("button", { name: "Fresh Worker 11" })).toBeDisabled();
+    cleanup();
+
+    // Already 11 assigned with remaining > 0 -> notice visible immediately.
+    const bigLead = {
+      ...summary("claude-code"),
+      id: "big-lead",
+      title: "Big lead",
+      orchestration: { role: "lead" as const, workers: 11, paused: false },
+    };
+    const nextWorker = { ...summary("codex"), id: "next-w", title: "Next Worker" };
+    claudeRequest.mockResolvedValueOnce({
+      capable: true,
+      remaining: 10,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      candidates: [{ sessionId: nextWorker.id, reason: null }],
+    });
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={bigLead}
+          sessions={[bigLead, nextWorker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const bigDialog = await screen.findByRole("dialog");
+    expect(
+      await within(bigDialog).findByText("More than 10 Workers may affect computer performance"),
+    ).toBeVisible();
+    cleanup();
+
+    // Hard cap reached (remaining === 0) -> keep "Worker limit reached", not the >10 notice.
+    const fullLead = {
+      ...summary("claude-code"),
+      id: "full-lead",
+      title: "Full lead",
+      orchestration: { role: "lead" as const, workers: 32, paused: false },
+    };
+    claudeRequest.mockResolvedValueOnce({
+      capable: true,
+      remaining: 0,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      candidates: [{ sessionId: nextWorker.id, reason: null }],
+    });
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={fullLead}
+          sessions={[fullLead, nextWorker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const fullDialog = await screen.findByRole("dialog");
+    expect(await within(fullDialog).findByText("Limit reached")).toBeVisible();
+    expect(
+      within(fullDialog).queryByText("More than 10 Workers may affect computer performance"),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["zh-CN", "超过 10 个 Worker 可能影响电脑性能"],
+    ["zh-Hant", "超過 10 個 Worker 可能影響電腦效能"],
+    ["ja-JP", "ワーカーが 10 件を超えるとコンピューターの性能に影響する場合があります"],
+    ["en-US", "More than 10 Workers may affect computer performance"],
+  ] as const)("shows exact U290 over-10 performance notice in %s", async (locale, expected) => {
+    await initializeI18n(locale);
+    try {
+      const lead = {
+        ...summary("claude-code"),
+        id: `lead-${locale}`,
+        title: "Lead",
+        orchestration: { role: "lead" as const, workers: 11, paused: false },
+      };
+      const candidate = { ...summary("codex"), id: `w-${locale}`, title: "Worker" };
+      claudeRequest.mockResolvedValueOnce({
+        capable: true,
+        remaining: 10,
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: true },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: candidate.id, reason: null }],
+      });
+      render(
+        <AppDialogProvider>
+          <SessionWorkerAssignmentDialog
+            session={lead}
+            sessions={[lead, candidate]}
+            onClose={() => {}}
+          />
+        </AppDialogProvider>,
+      );
+      const dialog = await screen.findByRole("dialog");
+      expect(await within(dialog).findByText(expected)).toBeVisible();
+    } finally {
+      cleanup();
+      await initializeI18n("en-US");
+    }
+  });
 });

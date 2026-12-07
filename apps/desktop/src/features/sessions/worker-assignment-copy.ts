@@ -7,7 +7,7 @@ type WorkerAssignmentCopy = {
   empty: string;
   firstAssignment: string;
   assigned: string;
-  remaining: (count: number) => string;
+  overTenNotice: string;
 };
 
 export const workerAssignmentCopy: Record<SupportedLocale, WorkerAssignmentCopy> = {
@@ -19,7 +19,7 @@ export const workerAssignmentCopy: Record<SupportedLocale, WorkerAssignmentCopy>
     firstAssignment:
       "首次指派会将此会话设为项目 Agent，授权范围为它和所选 Worker 所在的工作区。审批和提问默认由你处理。",
     assigned: "已指派",
-    remaining: (count) => `还可指派 ${count} 个 Worker`,
+    overTenNotice: "超过 10 个 Worker 可能影响电脑性能",
   },
   "zh-Hant": {
     menu: "指派 Worker",
@@ -29,7 +29,7 @@ export const workerAssignmentCopy: Record<SupportedLocale, WorkerAssignmentCopy>
     firstAssignment:
       "首次指派會將此對話設為專案 Agent，授權範圍為它和所選 Worker 所在的工作區。核准和提問預設由你處理。",
     assigned: "已指派",
-    remaining: (count) => `還可指派 ${count} 個 Worker`,
+    overTenNotice: "超過 10 個 Worker 可能影響電腦效能",
   },
   "ja-JP": {
     menu: "ワーカーを割り当てる",
@@ -39,7 +39,7 @@ export const workerAssignmentCopy: Record<SupportedLocale, WorkerAssignmentCopy>
     firstAssignment:
       "初回の割り当てで、このセッションがプロジェクト Agent になります。このセッションと選んだワーカーのワークスペースが許可されます。承認や質問は既定であなたが対応します。",
     assigned: "割り当て済み",
-    remaining: (count) => `あと ${count} 件割り当て可能`,
+    overTenNotice: "ワーカーが 10 件を超えるとコンピューターの性能に影響する場合があります",
   },
   "en-US": {
     menu: "Assign Workers",
@@ -49,6 +49,6 @@ export const workerAssignmentCopy: Record<SupportedLocale, WorkerAssignmentCopy>
     firstAssignment:
       "The first assignment makes this session a Project Agent in its own workspace and the selected Workers’ workspaces. You handle approvals and questions by default.",
     assigned: "Assigned",
-    remaining: (count) => `${count} Worker ${count === 1 ? "slot" : "slots"} remaining`,
+    overTenNotice: "More than 10 Workers may affect computer performance",
   },
 };

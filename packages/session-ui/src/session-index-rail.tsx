@@ -386,7 +386,10 @@ function VisibleIndex({
           data-session-index-preview=""
           className="pointer-events-auto absolute left-14 z-25 w-80 rounded-xl bg-popover px-3.5 py-3 text-left shadow-lg ring-1 ring-border/80 dark:bg-[color-mix(in_srgb,var(--popover)_93%,var(--foreground))]"
           style={{ top: popupTop }}
-          onMouseEnter={() => clearTimeout(timer.current)}
+          onMouseEnter={() => {
+            clearTimeout(timer.current);
+            setHovered(preview.id);
+          }}
           onMouseLeave={() => close(120)}
           onClick={() => goto(preview, reducedMotion)}
         >

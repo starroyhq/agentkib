@@ -274,6 +274,41 @@ describe("loaded session index", () => {
     expect(container.querySelectorAll("[data-distance]")).toHaveLength(0);
   });
 
+  it("keeps the hover on the previewed line while the pointer is on its preview", () => {
+    vi.useFakeTimers();
+    const { container } = detail(history);
+    const nav = screen.getByRole("navigation", { name: label });
+    const turn = within(nav).getByRole("button", { name: "Could you check this?" });
+    fireEvent.mouseEnter(turn);
+    act(() => vi.advanceTimersByTime(80));
+    fireEvent.mouseLeave(nav);
+    const card = container.querySelector("[data-session-index-preview]")!;
+    fireEvent.mouseEnter(card);
+    act(() => vi.advanceTimersByTime(500));
+    expect(container.querySelector("[data-session-index-preview]")).not.toBeNull();
+    expect(turn.querySelector(".session-index-line")).toHaveAttribute("data-distance", "0");
+    expect(container.querySelectorAll("[data-distance]").length).toBeGreaterThan(1);
+
+    fireEvent.mouseLeave(card);
+    expect(container.querySelectorAll("[data-distance]")).toHaveLength(0);
+    act(() => vi.advanceTimersByTime(120));
+    expect(container.querySelector("[data-session-index-preview]")).toBeNull();
+  });
+
+  it("closes a lingering preview on Escape at once", () => {
+    vi.useFakeTimers();
+    const { container } = detail(history);
+    const nav = screen.getByRole("navigation", { name: label });
+    const turn = within(nav).getByRole("button", { name: "Could you check this?" });
+    fireEvent.mouseEnter(turn);
+    act(() => vi.advanceTimersByTime(80));
+    fireEvent.mouseLeave(nav);
+    act(() => vi.advanceTimersByTime(60));
+    expect(container.querySelector("[data-session-index-preview]")).not.toBeNull();
+    fireEvent.keyDown(turn, { key: "Escape" });
+    expect(container.querySelector("[data-session-index-preview]")).toBeNull();
+  });
+
   it("jumps to a loaded turn without paging and loads earlier only from that button", () => {
     const { viewportRef } = detail(history);
     const rail = within(screen.getByRole("navigation", { name: label }));

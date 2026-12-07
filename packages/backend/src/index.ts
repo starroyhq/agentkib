@@ -3459,6 +3459,7 @@ export class TypeScriptBackend {
           async (request) => this.#requestWebSession(request),
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
+            leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>

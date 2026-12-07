@@ -1412,6 +1412,7 @@ export async function manage(
         REMOTE_ERROR_CODES.sessionBusy,
         REMOTE_ERROR_CODES.sessionCompacting,
         REMOTE_ERROR_CODES.sessionReleased,
+        REMOTE_ERROR_CODES.sessionRetiring,
         REMOTE_ERROR_CODES.staleClaudeRevision,
         REMOTE_ERROR_CODES.codexOwnerBusy,
         REMOTE_ERROR_CODES.codexCliVersionTooOld,

@@ -17,6 +17,7 @@ export type OutcomeReceipt = {
   workspaceId?: string;
   status?: string;
   executionMode?: string;
+  runtimeBootId?: unknown;
   completionObserved?: unknown;
   ack?: unknown;
 };

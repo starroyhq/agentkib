@@ -671,6 +671,124 @@ it("deletes with organize permission and takes the conversation's uploads with i
   ]);
   expect((await http("/attachments?sessionId=session")).data.attachments).toEqual([]);
 });
+
+it.each(["receipt request", "background observation"])(
+  "clears uploads on a delayed deletion confirmed through a %s",
+  async (confirmation) => {
+    await pair({ organize: true, attachments: true });
+    const deviceId = (await http("/access")).data.device.id as string;
+    const store = service.attachmentStore;
+    async function* bytes() {
+      yield Buffer.from("test");
+    }
+    const upload = (owner: string, sessionId: string) =>
+      store.upload(bytes(), { deviceId: owner, sessionId }, "fixture.txt", "text/plain", () => {});
+    const same = await upload(deviceId, "session");
+    const fromAnotherDevice = await upload("other-phone", "session");
+    const other = await upload(deviceId, "other-session");
+    const pinned = randomUUID();
+    const otherPinned = randomUUID();
+    await store.inputForAgent(deviceId, "session", [same.id], "", "codex", pinned);
+    await store.inputForAgent(deviceId, "other-session", [other.id], "", "codex", otherPinned);
+    const request = deletion("devin");
+    const { requestId, sessionId } = request;
+    const receipt = {
+      found: true,
+      requestId,
+      sessionId,
+      workspaceId: "workspace",
+      operation: "delete",
+      executionMode: "devin-print",
+      runtimeBootId: "runtime",
+      status: "accepted",
+      completionObserved: true,
+      ack: {
+        accepted: true,
+        completed: true,
+        deleted: true,
+        sessionId,
+        requestId,
+        runtimeBootId: "runtime",
+        controlOutcome: "accepted",
+      },
+    };
+    if (confirmation === "receipt request") {
+      const url = `/requests/${requestId}`;
+      for (const unconfirmed of [
+        { ...receipt, status: "unknown" },
+        { ...receipt, completionObserved: false },
+        { ...receipt, operation: "rename" },
+        { ...receipt, requestId: randomUUID() },
+        { ...receipt, workspaceId: undefined },
+        { ...receipt, ack: { ...receipt.ack, sessionId: "other-session" } },
+        { ...receipt, ack: { ...receipt.ack, runtimeBootId: "previous-runtime" } },
+        { ...receipt, ack: { ...receipt.ack, deleted: false } },
+      ]) {
+        receiptRequest.mockResolvedValueOnce(unconfirmed);
+        expect((await http(url)).status).toBe(200);
+        expect(await store.list(deviceId, sessionId)).toHaveLength(1);
+      }
+      receiptRequest.mockResolvedValueOnce({ ...receipt, workspaceId: "not-authorized" });
+      expect((await http(url)).status).toBe(403);
+      expect(await store.list(deviceId, sessionId)).toHaveLength(1);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        receiptRequest.mockResolvedValueOnce(receipt);
+        expect(await http(url)).toMatchObject({ status: 200, data: receipt });
+      }
+    } else {
+      agent = "devin";
+      executionMode = "devin-print";
+      runtime.mockImplementation(async (input) =>
+        (input as { operation: string }).operation === "delete"
+          ? {
+              ...receipt.ack,
+              accepted: false,
+              completed: false,
+              deleted: false,
+              controlOutcome: "unknown",
+            }
+          : runtimeHandler(input),
+      );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let stop = () => {};
+      const finished = new Promise<void>((resolve) => {
+        stop = service.onControlChanged((id) => {
+          if (id === sessionId && !service.receiptObservation.get(requestId)) resolve();
+        });
+      });
+      try {
+        expect((await http("/managed/action", request)).data).toMatchObject({
+          controlOutcome: "unknown",
+        });
+        expect(service.receiptObservation.get(requestId)).toBeDefined();
+        receiptRequest.mockResolvedValueOnce(receipt);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await finished;
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+      expect(
+        runtime.mock.calls.filter(
+          ([input]) => (input as { operation: string }).operation === "delete",
+        ),
+      ).toHaveLength(1);
+    }
+    expect(await store.list(deviceId, sessionId)).toEqual([]);
+    expect(await store.list("other-phone", sessionId)).toEqual([]);
+    expect(await store.pendingRequests(sessionId)).toEqual([]);
+    for (const id of [same.id, fromAnotherDevice.id])
+      await expect(readFile(join(dir, "attachments", id))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    expect(await store.list(deviceId, "other-session")).toMatchObject([{ id: other.id }]);
+    expect(await store.pendingRequests("other-session")).toEqual([
+      { deviceId, requestId: otherPinned },
+    ]);
+    await expect(readFile(join(dir, "attachments", other.id), "utf8")).resolves.toBe("test");
+  },
+);
+
 it("keeps uploads when the backend did not delete", async () => {
   await pair({ organize: true, attachments: true });
   await http("/attachments?sessionId=session&name=a.txt&mime=text%2Fplain", "bytes", true);
@@ -1306,7 +1424,7 @@ describe("Devin's usage-limit choices", () => {
     ).toBe(false);
   });
 
-  it("offers no other Codex action for Devin", async () => {
+  it("allows registered Devin rename and refuses unregistered archive", async () => {
     await pair({ organize: true });
     executionMode = "devin-print";
     runtime.mockImplementation(async (input) => {
@@ -1314,17 +1432,21 @@ describe("Devin's usage-limit choices", () => {
       return (input as { operation: string }).operation === "capabilities"
         ? {
             ...(result as { features: object }),
-            features: { rename: { available: true } },
+            features: { rename: { available: true }, archive: { available: true } },
           }
         : result;
     });
-    const result = await http("/managed/action", {
+    const renamed = await http("/managed/action", {
       ...request("rename"),
       name: "New name",
     });
-    expect(result.status).toBe(409);
+    expect(renamed.status).toBe(200);
     expect(
-      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
+      runtime.mock.calls.filter(([p]) => (p as { operation: string }).operation === "rename"),
+    ).toHaveLength(1);
+    expect((await http("/managed/action", request("archive"))).status).toBe(409);
+    expect(
+      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "archive"),
     ).toBe(false);
   });
 });

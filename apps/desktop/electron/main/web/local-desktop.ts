@@ -39,6 +39,7 @@ import { workspaceResumeConfirmation } from "./codex-workspace-resume";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
 import type { WorkspaceFileLease } from "./workspace-file-scope";
 import { codexPermission, isCodexMode } from "./session-capability-projection";
+import { confirmedDeletedSession, forgetDeletedSessionUploads } from "./deleted-session-uploads";
 import {
   LocalConversationResponse,
   responseControlOutcome,
@@ -616,6 +617,8 @@ async function readTrackedOutcome(
     svc.active.has(sessionId)
   )
     return false;
+  if (confirmedDeletedSession(receipt, requestId) === sessionId)
+    await forgetDeletedSessionUploads(svc.attachmentStore, sessionId);
   settleOutcome(svc, sessionId, requestId);
   return true;
 }

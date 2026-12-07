@@ -12,7 +12,8 @@ import {
   type SessionScopeClaim,
 } from "@agentkib/runtime-protocol";
 import { projectQueueActionAck } from "../session-control-reasons";
-import { isFinishedReceipt } from "../control-receipt-observation";
+import { isFinishedReceipt, type OutcomeReceipt } from "../control-receipt-observation";
+import { confirmedDeletedSession, forgetDeletedSessionUploads } from "../deleted-session-uploads";
 import { HttpError } from "../http-error";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
@@ -467,18 +468,7 @@ export function matchSessionRead(
       const result = (await svc.runtime(
         { operation: "receipt" },
         svc.options.receiptRequest({ requestId, deviceId: device.id }),
-      )) as {
-        found: boolean;
-        requestId: string;
-        sessionId?: string;
-        workspaceId?: string;
-        operation?: string;
-        executionMode?: string;
-        status?: string;
-        recovery?: unknown;
-        completionObserved?: unknown;
-        ack?: unknown;
-      };
+      )) as OutcomeReceipt & { recovery?: unknown };
       svc.grant(hash);
       if (result.recovery !== undefined) {
         if (
@@ -550,6 +540,11 @@ export function matchSessionRead(
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         const current = svc.grant(hash, permission);
+        const deleted = current.id === device.id && confirmedDeletedSession(result, requestId);
+        if (deleted) {
+          await forgetDeletedSessionUploads(svc.attachmentStore, deleted);
+          svc.grant(hash, permission);
+        }
         if (
           result.operation === "open-model-picker" &&
           result.status === "accepted" &&

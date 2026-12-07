@@ -43,6 +43,7 @@ import {
 import { requestProjectAgent } from "./project-agent-request";
 import { traceHostControlReceived } from "./request-trace";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
+import { forgetDeletedSessionUploads } from "./deleted-session-uploads";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
   canDeleteOwnerWait,
@@ -926,7 +927,7 @@ async function dispatchSessionAction(
       REMOTE_ERROR_CODES.outcomeUnknown,
     );
   }
-  if (operation === "delete") await forgetDeletedSession(svc, sessionId);
+  if (operation === "delete") await forgetDeletedSessionUploads(svc.attachmentStore, sessionId);
   if (opensPicker && !settingsConfirmed)
     throw new HttpError(
       REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
@@ -937,15 +938,6 @@ async function dispatchSessionAction(
       if (!res.destroyed && res.statusCode === 200) settleOutcome(svc, sessionId, requestId);
     });
   return svc.json(res, 200, projectQueueActionAck(result));
-}
-
-/** A deleted conversation takes its uploads with it, sent or not. */
-async function forgetDeletedSession(svc: WebAccessService, sessionId: string) {
-  try {
-    await svc.attachmentStore.removeSession(sessionId);
-  } catch {
-    // The conversation is already gone. Files left behind name no conversation anyone can open.
-  }
 }
 
 export async function projectAgent(

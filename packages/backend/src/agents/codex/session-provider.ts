@@ -221,6 +221,11 @@ import {
   type ManagedRecord,
 } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
+import {
+  claimManagedRelease,
+  rejectRetiringRelease,
+  releaseInactiveManagedSession,
+} from "./managed-release";
 import { sanitizeSessionText } from "../../session-handoff";
 
 const codexFollowerTextLimit = sessionRouteMessageLimit("codex-follower")!;
@@ -594,9 +599,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   settingsState(value: Record<string, unknown>) {
     return this.#managedSettingsState(sessionSettingsStateSchema.parse(value));
   }
-  control(value: Record<string, unknown>, restrictNativePolicy = false) {
+  control(
+    value: Record<string, unknown>,
+    restrictNativePolicy = false,
+    report?: { beforeDispatch(): void },
+    beforeDecisionDispatch?: () => void,
+  ) {
     return this.host.admitControl(value, (request, fingerprint) =>
-      this.#codexControl(request, fingerprint, { restrictNativePolicy }),
+      this.#codexControl(request, fingerprint, {
+        restrictNativePolicy,
+        report,
+        beforeDecisionDispatch,
+      }),
     );
   }
   deferCodexSend(
@@ -1830,39 +1844,21 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (!record) throw new Error("session-unavailable");
       if (record.released) throw new Error("session-released");
       if (record.archived) throw new Error("session-archived");
-      let runner = this.#managedRunners.get(request.sessionId);
-      if (!runner?.session.connected) {
-        const recovery = (await this.managedReconcile({
-          operation: "reconcile",
-          requestId: randomUUID(),
-          deviceId: request.deviceId,
-          sessionId: request.sessionId,
-        })) as Record<string, unknown>;
-        if (!isObject(recovery) || recovery.reconciled !== true)
-          return {
-            sessionId: request.sessionId,
-            accepted: false,
-            completed: false,
-            controlOutcome: "not-dispatched",
-            reason:
-              isObject(recovery) && typeof recovery.reason === "string"
-                ? recovery.reason
-                : "recovery-required",
-            requestId: request.requestId,
-            runtimeBootId: this.host.runtimeBootId,
-          };
-        runner = this.#managedRunners.get(request.sessionId);
-      }
-      if (!runner?.session.connected)
-        return {
-          sessionId: request.sessionId,
-          accepted: false,
-          completed: false,
-          controlOutcome: "not-dispatched",
-          reason: "recovery-required",
-          requestId: request.requestId,
-          runtimeBootId: this.host.runtimeBootId,
-        };
+      const runner = this.#managedRunners.get(request.sessionId);
+      if (!runner)
+        return releaseInactiveManagedSession(
+          this.host,
+          request,
+          fingerprint,
+          record,
+          (current) => {
+            this.#assertManagedHome(current);
+            return !this.#managedRunners.has(current.id) && !this.#startingRunners.has(current.id);
+          },
+          () => this.#workspaceResume.released(request.sessionId),
+        );
+      if (!runner.session.connected || runner.retiring)
+        return rejectRetiringRelease(this.host, request, fingerprint, record);
       if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
         throw new Error("control-outcome-unconfirmed");
       const workspace = canonicalize(this.host.store.workspacePath(record.workspace_id));
@@ -1873,22 +1869,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (activityBlocks(live, "release"))
         return this.host.compactingRejection(request, this.host.runtimeBootId);
       if (live.reason || live.status !== "idle") throw new Error("session-busy");
-      const claimed = claimManagedCommand(
-        this.host.dataDir,
-        request.requestId,
-        request.sessionId,
-        fingerprint,
-        request.deviceId,
-        {
-          operation: "release",
-          workspaceId: record.workspace_id,
-          runtimeBootId: null,
-          expectedRevision: null,
-          turnId: null,
-          nativeRequestId: null,
-          executionMode: "codex-managed",
-        },
-      );
+      const claimed = claimManagedRelease(this.host.dataDir, request, fingerprint, record);
       if (claimed) return claimed;
       try {
         await runner.bridge.flush();
@@ -3758,6 +3739,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     inheritNativePolicy = false,
     resume?: { beforeResume: () => void; evidence?: CodexQuitEvidence; requestId?: string },
     ticket?: WorkspaceResumeTicket,
+    report?: { beforeDispatch(): void },
   ) {
     const unlock = acquireManagedSessionLease(this.host.dataDir, source.id);
     let ownsLease = true;
@@ -3788,6 +3770,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const cwd = this.#managedCwd(record);
       const home = this.#assertManagedHome(record);
       this.host.assertOpen();
+      if (report && record.released) throw new Error(REMOTE_ERROR_CODES.sessionReleased);
+      report?.beforeDispatch();
       // A closed, never-written native thread is not resumable. Keep the logical
       // session and let its first turn open a native thread under the same lease.
       const startNewThread =
@@ -3960,6 +3944,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerOwner,
       ownerWaitDispatch,
       quitResume,
+      report,
+      beforeDecisionDispatch,
     }: {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
@@ -3968,8 +3954,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerOwner?: DeferredCodexSendOwner;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
+      report?: { beforeDispatch(): void };
+      beforeDecisionDispatch?: () => void;
     } = {},
   ) {
+    if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
     if (!workerRestart && this.#restartingWorkers.has(request.sessionId))
       throw new Error("worker-restart-in-progress");
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -4020,6 +4009,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
     if (record?.archived) throw new Error("session-archived");
     const intent =
+      !report &&
       !restrictNativePolicy &&
       !workerOwner &&
       request.operation === "send" &&
@@ -4046,6 +4036,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ))
       )
         throw new Error("session-unavailable");
+      report?.beforeDispatch();
       const prior = claimManagedCommand(
         this.host.dataDir,
         request.requestId,
@@ -4072,6 +4063,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
     if (request.ownerWaitOnly) throw new Error("queue-item-not-found");
     if (waiting && request.operation === "send" && !ownerWaitDispatch) {
+      if (report) return reject(OWNER_WAIT_REASON, waiting.workspaceId);
       if (hasConsent) throw new Error("stale-or-disabled-control");
       if (
         this.#ownerWait.paused(waiting) &&
@@ -4185,6 +4177,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
+          beforeDecisionDispatch,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4199,6 +4192,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         }
       }
       const wait = () =>
+        !report &&
         !this.#usageLimits.isAutomaticContinue(request.sessionId, request.requestId) &&
         !ownerWaitDispatch &&
         request.operation === "send" &&
@@ -4211,8 +4205,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
       )
         return rejectInactive("control-outcome-unconfirmed");
+      if (report && this.#codexWriterOwnership(inactive, true) === "codex-owner-busy")
+        return rejectInactive("codex-owner-busy");
       const observedFollower =
-        ownerWaitDispatch || ticket ? undefined : this.#desktopFollower.attached(inactive);
+        report || ownerWaitDispatch || ticket
+          ? undefined
+          : this.#desktopFollower.attached(inactive);
       const owner = observedFollower ? this.#codexWriterOwnership(inactive, true) : null;
       const follower = owner === "codex-owner-busy" ? observedFollower : undefined;
       if (observedFollower && owner && !follower) return rejectInactive(owner);
@@ -4263,6 +4261,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           return follow({ ...request, expectedRevision: handed.revision }, handed.follower, true);
         }
         if (
+          !report &&
           !ownerWaitDispatch &&
           !ticket &&
           request.operation === "send" &&
@@ -4283,6 +4282,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ownerWaitDispatch !== undefined,
           undefined,
           ticket,
+          report,
         );
         record = { ...(runner.state.record as ManagedRecord) };
         request.expectedRevision = runner.state.revision;
@@ -4296,6 +4296,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           });
         if (
           busy &&
+          !report &&
           !ownerWaitDispatch &&
           !ticket &&
           request.operation === "send" &&
@@ -4657,7 +4658,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (
           this.#managedRunners.get(request.sessionId) !== dispatchRunner ||
           !dispatchRunner.session.connected ||
-          ((workerTurn || workerRestart) && dispatchRunner.retiring) ||
+          ((workerTurn || workerRestart || report) && dispatchRunner.retiring) ||
           !latest ||
           latest.native_id !== record.native_id ||
           latest.native_id !== dispatchRunner.state.nativeId ||
@@ -4731,11 +4732,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
+        report?.beforeDispatch();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
       };
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
       if (responseId !== undefined) {
+        beforeDecisionDispatch?.();
         beforeDispatch();
         runner.session.respond(responseId, params);
         const until = Date.now() + 12_000;
@@ -5300,6 +5303,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     workspaceId: string,
     prepared = false,
     onUnavailable?: () => false | Record<string, unknown> | undefined,
+    beforeDecisionDispatch?: () => void,
   ): Promise<Record<string, unknown>> {
     let dispatched = false;
     let claimedHere = false;
@@ -5415,6 +5419,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           request.expectedRevision,
           () => {
             this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
+            beforeDecisionDispatch?.();
             dispatchManagedCommand(this.host.dataDir, request.requestId);
             dispatched = true;
           },

@@ -74,6 +74,7 @@ type ScheduleRecovery = {
   requestId: string;
   runtimeBootId: string;
   permitId: string;
+  workspaceRefusalCurrent?: () => boolean;
 };
 
 type ScheduleRetry = { key: string; deviceId: string; delay: number; retryAt: number };
@@ -322,6 +323,34 @@ export class ClaudeHostScheduler {
     }
   }
 
+  private async pauseWorkspaceRefusal({
+    sessionId,
+    itemId,
+    requestId,
+    deviceId,
+    runtimeBootId,
+  }: Omit<
+    ScheduleRecovery,
+    "operation" | "permitId" | "workspaceRefusalCurrent"
+  >): Promise<boolean> {
+    try {
+      const reply = await this.waitForClaudeSchedule(
+        this.invoke({
+          operation: "schedule-pause-refusal",
+          sessionId,
+          itemId,
+          requestId,
+          deviceId,
+          runtimeBootId,
+          reason: REMOTE_ERROR_CODES.workspaceNotAuthorized,
+        }),
+      );
+      return snapshotField(reply, "accepted") === true;
+    } catch {
+      return false;
+    }
+  }
+
   private async recover(request: ScheduleRecovery): Promise<void> {
     const id = request.sessionId;
     // A deadline only releases the host's wait. The same raw lookup may still be queued in
@@ -329,23 +358,27 @@ export class ClaudeHostScheduler {
     if (this.recoveryChecks.has(id)) return;
     this.recoveryChecks.add(id);
     const lookup = (async () => {
-      const reply = (await this.invoke(request)) as { status?: unknown } | undefined;
+      const { workspaceRefusalCurrent, ...lookupRequest } = request;
+      const reply = (await this.invoke(lookupRequest)) as { status?: unknown } | undefined;
       if (
         this.pendingRecoveries.get(id) === request &&
         (reply?.status === "not-dispatched" ||
           reply?.status === "dispatched" ||
           reply?.status === "unknown")
       ) {
-        this.pendingRecoveries.delete(id);
         const session = this.sessions.get(id);
         if (
           reply.status === "not-dispatched" &&
           session?.runtimeBootId === request.runtimeBootId &&
           session.next?.itemId === request.itemId &&
           session.next.deviceId === request.deviceId
-        )
-          this.deferRetry(session);
-        else this.retries.delete(id);
+        ) {
+          // Recovery has fenced this permit before the host rechecks the original item's identity.
+          if (workspaceRefusalCurrent?.() && (await this.pauseWorkspaceRefusal(request)))
+            this.retries.delete(id);
+          else this.deferRetry(session);
+        } else this.retries.delete(id);
+        this.pendingRecoveries.delete(id);
       }
     })().finally(() => this.recoveryChecks.delete(id));
     await this.waitForClaudeSchedule(lookup).catch(() => undefined);
@@ -442,6 +475,13 @@ export class ClaudeHostScheduler {
       let dispatched = false;
       let preparedCodex = false;
       let recovery: ScheduleRecovery | undefined;
+      let checkingAuthorization = false;
+      const authorize = async () => {
+        checkingAuthorization = true;
+        const verified = await authority.authorize(session);
+        checkingAuthorization = false;
+        return verified;
+      };
       const deferPreparation = async (reason: unknown) => {
         if (!authorityIsCurrent()) return;
         if (preparedCodex)
@@ -458,7 +498,7 @@ export class ClaudeHostScheduler {
         recoveries.push(this.recover(request));
       };
       try {
-        await authority.authorize(session);
+        await authorize();
         if (!authorityIsCurrent()) continue;
         const prepared = (await this.invoke({
           operation: "schedule-prepare",
@@ -486,7 +526,7 @@ export class ClaudeHostScheduler {
             permitId: prepared.permitId,
           };
         if (!authorityIsCurrent()) continue;
-        const verified = await authority.authorize(session);
+        const verified = await authorize();
         if (!authorityIsCurrent()) continue;
         dispatched = true;
         const dispatch = this.invoke({
@@ -518,15 +558,28 @@ export class ClaudeHostScheduler {
             await this.pause(session, "scheduled-dispatch-unconfirmed");
         } else this.retries.delete(session.sessionId);
       } catch (error) {
+        const reason = rejectionReason(error);
+        const workspaceRefusal =
+          claude && checkingAuthorization && reason === REMOTE_ERROR_CODES.workspaceNotAuthorized;
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.
         if (recovery && (dispatched || authorityIsCurrent())) {
+          if (workspaceRefusal) recovery.workspaceRefusalCurrent = authorityIsCurrent;
           recoverDispatch(recovery);
           continue;
         }
         if (!authorityIsCurrent()) continue;
         if (!dispatched) {
-          await deferPreparation(rejectionReason(error));
+          const paused =
+            workspaceRefusal &&
+            (await this.pauseWorkspaceRefusal({
+              sessionId: session.sessionId,
+              runtimeBootId: session.runtimeBootId,
+              itemId: work.itemId,
+              requestId: work.requestId,
+              deviceId: work.deviceId,
+            }));
+          if (!paused) await deferPreparation(reason);
           continue;
         }
         // Fence this session's permit without revoking the device.

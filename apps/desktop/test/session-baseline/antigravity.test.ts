@@ -18,6 +18,7 @@ import type { SessionProviderResponse } from "../../../../packages/backend/src/s
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
@@ -510,7 +511,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const queuePath = `/managed/queue?${new URLSearchParams({ sessionId, agent: "antigravity" })}`;
     const queue = (operation: string, fields: Record<string, unknown> = {}) => {
       const request =
-        operation === "queue-update" && editor === "desktop" ? host.desktop : host.http;
+        editor === "desktop" && (operation === "queue-update" || operation === "queue-resume")
+          ? host.desktop
+          : host.http;
       return live().then(({ body }) =>
         request("/managed/action", {
           operation,
@@ -623,7 +626,16 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
     await host.tickClaudeQueue();
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
-    expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+    const workChanged = vi.spyOn(ClaudeHostScheduler.prototype, "sessionWorkChanged");
+    try {
+      expect(await queue("queue-resume")).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(workChanged).toHaveBeenCalledExactlyOnceWith(sessionId);
+    } finally {
+      workChanged.mockRestore();
+    }
     await host.tickClaudeQueue();
     if (editor === "phone") {
       expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
@@ -631,8 +643,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
       });
-      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({ status: 200 });
-      expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(await host.http(queuePath)).toMatchObject({
+        status: 200,
+        body: { paused: false, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+      });
       await host.tickClaudeQueue();
     }
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);

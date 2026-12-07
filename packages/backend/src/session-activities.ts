@@ -4,20 +4,14 @@ import type {
   SessionActivity,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
-import { subagentObservationId } from "./session-subagents";
-import {
-  activityEvidence,
-  activityTime,
-  activityTitle,
-  isActiveActivity,
-} from "./session-activity-evidence";
+import { backgroundActivityId, subagentObservationId } from "./session-subagents";
+import { activityEvidence, activityTitle, isActiveActivity } from "./session-activity-evidence";
 
 type ClaudeActivitySource = {
   tasks: unknown;
   observations: readonly { id: string; taskId?: string }[];
   sessionId: string;
   nativeId: string;
-  bootId: string;
   identitySalt: () => string;
   terminalAutoAdoptedAt?: string;
 };
@@ -32,36 +26,39 @@ function claudeTasks({
   observations,
   sessionId,
   nativeId,
-  bootId,
   identitySalt,
 }: ClaudeActivitySource): ClaudeTask[] {
   if (!Array.isArray(tasks) || !tasks.length) return [];
   const salt = identitySalt();
+  const parent = { sessionId, nativeId, agent: "claude-code" } as const;
   const taskIdsByTool = new Map(observations.map(({ id, taskId }) => [id, taskId]));
   return tasks.flatMap((task: unknown): ClaudeTask[] => {
     if (!task || typeof task !== "object" || !("id" in task) || typeof task.id !== "string")
       return [];
-    const startedAt = activityTime("startedAt" in task ? task.startedAt : undefined);
     const description = "description" in task ? task.description : undefined;
     const command = "commandTitle" in task ? task.commandTitle : undefined;
     const isAgent = "kind" in task && task.kind === "agent";
     const toolId =
-      "toolUseId" in task && typeof task.toolUseId === "string" ? task.toolUseId : undefined;
+      "toolUseId" in task &&
+      typeof task.toolUseId === "string" &&
+      /^[A-Za-z0-9_:-]{1,256}$/.test(task.toolUseId)
+        ? task.toolUseId
+        : undefined;
     const title = isAgent ? activityTitle(description) : activityTitle(command);
     const childId =
       isAgent && toolId && taskIdsByTool.get(toolId) === task.id
-        ? subagentObservationId({ sessionId, nativeId, agent: "claude-code" }, salt, toolId)
+        ? subagentObservationId(parent, salt, toolId)
         : undefined;
     return [
       {
         activity: {
-          id: createHmac("sha256", salt)
-            .update(JSON.stringify(["background-task", sessionId, bootId, task.id, startedAt]))
-            .digest("hex"),
-          kind: "background-task",
+          id:
+            isAgent && toolId
+              ? subagentObservationId(parent, salt, toolId)
+              : backgroundActivityId(parent, salt, toolId ?? task.id, toolId === undefined),
+          kind: isAgent ? "subagent" : "background-task",
           title,
           status: "running",
-          startedAt,
         },
         childId,
         toolId: isAgent ? undefined : toolId,
@@ -117,9 +114,14 @@ function claudeActivities(tasks: ClaudeTask[], subagents?: SubagentCatalog): Ses
       if (!previous || !toolId) return [activity];
       if (previous.status !== "unknown") return [];
       recorded.delete(toolId);
-      return [{ ...activity, id: previous.id, title: previous.title || activity.title }];
+      return [
+        {
+          ...activity,
+          title: previous.title || activity.title,
+          ...(previous.startedAt && { startedAt: previous.startedAt }),
+        },
+      ];
     }
-    if (activity.startedAt) child.startedAt = activity.startedAt;
     return [];
   });
   return orderActivities([...background, ...activities, ...recorded.values()]);

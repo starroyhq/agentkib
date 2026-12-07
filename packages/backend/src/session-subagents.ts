@@ -102,12 +102,60 @@ const scopedId = (parent: SubagentIdentity, salt: string, id: string) =>
 export const subagentObservationId = (parent: SubagentIdentity, salt: string, id: string) =>
   scopedId(parent, salt, `call:${id}`);
 
+export const backgroundActivityId = (
+  parent: SubagentIdentity,
+  salt: string,
+  nativeId: string,
+  fromTask = false,
+) => scopedId(parent, salt, `${fromTask ? "background-task" : "background"}:${nativeId}`);
+
+type ActivityLinks = { callByNative: Map<string, string>; nativeByCall: Map<string, string> };
+// The managed publishers and history reader share these verified pairs for this process only.
+const activityLinks = new Map<string, ActivityLinks>();
+
+function linksFor(parent: SubagentIdentity, salt: string, create: boolean) {
+  const key = scopedId(parent, salt, "activity-links");
+  const current = activityLinks.get(key);
+  if (!current && !create) return;
+  const links = current ?? {
+    callByNative: new Map<string, string>(),
+    nativeByCall: new Map<string, string>(),
+  };
+  activityLinks.delete(key);
+  activityLinks.set(key, links);
+  if (activityLinks.size > 256) activityLinks.delete(activityLinks.keys().next().value!);
+  return links;
+}
+
+function rememberActivityLink(links: ActivityLinks, call: string, native: string): void {
+  if (
+    !safeId.test(call) ||
+    !safeId.test(native) ||
+    links.callByNative.has(native) ||
+    links.nativeByCall.has(call)
+  )
+    return;
+  links.callByNative.set(native, call);
+  links.nativeByCall.set(call, native);
+  if (links.callByNative.size <= MAX_CHILDREN) return;
+  const oldest = links.callByNative.keys().next().value!;
+  links.nativeByCall.delete(links.callByNative.get(oldest)!);
+  links.callByNative.delete(oldest);
+}
+
+function observeActivityLinks(links: ActivityLinks, observations: SubagentObservation[]): void {
+  for (const { id, nativeAgentId, status } of observations.slice(0, MAX_CHILDREN))
+    if (nativeAgentId && statuses.has(status)) rememberActivityLink(links, id, nativeAgentId);
+}
+
 /** Safe synchronous projection for native progress publications; never forwards private fields. */
 export function projectSubagentObservations(
   parent: SubagentParent,
   salt: string,
   observations: SubagentObservation[],
 ) {
+  if (observations.some(({ nativeAgentId }) => nativeAgentId))
+    observeActivityLinks(linksFor(parent, salt, true)!, observations);
   const ids = new Map(
     observations
       .filter((value) => safeId.test(value.id))
@@ -543,6 +591,7 @@ export class SessionSubagents {
     if (parent.transcript) sourceIdentity(parent.transcript);
     const sources = new Map<string, Source>();
     let background: ActivityBackgroundEvidence[] | undefined;
+    let links: ActivityLinks | undefined;
     let truncated = false;
     const budget: ScanBudget = { remaining: MAX_SCAN_BUDGET, truncated: false };
     if (!parent.transcript) {
@@ -679,10 +728,19 @@ export class SessionSubagents {
         ? this.#read(parent.transcript, budget, MAX_SCAN_BYTES, true).values
         : [];
       const history = claudeActivityHistory([...prefix, ...parentData.values]);
+      links = linksFor(
+        parent,
+        this.salt,
+        history.children.size > 0 || observations.some(({ nativeAgentId }) => nativeAgentId),
+      );
+      if (links) {
+        for (const [native, call] of history.children) rememberActivityLink(links, call.id, native);
+        observeActivityLinks(links, observations);
+      }
       background = history.background.slice(-MAX_CHILDREN).map((call) => ({
         toolId: call.id,
         activity: {
-          id: this.#id(parent, `background:${call.id}`),
+          id: backgroundActivityId(parent, this.salt, call.id),
           kind: "background-task",
           title: call.title,
           status: call.status ?? "unknown",
@@ -732,13 +790,14 @@ export class SessionSubagents {
             continue;
           const id = this.#id(parent, native);
           const call = history.children.get(native);
+          const activityCall = links?.callByNative.get(native);
           const first = firstClaudeChildMessage(data.values);
           sources.set(native, {
             transcript: file,
             nativeId: native,
             dispatchTitle: call?.title,
             activity: {
-              id: call ? this.#id(parent, `call:${call.id}`) : undefined,
+              id: activityCall ? subagentObservationId(parent, this.salt, activityCall) : undefined,
               title: call?.title || first.title,
               status: call?.status,
               startedAt: call?.startedAt ?? first.startedAt,
@@ -771,7 +830,7 @@ export class SessionSubagents {
       if (!safeId.test(observation.id) || !statuses.has(observation.status)) continue;
       // Runtime identity stays stable when the native transcript becomes available later.
       const id = this.#id(parent, `call:${observation.id}`);
-      const native = observation.nativeAgentId;
+      const native = links ? links.nativeByCall.get(observation.id) : observation.nativeAgentId;
       const existing = (native ? sources.get(native) : undefined) ?? sourcesByActivity.get(id);
       observationIds.set(observation.id, id);
       const summary: SubagentSummary = {

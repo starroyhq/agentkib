@@ -5236,7 +5236,6 @@ export class ClaudeManagedReadOwner {
       record,
       tasks: backgroundTasks,
       observations,
-      bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
     });
     if (live.turnOrigin !== "self") live.turnOrigin = "host";
@@ -5353,7 +5352,6 @@ export class ClaudeManagedReadOwner {
     const recovering = this.automaticReconciliationNeeded(id, record);
     live.reconciliation = this.#reconciliation.project(id, record, live, recovering);
     projectClaudeManagedActivities(live, {
-      bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
       id,
       record,

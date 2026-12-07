@@ -349,6 +349,10 @@ export class ManagedCodexState {
         runtimeChanged = true;
         this.#turn = null;
         this.#status = "idle";
+        // Stream text is an ephemeral preview. The completed turn is represented by its durable
+        // event, so keeping this buffer would make the same reply appear a second time.
+        this.#stream = "";
+        this.#streamBytes = 0;
         this.#approvals.clear();
         this.#questions.clear();
         this.#items.clear();

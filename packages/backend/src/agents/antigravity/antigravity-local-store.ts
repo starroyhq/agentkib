@@ -20,7 +20,11 @@ import { pathIdentity } from "../../paths";
 import { timestamp } from "../../timestamps";
 
 export type AntigravityLocalSurface = "app" | "ide";
-export type AntigravityTrajectoryVersion = { cli: string | null; appIde: string | null };
+export type AntigravityTrajectoryVersion = {
+  cli: string | null;
+  cliDatabaseIdentity: string | null;
+  appIde: string | null;
+};
 export interface AntigravityLocalRecord {
   surface: AntigravityLocalSurface;
   id: string;
@@ -334,7 +338,8 @@ export class AntigravityLocalStore {
       if (!file) return null;
       const stat = lstatSync(file, { bigint: true });
       if (!stat.isFile()) throw new Error("session-unavailable");
-      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      const fileId = `${stat.dev}:${stat.ino}`;
+      return { fileId, version: `${fileId}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
     };
     const cliRoot = includeCli ? safeRoot(this.#home(), "cli") : null;
     const database = identity(cliRoot, `${stem}.db`);
@@ -343,8 +348,9 @@ export class AntigravityLocalStore {
     const app = identity(safeRoot(this.#home(), "app"), `${stem}.pb`);
     const ide = identity(safeRoot(this.#home(), "ide"), `${stem}.pb`);
     return {
-      cli: database && JSON.stringify([database, wal]),
-      appIde: app || ide ? JSON.stringify([app, ide]) : null,
+      cli: database && JSON.stringify([database.version, wal?.version ?? null]),
+      cliDatabaseIdentity: database?.fileId ?? null,
+      appIde: app || ide ? JSON.stringify([app?.version ?? null, ide?.version ?? null]) : null,
     };
   }
   list(

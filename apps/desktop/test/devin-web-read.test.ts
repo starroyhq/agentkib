@@ -41,6 +41,12 @@ import {
   readManagedUsageLimit,
   readUnknownManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import {
+  leadReportReceiptReader,
+  LeadReportNotDispatched,
+  MessageLeadReports,
+} from "../../../packages/backend/src/message-lead-reports";
+import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
@@ -483,6 +489,68 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("acp-argv.log")).toBe("");
     expect(f.log("prompts.log")).toBe("");
   });
+
+  it.each(["authorization", "external lock"] as const)(
+    "settles a Devin report refused at %s without native input",
+    async (refusal) => {
+      const f = fixture();
+      const send = DevinManagedRunner.prototype.send;
+      let authorized = true;
+      if (refusal === "authorization")
+        vi.spyOn(DevinManagedRunner.prototype, "send").mockImplementationOnce(function (
+          this: DevinManagedRunner,
+          ...args
+        ) {
+          authorized = false;
+          return send.apply(this, args);
+        });
+      let releaseWriter: (() => Promise<void>) | undefined;
+      if (refusal === "external lock") {
+        const fake = path.join(f.root, "desktop", "Devin");
+        mkdirSync(path.dirname(fake));
+        copyFileSync("/bin/sleep", fake);
+        chmodSync(fake, 0o755);
+        const writer = spawn(fake, ["30"], { stdio: "ignore" });
+        const exited = once(writer, "exit");
+        releaseWriter = async () => {
+          if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+          await exited;
+        };
+        await once(writer, "spawn");
+        const locks = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli", "session_locks");
+        mkdirSync(locks, { recursive: true });
+        writeFileSync(path.join(locks, "brisk-otter.lock"), String(writer.pid));
+      }
+      try {
+        const reports = new MessageLeadReports({
+          live: f.live,
+          queue: async () => null,
+          receipt: leadReportReceiptReader(() => f.root),
+          control: (value, report?: { beforeDispatch(): void }) =>
+            f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+        });
+        const reportId = randomUUID();
+        const deviceId = "lead-device";
+        const error = await reports
+          .send(f.id, deviceId, "Report", () => authorized, reportId)
+          .catch((failure: unknown) => failure);
+        expect(f.log("prompts.log")).toBe("");
+        expect(error).toBeInstanceOf(LeadReportNotDispatched);
+        expect(reportFailure(error)).toMatchObject({
+          code:
+            refusal === "authorization" ? "report-authorization-changed" : "session-open-elsewhere",
+        });
+        expect(readControlReceipt(f.root, { requestId: reportId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+          ack: {
+            reason: refusal === "authorization" ? "access_changed" : "session-open-elsewhere",
+          },
+        });
+      } finally {
+        await releaseWriter?.();
+      }
+    },
+  );
 
   it("reports an unrecognized CLI version before attempting login", async () => {
     const f = fixture();

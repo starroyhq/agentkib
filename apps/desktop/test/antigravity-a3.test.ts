@@ -26,6 +26,7 @@ import {
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   leadReportReceiptReader,
+  LeadReportNotDispatched,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
 import {
@@ -33,6 +34,8 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
+import { leadReportAttemptId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
@@ -1019,6 +1022,70 @@ it("rejects the send before the first prompt if a later setter resets the confir
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
   expect(receipt(f.root, requestId)).toMatchObject({ found: false });
 });
+
+it.each(["authorization", "target writer", "prompt writer", "prompt trajectory"] as const)(
+  "settles an Antigravity report refused at %s without writing a prompt",
+  async (refusal) => {
+    const f = await fixture();
+    const run = f.makeRuntime("report-boundary");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const lane = f.peer("test-worker");
+    let authorized = true;
+    let writerOccupied = true;
+    const reports = new MessageLeadReports({
+      live: run.live,
+      queue: run.queue,
+      receipt: leadReportReceiptReader(() => f.root),
+      control: (value, report?: { beforeDispatch(): void }) => {
+        if (refusal === "authorization") authorized = false;
+        if (refusal === "target writer" || refusal === "prompt writer")
+          f.outsideWriter.mockImplementation(async (fresh) =>
+            writerOccupied && fresh === (refusal === "prompt writer")
+              ? "session-open-elsewhere"
+              : null,
+          );
+        return run.web.managedControl(value, false, { report }) as Promise<View>;
+      },
+    });
+    if (refusal === "prompt trajectory") {
+      const prompt = lane.client.prompt.bind(lane.client);
+      vi.spyOn(lane.client, "prompt").mockImplementationOnce((...args) => {
+        f.updateCliVersion("external-update");
+        return prompt(...args);
+      });
+    }
+    const reportId = randomUUID();
+    const send = () => reports.send(f.workerId, deviceId, "Report", () => authorized, reportId);
+    const error = await send().catch((failure: unknown) => failure);
+    expect(lane.prompts()).toEqual([]);
+    expect(error).toBeInstanceOf(LeadReportNotDispatched);
+    expect(reportFailure(error)).toMatchObject({
+      code: refusal === "authorization" ? "report-authorization-changed" : "session-open-elsewhere",
+    });
+    expect(receipt(f.root, reportId)).toMatchObject(
+      refusal === "target writer"
+        ? { found: false }
+        : {
+            status: "not-dispatched",
+            ack: {
+              reason: refusal === "authorization" ? "access_changed" : "session-open-elsewhere",
+            },
+          },
+    );
+    if (refusal === "target writer") {
+      writerOccupied = false;
+      await expect(send()).resolves.toBe(false);
+      await expect(send()).resolves.toBe(false);
+      expect(receipt(f.root, reportId)).toMatchObject({ status: "accepted" });
+      expect(receipt(f.root, leadReportAttemptId(reportId, 1))).toMatchObject({ found: false });
+      expect(lane.prompts().map(promptText)).toEqual(["Report"]);
+      lane.finish(lane.prompts()[0]!.id);
+    }
+  },
+);
 
 it("lets a Worker finish and report once when the App opens, but refuses the next task", async () => {
   const f = await fixture(true, true);

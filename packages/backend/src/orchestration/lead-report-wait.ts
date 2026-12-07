@@ -1,9 +1,11 @@
 import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
 import type { Lead } from "../orchestration-registry";
 
-export type LeadReportWait = { count: number; since: number };
+export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
 
-export type ReportDeliveryTiming = LeadReportWait & { sourceLaneIds?: string[] };
+export type ReportDeliveryTiming = Pick<LeadReportWait, "count" | "since"> & {
+  sourceLaneIds?: string[];
+};
 export type QueuedReportTiming = (
   sessionId: string,
   pending: ReadonlySet<string>,
@@ -57,18 +59,24 @@ export function leadReportWait(
   const { unavailableSince } = availability;
   let count = 0;
   let since = Infinity;
+  let openElsewhere = false;
   const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number) => {
     if (!timing || !visible(timing.sourceLaneIds)) return;
     since = Math.min(since, Math.max(timing.since, blockedSince ?? -Infinity));
     count += timing.count;
+    return true;
   };
   for (const report of reports) {
+    const occupied = report.failure?.code === "session-open-elsewhere";
     const blocked =
       manualQuota ||
+      occupied ||
       report.failure?.code === "session-unavailable" ||
       (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
-    if (blocked || unavailableSince !== undefined)
-      add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince);
+    if (blocked || unavailableSince !== undefined) {
+      const counted = add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince);
+      if (counted && occupied) openElsewhere = true;
+    }
   }
   if (manualQuota)
     for (const parts of lead.pendingReportParts ?? [])
@@ -78,5 +86,10 @@ export function leadReportWait(
   if (unavailableSince !== undefined || manualQuota)
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);
-  return count ? { count, since } : undefined;
+  if (!count) return;
+  return {
+    count,
+    since,
+    ...(openElsewhere && unavailableSince === undefined && !manualQuota && { openElsewhere: true }),
+  };
 }

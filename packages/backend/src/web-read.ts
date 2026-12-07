@@ -14,6 +14,7 @@ import {
   type ConversationReadResult,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import { AcpUndispatchedError } from "./agents/antigravity/antigravity-acp";
 import {
   antigravityWorkerDispatch,
   traceAntigravityAdmission,
@@ -44,6 +45,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
+import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
@@ -796,9 +798,12 @@ export class WebReadRequests {
     {
       delegated = false,
       beforeAcpDispatch,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+      report,
+    }: { delegated?: boolean; beforeAcpDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
+      if (report && (delegated || beforeAcpDispatch))
+        throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
@@ -823,13 +828,23 @@ export class WebReadRequests {
           this.#antigravity.control(value, check, restrictNativePolicy);
         return delegated && value.operation === "send" && beforeAcpDispatch
           ? antigravityWorkerDispatch(control, beforeAcpDispatch)
-          : control(beforeAcpDispatch);
+          : control(report?.beforeDispatch ?? beforeAcpDispatch);
       }
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
-      return provider === this.#codex
-        ? this.#codex.control(value, restrictNativePolicy)
-        : provider.control(value);
+      if (provider === this.#codex) return this.#codex.control(value, restrictNativePolicy, report);
+      if (provider === this.#devin && report)
+        return this.#devin.control(value, () => {
+          try {
+            report.beforeDispatch();
+          } catch (error) {
+            // Devin otherwise translates a local refusal into an ACP execution failure.
+            throw new AcpUndispatchedError(
+              error instanceof Error ? error.message : "control-preflight-rejected",
+            );
+          }
+        });
+      return provider.control(value);
     });
   }
 

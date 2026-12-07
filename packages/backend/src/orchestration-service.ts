@@ -1920,7 +1920,10 @@ export class OrchestrationService {
               current.reportDeliveries = current.reportDeliveries?.filter(
                 ({ reportId }) => reportId !== report.reportId,
               );
-              return !merged && countLeadAutoTurn(current);
+              return (
+                (!merged && countLeadAutoTurn(current)) ||
+                report.failure?.code === "session-open-elsewhere"
+              );
             })
           )
             this.delegationChanged();

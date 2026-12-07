@@ -2506,8 +2506,10 @@ export class TypeScriptBackend {
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
       ) as Promise<Record<string, unknown>>,
-    control: (value) =>
-      this.#withWebRead((owner) => owner.managedControl(value)) as Promise<Record<string, unknown>>,
+    control: (value, report) =>
+      this.#withWebRead((owner) => owner.managedControl(value, false, { report })) as Promise<
+        Record<string, unknown>
+      >,
     queue: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.managedQueueList({ operation: "queue-list", sessionId, limit: 100 }),

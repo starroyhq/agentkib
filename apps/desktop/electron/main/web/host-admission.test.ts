@@ -1315,6 +1315,24 @@ describe("host session-control admission by provider and device", () => {
     },
   );
 
+  it("ignores report-only control options in a paired device request", async () => {
+    const host = await fixture();
+    const device = await host.device("full");
+    expect(
+      await device.control(providers[0], "allowed", "send", "/send", {
+        report: { beforeDispatch: "claimed report callback" },
+        requireManaged: true,
+        host: { report: true, requireManaged: true },
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.hostDispatches).toHaveLength(1);
+    const dispatch = host.hostDispatches[0]!;
+    for (const key of ["report", "requireManaged", "host"]) {
+      expect(dispatch).not.toHaveProperty(key);
+      expect(dispatch.request).not.toHaveProperty(key);
+    }
+  });
+
   it("does not restrict Codex native policy for the trusted desktop sender", async () => {
     const host = await fixture({ elevatedCodexPolicy: true });
     const { body } = await host.service.localRequest("/access");

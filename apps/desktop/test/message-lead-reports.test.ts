@@ -6,8 +6,10 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   LeadReportNotDispatched,
+  LeadReportUsageLimit,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
+import { reportFailure } from "../../../packages/backend/src/report-delivery";
 
 describe("a Codex Project Agent's reports", () => {
   it("go at once when it is idle, queue while it works, and join a report still queued", async () => {
@@ -237,6 +239,103 @@ describe("a Codex Project Agent's reports", () => {
       reports.send("lead", "phone", "quit report", () => authorized),
     ).rejects.toBeInstanceOf(LeadReportNotDispatched);
     expect(control).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex-waiting-for-owner", "codex-owner-busy", "session-open-elsewhere"])(
+    "recognizes %s as occupancy only on a definite refusal",
+    async (reason) => {
+      let controlOutcome = "unknown";
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "idle" }),
+        queue: async () => null,
+        control: async () => ({ accepted: false, controlOutcome, reason }),
+      });
+      const send = () => reports.send("lead", "device", "report", () => true);
+      const unknown = await send().catch((error: unknown) => error);
+      expect(unknown).not.toBeInstanceOf(LeadReportNotDispatched);
+      expect(reportFailure(unknown)).toMatchObject({ code: "outcome-unknown" });
+      controlOutcome = "not-dispatched";
+      const failure = await send().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(LeadReportNotDispatched);
+      expect(reportFailure(failure)).toMatchObject({ code: "session-open-elsewhere" });
+    },
+  );
+
+  it("preserves the original usage hold when it starts at the native report boundary", async () => {
+    const hold = new LeadReportUsageLimit("usage-limit", "user");
+    const canSend = vi
+      .fn(() => true)
+      .mockImplementationOnce(() => true)
+      .mockImplementation(() => {
+        throw hold;
+      });
+    const native = vi.fn();
+    const reports = new MessageLeadReports({
+      live: async () => ({ status: "idle" }),
+      queue: async () => null,
+      control: async (_value, report?: { beforeDispatch(): void }) => {
+        try {
+          report?.beforeDispatch();
+        } catch {
+          return { accepted: false, controlOutcome: "not-dispatched", reason: "request-failed" };
+        }
+        native();
+        return { accepted: true };
+      },
+    });
+    const delivery = reports.send("lead", "device", "held report", canSend);
+    await expect(delivery).rejects.toBe(hold);
+    expect(native).not.toHaveBeenCalled();
+    expect(reportFailure(hold)).toEqual({
+      phase: "availability",
+      code: "usage-limit",
+      resumeWhen: "user",
+    });
+  });
+
+  it("retains an unknown receipt and attempt when report authorization failed at the boundary", async () => {
+    const reportId = randomUUID();
+    let unknown = false;
+    const canSend = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const receipt = vi.fn((id: string) =>
+      unknown && id === reportId
+        ? {
+            found: true,
+            operation: "send",
+            sessionId: "lead",
+            status: "unknown",
+            ack: { controlOutcome: "unknown" },
+          }
+        : { found: false },
+    );
+    const control = vi.fn(async (_value, report?: { beforeDispatch(): void }) => {
+      try {
+        report?.beforeDispatch();
+      } catch {
+        // The provider cannot prove that an already-ambiguous command did not write.
+        unknown = true;
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+      }
+      return { accepted: true };
+    });
+    const reports = new MessageLeadReports({
+      live: async () => ({ status: "idle" }),
+      queue: async () => null,
+      control,
+      receipt,
+    });
+    for (const text of ["original report", "same report attempt"]) {
+      const pending = reports.send("lead", "device", text, canSend, reportId);
+      await expect(pending).rejects.not.toBeInstanceOf(LeadReportNotDispatched);
+      await expect(pending).rejects.toMatchObject({ message: "control-outcome-unconfirmed" });
+    }
+    expect(control).toHaveBeenCalledOnce();
+    expect(receipt.mock.calls.map(([id]) => id)).toEqual([reportId, reportId]);
+    expect(canSend).toHaveBeenCalledTimes(2);
   });
 
   it.each(["send", "queue-add"])(

@@ -323,6 +323,7 @@ export class OrchestrationNotifications {
         !lead.paused &&
         this.source.leadEnabled(lead.sessionId) &&
         this.source.leadReachable(lead.sessionId) &&
+        !lead.reportDeliveries?.some(({ failure }) => failure?.code === "session-open-elsewhere") &&
         this.source.inAssignedWorkspace(lane, live)
       );
     } catch {

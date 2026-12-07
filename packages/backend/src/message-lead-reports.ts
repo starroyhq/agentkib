@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -19,6 +20,11 @@ import {
   readWorkerReportMessageIds,
 } from "./worker-report-ledger";
 
+export type LeadReportDispatch = {
+  /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
+  beforeDispatch(): void;
+};
+
 type LeadMessageQueue = { data?: Array<Record<string, unknown>>; nextCursor?: unknown };
 
 type LeadMessageReceipt = {
@@ -36,7 +42,10 @@ type LeadMessageReceipt = {
 export type LeadMessageControls = {
   dataDir?(): string | undefined;
   live(sessionId: string): Promise<Record<string, unknown>>;
-  control(value: Record<string, unknown>): Promise<Record<string, unknown>>;
+  control(
+    value: Record<string, unknown>,
+    report?: LeadReportDispatch,
+  ): Promise<Record<string, unknown>>;
   queue(sessionId: string): Promise<LeadMessageQueue | null>;
   receipt?(requestId: string, deviceId: string): LeadMessageReceipt | Promise<LeadMessageReceipt>;
   transferReceipt?(requestId: string, deviceId: string): LeadMessageReceipt;
@@ -278,16 +287,33 @@ export class MessageLeadReports {
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
     const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
-    const control = (value: Record<string, unknown>) => {
+    const control = async (value: Record<string, unknown>) => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
-      return this.controls.control({
+      const request = {
         sessionId,
         deviceId,
         runtimeBootId: live.runtimeBootId,
         expectedRevision: live.revision,
         experimentalEnabled: true,
         ...value,
+      };
+      if (!canSend) return this.controls.control(request);
+      let refusal: { error: unknown } | undefined;
+      const result = await this.controls.control(request, {
+        beforeDispatch() {
+          try {
+            if (canSend()) return;
+          } catch (error) {
+            refusal = { error };
+            throw error;
+          }
+          refusal = { error: new LeadReportNotDispatched("report-authorization-changed") };
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        },
       });
+      if (refusal && result?.accepted !== true && result?.controlOutcome === "not-dispatched")
+        throw refusal.error;
+      return result;
     };
     const waiting = running && !options?.independent ? this.#waiting.get(sessionId) : undefined;
     const dataDir = this.controls.dataDir?.();
@@ -336,7 +362,15 @@ export class MessageLeadReports {
     const result = await control({ operation: running ? "queue-add" : "send", requestId, text });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
-      if (result?.controlOutcome === "not-dispatched") throw new LeadReportNotDispatched(reason);
+      if (result?.controlOutcome === "not-dispatched") {
+        const occupied =
+          reason === REMOTE_ERROR_CODES.sessionOpenElsewhere ||
+          reason === REMOTE_ERROR_CODES.codexOwnerBusy ||
+          reason === REMOTE_ERROR_CODES.codexWaitingForOwner;
+        throw new LeadReportNotDispatched(
+          occupied ? REMOTE_ERROR_CODES.sessionOpenElsewhere : reason,
+        );
+      }
       throw new Error(reason);
     }
     if (running && !options?.independent) this.#waiting.set(sessionId, { requestId, text });

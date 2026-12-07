@@ -898,7 +898,7 @@ describe("native Plan and Goal projection", () => {
       name: /Next Model.*Fast/,
     });
     expect(modelSettings).not.toHaveAccessibleName(/下一轮/);
-    expect(modelSettings).toHaveTextContent(/^Next Model$/);
+    expect(modelSettings).toHaveTextContent(/^Next Model 低$/);
     expect(modelSettings).toHaveAccessibleName(/Fast/);
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "添加上下文" }));

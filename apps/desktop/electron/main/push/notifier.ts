@@ -29,7 +29,7 @@ import {
   activityV2,
   fitActivityV2,
 } from "./activity-envelope";
-import { LEAD_REPORT_TIMEOUT_MS, leadReportCopy, leadReportWait } from "./lead-report-wait";
+import { LEAD_REPORT_TIMEOUT_MS, leadReportSummary, leadReportWait } from "./lead-report-wait";
 import { notificationTitle } from "./notification-title";
 import {
   leadNotificationBusy,
@@ -832,7 +832,7 @@ export class PushNotifier {
                 ? leadReportWait(this.#sessionsById.get(alert.session.id))
                 : undefined;
             const summary = clip(
-              context.summary || (wait && leadReportCopy["en-US"](wait.count)) || terminalPreview,
+              context.summary || (wait && leadReportSummary(wait)) || terminalPreview,
               256,
             );
             const interaction = target.approvalActions === 1 ? context.interaction : undefined;

@@ -60,7 +60,7 @@ const copy = {
     delegationPaused: "委派已暫停",
     runningFor: "已執行 {duration}",
     allClear: "一切就緒",
-    allClearHint: "這台電腦上需要你審批或回答的事項會出現在這裡",
+    allClearHint: "這台電腦上需要你核准或回答的事項會出現在這裡",
     recentSessions: "最近對話",
     viewAll: "查看全部",
     allSessions: "全部對話",

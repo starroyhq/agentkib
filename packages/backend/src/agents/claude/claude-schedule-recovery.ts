@@ -53,6 +53,7 @@ export function observeScheduledStart(
 }
 
 export type ClaudeSchedulePermit = {
+  loginGeneration?: string | null;
   sessionId: string;
   generation: string;
   item: ClaudeHostWork;

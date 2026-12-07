@@ -253,7 +253,13 @@ export function buildHistoryProjection(options: {
       event.content
     ) {
       const row = turns.get(event.turn_id);
-      if (row) row.assistantPreview = preview(event.content, contract.outline.assistantPreview);
+      if (row) {
+        const reply = row.assistantPreview
+          ? `${row.assistantPreview}
+${event.content}`
+          : event.content;
+        row.assistantPreview = preview(reply, contract.outline.assistantPreview);
+      }
     }
     if (!subagentId) {
       for (const [imageIndex, image] of (event.images ?? []).entries())

@@ -78,7 +78,7 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
       starting: "啟動中",
       running: "執行中",
       "waiting-input": "等待輸入",
-      "waiting-approval": "等待審批",
+      "waiting-approval": "等待核准",
       completed: "已完成",
       failed: "失敗",
       stopped: "已停止",

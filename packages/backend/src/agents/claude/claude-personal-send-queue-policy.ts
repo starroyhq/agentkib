@@ -40,4 +40,7 @@ export const claudeLoginHoldSendQueuePolicy: PersonalSendQueuePolicy = {
   allowsWhilePaused: () => true,
   requiresQueue: () => true,
   storageLimitReason: REMOTE_ERROR_CODES.queueLimit,
+  afterQueue(state) {
+    if (state.goal?.status === "active") pauseClaudeGoalForUserMessage(state.goal);
+  },
 };

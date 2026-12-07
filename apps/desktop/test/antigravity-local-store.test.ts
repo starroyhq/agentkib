@@ -211,7 +211,7 @@ describe("Antigravity App ownership without a per-session lock", () => {
   );
 
   it.runIf(process.platform !== "win32")(
-    "keeps local pages while occupied and switches to one workspace-scoped ACP replay after release",
+    "keeps App pages local when the external writer closes and still enumerates for the catalog",
     async () => {
       const f = fixture();
       f.add();
@@ -301,11 +301,19 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
         await expect(history.readEvents(ID, local.next_cursor, 2, f.workspace)).rejects.toThrow(
           "Invalid Antigravity local cursor",
         );
-        const replay = await history.readEvents(ID, null, 20, f.workspace);
-        expect(replay.events.map(({ content }) => content)).toEqual(["你好", "Replay answer"]);
+        const reopened = await history.readEvents(ID, null, 20, f.workspace);
+        expect(reopened.events.map(({ content }) => content)).toEqual([
+          "你好\n",
+          "Reply\n",
+          "Second",
+          "Done",
+        ]);
+        expect(existsSync(log)).toBe(false);
+        await expect(history.writer.refusal(true)).resolves.toBeNull();
         const directory = await history.list(f.workspace);
         expect(directory.sessions.map(({ native_ref }) => native_ref)).toEqual([ID]);
-        expect(readFileSync(log, "utf8").match(/session\/load/g)).toHaveLength(1);
+        expect(readFileSync(log, "utf8")).toContain("session/list");
+        expect(readFileSync(log, "utf8")).not.toContain("session/load");
         expect(readFileSync(log, "utf8")).not.toContain("session/prompt");
       } finally {
         await history.close();
@@ -419,7 +427,7 @@ describe("offline Antigravity histories", () => {
       expect(spawn).toHaveBeenCalledTimes(1);
       spawn.mockClear();
       await history.readEvents(ID, null, 20, f.workspace);
-      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
     } finally {
       await history.close();
     }
@@ -453,7 +461,7 @@ describe("offline Antigravity histories", () => {
     }
   });
 
-  it("checks the host switch before the handoff worker starts ACP", async () => {
+  it("keeps App handoffs local regardless of the host switch", async () => {
     const f = fixture();
     f.add(ID);
     f.chunk(ID);
@@ -528,7 +536,7 @@ describe("offline Antigravity histories", () => {
       await expect(owner.run(task, () => readers.document(sessionId))).resolves.toEqual(
         localDocument,
       );
-      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
     } finally {
       task.dispose();
       spawn.mockRestore();

@@ -1474,29 +1474,39 @@ describe("complete history search source extraction", () => {
     expect(result.status).toBe("ready");
   });
 
-  it.each(["App/IDE history", "occupied CLI history"])(
+  it.each(["prefixed App/IDE history", "unprefixed App/IDE history", "occupied CLI history"])(
     "uses the local document for %s with ACP enabled",
     async (source) => {
-      const isLocal = source === "App/IDE history";
-      const nativeRef = isLocal
-        ? antigravityLocalRef("app", "ae1263cb-0250-4919-8928-d0cc6fefc13b")
-        : "indexed-acp-id";
+      const id = "ae1263cb-0250-4919-8928-d0cc6fefc13b";
+      const isLocal = source !== "occupied CLI history";
+      const nativeRef =
+        source === "prefixed App/IDE history"
+          ? antigravityLocalRef("app", id)
+          : isLocal
+            ? id
+            : "indexed-acp-id";
       const f = fixture("antigravity", nativeRef);
+      if (source === "unprefixed App/IDE history") {
+        const directory = path.join(f.input.environment.HOME!, ".gemini/antigravity/conversations");
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(path.join(directory, id + ".pb"), "fixture");
+      }
       f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
       f.resolve();
       vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
         executable: "synthetic",
         args: ["acp"],
       });
-      vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(
-        isLocal ? null : "session-open-elsewhere",
-      );
+      const writer = vi
+        .spyOn(AntigravityWriter.prototype, "refusal")
+        .mockResolvedValue(isLocal ? null : "session-open-elsewhere");
       const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay");
       const sentinel = new Error("Read local document fixture");
       const document = vi.spyOn(SessionReaders.prototype, "document").mockRejectedValue(sentinel);
       await expect(f.read()).rejects.toThrow(sentinel);
       expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
       expect(replay).not.toHaveBeenCalled();
+      if (isLocal) expect(writer).not.toHaveBeenCalled();
     },
   );
 

@@ -23,7 +23,6 @@ import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { dshSearchRecords } from "./agents/dsh/dsh-document";
 import { AntigravitySessions } from "./agents/antigravity/antigravity-sessions";
-import { PREFIX as ANTIGRAVITY_LOCAL_REF } from "./agents/antigravity/antigravity-local-history";
 import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
 import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
@@ -481,7 +480,7 @@ export async function readHistorySearchSource(
         try {
           if (
             permit() === undefined ||
-            native.native_ref.startsWith(ANTIGRAVITY_LOCAL_REF) ||
+            readers.antigravityIsAppIdeReference(native.native_ref) ||
             (await writer.refusal(true)) ||
             provider.optionalReadCommand() === null
           ) {

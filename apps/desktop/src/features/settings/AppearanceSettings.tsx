@@ -189,8 +189,8 @@ function AccentThemePreview({
   const style = {
     "--preview-accent": dark ? preview.darkAccent : preview.lightAccent,
     "--preview-accent-soft": dark ? preview.darkSoft : preview.lightSoft,
-    "--preview-canvas": dark ? "#191b20" : "#f7f8fa",
-    "--preview-card": dark ? "#111215" : "#ffffff",
+    "--preview-canvas": dark ? "#111215" : "#f7f8fa",
+    "--preview-card": dark ? "#191b20" : "#ffffff",
     "--preview-sidebar": dark ? "#15171b" : "#f2f4f7",
     "--preview-line": dark ? "#343844" : "#d4d8e0",
   } as CSSProperties;

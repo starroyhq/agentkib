@@ -22,20 +22,24 @@ const BACKEND_ACCENT_THEME_IDS = [
 
 export const DEFAULT_ACCENT_THEME: AccentThemeId = "minimal-neutral";
 
-const LEGACY_ACCENT_THEMES: Record<string, RendererAccentThemeId> = {
-  black: "minimal-neutral",
-  neutral: "minimal-neutral",
-  sky: "vtron",
-  blue: "vtron",
-  claude: "claude",
-  terracotta: "claude",
-  violet: "violet",
-  iris: "violet",
-  emerald: "ocean-breeze",
-  teal: "ocean-breeze",
-  green: "ocean-breeze",
-  rose: "sakura",
-};
+// Compatibility: Map retired Desktop accent cache keys (including legacy violet -> sakura) without losing user choices.
+const LEGACY_ACCENT_THEMES: Record<string, RendererAccentThemeId> = Object.assign(
+  Object.create(null) as Record<string, RendererAccentThemeId>,
+  {
+    black: "minimal-neutral",
+    neutral: "minimal-neutral",
+    sky: "vtron",
+    blue: "vtron",
+    claude: "claude",
+    terracotta: "claude",
+    violet: "sakura",
+    iris: "violet",
+    emerald: "ocean-breeze",
+    teal: "ocean-breeze",
+    green: "ocean-breeze",
+    rose: "sakura",
+  },
+);
 
 const ACCENT_THEME_STORAGE_KEY = "agentkib.accent-theme";
 const RENDERER_ACCENT_STORAGE_KEY = "agentkib.accent-theme.local";
@@ -81,11 +85,37 @@ export function isAccentThemeId(value: unknown): value is RendererAccentThemeId 
   return typeof value === "string" && ACCENT_THEME_IDS.some((theme) => theme === value);
 }
 
+function readLocalRendererAccent(): { theme: "violet"; base: AccentThemeId | null } | null {
+  try {
+    const raw = window.localStorage.getItem(RENDERER_ACCENT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { theme?: unknown; base?: unknown };
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.theme === "violet" &&
+      (parsed.base === null || isBackendAccentThemeId(parsed.base))
+    ) {
+      return { theme: "violet", base: parsed.base };
+    }
+  } catch {
+    // Ignore unreadable local preference entries.
+  }
+  return null;
+}
+
 export function accentThemePreference(): RendererAccentThemeId {
   try {
     const value = window.localStorage.getItem(ACCENT_THEME_STORAGE_KEY);
-    if (isAccentThemeId(value)) return value;
-    return value ? (LEGACY_ACCENT_THEMES[value] ?? DEFAULT_ACCENT_THEME) : DEFAULT_ACCENT_THEME;
+    if (!value) return DEFAULT_ACCENT_THEME;
+    if (value === "violet") {
+      // Distinguish explicit D22 Iris (marked in RENDERER_ACCENT_STORAGE_KEY) from legacy Desktop violet -> sakura.
+      return readLocalRendererAccent()?.theme === "violet" ? "violet" : "sakura";
+    }
+    if (isBackendAccentThemeId(value)) return value;
+    return Object.hasOwn(LEGACY_ACCENT_THEMES, value)
+      ? LEGACY_ACCENT_THEMES[value]!
+      : DEFAULT_ACCENT_THEME;
   } catch {
     return DEFAULT_ACCENT_THEME;
   }
@@ -130,20 +160,18 @@ export function clearRendererAccentTheme() {
 export function resolveRuntimeAccentTheme(
   runtimeAccent: AccentThemeId | null | undefined,
 ): RendererAccentThemeId {
-  try {
-    const raw = window.localStorage.getItem(RENDERER_ACCENT_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { theme?: unknown; base?: unknown };
-      if (
-        parsed.theme === "violet" &&
-        (parsed.base === (runtimeAccent ?? null) || parsed.base === null)
-      ) {
-        return "violet";
-      }
-      window.localStorage.removeItem(RENDERER_ACCENT_STORAGE_KEY);
+  const local = readLocalRendererAccent();
+  if (local) {
+    if (local.base === (runtimeAccent ?? null)) {
+      return local.theme;
     }
-  } catch {
-    // Ignore unreadable local preference entries.
+    if (local.base === null && isBackendAccentThemeId(runtimeAccent)) {
+      saveRendererAccentTheme(local.theme, runtimeAccent);
+      return local.theme;
+    }
+    clearRendererAccentTheme();
+  } else {
+    clearRendererAccentTheme();
   }
   return runtimeAccent ?? accentThemePreference();
 }

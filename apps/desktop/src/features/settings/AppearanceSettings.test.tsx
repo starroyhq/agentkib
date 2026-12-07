@@ -60,7 +60,7 @@ describe("AppearanceSettings", () => {
     ).toBeNull();
   });
 
-  it("renders real dark neutral thumbnails in dark mode instead of white blocks", () => {
+  it("renders real dark neutral thumbnails in dark mode with page darker than card (D22 §3.1)", () => {
     render(
       <AppearanceSettings
         runtime={{ ...runtime, effective_theme: "dark", theme_preference: "dark" }}
@@ -71,7 +71,8 @@ describe("AppearanceSettings", () => {
     expect(previews).toHaveLength(6);
     for (const preview of previews) {
       expect(preview.dataset.previewMode).toBe("dark");
-      expect(preview.style.getPropertyValue("--preview-canvas")).toBe("#191b20");
+      expect(preview.style.getPropertyValue("--preview-canvas")).toBe("#111215");
+      expect(preview.style.getPropertyValue("--preview-card")).toBe("#191b20");
       expect(preview.style.getPropertyValue("--preview-sidebar")).toBe("#15171b");
     }
   });

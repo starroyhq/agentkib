@@ -66,6 +66,10 @@ describe("D22 unified Web themes and decoupled running status", () => {
     ["sakura", "sakura"],
     ["rose", "sakura"],
     ["unknown", "neutral"],
+    ["constructor", "neutral"],
+    ["__proto__", "neutral"],
+    ["toString", "neutral"],
+    ["hasOwnProperty", "neutral"],
   ] as const)("maps persisted Web accent %s to %s", (stored, expected) => {
     expect(normalizeWebAccent(stored)).toBe(expected);
     window.localStorage.setItem(WEB_ACCENT_STORAGE_KEY, stored);

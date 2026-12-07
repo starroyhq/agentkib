@@ -1061,6 +1061,14 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.ok(!matchesBodySchema(wire.oldClientAck, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, completed: true }, queuedAck));
   assert.ok(!matchesBodySchema({ ...wire.queuedAck, queuedSubmission: null }, queuedAck));
+  const { queuedSubmission, ...ackWithoutSubmission } = wire.queuedAck;
+  assert.ok(!matchesBodySchema(ackWithoutSubmission, queuedAck));
+  assert.ok(
+    !matchesBodySchema(
+      { ...wire.queuedAck, queuedSubmission: { ...queuedSubmission, status: "dispatched" } },
+      queuedAck,
+    ),
+  );
   assert.equal(wire.queuedAck.requestId, wire.optedInSend.requestId);
   assert.equal(wire.queuedAck.queuedSubmission.clientUserMessageId, wire.optedInSend.requestId);
   assert.deepEqual(wire.replayedAck, wire.queuedAck);

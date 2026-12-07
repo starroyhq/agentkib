@@ -1223,7 +1223,7 @@ export class ClaudeManagedReadOwner {
               ),
         );
         if (queued) {
-          if (queued.appended && !loginHeld) notePersonSent(true);
+          if (queued.appended) notePersonSent(true);
           return queued.ack;
         }
       }

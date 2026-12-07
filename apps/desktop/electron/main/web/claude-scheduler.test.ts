@@ -267,6 +267,8 @@ describe("shared Claude host scheduler", () => {
 
   it("invalidates a prepared Codex permit when fresh authorization is denied", async () => {
     const f = fixture("codex");
+    const trace = vi.fn();
+    f.authority.trace = trace;
     vi.mocked(f.authority.authorize)
       .mockResolvedValueOnce({ restrictNativePolicy: false })
       .mockRejectedValueOnce(new Error("Codex send grant revoked"));
@@ -281,6 +283,10 @@ describe("shared Claude host scheduler", () => {
       }),
     );
     expect(f.authority.release).toHaveBeenCalledExactlyOnceWith("session");
+    expect(trace).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ agent: "codex", stage: "pre-send", result: "transient" }),
+    );
+    expect(trace.mock.calls[0]?.[0]).not.toHaveProperty("paused");
   });
 
   it("fences a Codex device epoch change after its permit is prepared", async () => {

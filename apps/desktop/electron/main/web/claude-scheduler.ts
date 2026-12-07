@@ -537,7 +537,7 @@ export class ClaudeHostScheduler {
       const deferPreparation = async (reason: unknown): Promise<boolean | undefined> => {
         if (!authorityIsCurrent()) return;
         const rejection = scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched);
-        let paused = rejection === "transient" ? false : undefined;
+        let paused = !preparedCodex && rejection === "transient" ? false : undefined;
         if (preparedCodex)
           await this.pause(session, "authorization-or-prepare-failed").catch(() => undefined);
         else if (serial && rejection === "user-action") {

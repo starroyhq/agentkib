@@ -495,7 +495,9 @@ function MenuBarApproval({
   const copy = homeSessionCopy(locale);
   const card = interactionCardCopy(locale);
   const [live, setLive] = useState<Live>();
-  const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
+  const [state, setState] = useState<"loading" | "ready" | "gone" | "handled-elsewhere" | "failed">(
+    "loading",
+  );
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const { client, access } = replies;
@@ -531,7 +533,11 @@ function MenuBarApproval({
   if (state !== "ready" || !live || !access)
     return (
       <p role="status" className="text-xs text-[var(--mb-ink-muted)]">
-        {state === "failed" ? copy.readFailed : copy.requestGone}
+        {state === "failed"
+          ? copy.readFailed
+          : state === "handled-elsewhere"
+            ? copy.requestHandledElsewhere
+            : copy.requestGone}
       </p>
     );
   const { items, approvals } = sessionInteractionItems(live, access, {
@@ -564,8 +570,14 @@ function MenuBarApproval({
         return false;
       }
       if (result.status === "gone") {
-        await load();
-        setFailure(copy.requestGone);
+        const goneLabel =
+          result.stale === "handled-elsewhere" ? copy.requestHandledElsewhere : copy.requestGone;
+        const next = await load();
+        if (next?.approvals.length) {
+          setFailure(goneLabel);
+        } else {
+          setState(result.stale === "handled-elsewhere" ? "handled-elsewhere" : "gone");
+        }
         return false;
       }
       const reason =

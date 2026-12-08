@@ -402,4 +402,41 @@ describe("HomeSessions answering in place", () => {
     fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
     expect(await screen.findByText(home.requestGone)).toBeVisible();
   });
+
+  it.each([
+    ["zh-CN", "已失效", "已在别处处理"],
+    ["zh-Hant", "已失效", "已在別處處理"],
+    ["ja-JP", "期限切れ", "他で対応済み"],
+    ["en-US", "Expired", "Handled elsewhere"],
+  ] as const)("uses U68 short stale copy on home in %s", (locale, gone, elsewhere) => {
+    const copy = homeSessionCopy(locale);
+    expect(copy.requestGone).toBe(gone);
+    expect(copy.requestHandledElsewhere).toBe(elsewhere);
+  });
+
+  it("distinguishes expired and handled-elsewhere in desktop HomeInteraction", async () => {
+    const { value, live } = replies();
+    live.mockResolvedValueOnce(waiting).mockResolvedValue({ ...waiting, approvals: [] });
+    vi.mocked(value.reply).mockResolvedValueOnce({ status: "gone", stale: "handled-elsewhere" });
+    renderSessions([approvalSession], "ready", { replies: value });
+    fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Handled elsewhere")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+
+    cleanup();
+    const expiredReplies = replies();
+    expiredReplies.live
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue({ ...waiting, approvals: [] });
+    vi.mocked(expiredReplies.value.reply).mockResolvedValueOnce({
+      status: "gone",
+      stale: "expired",
+    });
+    renderSessions([approvalSession], "ready", { replies: expiredReplies.value });
+    fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Expired")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+  });
 });

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiError,
   WebClient,
   type Access,
   type Approval,
@@ -448,4 +449,31 @@ describe("Web home", () => {
       );
     },
   );
+
+  it("shows Handled elsewhere vs Expired on Web HomeInteraction for interaction_expired refusals", async () => {
+    const { fake } = setup();
+    fake.live.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting);
+    fake.live.mockResolvedValue({ ...waiting, revision: 6, approvals: [] });
+    fake.request.mockRejectedValueOnce(
+      new ApiError(409, "interaction_expired", "not-dispatched", "interaction-handled-elsewhere"),
+    );
+    fireEvent.click(row(/Fix the login timeout/));
+    const region = await screen.findByRole("region", { name: card.waitingApproval });
+    fireEvent.click(within(region).getByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Handled elsewhere")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+
+    cleanup();
+    const expiredRun = setup();
+    expiredRun.fake.live.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting);
+    expiredRun.fake.live.mockResolvedValue({ ...waiting, revision: 6, approvals: [] });
+    expiredRun.fake.request.mockRejectedValueOnce(
+      new ApiError(409, "interaction_expired", "not-dispatched", "interaction-state-changed"),
+    );
+    fireEvent.click(row(/Fix the login timeout/));
+    const expiredRegion = await screen.findByRole("region", { name: card.waitingApproval });
+    fireEvent.click(within(expiredRegion).getByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Expired")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+  });
 });

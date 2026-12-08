@@ -35,7 +35,9 @@ export function HomeInteraction({
   const copy = homeSessionCopy(locale);
   const t = interactionCardCopy(locale);
   const [live, setLive] = useState<Live>();
-  const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
+  const [state, setState] = useState<"loading" | "ready" | "gone" | "handled-elsewhere" | "failed">(
+    "loading",
+  );
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const load = useCallback(
@@ -64,7 +66,11 @@ export function HomeInteraction({
   if (state !== "ready" || !live || !access)
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        {state === "failed" ? copy.readFailed : copy.requestGone}
+        {state === "failed"
+          ? copy.readFailed
+          : state === "handled-elsewhere"
+            ? copy.requestHandledElsewhere
+            : copy.requestGone}
       </p>
     );
 
@@ -97,8 +103,14 @@ export function HomeInteraction({
         return false;
       }
       if (result.status === "gone") {
-        await load();
-        setFailure(copy.requestGone);
+        const goneLabel =
+          result.stale === "handled-elsewhere" ? copy.requestHandledElsewhere : copy.requestGone;
+        const next = await load();
+        if (next && (next.approvals.length || next.questions?.length)) {
+          setFailure(goneLabel);
+        } else {
+          setState(result.stale === "handled-elsewhere" ? "handled-elsewhere" : "gone");
+        }
         return false;
       }
       setFailure(t.sendFailed);

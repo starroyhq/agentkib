@@ -14,6 +14,7 @@
 - The macOS menu bar popover uses native Liquid Glass on supported systems. Disabled and historical cards are easier to read, and usage readings indicate when their data are stale.
 - Desktop and paired Web share six accent themes. Menus and cards use consistent light and dark surfaces, and session status colors stay distinct when you change the accent.
 - Session menus show when actions are loading and let you retry a failed lookup in place. You can rename a Codex conversation from desktop or paired Web while AgentKib is following it in Codex App.
+- You can rename or delete an idle Devin conversation from its session menu when the installed CLI supports the action.
 - Visible Claude Code progress updates look like regular replies and stay between the tool steps where they appeared.
 - Managed Claude Code keeps the last context usage reading while a complete sample is unavailable. After compaction, the indicator shows the token count until a new context window is known. Confirmed readings can be restored after a restart.
 - Session settings can still be saved after a display-only refresh. Changes to the underlying session or its writable settings still require a fresh view. Claude Code scheduled messages check workspace access again when an earlier rejection arrives after permissions change.
@@ -33,6 +34,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 支持的 macOS 上，菜单栏弹窗使用系统原生液态玻璃。禁用和历史卡片的文字更易读，过期的额度读数会标明状态。
 - 桌面与配对 Web 统一为六套主题色。菜单和卡片采用一致的浅色、深色底面，切换主题色后，会话状态仍用各自的固定颜色。
 - 会话菜单会提示操作还在读取，读取失败时可就地重试。AgentKib 正在跟随 Codex App 会话时，可以在桌面或配对 Web 为会话改名。
+- Devin CLI 支持相应操作时，可以从会话菜单重命名或删除空闲的 Devin 会话。
 - Claude Code 可见的进度更新按普通回复显示，保留在原来的工具步骤之间。
 - 托管 Claude Code 暂时读不到完整的上下文用量时，会保留上次读数。压缩后会先显示 Token 数，读到新的上下文窗口后再显示百分比。重启后可以恢复已确认的读数。
 - 只有展示信息更新时，会话设置仍可保存。会话或可写设置实质变化后，需要重新读取。权限已变化时，如果 Claude Code 排程收到迟到的拒绝，会按当前工作区授权重新判断。
@@ -52,6 +54,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 支援的 macOS 上，選單列彈出視窗使用系統原生液態玻璃。停用和歷史卡片的文字更容易閱讀，過期的額度讀數會標示狀態。
 - 桌面與配對 Web 統一為六套主題色。選單和卡片採用一致的淺色、深色底面，切換主題色後，對話狀態仍使用各自的固定顏色。
 - 對話選單會提示操作仍在讀取，讀取失敗時可就地重試。AgentKib 正在跟隨 Codex App 對話時，可以在桌面或配對 Web 為對話重新命名。
+- Devin CLI 支援相應操作時，可以從對話選單重新命名或刪除閒置的 Devin 對話。
 - Claude Code 可見的進度更新會以一般回覆顯示，保留在原本的工具步驟之間。
 - 託管 Claude Code 暫時無法讀取完整的上下文用量時，會保留上次讀數。壓縮後會先顯示 Token 數，讀到新的上下文視窗後再顯示百分比。重新啟動後可以恢復已確認的讀數。
 - 只有顯示資訊更新時，對話設定仍可儲存。對話或可寫入的設定有實質變更時，需要重新讀取。權限已變更時，如果 Claude Code 排程收到延遲的拒絕，會依目前的工作區授權重新判斷。
@@ -71,6 +74,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 対応する macOS では、メニューバーのポップオーバーがシステム標準の Liquid Glass を使います。無効なカードと履歴カードの文字を読みやすくし、利用上限の情報が古い場合は状態を表示します。
 - デスクトップとペアリング済みの Web で 6 種類のアクセントテーマを使えます。メニューとカードの明暗の配色をそろえ、アクセントを変えてもセッションの状態色は一定です。
 - セッションのメニューに操作の読み込み状態が表示され、失敗したときはその場で再試行できます。AgentKib が Codex App の会話をフォロー中でも、デスクトップやペアリング済みの Web から会話名を変更できます。
+- Devin CLI が対応している場合、アイドル状態の Devin セッションをメニューから名前変更または削除できます。
 - Claude Code の表示対象となる進捗更新を通常の返信と同じように表示し、元のツール処理の間に残します。
 - 管理中の Claude Code は、完全なコンテキスト使用量を取得できない間、直前の値を表示します。圧縮後はトークン数を表示し、新しいコンテキストウィンドウが確認できると割合表示に戻ります。確認済みの値は再起動後に復元できます。
 - 表示情報だけが更新されたときは、開いていたセッション設定をそのまま保存できます。会話や書き込み可能な設定が変わったときは、最新の状態を読み直します。権限変更の後に Claude Code の予定メッセージへ以前の拒否が返った場合は、現在のワークスペース権限を確認します。

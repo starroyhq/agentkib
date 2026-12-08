@@ -9014,6 +9014,61 @@ describe("a managed Codex turn that meets the usage limit", () => {
     );
   });
 
+  it("keeps a lost native add fenced until a new writer can read the same thread", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    f.setReadTurns([{ id: "finished-turn", status: "completed", itemsView: "full", items: [] }]);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const writer = f.servers.at(-1)!;
+    for (const text of ["Unconfirmed add", "Next"])
+      expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+    writer.complete();
+    const [row] = await provider.ownerWaitScheduleList();
+    expect(row).toMatchObject({ hostQueue: true, paused: false, next: { kind: "queue" } });
+    const { itemId, requestId, deviceId } = row!.next!;
+    const request = {
+      agent: "codex",
+      hostQueue: true,
+      sessionId: row!.sessionId,
+      runtimeBootId: row!.runtimeBootId,
+      expectedRevision: row!.revision,
+      itemId,
+      requestId,
+      deviceId,
+    };
+    const permit = await provider.ownerWaitSchedule({ ...request, operation: "schedule-prepare" });
+    f.intercept((method) => {
+      if (method === "thread/queue/add") return new Error("lost add reply");
+    });
+    expect(
+      await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      }),
+    ).toMatchObject({ controlOutcome: "unknown" });
+    expect(await provider.ownerWaitScheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: row!.sessionId }),
+    ).toMatchObject({ data: [{ id: itemId, requestId, status: "unknown" }, { text: "Next" }] });
+
+    await writer.close();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 5_000);
+    try {
+      expect(await provider.ownerWaitScheduleList()).toMatchObject([{ paused: true, next: null }]);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(f.servers.at(-1)).not.toBe(writer);
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: row!.sessionId }),
+    ).toMatchObject({ paused: true, data: [{ text: "Next" }] });
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+    expect(f.methods).not.toContain("thread/queue/start");
+  });
+
   it.each(["native queue", "legacy start"] as const)(
     "charges a hosted Codex turn to the actual permit device via %s",
     async (mode) => {

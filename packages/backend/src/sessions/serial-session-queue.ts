@@ -54,9 +54,11 @@ type Permit = {
 };
 
 type CodexRecovery = {
-  outcome: "accepted" | "not-dispatched" | "unknown";
+  outcome: "accepted" | "not-dispatched" | "unknown" | "retired-unconfirmed";
   turnId?: string;
 };
+
+type CodexRecoveryRetry = { requestId: string; retryAt: number; delay: number };
 
 type CodexSerialQueue = {
   canDispatch?(live: State): boolean;
@@ -231,6 +233,7 @@ export class SerialSessionQueue {
   #codexDispatches = new Set<string>();
   #codexStarts = new Set<string>();
   #codexRecovering = new Set<string>();
+  #codexRecoveryRetries = new Map<string, CodexRecoveryRetry>();
 
   constructor(
     dataDir: string,
@@ -305,9 +308,17 @@ export class SerialSessionQueue {
   async #recoverCodexDispatch(scope: QueueScope): Promise<void> {
     if (!this.codex) return;
     const item = this.#state(scope)?.work.find((work) => work.status === "unknown");
-    if (!item || this.#codexDispatches.has(item.requestId) || this.#codexRecovering.has(scope.key))
+    if (!item) {
+      this.#codexRecoveryRetries.delete(scope.key);
       return;
+    }
+    if (this.#codexDispatches.has(item.requestId) || this.#codexRecovering.has(scope.key)) return;
+    const retry = this.#codexRecoveryRetries.get(scope.key);
+    const previous = retry?.requestId === item.requestId ? retry : undefined;
+    if (previous && previous.retryAt > Date.now()) return;
+    const delay = previous ? Math.min(previous.delay * 2, 120_000) : 5_000;
     this.#codexRecovering.add(scope.key);
+    let settled = false;
     try {
       const proof = await this.codex.reconcile(scope.sessionId, item.requestId);
       if (
@@ -319,6 +330,10 @@ export class SerialSessionQueue {
         )
       )
         return;
+      if (proof.outcome === "retired-unconfirmed") {
+        settled = this.#store.retireUnconfirmedScheduleAttempt(scope.key, item.requestId);
+        return;
+      }
       if (proof.outcome === "accepted" && proof.turnId)
         this.codex.observedStart?.(
           scope.sessionId,
@@ -327,8 +342,16 @@ export class SerialSessionQueue {
           proof.turnId,
         );
       this.#settleCodexDispatch(scope, item, proof.outcome);
+      settled = true;
     } finally {
       this.#codexRecovering.delete(scope.key);
+      if (settled) this.#codexRecoveryRetries.delete(scope.key);
+      else
+        this.#codexRecoveryRetries.set(scope.key, {
+          requestId: item.requestId,
+          retryAt: Date.now() + delay,
+          delay,
+        });
     }
   }
 
@@ -738,8 +761,14 @@ export class SerialSessionQueue {
       if (permit.expiresAt >= Date.now()) continue;
       this.#releasePermit(id, permit);
     }
+    const scopes = this.#scopes(activeSerialQueueKeys(this.#store.dataDir));
+    if (this.#codexRecoveryRetries.size) {
+      const active = new Set(scopes.map(({ key }) => key));
+      for (const key of this.#codexRecoveryRetries.keys())
+        if (!active.has(key)) this.#codexRecoveryRetries.delete(key);
+    }
     const sessions = [];
-    for (const scope of this.#scopes(activeSerialQueueKeys(this.#store.dataDir))) {
+    for (const scope of scopes) {
       try {
         if (!this.#state(scope)?.work.some(isPendingWork)) continue;
         if (this.codex) await this.#recoverCodexDispatch(scope);

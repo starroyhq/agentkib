@@ -456,6 +456,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         .mockResolvedValue({ outcome: "not-dispatched" });
       if (firstRead === "unknown") reconcile.mockResolvedValueOnce({ outcome: "unknown" });
       else reconcile.mockRejectedValueOnce(new Error("temporary native read failure"));
+      reconcile.mockResolvedValueOnce({ outcome: "unknown" });
       const f = await fixture("codex", { reconcile });
       await f.control()("queue-add", { text: "First" });
       const first = await f.prepare();
@@ -465,14 +466,31 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       });
       expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
 
-      await f.queue.scheduleList();
-      expect(f.queue.list(f.sessionId).data[0]).toMatchObject({
-        id: first.itemId,
-        requestId: first.requestId,
-        status: "unknown",
-      });
-      await f.queue.scheduleList();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        await f.queue.scheduleList();
+        expect(f.queue.list(f.sessionId).data[0]).toMatchObject({
+          id: first.itemId,
+          requestId: first.requestId,
+          status: "unknown",
+        });
+        now += 1_000;
+        await f.queue.scheduleList();
+        expect(reconcile).toHaveBeenCalledOnce();
+        now += 4_000;
+        await f.queue.scheduleList();
+        expect(reconcile).toHaveBeenCalledTimes(2);
+        now += 9_999;
+        await f.queue.scheduleList();
+        expect(reconcile).toHaveBeenCalledTimes(2);
+        now += 1;
+        await f.queue.scheduleList();
+      } finally {
+        clock.mockRestore();
+      }
       expect(reconcile.mock.calls).toEqual([
+        [f.sessionId, first.requestId],
         [f.sessionId, first.requestId],
         [f.sessionId, first.requestId],
       ]);
@@ -482,6 +500,36 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(f.requests).toEqual([]);
     },
   );
+
+  it("retires a missing Codex add with its original IDs and waits for manual resume", async () => {
+    const reconcile = vi.fn(async () => ({ outcome: "retired-unconfirmed" as const }));
+    const f = await fixture("codex", { reconcile });
+    await f.control()("queue-add", { text: "Unconfirmed native add" });
+    await f.control()("queue-add", { text: "Next" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch) => {
+      dispatch();
+      throw new Error("lost reply after the native add");
+    });
+    expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+    const reopened = f.open("new-boot");
+    expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
+    const scope = reopened.scope(f.sessionId)!;
+    expect(reopened.stateStore.peek(scope.key)?.work).toMatchObject([
+      {
+        id: first.itemId,
+        requestId: first.requestId,
+        status: "cancelled",
+        outcomeUnconfirmed: true,
+      },
+      { status: "pending" },
+    ]);
+    expect(f.requests).toEqual([]);
+    expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+    expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
+  });
 
   it("checks a Codex permit again after fencing if the user pauses", async () => {
     const f = await fixture("codex", unknownCodexAttempt);

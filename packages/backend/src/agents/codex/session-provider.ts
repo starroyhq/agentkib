@@ -44,7 +44,6 @@ import {
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
 import { CodexHostQueue, hostQueueMode, readCodexHostQueueRecord } from "./codex-host-queue";
-import { reconcileCodexHostQueue } from "./codex-host-queue-native";
 import {
   managedCommandReconciles,
   managedSettingsEvidenceMatches,
@@ -782,8 +781,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       runtimeBootId: this.host.runtimeBootId,
       expectedRevision: observed.revision,
     };
-    const runner = await this.#hostQueueRunner(record, request);
-    return reconcileCodexHostQueue(runner.session, record.native_id, requestId);
+    await this.#hostQueueRunner(record, request);
+    return this.#hostQueue.recover(() => this.#managedRunners.get(id), record.native_id, requestId);
   }
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);

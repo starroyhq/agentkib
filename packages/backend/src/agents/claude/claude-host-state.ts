@@ -1305,6 +1305,22 @@ export class ClaudeHostStateStore {
     });
   }
 
+  retireUnconfirmedScheduleAttempt(sessionId: string, requestId: string): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        const work = state.work.find(
+          (item) => item.requestId === requestId && item.status === "unknown",
+        );
+        if (!work) return false;
+        retireScheduleWork(state, work, false);
+        state.revision++;
+        return true;
+      },
+      (retired) => retired,
+    );
+  }
+
   /** A confirmed quit continuation may lift the boot's pause, keeping other holds intact. */
   resumeQueueAfterQuit(sessionId: string): boolean {
     return this.#transaction(sessionId, (state) => {

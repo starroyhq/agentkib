@@ -6,7 +6,7 @@ import { managedRecordSchema } from "./managed-session-catalog";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { ManagedRecord } from "./managed-records";
 import { managedTurnSettings } from "./managed-policy";
-import { dispatchCodexHostQueue } from "./codex-host-queue-native";
+import { dispatchCodexHostQueue, reconcileCodexHostQueue } from "./codex-host-queue-native";
 import {
   codexHostQueueSettingsMatch,
   ensureCodexHostQueueSettings,
@@ -64,6 +64,7 @@ const writes = new Set([
 export class CodexHostQueue {
   readonly serial: SerialSessionQueue;
   #waiting = new Map<string, { revision: number; waiting: boolean }>();
+  #nativeAddAttempts = new WeakMap<CodexAppServerSession, string>();
 
   constructor(
     dataDir: string,
@@ -225,6 +226,37 @@ export class CodexHostQueue {
   forget(id: string) {
     this.#waiting.delete(id);
   }
+  async recover(
+    currentRunner: () =>
+      | {
+          session: CodexAppServerSession;
+          state: { nativeId: string | null };
+          retiring?: boolean;
+          leaseReleased?: boolean;
+        }
+      | undefined,
+    nativeId: string,
+    requestId: string,
+  ) {
+    const runner = currentRunner();
+    const ownsThread = () =>
+      runner &&
+      runner === currentRunner() &&
+      runner.state.nativeId === nativeId &&
+      runner.session.connected &&
+      !runner.retiring &&
+      !runner.leaseReleased;
+    if (!runner || !ownsThread()) return { outcome: "unknown" as const };
+    // A writable attachment to the same native thread excludes an earlier writer. On
+    // the original connection, an unacknowledged add can still reach the native queue.
+    return reconcileCodexHostQueue(
+      runner.session,
+      nativeId,
+      requestId,
+      () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
+    );
+  }
+
   async dispatch({
     session,
     nativeId,
@@ -295,6 +327,7 @@ export class CodexHostQueue {
       beforeAdd: () => {
         checkSettings();
         attempt.beforeWrite();
+        this.#nativeAddAttempts.set(session, requestId);
       },
       beforeStart: checkSettings,
     });

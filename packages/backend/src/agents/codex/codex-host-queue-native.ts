@@ -14,6 +14,8 @@ export type CodexHostQueueOutcome =
   | { outcome: "not-dispatched"; reason?: string }
   | { outcome: "unknown" };
 
+type CodexHostQueueRecovery = CodexHostQueueOutcome | { outcome: "retired-unconfirmed" };
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -41,12 +43,12 @@ function fullTurnHistory(turn: unknown): boolean {
   );
 }
 
-async function proofOfTurn(
+async function proofOfTurn<Missing extends "not-dispatched" | "retired-unconfirmed" = never>(
   session: Session,
   threadId: string,
   requestId: string,
-  afterVerifiedWithdrawal = false,
-): Promise<CodexHostQueueOutcome> {
+  onCompleteAbsence?: () => Missing | undefined,
+): Promise<CodexHostQueueOutcome | { outcome: Missing }> {
   try {
     const result = await session.request("thread/read", { threadId, includeTurns: true });
     const thread = isObject(result) && result.thread;
@@ -60,8 +62,10 @@ async function proofOfTurn(
           ),
       );
       if (matched.length === 1) return acceptedTurn(matched[0]) ?? { outcome: "unknown" };
-      if (matched.length === 0 && afterVerifiedWithdrawal && thread.turns.every(fullTurnHistory))
-        return { outcome: "not-dispatched" };
+      if (matched.length === 0 && onCompleteAbsence && thread.turns.every(fullTurnHistory)) {
+        const outcome = onCompleteAbsence();
+        if (outcome) return { outcome };
+      }
     }
   } catch {
     // Incomplete history or a lost read cannot retire the dispatch fence.
@@ -86,7 +90,12 @@ async function withdraw(
   } catch {
     // A missing or ambiguous delete response still allows positive turn recovery.
   }
-  return proofOfTurn(session, threadId, requestId, deleted && proof === "history");
+  return proofOfTurn(
+    session,
+    threadId,
+    requestId,
+    deleted && proof === "history" ? () => "not-dispatched" as const : undefined,
+  );
 }
 
 /** The caller serializes this operation and records the dispatch fence in beforeAdd. */
@@ -144,7 +153,7 @@ export async function dispatchCodexHostQueue(
     const invalidRequest =
       startDispatched && error instanceof CodexAppServerError && error.code === -32600;
     if (invalidRequest && error.message === `queued submission not found: ${queuedSubmissionId}`)
-      return proofOfTurn(session, threadId, requestId);
+      return proofOfTurn<never>(session, threadId, requestId);
     const refused =
       error instanceof CodexAppServerError &&
       error.code !== undefined &&
@@ -161,12 +170,34 @@ export async function reconcileCodexHostQueue(
   session: Session,
   threadId: string,
   requestId: string,
-): Promise<CodexHostQueueOutcome> {
+): Promise<CodexHostQueueOutcome>;
+export async function reconcileCodexHostQueue(
+  session: Session,
+  threadId: string,
+  requestId: string,
+  retiredWriter: () => boolean,
+): Promise<CodexHostQueueRecovery>;
+export async function reconcileCodexHostQueue(
+  session: Session,
+  threadId: string,
+  requestId: string,
+  retiredWriter?: () => boolean,
+): Promise<CodexHostQueueRecovery> {
   let queuedSubmissionId: string | undefined;
+  let completeAbsence = false;
   try {
     const queue = await readManagedQueue(session, threadId, 100);
     if (queue.complete) {
       const matches = queue.data.filter((item) => item.clientUserMessageId === requestId);
+      completeAbsence =
+        matches.length === 0 &&
+        queue.data.every(
+          (row) =>
+            typeof row.id === "string" &&
+            row.id.length > 0 &&
+            (row.clientUserMessageId === null || typeof row.clientUserMessageId === "string"),
+        ) &&
+        new Set(queue.data.map(({ id }) => id)).size === queue.data.length;
       const item = matches.length === 1 ? matches[0] : undefined;
       if (
         typeof item?.id === "string" &&
@@ -181,5 +212,7 @@ export async function reconcileCodexHostQueue(
   return queuedSubmissionId
     ? // A crash after starting a turn but before removing its row can leave both pieces of evidence.
       withdraw(session, threadId, requestId, queuedSubmissionId, "history")
-    : proofOfTurn(session, threadId, requestId);
+    : proofOfTurn(session, threadId, requestId, () =>
+        completeAbsence && retiredWriter?.() ? "retired-unconfirmed" : undefined,
+      );
 }

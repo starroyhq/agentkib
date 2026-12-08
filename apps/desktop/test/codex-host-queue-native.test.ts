@@ -55,6 +55,7 @@ function session(steps: Array<[string, unknown]>) {
     dispatch: () =>
       dispatchCodexHostQueue({ request }, threadId, requestId, input, { beforeAdd, beforeStart }),
     recover: () => reconcileCodexHostQueue({ request }, threadId, requestId),
+    recoverRetired: () => reconcileCodexHostQueue({ request }, threadId, requestId, () => true),
   };
 }
 
@@ -310,6 +311,33 @@ describe("managed Codex host queue native recovery", () => {
       ]);
       await expect(f.recover()).resolves.toEqual({ outcome: "unknown" });
       expect(f.frames.map(([method]) => method)).not.toContain("thread/queue/delete");
+    },
+  );
+
+  it("settles a retired writer's missing add as unconfirmed without making a native write", async () => {
+    const f = session([
+      ["thread/queue/list", { data: [otherRow], nextCursor: null }],
+      ["thread/read", history("different-request")],
+    ]);
+    await expect(f.recoverRetired()).resolves.toEqual({ outcome: "retired-unconfirmed" });
+    expect(f.frames.map(([method]) => method)).toEqual(["thread/queue/list", "thread/read"]);
+  });
+
+  it.each([
+    [new Error("list unavailable"), history("different-request")],
+    [{ data: [{ id: "missing-client-id" }], nextCursor: null }, history("different-request")],
+    [
+      { data: [], nextCursor: null },
+      { thread: { id: threadId, turns: [{ id: "summary", itemsView: "summary", items: [] }] } },
+    ],
+  ])(
+    "keeps a retired writer's fence when the absence evidence is incomplete %#",
+    async (rows, turns) => {
+      const f = session([
+        ["thread/queue/list", rows],
+        ["thread/read", turns],
+      ]);
+      await expect(f.recoverRetired()).resolves.toEqual({ outcome: "unknown" });
     },
   );
 

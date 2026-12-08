@@ -26,7 +26,7 @@
 | `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `runtime` | `claude-bridge/lead-report-receipts/{uuid}.json`  | `claude-bridge-reports.ts`                                 | 终端收据按绑定保存。字段兼容失败影响同绑定汇报去重。                                           |
 | `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
-| `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。旧接管重建会移除部分新字段。 |
+| `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。U297 新增可选 `snapshot.backgroundTasks[].commandTitle`，为脱敏后的首段标题，最多 120 字。落盘只保留可识别的命令名和省略标记，避免保存命令全文、参数、路径和密钥。读取忽略无效值。旧记录缺少该字段、旧接管重建丢弃该字段时，继续用原有描述或空标题。 |
 | `runtime` | `claude-managed/{session-id}.lock`                | `claude-managed-read.ts`                                   | 每会话写入锁，影响该会话。                                                                     |
 | `runtime` | `codex-managed/executions.sqlite{sqlite-sidecar}` | `managed-ledger.ts`、下表各模块                            | 单库多格式，往返检查现有 schema、回执、主控、报告和设置。                                      |
 | `runtime` | `remote/devices.json`                             | `remote-agent.ts`                                          | 根已知字段类型严格，条目未知键保留。失败可能使后台无法启动。                                   |
@@ -50,7 +50,7 @@
 | `profile` | `web/notification-worker-results.json`            | `push/policy.ts`                                           | 严格。失败回默认关，仅影响 Worker 结果开关。                                                   |
 | `profile` | `web/notification-desktop.json`                   | `push/policy.ts`                                           | 严格。失败回各版默认值，仅影响电脑总开关。                                                     |
 | `profile` | `web/notification-desktop-permission-requested`   | `push/policy.ts`、`push/desktop-notification-startup.ts`   | 旧版忽略标记。沙盒禁止触发系统授权。                                                           |
-| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。                       |
+| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。`credentials[].push.activityEnvelopeVersion` 可选，只取 2，且必须和 `activityDetails: 1` 一起出现。旧版忽略该字段。 |
 | `profile` | `web-lan/web-access.json`                         | `web/access-state.ts`、`web/lan-service.ts`                | 同配对规则，另验证局域网绑定。                                                                 |
 | `profile` | `web/attachments/index.json`                      | `web/attachments.ts`                                       | 版本严格，读取失败时附件索引不可用。                                                           |
 | `profile` | `web/attachments/requests.json`                   | `web/attachments.ts`                                       | 版本严格，读取失败时附件请求记录不可用。                                                       |
@@ -78,14 +78,15 @@
 
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。 |
-| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1 并忽略多出的字段，也会保留系统暂停。未知队列种类或阶段可能永远不派发。登录暂停沿用 `paused` 和 `reason: "claude-auth-failed"`，不识别该原因的旧版按用户暂停处理，需要手动恢复。开轮未执行的项保留原队列 ID 和独立旧回执，转用新派发号。部分执行的续跑沿用 `kind: "continue"`，`id` 使用 `claude-login-continue:` 加原轮次号去重。旧版能读到续跑项，但按旧优先级取队列。Claude 队列不存全局保持、账号或配置路径。 |
+| `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。Devin 和 Antigravity 的排队汇报复用回执的 `projectAgentLeadCreatedAt` 核对主控代次。可选 `projectAgentReportRouting` 只记报告类型、来源和计时，正文留在队列。暂停或同代换设备时，编排先接回现有待投账本，再删队列项。编辑沿用原代次及路由。能识别为报告但缺代次的旧项按未派发结清。 |
+| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1 并忽略多出的字段，也会保留系统暂停。未知队列种类或阶段可能永远不派发。登录暂停沿用 `paused` 和 `reason: "claude-auth-failed"`，不识别该原因的旧版按用户暂停处理，需要手动恢复。开轮未执行的项保留原队列 ID 和独立旧回执，转用新派发号。部分执行的续跑沿用 `kind: "continue"`，`id` 使用 `claude-login-continue:` 加原轮次号去重。旧版能读到续跑项，但按旧优先级取队列。Claude 队列不存全局保持、账号或配置路径。派发前需用户处理的设置或工作区拒因沿用 v1 的 `paused` 与字符串 `reason`。旧版按普通暂停读取，可手动恢复。 |
 | `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
 | `worker_dispatches` | `orchestration/worker-dispatch-ledger.ts` | U308。仅存本机 `codex-managed/executions.sqlite`，首次派活时建表，沿用已有 schema 版本。每次派活一行，记录原请求号、主控和 Worker 会话 ID、工作区 ID、设备 ID、操作（发送、插话、排队）、来源（主控派活或宿主转发）、Worker 名称、角色标签、派活标题（最多 200 字）、正文的 UTF-16 起点、整段文字的 SHA-256 指纹、状态、原因和回执核对标记。不存正文。每个主控按写入顺序仅保留最近 2,000 次，写入时同一事务裁剪旧行，淘汰后对应工具行按普通工具行显示。移出 Worker 或释放主控后保留，主控会话实际删除时整批清理。手机和 Web 仅经按读取授权裁剪的派活卡投影取值。旧宿主忽略表。 |
+| `worker_dispatch_queue_items` | `orchestration/worker-dispatch-ledger.ts` | U308。仅存本机，首次绑定宿主排队派活时创建。入队时在同一事务写入 Worker 会话 ID、稳定队列项 ID 和派活号。插话认领事务为该项记录插话请求号。调度尝试号只由队列保存。对应记录随所属派活被裁剪或主控会话删除而级联清理。旧宿主忽略该表。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。合批封口后可选的 `batchDeadline` 只记录原窗口截止时间，供汇报超时提醒计时，旧版忽略。原有 `legacyUnconfirmedReports` 仍是正文数组，追加时保留最近 32 篇且正文合计最多 512,000 UTF-8 字节，从最旧整篇淘汰。结清记录区分路由扣留与未确认送达，不从数组位置推断。 扣留的旧汇报记为 `retained`，表示宿主扣下未投。正文受留档上限约束，单篇超过 512,000 字节时不留正文。以后放宽任何来源的单篇上限，同一 PR 中复核此规则。移交写入可选的 `previousLeadSessionId` 和 `transferredAt`，旧版照常读写并保留。 |
 | `user_todos` | `orchestration/user-todo-store.ts`、`orchestration/lead-transfer.ts` | 待办回复在原 JSON 的可选 `reply.targetSessionId` 绑定实际目标。移交为已认领的早期待办补齐该键，尚未认领的恢复为待选。旧版忽略目标键，无法核对已移交条目的旧目标回执，升级后继续核对。 |
 | `orchestration_released_worker_tasks` | `orchestration/released-worker-tasks.ts` | 取消主控或移出 Worker 时，同一事务保留仍可能迟到的任务身份与释放时间：没有开始且未证实未派发，或已开始且没有终报去重键。删除会话时清该会话的行，未开始的请求结清为未派发时由触发器清行。每会话最多 200 行，超出时删最早的行并记诊断。旧版照常读取委派与回执，回执触发器同样可清行。新版重启后继续过滤已留档的原轮次。 |
-| `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
+| `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。额度读取完成前的 `quota-turn:` 事件键记录已核实的终态，结清时与原轮次、报告键在同一事务替换，移出 Worker 时随其键清理。旧版忽略临时键，仍可读取原有格式的已结清键。                         |
 | `user_todos` | `orchestration/user-todo-store.ts` | JSON 行的可选 `blockingNoticeIssued` 记录已发起阻塞提醒。旧宿主照常读写条目。新版编辑旧的阻塞条目时按已提醒处理。该字段只影响提醒去重。 |
 | `quota_snapshot`、`quota_provider_status` | `quota.ts`、`store.ts` | 原生采样复用现有存储。快照逐来源整份替换，失败退避记在状态行。组织 ID 和账号键留在读取进程，旧采集缓存不进入原生额度回包。 |
 | `quota_selector_migration` | `quota-projection.ts` | 按需创建内部表，不升共享 `schema_version`。每来源一行，按旧偏好选择的摘要分开记录，证据值仅含旧账号 ID 和邮箱，或「窗口不分账号」标记。随样本替换在同一事务写入，选择匹配后逐项清除，整行迁完就删。旧宿主及状态、快照和诊断回包不读取此表。受支持的升级起点已无旧选择后，按 U45 删除，至少保留到 0.38.0（含）。 |
@@ -95,6 +96,8 @@
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
 | `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
+
+`claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
 
 ## 复跑
 

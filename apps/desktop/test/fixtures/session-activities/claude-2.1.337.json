@@ -1,0 +1,324 @@
+{
+  "description": "Claude Code 2.1.337 native JSONL captured against an isolated loopback mock. IDs are replaced and provider text and commands are synthetic.",
+  "parent": [
+    {
+      "type": "assistant",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.178Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "name": "Agent",
+            "id": "toolu_u147_0",
+            "input": {
+              "description": "Foreground review",
+              "prompt": "Synthetic U147 child first sentence 0.\nSecond sentence.",
+              "subagent_type": "general-purpose"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.194Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_u147_0",
+            "content": "Synthetic asynchronous dispatch acknowledgement"
+          }
+        ]
+      },
+      "toolUseResult": {
+        "status": "async_launched",
+        "isAsync": true,
+        "agentId": "a000000000000001"
+      }
+    },
+    {
+      "type": "assistant",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.200Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "name": "Agent",
+            "id": "toolu_u147_1",
+            "input": {
+              "description": "Background review",
+              "prompt": "Synthetic U147 child first sentence 1.\nSecond sentence.",
+              "subagent_type": "general-purpose",
+              "run_in_background": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.206Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_u147_1",
+            "content": "Synthetic asynchronous dispatch acknowledgement"
+          }
+        ]
+      },
+      "toolUseResult": {
+        "status": "async_launched",
+        "isAsync": true,
+        "agentId": "a000000000000002"
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.292Z",
+      "version": "2.1.337",
+      "promptSource": "system",
+      "rowSource": "recorded",
+      "origin": {
+        "kind": "task-notification",
+        "producer": "session-task",
+        "runId": "synthetic-run-4"
+      },
+      "turnOrigin": "task_notification",
+      "message": {
+        "role": "user",
+        "content": "<task-notification>\n<task-id>a000000000000001</task-id>\n<tool-use-id>toolu_u147_0</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Foreground review\" finished</summary>\n</task-notification>"
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000001",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:31:57.300Z",
+      "version": "2.1.337",
+      "promptSource": "system",
+      "rowSource": "recorded",
+      "origin": {
+        "kind": "task-notification",
+        "producer": "session-task",
+        "runId": "synthetic-run-5"
+      },
+      "turnOrigin": "task_notification",
+      "message": {
+        "role": "user",
+        "content": "<task-notification>\n<task-id>a000000000000002</task-id>\n<tool-use-id>toolu_u147_1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Background review\" finished</summary>\n</task-notification>"
+      }
+    }
+  ],
+  "children": [
+    [
+      {
+        "type": "user",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "a000000000000001",
+        "isSidechain": true,
+        "timestamp": "2026-12-07T10:31:57.186Z",
+        "version": "2.1.337",
+        "message": {
+          "role": "user",
+          "content": "Synthetic U147 child first sentence 0.\nSecond sentence."
+        }
+      },
+      {
+        "type": "assistant",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "a000000000000001",
+        "isSidechain": true,
+        "timestamp": "2026-12-07T10:31:57.241Z",
+        "version": "2.1.337",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Synthetic U147 child finished."
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "type": "user",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "a000000000000002",
+        "isSidechain": true,
+        "timestamp": "2026-12-07T10:31:57.203Z",
+        "version": "2.1.337",
+        "message": {
+          "role": "user",
+          "content": "Synthetic U147 child first sentence 1.\nSecond sentence."
+        }
+      },
+      {
+        "type": "assistant",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "a000000000000002",
+        "isSidechain": true,
+        "timestamp": "2026-12-07T10:31:57.271Z",
+        "version": "2.1.337",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Synthetic U147 child finished."
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  "commands": [
+    {
+      "type": "assistant",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:21.655Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "name": "Bash",
+            "id": "toolu_bgprobe_1",
+            "input": {
+              "command": "sleep 1; printf \"synthetic-audit\\n\"",
+              "description": "Background probe",
+              "run_in_background": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "assistant",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:21.671Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "name": "Bash",
+            "id": "toolu_bgprobe_1b",
+            "input": {
+              "command": "sleep 1; /usr/bin/false",
+              "description": "Second background probe",
+              "run_in_background": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:21.743Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_bgprobe_1",
+            "is_error": false,
+            "content": "Synthetic asynchronous dispatch acknowledgement"
+          }
+        ]
+      },
+      "toolUseResult": {
+        "backgroundTaskId": "b00000001",
+        "interrupted": false
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:21.767Z",
+      "version": "2.1.337",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_bgprobe_1b",
+            "is_error": false,
+            "content": "Synthetic asynchronous dispatch acknowledgement"
+          }
+        ]
+      },
+      "toolUseResult": {
+        "backgroundTaskId": "b00000002",
+        "interrupted": false
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:22.810Z",
+      "version": "2.1.337",
+      "promptSource": "system",
+      "rowSource": "recorded",
+      "origin": {
+        "kind": "task-notification",
+        "producer": "session-task",
+        "runId": "synthetic-command-run-4"
+      },
+      "turnOrigin": "task_notification",
+      "message": {
+        "role": "user",
+        "content": "<task-notification>\n<task-id>b00000001</task-id>\n<tool-use-id>toolu_bgprobe_1</tool-use-id>\n<status>completed</status>\n</task-notification>"
+      }
+    },
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-0000-0000-000000000002",
+      "isSidechain": false,
+      "timestamp": "2026-12-07T10:33:22.844Z",
+      "version": "2.1.337",
+      "promptSource": "system",
+      "rowSource": "recorded",
+      "origin": {
+        "kind": "task-notification",
+        "producer": "session-task",
+        "runId": "synthetic-command-run-5"
+      },
+      "turnOrigin": "task_notification",
+      "message": {
+        "role": "user",
+        "content": "<task-notification>\n<task-id>b00000002</task-id>\n<tool-use-id>toolu_bgprobe_1b</tool-use-id>\n<status>failed</status>\n</task-notification>"
+      }
+    }
+  ]
+}

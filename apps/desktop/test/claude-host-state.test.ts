@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -39,6 +40,7 @@ import {
 } from "../../../packages/backend/src/worker-report-ledger";
 
 import {
+  appendClaudeQueuedInput,
   claudeWorkerControlInput,
   claudeWorkerQueueBlocked,
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
@@ -671,9 +673,229 @@ it("marks only a scheduled quota continuation on the Worker start observer", asy
   started(queue.requestId, "queued-turn");
   expect(taskStarted.mock.calls).toEqual([
     [sessionId, continuation.requestId, "continued-turn", undefined, true],
-    [sessionId, queue.originRequestId, "queued-turn"],
+    [sessionId, queue.originRequestId, "queued-turn", undefined, undefined, queue.id],
   ]);
 });
+
+it.each([
+  ["start", "sent"],
+  ["restart", "sent"],
+  ["delete", "not-dispatched"],
+  ["delete rollback", "queued"],
+  ["delete projection failure", "queued"],
+  ["steer", "sent"],
+  ["steer as current queue owner", "sent"],
+  ["interrupted steer", "unknown"],
+  ["refused steer", "not-dispatched"],
+  ["wrong workspace steer receipt", "queued"],
+])(
+  "settles the original Claude dispatch after a queue retry and edit (%s)",
+  async (evidence, expectedStatus) => {
+    const { directory, sessionId, store } = await fixture();
+    const leadId = randomUUID();
+    const requestId = randomUUID();
+    const registry = new LeadRegistry(directory, store.bootId);
+    const changed = vi.fn();
+    const ledger = new WorkerDispatchLedger(registry, changed);
+    const now = new Date().toISOString();
+    const worker = {
+      id: randomUUID(),
+      sessionId,
+      name: "worker-1",
+      agent: "claude-code" as const,
+      workspaceId: "workspace",
+      policyId: null,
+      title: null,
+      createdAt: now,
+      reportedTurns: [],
+      lastReport: null,
+    };
+    const input = "Synthetic dispatch task";
+    const status = () => {
+      const database = openManagedLedger(directory)!;
+      try {
+        return database
+          .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+          .get(requestId)?.status;
+      } finally {
+        database.close();
+      }
+    };
+    try {
+      const lead = registry.create({
+        sessionId: leadId,
+        deviceId: "device-a",
+        createdAt: now,
+        paused: false,
+        reason: null,
+        scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+      });
+      registry.registerWorkers(leadId, () => [worker], null);
+      const request = { requestId, operation: "queue-add" as const, text: input };
+      ledger.registerTask(lead, worker, request, undefined, input.length, undefined)!();
+      ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+      const add = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+      store.command(sessionId, add, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(add, state, database, sessionId, [], () => input),
+      );
+      const first = store.peek(sessionId)!.work[0]!;
+      const mapping = openManagedLedger(directory)!;
+      try {
+        mapping.exec(`
+        CREATE TRIGGER fail_dispatch_mapping_rewrite BEFORE UPDATE ON worker_dispatch_queue_items
+        WHEN NEW.steer_request_id IS OLD.steer_request_id
+        BEGIN SELECT RAISE(FAIL, 'retry must not update the work mapping'); END;
+      `);
+      } finally {
+        mapping.close();
+      }
+      const editedOrigin = randomUUID();
+      store.update(sessionId, (state) => {
+        state.work[0]!.originRequestId = editedOrigin;
+      });
+      store.claim(sessionId, first.id, first.deviceId);
+      claimManagedCommand(directory, first.requestId, sessionId, first.requestId, first.deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+      });
+      expect(
+        store.recoverScheduleDispatch(sessionId, {
+          itemId: first.id,
+          requestId: first.requestId,
+          deviceId: first.deviceId,
+        }),
+      ).toBe("not-dispatched");
+      const retry = store.next(sessionId)!.requestId;
+      expect(retry).not.toBe(first.requestId);
+      const restarted = new ClaudeHostStateStore(directory, randomUUID());
+      const started = scheduledWorkerStart(restarted, sessionId, () => ({
+        taskStarted: (id, origin, _turn, _title, _continuation, queueItemId) =>
+          ledger.started(id, origin, queueItemId),
+        turnEnded: vi.fn(),
+        waiting: vi.fn(),
+        controlled: vi.fn(),
+        isWorker: () => true,
+      }));
+      started(first.requestId, "late");
+      ledger.started("different-worker", requestId, first.id);
+      expect(status()).toBe("queued");
+      changed.mockClear();
+      let steerRequestId: string | null = null;
+      if (evidence === "start") {
+        started(retry, "current");
+      } else if (evidence === "restart") {
+        store.claim(sessionId, first.id, first.deviceId);
+        store.dispatched(sessionId, first.id);
+        const recovered = restarted.read(sessionId);
+        expect(recovered.work[0]).toMatchObject({ requestId: retry, status: "unknown" });
+        restarted.retireScheduleDispatchAfterReconcile(
+          sessionId,
+          [first.requestId],
+          undefined,
+          true,
+        );
+        expect(status()).toBe("queued");
+        restarted.retireScheduleDispatchAfterReconcile(sessionId, [retry], undefined, true);
+        expect(restarted.peek(sessionId)!.work[0]!.status).toBe("succeeded");
+      } else if (evidence.startsWith("delete")) {
+        const database = openManagedLedger(directory)!;
+        try {
+          if (evidence === "delete rollback")
+            database.exec(`
+              CREATE TRIGGER fail_queue_delete BEFORE UPDATE ON claude_host_states
+              BEGIN SELECT RAISE(ABORT, 'synthetic queue state write failure'); END;
+            `);
+          if (evidence === "delete projection failure")
+            database.exec(`
+              CREATE TRIGGER fail_dispatch_settlement BEFORE UPDATE ON worker_dispatches
+              BEGIN SELECT RAISE(FAIL, 'synthetic dispatch projection failure'); END;
+            `);
+        } finally {
+          database.close();
+        }
+        const remove = () =>
+          store.command(
+            sessionId,
+            {
+              operation: "queue-delete",
+              queuedSubmissionId: first.id,
+              requestId: randomUUID(),
+              deviceId: first.deviceId,
+            },
+            worker.workspaceId,
+            (state) => {
+              state.work[0]!.status = "cancelled";
+              return {};
+            },
+          );
+        if (evidence === "delete rollback") {
+          expect(remove).toThrow("synthetic queue state write failure");
+          expect(store.peek(sessionId)!.work[0]!.status).toBe("pending");
+        } else {
+          expect(remove()).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+          expect(store.peek(sessionId)!.work[0]!.status).toBe("cancelled");
+        }
+      } else {
+        const steerId = randomUUID();
+        steerRequestId = steerId;
+        const steerEvidence = {
+          operation: "queue-steer",
+          workspaceId:
+            evidence === "wrong workspace steer receipt" ? "other-workspace" : worker.workspaceId,
+        };
+        if (evidence === "steer as current queue owner") {
+          const before = store.peek(sessionId)!.work[0]!;
+          store.update(sessionId, (state) => {
+            state.work[0]!.deviceId = "device-b";
+          });
+          expect(() =>
+            store.dispatchQueueSteer(sessionId, before, steerId, steerId, steerEvidence),
+          ).toThrow("queue-item-unavailable");
+        }
+        const nowQueued = store.peek(sessionId)!.work[0]!;
+        store.dispatchQueueSteer(sessionId, nowQueued, steerId, steerId, steerEvidence);
+        if (evidence !== "interrupted steer") {
+          const accepted = evidence !== "refused steer";
+          finishManagedCommand(directory, steerId, {
+            accepted,
+            controlOutcome: accepted ? "accepted" : "not-dispatched",
+          });
+        }
+        if (evidence === "interrupted steer") ledger.reconcile();
+        else ledger.readReceipt(steerId);
+      }
+      if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
+      else expect(changed).toHaveBeenCalledExactlyOnceWith(leadId);
+      expect(status()).toBe(expectedStatus);
+      expect(restarted.peek(sessionId)!.work[0]).toMatchObject({
+        originRequestId: editedOrigin,
+        id: first.id,
+        requestId: retry,
+      });
+      const database = openManagedLedger(directory)!;
+      try {
+        expect(
+          database
+            .prepare("SELECT * FROM worker_dispatch_queue_items WHERE worker_id=? AND work_id=?")
+            .get(sessionId, first.id),
+        ).toEqual({
+          dispatch_id: requestId,
+          work_id: first.id,
+          worker_id: sessionId,
+          steer_request_id: steerRequestId,
+        });
+        ledger.removeLead(leadId);
+        expect(
+          database.prepare("SELECT count(*) AS count FROM worker_dispatch_queue_items").get(),
+        ).toEqual({ count: 0 });
+      } finally {
+        database.close();
+      }
+    } finally {
+      ledger.close();
+    }
+  },
+);
 
 function changeSavedHostState(
   directory: string,

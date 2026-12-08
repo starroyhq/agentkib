@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
+  type SessionSchedule,
+} from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
@@ -19,6 +23,7 @@ export type TaskStartObserver = (
   sessionId: string,
   requestId: string,
   continuation?: boolean,
+  queueItemId?: string,
 ) => void;
 
 export function scheduledWorkerStart(
@@ -27,9 +32,11 @@ export function scheduledWorkerStart(
   getObserver: () => WorkerObserver | undefined,
 ) {
   return (requestId: string, turnId?: string) =>
-    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
+    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation, queueItemId) => {
       const observer = getObserver();
-      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+      if (queueItemId)
+        observer?.taskStarted?.(id, origin, turnId, undefined, continuation, queueItemId);
+      else if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
       else observer?.taskStarted?.(id, origin, turnId);
     });
 }
@@ -44,11 +51,10 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(
-      sessionId,
-      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
-      ...(scheduled?.kind === "continue" ? [true] : []),
-    );
+    const origin = scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId;
+    if (scheduled?.kind === "queue") notify(sessionId, origin, undefined, scheduled.id);
+    else if (scheduled?.kind === "continue") notify(sessionId, origin, true);
+    else notify(sessionId, origin);
   });
 }
 
@@ -85,6 +91,55 @@ const observedPauseReasons = new Set([
   "turn-failed",
 ]);
 
+const scheduleSettingsRefusals = new Set([
+  "unsupported-model",
+  "unsupported-effort",
+  "unsupported-service-tier",
+  "unsupported-permission-mode",
+]);
+
+function isClaudeScheduleActionRefusal(reason: unknown): reason is string {
+  return (
+    typeof reason === "string" &&
+    (scheduleSettingsRefusals.has(reason) ||
+      reason === REMOTE_ERROR_CODES.workspaceNotAllowed ||
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized)
+  );
+}
+
+/** The scheduler sees a durable hold even if it loses the refusal response. */
+export async function withClaudeScheduleActionPause(
+  host: Pick<ClaudeHostStateStore, "pauseAfterScheduleRefusal">,
+  sessionId: string,
+  value: Record<string, unknown>,
+  run: () => Promise<Record<string, unknown>>,
+) {
+  const { operation, itemId, requestId, deviceId } = value;
+  if (
+    (operation !== "schedule-prepare" && operation !== "schedule-dispatch") ||
+    typeof itemId !== "string" ||
+    typeof requestId !== "string" ||
+    typeof deviceId !== "string"
+  )
+    return run();
+  const pause = (reason: unknown) => {
+    if (isClaudeScheduleActionRefusal(reason))
+      host.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason);
+  };
+  const result = await run().catch((error: unknown) => {
+    if (operation === "schedule-prepare" && error instanceof Error) pause(error.message);
+    throw error;
+  });
+  if (result.accepted === false && result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
+    pause(result.error ?? result.reason);
+  return result;
+}
+
+export function resumeClaudeScheduleAfterSettingsChange(state: ClaudeHostState): void {
+  if (state.reason !== null && scheduleSettingsRefusals.has(state.reason))
+    restoreClaudeScheduleGuards(state);
+}
+
 export function claudeUpgradeQueuePaused(state: ClaudeHostState): boolean {
   return state.work.some((work) => work.requiresUpgradeResume && work.status === "pending");
 }
@@ -105,7 +160,9 @@ function hasPendingUserQueue(state: ClaudeHostState): boolean {
 function claudeScheduleNeedsPersonResume(state: ClaudeHostState): boolean {
   return (
     state.paused &&
-    (state.reason === "user-paused" || state.reason?.startsWith("authorization-") === true)
+    (state.reason === "user-paused" ||
+      state.reason?.startsWith("authorization-") === true ||
+      isClaudeScheduleActionRefusal(state.reason))
   );
 }
 
@@ -826,6 +883,7 @@ export function normalizeSchedulePause(
   database: DatabaseSync,
   sessionId: string,
   state: ClaudeHostState,
+  onQueueDelivery: (id: string) => void,
 ): void {
   for (const work of state.work) {
     if (work.status !== "unknown" && !isSchedulePaused(state)) continue;
@@ -847,6 +905,7 @@ export function normalizeSchedulePause(
       receiptProvesScheduleDelivery(result)
     ) {
       retireScheduleWork(state, work, true);
+      if (work.kind === "queue") onQueueDelivery(work.id);
     } else if (work.status === "pending") {
       // Without matching delivery or refusal evidence, a pending item is unsafe to retry.
       work.status = "unknown";

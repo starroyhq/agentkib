@@ -46,6 +46,11 @@ function ShortcutRows({
       label: tr("conversation.alternateFollowUp"),
       keys: alternateFollowUpShortcut(platform === "macos"),
     });
+    rows.push({
+      id: "alternate-web-link-open",
+      label: tr("shortcuts.alternateWebLinkOpen"),
+      keys: `${platform === "macos" ? "⌘" : "Ctrl"} + ${tr("shortcuts.clickLink")}`,
+    });
   }
   return (
     <div className="divide-y divide-border/60">

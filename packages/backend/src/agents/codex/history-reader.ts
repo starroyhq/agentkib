@@ -2,6 +2,8 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { lstatSync } from "node:fs";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
+import { readManagedEventIdentities } from "../../managed-ledger";
+import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
 import { currentTask } from "../../task-executor";
@@ -21,6 +23,32 @@ async function withPlainRollout<T>(
   const plain = await codexRollouts.plain(file, task?.signal);
   task?.checkpoint();
   return read(plain);
+}
+
+/** Keep the rollout's content and metadata, projecting only a verified managed ID. */
+export function projectManagedCodexHistory(
+  dataDir: string,
+  sessionId: string,
+  rows: ConversationEvent[],
+) {
+  const candidates = rows.flatMap(({ codexManagedMessage }) =>
+    codexManagedMessage ? [codexManagedMessage.itemId] : [],
+  );
+  const managed = candidates.length
+    ? new Map(
+        readManagedEventIdentities(dataDir, sessionId, candidates).map((row) => [
+          row.event_id,
+          row,
+        ]),
+      )
+    : undefined;
+  return rows.map(({ codexManagedMessage, ...event }) => {
+    if (!codexManagedMessage || codexManagedMessage.turnId !== event.turn_id) return event;
+    const identity = managed?.get(codexManagedMessage.itemId);
+    return identity?.turn_id === event.turn_id && identity?.kind === event.kind
+      ? { ...event, id: identity.event_id }
+      : event;
+  });
 }
 
 export function createCodexHistoryReader({
@@ -129,7 +157,16 @@ export function createCodexHistoryReader({
       if (!source) throw new Error(unavailable);
       return { native: source.session, transcript: source.transcript, cwd, verify };
     },
-    async events({ native, workspace, offset, count, transcript, retain, imageScanBudget }) {
+    async events({
+      native,
+      workspace,
+      offset,
+      count,
+      transcript,
+      retain,
+      imageScanBudget,
+      codexManagedMessageIds,
+    }) {
       let file = transcript;
       if (!file) {
         currentTask()?.checkpoint();
@@ -146,7 +183,7 @@ export function createCodexHistoryReader({
           offset,
           count,
           "codex",
-          { workspace, cwd: native.cwd ?? workspace },
+          { workspace, cwd: native.cwd ?? workspace, codexManagedMessageIds },
           retain,
           imageScope(native, workspace),
           imageScanBudget,

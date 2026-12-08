@@ -1106,6 +1106,27 @@ export function readManagedEvents(
   }
 }
 
+/** Read only identities for one bounded, verified native message page. */
+export function readManagedEventIdentities(dataDir: string, sessionId: string, ids: string[]) {
+  const database = openManagedLedgerForRead(dataDir);
+  if (!database) return [];
+  try {
+    if (!hasLedgerTable(database, "managed_events")) return [];
+    return database
+      .prepare(
+        `SELECT event_id, event ->> '$.turn_id' AS turn_id, event ->> '$.kind' AS kind
+       FROM managed_events WHERE session_id=? AND event_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(sessionId, JSON.stringify(ids)) as Array<{
+      event_id: string;
+      turn_id: string;
+      kind: string;
+    }>;
+  } finally {
+    releaseManagedLedgerReader(database);
+  }
+}
+
 /** Persist a native goal refresh only while the managed identity and snapshot stay current. */
 export function persistManagedGoal(
   dataDir: string,

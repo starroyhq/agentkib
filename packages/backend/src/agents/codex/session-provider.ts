@@ -21,6 +21,7 @@ import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
 import type { SessionReaders } from "../../session-readers";
 import { enrichLedgerImages } from "../../session-image-matching";
+import { projectManagedCodexHistory } from "./history-reader";
 import {
   acceptNativeControlReceipt,
   completeAcceptedStopReceipt,
@@ -6081,8 +6082,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ) {
             const turn = params.turn;
             const outcome = codexObservedTurnOutcome(turn, current.limitedTurn?.turnId);
-            // Paginated resume reads public history from the rollout, which may not have
-            // this item yet. The bridge already persisted the completed reply before this callback.
+            // The bridge persists the reply before the rollout necessarily contains it.
             this.host.observeLane((observer) => {
               const ended = [
                 record.id,
@@ -8195,12 +8195,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workspace,
         request.cursor?.slice(nativePrefix.length) ?? null,
         request.limit,
-        { codexDirectory: cwd },
+        { codexDirectory: cwd, codexManagedMessageIds: true },
         request.retainCursor !== false,
       );
       events = {
         ...page,
-        events: page.events.map((event) => ({ ...event })),
+        events: projectManagedCodexHistory(this.host.dataDir, managed.id, page.events),
         next_cursor: page.next_cursor ? nativePrefix + page.next_cursor : null,
       };
     } else {

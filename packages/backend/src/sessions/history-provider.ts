@@ -70,6 +70,7 @@ export type HistoryEventRead = HistorySource & {
   offset: string | null;
   count: number;
   retain: boolean;
+  codexManagedMessageIds?: boolean;
   imageScanBudget?: { remainingBytes: number };
 };
 

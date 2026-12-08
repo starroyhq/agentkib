@@ -34,6 +34,7 @@ import {
   associationCount,
   associationBytes,
   type EventState,
+  type HistoryScanContext,
 } from "./session-event-parser";
 import { toolEventBytes, type ToolContext } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
@@ -345,7 +346,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: "codex" | "claude-code",
-    context: ToolContext,
+    context: HistoryScanContext,
     retain: boolean,
     imageScope: string = file,
     imageScanBudget?: { remainingBytes: number },
@@ -413,6 +414,7 @@ export class SessionPaging {
         context.workspace,
         context.cwd,
         context.home,
+        context.codexManagedMessageIds,
       ]);
       const version = [
         identity(metadata),
@@ -471,7 +473,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: "codex" | "claude-code",
-    context: ToolContext,
+    context: HistoryScanContext,
     retain: boolean,
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
@@ -512,7 +514,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: HistoryFormat,
-    context: ToolContext,
+    context: HistoryScanContext,
     retain: boolean,
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
@@ -531,6 +533,8 @@ export class SessionPaging {
       if (!cached || performance.now() - cached.created >= TTL)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       state = clone(cached.state);
+      if (Boolean(state.context.codexManagedMessageIds) !== Boolean(context.codexManagedMessageIds))
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
       if (claudeBlockSource && state.claudeBlockSource?.scope !== claudeBlockSource.scope)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     } else {

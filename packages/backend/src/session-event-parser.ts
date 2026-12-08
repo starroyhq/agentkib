@@ -68,9 +68,11 @@ interface Mirror {
 }
 interface CodexUserMessageProof {
   offset: number;
-  requestId: string;
+  itemId: string;
+  requestId?: string;
   turn: string;
   textHash: string;
+  images: number;
 }
 interface ToolResult {
   status: string | null;
@@ -102,6 +104,8 @@ const questionHistory: Partial<Record<HistoryFormat, ToolQuestionHistory>> = {
   },
 };
 
+export type HistoryScanContext = ToolContext & { codexManagedMessageIds?: boolean };
+
 export interface EventState {
   format: HistoryFormat;
   claudeBlockSource?: ClaudeBlockSource;
@@ -116,7 +120,7 @@ export interface EventState {
   candidateTurn: string | null;
   turnRangeStart: number;
   /** How tool paths are shown; fixed for one transcript read. */
-  context: ToolContext;
+  context: HistoryScanContext;
   /**
    * Codex call outputs whose call is not read yet (reading is newest-first),
    * by turn. Bounded on its own: losing an entry only loses nesting, so it
@@ -131,7 +135,10 @@ export interface EventState {
 }
 const MAX_OPEN_CALLS = 256;
 const MAX_ITEM_ROWS = 2048;
-export function initialEventState(format: HistoryFormat, context: ToolContext = {}): EventState {
+export function initialEventState(
+  format: HistoryFormat,
+  context: HistoryScanContext = {},
+): EventState {
   return {
     format,
     pending: [],
@@ -218,39 +225,52 @@ function boundedCodexId(value: unknown): string | undefined {
     : undefined;
 }
 
-function codexUserMessageRequestId(
+function codexUserMessageProvenance(
   state: EventState,
   row: any,
   offset: number,
   endOffset: number | undefined,
-): string | undefined {
+): {
+  workerReportRequestId?: string;
+  codexManagedMessage?: ConversationEvent["codexManagedMessage"];
+} {
   const after = state.codexUserMessageProof;
   delete state.codexUserMessageProof;
   const payload = row?.payload;
   if (row?.type === "event_msg" && payload?.type === "user_message")
-    return boundedCodexId(payload.client_id);
+    return { workerReportRequestId: boundedCodexId(payload.client_id) };
   if (
     row?.type === "event_msg" &&
     payload?.type === "item_completed" &&
     payload.item?.type === "UserMessage"
   ) {
     const item = payload.item;
-    const requestId = boundedCodexId(item.client_id);
+    const itemId = boundedCodexId(item.id);
     const turn = normalizedTurn(payload.turn_id);
-    const block = Array.isArray(item.content) && item.content.length === 1 && item.content[0];
-    if (
-      boundedCodexId(item.id) &&
-      requestId &&
-      turn &&
-      block?.type === "text" &&
-      typeof block.text === "string"
-    )
-      state.codexUserMessageProof = { offset, requestId, turn, textHash: hash(block.text) };
-    return undefined;
+    const content: any[] = Array.isArray(item.content) ? item.content : [];
+    const block = content.length === 1 ? content[0] : undefined;
+    const requestId =
+      block?.type === "text" && typeof block.text === "string"
+        ? boundedCodexId(item.client_id)
+        : undefined;
+    if (!itemId || !turn || (!requestId && !state.context.codexManagedMessageIds)) return {};
+    const text = messageText(content);
+    const images = content.filter((part) =>
+      ["image", "local_image", "localImage"].includes(part?.type),
+    ).length;
+    if (requestId || text || images)
+      state.codexUserMessageProof = {
+        offset,
+        itemId,
+        requestId,
+        turn,
+        textHash: hash(text ?? ""),
+        images,
+      };
+    return {};
   }
-  // In paginated rollouts Codex records the model's ResponseItem before emitting the
-  // native UserMessage item with its client ID. Require its immediately preceding
-  // physical record. Another message can have the same body in this turn.
+  // Codex records the model's ResponseItem immediately before the native
+  // UserMessage. Disjoint physical pairs keep identical messages independent.
   if (
     !after ||
     after.offset !== endOffset ||
@@ -258,17 +278,30 @@ function codexUserMessageRequestId(
     payload?.type !== "message" ||
     payload.role !== "user"
   )
-    return undefined;
+    return {};
   const turn = recordTurn(row, payload);
-  const block =
-    Array.isArray(payload.content) && payload.content.length === 1 && payload.content[0];
-  return (!turn || turn === after.turn) &&
-    block?.type === "input_text" &&
-    typeof block.text === "string" &&
-    hash(block.text) === after.textHash
-    ? after.requestId
-    : undefined;
+  const content: any[] = Array.isArray(payload.content) ? payload.content : [];
+  const block = content.length === 1 ? content[0] : undefined;
+  const matches = hash(messageText(content) ?? "") === after.textHash;
+  const images = content.filter((part) => part?.type === "input_image").length;
+  return {
+    workerReportRequestId:
+      (!turn || turn === after.turn) &&
+      matches &&
+      block?.type === "input_text" &&
+      typeof block.text === "string"
+        ? after.requestId
+        : undefined,
+    codexManagedMessage:
+      state.context.codexManagedMessageIds &&
+      turn === after.turn &&
+      matches &&
+      images === after.images
+        ? { itemId: after.itemId, turnId: after.turn }
+        : undefined,
+  };
 }
+
 function phase(payload: any): ConversationEvent["message_phase"] {
   const value = property(payload, ["phase", "message_phase"]);
   return value === "commentary" || value === "final_answer" ? value : undefined;
@@ -334,9 +367,13 @@ function message(
   page: ConversationEvent[],
   id = `event-${offset}`,
   images: ConversationImage[] = [],
-  provenance?: { workerReportRequestId?: string; clientUserMessageId?: string },
+  provenance?: {
+    workerReportRequestId?: string;
+    clientUserMessageId?: string;
+    codexManagedMessage?: ConversationEvent["codexManagedMessage"];
+  },
 ): void {
-  const { workerReportRequestId, clientUserMessageId } = provenance ?? {};
+  const { workerReportRequestId, clientUserMessageId, codexManagedMessage } = provenance ?? {};
   // AgentKib's continue after a usage limit is an instruction to the model, not the person's
   // message; Claude Code does not show its own either.
   if (kind === "user-message" && isAutoContinueText(content)) return;
@@ -352,6 +389,7 @@ function message(
     ...(images.length ? { images } : {}),
     ...(clientUserMessageId ? { clientUserMessageId } : {}),
     ...(workerReportRequestId ? { worker_report_request_id: workerReportRequestId } : {}),
+    ...(codexManagedMessage ? { codexManagedMessage } : {}),
   };
   if (turn !== null) event.turn_id = turn;
   if (kind === "agent-message" && classification) event.message_phase = classification;
@@ -399,6 +437,7 @@ function message(
           delete existing.turn_id;
           delete existing.message_phase;
           delete existing.worker_report_request_id;
+          delete existing.codexManagedMessage;
           conflict = false;
         } else conflict = true;
       } else if (existing) {
@@ -1201,7 +1240,7 @@ function parseRecord(
     state.pending.push(...rowEvents.map(({ event }) => event));
     return;
   }
-  const workerReportRequestId = codexUserMessageRequestId(state, row, offset, endOffset);
+  const provenance = codexUserMessageProvenance(state, row, offset, endOffset);
   const payload = row?.payload,
     id = stringValue(payload?.call_id) ?? "",
     turn = recordTurn(row, payload);
@@ -1267,7 +1306,7 @@ function parseRecord(
         page,
         `event-${offset}`,
         images,
-        { workerReportRequestId },
+        provenance,
       );
   } else if (row?.type === "response_item" && payload?.type === "message") {
     if (!["user", "assistant"].includes(payload.role)) return;
@@ -1286,6 +1325,12 @@ function parseRecord(
         remember(state, 3, key);
       }
     }
+    // The assistant ResponseItem carries the native item ID. The managed
+    // reader still requires the same ID, turn and role in the ledger.
+    const assistantItemId =
+      state.context.codexManagedMessageIds && payload.role === "assistant"
+        ? boundedCodexId(payload.id)
+        : undefined;
     message(
       state,
       offset,
@@ -1302,7 +1347,9 @@ function parseRecord(
       page,
       `event-${offset}`,
       images,
-      { workerReportRequestId },
+      assistantItemId && turn
+        ? { codexManagedMessage: { itemId: assistantItemId, turnId: turn } }
+        : provenance,
     );
   } else if (
     row?.type === "response_item" &&

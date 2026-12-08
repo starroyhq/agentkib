@@ -1071,7 +1071,11 @@ export class SessionReaders {
     workspace: string,
     cursor: string | null,
     limit: number,
-    options?: { codexDirectory: string; imageScanBudget?: { remainingBytes: number } },
+    options?: {
+      codexDirectory: string;
+      imageScanBudget?: { remainingBytes: number };
+      codexManagedMessageIds?: boolean;
+    },
     retain = true,
   ): Promise<ConversationEventPage> {
     if (!nativeRef || nativeRef.length > 4096 || limit < 1 || limit > 100)
@@ -1093,6 +1097,7 @@ export class SessionReaders {
         source.transcript,
         retain,
         options.imageScanBudget,
+        options.codexManagedMessageIds,
       );
       source.verify();
       return page;
@@ -1116,6 +1121,7 @@ export class SessionReaders {
     transcript?: string,
     retain = true,
     imageScanBudget?: { remainingBytes: number },
+    codexManagedMessageIds?: boolean,
   ): Promise<ConversationEventPage> {
     const ref = native.native_ref,
       agent = native.agent;
@@ -1129,6 +1135,7 @@ export class SessionReaders {
         transcript,
         retain,
         imageScanBudget,
+        codexManagedMessageIds,
       });
     switch (agent) {
       case "grok-build":

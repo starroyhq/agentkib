@@ -25,6 +25,8 @@ export interface ConversationEvent {
   id: string;
   /** Verified request UUID when a native user message has a different row ID. */
   clientUserMessageId?: string;
+  /** Internal rollout proof consumed by the managed Codex reader. */
+  codexManagedMessage?: { itemId: string; turnId: string };
   block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;

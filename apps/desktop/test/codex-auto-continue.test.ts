@@ -5862,8 +5862,7 @@ describe("Codex automatic CLI continuation", () => {
       const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
         if (type !== "item-upsert" || state.turnId !== turnId) return;
         upserts.push(payload as unknown as ConversationEvent);
-        if (payload.kind === "agent-message" && payload.content === replyText)
-          commentaryPublished.resolve();
+        if (payload.id === "runtime-reply-2") commentaryPublished.resolve();
       });
       if (resume === "paginated")
         f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
@@ -5887,6 +5886,7 @@ describe("Codex automatic CLI continuation", () => {
           content: [{ type: "text", text: userText }],
         },
         { id: "runtime-reply", type: "agentMessage", phase: "commentary", text: replyText },
+        { id: "runtime-reply-2", type: "agentMessage", phase: "commentary", text: replyText },
       ])
         server.emit("notification", {
           method: "item/completed",
@@ -5894,28 +5894,6 @@ describe("Codex automatic CLI continuation", () => {
         });
       await commentaryPublished.promise;
 
-      const rollout = [
-        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
-        ...[
-          { role: "user", type: "input_text", text: userText },
-          { role: "assistant", type: "output_text", text: replyText },
-        ].map(({ role, type, text }) => ({
-          type: "response_item",
-          payload: {
-            type: "message",
-            role,
-            ...(role === "assistant" && { phase: "commentary" }),
-            content: [{ type, text }],
-            internal_chat_message_metadata_passthrough: { turn_id: turnId },
-          },
-        })),
-      ];
-      writeFileSync(
-        f.compressedTranscript,
-        zstdCompressSync(f.history + rollout.map((row) => JSON.stringify(row)).join("\n") + "\n"),
-      );
-      const page = await f.web.request({ operation: "events", sessionId: f.summary.id, limit: 20 });
-      const history = page.events as ConversationEvent[];
       const currentMessages = (events: ConversationEvent[]) =>
         events
           .filter((event) => event.turn_id === turnId)
@@ -5923,17 +5901,95 @@ describe("Codex automatic CLI continuation", () => {
       const expected = [
         ["user-message", userText],
         ["agent-message", replyText],
+        ["agent-message", replyText],
       ];
+      const request = { operation: "events", sessionId: f.summary.id, limit: 20 };
+      const merge = (history: ConversationEvent[]) =>
+        mergeNativeCoverage(history, {
+          items: upserts,
+          authoritativeTurnIds: [],
+          removedTurnIds: [],
+          removedItemIds: [],
+          preserveItemsOutsideCoverage: true,
+        });
+      const before = (await f.web.request(request)).events as ConversationEvent[];
+      expect(currentMessages(merge(before))).toEqual(expected);
+      if (resume === "paginated") expect(currentMessages(before)).toEqual([]);
+
+      const nativeMessage = (
+        id: string,
+        role: "user" | "assistant",
+        text: string,
+        nativeTurn = turnId,
+      ) => ({
+        type: "response_item",
+        payload: {
+          type: "message",
+          id,
+          role,
+          ...(role === "assistant" && { phase: "commentary" }),
+          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+          internal_chat_message_metadata_passthrough: { turn_id: nativeTurn },
+        },
+      });
+      const nativeCompletion = (item: Record<string, unknown>, nativeTurn = turnId) => ({
+        type: "event_msg",
+        payload: { type: "item_completed", turn_id: nativeTurn, item },
+      });
+      // Real paginated rollouts record the model's user item with a different
+      // ID, followed immediately by the matching app-server UserMessage.
+      const olderTurn = "older-rollout-only-turn";
+      const rollout = [
+        // An item ID from another turn cannot be used as evidence for this turn.
+        nativeCompletion(
+          { id: "runtime-reply-2", type: "AgentMessage", text: replyText },
+          olderTurn,
+        ),
+        nativeMessage("runtime-reply-2", "assistant", replyText, olderTurn),
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        nativeMessage("model-user-id", "user", userText),
+        nativeCompletion({
+          id: "runtime-user",
+          type: "UserMessage",
+          content: [{ type: "text", text: userText }],
+        }),
+        ...["runtime-reply", "runtime-reply-2"].flatMap((id) => [
+          nativeCompletion({ id, type: "AgentMessage", phase: "commentary", text: replyText }),
+          nativeMessage(id, "assistant", replyText),
+        ]),
+      ];
+      writeFileSync(
+        f.compressedTranscript,
+        zstdCompressSync(f.history + rollout.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+      const page = await f.web.request(request);
+      const history = page.events as ConversationEvent[];
       expect(currentMessages(history)).toEqual(expected);
       expect(await f.live()).toMatchObject({ status: "running", turnId });
-      const visible = mergeNativeCoverage(history, {
-        items: upserts,
-        authoritativeTurnIds: [],
-        removedTurnIds: [],
-        removedItemIds: [],
-        preserveItemsOutsideCoverage: true,
-      });
-      expect(currentMessages(visible)).toEqual(expected);
+      expect(currentMessages(merge(history))).toEqual(expected);
+      expect(history.map(({ id }) => id)).toEqual(
+        expect.arrayContaining(["runtime-user", "runtime-reply", "runtime-reply-2"]),
+      );
+      expect(history).not.toContainEqual(
+        expect.objectContaining({
+          codexManagedMessage: expect.anything(),
+        }),
+      );
+
+      if (resume === "paginated") {
+        expect(history.find((item) => item.turn_id === olderTurn)?.id).toMatch(/^event-/);
+        // Identity projection must be stable across one-row pages.
+        const first = await f.web.request({ ...request, limit: 1 });
+        const second = await f.web.request({ ...request, limit: 1, cursor: first.next_cursor });
+        const third = await f.web.request({ ...request, limit: 1, cursor: second.next_cursor });
+        expect([first, second, third].map((page) => page.events[0].id)).toEqual([
+          "runtime-reply-2",
+          "runtime-reply",
+          "runtime-user",
+        ]);
+        const older = await f.web.request({ ...request, limit: 1, cursor: third.next_cursor });
+        expect(older.events).toMatchObject([{ id: expect.stringMatching(/^event-/) }]);
+      }
     },
   );
 

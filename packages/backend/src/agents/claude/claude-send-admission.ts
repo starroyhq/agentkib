@@ -82,9 +82,18 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
   return stableJson(logical);
 }
 
-export function snapshotBeforeClaudeSend(live: Record<string, unknown>) {
+export function snapshotBeforeClaudeSend(
+  live: Record<string, unknown>,
+  saved?: Record<string, unknown>,
+) {
   const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
-  return { ...snapshot, status: "outcome-unknown" as const };
+  return {
+    ...snapshot,
+    // A cold live read projects persisted usage as stale. Keep its original
+    // report for the new runner even if the host exits after claiming the send.
+    ...(saved && { model: saved.model, usage: saved.usage }),
+    status: "outcome-unknown" as const,
+  };
 }
 
 const allowedClaudeControlFields = new Set([

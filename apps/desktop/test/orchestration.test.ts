@@ -97,6 +97,7 @@ import {
   mergeMcpConfigs,
   OrchestrationService,
   workerReport,
+  type LaneEndedTurn,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
@@ -2418,7 +2419,7 @@ it.each([false, true])(
         manual: automatic ? null : "off",
       },
     });
-    await orchestration.laneTurnEnded(WORKER, turnId, "failed", 500, undefined, null);
+    await orchestration.laneTurnEnded(WORKER, turnId, "usage-limit", 500, undefined, null);
     await orchestration.catchUp();
     expect(delivered).toHaveBeenCalledOnce();
     expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
@@ -4943,6 +4944,387 @@ describe("Project Agent supervision", () => {
     expect(delivered[1]).toContain("connection recovered");
   });
 
+  it("reports a quota-ending turn only once after the quota read and restart", async () => {
+    const first = "usage-first";
+    const second = "usage-next";
+    const partial = "Finished the first step.";
+    const startedAt = new Date(now + 100).toISOString();
+    const endedAt = new Date(now + 200).toISOString();
+    const history = [first, second].map((turnId) => ({
+      turnId,
+      startedAt,
+      endedAt,
+      outcome: "failed",
+      replyText: turnId === first ? partial : "Later native turn",
+    }));
+    const { lanes, lives } = host({ endedTurns: async () => history });
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    cleanups.push(() => vi.useRealTimers());
+
+    const before = service(lanes, root, "before-limit-read", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    vi.setSystemTime(now + 500);
+    lives.set(WORKER, { status: "idle", usageLimit: null, usageLimitPending: true });
+    const reportEnd = (turnId: string, text: string) =>
+      before.laneTurnEnded(WORKER, turnId, "usage-limit", 100, undefined, text, now + 200);
+    await Promise.all([
+      reportEnd(first, partial),
+      reportEnd(first, partial),
+      reportEnd(second, ""),
+    ]);
+    await before.catchUp(now + 20_000);
+    expect(send).not.toHaveBeenCalled();
+    await before.close();
+
+    const after = service(lanes, root, "after-limit-read", send);
+    const resetsAt = now + 60_000;
+    lives.set(WORKER, {
+      status: "idle",
+      completedTurnId: second,
+      usageLimit: { kind: "weekly", resetsAt, continueAt: now + 90_000 },
+    });
+    vi.setSystemTime(now + 25_000);
+    await after.catchUp();
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    const message = send.mock.calls[0]?.[2];
+    expect(message).toContain("usage limit (weekly)");
+    expect(message).toContain(partial);
+    expect(message).not.toContain("Later native turn");
+    expect(message).not.toContain("turn ended:");
+
+    await after.laneTurnEnded(WORKER, "ordinary-failure", "failed", 100, undefined, null);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain("turn ended: failed");
+  });
+
+  it("checks quota again when the terminal arrives during a catch-up scan", async () => {
+    const checkingHistory = Promise.withResolvers<void>();
+    const historyReady = Promise.withResolvers<void>();
+    const { lanes, lives } = host({
+      endedTurns: async () => {
+        checkingHistory.resolve();
+        await historyReady.promise;
+        return [];
+      },
+    });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "quota-during-history", send);
+    orchestration.designate(OWNER);
+    await assignWorker(orchestration);
+    const scan = orchestration.catchUp();
+    await checkingHistory.promise;
+    lives.set(WORKER, { status: "idle", usageLimitPending: true });
+    await orchestration.laneTurnEnded(
+      WORKER,
+      "quota-during-scan",
+      "usage-limit",
+      100,
+      undefined,
+      null,
+    );
+    historyReady.resolve();
+    await scan;
+    expect(send).not.toHaveBeenCalled();
+
+    lives.set(WORKER, {
+      status: "idle",
+      usageLimit: { kind: "weekly", resetsAt: Date.now() + 60_000 },
+    });
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+  });
+
+  it("recovers a quota terminal without native history and leaves an attempted notice intact", async () => {
+    const { lanes } = host();
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockImplementation(() => {
+      throw new Error("control-outcome-unconfirmed");
+    });
+    const before = service(lanes, root, "before-scan", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    const laneId = before.status(LEAD)!.lanes[0]!.id;
+    await before.laneTurnEnded(WORKER, "quota-before-scan", "usage-limit", 100, undefined, null);
+    expect(before.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual(["quota-before-scan"]);
+    expect(send).not.toHaveBeenCalled();
+    await before.close();
+
+    const after = service(lanes, root, "after-scan", send);
+    await after.catchUp();
+    const attempted = after.registry.get(LEAD)?.reportDeliveries?.[0];
+    expect(attempted).toMatchObject({
+      attempted: true,
+      text: expect.stringContaining("usage limit"),
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(after.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual([]);
+
+    await after.laneTurnEnded(
+      WORKER,
+      "quota-after-scan",
+      "usage-limit",
+      100,
+      undefined,
+      "New text",
+    );
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(after.registry.get(LEAD)?.reportDeliveries).toEqual([attempted]);
+    expect(after.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual([]);
+  });
+
+  it("keeps the same unknown quota notice across later terminal events and restart", async () => {
+    const { lanes, lives } = host();
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const before = service(lanes, root, "limit-notified", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    const usageLimit = { kind: "quota", resetsAt: null, continueAt: null, manual: "reset-unknown" };
+    const live = (turnId: string) => ({ status: "idle", completedTurnId: turnId, usageLimit });
+    lives.set(WORKER, live("first"));
+    await before.laneTurnEnded(WORKER, "first", "usage-limit", 100, undefined, "Partial work");
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("Partial work");
+    await before.close();
+
+    const after = service(lanes, root, "limit-restarted", send);
+    lives.set(WORKER, { status: "idle", usageLimitPending: true });
+    await after.catchUp();
+    lives.set(WORKER, live("second"));
+    await after.laneTurnEnded(WORKER, "second", "usage-limit", 100, undefined, null);
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+
+    lives.set(WORKER, { status: "idle" });
+    await after.catchUp();
+    lives.set(WORKER, live("new-hold"));
+    await after.laneTurnEnded(WORKER, "new-hold", "usage-limit", 100, undefined, null);
+    await after.catchUp();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain("usage limit (quota)");
+  });
+
+  it("updates the reset for one quota hold without issuing another report across restart", async () => {
+    const { lanes, lives } = host();
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const before = service(lanes, root, "before-reset-change", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    const putLimit = (resetsAt: number) =>
+      lives.set(WORKER, { status: "idle", usageLimit: { kind: "weekly", resetsAt } });
+    putLimit(now + 60_000);
+    await before.laneTurnEnded(WORKER, "quota-first", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    await before.close();
+
+    putLimit(now + 120_000);
+    const after = service(lanes, root, "after-reset-change", send);
+    await after.laneTurnEnded(WORKER, "quota-again", "usage-limit", 100, undefined, null);
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(parse(await after.call(LEAD, "worker_read", { worker: "worker-1" }))).toMatchObject({
+      usageLimit: { resetsAt: now + 120_000 },
+    });
+  });
+
+  it("reports a new unknown hold after definitive recovery between scans", async () => {
+    const { orchestration, delivered, lives, tick } = await supervised();
+    const limit = { status: "idle", usageLimit: { kind: "quota", resetsAt: null } };
+    lives.set(WORKER, limit);
+    await tick(0);
+    expect(delivered).toHaveLength(1);
+
+    lives.set(WORKER, { status: "idle" });
+    await orchestration.limitEnded(WORKER);
+    lives.set(WORKER, limit);
+    await orchestration.laneTurnEnded(
+      WORKER,
+      "quota-after-recovery",
+      "usage-limit",
+      100,
+      undefined,
+      null,
+    );
+    await tick(20_000);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]).toContain("usage limit (quota)");
+  });
+
+  it.each(["live terminal", "history"] as const)(
+    "settles a quota terminal from before confirmed recovery without reopening the hold (%s)",
+    async (source) => {
+      let ends: LaneEndedTurn[] = [];
+      const { orchestration, delivered, lives, tick } = await supervised({
+        agent: "devin",
+        endedTurns: async () => ends,
+      });
+      lives.set(WORKER, { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } });
+      await tick(1_000);
+      expect(delivered).toHaveLength(1);
+
+      lives.set(WORKER, { status: "idle" });
+      vi.setSystemTime(now + 10_000);
+      await orchestration.limitEnded(WORKER);
+      vi.setSystemTime(now + 12_000);
+      const endedAt = now + 5_000;
+      if (source === "live terminal") {
+        await orchestration.laneTurnEnded(
+          WORKER,
+          "late-quota",
+          "usage-limit",
+          100,
+          undefined,
+          null,
+          endedAt,
+        );
+      } else {
+        ends = [
+          {
+            turnId: "late-quota",
+            outcome: "usage-limit",
+            startedAt: new Date(endedAt - 100).toISOString(),
+            endedAt: new Date(endedAt).toISOString(),
+            replyText: null,
+          },
+        ];
+      }
+      await tick(20_000);
+      expect(delivered).toHaveLength(1);
+      expect(orchestration.status(LEAD)?.lanes[0]?.reportedTurns).toContain("late-quota");
+    },
+  );
+
+  it("does not reopen a recovered quota hold from a terminal key restored after restart", async () => {
+    const { lanes, lives } = host({ endedTurns: async () => [] });
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    cleanups.push(() => vi.useRealTimers());
+
+    const before = service(lanes, root, "before-quota-recovery", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    const laneId = before.status(LEAD)!.lanes[0]!.id;
+    lives.set(WORKER, { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } });
+    await before.laneTurnEnded(WORKER, "first-quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(now + 5_000);
+    lives.set(WORKER, { status: "running" });
+    await before.laneTurnEnded(WORKER, "late-quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(before.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual(["late-quota"]);
+    await before.close();
+
+    const after = service(lanes, root, "after-quota-recovery", send);
+    expect(after.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual(["late-quota"]);
+    vi.setSystemTime(now + 10_000);
+    lives.set(WORKER, { status: "idle" });
+    await after.limitEnded(WORKER);
+    vi.setSystemTime(now + 20_000);
+    await after.catchUp();
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not reopen a recovered quota hold from a sample taken before recovery", async () => {
+    const scanning = Promise.withResolvers<void>();
+    const unblock = Promise.withResolvers<void>();
+    let wait = false;
+    const { orchestration, delivered, lives, tick } = await supervised({
+      endedTurns: async () => {
+        if (wait) {
+          scanning.resolve();
+          await unblock.promise;
+        }
+        return [];
+      },
+    });
+    lives.set(WORKER, { status: "idle", usageLimit: { kind: "quota", resetsAt: null } });
+    await tick(0);
+    expect(delivered).toHaveLength(1);
+    wait = true;
+    const scan = tick(20_000);
+    await scanning.promise;
+    lives.set(WORKER, { status: "idle" });
+    await orchestration.limitEnded(WORKER);
+    unblock.resolve();
+    await scan;
+    expect(delivered).toHaveLength(1);
+  });
+
+  it.each([
+    { path: "live", historyTurnId: undefined, supplied: undefined, expected: true },
+    { path: "restart", historyTurnId: undefined, supplied: undefined, expected: true },
+    { path: "live", historyTurnId: "verified-anchor", supplied: undefined, expected: true },
+    { path: "live", historyTurnId: undefined, supplied: null, expected: false },
+  ])(
+    "attributes the quota reply to its turn ($path, $historyTurnId, $expected)",
+    async ({ path, historyTurnId, supplied, expected }) => {
+      const turnId = "quota-terminal";
+      const partial = "This part was completed.";
+      const history = vi
+        .fn<LaneHost["events"]>()
+        .mockResolvedValue([
+          historyTurnId
+            ? { kind: "agent-message", content: partial, id: historyTurnId }
+            : { kind: "agent-message", content: partial, turn_id: turnId },
+          { kind: "agent-message", content: "This belongs to another turn.", turn_id: "later" },
+        ]);
+      const { lanes, lives } = host({ events: history, endedTurns: async () => [] });
+      const root = directory();
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const before = service(lanes, root, "before-quota", send);
+      before.designate(OWNER);
+      await assignWorker(before);
+      lives.set(WORKER, { status: "idle", usageLimitPending: true });
+      await before.laneTurnEnded(WORKER, turnId, "usage-limit", 100, historyTurnId, supplied);
+      await before.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      if (path === "restart") await before.close();
+      const after = path === "restart" ? service(lanes, root, "after-quota", send) : before;
+
+      lives.set(WORKER, {
+        status: "idle",
+        usageLimit: { kind: "weekly", resetsAt: now + 120_000 },
+      });
+      await after.catchUp();
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]?.includes(partial)).toBe(expected);
+      expect(send.mock.calls[0]?.[2]).not.toContain("This belongs to another turn.");
+    },
+  );
+
+  it.each(["limit:turn:legacy-turn", `limit:${now + 60_000}`])(
+    "adopts a legacy quota key %s until the next recovery",
+    async (storedKey) => {
+      const { orchestration, delivered, lives, tick } = await supervised();
+      orchestration.registry.updateReports(LEAD, (lead, keys) =>
+        keys.remember(lead.lanes[0]!, storedKey),
+      );
+      const limited = { status: "idle", usageLimit: { kind: "weekly", resetsAt: now + 60_000 } };
+      lives.set(WORKER, limited);
+      await tick(0);
+      expect(delivered).toHaveLength(0);
+      await orchestration.limitEnded(WORKER);
+      await tick(20_000);
+      expect(delivered).toHaveLength(1);
+    },
+  );
+
   it("projects an automatic limit once, refuses delegation until reset and leaves retries in place", async () => {
     const { orchestration, delivered, lives, calls, tick, list, read } = await supervised();
     const usageLimit = {
@@ -5035,13 +5417,6 @@ describe("Project Agent supervision", () => {
     await tick(0);
     expect(weeklyReports()).toHaveLength(1);
 
-    lives.set(WORKER, {
-      status: "idle",
-      usageLimit: { kind: "five-hour", resetsAt: now + 60_000 },
-    });
-    await tick(20_000);
-    expect(delivered.some((text) => text.includes("usage limit (five-hour)"))).toBe(true);
-    lives.set(WORKER, { status: "idle" });
     // The native reader only returns a short recent window on each sweep.
     for (let index = 0; index < caughtUp.length; index += 16) {
       history = caughtUp.slice(index, index + 16);
@@ -5050,7 +5425,10 @@ describe("Project Agent supervision", () => {
     expect(delivered.some((text) => text.includes("A separate task finished."))).toBe(true);
     expect(orchestration.status(LEAD)?.lanes[0]?.reportedTurns).toHaveLength(64);
 
-    lives.set(WORKER, { status: "idle", usageLimit: weekly });
+    lives.set(WORKER, {
+      status: "idle",
+      usageLimit: { ...weekly, resetsAt: weekly.resetsAt + 60_000 },
+    });
     await tick(160_000);
     expect(weeklyReports()).toHaveLength(1);
   });

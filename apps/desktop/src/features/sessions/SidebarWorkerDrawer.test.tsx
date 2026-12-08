@@ -347,7 +347,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     });
   });
 
-  it("A8 / U290 & U294: shows amber pill above 10 workers, exposes keyboard-focus hint, keeps + openable at 32-worker cap, and disables + when paused", async () => {
+  it("A8 / U290 & U294: shows amber pill above 10 workers, exposes keyboard-focus hint, keeps + openable at 32-worker cap and when paused, and disables + when provider is disabled", async () => {
     const user = userEvent.setup();
     const lead = makeSession({
       id: "lead-big",
@@ -417,22 +417,54 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     await waitFor(() => expect(within(assignDialog).getByText(/名额已满/)).toBeVisible());
     await user.keyboard("{Escape}");
 
-    // Paused lead keeps + disabled (unchanged until product decides).
-    hub.sessions = [
-      {
-        ...lead,
-        orchestration: { role: "lead", workers: 2, paused: true },
-      },
-      ...elevenWorkers.slice(0, 2),
-    ];
-    hub.selected = hub.sessions[0];
+    // Paused lead keeps + enabled and opens the existing assignment dialog with paused status & recovery (P29 ⑦).
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-assignment-options") {
+        return { capable: true, reason: "delegation-paused", remaining: 30, candidates: [] };
+      }
+      return { lead: null };
+    });
+    const pausedLead = {
+      ...lead,
+      orchestration: { role: "lead" as const, workers: 2, paused: true },
+    };
+    hub.sessions = [pausedLead, ...elevenWorkers.slice(0, 2)];
+    hub.selected = pausedLead;
     rerender(
       <AppDialogProvider>
         <SessionDirectory />
       </AppDialogProvider>,
     );
-    expect(assignBtn).toBeDisabled();
-    expect(assignBtn.className).toContain("disabled:opacity-100");
+    expect(assignBtn).not.toBeDisabled();
+    await user.click(assignBtn);
+    const pausedDialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(pausedDialog).getByText(/已暂停/)).toBeVisible());
+    await user.keyboard("{Escape}");
+
+    // Selecting a Worker of a paused lead also keeps + enabled.
+    hub.selected = elevenWorkers[0];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(
+      within(drawer).getByRole("button", { name: workerDrawerCopy["zh-CN"].assignLabel }),
+    ).not.toBeDisabled();
+
+    // Disabling the lead's Agent provider disables + (solid disabled styling).
+    vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set(["claude-code"]));
+    hub.selected = pausedLead;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    const disabledAssignBtn = within(drawer).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].assignLabel,
+    });
+    expect(disabledAssignBtn).toBeDisabled();
+    expect(disabledAssignBtn.className).toContain("disabled:opacity-100");
   });
 
   it("A9 / T7: supports full keyboard toggle, running stop button without selecting, role edit, and menu remove", async () => {
@@ -934,5 +966,209 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const stopItem = await screen.findByRole("menuitem", { name: "停止" });
     expect(setRoleItem).toHaveAttribute("aria-disabled", "true");
     expect(stopItem).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("P29 Row E: keeps Workers of an unsupported-platform lead in the upper project list when drawer is hidden", () => {
+    const unsupportedLead = makeSession({
+      id: "ag-lead-win",
+      agent: "antigravity",
+      title: "存量不支持平台主控",
+      projectAgent: { lead: false, worker: false },
+      orchestration: { role: "lead", workers: 2, paused: true },
+      readState: {
+        source: "agentkib",
+        status: "read",
+        freshness: "current",
+        version: "v-lead",
+        firstUnread: null,
+        latestResult: null,
+      },
+    });
+    const workerUnread = makeSession({
+      id: "ag-w-1",
+      agent: "codex",
+      title: "存量未读 Worker",
+      orchestration: { role: "worker", leadId: unsupportedLead.id, name: "worker-1" },
+      readState: {
+        source: "agentkib",
+        status: "unread",
+        freshness: "current",
+        version: "v-w1",
+        firstUnread: { type: "result", resultId: "r-1", turnId: "t-1" },
+        latestResult: {
+          id: "r-1",
+          turnId: "t-1",
+          itemId: null,
+          outcome: "completed",
+          completedAt: null,
+        },
+      },
+    });
+    const workerRead = makeSession({
+      id: "ag-w-2",
+      agent: "codex",
+      title: "存量已读 Worker",
+      orchestration: { role: "worker", leadId: unsupportedLead.id, name: "worker-2" },
+      readState: {
+        source: "agentkib",
+        status: "read",
+        freshness: "current",
+        version: "v-w2",
+        firstUnread: null,
+        latestResult: null,
+      },
+    });
+    hub.sessions = [unsupportedLead, workerUnread, workerRead];
+    hub.selected = unsupportedLead;
+
+    const { container, rerender } = renderDirectory();
+    expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    expect(within(upperTree).getByText("存量不支持平台主控")).toBeVisible();
+    expect(within(upperTree).getByText("存量未读 Worker")).toBeVisible();
+    expect(within(upperTree).getByText("存量已读 Worker")).toBeVisible();
+
+    // Clicking a Row E worker row in the upper list selects it directly.
+    fireEvent.click(within(upperTree).getByRole("button", { name: /存量未读 Worker/ }));
+    expect(hub.select).toHaveBeenCalledWith(workerUnread.id);
+
+    // Selecting the Row E worker still hides the drawer and keeps workers visible in the upper list.
+    hub.selected = workerUnread;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    expect(within(upperTree).getByText("存量未读 Worker")).toBeVisible();
+    expect(within(upperTree).getByText("存量已读 Worker")).toBeVisible();
+
+    // Under unreadOnly, the unread Worker of a Row E lead stays visible in the upper unread list.
+    useSessionViewStore.setState({ unreadOnly: true });
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(within(upperTree).getByText("存量未读 Worker")).toBeVisible();
+    expect(within(upperTree).queryByText("存量已读 Worker")).toBeNull();
+  });
+
+  it("P29 ③ unreadOnly: hides automatic unread Workers even after lead is read, keeps unread dot in drawer, and surfaces manualUnread Workers", () => {
+    const unreadResult = {
+      source: "agentkib" as const,
+      status: "unread" as const,
+      freshness: "current" as const,
+      version: "v-auto",
+      firstUnread: { type: "result" as const, resultId: "r-auto", turnId: "t-auto" },
+      latestResult: {
+        id: "r-auto",
+        turnId: "t-auto",
+        itemId: null,
+        outcome: "completed" as const,
+        completedAt: null,
+      },
+    };
+    const manualUnreadWithResult = {
+      source: "agentkib" as const,
+      status: "unread" as const,
+      freshness: "current" as const,
+      version: "v-manual",
+      firstUnread: { type: "threadStart" as const },
+      latestResult: {
+        id: "r-prev",
+        turnId: "t-prev",
+        itemId: null,
+        outcome: "completed" as const,
+        completedAt: null,
+      },
+    };
+    const readState = {
+      source: "agentkib" as const,
+      status: "read" as const,
+      freshness: "current" as const,
+      version: "v-read",
+      firstUnread: null,
+      latestResult: null,
+    };
+
+    const lead = makeSession({
+      id: "lead-unread",
+      agent: "claude-code",
+      title: "团队主控",
+      orchestration: { role: "lead", workers: 2, paused: false },
+      readState: unreadResult,
+    });
+    const autoUnreadWorker = makeSession({
+      id: "w-auto-unread",
+      agent: "codex",
+      title: "自动未读 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+      readState: unreadResult,
+    });
+    const manualUnreadWorker = makeSession({
+      id: "w-manual-unread",
+      agent: "codex",
+      title: "手动标未读 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-2" },
+      readState: manualUnreadWithResult,
+    });
+    const standaloneUnread = makeSession({
+      id: "plain-unread",
+      workspace_id: "ws-b",
+      title: "独立未读会话",
+      readState: unreadResult,
+    });
+
+    hub.sessions = [lead, autoUnreadWorker, manualUnreadWorker, standaloneUnread];
+    hub.selected = lead;
+    useSessionViewStore.setState({ unreadOnly: true, workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+
+    // Case 1: Lead is unread -> upper list shows Lead + manualUnread Worker + standalone, hides automatic unread Worker.
+    expect(within(upperTree).getByText("团队主控")).toBeVisible();
+    expect(within(upperTree).queryByText("自动未读 Worker")).toBeNull();
+    expect(within(upperTree).getByText("手动标未读 Worker")).toBeVisible();
+    expect(within(upperTree).getByText("独立未读会话")).toBeVisible();
+
+    // Drawer keeps automatic unread Worker visible with an unread indicator dot.
+    const autoRow = drawer.querySelector<HTMLElement>(
+      `[data-worker-row="${autoUnreadWorker.id}"]`,
+    )!;
+    expect(autoRow).not.toBeNull();
+    expect(autoRow.querySelector('[data-unread="true"]')).not.toBeNull();
+
+    // Case 2: Lead becomes read -> drops from unreadOnly, but automatic unread Worker MUST NOT pop into upper list!
+    const readLead = { ...lead, readState };
+    hub.sessions = [readLead, autoUnreadWorker, manualUnreadWorker, standaloneUnread];
+    hub.selected = readLead;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(within(upperTree).queryByText("团队主控")).toBeNull();
+    expect(within(upperTree).queryByText("自动未读 Worker")).toBeNull();
+    expect(within(upperTree).getByText("手动标未读 Worker")).toBeVisible();
+    expect(within(upperTree).getByText("独立未读会话")).toBeVisible();
+    expect(
+      drawer.querySelector(`[data-worker-row="${autoUnreadWorker.id}"] [data-unread="true"]`),
+    ).not.toBeNull();
+
+    // Case 3: When only automatic unread Worker remains in ws-a, ws-a heading is not rendered as an empty group.
+    hub.sessions = [readLead, autoUnreadWorker, standaloneUnread];
+    hub.selected = readLead;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(within(upperTree).queryByText("AgentKib")).toBeNull();
+    expect(within(upperTree).queryByText("自动未读 Worker")).toBeNull();
+    expect(within(upperTree).getByText("DesignDocs")).toBeVisible();
+    expect(within(upperTree).getByText("独立未读会话")).toBeVisible();
   });
 });

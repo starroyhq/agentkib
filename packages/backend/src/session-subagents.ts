@@ -28,10 +28,6 @@ import {
   type ActivityBackgroundEvidence,
   type ActivityChildEvidence,
 } from "./session-activity-evidence";
-import {
-  claudeActivityHistory,
-  firstClaudeChildMessage,
-} from "./agents/claude/claude-activity-history";
 export type { SubagentStatus, SubagentSummary } from "@agentkib/runtime-protocol";
 
 export interface SubagentObservation {
@@ -432,6 +428,15 @@ function firstCodexChildMessage(rows: Record<string, any>[]): string {
   return "";
 }
 
+type ActivityHistoryEntry = ActivityChildEvidence & { id: string };
+type SubagentActivityReader = {
+  parentHistory(rows: Record<string, unknown>[]): {
+    children: ReadonlyMap<string, ActivityHistoryEntry>;
+    background: readonly ActivityHistoryEntry[];
+  };
+  childPrompt(rows: Record<string, unknown>[]): { title: string; startedAt?: string };
+};
+
 /** Parent-scoped, read-only projection. No native ids, filesystem paths or control handles leave it. */
 export class SessionSubagents {
   #paging = new SessionPaging();
@@ -445,7 +450,10 @@ export class SessionSubagents {
     string,
     Map<string, { turnId: string; identity: string; status: SubagentStatus }>
   >();
-  constructor(readonly salt: string) {}
+  constructor(
+    readonly salt: string,
+    private readonly activityReader: SubagentActivityReader,
+  ) {}
   clear(): void {
     this.#paging.clear();
     this.#rows.clear();
@@ -727,7 +735,7 @@ export class SessionSubagents {
       const prefix = parentData.truncated
         ? this.#read(parent.transcript, budget, MAX_SCAN_BYTES, true).values
         : [];
-      const history = claudeActivityHistory([...prefix, ...parentData.values]);
+      const history = this.activityReader.parentHistory([...prefix, ...parentData.values]);
       links = linksFor(
         parent,
         this.salt,
@@ -791,7 +799,7 @@ export class SessionSubagents {
           const id = this.#id(parent, native);
           const call = history.children.get(native);
           const activityCall = links?.callByNative.get(native);
-          const first = firstClaudeChildMessage(data.values);
+          const first = this.activityReader.childPrompt(data.values);
           sources.set(native, {
             transcript: file,
             nativeId: native,

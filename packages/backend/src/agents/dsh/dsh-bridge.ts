@@ -155,6 +155,11 @@ const LOCAL_TURN_FRESH_MS = 30 * 60_000;
 const LOCAL_TURN_RETRY_GRACE_MS = 10_000;
 const CATALOG_LIMIT = 4096;
 const CURSOR_PREFIX = "dsh-v1:";
+function dshQuotaFailure(record: { kind: string }) {
+  const failure = (record as { failure?: { code?: unknown; message?: unknown } }).failure;
+  return failure?.code === "QUOTA" || failure?.code === "ACCOUNT_QUOTA" ? failure : undefined;
+}
+
 export { dshTurnOutcome };
 export const DSH_EXECUTION_MODE = "dsh-follower";
 const LOCAL_OWNER = "agentkib-local-owner";
@@ -1438,7 +1443,7 @@ export class DshBridge {
       else if (record.kind === "turn-end" && !record.quitInterruption && turnIdOf(record.turn))
         ended.push({
           turnId: turnIdOf(record.turn)!,
-          outcome: dshTurnOutcome(record.reason),
+          outcome: dshQuotaFailure(record) ? "usage-limit" : dshTurnOutcome(record.reason),
           startedAt: iso(started.get(record.turn) ?? null),
           endedAt: iso(record.time),
         });
@@ -1783,11 +1788,8 @@ export class DshBridge {
         const last = [...(records ?? [])]
           .reverse()
           .find((record) => record.kind === "turn-start" || record.kind === "turn-end");
-        const failure =
-          last?.kind === "turn-end"
-            ? (last as { failure?: { code?: unknown; message?: unknown } }).failure
-            : undefined;
-        if (failure && (failure.code === "QUOTA" || failure.code === "ACCOUNT_QUOTA"))
+        const failure = last?.kind === "turn-end" ? dshQuotaFailure(last) : undefined;
+        if (failure)
           next = {
             agent: "deepseek-harness",
             resetsAt: null,

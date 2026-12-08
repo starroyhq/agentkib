@@ -22,6 +22,7 @@ import {
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   type ConversationEvent,
+  removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
@@ -6020,12 +6021,29 @@ describe("Codex automatic CLI continuation", () => {
           });
           await unpersistedPublished.promise;
         }
+        // Apply the same latest-history merge as the desktop, including a view
+        // that has not applied the live upserts yet.
+        const refreshHistory = (loaded: ConversationEvent[], fresh: ConversationEvent[]) =>
+          mergeOrderedPersistedHistory(
+            removeSupersededHistoryRows(loaded, fresh),
+            fresh,
+            "latest",
+            true,
+          );
+        const fresh = (await f.web.request(request)).events as ConversationEvent[];
+        const historyOnly = refreshHistory(readBeforeLive, fresh);
+        expect(currentMessages(historyOnly)).toEqual(expected);
+        expect(
+          historyOnly.filter((item) => item.turn_id === turnId).map((item) => item.id),
+        ).toEqual(expectedIds);
+        expect(historyOnly.filter((item) => item.turn_id !== turnId)).toEqual(
+          readBeforeLive.filter((item) => item.turn_id !== turnId),
+        );
+
         const merged = merge(readBeforeLive);
         const refresh = (await f.web.request({ ...request, limit: 1 }))
           .events as ConversationEvent[];
-        expect(
-          currentMessages(mergeOrderedPersistedHistory(merged, refresh, "latest", true)),
-        ).toEqual(expectedVisible);
+        expect(currentMessages(refreshHistory(merged, refresh))).toEqual(expectedVisible);
         expect(currentMessages(merged)).toEqual(expectedVisible);
         expect(merged.filter((item) => item.turn_id !== turnId)).toEqual(
           readBeforeLive.filter((item) => item.turn_id !== turnId),

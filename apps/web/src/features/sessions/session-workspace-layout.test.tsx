@@ -153,18 +153,16 @@ describe("workspace navigation", () => {
     expect(button).toHaveAttribute("aria-description", expect.stringContaining("1 个子代理"));
     fireEvent.click(button);
     fireEvent.click(screen.getByTestId("panels"));
-    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(button).toHaveAttribute("aria-expanded", "false");
 
     fixture.pathname = "/sessions/other";
     fixture.selected = "other";
     view.rerender(<SessionWorkspace />);
-    expect(button).toHaveAttribute("aria-expanded", "true");
-    expect(button).not.toHaveAttribute("aria-description");
-    fireEvent.click(button);
+    expect(screen.queryByRole("button", { name: "会话活动" })).toBeNull();
 
     fixture.agent = "antigravity";
     view.rerender(<SessionWorkspace />);
-    expect(button).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "会话活动" })).toBeNull();
   });
 
   it("constrains the session main pane so only the transcript scroller owns vertical overflow", () => {

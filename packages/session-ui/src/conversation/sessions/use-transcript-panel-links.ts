@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Access } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
@@ -35,10 +35,14 @@ export function useTranscriptPanelLinks({
     (platform.kind === "desktop" || online),
   );
   const current = filesOpen && target?.scope === scope ? target : undefined;
-  const fileReference =
-    current && "path" in current && canOpenFile
-      ? { path: current.path, serial: current.sequence }
-      : undefined;
+  // The file panel stays mounted under an activity preview and consumes each reference once.
+  const fileReference = useMemo(
+    () =>
+      current && "path" in current && canOpenFile
+        ? { path: current.path, serial: current.sequence }
+        : undefined,
+    [current, canOpenFile],
+  );
   const linkRequest = current && "url" in current && canPreview ? current : undefined;
 
   useEffect(() => {

@@ -588,7 +588,7 @@ export class SerialSessionQueue {
           return true;
         });
         if (paused) this.#releasePermits(scope);
-        return { accepted: true, completed: true };
+        return { accepted: true, completed: true, schedulePaused: paused };
       }
       if (
         this.#state(scope)?.work.some(
@@ -706,6 +706,7 @@ export class SerialSessionQueue {
         )
     )
       return refusal(REMOTE_ERROR_CODES.workerRemoved);
+    let schedulePaused = false;
     if (
       !dispatched ||
       result.accepted !== true ||
@@ -723,6 +724,7 @@ export class SerialSessionQueue {
           if (item.status === "pending") item.requestId = randomUUID();
         }
         if (rejection === "unknown" || (rejection === "user-action" && !state.paused)) {
+          schedulePaused = true;
           state.paused = true;
           state.reason =
             rejection === "unknown"
@@ -744,6 +746,10 @@ export class SerialSessionQueue {
         usage: null,
       });
     }
-    return result;
+    return {
+      ...result,
+      schedulePaused,
+      scheduleNative: dispatched && result.controlOutcome !== "unknown",
+    };
   }
 }

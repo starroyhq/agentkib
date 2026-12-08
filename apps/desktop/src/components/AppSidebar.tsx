@@ -40,6 +40,7 @@ import {
 } from "@/features/workspace/workspace-navigation";
 import { workspaceTreeEntries, workspaceWorktreeLabel } from "@/features/workspace/workspace-tree";
 import { SessionDirectory } from "@/features/sessions/SessionDirectory";
+import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { RemoteConnectionPanel } from "@/features/remote/RemoteConnectionPanel";
 import logo from "../../resources/assets/agentkib-icon-mark.png";
 
@@ -108,6 +109,9 @@ export function AppSidebar(props: {
   const [scrollOffsets] = useState(() => new Map<string, number>());
   const scrollRef = useRetainedScroll(active, scrollOffsets);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
+  const workerDrawerFocusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
+  const handledDrawerFocusTickRef = useRef(workerDrawerFocusTick);
+  const pendingDrawerFocusRef = useRef(false);
   const expandedWorkspaces = useSidebarViewStore((state) => state.expandedWorkspaces);
   const setWorkspaceExpanded = useSidebarViewStore((state) => state.setWorkspaceExpanded);
   const platform = currentAppPlatform();
@@ -155,7 +159,16 @@ export function AppSidebar(props: {
           'button:not(:disabled), input, [tabindex="0"], a[href]',
         ) ?? [],
       ).filter((element) => element.getClientRects().length > 0);
-    getButtons()[0]?.focus();
+    const workerDrawerToggle = pendingDrawerFocusRef.current
+      ? asideRef.current?.querySelector<HTMLElement>(
+          "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
+        )
+      : null;
+    if (workerDrawerToggle) {
+      workerDrawerToggle.focus();
+    } else {
+      getButtons()[0]?.focus();
+    }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -180,10 +193,62 @@ export function AppSidebar(props: {
     };
   }, [mobileOpen, setMobileOpen]);
 
+  const onCollapsedChange = props.onCollapsedChange;
   const expandPanel = () => {
     setSidebarCollapsed(false);
-    props.onCollapsedChange?.(false);
+    onCollapsedChange?.(false);
   };
+
+  useEffect(() => {
+    if (workerDrawerFocusTick <= handledDrawerFocusTickRef.current) return;
+    handledDrawerFocusTickRef.current = workerDrawerFocusTick;
+    if (active !== "sessions") return;
+    pendingDrawerFocusRef.current = true;
+    const isDesktop =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+        : window.innerWidth >= 1024;
+    if (isDesktop) {
+      if (collapsed) {
+        setSidebarCollapsed(false);
+        onCollapsedChange?.(false);
+      }
+    } else if (!mobileOpen) {
+      setMobileOpen(true);
+    }
+  }, [
+    workerDrawerFocusTick,
+    active,
+    collapsed,
+    mobileOpen,
+    onCollapsedChange,
+    setMobileOpen,
+    setSidebarCollapsed,
+  ]);
+
+  useEffect(() => {
+    if (!pendingDrawerFocusRef.current || active !== "sessions") return;
+    const isDesktop =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+        : window.innerWidth >= 1024;
+    const sidebarVisible = isDesktop ? !collapsed : mobileOpen;
+    if (!sidebarVisible) return;
+    const focusDrawerToggle = () => {
+      const target = asideRef.current?.querySelector<HTMLElement>(
+        "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
+      );
+      if (!target || target.closest("[inert]")) return false;
+      target.focus();
+      return true;
+    };
+    const focusedNow = focusDrawerToggle();
+    if (focusedNow) pendingDrawerFocusRef.current = false;
+    const raf = requestAnimationFrame(() => {
+      if (focusDrawerToggle()) pendingDrawerFocusRef.current = false;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [workerDrawerFocusTick, collapsed, mobileOpen, active]);
   const navigate = (page: GlobalPage) => {
     const needsPanel = ["workspaces", "sessions", "agents", "catalog"].includes(page);
     if (needsPanel && active !== "settings") {

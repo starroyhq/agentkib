@@ -4,7 +4,7 @@ import type {
   WebClient,
 } from "@agentkib/web-client";
 import { ChevronRight, LoaderCircle } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ProjectAgentCopy } from "../../project-agent-copy";
 import { useSessionPlatform } from "../../session-platform";
 import { useUserTodos } from "../../user-todo/use-user-todos";
@@ -42,19 +42,28 @@ function NarrowedGuardrailInputs({
   text: ProjectAgentCopy;
   scope: ProjectAgent["scope"];
   disabled: boolean;
-  onCommit: (next: { maxAutoTurns: number; stallMinutes: number }) => void;
+  onCommit: (next: { maxAutoTurns: number; stallMinutes: number }) => Promise<boolean>;
 }) {
   const { Input } = useSessionPlatform().components;
   const savedTurns = scope.maxAutoTurns;
   const savedStall = scope.stallMinutes ?? DEFAULT_STALL_MINUTES;
   const [turnsDraft, setTurnsDraft] = useState(String(savedTurns));
   const [stallDraft, setStallDraft] = useState(String(savedStall));
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const commitTurns = () => {
     const nextTurns = clampInt(turnsDraft, MIN_AUTO_TURNS, MAX_AUTO_TURNS, savedTurns);
     setTurnsDraft(String(nextTurns));
     if (nextTurns !== savedTurns) {
-      onCommit({ maxAutoTurns: nextTurns, stallMinutes: savedStall });
+      void onCommit({ maxAutoTurns: nextTurns, stallMinutes: savedStall }).then((accepted) => {
+        if (!accepted && mountedRef.current) setTurnsDraft(String(savedTurns));
+      });
     }
   };
 
@@ -62,7 +71,9 @@ function NarrowedGuardrailInputs({
     const nextStall = clampInt(stallDraft, MIN_STALL_MINUTES, MAX_STALL_MINUTES, savedStall);
     setStallDraft(String(nextStall));
     if (nextStall !== savedStall) {
-      onCommit({ maxAutoTurns: savedTurns, stallMinutes: nextStall });
+      void onCommit({ maxAutoTurns: savedTurns, stallMinutes: nextStall }).then((accepted) => {
+        if (!accepted && mountedRef.current) setStallDraft(String(savedStall));
+      });
     }
   };
 
@@ -201,12 +212,12 @@ export function ProjectAgentNarrowedPanel({
     answers?: boolean;
     maxAutoTurns?: number;
     stallMinutes?: number;
-  }) => {
-    if (busy || providerDisabled || !mayTakeOver) return;
+  }): Promise<boolean> => {
+    if (busy || providerDisabled || !mayTakeOver) return Promise.resolve(false);
     const nextApproveFiles = patch.approveFiles ?? approveFiles;
     const nextApproveCommands = patch.approveCommands ?? approveCommands;
     const nextAnswers = patch.answers ?? answers;
-    void onRun({
+    return onRun({
       operation: "update",
       scope: {
         maxAutoTurns: patch.maxAutoTurns ?? agent.scope.maxAutoTurns,
@@ -343,7 +354,10 @@ export function ProjectAgentNarrowedPanel({
                   aria-label={label}
                   checked={checked}
                   disabled={disabled}
-                  onCheckedChange={(nextChecked) => updateScope({ [key]: Boolean(nextChecked) })}
+                  className="project-agent-narrowed-switch data-disabled:opacity-100 disabled:opacity-100"
+                  onCheckedChange={(nextChecked) => {
+                    void updateScope({ [key]: Boolean(nextChecked) });
+                  }}
                 />
               ) : (
                 <NativeCheckbox
@@ -353,7 +367,10 @@ export function ProjectAgentNarrowedPanel({
                   aria-checked={checked}
                   checked={checked}
                   disabled={disabled}
-                  onChange={(event) => updateScope({ [key]: event.target.checked })}
+                  className="project-agent-narrowed-switch data-disabled:opacity-100 disabled:opacity-100"
+                  onChange={(event) => {
+                    void updateScope({ [key]: event.target.checked });
+                  }}
                 />
               )}
             </OperationRow>

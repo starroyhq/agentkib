@@ -164,8 +164,8 @@ export function SidebarWorkerDrawer({
   }, [directoryRef]);
 
   useEffect(() => {
-    if (focusTick > 0) {
-      toggleButtonRef.current?.focus();
+    if (focusTick > 0 && toggleButtonRef.current && !toggleButtonRef.current.closest("[inert]")) {
+      toggleButtonRef.current.focus();
     }
   }, [focusTick]);
 

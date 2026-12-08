@@ -335,19 +335,74 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
     expect(within(noTodoNarrowed).queryByText("待办")).toBeNull();
   });
 
-  it("U16: disables delegation switches and guardrails in place when providerDisabled is true", async () => {
+  it("U16 & U273: disables delegation switches with solid colors (no opacity-50) and disables guardrails when providerDisabled is true", async () => {
     const { container } = renderDesktopNarrowed({ providerDisabled: true });
     const narrowed = await waitFor(() => {
       const node = container.querySelector<HTMLElement>('[data-project-agent-narrowed="true"]');
       expect(node).not.toBeNull();
       return node!;
     });
-    expect(within(narrowed).getByRole("switch", { name: "Worker 修改文件的审批" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
+    const switches = within(narrowed).getAllByRole("switch");
+    expect(switches).toHaveLength(3);
+    for (const sw of switches) {
+      expect(sw).toHaveAttribute("aria-disabled", "true");
+      expect(sw.className).toContain("project-agent-narrowed-switch");
+      expect(sw.className).toContain("data-disabled:opacity-100");
+      expect(sw.className).not.toContain("data-disabled:opacity-50");
+    }
     expect(within(narrowed).getByLabelText("连续自动轮次上限")).toBeDisabled();
     expect(within(narrowed).getByLabelText("模型静默阈值（分钟）")).toBeDisabled();
+  });
+
+  it("reverts maxAutoTurns and stallMinutes inputs back to confirmed values when host rejects lead-update", async () => {
+    request.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return sampleLeadResponse();
+      if (params.operation === "lead-update") {
+        throw Object.assign(new Error("Host rejected update"), {
+          code: "project-agent-failed",
+          controlOutcome: "not-dispatched",
+        });
+      }
+      return sampleLeadResponse();
+    });
+
+    const { container } = renderDesktopNarrowed();
+    const narrowed = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>('[data-project-agent-narrowed="true"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+
+    const turnsInput = within(narrowed).getByLabelText<HTMLInputElement>("连续自动轮次上限");
+    const stallInput = within(narrowed).getByLabelText<HTMLInputElement>("模型静默阈值（分钟）");
+    expect(turnsInput.value).toBe("25");
+    expect(stallInput.value).toBe("10");
+
+    // Change maxAutoTurns -> 42, blur -> host rejects -> reverts to 25.
+    fireEvent.change(turnsInput, { target: { value: "42" } });
+    fireEvent.blur(turnsInput);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "lead-update",
+          scope: expect.objectContaining({ maxAutoTurns: 42 }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(turnsInput.value).toBe("25"));
+
+    // Change stallMinutes -> 35, blur -> host rejects -> reverts to 10.
+    fireEvent.change(stallInput, { target: { value: "35" } });
+    fireEvent.blur(stallInput);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "lead-update",
+          scope: expect.objectContaining({ stallMinutes: 35 }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(stallInput.value).toBe("10"));
   });
 
   it("A7 Web non-regression: paired Web panel without compactDrawerMode still renders full worker list", async () => {
@@ -392,7 +447,7 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
     },
   );
 
-  it("U273: narrowed panel CSS has zero backdrop-filter and explicit high-contrast rules", () => {
+  it("U273: narrowed panel CSS has zero backdrop-filter, explicit high-contrast rules, and solid disabled switch contrast", () => {
     const css = readFileSync(
       join(
         here,
@@ -402,5 +457,63 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
     );
     expect(css).not.toMatch(/backdrop-filter/i);
     expect(css).toContain("@media (prefers-contrast: more)");
+    expect(css).toContain(".project-agent-narrowed-switch");
+    expect(css).toContain("opacity: 1");
+
+    const hexContrast = (a: string, b: string) => {
+      const lum = (hex: string) => {
+        const clean = hex.trim().replace("#", "");
+        const [r, g, bl] = [0, 2, 4].map((i) => {
+          const v = parseInt(clean.slice(i, i + 2), 16) / 255;
+          return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      };
+      const [l1, l2] = [lum(a), lum(b)];
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const varsInBlock = (block: string) =>
+      Object.fromEntries(
+        [...block.matchAll(/(--pa-narrow-[\w-]+):\s*(#[0-9a-fA-F]{6});/g)].map((m) => [
+          m[1],
+          m[2].toLowerCase(),
+        ]),
+      );
+    const [normalPart, hcSection] = css.split("@media (prefers-contrast: more) {");
+    expect(hcSection).toBeDefined();
+    const hcPart = hcSection.split("\n}\n")[0]!;
+    const extractTheme = (part: string, theme: "light" | "dark") => {
+      const pattern =
+        theme === "light"
+          ? /:root\[data-theme="light"\]\s*\{([^}]+)\}/
+          : /:root\[data-theme="dark"\]\s*\{([^}]+)\}/;
+      return varsInBlock(part.match(pattern)?.[1] ?? "");
+    };
+    const light = extractTheme(normalPart, "light");
+    const dark = extractTheme(normalPart, "dark");
+    const hcLight = { ...light, ...extractTheme(hcPart, "light") };
+    const hcDark = { ...dark, ...extractTheme(hcPart, "dark") };
+
+    for (const [label, palette, minThumb] of [
+      ["light", light, 3.0],
+      ["dark", dark, 3.0],
+      ["hc-light", hcLight, 4.5],
+      ["hc-dark", hcDark, 4.5],
+    ] as const) {
+      expect(
+        hexContrast(
+          palette["--pa-narrow-switch-disabled-thumb"]!,
+          palette["--pa-narrow-switch-disabled-track"]!,
+        ),
+        `${label} unchecked disabled thumb vs track`,
+      ).toBeGreaterThanOrEqual(minThumb);
+      expect(
+        hexContrast(
+          palette["--pa-narrow-switch-disabled-thumb-checked"]!,
+          palette["--pa-narrow-switch-disabled-track-checked"]!,
+        ),
+        `${label} checked disabled thumb vs track`,
+      ).toBeGreaterThanOrEqual(minThumb);
+    }
   });
 });

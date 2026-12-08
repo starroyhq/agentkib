@@ -12,10 +12,22 @@ import { createGlobalNavigation } from "@/features/app/global-navigation";
 import { useAppStore } from "@/stores/app-store";
 import type { WorkspaceSummary } from "@/core/types";
 import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
+import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
 
 vi.mock("@/features/sessions/SessionDirectory", () => ({
-  SessionDirectory: () => <button data-session-entry>Example session</button>,
+  SessionDirectory: () => (
+    <div>
+      <button type="button" data-session-entry="">
+        Example session
+      </button>
+      <section data-worker-drawer="">
+        <button type="button" className="worker-drawer-header-btn">
+          Worker (2)
+        </button>
+      </section>
+    </div>
+  ),
 }));
 
 function mockDesktopLayout(desktop: boolean) {
@@ -570,5 +582,77 @@ describe("AppSidebar v8 navigation", () => {
     expect(screen.getByRole("button", { name: "Enabled" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Available" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Updates" })).toBeNull();
+  });
+
+  it("expands collapsed wide-window sidebar before focusing the Worker drawer when requested", async () => {
+    const restore = mockDesktopLayout(true);
+    try {
+      useAppStore.getState().setSidebarCollapsed(true);
+      function ShellHarness() {
+        const collapsed = useAppStore((state) => state.sidebarCollapsed);
+        return (
+          <AppSidebar
+            active="sessions"
+            entries={createGlobalNavigation(0)}
+            onNavigate={() => undefined}
+            onSettings={() => undefined}
+            collapsed={collapsed}
+            context={{ kind: "sessions" }}
+          />
+        );
+      }
+
+      const { container } = render(<ShellHarness />);
+      expect(container.querySelector(".app-context-sidebar")?.hasAttribute("inert")).toBe(true);
+
+      act(() => {
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      });
+
+      await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
+      expect(container.querySelector(".app-context-sidebar")?.hasAttribute("inert")).toBe(false);
+      await waitFor(() =>
+        expect(document.activeElement).toBe(screen.getByRole("button", { name: "Worker (2)" })),
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it("opens narrow-window navigation drawer and focuses the Worker drawer without changing desktop collapse state", async () => {
+    const restore = mockDesktopLayout(false);
+    const rects = vi
+      .spyOn(HTMLElement.prototype, "getClientRects")
+      .mockReturnValue([new DOMRect(0, 0, 100, 32)] as unknown as DOMRectList);
+    try {
+      useAppStore.getState().setSidebarCollapsed(true);
+      const { container } = render(
+        <AppSidebar
+          active="sessions"
+          entries={createGlobalNavigation(0)}
+          onNavigate={() => undefined}
+          onSettings={() => undefined}
+          collapsed
+          context={{ kind: "sessions" }}
+        />,
+      );
+      expect(container.querySelector(".app-sidebar-open")).toBeNull();
+      expect(container.querySelector(".app-context-sidebar")?.hasAttribute("inert")).toBe(true);
+
+      act(() => {
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      });
+
+      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).not.toBeNull());
+      expect(container.querySelector(".app-context-sidebar")?.hasAttribute("inert")).toBe(false);
+      // Desktop collapse preference must remain untouched when opening narrow-window overlay drawer.
+      expect(useAppStore.getState().sidebarCollapsed).toBe(true);
+      await waitFor(() =>
+        expect(document.activeElement).toBe(screen.getByRole("button", { name: "Worker (2)" })),
+      );
+    } finally {
+      rects.mockRestore();
+      restore();
+    }
   });
 });

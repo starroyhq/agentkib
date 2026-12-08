@@ -4,6 +4,7 @@ import {
   type SessionToolsProps,
 } from "@agentkib/session-ui";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
+import { useSessionViewStore } from "../../../session-view-store";
 import { useSession } from "../../desktop-session-context";
 import { useSessionNavigate } from "../../desktop-session-navigation";
 import { desktopProjectAgentClient } from "./project-agent-adapter";
@@ -24,6 +25,11 @@ export function DesktopSessionOperations({
       onOpenChange={onOpenChange}
       session={session}
       projectAgentClient={desktopProjectAgentClient}
+      compactDrawerMode
+      onOpenWorkerDrawer={() => {
+        onOpenChange(false);
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      }}
       onOpenProjectAgentSession={(sessionId) =>
         navigate({ to: "/sessions/$sessionId", params: { sessionId } })
       }

@@ -22,6 +22,13 @@ export type ProjectAgentCopy = {
   confirm: string;
   cancel: string;
   summary: (workers: number, pending: number) => string;
+  summaryRunning: (workers: number, running: number) => string;
+  pendingReportsLine: (pending: number) => string;
+  membersCount: (count: number) => string;
+  viewInSidebar: string;
+  guardrailsTitle: string;
+  teamRecordsTitle: string;
+  roleChangesCount: (count: number) => string;
   none: string;
   open: string;
   pause: string;
@@ -92,6 +99,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "取消",
     summary: (workers, pending) =>
       `${workers} 个 Worker${pending ? ` · ${pending} 条汇报待送达` : ""}`,
+    summaryRunning: (workers, running) =>
+      running > 0 ? `${workers} 个 Worker · ${running} 运行中` : `${workers} 个 Worker`,
+    pendingReportsLine: (pending) => `${pending} 条汇报待送达`,
+    membersCount: (count) => `成员名单（${count}）`,
+    viewInSidebar: "左侧抽屉查看",
+    guardrailsTitle: "运行护栏",
+    teamRecordsTitle: "团队记录",
+    roleChangesCount: (count) => `职责变更记录（${count}）`,
     none: "在桌面会话目录中指派 Worker。",
     open: "打开",
     pause: "暂停委派",
@@ -183,6 +198,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "取消",
     summary: (workers, pending) =>
       `${workers} 個 Worker${pending ? ` · ${pending} 則回報待送達` : ""}`,
+    summaryRunning: (workers, running) =>
+      running > 0 ? `${workers} 個 Worker · ${running} 執行中` : `${workers} 個 Worker`,
+    pendingReportsLine: (pending) => `${pending} 則回報待送達`,
+    membersCount: (count) => `成員名單（${count}）`,
+    viewInSidebar: "於左側抽屜檢視",
+    guardrailsTitle: "執行護欄",
+    teamRecordsTitle: "團隊記錄",
+    roleChangesCount: (count) => `職責變更紀錄（${count}）`,
     none: "在桌面對話目錄中指派 Worker。",
     open: "開啟",
     pause: "暫停委派",
@@ -276,6 +299,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "キャンセル",
     summary: (workers, pending) =>
       `ワーカー ${workers} 件${pending ? ` · 未送信の報告 ${pending} 件` : ""}`,
+    summaryRunning: (workers, running) =>
+      running > 0 ? `ワーカー ${workers} 件 · 実行中 ${running} 件` : `ワーカー ${workers} 件`,
+    pendingReportsLine: (pending) => `未送信の報告 ${pending} 件`,
+    membersCount: (count) => `メンバー（${count}）`,
+    viewInSidebar: "左ドロワーで表示",
+    guardrailsTitle: "実行ガードレール",
+    teamRecordsTitle: "チーム記録",
+    roleChangesCount: (count) => `役割の変更履歴（${count}）`,
     none: "デスクトップの会話一覧でワーカーを割り当ててください。",
     open: "開く",
     pause: "委任を一時停止",
@@ -368,6 +399,16 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "Cancel",
     summary: (workers, pending) =>
       `${workers} ${workers === 1 ? "worker" : "workers"}${pending ? ` · ${pending} ${pending === 1 ? "report" : "reports"} waiting` : ""}`,
+    summaryRunning: (workers, running) =>
+      running > 0
+        ? `${workers} ${workers === 1 ? "worker" : "workers"} · ${running} running`
+        : `${workers} ${workers === 1 ? "worker" : "workers"}`,
+    pendingReportsLine: (pending) => `${pending} ${pending === 1 ? "report" : "reports"} waiting`,
+    membersCount: (count) => `Members (${count})`,
+    viewInSidebar: "View in sidebar",
+    guardrailsTitle: "Run guardrails",
+    teamRecordsTitle: "Team records",
+    roleChangesCount: (count) => `Role changes (${count})`,
     none: "Assign workers from the desktop session directory.",
     open: "Open",
     pause: "Pause delegation",

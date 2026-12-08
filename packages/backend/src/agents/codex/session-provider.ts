@@ -2941,9 +2941,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       policies: managedPolicyCatalog(),
       sessionId: record.id,
       workspaceId: record.workspace_id,
-      revision: live.revision,
-      settingsRevisionFloor: live.settingsRevisionFloor,
-      runtimeBootId: this.host.runtimeBootId,
+      ...live.revisionEvidence,
     };
   }
 

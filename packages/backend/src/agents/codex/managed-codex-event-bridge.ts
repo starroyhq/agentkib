@@ -43,11 +43,16 @@ export class ManagedCodexEventBridge {
     return this.state.snapshot(runtimeBootId, controls && this.session.connected);
   }
 
-  async settingsSnapshot(runtimeBootId: string): Promise<JsonObject> {
+  async settingsSnapshot(runtimeBootId: string) {
     await this.#pending;
+    const { settings, revision } = this.state.snapshot(runtimeBootId, false);
     return {
-      ...this.state.snapshot(runtimeBootId, false),
-      settingsRevisionFloor: this.state.mutationRevision,
+      settings,
+      revisionEvidence: {
+        revision,
+        settingsRevisionFloor: this.state.mutationRevision,
+        runtimeBootId,
+      },
     };
   }
 

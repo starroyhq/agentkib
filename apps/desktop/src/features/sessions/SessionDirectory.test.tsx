@@ -283,7 +283,7 @@ describe("SessionDirectory", () => {
     const claude = agents.getByRole("button", { name: "Claude Code" });
 
     expect(codex).toHaveAccessibleDescription(readStateCopy("en-US").unread);
-    expect(codex.querySelector("[data-unread]")).toHaveClass("bg-primary");
+    expect(codex.querySelector("[data-unread]")).toHaveClass("bg-status-running");
     expect(claude.querySelector("[data-unread]")).toBeNull();
     expect(all.querySelector("[data-unread]")).toBeNull();
 

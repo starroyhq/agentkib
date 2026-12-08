@@ -93,7 +93,7 @@
 | 权限请求里不认识的字段 | 有界地展示给用户，仍由用户决定允许或拒绝 |
 | 需要自带界面的其他工具（`requires_user_interaction`） | 拒绝并附说明，让模型转告用户在 Claude Code 终端里完成这一步 |
 | 子代理（`local_agent`）的任务帧，以及只含子代理的后台任务集 | 只观察，不终止会话，不使待处理的审批或问题失效 |
-| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项 |
+| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项。找不到子代理登记时记 `unregisteredSubagentFrames`，每个托管运行器只记一行日志，日志只含固定原因和可用的 CLI 版本 |
 | 不允许后台任务时的后台 Bash；`local_bash`、`local_agent` 以外的任务类型 | 停止会话（原因码 `claude-background-task`）；允许时后台 Bash 与子代理见下文“后台任务” |
 | AgentKib 发起的轮次结束后 CLI 自行继续（空闲时的主线程内容帧、轮次外的审批请求），且不是后台任务或定时任务引起的 | 停止会话（`claude-unrequested-turn`）；后台任务结束或定时任务到点时 CLI 自己开始的轮次见下文“后台任务” |
 | 不属于任何轮次的 `result`：重启后 CLI 先发的空结果，或 CLI 开始处理这条消息之前到达的结果 | 忽略并计数（`strayResults`），不结束当前轮次 |

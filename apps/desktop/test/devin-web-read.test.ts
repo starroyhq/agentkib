@@ -854,6 +854,61 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("efforts.log")).toBe("max\n");
   });
 
+  it.each(["usage display", "staged setting", "completed turn", "workspace replacement"] as const)(
+    "validates Devin settings observed before a %s",
+    async (change) => {
+      const f = fixture();
+      const nativeModel = "swe-2-high";
+      f.models([
+        { slug: "swe-2", variants: [{ model_uid: nativeModel, max_context_tokens: 10_000 }] },
+      ]);
+      vi.spyOn(f.readers, "devinSessionModel").mockReturnValue(nativeModel);
+      const usage = vi.spyOn(f.readers, "devinLastContextInput").mockReturnValue({
+        usedTokens: 100,
+        updatedAt: "2026-11-16T00:00:00Z",
+      });
+      const read = () =>
+        f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id });
+      const observed = (await read()) as { revision: number };
+      const submit = () =>
+        f.control("settings", {
+          permissionMode: "smart",
+          expectedRevision: observed.revision,
+        });
+      if (change === "usage display") {
+        usage.mockReturnValue({ usedTokens: 200, updatedAt: "2026-11-16T00:01:00Z" });
+        expect(await read()).toMatchObject({ historicalUsage: { usedTokens: 200 } });
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(await read()).toMatchObject({ selected: { permissionMode: "smart" } });
+        return;
+      }
+      if (change === "staged setting") {
+        expect(await f.control("settings", { permissionMode: "auto" })).toMatchObject({
+          accepted: true,
+        });
+      } else if (change === "completed turn") {
+        expect(await f.send("A newer fixture turn")).toMatchObject({ accepted: true });
+        await f.ended();
+      } else {
+        const replacement = path.join(f.root, "replacement-workspace");
+        mkdirSync(replacement);
+        f.store.sql.run(
+          "UPDATE workspaces SET canonical_path=? WHERE id=?",
+          replacement,
+          "workspace",
+        );
+      }
+      if (change === "workspace replacement")
+        await expect(submit()).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "stale-or-disabled-control",
+        });
+      else await expect(submit()).rejects.toThrow("stale-or-disabled-control");
+      expect(await read()).not.toMatchObject({ selected: { permissionMode: "smart" } });
+    },
+  );
+
   it.each(["new settings", "legacy file"])(
     "uses the separate ACP thought level from %s",
     async (source) => {

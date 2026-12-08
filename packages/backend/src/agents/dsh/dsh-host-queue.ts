@@ -126,6 +126,16 @@ export class DshHostQueue {
 
   async request(request: Record<string, unknown> & { sessionId: string }, delegated = false) {
     const { sessionId, operation } = request;
+    if (operation === "send" && request.allowQueue === true) {
+      const { allowQueue: _allowQueue, ...value } = request;
+      const scope = !delegated && this.#scope(sessionId);
+      return this.bridge.request(
+        value,
+        scope && this.bridge.supportsIdlePrompt(sessionId)
+          ? (admission, input) => this.serial.tryQueuePersonalSend(scope, admission, input)
+          : undefined,
+      );
+    }
     const isQueue = typeof operation === "string" && isDshHostQueueOperation(operation);
     if (!isQueue && operation !== "capabilities") return this.bridge.request(request);
     const scope = this.#scope(sessionId);

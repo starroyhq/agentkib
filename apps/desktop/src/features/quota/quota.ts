@@ -2,6 +2,7 @@ import type {
   QuotaAccount,
   QuotaPopoverPreferences,
   QuotaProvider,
+  QuotaSnapshot,
   QuotaWindow,
   QuotaWindowSelector,
 } from "@/core/types";
@@ -71,15 +72,54 @@ export function visibleQuotaWindows(provider: QuotaProvider, preferences: QuotaP
   return flattenQuotaWindows(provider).filter((item) => !hidden.has(item.key));
 }
 
+export function quotaRemaining(window: QuotaWindow | undefined) {
+  const remaining = window?.remaining_percent;
+  if (window?.usage_known === false || typeof remaining !== "number" || !Number.isFinite(remaining))
+    return;
+  if (remaining >= 0 && remaining <= 100) return remaining;
+  if (
+    remaining < 0 &&
+    window?.usage_known === true &&
+    Number.isFinite(window.used_percent) &&
+    Number(window.used_percent) > 100
+  )
+    return 0;
+}
+
 export function lowestRemaining(provider: QuotaProvider) {
   const values = flattenQuotaWindows(provider)
-    .filter(({ window }) => window.usage_known !== false)
-    .map(({ window }) => window.remaining_percent)
-    .filter(
-      (remaining): remaining is number =>
-        typeof remaining === "number" && Number.isFinite(remaining),
-    );
+    .map(({ window }) => quotaRemaining(window))
+    .filter((remaining): remaining is number => remaining !== undefined);
   return values.length ? Math.min(...values) : undefined;
+}
+
+export function quotaSample(
+  snapshot: QuotaSnapshot,
+  provider?: QuotaProvider,
+  account?: QuotaAccount,
+) {
+  const sourceMeasuredAt = provider?.updated_at ?? provider?.fetched_at;
+  const measuredAt = account?.updated_at ?? sourceMeasuredAt;
+  const staleAfter = snapshot.stale_after_seconds * 1000;
+  const staleAt = Date.parse(measuredAt ?? snapshot.generated_at) + staleAfter;
+  const freshness: QuotaSnapshot["freshness"] =
+    provider?.refresh_state === "failed"
+      ? "stale"
+      : sourceMeasuredAt
+        ? "fresh"
+        : snapshot.freshness;
+
+  return {
+    measuredAt,
+    staleAt: sourceMeasuredAt
+      ? Math.min(staleAt, Date.parse(sourceMeasuredAt) + staleAfter)
+      : staleAt,
+    freshness,
+  };
+}
+
+export function quotaFreshness(sample: ReturnType<typeof quotaSample>, now: number) {
+  return sample.freshness === "fresh" && !(sample.staleAt > now) ? "stale" : sample.freshness;
 }
 
 export function quotaSeverity(remaining: number): QuotaSeverity {

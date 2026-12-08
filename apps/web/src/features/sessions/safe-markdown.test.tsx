@@ -19,6 +19,45 @@ const rendered = (text: string, literal: boolean) =>
 
 afterEach(cleanup);
 
+it("links explicit web addresses while keeping credential and non-web URLs inert", () => {
+  rendered(
+    [
+      "[external](https://example.test/docs)",
+      "[misleading](https://example.test@other.test/docs)",
+      "[local app](vscode://workspace)",
+      "`http://127.0.0.1:53440/vnc.html`",
+      "`localhost:5173/ready`",
+      "`account.example.test`",
+    ].join("\n\n"),
+    false,
+  );
+  expect(screen.getByRole("link", { name: "external" })).toHaveAttribute("target", "_blank");
+  expect(screen.getByRole("link", { name: "http://127.0.0.1:53440/vnc.html" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "localhost:5173/ready" })).toHaveAttribute(
+    "href",
+    "http://localhost:5173/ready",
+  );
+  expect(screen.getAllByRole("link")).toHaveLength(3);
+});
+
+it("keeps file URL links and images as path chips without URL.parse", () => {
+  const original = Object.getOwnPropertyDescriptor(URL, "parse");
+  Object.defineProperty(URL, "parse", { configurable: true, value: undefined });
+  try {
+    const output = rendered(
+      "[document](file:///project/notes.md) ![diagram](file:///project/diagram.png)",
+      false,
+    );
+    expect(
+      [...output.querySelectorAll("[data-local-path]")].map((chip) => chip.textContent),
+    ).toEqual(["document", "diagram"]);
+    expect(output.querySelector("a, img")).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(URL, "parse", original);
+    else Reflect.deleteProperty(URL, "parse");
+  }
+});
+
 describe("conversation code blocks", () => {
   it("highlights fenced code, keeps wrap during streaming, and copies the original text", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -79,6 +118,24 @@ describe("conversation code blocks", () => {
       "aria-expanded",
       "true",
     );
+  });
+
+  it("identifies inline file references but leaves fenced examples and code expressions alone", () => {
+    const { container } = render(
+      <SafeMarkdown
+        text={
+          "`src/report.txt:12` `console.log` [`source.txt`](out/report.txt)\n\n```\nsrc/example.md\n```"
+        }
+        locale="en-US"
+      />,
+    );
+    expect(
+      [...container.querySelectorAll("[data-local-path]")].map((el) =>
+        el.getAttribute("data-local-path"),
+      ),
+    ).toEqual(["src/report.txt:12", "out/report.txt"]);
+    expect(container.querySelector("pre [data-local-path]")).toBeNull();
+    expect(container.querySelector("p > code")?.textContent).toBe("console.log");
   });
 
   it("renders local and relative Markdown links as monospace chips and copies on desktop without navigating", async () => {

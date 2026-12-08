@@ -41,7 +41,7 @@ import {
   type SessionActionSnapshot,
 } from "./session-control-reasons";
 import { requestProjectAgent } from "./project-agent-request";
-import { traceHostControlReceived } from "./request-trace";
+import { traceHostControlReceived, traceHostQueueAdmission } from "./request-trace";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
@@ -138,6 +138,9 @@ export async function admitSessionAction(
 ) {
   const actions = generic ? REMOTE_MANAGED_ACTION_OPERATIONS : REMOTE_LEGACY_CODEX.postOperations;
   if (!actions.includes(operation)) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
+  // queue-add accepts the declaration at this boundary; its runtime request is projected below.
+  if (body.allowQueue !== undefined && (operation !== "queue-add" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const opensPicker = operation === "open-model-picker";
   const settingsControl = operation === "settings" || opensPicker;
   if (
@@ -551,14 +554,15 @@ async function prepareSessionAction(
     if (svc.grantStamp(hash) !== stamp)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   }
-  const settingsSnapshot = acpSettingsWrite
-    ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
-    : undefined;
-  const acpSettings = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
+  const settingsSnapshot =
+    acpSettingsWrite || (operation === "settings" && capabilities.executionMode === "codex-managed")
+      ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
+      : undefined;
+  const settingsAdmission = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
   // Compatibility: Without a settings watermark, read the live snapshot separately.
   const snapshot = (
-    acpSettings?.settingsRevisionFloor !== undefined
-      ? acpSettings
+    settingsAdmission?.settingsRevisionFloor !== undefined
+      ? settingsAdmission
       : await svc.runtime({
           operation: "live",
           sessionId,
@@ -579,6 +583,7 @@ async function prepareSessionAction(
     snapshot,
     policy,
     capabilities.executionMode,
+    (check) => traceHostQueueAdmission(svc, requestId, check),
   );
   if (operation === "queue-add" && admission.legacyCodex && snapshot.status !== "running")
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
@@ -737,8 +742,8 @@ async function prepareSessionAction(
     if (!settings.available || !settings.settings)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable);
     Object.assign(params, settings.settings);
-    if (acpSettings?.settingsRevisionFloor !== undefined) {
-      params.expectedSettingsScope = acpSettings.settingsScope;
+    if (acpSettingsWrite && settingsAdmission?.settingsRevisionFloor !== undefined) {
+      params.expectedSettingsScope = settingsAdmission.settingsScope;
     }
   }
   if (operation === "goal-set") {
@@ -866,6 +871,12 @@ async function dispatchSessionAction(
         : invoke(),
     )
     .then((result) => {
+      if (
+        (operation === "settings" || operation === "queue-resume") &&
+        snapshotField(result, "accepted") === true &&
+        svc.bootId === body.bootId
+      )
+        svc.scheduler?.sessionWorkChanged(sessionId);
       if (!settingsControl) return result;
       settingsConfirmed =
         correlatedControlOutcome(result, requestId, sessionId, params.runtimeBootId) !== undefined;

@@ -1,4 +1,4 @@
-import { PROJECT_AGENT_MAX_WORKERS, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { PROJECT_AGENT_ASSIGN_BATCH_MAX, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import type { CodexSessionProvider } from "./session-provider";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./workspace-resume";
@@ -29,7 +29,10 @@ export function confirmCodexWorkspaceRoles(
     request.operation === "lead-designate"
       ? [lead]
       : request.operation === "lead-assign-workers"
-        ? [lead, ...z.array(sessionId).min(1).max(PROJECT_AGENT_MAX_WORKERS).parse(request.workers)]
+        ? [
+            lead,
+            ...z.array(sessionId).min(1).max(PROJECT_AGENT_ASSIGN_BATCH_MAX).parse(request.workers),
+          ]
         : [];
   const ids = Object.keys(tickets).sort();
   if (!ids.length || ids.some((id) => !allowed.includes(id)))

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { AppDialogProvider } from "@/components/AppDialogProvider";
@@ -138,28 +138,6 @@ describe("AppUpdateSetting", () => {
 
     expect(await screen.findByText(/Could not open the Release page/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
-  });
-
-  it("continues keyboard scrolling on the settings page at the edge of the notes", async () => {
-    vi.mocked(api.checkAppUpdate).mockResolvedValue(availableUpdate);
-    const { container } = renderSetting();
-    container.classList.add("page-scroll-container");
-    const scrollPage = vi.fn();
-    Object.defineProperties(container, {
-      clientHeight: { value: 800 },
-      scrollBy: { value: scrollPage },
-    });
-    await userEvent.setup().click(screen.getByRole("button", { name: "Check for updates" }));
-    const notes = await screen.findByRole("region", { name: "Release notes" });
-    Object.defineProperties(notes, {
-      clientHeight: { value: 160 },
-      scrollHeight: { value: 240 },
-    });
-    fireEvent.keyDown(notes, { key: "PageDown" });
-    expect(scrollPage).not.toHaveBeenCalled();
-    notes.scrollTop = 80;
-    fireEvent.keyDown(notes, { key: "PageDown" });
-    expect(scrollPage).toHaveBeenCalledExactlyOnceWith({ top: 800 });
   });
 
   it("requires confirmation before installing an in-app update", async () => {

@@ -209,9 +209,10 @@ export function useSlashCommandMenu({
               role="option"
               aria-selected={position === index}
               aria-disabled={option.disabledReason !== undefined || undefined}
+              data-session-disabled-action={option.disabledReason !== undefined || undefined}
               className={`rounded-md px-2 py-1.5 ${
                 option.disabledReason !== undefined
-                  ? "cursor-not-allowed opacity-50"
+                  ? "cursor-not-allowed"
                   : position === index
                     ? "cursor-default bg-accent text-accent-foreground"
                     : "cursor-default"

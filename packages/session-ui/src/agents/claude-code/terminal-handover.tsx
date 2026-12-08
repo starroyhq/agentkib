@@ -18,9 +18,9 @@ const copy = {
     local: "在 AgentKib 中繼續",
     force: "結束終端並接管",
     detail:
-      "這會停止目前輪次並結束目前的 Claude Code 終端會話。AgentKib 會繼續同一個會話，Claude 可以再次發出需要你處理的要求。",
+      "這會停止目前輪次並結束目前的 Claude Code 終端對話。AgentKib 會繼續同一個對話，Claude 可以再次發出需要你處理的要求。",
     webDetail:
-      "這會停止目前輪次並結束電腦上執行中的 Claude Code 終端會話，隨後由 AgentKib 接管同一個會話，你可以直接在這裡繼續處理。",
+      "這會停止目前輪次並結束電腦上執行中的 Claude Code 終端對話，隨後由 AgentKib 接管同一個對話，你可以直接在這裡繼續處理。",
     close: "取消",
   },
   "en-US": {

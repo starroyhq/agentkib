@@ -26,6 +26,7 @@ import {
   SESSION_EVENT_NOTIFICATION,
   sessionProviderCapabilities,
   type DshBridgeHistoryRecord,
+  type SessionActivity,
   type SessionSubscription,
   type DshBridgeSessionState,
   type SubagentCatalog,
@@ -45,7 +46,12 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import { routeDshHostQueue } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import { readPendingManagedCommands } from "../../../packages/backend/src/managed-ledger";
+import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
+import {
+  DshHostQueue,
+  routeDshHostQueue,
+} from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -78,6 +84,7 @@ import {
   startIdlePrompt,
 } from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
+import activityProjections from "./fixtures/session-activities/dsh-projections.json";
 import {
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
@@ -1271,6 +1278,30 @@ describe("DeepSeek Harness host queue dispatch", () => {
     ).resolves.toMatchObject({ accepted: true, runtimeBootId: scope().runtimeBootId });
     expect(followup).not.toHaveBeenCalled();
     expect(native).not.toHaveBeenCalled();
+    const routedQueue = new DshHostQueue(queue, f.bridge);
+    const queuedSend = {
+      operation: "send",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      runtimeBootId: scope().runtimeBootId,
+      expectedRevision: scope().revision,
+      experimentalEnabled: true,
+      text: "send behind the waiting item",
+    };
+    const queued = await routedQueue.request({ ...queuedSend, allowQueue: true });
+    expect(queued).toMatchObject({
+      accepted: true,
+      completed: false,
+      status: "queued",
+      requestId: queuedSend.requestId,
+      queuedSubmission: { status: "pending", clientUserMessageId: queuedSend.requestId },
+    });
+    const beforeReplay = queue.list(sessionId).data;
+    await expect(routedQueue.request(queuedSend)).resolves.toEqual(queued);
+    expect(queue.list(sessionId).data).toEqual(beforeReplay);
+    expect(beforeReplay.map(({ text }) => text)).toEqual(["queued safely", queuedSend.text]);
+    expect(followup).not.toHaveBeenCalled();
     const [scheduled] = await queue.scheduleList();
     const claim = {
       sessionId,
@@ -1285,8 +1316,99 @@ describe("DeepSeek Harness host queue dispatch", () => {
       queue.schedule({ ...claim, operation: "schedule-dispatch", permitId }),
     ).resolves.toMatchObject({ controlOutcome: "accepted" });
     expect(followup).toHaveBeenCalledTimes(1);
-    expect(queue.list(sessionId).data).toEqual([]);
+    expect(queue.list(sessionId).data).toMatchObject([{ text: queuedSend.text }]);
+    const waiting = queue.list(sessionId).data;
+    const directSend = {
+      ...queuedSend,
+      requestId: randomUUID(),
+      expectedRevision: scope().revision,
+      text: "send directly without an opt-in",
+    };
+    const direct = await routedQueue.request(directSend);
+    expect(direct).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(direct).not.toHaveProperty("queuedSubmission");
+    await expect(routedQueue.request({ ...directSend, allowQueue: true })).resolves.toEqual(direct);
+    expect(queue.list(sessionId).data).toEqual(waiting);
+    expect(f.dsh.prompts.map(({ requestId }) => requestId)).toEqual([directSend.requestId]);
   });
+
+  it.each(["quota recovery", "slash command"] as const)(
+    "dispatches a DSH %s directly while the host queue has a waiting item",
+    async (scenario) => {
+      const f = await fixture({
+        setupDsh(dsh) {
+          const agent = dsh.ctx.agents.get("session-a");
+          agent.session.header = { id: "session-a" };
+          agent.session.eventAt = () => undefined;
+          agent.runMaintenance = async (run: (signal: AbortSignal) => unknown) =>
+            run(new AbortController().signal);
+          dsh.ctx.attachments = { admitPromptContent: async (parts: unknown[]) => parts };
+        },
+      });
+      const sessionId = "ak-session-a";
+      const live = () => f.bridge.live(sessionId, true);
+      const queue = new SerialSessionQueue(
+        path.join(f.root, "data"),
+        "serial-runtime",
+        () => ({
+          agent: "deepseek-harness",
+          nativeId: "session-a",
+          workspaceId: "workspace",
+          runtimeBootId: String(live().runtimeBootId),
+        }),
+        async () => live(),
+        (request, admitted) => f.bridge.dispatchIdlePrompt(request, admitted),
+      );
+      const routedQueue = new DshHostQueue(queue, f.bridge);
+      const control = (operation: string, text: string, extra: Record<string, unknown> = {}) =>
+        routedQueue.request({
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "device-1",
+          runtimeBootId: live().runtimeBootId,
+          expectedRevision: live().revision,
+          experimentalEnabled: true,
+          text,
+          ...extra,
+        });
+      expect(f.bridge.supportsIdlePrompt(sessionId)).toBe(true);
+      await expect(control("queue-add", "Already waiting")).resolves.toMatchObject({
+        accepted: true,
+      });
+      const waiting = queue.list(sessionId).data;
+      expect(waiting).toMatchObject([{ text: "Already waiting" }]);
+
+      if (scenario === "quota recovery") {
+        await expect(f.control("send", { text: "go" })).resolves.toMatchObject({ accepted: true });
+        const quotaReported = Promise.withResolvers<void>();
+        f.publish.mockImplementation((id, type, _payload, state) => {
+          if (id === sessionId && type === "state" && state.usageLimit?.kind === "quota")
+            quotaReported.resolve();
+        });
+        const agent = f.dsh.sessions.get("session-a")!.agent;
+        f.dsh.append("session-a", "turn/end", {
+          turn: 1,
+          reason: { kind: "error", error: { code: "ACCOUNT_QUOTA", message: "Quota exhausted." } },
+        });
+        agent.status = "idle";
+        f.dsh.emit("agent/status", { agent, status: "idle" });
+        await quotaReported.promise;
+      }
+
+      const text = scenario === "quota recovery" ? "Continue after quota reset" : "/plan";
+      const result = await control("send", text, { allowQueue: true });
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(result).not.toHaveProperty("queuedSubmission");
+      expect(queue.list(sessionId).data).toEqual(waiting);
+      if (scenario === "quota recovery") {
+        expect(f.dsh.prompts.at(-1)?.content).toEqual([{ type: "text", text }]);
+      } else {
+        expect(f.dsh.executed).toEqual([text]);
+        expect(f.dsh.prompts).toEqual([]);
+      }
+    },
+  );
 
   it("keeps a lost idle-prompt receipt unknown when the native record has no matching input", async () => {
     const followup = vi.fn(() => {
@@ -3070,7 +3192,14 @@ describe("DeepSeek Harness bridge", () => {
     f.dsh.nativeAnswers[0]!.resolve({ answers: [{ id: "q1", selected: ["A"] }] });
     await expect(pending).resolves.toEqual({ answers: [{ id: "q1", selected: ["A"] }] });
     await until(() => (f.bridge.live("ak-session-a", true).questions as unknown[]).length === 0);
-    // Refused before reaching DSH, and said so: the answer was not sent, not of unknown outcome.
+    await expect(
+      f.plugin.run({
+        type: "answer",
+        interactionId: question.requestId,
+        value: { answers: [{ id: "q1", selected: ["B"] }] },
+      }),
+    ).rejects.toThrow("interaction-answered-elsewhere");
+    // The pending snapshot alone cannot tell an answer from a cancellation.
     await expect(
       f.control("answer", {
         turnId: question.turnId,
@@ -3080,7 +3209,7 @@ describe("DeepSeek Harness bridge", () => {
     ).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "interaction-answered-elsewhere",
+      reason: "question-unavailable",
     });
   });
 
@@ -3124,8 +3253,158 @@ describe("DeepSeek Harness bridge", () => {
     await expect(f.control("answer", answer)).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "interaction-answered-elsewhere",
+      reason: "question-unavailable",
     });
+  });
+
+  it.each([
+    { settlement: "native question answer", reason: "interaction-handled-elsewhere" },
+    {
+      settlement: "native approval decision",
+      reason: "interaction-handled-elsewhere",
+      approval: "rejected",
+    },
+    {
+      settlement: "native approval cancellation",
+      reason: "approval-unavailable",
+      approval: "cancelled",
+    },
+    { settlement: "cancelled wait", reason: "question-unavailable" },
+    { settlement: "unsettled reply", reason: "question-unavailable" },
+  ])(
+    "keeps the DSH refusal evidence distinct for $settlement",
+    async ({ settlement, reason, approval }) => {
+      const f = await fixture({ dshVersion: "0.2.2-rc.5" });
+      const agent = f.dsh.sessions.get("session-a")!.agent;
+      const controller = new AbortController();
+      const nativeAnswer = approval ?? { answers: [{ id: "q1", selected: ["A"] }] };
+      const pending = f.dsh.ctx.waterfall(
+        { scoped: agent },
+        approval ? "approval/request" : "user-questions/request",
+        {
+          agent,
+          signal: controller.signal,
+          ...(approval
+            ? { toolName: "bash" }
+            : {
+                questions: [
+                  { id: "q1", question: "Which?", options: [{ label: "A" }, { label: "B" }] },
+                ],
+              }),
+        },
+        () => Promise.reject(new Error("no answerer")),
+      );
+      const waitEnded = new Error("The original wait timed out");
+      const nativeSettlement =
+        settlement === "cancelled wait"
+          ? expect(pending).rejects.toBe(waitEnded)
+          : expect(pending).resolves.toEqual(nativeAnswer);
+      const sessionId = "ak-session-a";
+      const live = await until(() => {
+        const snapshot = f.bridge.live(sessionId, true);
+        return (snapshot[approval ? "approvals" : "questions"] as unknown[]).length > 0 && snapshot;
+      });
+      const [interaction] = live[approval ? "approvals" : "questions"] as Record<string, unknown>[];
+      const request = {
+        operation: approval ? "approve" : "answer",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "device-1",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: interaction!.turnId,
+        ...(approval
+          ? { approvalId: interaction!.requestId, decision: "accept" }
+          : { questionId: interaction!.requestId, answers: { q1: ["B"] } }),
+      };
+      const beforeDelivery = vi.fn(() => {
+        if (settlement === "cancelled wait") controller.abort(waitEnded);
+        else if (settlement === "unsettled reply")
+          f.plugin.interactions.get(String(interaction!.requestId))!.settle = () => false;
+        else f.dsh.nativeAnswers[0]!.resolve(nativeAnswer);
+      });
+      const refusal = { accepted: false, controlOutcome: "not-dispatched", reason };
+      const result = await new DshSessionProvider(f.bridge).orchestrationRequest(
+        request,
+        true,
+        beforeDelivery,
+      );
+      if (settlement === "unsettled reply") f.dsh.nativeAnswers[0]!.resolve(nativeAnswer);
+      await nativeSettlement;
+      expect(beforeDelivery).toHaveBeenCalledOnce();
+      expect(result).toMatchObject(refusal);
+      expect(
+        readControlReceipt(f.bridge.options.dataDir, {
+          deviceId: request.deviceId,
+          requestId: request.requestId,
+        }),
+      ).toMatchObject({ status: "not-dispatched", ack: refusal });
+    },
+  );
+
+  it("keeps a delegated answer undispatched when the lead loses authorization before poll delivery", async () => {
+    const f = await fixture();
+    const provider = new DshSessionProvider(f.bridge);
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const pending = f.dsh.ctx.waterfall(
+      { scoped: agent },
+      "user-questions/request",
+      {
+        agent,
+        questions: [{ id: "q1", question: "Which?", options: [{ label: "A" }, { label: "B" }] }],
+      },
+      () => Promise.reject(new Error("no answerer")),
+    );
+    const sessionId = "ak-session-a";
+    const live = await until(() => {
+      const current = f.bridge.live(sessionId, true);
+      return (current.questions as unknown[]).length > 0 && current;
+    });
+    const [question] = live.questions as Record<string, unknown>[];
+    const request = {
+      operation: "answer",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "device-1",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      turnId: question?.turnId,
+      questionId: question?.requestId,
+      answers: { q1: ["B"] },
+    };
+    let authorized = true;
+    const check = vi.fn(() => {
+      expect(readPendingManagedCommands(f.bridge.options.dataDir, sessionId)).toMatchObject([
+        { requestId: request.requestId, phase: "prepared" },
+      ]);
+      if (!authorized) throw new Error("delegation-paused");
+    });
+    const dispatch = provider.orchestrationRequest(request, true, check);
+    expect(check).not.toHaveBeenCalled();
+    authorized = false;
+    const refusal = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "delegation-paused",
+    };
+    await expect(dispatch).resolves.toMatchObject(refusal);
+    expect(check).toHaveBeenCalledOnce();
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        deviceId: request.deviceId,
+        requestId: request.requestId,
+      }),
+    ).toMatchObject({ status: "not-dispatched", ack: refusal });
+    await expect(provider.orchestrationRequest(request, true, check)).resolves.toMatchObject(
+      refusal,
+    );
+    expect(check).toHaveBeenCalledOnce();
+    const native = f.dsh.nativeAnswers[0]!;
+    expect(native.request.signal.aborted).toBe(false);
+    native.resolve({ answers: [{ id: "q1", selected: ["A"] }] });
+    await expect(pending).resolves.toMatchObject({ answers: [{ id: "q1", selected: ["A"] }] });
   });
 
   it.each(["approval", "question"] as const)(
@@ -4779,6 +5058,70 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
     expect(f.dsh.selections.at(-1)).toMatchObject({ provider: "mock/local", model: "m-1" });
   });
 
+  it.each(["display update", "native setting", "completed turn", "new bridge"] as const)(
+    "validates settings observed before a DSH %s",
+    async (change) => {
+      const f = await fixture();
+      const nativeId = "session-a";
+      const sessionId = "ak-session-a";
+      const read = () => f.bridge.request({ operation: "settings-state", sessionId });
+      const live = () => f.bridge.live(sessionId, true);
+      await until(() => features(f).settings.available);
+      const settings = (await read()) as { revision: number };
+      const submit = () =>
+        f.control("settings", { policyId: "read-only", expectedRevision: settings.revision });
+      if (change === "display update") {
+        f.dsh.sessions.get(nativeId)!.title = "Updated visible title";
+        f.dsh.append(nativeId, "session/title", { title: "Updated visible title" });
+        await until(() =>
+          f.bridge.list(f.workspace).sessions.some((row) => row.title === "Updated visible title"),
+        );
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(f.dsh.executed).toEqual(["/permission read-only"]);
+        return;
+      }
+      if (change === "native setting") {
+        f.publish.mockClear();
+        f.dsh.permissionOf.set(nativeId, "danger-full-access");
+        f.dsh.append(nativeId, "permission/preset", { preset: "danger-full-access" });
+        await until(() =>
+          f.publish.mock.calls.some(
+            ([id, type, payload]) =>
+              id === sessionId && type === "invalidate" && payload.domains.includes("settings"),
+          ),
+        );
+        expect(await read()).toMatchObject({ current: { policyId: "danger-full-access" } });
+      } else if (change === "completed turn") {
+        expect(await f.control("send", { text: "A newer fixture turn" })).toMatchObject({
+          accepted: true,
+        });
+        await until(() => live().status === "running");
+        f.dsh.finishTurn(nativeId, "The newer turn ended");
+        await until(() => live().status === "idle");
+      } else {
+        const previous = live().connectionGeneration;
+        f.plugin.close();
+        await until(() => live().status === "unsupported");
+        const next = createBridge(f.dsh.ctx, {
+          roots: [f.agentkibHome],
+          dshVersion: "0.2.2-rc.3",
+          discoveryMs: 50,
+          debounceMs: 10,
+        });
+        cleanups.push(() => next.close());
+        await until(() => live().status === "idle" && features(f).settings.available);
+        expect(live().connectionGeneration).not.toBe(previous);
+        await read();
+      }
+      expect(await submit()).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "stale-dsh-revision",
+      });
+      expect(f.dsh.executed).toEqual([]);
+    },
+  );
+
   it("lists a session's subagents and reads their history", async () => {
     const f = await fixture();
     f.dsh.spawnChild("session-a", "child-1", "Explore the repo", true);
@@ -4866,6 +5209,7 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
         kind: "subagent",
         title: "Check the build",
         status: "completed",
+        startedAt: "2023-11-14T22:13:20.000Z",
       },
     ]);
     expect((await legacy()).agents).toEqual([]);
@@ -4893,6 +5237,49 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
       return result;
     });
     expect((await read())?.agents[0]?.status).toBe("completed");
+  });
+
+  it("projects DSH activity labels without using the provider name or guessing an ending", async () => {
+    const { bridge, dsh } = await fixture();
+    const sessionId = "ak-session-a";
+    for (const child of activityProjections.subagentCatalog) {
+      dsh.spawnChild("session-a", child.id, child.label ?? "");
+    }
+    type FixtureTimings = typeof activityProjections.subagentTiming;
+    const timings: Record<string, FixtureTimings[keyof FixtureTimings]> =
+      activityProjections.subagentTiming;
+    const projections = dsh.ctx.sessionController.projections;
+    vi.spyOn(dsh.ctx.sessionController, "projections").mockImplementation(async (request) => {
+      const result = await projections(request);
+      if (result && request.sessionId === "session-a") {
+        result.values.subagentCatalog = activityProjections.subagentCatalog;
+      }
+      const timing = timings[request.sessionId];
+      if (result && timing) result.values.subagentTiming = timing;
+      return result;
+    });
+
+    const catalog = await bridge.activitySubagents(
+      sessionId,
+      bridge.activitySubagentScope(sessionId),
+    );
+    const activities = withSessionActivities(bridge.live(sessionId, true), catalog)
+      .activities as SessionActivity[];
+    expect(activities.map(({ title, status, startedAt }) => [title, status, startedAt])).toEqual([
+      ["Review permissions", "running", "2026-12-02T00:05:00.000Z"],
+      ["Review the index", "completed", "2026-12-02T00:07:00.000Z"],
+      ["Check the preview", "completed", "2026-12-02T00:06:00.000Z"],
+      ["", "unknown", "2026-12-02T00:04:00.000Z"],
+      ["Compare reference notes", "stopped", "2026-12-02T00:03:00.000Z"],
+      ["Check build output", "completed", "2026-12-02T00:02:00.000Z"],
+      ["Check build output", "completed", "2026-12-02T00:01:00.000Z"],
+      ["Review the migrations", "completed", "2026-12-02T00:00:00.000Z"],
+      ["", "unknown", undefined],
+    ]);
+    expect(new Set(activities.map(({ id }) => id)).size).toBe(activities.length);
+    expect(activities.every((activity) => !Object.hasOwn(activity, "endedAt"))).toBe(true);
+    const names = (await bridge.request({ operation: "subagents", sessionId })) as SubagentCatalog;
+    expect(names.agents.filter(({ name }) => name === "DeepSeek Harness")).toHaveLength(2);
   });
 
   it("remembers the commands it ran, so a lost reply can be settled", async () => {
@@ -6113,6 +6500,9 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
         message: "Request quota exhausted.",
       },
     });
+    expect(await f.bridge.endedTurns("ak-session-a")).toMatchObject([
+      { turnId: "dsh-turn-1", outcome: "usage-limit" },
+    ]);
     // A later turn clears it, and a turn that ends normally does not bring it back.
     f.dsh.append("session-a", "turn/start", { turn: 2 });
     agent.status = "running";

@@ -63,6 +63,10 @@ function main() {
     console.log("[]");
     process.exit(0);
   }
+  if (args.join(" ") === "auth status --json") {
+    console.log('{"loggedIn":true}');
+    process.exit(0);
+  }
   if (args[0] === "plugin") process.exit(0);
   if (!args.includes("stream-json") || !home || !scratch) process.exit(2);
 

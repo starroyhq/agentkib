@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   applyHistoryPagination,
@@ -5,6 +6,8 @@ import {
   createConversationState,
   createConversationStore,
   createHistoryPagination,
+  fileReferenceLines,
+  fileReferencePath,
   mergeConversationItems,
   mergeLatestPage,
   mergeNativeCoverage,
@@ -18,6 +21,26 @@ import {
   duplicateConversationBlocks,
   type ConversationBlockIdentity,
 } from "@agentkib/runtime-protocol";
+
+describe("file location references", () => {
+  it.each([
+    ["a.ts#L190-L192", "a.ts", { start: 190, end: 192 }],
+    ["a.ts:190-192", "a.ts", { start: 190, end: 192 }],
+    ["a.ts:12:3", "a.ts", { start: 12, end: 12 }],
+    ["<file:///p/a.ts#L190C2-L192C4>", "file:///p/a.ts", { start: 190, end: 192 }],
+    ["a.ts#L0", "a.ts", undefined],
+    ["a.ts:0", "a.ts", undefined],
+    ["a.ts#L5-L3", "a.ts", undefined],
+    ["a.ts:5-3", "a.ts", undefined],
+    ["a.ts#L99999999999999999999", "a.ts", undefined],
+  ] as const)(
+    "parses the location in %s separately from the file path",
+    (reference, path, lines) => {
+      expect(fileReferencePath(reference)).toBe(path);
+      expect(fileReferenceLines(reference)).toEqual(lines);
+    },
+  );
+});
 
 type Live = {
   sessionId: string;
@@ -49,6 +72,52 @@ const delta = (seq: number, text: string, offset: number): SessionStreamEvent<Li
 });
 const initial = () =>
   reduceSessionStreamEvent(createConversationState<Live>("session"), snapshot());
+
+it("preserves omitted activities in state patches and clears explicit empty arrays", () => {
+  const shared = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../../../packages/runtime-protocol/test/fixtures/session-activities.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as {
+    "claude-code": { live: ActivityLive };
+    legacy: { live: ActivityLive };
+    statePatches: { type: "state"; payload: Partial<ActivityLive> }[];
+  };
+  type ActivityLive = Live & Pick<import("@agentkib/web-client").Live, "activities" | "subagents">;
+  const envelope = { ...base, sessionId: shared["claude-code"].live.sessionId };
+  let state = reduceSessionStreamEvent(createConversationState<ActivityLive>(envelope.sessionId), {
+    ...envelope,
+    seq: 1,
+    cursor: "initial",
+    type: "snapshot",
+    payload: shared["claude-code"],
+  });
+  expect(state.live?.activities).toEqual(shared["claude-code"].live.activities);
+  const [omitted, cleared] = shared.statePatches;
+  state = reduceSessionStreamEvent(state, { ...envelope, ...omitted!, seq: 2, cursor: "omit" });
+  expect(state.live?.activities).toEqual(shared["claude-code"].live.activities);
+  state = reduceSessionStreamEvent(state, { ...envelope, ...cleared!, seq: 3, cursor: "clear" });
+  expect(state.live?.activities).toEqual([]);
+  state = reduceSessionStreamEvent(state, {
+    ...envelope,
+    seq: 4,
+    cursor: "legacy",
+    type: "snapshot",
+    payload: {
+      live: {
+        ...shared.legacy.live,
+        sessionId: envelope.sessionId,
+        subagents: { ...shared.legacy.live.subagents!, sessionId: envelope.sessionId },
+      },
+    },
+  });
+  expect(state.live?.activities).toBeUndefined();
+  expect(state.live?.subagents?.agents).toEqual(shared.legacy.live.subagents?.agents);
+});
 
 const blockIdentity = (
   index = 1,

@@ -244,12 +244,9 @@ function VisibleIndex({
   }
   function close(delay: number) {
     clearTimeout(timer.current);
-    const clear = () => {
-      setPreviewId(undefined);
-      setHovered(undefined);
-    };
-    if (delay) timer.current = setTimeout(clear, delay);
-    else clear();
+    setHovered(undefined);
+    if (delay) timer.current = setTimeout(() => setPreviewId(undefined), delay);
+    else setPreviewId(undefined);
   }
   function focus(index: number) {
     const el = list.current;
@@ -266,7 +263,7 @@ function VisibleIndex({
   }
 
   function onKey(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape" && hovered) {
+    if (event.key === "Escape" && (hovered || previewId)) {
       event.stopPropagation();
       close(0);
       return;
@@ -389,7 +386,10 @@ function VisibleIndex({
           data-session-index-preview=""
           className="pointer-events-auto absolute left-14 z-25 w-80 rounded-xl bg-popover px-3.5 py-3 text-left shadow-lg ring-1 ring-border/80 dark:bg-[color-mix(in_srgb,var(--popover)_93%,var(--foreground))]"
           style={{ top: popupTop }}
-          onMouseEnter={() => clearTimeout(timer.current)}
+          onMouseEnter={() => {
+            clearTimeout(timer.current);
+            setHovered(preview.id);
+          }}
           onMouseLeave={() => close(120)}
           onClick={() => goto(preview, reducedMotion)}
         >

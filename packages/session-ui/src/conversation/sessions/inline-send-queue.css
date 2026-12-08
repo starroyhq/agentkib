@@ -1,0 +1,155 @@
+.inline-send-queue {
+  --queue-edge: var(--border);
+  --queue-divider: color-mix(in srgb, var(--border) 50%, transparent);
+  --queue-bay: #f4f6f9;
+  --queue-bay-edge: #e2e6ee;
+  --queue-action: #3f4756;
+  --queue-hover: #e8ecf2;
+  --queue-hover-text: #0f172a;
+  --queue-disabled: #9ca3af;
+  --queue-number: #f1f5f9;
+  --queue-number-text: #637189;
+  border-color: var(--queue-edge);
+}
+
+:where(.dark, [data-theme="dark"]) .inline-send-queue {
+  --queue-bay: #1e222b;
+  --queue-bay-edge: #2d3340;
+  --queue-action: #cbd5e1;
+  --queue-hover: #282d3a;
+  --queue-hover-text: #fff;
+  --queue-disabled: #64748b;
+  --queue-number: #232834;
+  --queue-number-text: #94a3b8;
+}
+
+.inline-send-queue[data-tone="paused"] {
+  --queue-edge: color-mix(in srgb, #f59e0b 45%, transparent);
+  --queue-stripe: #d97706;
+  --queue-divider: #f0dfc0;
+  --queue-bay: #fef7e6;
+  --queue-bay-edge: #f0cf93;
+  --queue-action: #92400e;
+  --queue-hover: #fdecc8;
+  --queue-hover-text: var(--queue-action);
+  --queue-number: #fef3c7;
+  --queue-number-text: var(--queue-action);
+}
+
+:where(.dark, [data-theme="dark"]) .inline-send-queue[data-tone="paused"] {
+  --queue-edge: color-mix(in srgb, #fbbf24 40%, transparent);
+  --queue-stripe: #f59e0b;
+  --queue-divider: #47351c;
+  --queue-bay: #292013;
+  --queue-bay-edge: #5e431b;
+  --queue-action: #fcd34d;
+  --queue-hover: #382b16;
+  --queue-number: #3d2e16;
+}
+
+.inline-send-queue[data-tone="retry"] {
+  --queue-edge: color-mix(in srgb, #60a5fa 60%, transparent);
+  --queue-stripe: #2563eb;
+  --queue-bay: #eff6ff;
+  --queue-bay-edge: #bfdbfe;
+  --queue-action: #1d4ed8;
+  --queue-hover: #dbeafe;
+  --queue-hover-text: var(--queue-action);
+}
+
+:where(.dark, [data-theme="dark"]) .inline-send-queue[data-tone="retry"] {
+  --queue-edge: color-mix(in srgb, #3b82f6 50%, transparent);
+  --queue-stripe: #60a5fa;
+  --queue-bay: #172136;
+  --queue-bay-edge: #2a4069;
+  --queue-action: #93c5fd;
+  --queue-hover: #1e2f4f;
+}
+
+.inline-send-queue[data-tone]:not([data-tone="running"]) {
+  border-left: 3px solid var(--queue-stripe);
+}
+
+.inline-queue-control {
+  border-color: var(--queue-bay-edge);
+  background-color: var(--queue-bay);
+  color: var(--queue-action);
+}
+
+.inline-queue-control > button:enabled:hover {
+  background-color: var(--queue-hover);
+  color: var(--queue-hover-text);
+}
+
+.inline-queue-control > button:disabled {
+  color: var(--queue-disabled);
+  cursor: not-allowed;
+}
+
+.inline-queue-items > li {
+  border-color: var(--queue-divider);
+}
+
+.inline-queue-number {
+  background-color: var(--queue-number);
+  color: var(--queue-number-text);
+}
+
+@media (prefers-contrast: more) {
+  .inline-send-queue {
+    --queue-edge: #475569;
+    --queue-action: #1e293b;
+    --queue-disabled: #64748b;
+    --queue-number-text: var(--queue-action);
+    outline: 1.5px solid var(--queue-edge);
+    outline-offset: -1.5px;
+  }
+
+  :where(.dark, [data-theme="dark"]) .inline-send-queue {
+    --queue-edge: #94a3b8;
+    --queue-action: #f1f5f9;
+    --queue-disabled: #7c8a9e;
+  }
+
+  .inline-send-queue[data-tone="paused"] {
+    --queue-edge: #b45309;
+    --queue-stripe: var(--queue-edge);
+    --queue-bay: #fef3c7;
+    --queue-action: #78350f;
+    --queue-number-text: var(--queue-action);
+  }
+
+  :where(.dark, [data-theme="dark"]) .inline-send-queue[data-tone="paused"] {
+    --queue-edge: #fbbf24;
+    --queue-bay: #292013;
+    --queue-action: #fde68a;
+  }
+
+  .inline-send-queue[data-tone="retry"] {
+    --queue-edge: #1d4ed8;
+    --queue-action: #1e3a8a;
+  }
+
+  :where(.dark, [data-theme="dark"]) .inline-send-queue[data-tone="retry"] {
+    --queue-edge: #93c5fd;
+    --queue-action: #bfdbfe;
+  }
+
+  .inline-send-queue[data-tone]:not([data-tone="running"]) {
+    border-left-width: 4px;
+  }
+
+  .inline-queue-control {
+    border-right: 1.5px solid var(--queue-edge);
+  }
+
+  .inline-queue-control > button:disabled {
+    outline: 1px dashed currentColor;
+    outline-offset: -4px;
+  }
+
+  .inline-queue-number {
+    border: 1px solid currentColor;
+    color: var(--queue-number-text);
+  }
+}

@@ -1,3 +1,11 @@
+import {
+  isTraceFingerprint,
+  lockDecisionStage,
+  projectScheduleResultTrace,
+  projectSessionLockFacts,
+  type ScheduleResultTrace,
+} from "./schedule-decision-trace";
+import type { SessionLockEvidence, SessionLockFacts } from "./session-lock-evidence";
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -105,6 +113,11 @@ export interface LocalRuntimeTraceLockHolder {
   startedAt: number;
 }
 
+type LocalRuntimeDecisionEvidence = {
+  decisionStage?: SessionLockEvidence["stage"];
+  requestFingerprint?: string;
+  lock?: SessionLockFacts;
+};
 export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
   | { outcome: "completed" | "accepted"; reason?: never }
   | {
@@ -269,6 +282,32 @@ const claudeOwnerProbeFailures = [
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
+export type SessionSnapshotReadTrace = {
+  kind: "session-snapshot-read";
+  session: string;
+  phase: "slow" | "failed" | "recovered";
+  durationMs: number;
+  consecutiveFailures: number;
+  reason?: RemoteErrorCode;
+};
+
+const devinUsageProbeFailures = [
+  "platform-unsupported",
+  "pty-unavailable",
+  "spawn-failed",
+  "workspace-trust-required",
+  "terminal-not-ready",
+  "terminal-exited",
+  "not-logged-in",
+  "no-quota-data",
+  "quota-fetch-timeout",
+  "response-timeout",
+  "panel-unrecognized",
+  "output-limit",
+  "cancelled",
+] as const;
+export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
+
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
 const antigravityAdmissionResults = {
@@ -309,6 +348,7 @@ export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
 
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
+      LocalRuntimeDecisionEvidence &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
   | {
       kind: "stall";
@@ -330,14 +370,17 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | AntigravityAdmissionTrace
+  | ScheduleResultTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | SessionSnapshotReadTrace
   | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
+  | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
   | {
       kind: "claude-owner-probe";
       reason: ClaudeOwnerProbeFailure;
@@ -512,8 +555,22 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "schedule-result":
+      return projectScheduleResultTrace(value);
     case "control-delivery":
       return projectControlDeliveryTrace(value);
+    case "devin-usage-probe": {
+      const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
+      if (!stage) break;
+      const { cliVersion } = value;
+      return {
+        kind: "devin-usage-probe",
+        stage,
+        ...(typeof cliVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(cliVersion)
+          ? { cliVersion }
+          : {}),
+      };
+    }
     case "antigravity-worker-admission": {
       const { stage, result, durationMs } = value;
       const stages = Object.keys(
@@ -620,6 +677,28 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
         return { kind: "read-deadline", method, phase, durationMs };
       break;
     }
+    case "session-snapshot-read": {
+      const { session, phase, durationMs, consecutiveFailures } = value;
+      if (
+        typeof session !== "string" ||
+        !/^[0-9a-f]{16}$/.test(session) ||
+        !duration(durationMs) ||
+        !counter(consecutiveFailures)
+      )
+        break;
+      if (phase === "slow" || phase === "recovered")
+        return { kind: "session-snapshot-read", session, phase, durationMs, consecutiveFailures };
+      if (phase === "failed")
+        return {
+          kind: "session-snapshot-read",
+          session,
+          phase,
+          durationMs,
+          consecutiveFailures,
+          reason: localRuntimeTraceReason(value.reason) ?? REMOTE_ERROR_CODES.requestFailed,
+        };
+      break;
+    }
     case "request": {
       const projected = context(value);
       if (!projected || !duration(value.durationMs)) break;
@@ -641,7 +720,26 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           holder.startedAt <= MAX_TIME_MS
             ? { operation: holder.operation, startedAt: holder.startedAt }
             : undefined;
-        return { ...base, ...result, ...(lockHolder && { lockHolder }) };
+        const workerControl =
+          base.method === LOCAL_RUNTIME_TRACE_WORKER_METHOD && result.stage === "worker-control";
+        const leadReport =
+          base.method === LOCAL_RUNTIME_TRACE_REPORT_METHOD && result.stage === "report-delivery";
+        const decisionStage = workerControl ? lockDecisionStage(value.decisionStage) : undefined;
+        const lock =
+          decisionStage && decisionStage !== "native"
+            ? projectSessionLockFacts(value.lock)
+            : undefined;
+        return {
+          ...base,
+          ...result,
+          ...(lockHolder && { lockHolder }),
+          ...(decisionStage && { decisionStage }),
+          ...(lock && { lock }),
+          ...((workerControl || leadReport) &&
+            isTraceFingerprint(value.requestFingerprint) && {
+              requestFingerprint: value.requestFingerprint,
+            }),
+        };
       }
       if (value.stage !== undefined || value.outcome !== undefined || value.reason !== undefined)
         break;

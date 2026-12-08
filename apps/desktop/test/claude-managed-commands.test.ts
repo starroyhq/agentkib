@@ -43,6 +43,7 @@ function setup(plan: FakeClaudePlan = {}) {
     run: vi.fn(async (command: string, args: string[]) => {
       if (command === "/bin/ps") return { success: true, bytes: Buffer.from("") };
       if (args[0] === "agents") return { success: true, bytes: Buffer.from("[]\n") };
+      if (args[0] === "auth") return { success: true, bytes: Buffer.from('{"loggedIn":true}') };
       return { success: true, bytes: Buffer.from("2.1.311 (Claude Code)\n") };
     }),
   } as unknown as Commands;

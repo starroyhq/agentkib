@@ -75,14 +75,25 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
     schedulePermitId: _permit,
     sendAdmission: _admission,
     sendClaimSequence: _claimSequence,
+    // The acknowledgement format is negotiated independently of the original input.
+    allowQueue: _allowQueue,
     ...logical
   } = value;
   return stableJson(logical);
 }
 
-export function snapshotBeforeClaudeSend(live: Record<string, unknown>) {
+export function snapshotBeforeClaudeSend(
+  live: Record<string, unknown>,
+  saved?: Record<string, unknown>,
+) {
   const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
-  return { ...snapshot, status: "outcome-unknown" as const };
+  return {
+    ...snapshot,
+    // A cold live read projects persisted usage as stale. Keep its original
+    // report for the new runner even if the host exits after claiming the send.
+    ...(saved && { model: saved.model, usage: saved.usage }),
+    status: "outcome-unknown" as const,
+  };
 }
 
 const allowedClaudeControlFields = new Set([
@@ -108,12 +119,14 @@ const allowedClaudeControlFields = new Set([
   "sendAdmission",
   "sendClaimSequence",
   "publicInputHash",
+  "allowQueue",
 ]);
 
 export function validClaudeControlFields(input: Record<string, unknown>): boolean {
   const sequence = input.sendClaimSequence;
   return (
     Object.keys(input).every((key) => allowedClaudeControlFields.has(key)) &&
+    (input.allowQueue === undefined || (input.operation === "send" && input.allowQueue === true)) &&
     (sequence === undefined ||
       (input.operation === "send" &&
         typeof sequence === "number" &&

@@ -61,9 +61,17 @@ import {
   idlePromptReply,
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
+import {
+  dshRefusal,
+  queueDshPlainSend,
+  stableDshWireValue as stable,
+  type DshPersonalSendQueue,
+} from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
+import { goalRefusal, preflightReason } from "./dsh-control-refusals";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   finishManagedCommand,
@@ -84,7 +92,7 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
-import { workerRefusal } from "../../orchestration-tool-results";
+import { workerRefusal, workerToolReason } from "../../orchestration-tool-results";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -147,6 +155,11 @@ const LOCAL_TURN_FRESH_MS = 30 * 60_000;
 const LOCAL_TURN_RETRY_GRACE_MS = 10_000;
 const CATALOG_LIMIT = 4096;
 const CURSOR_PREFIX = "dsh-v1:";
+function dshQuotaFailure(record: { kind: string }) {
+  const failure = (record as { failure?: { code?: unknown; message?: unknown } }).failure;
+  return failure?.code === "QUOTA" || failure?.code === "ACCOUNT_QUOTA" ? failure : undefined;
+}
+
 export { dshTurnOutcome };
 export const DSH_EXECUTION_MODE = "dsh-follower";
 const LOCAL_OWNER = "agentkib-local-owner";
@@ -628,20 +641,6 @@ export interface DshBridgeOptions {
   };
 }
 
-/** DSH's refusals that clients explain in their own words. */
-const dshRefusal = (error: string | undefined) =>
-  error === "session/writer-held" ? "dsh-session-in-use" : error;
-
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stable(v)}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
 const digest = (value: string) => createHash("sha256").update(value).digest();
 const canonical = (value: string) => {
   try {
@@ -652,25 +651,6 @@ const canonical = (value: string) => {
 };
 const within = (child: string, parent: string) =>
   child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
-/**
- * Why DSH's goal service refused a change. It checks the goal's own revision, so a goal changed
- * meanwhile in DSH's window is refused rather than overwritten.
- */
-const goalRefusal = (error: string | undefined) =>
-  error === "GOAL_STALE_REVISION" || error === "GOAL_NOT_FOUND" || error === "GOAL_ALREADY_EXISTS"
-    ? "goal-changed"
-    : error === "GOAL_INVALID_TRANSITION"
-      ? "goal-action-unavailable"
-      : error === "GOAL_INVALID_OBJECTIVE"
-        ? "invalid-objective"
-        : error;
-/** The reason a control was refused before it reached DSH. */
-const preflightReason = (error: unknown) =>
-  error instanceof z.ZodError
-    ? "invalid-managed-control"
-    : error instanceof Error
-      ? error.message
-      : "control-unavailable";
 const iso = (time: number | null) =>
   typeof time === "number" && Number.isFinite(time) ? new Date(time).toISOString() : null;
 
@@ -863,7 +843,6 @@ export class DshBridge {
   #activityChildren = new Map<string, { scope: string; ids: Map<string, string> }>();
   #childReads = new Map<string, { runtime: Runtime; promise: Promise<ChildListing | undefined> }>();
   readonly #subagentSalt = randomBytes(32);
-  #answered = new Map<string, { by: "native" | "agentkib" | "cancelled"; at: number }>();
   /** Pages by `<session>\n<cursor>`, oldest first. */
   #pages = new Map<string, { page: ConversationEventPage; chars: number }>();
   #pageChars = 0;
@@ -1464,7 +1443,7 @@ export class DshBridge {
       else if (record.kind === "turn-end" && !record.quitInterruption && turnIdOf(record.turn))
         ended.push({
           turnId: turnIdOf(record.turn)!,
-          outcome: dshTurnOutcome(record.reason),
+          outcome: dshQuotaFailure(record) ? "usage-limit" : dshTurnOutcome(record.reason),
           startedAt: iso(started.get(record.turn) ?? null),
           endedAt: iso(record.time),
         });
@@ -1809,11 +1788,8 @@ export class DshBridge {
         const last = [...(records ?? [])]
           .reverse()
           .find((record) => record.kind === "turn-start" || record.kind === "turn-end");
-        const failure =
-          last?.kind === "turn-end"
-            ? (last as { failure?: { code?: unknown; message?: unknown } }).failure
-            : undefined;
-        if (failure && (failure.code === "QUOTA" || failure.code === "ACCOUNT_QUOTA"))
+        const failure = last?.kind === "turn-end" ? dshQuotaFailure(last) : undefined;
+        if (failure)
           next = {
             agent: "deepseek-harness",
             resetsAt: null,
@@ -2011,7 +1987,6 @@ export class DshBridge {
       );
       for (const [id, item] of runtime.interactions)
         if (!next.has(id)) {
-          if (!this.#answered.has(id)) this.#answered.set(id, { by: "native", at: Date.now() });
           changed.add(item.sessionId);
           revised.add(item.sessionId);
         }
@@ -2021,8 +1996,6 @@ export class DshBridge {
           revised.add(item.sessionId);
         }
       runtime.interactions = next;
-      for (const [id, entry] of this.#answered)
-        if (Date.now() - entry.at > 10 * 60_000) this.#answered.delete(id);
     }
     // The turn end may be recorded after the state turned idle, and a session first seen idle
     // may have ended on the quota earlier; both are read once, never while a turn runs.
@@ -2030,7 +2003,7 @@ export class DshBridge {
     const goalChanged = new Set(report.goalChanged ?? []);
     const settingsChanged = new Set(report.settingsChanged ?? []);
     for (const id of new Set([...changed, ...historyChanged, ...goalChanged, ...settingsChanged])) {
-      if (revised.has(id)) this.#touch(id);
+      if (revised.has(id) || settingsChanged.has(id)) this.#touch(id);
       this.#publish(id, historyChanged.has(id), queueChanged.has(id), [
         ...(goalChanged.has(id) ? ["goal"] : []),
         ...(settingsChanged.has(id) ? ["settings"] : []),
@@ -2803,8 +2776,20 @@ export class DshBridge {
     ["compact", this.#sessionControl],
   ]);
 
-  async request(value: Record<string, unknown>): Promise<unknown> {
+  async request(
+    value: Record<string, unknown>,
+    queueSend?: DshPersonalSendQueue,
+    beforeDecisionDispatch?: () => void,
+  ): Promise<unknown> {
     const { operation } = value;
+    if (beforeDecisionDispatch && (operation === "approve" || operation === "answer")) {
+      const { id, nativeId } = this.#sessionScope(value);
+      return this.#control(value, id, nativeId, beforeDecisionDispatch);
+    }
+    if (queueSend && operation === "send") {
+      const { id, nativeId } = this.#sessionScope(value);
+      return this.#control(value, id, nativeId, undefined, undefined, queueSend);
+    }
     const handler =
       typeof operation === "string" ? this.sessionOperations.get(operation) : undefined;
     if (handler) return handler(value);
@@ -3605,9 +3590,10 @@ export class DshBridge {
       return cached.catalog;
     const listing = await this.#readChildren(id, nativeId, runtime);
     if (!listing) return cached?.catalog ?? empty;
-    this.#children.set(nativeId, { runtime: runtime.token, at: Date.now(), ...listing });
+    const catalog = dshSubagentCatalog(listing.catalog);
+    this.#children.set(nativeId, { ...listing, runtime: runtime.token, at: Date.now(), catalog });
     if (this.#children.size > 64) this.#children.delete(this.#children.keys().next().value!);
-    return listing.catalog;
+    return catalog;
   }
 
   async #queryChildren(
@@ -3629,17 +3615,14 @@ export class DshBridge {
       ids.set(childId, child.sessionId);
       return {
         id: childId,
-        name: child.label?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || "DeepSeek Harness",
+        name: child.label?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() ?? "",
         agent: "deepseek-harness",
         status: child.status,
         ...(updatedAt ? { updatedAt } : {}),
         readable: true,
       };
     });
-    return {
-      ids,
-      catalog: { version: 1, sessionId: id, agents, truncated: parsed.data.truncated },
-    };
+    return { ids, catalog: dshActivityCatalog(id, agents, parsed.data.truncated) };
   }
   /** One page of a child's history, read like any DSH session's. */
   async #subagentEvents(
@@ -4025,8 +4008,9 @@ export class DshBridge {
     value: Record<string, unknown>,
     id: string,
     nativeId: string,
-    beforeIdleDispatch?: () => void,
+    beforeDispatch?: () => void,
     idleSource?: DshIdlePromptSource,
+    queueSend?: DshPersonalSendQueue,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4150,7 +4134,7 @@ export class DshBridge {
       switch (value.operation) {
         case "send":
           if (live.sendEnabled !== true) throw new Error("session-busy");
-          if (!beforeIdleDispatch) {
+          if (!beforeDispatch) {
             command = message("queue");
             break;
           }
@@ -4221,12 +4205,7 @@ export class DshBridge {
           const approval = this.#interactions(nativeId).find(
             (item) => item.kind === "approval" && item.id === value.approvalId,
           );
-          if (!approval)
-            throw new Error(
-              this.#answered.has(String(value.approvalId))
-                ? "interaction-answered-elsewhere"
-                : "approval-unavailable",
-            );
+          if (!approval) throw new Error("approval-unavailable");
           const decision = value.nativeDecision ?? value.decision;
           if (decision !== "accept" && decision !== "decline") throw new Error("invalid-decision");
           command = {
@@ -4241,12 +4220,7 @@ export class DshBridge {
           const question = this.#interactions(nativeId).find(
             (item) => item.kind === "question" && item.id === value.questionId,
           ) as Extract<DshBridgeInteraction, { kind: "question" }> | undefined;
-          if (!question)
-            throw new Error(
-              this.#answered.has(String(value.questionId))
-                ? "interaction-answered-elsewhere"
-                : "question-unavailable",
-            );
+          if (!question) throw new Error("question-unavailable");
           const answers = z
             .record(z.string(), z.array(z.string().max(16_000)).max(32))
             .parse(value.answers);
@@ -4450,6 +4424,8 @@ export class DshBridge {
     let prepared: ReturnType<typeof prepare>;
     try {
       prepared = prepare();
+      const queued = queueDshPlainSend(queueSend, value, receipt.fingerprint, prepared);
+      if (queued) return queued;
     } catch (error) {
       // Refused before anything reached DSH. Saying so keeps the client's draft and does not
       // fence the session as if the outcome were unknown.
@@ -4508,7 +4484,7 @@ export class DshBridge {
     this.#publish(nativeId);
     try {
       const idle =
-        command.type === "idle-prompt" && beforeIdleDispatch
+        command.type === "idle-prompt" && beforeDispatch
           ? new DshIdleAdmission(deviceId, command, () => {
               const row = this.#catalog.get(nativeId);
               if (
@@ -4520,7 +4496,7 @@ export class DshBridge {
                 this.options.workspaceFor(row.cwd)?.id !== live.workspaceId
               )
                 throw new Error("not-dispatched");
-              beforeIdleDispatch();
+              beforeDispatch();
               receipt.dispatch();
             })
           : undefined;
@@ -4528,7 +4504,12 @@ export class DshBridge {
         runtime,
         command,
         undefined,
-        idle ? undefined : receipt.dispatch,
+        idle
+          ? undefined
+          : () => {
+              beforeDispatch?.();
+              receipt.dispatch();
+            },
         idle,
       );
       if (idle) result = idlePromptReply(idle.issued, result.ok ? result.value : null);
@@ -4560,6 +4541,15 @@ export class DshBridge {
       }
       if (!result.ok && command.type === "goal-control")
         result = { ...result, error: goalRefusal(result.error) };
+      const answer = result.value as { found?: boolean; settled?: boolean } | null;
+      const answerRefused = answer?.found === false || answer?.settled === false;
+      if (
+        command.type === "answer" &&
+        result.ok &&
+        !answerRefused &&
+        (answer?.found !== true || answer.settled !== true)
+      )
+        result = { ok: false, error: "unknown" };
       if (command.type === "cancel-turn") {
         const receipt = result.ok
           ? (result.value as { sessionId?: unknown; turn?: unknown; accepted?: unknown } | null)
@@ -4588,15 +4578,13 @@ export class DshBridge {
         outcome = this.#result(id, requestId, "not-dispatched", refused);
         receipt.finish(outcome);
       } else if (result.ok) {
-        const found = (result.value as { found?: boolean } | null)?.found;
-        if (command.type === "answer" && found === false) {
-          this.#answered.set(command.interactionId, { by: "native", at: Date.now() });
-          outcome = this.#result(id, requestId, "not-dispatched", "interaction-answered-elsewhere");
+        if (command.type === "answer" && answerRefused) {
+          const reason =
+            value.operation === "approve" ? "approval-unavailable" : "question-unavailable";
+          outcome = this.#result(id, requestId, "not-dispatched", reason);
         } else if (partial) {
           outcome = this.#result(id, requestId, "accepted", "dsh-settings-partial");
         } else {
-          if (command.type === "answer")
-            this.#answered.set(command.interactionId, { by: "agentkib", at: Date.now() });
           outcome = this.#result(id, requestId, "accepted");
           if (forked)
             outcome = { ...outcome, sessionId: this.options.sessionId(forked), completed: true };
@@ -4609,7 +4597,10 @@ export class DshBridge {
         this.#unknownSessions.add(nativeId);
         this.#unknownSince.set(requestId, Date.now());
       } else {
-        outcome = this.#result(id, requestId, "not-dispatched", dshRefusal(result.error));
+        let reason = dshRefusal(result.error);
+        if (command.type === "answer" && result.error === "interaction-answered-elsewhere")
+          reason = REMOTE_ERROR_CODES.interactionHandledElsewhere;
+        outcome = this.#result(id, requestId, "not-dispatched", reason);
         receipt.finish(outcome);
       }
       this.#touch(nativeId);
@@ -4881,9 +4872,10 @@ export class DshBridge {
             if (!waiter) return false;
             try {
               waiter.onDelivered?.();
-            } catch {
+            } catch (error) {
               clearTimeout(waiter.timer);
-              waiter.settle({ ok: false, error: "not-dispatched" });
+              const reason = command.type === "answer" ? workerToolReason(error) : undefined;
+              waiter.settle({ ok: false, error: reason ?? "not-dispatched" });
               return false;
             }
             waiter.delivered = true;

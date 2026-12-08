@@ -50,6 +50,23 @@ vi.mock("node:fs/promises", async (importActual) => {
 });
 
 const roots: string[] = [];
+it("retains only the safe session snapshot diagnostics", () => {
+  const row = {
+    v: 1,
+    at: 1234,
+    kind: "session-snapshot-read",
+    session: "0123456789abcdef",
+    phase: "failed",
+    durationMs: 10_000,
+    consecutiveFailures: 2,
+    reason: REMOTE_ERROR_CODES.deadlineExceeded,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, message: "private", file: "/private/rollout" }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, session: "raw-id" })).toBeUndefined();
+});
+
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), "agentkib-runtime-trace-"));
   roots.push(root);
@@ -67,6 +84,125 @@ function rows(contents: string) {
     .split("\n")
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
+
+it("keeps only allowlisted Claude host queue refusal dimensions", () => {
+  const event = {
+    v: 1,
+    at: 1,
+    kind: "control-delivery",
+    stage: "host-queue-admission",
+    operation: "queue-add",
+    requestFingerprint: "a".repeat(16),
+    check: "scope-unavailable",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...event,
+      sessionId: "private-session",
+      expectedRevision: 12,
+      expectedQueueAppendScope: "b".repeat(64),
+      text: "private-input",
+    }),
+  ).toEqual(event);
+  expect(parseLocalRuntimeTraceRow({ ...event, check: "private-input" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...event, operation: "send" })).toBeUndefined();
+});
+
+it("projects only approved fields and Boolean facts from a schedule or worker decision", () => {
+  const lock = {
+    currentWriter: false,
+    localExiting: true,
+    processAlive: true,
+    devinProcess: true,
+    processStartedBeforeLock: true,
+  };
+  const common = { v: 1, at: 10, reason: "session-unavailable", durationMs: 20 };
+  const schedule = {
+    ...common,
+    kind: "schedule-result",
+    agent: "devin",
+    itemKind: "queue",
+    itemFingerprint: "ab".repeat(8),
+    requestFingerprint: "cd".repeat(8),
+    attempt: 2,
+    stage: "pre-send",
+    result: "transient",
+    paused: false,
+    lock,
+  };
+  const worker = {
+    ...common,
+    kind: "request",
+    method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+    operation: "worker_send",
+    stage: "worker-control",
+    decisionStage: "eligibility",
+    outcome: "refused",
+    requestFingerprint: "cd".repeat(8),
+    lock,
+  };
+  for (const row of [schedule, worker]) {
+    expect(
+      parseLocalRuntimeTraceRow({
+        ...row,
+        session: "deadbeef".repeat(2),
+        path: "/private/path",
+        text: "private prompt",
+        lock: { ...lock, pid: 123, nativeId: "private-id" },
+      }),
+    ).toEqual(row);
+    expect(
+      parseLocalRuntimeTraceRow({
+        ...row,
+        lock: { ...lock, processAlive: 123 },
+        requestFingerprint: randomUUID(),
+      }),
+    ).not.toHaveProperty("lock");
+  }
+  expect(parseLocalRuntimeTraceRow({ ...schedule, stage: "native" })).not.toHaveProperty("lock");
+  expect(parseLocalRuntimeTraceRow({ ...schedule, itemFingerprint: randomUUID() })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...schedule, stage: "/private/path" })).toBeUndefined();
+});
+
+it("keeps only registered Provider Agents in a schedule decision", () => {
+  const row = {
+    v: 1,
+    at: 10,
+    kind: "schedule-result",
+    agent: "claude-code",
+    itemKind: "queue",
+    itemFingerprint: "ab".repeat(8),
+    attempt: 1,
+    stage: "eligibility",
+    result: "accepted",
+    durationMs: 20,
+  };
+  expect(parseLocalRuntimeTraceRow(row)).toEqual(row);
+  for (const agent of ["claude", "x", "__proto__"])
+    expect(parseLocalRuntimeTraceRow({ ...row, agent })).toBeUndefined();
+});
+
+it("retains only a fixed Devin usage failure stage and a numeric CLI version", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "devin-usage-probe",
+    stage: "quota-fetch-timeout",
+    cliVersion: "3000.16.11",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...row,
+      panel: "private terminal output",
+      account: "private account",
+      path: "private path",
+    }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, stage: "private terminal error" })).toBeUndefined();
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, cliVersion: "3000.16.11 private build output" }),
+  ).not.toHaveProperty("cliVersion");
+});
 
 it("correlates a runtime refusal with its precise Claude admission check", async () => {
   const { root, files } = await fixture();

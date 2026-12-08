@@ -40,10 +40,13 @@ import {
   type ClaudeContinuationOptions,
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeStartupDiscovery } from "../../../packages/backend/src/agents/claude/claude-startup-discovery";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
+import * as claudeSendTrace from "../../../packages/backend/src/agents/claude/claude-send-trace";
+import type { ClaudeConversationPublisher } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import {
   ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
@@ -216,7 +219,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const assistant=crypto.randomUUID();
   const file=process.env.CLAUDE_CONFIG_DIR+'/'+frame.session_id+'.jsonl';
   const previous=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant').at(-1)?.uuid:undefined;
-  fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
+  const delayTranscript = mode==='queue-append-late-history' && previous !== undefined;
+  const appendUser = () => fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
+  if(!delayTranscript) appendUser();
   if(mode==='writer-cleanup-admission' && frame.message.content==='Unfinished native turn') {
    finishWithoutResult(frame.uuid);
    return;
@@ -277,9 +282,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   const inputs = mode==='steer'?[firstSteerTurn,frame.uuid]:mode==='steer-rollover'||gatedTurn?[frame.uuid]:[];
   if(inputs.length) send({type:'system',subtype:'status',status:'requesting',user_message_uuids:inputs});
-  fs.appendFileSync(file, JSON.stringify({type:'assistant',uuid:assistant,parentUuid:frame.uuid,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}})+'\n');
+  const appendReply = () => fs.appendFileSync(file, JSON.stringify({type:'assistant',uuid:assistant,parentUuid:frame.uuid,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}})+'\n');
+  if(!delayTranscript) appendReply();
   send({type:'assistant',uuid:assistant,parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',usage:{input_tokens:10},content:[]}});
   const finish=()=>{
+   if(delayTranscript) { appendUser(); appendReply(); }
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
@@ -287,7 +294,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'stream_event',parent_tool_use_id:null,event:{type:'content_block_delta',index:0,
      delta:{type:'text_delta',text:'Synthetic streamed progress'}}});
   });
-  if(mode==='queue-append'||gatedTurn) afterInputGate(frame.uuid, finish);
+  if(['queue-append','queue-append-late-history'].includes(mode)||gatedTurn) afterInputGate(frame.uuid, finish);
   else if(mode==='steer-rollover') {
    const gate = process.env.PARITY_RESULT_GATE;
    const release = () => {
@@ -346,6 +353,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
           ),
         };
       }
+      if (args[0] === "auth") {
+        expect(args).toEqual(["auth", "status", "--json"]);
+        return { success: true, exitCode: 0, bytes: Buffer.from('{"loggedIn":true}') };
+      }
       expect(args).toEqual(["--version"]);
       return { success: true, bytes: Buffer.from(`${version} (Claude Code)\n`) };
     }),
@@ -354,10 +365,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     string,
     { agent: string; workspace_id: string; sidechain: boolean; availability: "readable" }
   >();
+  let registeredRoot = workspace;
   const store = {
     workspacePath: (id: string) => {
       if (id !== "workspace") throw new Error("Workspace does not exist");
-      return workspace;
+      return registeredRoot;
     },
     listWorkspaces: () => [{ id: "workspace", name: "Fixture" }],
     sessions: {
@@ -366,7 +378,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       identitySalt: () => "fixture-salt",
     },
   } as unknown as BackendStore;
+  const nativeEvents = vi.fn<SessionReaders["eventsForNative"]>();
   const sessions = {
+    eventsForNative: nativeEvents,
     verifiedClaudeControlTarget: transcript,
     verifiedClaudeReadSource: (id: string) => ({
       nativeId: id,
@@ -381,6 +395,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const attributionChanged = vi.fn();
   const capabilitiesInvalidated = vi.fn();
   const queueInvalidated = vi.fn();
+  const conversationPublished = vi.fn<ClaudeConversationPublisher>();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -395,6 +410,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       randomUUID(),
       {
         publish: (id, type, payload, live) => {
+          conversationPublished(id, type, payload, live);
           if (publish && type === "state") publish(structuredClone(live));
           if (
             type === "invalidate" &&
@@ -436,6 +452,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     attributionChanged,
     capabilitiesInvalidated,
     queueInvalidated,
+    conversationPublished,
+    nativeEvents,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -460,6 +478,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       writeFileSync(turnId ? `${resultGate}.${turnId}` : resultGate, "go"),
     setExternalOwner: (id: string | null) => {
       externalOwner = id;
+    },
+    replaceWorkspaceRoot() {
+      registeredRoot = path.join(root, "replacement-workspace");
+      mkdirSync(registeredRoot);
     },
     indexNative: (settings?: { model: string; permissionMode: string }) => {
       const id = randomUUID();
@@ -2394,6 +2416,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         { event: "terminal-auto-adopted", kind: "terminal", status: "completed" },
       ]);
       expect(f.attributionChanged).toHaveBeenCalledOnce();
+      const original = await f.owner.live(f.id, true);
+      expect(original.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
 
       await expect(
         f.owner.request({
@@ -2402,7 +2426,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           deviceId: "desktop-local",
           requestId: randomUUID(),
           runtimeBootId: f.owner.bootId,
-          expectedRevision: (await f.owner.live(f.id, true)).revision,
+          expectedRevision: original.revision,
         }),
       ).resolves.toMatchObject({ accepted: true });
       expect(f.attributionChanged).toHaveBeenCalledTimes(2);
@@ -2435,6 +2459,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(take()).resolves.toBe(true);
       expect(f.owner.managedWorkspace(f.id)).toBe("workspace");
       expect(f.attributionChanged).toHaveBeenCalledTimes(3);
+      const current = await f.owner.live(f.id, true);
+      expect(current.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.queueAppendScope).not.toBe(original.queueAppendScope);
+      const requestId = randomUUID();
+      await expect(
+        control(f.owner, f.id, "queue-add", {
+          requestId,
+          expectedQueueAppendScope: original.queueAppendScope,
+          text: "Do not append to an ownership cycle",
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
+        {
+          status: "not-dispatched",
+        },
+      );
+      expect(
+        new ClaudeHostStateStore(f.root, f.owner.bootId)
+          .read(f.id)
+          .work.filter((work) => work.kind === "queue"),
+      ).toEqual([]);
     });
 
     it("hands off on the first detached send, keeping the original request and terminal settings", async () => {
@@ -2994,6 +3039,89 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(live.usage).toMatchObject({ historical: true, usedTokens: 8100 });
       expect(live.usage).not.toHaveProperty("contextWindow");
       expect(f.frames()).toEqual([]);
+    });
+
+    it.each([
+      "usage display",
+      "confirmed setting",
+      "completed turn",
+      "new owner",
+      "workspace replacement",
+    ] as const)("validates Claude settings observed before a %s", async (change) => {
+      const f = fixture();
+      const id = f.indexNative({ model: "fixture-model", permissionMode: "default" });
+      if (change !== "usage display") await start(f.owner, id);
+      const observed = await f.owner.settingsState(id);
+      const submit = () =>
+        control(f.owner, id, "settings", {
+          permissionMode: "plan",
+          expectedRevision: observed.revision,
+        });
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      if (change === "usage display") {
+        const appendUsage = (postTokens: number, timestamp: string) =>
+          appendFileSync(
+            f.transcript(id),
+            JSON.stringify({
+              type: "system",
+              subtype: "compact_boundary",
+              compactMetadata: { postTokens },
+              sessionId: id,
+              cwd: f.workspace,
+              timestamp,
+            }) + "\n",
+          );
+        const date = new Date();
+        appendUsage(100, date.toISOString());
+        expect(await f.owner.request({ operation: "usage", sessionId: id })).toMatchObject({
+          usedTokens: 100,
+        });
+        appendUsage(200, new Date(date.getTime() + 1000).toISOString());
+        expect(await f.owner.request({ operation: "usage", sessionId: id })).toMatchObject({
+          usedTokens: 200,
+        });
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(host.read(id).settings).toMatchObject({ permissionMode: "plan" });
+        return;
+      }
+      if (change === "confirmed setting") {
+        expect(
+          await control(f.owner, id, "settings", { permissionMode: "acceptEdits" }),
+        ).toMatchObject({
+          accepted: true,
+        });
+      } else if (change === "completed turn") {
+        const sent = await control(f.owner, id, "send", { text: "A newer fixture turn" });
+        expect(sent).toMatchObject({ accepted: true });
+        await expect.poll(async () => (await f.owner.live(id, true)).status).toBe("idle");
+      } else if (change === "new owner") {
+        expect(
+          await f.owner.request({
+            operation: "release",
+            sessionId: id,
+            requestId: randomUUID(),
+            deviceId: "browser-device-a",
+            runtimeBootId: f.owner.bootId,
+            expectedRevision: (await f.owner.live(id, true)).revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        f.setExternalOwner(id);
+        expect(await f.owner.live(id, true, true)).toMatchObject({
+          executionLocation: "external",
+        });
+      } else f.replaceWorkspaceRoot();
+      const controls = f
+        .frames()
+        .filter(({ request }) => request?.subtype === "apply_flag_settings");
+      const refusal = { accepted: false, controlOutcome: "not-dispatched" };
+      if (change === "new owner") await expect(submit()).resolves.toMatchObject(refusal);
+      else if (change === "workspace replacement")
+        await expect(submit()).rejects.toThrow("session-workspace-mismatch");
+      else await expect(submit()).rejects.toMatchObject({ result: refusal });
+      expect(
+        f.frames().filter(({ request }) => request?.subtype === "apply_flag_settings"),
+      ).toEqual(controls);
+      expect(host.read(id).settings.permissionMode).not.toBe("plan");
     });
 
     it("reads a scoped new-session catalog without persisting a session, then sends with the explicit choice", async () => {
@@ -4947,6 +5075,309 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("queues a Worker task once when the running Claude turn ends after its snapshot", async () => {
+      const firstTurnId = randomUUID();
+      const firstFinished = deferred<void>();
+      const queuedFinished = deferred<void>();
+      let queuedTurnId: string | undefined;
+      const f = fixture("2.1.286", 0, "queue-append", (live) => {
+        if (live.status !== "idle") return;
+        if (live.turnId === firstTurnId) firstFinished.resolve();
+        if (queuedTurnId && live.turnId === queuedTurnId) queuedFinished.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+      await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+      await f.waitForResultGate(firstTurnId);
+      const running = await f.owner.live(sessionId, true);
+      expect(running.status).toBe("running");
+      expect(running.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+
+      nativeControl.mockImplementationOnce(async (request) => {
+        expect(request).toMatchObject({
+          operation: "queue-add",
+          expectedRevision: running.revision,
+        });
+        f.releaseResult(firstTurnId);
+        await firstFinished.promise;
+        const idle = await f.owner.live(sessionId, true);
+        expect(Number(idle.revision)).toBeGreaterThan(Number(running.revision));
+        expect(idle.queueAppendScope).toBe(running.queueAppendScope);
+        return f.owner.request(claudeWorkerControlInput(request));
+      });
+
+      const response = await authority.call(lead, "worker_send", {
+        worker: brief.reviewer,
+        text: "Worker follow-up",
+      });
+      expect(JSON.parse(response.text), response.text).toMatchObject({
+        accepted: true,
+        operation: "queue-add",
+      });
+      expect(nativeControl).toHaveBeenCalledTimes(1);
+      const [request] = nativeControl.mock.calls[0]!;
+      const readQueue = () => new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work;
+      expect(readQueue()).toMatchObject([
+        { originRequestId: request.requestId, status: "pending" },
+      ]);
+      await f.owner.request(claudeWorkerControlInput(request));
+      expect(readQueue()).toHaveLength(1);
+      const permit = await prepare(f.owner, sessionId);
+      queuedTurnId = permit.requestId;
+      expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true });
+      await f.waitForResultGate(permit.requestId);
+      f.releaseResult(permit.requestId);
+      await queuedFinished.promise;
+      expect((await next(f.owner, sessionId)).next).toBeNull();
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([firstTurnId, permit.requestId]);
+    });
+
+    it.each([
+      [undefined, "workspace", "stale-Claude-revision"],
+      ["unregistered-owner-reason", "workspace", "stale-Claude-revision"],
+      ["claude-owner-busy", "workspace", "claude-owner-busy"],
+      ["claude-owner-check-unavailable", "workspace", "claude-owner-check-unavailable"],
+      ["control-outcome-unconfirmed", "workspace", "control-outcome-unconfirmed"],
+      ["claude-owner-busy", "other-workspace", "workspace-not-allowed"],
+    ] as const)(
+      "refuses a managed Worker queue-add without the original queue scope (reason %s, workspace %s)",
+      async (reason, workspaceId, expectedReason) => {
+        const f = fixture("2.1.286", 0, "queue-append");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const firstTurnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const live = f.owner.live.bind(f.owner);
+        expect(await live(sessionId, true)).toMatchObject({ status: "running" });
+        vi.spyOn(f.owner, "live").mockImplementation(async (...args) => ({
+          ...(await live(...args)),
+          queueAppendScope: null,
+          sendEnabled: false,
+          reason,
+          workspaceId,
+        }));
+        const diagnostics = startLocalRuntimeDiagnostics(f.root);
+        const response = await authority
+          .call(lead, "worker_send", { worker: brief.reviewer, text: "Keep out of the queue" })
+          .finally(() => diagnostics.close());
+        const result = JSON.parse(response.text);
+        expect(result, JSON.stringify(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: expectedReason,
+        });
+        if (workspaceId === "workspace") {
+          expect(result.requestId).toEqual(expect.any(String));
+          const receipt = await authority.call(lead, "worker_read", {
+            worker: brief.reviewer,
+            requestId: result.requestId,
+          });
+          expect(JSON.parse(receipt.text), receipt.text).toMatchObject({
+            worker: brief.reviewer,
+            receipt: { requestId: result.requestId, controlOutcome: "not-dispatched" },
+          });
+          const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
+          expect(trace).toContain('"check":"queue-scope-unavailable"');
+          expect(trace).not.toContain(result.requestId);
+        } else {
+          expect(result).not.toHaveProperty("requestId");
+        }
+        expect(nativeControl).not.toHaveBeenCalled();
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+      },
+    );
+
+    it.each(["pause", "remove"] as const)(
+      "refuses scoped Worker queue-add if the Lead takes action to %s before admission",
+      async (action) => {
+        const f = fixture("2.1.286", 0, "queue-append");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const firstTurnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const running = await f.owner.live(sessionId, true);
+        expect(running.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+        nativeControl.mockImplementationOnce((request) => {
+          expect(request.expectedQueueAppendScope).toBe(running.queueAppendScope);
+          if (action === "pause") authority.pause(lead);
+          else authority.removeWorker(lead, sessionId);
+          return f.owner.request(claudeWorkerControlInput(request));
+        });
+        const result = JSON.parse(
+          (
+            await authority.call(lead, "worker_send", {
+              worker: brief.reviewer,
+              text: "Keep out of the queue",
+            })
+          ).text,
+        );
+        expect(result, JSON.stringify(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "delegation-paused",
+        });
+        expect(nativeControl).toHaveBeenCalledTimes(1);
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+      },
+    );
+
+    it.each(["published", "publication failed"] as const)(
+      "keeps a later queued turn claimed until its user row is published: %s",
+      async (publication) => {
+        const firstTurnId = randomUUID();
+        const firstFinished = deferred<void>();
+        const f = fixture("2.1.286", 0, "queue-append-late-history", (live) => {
+          if (live.status === "idle" && live.turnId === firstTurnId) firstFinished.resolve();
+        });
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const content = "Next queued message";
+        await control(f.owner, sessionId, "queue-add", { text: content });
+        f.releaseResult(firstTurnId);
+        await firstFinished.promise;
+
+        const permit = await prepare(f.owner, sessionId);
+        const readHistory = () => f.owner.events(sessionId, null, 20, false);
+        const canonical = {
+          id: permit.requestId,
+          kind: "user-message" as const,
+          timestamp: new Date().toISOString(),
+          content,
+          tool_name: null,
+          tool_status: null,
+          duration_ms: null,
+          attachment_count: 0,
+          truncated: false,
+        };
+        const first = { ...canonical, id: firstTurnId, content: "First turn" };
+        const firstPage = { events: [first], next_cursor: null, warnings: [] };
+        f.nativeEvents.mockResolvedValue(firstPage);
+        expect(await readHistory()).toEqual(firstPage);
+        const beforeStdin = deferred<void>();
+        const allowStdin = deferred<void>();
+        const writeStdin = claudeSendTrace.writeClaudeStdin;
+        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(
+          async (stdin, data, user) => {
+            if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
+              beforeStdin.resolve();
+              await allowStdin.promise;
+            }
+            return writeStdin(stdin, data, user);
+          },
+        );
+        const queue = () => f.owner.request({ operation: "queue-list", sessionId });
+        const itemId = permit.itemId;
+        f.conversationPublished.mockClear();
+        if (publication === "publication failed")
+          f.conversationPublished.mockImplementation((_id, type, payload) => {
+            if (type === "item-upsert" && payload.id === permit.requestId)
+              throw new Error("Synthetic publication failure");
+          });
+        let unpublishedVersion: string | null = null;
+        const originalTranscript = readFileSync(f.transcript(sourceSessionId), "utf8");
+        const sending = dispatch(f.owner, permit);
+        try {
+          await Promise.race([
+            beforeStdin.promise,
+            sending.then(() => {
+              throw new Error("Dispatch finished before the stdin gate");
+            }),
+          ]);
+          const recentPage = { events: [], next_cursor: "older", warnings: [] };
+          f.nativeEvents.mockResolvedValue(recentPage);
+          expect(await readHistory()).toEqual(recentPage);
+          unpublishedVersion = await f.owner.historyVersion(sessionId);
+          expect(unpublishedVersion).toEqual(expect.any(String));
+          // The public route is serialized with dispatch. Inspect the same projection while
+          // stdin is held, and read the public route again after the dispatch can finish.
+          const hostState = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
+          expect(hostState.work).toContainEqual(
+            expect.objectContaining({ id: itemId, status: "dispatched" }),
+          );
+          expect(projectClaudeQueue(hostState, false, firstTurnId)).toMatchObject({
+            data: [{ id: itemId, status: "claimed", actions: { steer: { available: false } } }],
+          });
+          expect(
+            f.conversationPublished.mock.calls.some(
+              ([, , payload]) => payload.id === permit.requestId,
+            ),
+          ).toBe(false);
+        } finally {
+          allowStdin.resolve();
+          await sending;
+        }
+        expect(await sending).toMatchObject({ accepted: true });
+        await f.waitForResultGate(permit.requestId);
+
+        const events = f.conversationPublished.mock.calls;
+        const inputIndex = events.findIndex(
+          ([, type, payload]) => type === "item-upsert" && payload.id === permit.requestId,
+        );
+        expect(inputIndex).toBeGreaterThanOrEqual(0);
+        expect(events[inputIndex]?.[2]).toMatchObject({ kind: "user-message", content });
+        const queueNotifications = events.flatMap(([, type, payload], index) =>
+          type === "invalidate" &&
+          Array.isArray(payload.domains) &&
+          payload.domains.includes("queue")
+            ? [index]
+            : [],
+        );
+        expect(queueNotifications.some((index) => index < inputIndex)).toBe(true);
+        expect(queueNotifications.some((index) => index > inputIndex)).toBe(
+          publication === "published",
+        );
+        expect(await queue()).toMatchObject({
+          data: [{ id: itemId, status: publication === "published" ? "dispatched" : "claimed" }],
+        });
+        expect(readFileSync(f.transcript(sourceSessionId), "utf8")).toBe(originalTranscript);
+        const publishedVersion = await f.owner.historyVersion(sessionId);
+        if (publication === "published") {
+          expect(publishedVersion).not.toBe(unpublishedVersion);
+          const reply = {
+            ...canonical,
+            id: randomUUID(),
+            kind: "agent-message" as const,
+            content: "Native reply",
+            turn_id: permit.requestId,
+          };
+          f.nativeEvents.mockResolvedValue({
+            events: [first, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          expect(await readHistory()).toMatchObject({
+            events: [first, expect.objectContaining({ id: permit.requestId, content }), reply],
+            next_cursor: null,
+          });
+          expect(await f.owner.events(sessionId, null, 20)).toEqual({
+            events: [first, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          f.nativeEvents.mockResolvedValue({
+            events: [first, canonical, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          expect(await readHistory()).toEqual({
+            events: [first, canonical, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+        } else expect(publishedVersion).toBe(unpublishedVersion);
+        f.releaseResult(permit.requestId);
+      },
+    );
+
     it("appends to the same managed queue when a turn has advanced the live revision", async () => {
       const firstTurnId = randomUUID();
       const firstFinished = deferred<void>();
@@ -5044,6 +5475,72 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ]);
     });
 
+    it("pauses queued input before native dispatch if the pairing was revoked during admission", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const before = await f.owner.live(sessionId, true);
+      const deviceId = "browser-device-a";
+      let currentPairing = true;
+      const invoke = vi.fn((request: Record<string, unknown>) => f.owner.request(request));
+      const scheduler = new ClaudeHostScheduler(invoke);
+      const unregister = scheduler.register({
+        owns: (id) => currentPairing && id === deviceId,
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => {},
+      });
+      const checking = deferred<void>();
+      const resume = deferred<void>();
+      const check = ClaudeSessionOwnerProbe.prototype.check;
+      vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementationOnce(async function (
+        this: ClaudeSessionOwnerProbe,
+        ...args
+      ) {
+        checking.resolve();
+        await resume.promise;
+        return check.apply(this, args);
+      });
+      const pending = f.owner.request({
+        operation: "queue-add",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: before.revision,
+        expectedQueueAppendScope: before.queueAppendScope,
+        experimentalEnabled: true,
+        text: "Keep a revoked pairing out of the CLI",
+      });
+      try {
+        await Promise.race([
+          checking.promise,
+          pending.then(() => {
+            throw new Error("Queue mutation did not wait for ownership");
+          }),
+        ]);
+        currentPairing = false;
+        await scheduler.invalidate(deviceId, "device-revoked");
+        resume.resolve();
+        await expect(pending).resolves.toMatchObject({ accepted: true, completed: false });
+        await scheduler.tick();
+        expect(invoke.mock.calls.map(([request]) => request.operation)).toContain("schedule-pause");
+        expect(invoke.mock.calls.map(([request]) => request.operation)).not.toContain(
+          "schedule-dispatch",
+        );
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId)).toMatchObject({
+          paused: true,
+          reason: "authorization-revoked",
+          work: [{ originDeviceId: deviceId, status: "pending" }],
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+      } finally {
+        resume.resolve();
+        unregister();
+        await pending.catch(() => undefined);
+      }
+    });
+
     it("rejects an original managed queue append after a native owner takes over in the same workspace", async () => {
       const firstTurnId = randomUUID();
       const finished = deferred<void>();
@@ -5112,6 +5609,180 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toMatchObject({ completionObserved: true, publicInputHash: "b".repeat(64) });
       await expect(dispatch(f.owner, permit)).rejects.toThrow();
       expect((await next(f.owner, created.sessionId)).next).toBeNull();
+    });
+
+    it.each([
+      { phase: "prepare", reason: "unsupported-model", resume: "settings" },
+      { phase: "dispatch", reason: "unsupported-effort", resume: "queue-resume" },
+    ])(
+      "persists a $reason schedule refusal during $phase until $resume",
+      async ({ phase, reason, resume }) => {
+        const completed = deferred<void>();
+        const f = fixture("2.1.286", 0, "ordinary", (live) => {
+          if (live.lastOutcome === "succeeded") completed.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+        const itemId = queued.queuedSubmission.id;
+        if (phase === "prepare") {
+          const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare");
+          runner.mockRejectedValueOnce(new Error(reason));
+          await expect(prepare(f.owner, sessionId)).rejects.toThrow(reason);
+          runner.mockRestore();
+        } else {
+          const permit = await prepare(f.owner, sessionId);
+          const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+          runner.mockRejectedValueOnce(new Error(reason));
+          await expect(dispatch(f.owner, permit)).resolves.toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: reason,
+          });
+          runner.mockRestore();
+          const { permitId, requestId, deviceId } = permit;
+          await expect(
+            f.owner.request({
+              operation: "schedule-recover",
+              sessionId,
+              itemId,
+              requestId,
+              deviceId,
+              permitId,
+              runtimeBootId: f.owner.bootId,
+            }),
+          ).resolves.toEqual({ status: "not-dispatched" });
+        }
+
+        expect(await next(f.owner, sessionId)).toMatchObject({ paused: true, reason, next: null });
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+        await f.owner.shutdown();
+        const reopened = f.makeOwner();
+        const now = Date.now();
+        const clock = vi.spyOn(Date, "now");
+        for (const elapsed of [0, 5_000, 120_000, 600_000]) {
+          clock.mockReturnValue(now + elapsed);
+          expect(await next(reopened, sessionId)).toMatchObject({
+            paused: true,
+            reason,
+            next: null,
+          });
+        }
+        clock.mockRestore();
+        await control(
+          reopened,
+          sessionId,
+          resume,
+          resume === "settings" ? { model: "fixture-model" } : {},
+        );
+        expect(await next(reopened, sessionId)).toMatchObject({ paused: false, next: { itemId } });
+        expect(await dispatch(reopened, await prepare(reopened, sessionId))).toMatchObject({
+          accepted: true,
+        });
+        await completed.promise;
+        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+        expect((await next(reopened, sessionId)).next).toBeNull();
+      },
+    );
+
+    it.each(["pending", "prepared"] as const)(
+      "persists a desktop workspace refusal only for the current pending attempt (%s)",
+      async (phase) => {
+        const completed = deferred<void>();
+        const f = fixture("2.1.286", 0, "turn-control-gate", (live) => {
+          if (live.lastOutcome === "succeeded") completed.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+        const { itemId, requestId, deviceId } = (await next(f.owner, sessionId)).next;
+        expect(itemId).toBe(queued.queuedSubmission.id);
+        const refusal = {
+          operation: "schedule-pause-refusal",
+          sessionId,
+          runtimeBootId: f.owner.bootId,
+          itemId,
+          requestId,
+          deviceId,
+          reason: "workspace_not_authorized",
+        };
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const unchanged = host.peek(sessionId);
+        await expect(f.owner.request({ ...refusal, runtimeBootId: randomUUID() })).rejects.toThrow(
+          "invalid-schedule-request",
+        );
+        for (const mismatch of [
+          { itemId: randomUUID() },
+          { requestId: randomUUID() },
+          { deviceId: "browser-device-b" },
+          { reason: "session-busy" },
+        ]) {
+          await expect(f.owner.request({ ...refusal, ...mismatch })).resolves.toEqual({
+            accepted: false,
+          });
+        }
+        expect(host.peek(sessionId)).toEqual(unchanged);
+
+        if (phase === "prepared") {
+          const permit = await prepare(f.owner, sessionId);
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: false });
+          expect(host.peek(sessionId)).toMatchObject({
+            paused: false,
+            work: [{ id: itemId, requestId, status: "claimed" }],
+          });
+          const { permitId } = permit;
+          await expect(
+            f.owner.request({ ...refusal, operation: "schedule-recover", permitId }),
+          ).resolves.toEqual({ status: "not-dispatched" });
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+          await expect(dispatch(f.owner, permit)).rejects.toThrow("schedule-permit-unavailable");
+        } else {
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+        }
+
+        expect(host.peek(sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          work: [{ id: itemId, requestId, deviceId, status: "pending" }],
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+        await f.owner.shutdown();
+        const reopened = f.makeOwner();
+        expect(await next(reopened, sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          next: null,
+        });
+        await control(reopened, sessionId, "queue-resume");
+        expect(await next(reopened, sessionId)).toMatchObject({ next: { itemId } });
+        const resumed = await prepare(reopened, sessionId);
+        expect(await dispatch(reopened, resumed)).toMatchObject({ accepted: true });
+        await f.waitForResultGate(resumed.requestId);
+        await expect(
+          reopened.request({
+            ...refusal,
+            runtimeBootId: reopened.bootId,
+            requestId: resumed.requestId,
+          }),
+        ).resolves.toEqual({ accepted: false });
+        expect(await reopened.live(sessionId, true)).toMatchObject({ status: "running" });
+        f.releaseResult(resumed.requestId);
+        await completed.promise;
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+      },
+    );
+
+    it("keeps a temporary schedule refusal pending without a persistent pause", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+      const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare");
+      runner.mockRejectedValueOnce(new Error("session-busy"));
+      await expect(prepare(f.owner, sessionId)).rejects.toThrow("session-busy");
+      runner.mockRestore();
+      expect(await next(f.owner, sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+        next: { itemId: queued.queuedSubmission.id },
+      });
     });
 
     it("invalidates prepared permits synchronously and preserves the original author without resume confirmation", async () => {
@@ -7182,6 +7853,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ).rejects.toThrow("schedule-permit-unavailable");
         await expect(dispatch(restarted, permit)).resolves.toMatchObject({ accepted: true });
         await workDone.promise;
+        if (kind === "continue")
+          expect(
+            f.conversationPublished.mock.calls.some(
+              ([id, type, item]) =>
+                id === sessionId &&
+                type === "item-upsert" &&
+                item.id === workInput &&
+                item.kind === "user-message",
+            ),
+          ).toBe(false);
         expect(await next(restarted, sessionId)).toMatchObject({ next: null });
         expect(await restarted.request({ operation: "schedule-list" })).toEqual({ sessions: [] });
         const frames = f.frames().filter(({ type }) => type === "user");
@@ -8187,14 +8868,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(await f.owner.request({ operation: "queue-list", sessionId })).toMatchObject({
           data: [
             { id: claimed, status: "claimed" },
-            { id: dispatched, status: "dispatched" },
+            { id: dispatched, status: "claimed" },
             { id: unknown, status: "unknown" },
           ],
         });
-        expect(host.read(sessionId).work.find((work) => work.id === pending)).toMatchObject({
-          status: "cancelled",
-          input: "",
-        });
+        expect(host.read(sessionId).work).toMatchObject([
+          { id: pending, status: "cancelled", input: "" },
+          { id: claimed, status: "claimed" },
+          { id: dispatched, status: "dispatched" },
+          { id: unknown, status: "unknown" },
+        ]);
         expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
           features: { "queue-delete": { available: false } },
         });

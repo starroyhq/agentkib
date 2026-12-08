@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Commands } from "../../../packages/backend/src/commands";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import type { SessionStore } from "../../../packages/backend/src/session-store";
 import type { AntigravityLocalRecord } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
 import {
@@ -17,7 +20,7 @@ const sources = vi.hoisted(() => ({
     readDocument: vi.fn(),
     readEvents: vi.fn(),
   },
-  local: { list: vi.fn(), events: vi.fn() },
+  local: { list: vi.fn(), events: vi.fn(), trajectoryVersion: vi.fn() },
   runtime: { list: vi.fn(), available: vi.fn(), events: vi.fn(), construct: vi.fn() },
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions", () => ({
@@ -34,6 +37,7 @@ vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-stor
   AntigravityLocalStore: class {
     list = sources.local.list;
     events = sources.local.events;
+    trajectoryVersion = sources.local.trajectoryVersion;
   },
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-runtime", () => ({
@@ -95,6 +99,7 @@ beforeEach(() => {
   for (const group of Object.values(sources))
     for (const mock of Object.values(group)) mock.mockReset();
   sources.acp.list.mockResolvedValue({ sessions: [], incomplete: false });
+  sources.local.trajectoryVersion.mockReturnValue({ appIde: null });
   localRecords([]);
   sources.runtime.available.mockReturnValue(false);
   sources.runtime.list.mockResolvedValue([]);
@@ -103,6 +108,108 @@ beforeEach(() => {
 });
 
 describe("Antigravity read-only history aggregation", () => {
+  it.each([
+    "prefixed app",
+    "prefixed ide",
+    "unprefixed App with protobuf",
+    "App hint missing",
+  ] as const)("resolves and reads %s without touching ACP", async (kind) => {
+    const surface = kind === "prefixed ide" ? "ide" : "app";
+    const ref = kind === "unprefixed App with protobuf" ? ID : antigravityLocalRef(surface, ID);
+    if (ref === ID) sources.local.trajectoryVersion.mockReturnValue({ appIde: "fixture-pb" });
+    localRecords([record(surface)]);
+    const writer = vi.spyOn(AntigravityWriter.prototype, "refusal");
+    sources.acp.readEvents.mockResolvedValue(page("ACP body"));
+    const store = {
+      get: () => ({ agent: "antigravity", workspace_id: "workspace" }),
+      id: (_agent: string, nativeRef: string) => nativeRef,
+      workspacePath: () => workspace,
+      identitySalt: () => "fixture",
+      nativeRefHint: () => (kind === "App hint missing" ? undefined : ref),
+    } as unknown as SessionStore;
+    const readers = new SessionReaders(
+      store,
+      new Commands(),
+      acpOptIn,
+      { profiles: () => [] },
+      undefined,
+      undefined,
+      { dataDir: workspace, ...enabledPolicy.providerPolicy },
+    );
+    const history = new AntigravityHistory(acpOptIn, enabledPolicy);
+    try {
+      const source = await readers.resolve(ref);
+      expect(source.native.native_ref).toBe(ref);
+      sources.local.events.mockReturnValue({
+        ...page("offline preview"),
+        next_cursor: "antigravity-local-v1-fixture",
+      });
+      await expect(history.readEvents(ref, null, 20, workspace)).resolves.toMatchObject({
+        events: [{ content: "offline preview" }],
+        next_cursor: "antigravity-local-v1-fixture",
+      });
+      expect(writer).not.toHaveBeenCalled();
+      expect(sources.acp.list).not.toHaveBeenCalled();
+      expect(sources.acp.readEvents).not.toHaveBeenCalled();
+      if (ref === ID) {
+        expect(() => history.readHandoff(ref)).toThrow("session-open-elsewhere");
+        expect(writer).not.toHaveBeenCalled();
+        expect(sources.acp.readHandoff).not.toHaveBeenCalled();
+        await expect(
+          history.readEvents(ref, "antigravity-v2-fixture", 20, workspace),
+        ).resolves.toEqual(page("ACP body"));
+        expect(sources.acp.readEvents).toHaveBeenCalledExactlyOnceWith(
+          ref,
+          "antigravity-v2-fixture",
+          20,
+          workspace,
+        );
+        sources.acp.readEvents.mockClear();
+        sources.local.trajectoryVersion.mockReturnValue({ appIde: null, cli: "fixture-db" });
+        localRecords([]);
+        await expect(history.readEvents(ref, null, 20, workspace)).resolves.toEqual(
+          page("ACP body"),
+        );
+        expect(sources.acp.readEvents).toHaveBeenCalledExactlyOnceWith(ref, null, 20, workspace);
+      }
+    } finally {
+      readers.close();
+      await history.close();
+    }
+  });
+
+  it.each([false, true])(
+    "reports missing local references from local scan completeness (%s)",
+    async (incomplete) => {
+      const ref = antigravityLocalRef("app", ID);
+      sources.local.list.mockReturnValue({ records: [], incomplete });
+      sources.acp.list.mockRejectedValue(new Error("fixture overload"));
+      const readers = new SessionReaders(
+        {
+          get: () => ({ agent: "antigravity", workspace_id: "workspace" }),
+          id: (_agent: string, nativeRef: string) => nativeRef,
+          workspacePath: () => workspace,
+          identitySalt: () => "fixture",
+          nativeRefHint: () => ref,
+        } as unknown as SessionStore,
+        new Commands(),
+        acpOptIn,
+        { profiles: () => [] },
+        undefined,
+        undefined,
+        { dataDir: workspace, ...enabledPolicy.providerPolicy },
+      );
+      try {
+        await expect(readers.resolve(ref)).rejects.toThrow(
+          incomplete ? "antigravity-acp-list" : "session-unavailable",
+        );
+        expect(sources.acp.list).not.toHaveBeenCalled();
+        expect(AntigravityWriter.prototype.refusal).not.toHaveBeenCalled();
+      } finally {
+        readers.close();
+      }
+    },
+  );
   it.each([
     ["app", "ide"],
     ["ide", "app"],
@@ -391,6 +498,42 @@ describe("Antigravity read-only history aggregation", () => {
       expect(sources.acp.list).toHaveBeenCalledTimes(value === "1" ? 1 : 0);
     },
   );
+  it.each(["first page", "document"] as const)(
+    "does not enter ACP for a %s when the protobuf appears during the writer check",
+    async (read) => {
+      localRecords([record("app")]);
+      const history = new AntigravityHistory(acpOptIn, enabledPolicy);
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockImplementationOnce(async () => {
+        sources.local.trajectoryVersion.mockReturnValue({ appIde: "fixture-pb" });
+        return null;
+      });
+      sources.acp.readEvents.mockResolvedValue(page("ACP body"));
+      sources.acp.readDocument.mockResolvedValue({ turns: [{ content: "ACP body" }] });
+      try {
+        const result =
+          read === "first page"
+            ? await history.readEvents(ID, null, 20, workspace)
+            : await history.readDocument(
+                ID,
+                {
+                  agent: "antigravity",
+                  workspace_id: "fixture-workspace",
+                  title: null,
+                  created_at: null,
+                  updated_at: null,
+                  git_branch: null,
+                },
+                workspace,
+              );
+        expect(JSON.stringify(result)).toContain("offline preview");
+        expect(sources.acp.readEvents).not.toHaveBeenCalled();
+        expect(sources.acp.readDocument).not.toHaveBeenCalled();
+      } finally {
+        await history.close();
+      }
+    },
+  );
+
   it("leaves ACP identity routing intact and closes its subprocess provider", async () => {
     sources.acp.readEvents.mockResolvedValue(page("ACP body"));
     const history = new AntigravityHistory(acpOptIn, enabledPolicy);

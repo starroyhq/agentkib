@@ -86,12 +86,12 @@ function SentFileCardBody({
     <div className="flex size-full flex-col overflow-hidden rounded-[11px] bg-background">
       <div
         aria-hidden={retryLabel ? undefined : "true"}
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 bg-muted/35 px-2"
+        className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-2 ${muted ? "bg-muted" : "bg-muted/35"}`}
       >
         <AttachmentTypeIcon
           kind={classification.icon}
           className={`size-6 @max-[28rem]:size-5 ${
-            muted ? "text-muted-foreground opacity-60" : classification.accentClass
+            muted ? "text-muted-foreground" : classification.accentClass
           }`}
         />
         {retryLabel ? (
@@ -101,18 +101,14 @@ function SentFileCardBody({
           </span>
         ) : (
           (classification.badge || sizeLabel) && (
-            <div
-              className={`flex max-w-full flex-col items-center gap-0.5 ${
-                muted ? "opacity-60" : ""
-              }`}
-            >
+            <div className="flex max-w-full flex-col items-center gap-0.5">
               {classification.badge && (
-                <span className="rounded bg-foreground/[0.07] px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
+                <span className="text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
                   {classification.badge}
                 </span>
               )}
               {sizeLabel && (
-                <span className="max-w-full truncate text-[9px] leading-none tabular-nums text-muted-foreground/85">
+                <span className="max-w-full truncate text-[9px] leading-none tabular-nums text-muted-foreground">
                   {sizeLabel}
                 </span>
               )}
@@ -120,18 +116,14 @@ function SentFileCardBody({
           )
         )}
       </div>
-      <div
-        className={`flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background/95 px-1.5 ${
-          muted ? "opacity-80" : ""
-        }`}
-      >
+      <div className="flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background px-1.5">
         <AttachmentTypeIcon
           kind={classification.icon}
           className={`size-3 shrink-0 ${
             muted ? "text-muted-foreground" : classification.accentClass
           }`}
         />
-        <AttachmentFilename name={attachment.name} />
+        <AttachmentFilename name={attachment.name} muted={muted} />
       </div>
     </div>
   );
@@ -158,7 +150,7 @@ function SentFileAttachmentCard({
       <div
         className={`relative size-full overflow-hidden rounded-xl border shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors ${
           unavailable
-            ? "border-dashed border-border/75 bg-background/80"
+            ? "border-dashed border-border bg-background"
             : "border-border/80 bg-background"
         }`}
       >

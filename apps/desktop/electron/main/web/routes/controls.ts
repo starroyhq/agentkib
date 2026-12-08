@@ -9,6 +9,7 @@ import {
   managedAgentOf,
   sessionMessageFits,
   type ClaudeSendPhase,
+  type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { LivePreviewError } from "../live-preview";
 import {
@@ -35,6 +36,7 @@ import { workspaceFileScope } from "../workspace-file-scope";
 import { isCodexMode } from "../session-capability-projection";
 import { resolvePendingInteractionDecision } from "../pending-interactions";
 import { isProjectAgentAssignmentControl, liveMessageLimitBytes } from "../conversation-transport";
+import { correlatedHandledElsewhere, interactionTarget } from "../interaction-decision-evidence";
 import { snapshotField } from "../catalog-stream";
 import {
   ATTACHMENT_FORMATS,
@@ -209,6 +211,8 @@ export async function handleControlPost(
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const operation = path.slice(1);
+  if (body.allowQueue !== undefined && (operation !== "send" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const permission = operation === "approve" ? "approve" : "send";
   svc.grant(hash, permission);
   const interactionDecisionId =
@@ -251,8 +255,38 @@ export async function handleControlPost(
     if (pushActionSubscription(svc, hash) !== pushSubscription)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.pushActionUnavailable);
   };
-  const prior = await svc.controlReceipt(requestId, svc.grant(hash, permission).id, control);
+  const deviceId = svc.grant(hash, permission).id;
+  const prior = await svc.controlReceipt(requestId, deviceId, control);
   const sessionId = svc.field(body.sessionId);
+  const target = interactionTarget(operation, sessionId, body);
+  const replayedExpiry = () =>
+    target && interactionRuntimeBootId && interactionDecisionId
+      ? svc.interactionDecisions.replay(
+          target,
+          interactionRuntimeBootId,
+          requestId,
+          deviceId,
+          interactionDecisionId,
+        )
+      : undefined;
+  const expired = (
+    genericReason: RemoteErrorCode,
+    observed: { runtimeBootId?: string; executionMode?: string; providerHandled?: boolean } = {},
+  ) => {
+    const reason =
+      target && interactionRuntimeBootId && interactionDecisionId
+        ? svc.interactionDecisions.refuse(
+            target,
+            interactionRuntimeBootId,
+            requestId,
+            deviceId,
+            interactionDecisionId,
+            genericReason,
+            observed,
+          )
+        : genericReason;
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.interactionExpired, reason);
+  };
   const parallelStop = stopDuringClaudeSend(svc.active, operation, sessionId);
   if (svc.isFullAccess(svc.grant(hash))) await codexScope(svc, sessionId, hash, false);
   if (body.historyReferences !== undefined || prior?.historyInputHash)
@@ -271,13 +305,27 @@ export async function handleControlPost(
     );
     if (conflict) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestIdConflict);
     if (control.priorUncertain) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
+    const priorReason = replayedExpiry();
     if (
       prior.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-      expiredInteractionRefusal(prior.ack)
-    )
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.interactionExpired);
+      (priorReason || expiredInteractionRefusal(prior.ack))
+    ) {
+      const recorded = snapshotField(prior.ack, "reason");
+      const reason =
+        priorReason ??
+        (correlatedHandledElsewhere(prior.ack, requestId, sessionId, prior.runtimeBootId)
+          ? REMOTE_ERROR_CODES.interactionHandledElsewhere
+          : recorded === REMOTE_ERROR_CODES.interactionNoLongerPending ||
+              recorded === REMOTE_ERROR_CODES.interactionNotActionable
+            ? recorded
+            : REMOTE_ERROR_CODES.interactionStateChanged);
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.interactionExpired, reason);
+    }
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
+  const priorExpiry = replayedExpiry();
+  if (priorExpiry && !control.priorUncertain)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.interactionExpired, priorExpiry);
   checkPushAction();
   const historyReplay = replayHistoryRequest(prior, body, operation, control);
   if (historyReplay !== undefined) return svc.json(res, 200, historyReplay);
@@ -303,12 +351,8 @@ export async function handleControlPost(
         interactionDecisionId,
       ).catch(() => undefined);
     }
-    throw new HttpError(
-      409,
-      interactionDecisionId ? REMOTE_ERROR_CODES.interactionExpired : REMOTE_ERROR_CODES.staleBoot,
-      undefined,
-      interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
-    );
+    if (interactionDecisionId) throw expired(REMOTE_ERROR_CODES.interactionStateChanged);
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   }
   // Bridged and managed providers replay a receipted request from their own ledger.
   const claudeReplay =
@@ -357,15 +401,10 @@ export async function handleControlPost(
       experimentalEnabled: true,
     })) as SessionTurnSnapshot;
     svc.grant(hash, permission);
-    if (boot !== svc.bootId)
-      throw new HttpError(
-        409,
-        interactionDecisionId
-          ? REMOTE_ERROR_CODES.interactionExpired
-          : REMOTE_ERROR_CODES.staleBoot,
-        undefined,
-        interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
-      );
+    if (boot !== svc.bootId) {
+      if (interactionDecisionId) throw expired(REMOTE_ERROR_CODES.interactionStateChanged);
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    }
     if (!(await svc.controlsEnabledForSnapshot(sessionId, snapshot, svc.grant(hash))))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
     let approvalAudit =
@@ -400,14 +439,9 @@ export async function handleControlPost(
             ? { id: interactionDecisionId, device: svc.grant(hash, permission) }
             : undefined,
         );
-      throw new HttpError(
-        409,
-        interactionDecisionId
-          ? REMOTE_ERROR_CODES.interactionExpired
-          : REMOTE_ERROR_CODES.staleState,
-        undefined,
-        interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
-      );
+      if (interactionDecisionId)
+        throw expired(REMOTE_ERROR_CODES.interactionStateChanged, snapshot);
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
     }
     const workspaceResume =
       operation === "send" ? workspaceResumeConfirmation(body, operation, trustedLocal) : undefined;
@@ -431,15 +465,16 @@ export async function handleControlPost(
           item.turnId === params.turnId &&
           item.supported === true,
       );
-      if (!question || !Array.isArray(question.questions) || !question.questions.length)
-        throw new HttpError(
-          409,
-          interactionDecisionId
-            ? REMOTE_ERROR_CODES.interactionExpired
-            : REMOTE_ERROR_CODES.questionUnavailable,
-          undefined,
-          pendingInteractionRefusal(snapshot, "questions", params.questionId, params.turnId),
+      if (!question || !Array.isArray(question.questions) || !question.questions.length) {
+        const reason = pendingInteractionRefusal(
+          snapshot,
+          "questions",
+          params.questionId,
+          params.turnId,
         );
+        if (interactionDecisionId) throw expired(reason, snapshot);
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.questionUnavailable, reason);
+      }
       const answers = body.answers as Record<string, string[]>;
       if (
         Object.keys(answers).length !== question.questions.length ||
@@ -489,11 +524,7 @@ export async function handleControlPost(
           REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
           REMOTE_ERROR_CODES.accessChanged,
         );
-      if (boot !== svc.bootId)
-        throw HttpError.fromContract(
-          REMOTE_ERROR_CONTRACT.interactionExpired,
-          REMOTE_ERROR_CODES.interactionStateChanged,
-        );
+      if (boot !== svc.bootId) throw expired(REMOTE_ERROR_CODES.interactionStateChanged);
       const interaction = interactionFor(
         descriptions,
         operation === "approve" ? "approval" : "question",
@@ -501,11 +532,11 @@ export async function handleControlPost(
         params.turnId,
       );
       if (!interaction)
-        throw HttpError.fromContract(
-          REMOTE_ERROR_CONTRACT.interactionExpired,
+        throw expired(
           operation === "approve"
             ? pendingInteractionRefusal(snapshot, "approvals", params.approvalId, params.turnId)
             : pendingInteractionRefusal(snapshot, "questions", params.questionId, params.turnId),
+          snapshot,
         );
       const selected = resolvePendingInteractionDecision(
         interaction,
@@ -549,6 +580,12 @@ export async function handleControlPost(
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
     if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
+    if (
+      body.allowQueue === true &&
+      svc.sendQueueVersion() === 1 &&
+      (snapshot.executionMode === "claude-managed" || snapshot.executionMode === "dsh-follower")
+    )
+      params.allowQueue = true;
     if (operation === "send" && body.attachmentIds !== undefined) {
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       const workspaceId = await codexScope(svc, sessionId, hash, false);
@@ -720,9 +757,12 @@ export async function handleControlPost(
           approvalAudit,
           { claudeSendPhase: phase, workspaceResume },
         );
-      return claude && svc.options.receiptRequest
+      const result = await (claude && svc.options.receiptRequest
         ? dispatchClaude(invoke, svc.options.receiptRequest, params)
-        : invoke(params);
+        : invoke(params));
+      if (!prior?.found)
+        svc.interactionDecisions.recordAccepted(target, snapshot, requestId, result);
+      return result;
     };
     const stamp = svc.grantStamp(hash);
     const release = () => {
@@ -769,10 +809,16 @@ export async function handleControlPost(
       if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (interactionDecisionId && expiredInteractionRefusal(result)) {
         svc.requests.delete(requestId);
-        throw HttpError.fromContract(
-          REMOTE_ERROR_CONTRACT.interactionExpired,
-          REMOTE_ERROR_CODES.interactionStateChanged,
-        );
+        throw expired(REMOTE_ERROR_CODES.interactionStateChanged, {
+          runtimeBootId: snapshot.runtimeBootId,
+          executionMode: snapshot.executionMode,
+          providerHandled: correlatedHandledElsewhere(
+            result,
+            requestId,
+            sessionId,
+            snapshot.runtimeBootId,
+          ),
+        });
       }
       throw new HttpError(409, ...continuationRuntimeRefusal(result));
     }

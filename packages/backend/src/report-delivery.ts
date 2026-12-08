@@ -16,6 +16,7 @@ import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-re
 
 const failureCodes = [
   "session-unavailable",
+  "session-open-elsewhere",
   "report-queue-full",
   "report-too-long",
   "report-storage-unavailable",
@@ -47,6 +48,7 @@ const traceStages = {
 } satisfies Record<ReportFailurePhase, LocalRuntimeTraceStage>;
 const traceReasons = {
   "session-unavailable": REMOTE_ERROR_CODES.reportTargetUnavailable,
+  "session-open-elsewhere": REMOTE_ERROR_CODES.sessionOpenElsewhere,
   "report-queue-full": REMOTE_ERROR_CODES.reportQueueFull,
   "report-too-long": REMOTE_ERROR_CODES.reportTooLong,
   "report-storage-unavailable": REMOTE_ERROR_CODES.reportStorageUnavailable,
@@ -92,6 +94,13 @@ export type ReportPart = {
   urgent?: boolean;
   meta?: WorkerReportPart;
 };
+
+export type QueuedReportRouting = Pick<
+  ReportDelivery,
+  "kind" | "quitLaneId" | "sourceLaneIds" | "occurredAt" | "batchDeadline"
+>;
+
+export type LeadReportCanSend = (() => boolean) & { queueRouting?: QueuedReportRouting };
 
 export type LeadReportOptions = {
   independent?: true;
@@ -310,7 +319,8 @@ export function reportFailure(error: unknown, phase?: ReportFailurePhase): Repor
     };
   return {
     phase: phase ?? "confirmation",
-    code: fixed ?? "outcome-unknown",
+    // Occupancy only follows a refusal that is known to have made no native write.
+    code: fixed && fixed !== "session-open-elsewhere" ? fixed : "outcome-unknown",
   };
 }
 
@@ -518,6 +528,16 @@ export function nextLeadReport(
   );
 }
 
+export function leadReportPauseAllows(
+  lead: Lead,
+  report: QueuedReportRouting,
+  usageReady: boolean,
+): boolean {
+  if (report.kind === "lead-briefing") return true;
+  if (lead.reason === "user-paused") return false;
+  return !!report.quitLaneId || !lead.paused || (lead.reason === "usage-limit" && usageReady);
+}
+
 export function selectLeadReportForDispatch(
   lead: Lead,
   options: {
@@ -529,7 +549,7 @@ export function selectLeadReportForDispatch(
   },
 ) {
   const due = (entry: ReportDelivery) =>
-    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    leadReportPauseAllows(lead, entry, options.regular) &&
     options.enabled(entry) &&
     // Let a Worker report its upgrade exit before any later ordinary completion.
     (entry.quitLaneId ||

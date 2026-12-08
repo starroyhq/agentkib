@@ -101,6 +101,7 @@ describe("managed Claude authentication failures", () => {
       reason: `claude-auth-failed: ${invalidKey} (HTTP 401); key source: ANTHROPIC_API_KEY`,
       terminalResult: { success: false, terminalReason: "api_error" },
     });
+    expect(state.authFailure(state.turnId)).toBe("before-execution");
     expect(state.retireRequested).toBe(true);
     // The next turn starts clean.
     state.begin("again", randomUUID());
@@ -110,10 +111,26 @@ describe("managed Claude authentication failures", () => {
 
   it("classifies the missing login, which reports no HTTP status", () => {
     const state = running("none");
+    const turn = state.turnId;
+    state.frame(init("none"));
+    state.frame({ type: "command_lifecycle", command_uuid: turn, state: "started" });
+    state.frame({
+      type: "user",
+      uuid: turn,
+      isReplay: true,
+      message: { content: "synthetic turn" },
+    });
     state.frame(rejection(notLoggedIn, null));
+    expect(state.authFailure(turn)).toBeNull();
     state.frame(failedResult(notLoggedIn, null));
     expect(state.snapshot().reason).toBe(`claude-auth-failed: ${notLoggedIn}; key source: none`);
+    expect(state.authFailure(turn)).toBe("before-execution");
+    expect(state.authFailure(randomUUID())).toBeNull();
+    expect(state.snapshot()).not.toHaveProperty("authFailure");
     expect(state.retireRequested).toBe(true);
+    state.begin("again", randomUUID());
+    expect(state.authFailure(turn)).toBeNull();
+    expect(state.authFailure(state.turnId)).toBeNull();
   });
 
   it("classifies a 401 result even without the assistant's error flag", () => {
@@ -125,6 +142,106 @@ describe("managed Claude authentication failures", () => {
       status: "idle",
       reason: `claude-auth-failed: ${invalidKey} (HTTP 401)`,
     });
+    expect(state.authFailure(state.turnId)).toBe("execution-unknown");
+  });
+
+  it.each([
+    [
+      "a model answer",
+      {
+        type: "assistant",
+        message: { model: "claude-sonnet", content: [{ type: "text", text: "partial answer" }] },
+      },
+    ],
+    [
+      "streamed output",
+      {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "partial answer" },
+        },
+      },
+    ],
+    [
+      "a tool approval",
+      {
+        type: "control_request",
+        request_id: "approval",
+        request: { subtype: "can_use_tool", tool_name: "Read", input: {} },
+      },
+    ],
+    [
+      "an inline tool result",
+      {
+        type: "user",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "toolu_read", content: "read result" }],
+        },
+      },
+    ],
+  ])(
+    "preserves progress after %s when the next model request fails authentication",
+    (_label, progress) => {
+      const state = running("none");
+      state.frame(progress);
+      if (progress.type === "control_request")
+        state.frame({ type: "control_cancel_request", request_id: "approval" });
+      state.frame(rejection(notLoggedIn, null));
+      state.frame(failedResult(notLoggedIn, null));
+      expect(state.authFailure(state.turnId)).toBe("after-progress");
+      expect(state.snapshot()).toMatchObject({ status: "idle", lastOutcome: "failed" });
+    },
+  );
+
+  it("does not permit replay when only the auth error frame survived the process", () => {
+    const state = running("none");
+    state.frame(rejection(notLoggedIn, null));
+    state.fail("Claude exited without a result");
+    expect(state.authFailure(state.turnId)).toBe("execution-unknown");
+    expect(state.snapshot().status).toBe("outcome-unknown");
+  });
+
+  it("does not attribute a 401 for a different input to this turn", () => {
+    const state = running("none");
+    state.frame(rejection(notLoggedIn, null));
+    state.frame({ ...failedResult(notLoggedIn, 401), user_message_uuid: randomUUID() });
+    expect(state.authFailure(state.turnId)).toBeNull();
+  });
+
+  it("does not use another input's auth error as this turn's login observation", () => {
+    const state = running("none");
+    state.frame({ ...rejection(notLoggedIn, null), user_message_uuid: randomUUID() });
+    state.fail("Claude exited without a result");
+    expect(state.authFailure(state.turnId)).toBeNull();
+  });
+
+  it.each([
+    { type: "system", subtype: "compact_boundary" },
+    { type: "stream_event", event: { type: "unrecognized_event" } },
+  ])(
+    "keeps a recognized auth failure with unclassified $type activity ineligible for replay",
+    (activity) => {
+      const state = running("none");
+      state.frame(activity);
+      state.frame(rejection(notLoggedIn, null));
+      state.frame(failedResult(notLoggedIn, null));
+      expect(state.authFailure(state.turnId)).toBe("execution-unknown");
+    },
+  );
+
+  it("does not replay an auth failure when the terminal usage records execution", () => {
+    const state = running("none");
+    state.frame(rejection(notLoggedIn, null));
+    state.frame({ ...failedResult(notLoggedIn, null), usage: { output_tokens: 1 } });
+    expect(state.authFailure(state.turnId)).toBe("after-progress");
+  });
+
+  it("does not replay when the final API status contradicts the earlier auth rejection", () => {
+    const state = running("none");
+    state.frame(rejection(notLoggedIn, null));
+    state.frame(failedResult(notLoggedIn, 500));
+    expect(state.authFailure(state.turnId)).toBe("execution-unknown");
   });
 
   it("settles other native failures without retiring the authenticated worker", () => {
@@ -186,6 +303,41 @@ const authPlan: FakeClaudePlan = {
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "a managed Claude worker after an authentication failure",
   () => {
+    it("reports the partial model reply even when the CLI ends with a synthetic auth item", async () => {
+      const itemId = randomUUID();
+      const f = fake({
+        ...authPlan,
+        onUser: [
+          {
+            type: "assistant",
+            uuid: itemId,
+            message: {
+              model: "claude-sonnet",
+              content: [{ type: "text", text: "partial answer" }],
+            },
+          },
+          ...authPlan.onUser!,
+        ],
+      });
+      const terminal = Promise.withResolvers<{ itemId?: string; replyText?: string }>();
+      const runner = new ClaudeManagedRunnerProcess(
+        f.workspace,
+        randomUUID(),
+        true,
+        0,
+        f.environment,
+        () => undefined,
+        true,
+        undefined,
+        { onResult: (_result, observation) => terminal.resolve(observation) },
+      );
+      cleanups.push(() => runner.shutdown());
+      const turn = randomUUID();
+      await runner.send(f.executable, "synthetic turn", turn, runner.snapshot().revision);
+      expect(await terminal.promise).toMatchObject({ itemId, replyText: "partial answer" });
+      expect(runner.authFailure(turn)).toBe("after-progress");
+    });
+
     it("asks to be retired, and the next worker resumes the same session", async () => {
       const f = fake(authPlan);
       const events: Array<{ type: string; payload: Record<string, any> }> = [];

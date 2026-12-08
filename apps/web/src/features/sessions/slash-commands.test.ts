@@ -96,11 +96,11 @@ describe("registered commands that are currently unavailable", () => {
     const compact = screen.getByRole("option", { name: "/compact" });
     expect(screen.getByRole("listbox", { name: "Registered commands" })).toBeVisible();
     expect(compact).toHaveAttribute("aria-disabled", "true");
+    expect(compact).toHaveAttribute("data-session-disabled-action", "true");
     expect(compact).not.toHaveAttribute("title");
-    expect(input).toHaveAttribute(
-      "aria-activedescendant",
-      screen.getByRole("option", { name: "/help" }).id,
-    );
+    const help = screen.getByRole("option", { name: "/help" });
+    expect(help).not.toHaveAttribute("data-session-disabled-action");
+    expect(input).toHaveAttribute("aria-activedescendant", help.id);
 
     fireEvent.mouseMove(compact);
     fireEvent.click(compact);

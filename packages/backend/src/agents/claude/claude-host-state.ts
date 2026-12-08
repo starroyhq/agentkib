@@ -9,7 +9,7 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import type { LeadReportOptions } from "../../report-delivery";
+import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -30,22 +30,20 @@ import {
   finishControlReceiptInTransaction,
   replayControlReceiptInTransaction,
 } from "../../sessions/control-receipts";
+import {
+  enqueuePersonalSend,
+  firstQueueBeforeAutomaticWork,
+  hasPersonalQueuedSend,
+  enqueueLeadReport,
+  type PersonalSendAdmission,
+  type PersonalSendQueuePolicy,
+} from "../../sessions/queue-personal-send";
 import type {
   ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
-import {
-  holdUsageLimit,
-  UsageLimitResumeSpacing,
-  type UsageLimit,
-  type UsageLimitHit,
-} from "../../usage-limit";
-import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
-import {
-  claudeQueuedReviewAllowed,
-  firstClaudeQueueWork,
-  pausedClaudeWorkerItems,
-} from "./claude-worker-delegation";
+import { UsageLimitResumeSpacing, type UsageLimit } from "../../usage-limit";
+import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
 import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
@@ -58,15 +56,16 @@ import {
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
   claudeScheduleSignature,
+  claudeUserScheduleStopped,
   clearClaudeSchedulePause,
   clearObservedClaudeSchedulePause,
-  noteClaudeAutomaticWorkCompletion,
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
   recoverClaudeScheduleBoot,
   resetScheduleWork,
   retireLegacyArchive,
   retireScheduleWork,
+  resumeClaudeScheduleQueue,
   stopClaudeUserSchedule,
   settlePreparedScheduleReceipt,
   setClaudeSchedulePause,
@@ -79,9 +78,12 @@ import {
   unconfirmedQueuePause,
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
+import {
+  completeClaudeHostWork,
+  type ClaudeHostWorkCompletion,
+} from "./claude-host-work-completion";
 import { recoverGoalUsage } from "./claude-goal-usage";
 import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
-import { claudeTurnTokens } from "./claude-context-usage";
 import {
   acceptNativeHandoverModel,
   beginNativeHandoverModel,
@@ -94,6 +96,9 @@ import {
   terminalReportReplay,
 } from "./claude-terminal-handback";
 import { z } from "zod";
+import { claudeAuthPause } from "./claude-dispatch-auth";
+import { claudeLoginContinuationId, isClaudeLoginContinuation } from "./claude-login-work";
+import type { ClaudeLoginInterruptedTurn } from "./claude-login-hold";
 
 const localTitleRequest = z.strictObject({
   operation: z.literal("rename"),
@@ -240,6 +245,13 @@ export type ClaudeHostState = {
   /** The usage limit the last turn met, until a turn succeeds or the person sends something. */
   usageLimit?: UsageLimit | null;
 };
+
+function pendingLoginContinuation(state: ClaudeHostState) {
+  return state.work.find(
+    (work) =>
+      work.kind === "continue" && work.status === "pending" && isClaudeLoginContinuation(work.id),
+  );
+}
 export function canSteerClaudeQueueItem(
   item: ClaudeHostWork,
 ): item is ClaudeHostWork & { input: string } {
@@ -271,67 +283,6 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-function enqueueLeadReport(
-  state: ClaudeHostState,
-  database: DatabaseSync,
-  sessionId: string,
-  deviceId: string,
-  text: string,
-  reportIds: readonly string[],
-  sourceId?: string,
-  independent?: true,
-) {
-  // Appending to an earlier batch would let this report overtake the tail.
-  const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
-  if (
-    waiting?.status === "pending" &&
-    !waiting.independentReport &&
-    !independent &&
-    waiting.deviceId === deviceId &&
-    Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
-    typeof waiting.input === "string" &&
-    waiting.input.length + 2 + text.length < 32_000
-  ) {
-    const input = `${waiting.input}\n\n${text}`;
-    waiting.input = input;
-    if (waiting.workerReportIds?.length && reportIds.length) {
-      waiting.workerReportIds = [...waiting.workerReportIds, ...reportIds];
-      bindWorkerReportMessageInTransaction(
-        database,
-        sessionId,
-        { type: "native-message", id: waiting.requestId },
-        waiting.workerReportIds,
-        input,
-      );
-    }
-    return true;
-  }
-  const requestId = randomUUID();
-  state.work.push({
-    id: sourceId ?? randomUUID(),
-    requestId,
-    deviceId,
-    originDeviceId: deviceId,
-    kind: "report",
-    status: "pending",
-    input: text,
-    requiresAttachments: false,
-    createdAt: new Date().toISOString(),
-    report: null,
-    usage: null,
-    ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}),
-    ...(independent && { independentReport: independent }),
-  });
-  bindWorkerReportMessageInTransaction(
-    database,
-    sessionId,
-    { type: "native-message", id: requestId },
-    reportIds,
-    text,
-  );
-  return false;
-}
-
 function importTerminalReportBatches(
   state: ClaudeHostState,
   database: DatabaseSync,
@@ -573,14 +524,16 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
-    if (scheduleChanged) {
-      try {
-        this.scheduling.scheduleChanged!(sessionId);
-      } catch {
-        // The commit has succeeded. The scheduler also scans without notifications.
-      }
-    }
+    if (scheduleChanged) this.publishQueueChange(sessionId);
     return result;
+  }
+
+  publishQueueChange(sessionId: string): void {
+    try {
+      this.scheduling.scheduleChanged?.(sessionId);
+    } catch {
+      // A notification cannot change committed work. The scheduler also scans without it.
+    }
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -652,6 +605,19 @@ export class ClaudeHostStateStore {
     });
   }
 
+  tryQueuePersonalSend(
+    key: string,
+    admission: PersonalSendAdmission,
+    readInput: () => { input: unknown; requiresAttachments: boolean },
+    policy: PersonalSendQueuePolicy,
+  ) {
+    return this.#transaction(
+      key,
+      (state, database) => enqueuePersonalSend(database, state, admission, readInput, policy),
+      (result) => result?.appended === true,
+    );
+  }
+
   /** Host-only mutations and their device-bound receipts commit together. */
   command(
     sessionId: string,
@@ -659,7 +625,13 @@ export class ClaudeHostStateStore {
     workspaceId: string,
     mutate: (state: ClaudeHostState, database: DatabaseSync) => Record<string, unknown>,
     resolveDispatched = false,
-    receipt?: { sessionId: string; executionMode: string; runtimeBootId?: string },
+    receipt?: {
+      sessionId: string;
+      executionMode: string;
+      runtimeBootId?: string;
+      projectAgentLeadCreatedAt?: string | null;
+      projectAgentReportRouting?: QueuedReportRouting;
+    },
   ): Record<string, unknown> {
     const requestId = value.requestId;
     if (typeof requestId !== "string" || !validClaudeDeviceId(value.deviceId))
@@ -700,6 +672,10 @@ export class ClaudeHostStateStore {
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
           runtimeBootId,
+          ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
+            projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
+            projectAgentReportRouting: receipt.projectAgentReportRouting,
+          }),
           ...(typeof value.publicInputHash === "string"
             ? { publicInputHash: value.publicInputHash }
             : {}),
@@ -723,6 +699,13 @@ export class ClaudeHostStateStore {
       normalizeSchedulePause(database, sessionId, state);
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
+      const recovery = pendingLoginContinuation(state);
+      if (recovery)
+        return claudeUserScheduleStopped(state) ||
+          claudeScheduleBlocksWork(state, "continue", now) ||
+          this.#automaticWorkPaused(sessionId, "continue")
+          ? null
+          : structuredClone(recovery);
       const pending = (kind: ClaudeHostWork["kind"]) =>
         claudeScheduleBlocksWork(state, kind, now)
           ? undefined
@@ -730,9 +713,8 @@ export class ClaudeHostStateStore {
               (work) =>
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
-      // The person's queue takes priority over reports, continues and goal steps.
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
-        ? firstClaudeQueueWork(database, sessionId, state.work)
+        ? this.#firstQueue(database, sessionId, state)
         : undefined;
       if (queued) return structuredClone(queued);
       let item = pending("report") ?? pending("continue");
@@ -988,6 +970,15 @@ export class ClaudeHostStateStore {
     );
   }
 
+  #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
+    return firstQueueBeforeAutomaticWork(
+      database,
+      sessionId,
+      state,
+      this.scheduling.userDelegationPaused,
+    );
+  }
+
   claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
@@ -1008,15 +999,23 @@ export class ClaudeHostStateStore {
         throw new Error("stale-goal-generation");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
-      const firstQueue = firstClaudeQueueWork(database, sessionId, state.work);
-      if (firstQueue && firstQueue.id !== item.id && !claudeScheduleBlocksWork(state, "queue"))
+      const recovery = pendingLoginContinuation(state);
+      const first = recovery ?? this.#firstQueue(database, sessionId, state);
+      if (
+        (recovery && claudeUserScheduleStopped(state)) ||
+        (first && first.id !== item.id && (recovery || !claudeScheduleBlocksWork(state, "queue")))
+      )
         throw new Error("stale-queue-order");
       item.status = "claimed";
       return structuredClone(item);
     });
   }
 
-  dispatched(sessionId: string, itemId: string): void {
+  dispatched(
+    sessionId: string,
+    itemId: string,
+    authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
+  ): void {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
@@ -1026,6 +1025,9 @@ export class ClaudeHostStateStore {
         !item ||
         item.status !== "claimed" ||
         item.requiresUpgradeResume ||
+        (item.kind === "continue" &&
+          isClaudeLoginContinuation(item.id) &&
+          claudeUserScheduleStopped(state)) ||
         (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
         pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
@@ -1033,6 +1035,7 @@ export class ClaudeHostStateStore {
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
+      authorize?.(database, item);
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
     });
@@ -1082,6 +1085,45 @@ export class ClaudeHostStateStore {
     });
   }
 
+  pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
+    const { itemId, requestId, deviceId, reason } = value;
+    return (
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
+      typeof itemId === "string" &&
+      typeof requestId === "string" &&
+      typeof deviceId === "string" &&
+      this.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason)
+    );
+  }
+
+  pauseAfterScheduleRefusal(
+    sessionId: string,
+    identity: ScheduleIdentity,
+    reason: string,
+  ): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
+        if (state.paused && state.reason !== "cancelled") return false;
+        if (
+          !state.work.some(
+            (item) =>
+              item.status === "pending" &&
+              item.id === identity.itemId &&
+              item.requestId === identity.requestId &&
+              item.deviceId === identity.deviceId,
+          )
+        )
+          return false;
+        setClaudeSchedulePause(state, reason);
+        state.revision++;
+        return true;
+      },
+      (changed) => changed,
+    );
+  }
+
   pause(sessionId: string, reason: string): void {
     this.update(sessionId, (state) => {
       const pauseReason =
@@ -1095,6 +1137,43 @@ export class ClaudeHostStateStore {
         state.goal.status = "paused";
         state.goal.reason = pauseReason;
       }
+    });
+  }
+
+  /** Lift only the login pause. The coordinator already matched this recovery generation. */
+  resumeAfterLogin(sessionId: string, interrupted?: ClaudeLoginInterruptedTurn): void {
+    this.#transaction(sessionId, (state) => {
+      if (state.reason === claudeAuthPause) {
+        clearClaudeSchedulePause(state);
+        resumeClaudeScheduleQueue(state, false);
+      }
+      // A quota, explicit pause or unresolved write still takes priority over this continuation.
+      if (interrupted) {
+        const id = claudeLoginContinuationId(interrupted.turnId);
+        if (!state.work.some((work) => work.id === id))
+          state.work.unshift({
+            id,
+            requestId: randomUUID(),
+            deviceId: interrupted.deviceId,
+            originDeviceId: interrupted.deviceId,
+            kind: "continue",
+            status: "pending",
+            input: "Continue from where you left off.",
+            requiresAttachments: false,
+            createdAt: new Date().toISOString(),
+            report: null,
+            usage: null,
+          });
+      }
+      if (
+        state.goal?.status === "paused" &&
+        state.goal.reason === claudeAuthPause &&
+        !claudeScheduleBlocksWork(state, "goal")
+      ) {
+        state.goal.status = "active";
+        state.goal.reason = null;
+      }
+      state.revision++;
     });
   }
 
@@ -1248,8 +1327,21 @@ export class ClaudeHostStateStore {
     accountKey?: string | null,
   ): "continued" | "off" | "wait" | "never" {
     if (this.#automaticWorkPaused(sessionId, "continue")) return "wait";
-    return this.#transaction(sessionId, (state) =>
-      continueClaudeAfterLimit(state, this.dataDir, this.#resumeSpacing, text, now, accountKey),
+    return this.#transaction(sessionId, (state, database) =>
+      continueClaudeAfterLimit(
+        state,
+        this.dataDir,
+        this.#resumeSpacing,
+        text,
+        now,
+        accountKey,
+        () =>
+          hasPersonalQueuedSend(
+            database,
+            sessionId,
+            state.work.filter(({ status }) => status === "pending"),
+          ),
+      ),
     );
   }
 
@@ -1299,184 +1391,20 @@ export class ClaudeHostStateStore {
     });
   }
 
-  complete(
-    sessionId: string,
-    requestId: string,
-    result: {
-      success: boolean;
-      usage: Record<string, unknown> | null;
-      cancelled?: boolean;
-      unknown?: boolean;
-      /** The turn met the account's usage limit; `deviceId` sent it. */
-      usageLimit?: UsageLimitHit | null;
-      deviceId?: string | null;
-      accountKey?: string | null;
-      /** Whether to continue after the reset, as chosen for this computer. */
-      autoContinue?: boolean;
-    },
-  ): void {
-    const completeTurn = (state: ClaudeHostState) => {
-      const item = state.work.find((work) => work.requestId === requestId);
-      const closing =
-        item?.status === "dispatched" || (item?.status === "unknown" && !result.unknown);
-      // A duplicate scheduled completion must not replay its hold or automatic failure.
-      const limited =
-        (!item || closing) && !result.unknown && !result.success && !!result.usageLimit;
-      if (limited) {
-        state.usageLimit = holdUsageLimit("claude-code", result.usageLimit!, {
-          deviceId: item?.deviceId ?? result.deviceId ?? state.usageLimit?.deviceId ?? "",
-          bootId: state.bootId,
-          accountKey: result.accountKey,
-          // Work AgentKib sent by itself (a continue, a report, a goal step) counts toward the
-          // three in a row; the person's own message starts again from zero.
-          previous: item && item.kind !== "queue" ? state.usageLimit : null,
-          autoContinue: result.autoContinue,
-        });
-        // Nothing queued goes out into the limit; the scheduler resumes at the continue time.
-        setClaudeSchedulePause(state, "usage-limit");
-        if (state.goal?.status === "active") {
-          state.goal.status = "paused";
-          state.goal.reason = "usage-limit";
-        }
-        state.revision++;
-      } else if ((!item || closing) && result.success && state.usageLimit) {
-        state.usageLimit = null;
-        state.revision++;
-      }
-      if (!item) return;
-      const goal = state.goal;
-      const belongsToGoal =
-        item.kind === "goal" &&
-        goal &&
-        (item.goalId === goal.id ||
-          item.goalGeneration === goal.generation ||
-          goal.missingUsageStepIds?.includes(item.id));
-      const used = result.unknown ? null : claudeTurnTokens(result.usage);
-      const accountUsage = () => {
-        if (!belongsToGoal || !goal || item.usageAccounted) return;
-        goal.missingUsageStepIds ??= [];
-        if (used === null) {
-          if (!goal.missingUsageStepIds.includes(item.id)) goal.missingUsageStepIds.push(item.id);
-          goal.usageIncomplete = true;
-        } else {
-          const trackedGap = goal.missingUsageStepIds.includes(item.id);
-          goal.tokensUsed += used;
-          item.usageAccounted = true;
-          goal.missingUsageStepIds = goal.missingUsageStepIds.filter(
-            (stepId) => stepId !== item.id,
-          );
-          if (trackedGap) goal.usageIncomplete = goal.missingUsageStepIds.length > 0;
-        }
-      };
-      if (!closing) {
-        // A later native usage record may repair accounting; never replay the turn or its outcome.
-        if (
-          !belongsToGoal ||
-          used === null ||
-          item.usageAccounted ||
-          !goal?.missingUsageStepIds?.includes(item.id)
-        )
-          return;
-        item.usage = result.usage;
-        accountUsage();
-        if (!goal.usageIncomplete && goal.reason === "usage-unavailable")
-          goal.reason = "usage-reconciled-requires-resume";
-        state.revision++;
-        return;
-      }
-      item.status = result.unknown
-        ? "unknown"
-        : result.cancelled
-          ? "cancelled"
-          : result.success
-            ? "succeeded"
-            : "failed";
-      item.usage = result.usage;
-      if (!result.unknown) item.input = "";
-      if (
-        !result.unknown &&
-        item.originRequestId &&
-        !state.settledRequests.includes(item.originRequestId)
-      )
-        state.settledRequests.push(item.originRequestId);
-      state.revision++;
-      if (
-        this.scheduling.requireQueueConfirmation &&
-        !limited &&
-        (result.unknown || !result.success)
-      ) {
-        state.paused = true;
-        state.reason = result.unknown
-          ? "control-outcome-unconfirmed"
-          : result.cancelled
-            ? "cancelled"
-            : "turn-failed";
-      } else if (!result.unknown && !limited && !result.cancelled) {
-        noteClaudeAutomaticWorkCompletion(state, item.kind, result.success);
-      }
-      if (!belongsToGoal || !goal) return;
-      accountUsage();
-      if (!result.unknown && item.dispatchedAt !== undefined)
-        goal.elapsedMs = (goal.elapsedMs ?? 0) + Math.max(0, Date.now() - item.dispatchedAt);
-      if (goal.status !== "active" && !result.unknown && result.success) {
-        if (item.report) goal.lastReport = item.report;
-        return;
-      }
-      if (result.unknown || !result.success) {
-        goal.status = "paused";
-        goal.reason = limited
-          ? "usage-limit"
-          : result.unknown
-            ? "control-outcome-unconfirmed"
-            : result.cancelled
-              ? "cancelled"
-              : "turn-failed";
-      } else if (goal.tokenBudget !== null && goal.usageIncomplete) {
-        goal.status = "paused";
-        goal.reason = "usage-unavailable";
-      } else if (!item.report) {
-        goal.noProgressCount = (goal.noProgressCount ?? 0) + 1;
-        goal.status = goal.noProgressCount >= 3 ? "blocked" : "paused";
-        goal.reason = goal.noProgressCount >= 3 ? "no-progress" : "report-required";
-      } else {
-        const progressed =
-          item.report.outcome === "complete" ||
-          item.report.evidence.some((evidence) => !goal.lastReport?.evidence.includes(evidence));
-        goal.noProgressCount = progressed ? 0 : (goal.noProgressCount ?? 0) + 1;
-        goal.lastReport = item.report;
-        goal.status =
-          item.report.outcome === "complete"
-            ? "completed"
-            : item.report.outcome === "blocked" || goal.noProgressCount >= 3
-              ? "blocked"
-              : claudeScheduleBlocksWork(state, "goal")
-                ? "paused"
-                : "active";
-        goal.reason =
-          item.report.outcome === "blocked"
-            ? item.report.summary
-            : goal.noProgressCount >= 3
-              ? "no-progress"
-              : null;
-      }
-      if (
-        goal.status === "active" &&
-        goal.tokenBudget !== null &&
-        goal.tokensUsed >= goal.tokenBudget
-      ) {
-        goal.status = "budget-exhausted";
-        goal.reason = "token-budget-exhausted";
-      }
-      // Bound retained terminal work without dropping unresolved execution evidence.
-      if (state.work.length > 200)
-        state.work = state.work
-          .filter((work) => active(work) || goal.missingUsageStepIds?.includes(work.id))
-          .concat(
-            state.work
-              .filter((work) => !active(work) && !goal.missingUsageStepIds?.includes(work.id))
-              .slice(-100),
-          );
-    };
-    this.#transaction(sessionId, completeTurn, undefined, true);
+  complete(sessionId: string, requestId: string, result: ClaudeHostWorkCompletion): void {
+    this.#transaction(
+      sessionId,
+      (state, database) =>
+        completeClaudeHostWork(
+          state,
+          database,
+          sessionId,
+          requestId,
+          result,
+          this.scheduling.requireQueueConfirmation === true,
+        ),
+      undefined,
+      true,
+    );
   }
 }

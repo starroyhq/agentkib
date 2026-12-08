@@ -62,7 +62,6 @@
 }
 
 .session-index-line[data-kind="report"] {
-  --index-line: 5px;
   --index-ink: 13%;
 }
 

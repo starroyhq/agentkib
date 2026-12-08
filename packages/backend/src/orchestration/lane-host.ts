@@ -25,6 +25,7 @@ export type LaneHost = {
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
+  projectAgentPlatform?: NodeJS.Platform;
   antigravityAcpEnabled?: boolean;
   providerEnabled?(agent: string | undefined): boolean;
   hostResources?(): Promise<HostResourceSummary>;
@@ -33,7 +34,7 @@ export type LaneHost = {
     value: Record<string, unknown>,
     intent?: "desktop-owner-handoff" | "codex-worker-turn",
     interaction?: Record<string, unknown>,
-    beforeAcpDispatch?: () => void,
+    beforeDispatch?: () => void,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;

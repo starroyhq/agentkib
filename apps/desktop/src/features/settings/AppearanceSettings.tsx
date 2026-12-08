@@ -11,9 +11,14 @@ import {
   applyAccentTheme,
   applyTheme,
   cacheAccentTheme,
+  clearRendererAccentTheme,
+  isBackendAccentThemeId,
+  resolveRuntimeAccentTheme,
+  saveRendererAccentTheme,
   systemTheme,
+  type RendererAccentThemeId,
 } from "@/core/theme";
-import type { AccentThemeId, EffectiveTheme, RuntimeInfo, ThemePreference } from "@/core/types";
+import type { EffectiveTheme, RuntimeInfo, ThemePreference } from "@/core/types";
 import { localizeMessage } from "@/core/i18n";
 import { withAsyncCleanup } from "@/lib/utils";
 
@@ -30,48 +35,48 @@ type AppearanceSettingsProps = {
 };
 
 type AccentPreview = {
-  accent: string;
-  accentSoft: string;
-  canvas: string;
-  sidebar: string;
-  line: string;
+  lightAccent: string;
+  lightSoft: string;
+  darkAccent: string;
+  darkSoft: string;
 };
 
-const accentPreviews: Record<AccentThemeId, AccentPreview> = {
+const accentPreviews: Record<RendererAccentThemeId, AccentPreview> = {
   "minimal-neutral": {
-    accent: "#242424",
-    accentSoft: "#e5e5e5",
-    canvas: "#ffffff",
-    sidebar: "#f4f4f4",
-    line: "#d4d4d4",
+    lightAccent: "#181a20",
+    lightSoft: "#e9ecf1",
+    darkAccent: "#f3f4f6",
+    darkSoft: "#2a2d35",
   },
   vtron: {
-    accent: "#2e67ff",
-    accentSoft: "#dfe8ff",
-    canvas: "#fcfcfc",
-    sidebar: "#f1f4ff",
-    line: "#d7dff4",
+    lightAccent: "#2563eb",
+    lightSoft: "#e8f0fe",
+    darkAccent: "#2c6bf0",
+    darkSoft: "#1c2840",
   },
   claude: {
-    accent: "#c96442",
-    accentSoft: "#f1d9d0",
-    canvas: "#fffaf5",
-    sidebar: "#f3ece4",
-    line: "#e0d2c6",
+    lightAccent: "#b94f2b",
+    lightSoft: "#f9ebe5",
+    darkAccent: "#e27d5a",
+    darkSoft: "#36241f",
   },
-  sakura: {
-    accent: "#ef6f98",
-    accentSoft: "#ffe0e9",
-    canvas: "#fff9fb",
-    sidebar: "#f9edf2",
-    line: "#ead4dc",
+  violet: {
+    lightAccent: "#6d4aff",
+    lightSoft: "#efeafd",
+    darkAccent: "#8b6eff",
+    darkSoft: "#27223d",
   },
   "ocean-breeze": {
-    accent: "#20a866",
-    accentSoft: "#d9f5e6",
-    canvas: "#f7fcfa",
-    sidebar: "#e8f6ef",
-    line: "#cfe7da",
+    lightAccent: "#0f766e",
+    lightSoft: "#e5f5f3",
+    darkAccent: "#2dd4bf",
+    darkSoft: "#183132",
+  },
+  sakura: {
+    lightAccent: "#c93b6b",
+    lightSoft: "#fceaf0",
+    darkAccent: "#f4729e",
+    darkSoft: "#38202a",
   },
 };
 
@@ -85,9 +90,9 @@ const themeIcons: Record<ThemePreference, typeof Sun> = {
 
 const previewStyles = {
   themeChoiceCard:
-    "theme-choice-card grid w-full items-stretch justify-stretch overflow-hidden appearance-none cursor-pointer border border-border rounded-[0.9rem] bg-card text-card-foreground text-left transition-[border-color,box-shadow,transform,translate] duration-180 ease-[ease] hover:border-[color-mix(in_oklch,var(--primary)_48%,var(--border))] hover:shadow-[0_0.5rem_1.25rem_color-mix(in_srgb,var(--foreground)_7%,transparent)] hover:-translate-y-px active:translate-y-px focus-visible:border-ring focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--ring)_25%,transparent)] focus-visible:outline-none aria-pressed:border-primary aria-pressed:shadow-[0_0_0_2px_color-mix(in_srgb,var(--primary)_18%,transparent)] disabled:cursor-wait disabled:opacity-[0.68] disabled:translate-none motion-reduce:transition-none",
+    "theme-choice-card group/theme-choice grid w-full items-stretch justify-stretch overflow-hidden appearance-none cursor-pointer border border-border rounded-[0.9rem] bg-card text-card-foreground text-left transition-[border-color,box-shadow,transform,translate] duration-180 ease-[ease] hover:border-[color-mix(in_oklch,var(--primary)_48%,var(--border))] hover:shadow-[0_0.5rem_1.25rem_color-mix(in_srgb,var(--foreground)_7%,transparent)] hover:-translate-y-px active:translate-y-px focus-visible:border-ring focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--ring)_25%,transparent)] focus-visible:outline-none aria-pressed:border-primary aria-pressed:shadow-[0_0_0_2px_color-mix(in_srgb,var(--primary)_18%,transparent)] disabled:cursor-wait disabled:translate-none motion-reduce:transition-none",
   themeChoiceCardFooter:
-    "theme-choice-card-footer flex min-h-13 items-center justify-between gap-3 py-3 px-3.5 text-foreground text-sm font-semibold [&>svg]:shrink-0 [&>svg]:text-primary",
+    "theme-choice-card-footer flex min-h-13 items-center justify-between gap-3 py-3 px-3.5 text-foreground text-sm font-semibold group-disabled/theme-choice:text-muted-foreground [&>svg]:shrink-0 [&>svg]:text-primary group-disabled/theme-choice:[&>svg]:text-muted-foreground",
   themeModePreview:
     "theme-mode-preview relative grid min-h-33 gap-[0.45rem] overflow-hidden pt-[1.35rem] px-[0.65rem] pb-[0.65rem] grid-cols-[29%_minmax(0,1fr)] bg-[var(--preview-canvas)]",
   themeAccentPreview:
@@ -97,9 +102,9 @@ const previewStyles = {
   themeModePreviewContent:
     "theme-mode-preview-content grid content-start gap-[0.45rem] min-w-0 rounded-[0.45rem] p-[0.55rem] bg-[color-mix(in_srgb,var(--preview-canvas)_88%,var(--preview-sidebar))]",
   themeAccentPreviewSidebar:
-    "theme-accent-preview-sidebar grid content-start gap-[0.42rem] min-w-0 rounded-[0.45rem] p-[0.55rem] bg-[color-mix(in_srgb,var(--preview-sidebar)_86%,var(--preview-accent)_14%)]",
+    "theme-accent-preview-sidebar grid content-start gap-[0.42rem] min-w-0 rounded-[0.45rem] p-[0.55rem] bg-[var(--preview-sidebar)]",
   themeAccentPreviewContent:
-    "theme-accent-preview-content grid content-start gap-[0.42rem] min-w-0 rounded-[0.45rem] p-[0.55rem] bg-[color-mix(in_srgb,var(--preview-canvas)_92%,var(--preview-sidebar))]",
+    "theme-accent-preview-content grid content-start gap-[0.42rem] min-w-0 rounded-[0.45rem] p-[0.55rem] bg-[var(--preview-card)]",
   themePreviewDot: "theme-preview-dot block size-4 rounded-[0.32rem] bg-[var(--preview-accent)]",
   themePreviewLogo:
     "theme-preview-logo block size-[1.15rem] mb-1 rounded-[0.38rem] bg-[var(--preview-accent)] shadow-[0_0_0_0.2rem_color-mix(in_srgb,var(--preview-accent)_16%,transparent)]",
@@ -173,17 +178,22 @@ function ThemeModePreview({ mode }: { mode: ThemePreference }) {
   );
 }
 
-function AccentThemePreview({ theme, mode }: { theme: AccentThemeId; mode: EffectiveTheme }) {
+function AccentThemePreview({
+  theme,
+  mode,
+}: {
+  theme: RendererAccentThemeId;
+  mode: EffectiveTheme;
+}) {
   const preview = accentPreviews[theme];
   const dark = mode === "dark";
   const style = {
-    "--preview-accent": preview.accent,
-    "--preview-accent-soft": dark
-      ? `color-mix(in srgb, ${preview.accent} 24%, #20242a)`
-      : preview.accentSoft,
-    "--preview-canvas": dark ? "#20242a" : preview.canvas,
-    "--preview-sidebar": dark ? "#171b20" : preview.sidebar,
-    "--preview-line": dark ? "#3b444e" : preview.line,
+    "--preview-accent": dark ? preview.darkAccent : preview.lightAccent,
+    "--preview-accent-soft": dark ? preview.darkSoft : preview.lightSoft,
+    "--preview-canvas": dark ? "#111215" : "#f7f8fa",
+    "--preview-card": dark ? "#191b20" : "#ffffff",
+    "--preview-sidebar": dark ? "#15171b" : "#f2f4f7",
+    "--preview-line": dark ? "#343844" : "#d4d8e0",
   } as CSSProperties;
 
   return (
@@ -255,8 +265,12 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
   const { t: tr } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [localAccent, setLocalAccent] = useState<RendererAccentThemeId | undefined>();
   const selectedMode = runtime?.theme_preference ?? "system";
-  const selectedAccent = runtime?.accent_theme_preference ?? accentThemePreference();
+  const resolvedAccent = runtime
+    ? resolveRuntimeAccentTheme(runtime.accent_theme_preference)
+    : accentThemePreference();
+  const selectedAccent = localAccent ?? resolvedAccent;
   const effectiveTheme = runtime?.effective_theme ?? systemTheme();
 
   const updateTheme = async (preference: ThemePreference) => {
@@ -277,8 +291,15 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
     );
   };
 
-  const updateAccent = async (preference: AccentThemeId) => {
+  const updateAccent = async (preference: RendererAccentThemeId) => {
     if (preference === selectedAccent || busy) return;
+    if (!isBackendAccentThemeId(preference)) {
+      setError("");
+      saveRendererAccentTheme(preference, runtime?.accent_theme_preference ?? null);
+      applyAccentTheme(preference);
+      setLocalAccent(preference);
+      return;
+    }
     setBusy(true);
     setError("");
     await withAsyncCleanup(
@@ -286,8 +307,10 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
         try {
           const nextRuntime = await api.setAccentThemePreference(preference);
           const nextAccent = nextRuntime.accent_theme_preference ?? preference;
+          clearRendererAccentTheme();
           applyAccentTheme(nextAccent);
           cacheAccentTheme(nextAccent);
+          setLocalAccent(undefined);
           onChanged(nextRuntime);
         } catch (reason) {
           setError(localizeMessage(reason));

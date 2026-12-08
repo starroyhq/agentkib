@@ -3,7 +3,13 @@ import { Button } from "@agentkib/ui/button";
 import { Gauge } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { quotaSeverity, type QuotaDisplayWindow } from "@/features/quota/quota";
+import {
+  quotaFreshness,
+  quotaRemaining,
+  quotaSample,
+  quotaSeverity,
+  type QuotaDisplayWindow,
+} from "@/features/quota/quota";
 import type { AgentKind, QuotaProvider, QuotaSnapshot } from "@/core/types";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { cn } from "cn";
@@ -22,24 +28,24 @@ export function ProviderIcon({ provider }: { provider: QuotaProvider }) {
 export function QuotaWindowRow({
   item,
   snapshot,
+  provider,
   target = false,
   onOpen,
 }: {
   item: QuotaDisplayWindow;
   snapshot?: QuotaSnapshot;
+  provider?: QuotaProvider;
   target?: boolean;
   onOpen?: (item: QuotaDisplayWindow) => void;
 }) {
   const { tr } = useI18n();
   const resetAt = item.window.reset_at ? Date.parse(item.window.reset_at) : NaN;
-  const staleAt = snapshot
-    ? Date.parse(snapshot.generated_at) + snapshot.stale_after_seconds * 1000
-    : NaN;
-  const now = useQuotaClock(resetAt, staleAt);
-  const stale = snapshot && (snapshot.freshness !== "fresh" || !(staleAt > now));
-  const known =
-    item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
-  const remaining = item.window.remaining_percent ?? 0;
+  const sample = snapshot ? quotaSample(snapshot, provider, item.account) : undefined;
+  const now = useQuotaClock(resetAt, sample?.staleAt ?? NaN);
+  const stale = sample && quotaFreshness(sample, now) !== "fresh";
+  const displayRemaining = quotaRemaining(item.window);
+  const known = displayRemaining !== undefined;
+  const remaining = displayRemaining ?? 0;
   const severity = known ? quotaSeverity(remaining) : undefined;
   const content = (
     <>

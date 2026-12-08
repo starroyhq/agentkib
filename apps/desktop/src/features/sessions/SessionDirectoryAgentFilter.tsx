@@ -86,7 +86,7 @@ export function SessionDirectoryAgentFilter({
           <span
             aria-hidden="true"
             data-unread="true"
-            className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-primary ring-2 ring-sidebar"
+            className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-running ring-2 ring-sidebar"
           />
         )}
       </Button>
@@ -99,6 +99,7 @@ export function SessionDirectoryAgentFilter({
     const Icon = left ? ChevronLeft : ChevronRight;
     return (
       <div
+        data-agent-filter-edge={left ? "left" : "right"}
         className={cn(
           "pointer-events-none absolute inset-y-0 z-10 flex w-7 items-center before:absolute before:inset-0",
           "before:[background:linear-gradient(var(--agent-filter-fade-direction),var(--agent-filter-fade-surface)_0_4px,transparent)]",

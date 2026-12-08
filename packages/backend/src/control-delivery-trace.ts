@@ -20,10 +20,22 @@ const admissionChecks = [
   "claim-predecessor-missing",
   "exact-revision-mismatch",
   "queue-scope-mismatch",
+  "queue-scope-unavailable",
+] as const;
+const hostQueueAdmissionChecks = [
+  "scope-missing",
+  "scope-unavailable",
+  "scope-mismatch",
+  "revision-mismatch",
+  "revision-ahead",
+  "boot-mismatch",
+  "binding-unavailable",
+  "runtime-unavailable",
 ] as const;
 
 type ControlReceiptTraceState = (typeof receiptStates)[number];
 export type ClaudeAdmissionTraceCheck = (typeof admissionChecks)[number];
+export type HostQueueAdmissionTraceCheck = (typeof hostQueueAdmissionChecks)[number];
 export type ClaudeBridgeTraceState = (typeof bridgeStates)[number];
 export type ControlDeliveryTransport = (typeof transports)[number];
 
@@ -36,6 +48,7 @@ export type ControlDeliveryDetail =
     }
   | { stage: "runtime-refused"; operation: unknown; reason: RemoteErrorCode }
   | { stage: "claude-admission"; operation: unknown; check: ClaudeAdmissionTraceCheck }
+  | { stage: "host-queue-admission"; operation: "queue-add"; check: HostQueueAdmissionTraceCheck }
   | { stage: "bridge"; operation: unknown; state: ClaudeBridgeTraceState; revisionChanged?: true }
   | { stage: "receipt"; state: ControlReceiptTraceState; transport?: ControlDeliveryTransport };
 
@@ -53,22 +66,22 @@ function shape(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
 }
 
-/** Only version 4 UUIDs are eligible, even if an entry point accepts arbitrary request IDs. */
-export function controlDeliveryTrace(
-  requestId: unknown,
-  detail: ControlDeliveryDetail,
-): LocalControlDeliveryTrace | undefined {
+/** The same random UUID can correlate diagnostics without sharing request or device IDs. */
+export function controlRequestFingerprint(requestId: unknown): string | undefined {
   if (
     typeof requestId !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
   )
     return;
-  // The same random UUID can be matched with a client-side diagnostic without sharing device IDs.
-  const requestFingerprint = createHash("sha256")
-    .update(requestId.toLowerCase())
-    .digest("hex")
-    .slice(0, 16);
-  return projectControlDeliveryTrace({ ...detail, requestFingerprint });
+  return createHash("sha256").update(requestId.toLowerCase()).digest("hex").slice(0, 16);
+}
+
+export function controlDeliveryTrace(
+  requestId: unknown,
+  detail: ControlDeliveryDetail,
+): LocalControlDeliveryTrace | undefined {
+  const requestFingerprint = controlRequestFingerprint(requestId);
+  if (requestFingerprint) return projectControlDeliveryTrace({ ...detail, requestFingerprint });
 }
 
 export function controlReceiptTraceState(receipt: unknown): ControlReceiptTraceState | undefined {
@@ -113,6 +126,12 @@ export function projectControlDeliveryTrace(
     case "claude-admission": {
       const check = admissionChecks.find((candidate) => candidate === value.check);
       if (check) return { ...base, stage: "claude-admission", operation, check };
+      return;
+    }
+    case "host-queue-admission": {
+      const check = hostQueueAdmissionChecks.find((candidate) => candidate === value.check);
+      if (operation === "queue-add" && check)
+        return { ...base, stage: "host-queue-admission", operation, check };
       return;
     }
     case "bridge": {

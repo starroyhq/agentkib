@@ -17,19 +17,20 @@ export function devinChildEnvironment(environment: NodeJS.ProcessEnv): NodeJS.Pr
 async function acpArguments(binding: Binding, environment: NodeJS.ProcessEnv) {
   const version = await probeDevinLaunch(binding.ticket(), ["--version"], environment);
   const firstLine = version.stdout.split(/\r?\n/, 1)[0]?.trim() ?? "";
-  const match = version.ok && /^devin\s+v?(\d+)\.(\d+)\.\d+(?: \([a-f\d]+\))?$/i.exec(firstLine);
+  const match = version.ok && /^devin\s+v?(\d+)\.(\d+)\.(\d+)(?: \([a-f\d]+\))?$/i.exec(firstLine);
   if (!match) return { reason: codes.devinCliUnavailable } as const;
   const major = Number(match[1]);
   const minor = Number(match[2]);
   if (major < 3000 || (major === 3000 && minor < 14))
     return { reason: codes.devinCliUpdateRequired } as const;
+  const cliVersion = match.slice(1).join(".");
   // Legacy builds before the shared ACP daemon accepted plain `devin acp`.
-  if (major === 3000 && minor < 16) return { args: ["acp"] };
+  if (major === 3000 && minor < 16) return { args: ["acp"], cliVersion };
   // Recent builds may attach to a shared daemon by default. Keep each owned runner in its
   // own process so stopping, lock ownership and native write receipts still refer to it.
   const help = await probeDevinLaunch(binding.ticket(), ["acp", "--help"], environment);
   return help.ok && help.output.includes("--process-model") && help.output.includes("in-process")
-    ? { args: ["acp", "--process-model", "in-process"] }
+    ? { args: ["acp", "--process-model", "in-process"], cliVersion }
     : ({ reason: codes.devinCliUnavailable } as const);
 }
 
@@ -42,8 +43,19 @@ async function loginRefusal(binding: Binding, environment: NodeJS.ProcessEnv) {
 
 /** Coalesce passive role checks. A dispatch still asks the selected CLI for fresh login proof. */
 export class DevinRoleLogin {
-  #build?: { key: string; answer: ReturnType<typeof acpArguments> };
+  #build?: { key: string; answer: ReturnType<typeof acpArguments>; cliVersion?: string };
   #login?: { key: string; expires: number; answer: ReturnType<typeof loginRefusal> };
+
+  /** Only reuse a version read from the executable the probe is about to run. */
+  observedCliVersion(executable: string): string | undefined {
+    const build = this.#build;
+    if (!build?.cliVersion) return;
+    try {
+      if (bindDevinLaunch(executable).identity === build.key) return build.cliVersion;
+    } catch {
+      // The executable may have been replaced since the last readiness check.
+    }
+  }
 
   async readiness(
     executable: string | null,
@@ -69,6 +81,7 @@ export class DevinRoleLogin {
           this.#build = undefined;
         return { reason: version.reason };
       }
+      build.cliVersion = version.cliVersion;
       if (fresh || this.#login?.key !== key || this.#login.expires <= Date.now()) {
         const probe = { key, expires: Infinity, answer: loginRefusal(binding, environment) };
         this.#login = probe;

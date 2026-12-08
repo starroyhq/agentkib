@@ -1,6 +1,18 @@
+import { createHash } from "node:crypto";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import { stableJson } from "../../sessions/control-admission";
+import {
+  quitWorkBlocked,
+  quitWorkReason,
+  type NoteQuitWorkReason,
+} from "../../sessions/quit-work-result";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import { managedTurnMode, managedTurnSettings } from "./managed-policy";
+import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
+import { CODEX_AUTH_UNAVAILABLE } from "./codex-send-auth";
+import { readCodexRecoveryQueue } from "./codex-worker-restart";
+import type { ManagedRecord } from "./managed-records";
 
 export const codexQuitEvidence = z.strictObject({
   turnId: z.string().min(1).max(256),
@@ -12,9 +24,65 @@ export const codexQuitEvidence = z.strictObject({
   manualOnly: z.literal(true).optional(),
 });
 export type CodexQuitEvidence = z.infer<typeof codexQuitEvidence>;
+
+export function codexQuitQueue(
+  runner: { session: CodexAppServerSession; queueVerified: boolean | null },
+  record: ManagedRecord,
+) {
+  return readCodexRecoveryQueue(
+    runner.session,
+    runner.queueVerified,
+    record.native_id,
+    managedTurnMode(record),
+  );
+}
+
+export function codexQuitSettingsProof(
+  live: Record<string, unknown>,
+  record: ManagedRecord,
+  cwd: () => string,
+): string | undefined {
+  const settings = live.settings;
+  if (
+    !isObject(settings) ||
+    settings.applicationStatus !== "confirmed" ||
+    !isObject(settings.current) ||
+    typeof settings.current.model !== "string" ||
+    (isObject(live.goal) && live.goal.status === "active")
+  )
+    return;
+  if ((settings.current.mode ?? "default") !== (managedTurnMode(record) ?? "default")) return;
+  return createHash("sha256")
+    .update(stableJson(managedTurnSettings(record, cwd())))
+    .digest("hex");
+}
+
+export function codexQuitSendOutcome(result: unknown, note?: NoteQuitWorkReason) {
+  if (isObject(result) && result.accepted === true) return "continued" as const;
+  const reason = quitWorkReason(isObject(result) && (result.reason ?? result.error));
+  if (reason === CODEX_AUTH_UNAVAILABLE)
+    return quitWorkBlocked("manual-required" as const, note, reason);
+  if (reason === REMOTE_ERROR_CODES.quitWorkManualRequired)
+    return quitWorkBlocked(
+      "manual-required" as const,
+      note,
+      REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
+    );
+  if (isObject(result) && result.controlOutcome === "unknown") return "unknown" as const;
+  return quitWorkBlocked(
+    "skipped" as const,
+    note,
+    reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+  );
+}
+
 export class CodexQuitQueueManual extends Error {
-  constructor() {
-    super(REMOTE_ERROR_CODES.quitWorkManualRequired);
+  constructor(
+    readonly reason:
+      | typeof CODEX_AUTH_UNAVAILABLE
+      | typeof REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed = REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
+  ) {
+    super(reason);
   }
 }
 
@@ -25,8 +93,11 @@ export async function dispatchCodexQuitContinuation(
   params: Record<string, unknown>,
   claimDispatch: () => void,
   assertDispatchable: () => void,
+  assertSameTarget: () => void,
+  auth: () => Promise<void>,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
+  await auth();
   if (!queued.length) return session.request("turn/start", params, claimDispatch);
 
   const clientUserMessageId = params.clientUserMessageId;
@@ -68,7 +139,7 @@ export async function dispatchCodexQuitContinuation(
       current.data[ids.indexOf(id)]?.clientUserMessageId === clientUserMessageId
     );
   };
-  const abandon = async () => {
+  const abandon = async (reason?: CodexQuitQueueManual["reason"]) => {
     // Only this queued item is ours to remove. Verify that the start was
     // never submitted or was explicitly refused before falling back to manual.
     const current = await queue();
@@ -80,7 +151,7 @@ export async function dispatchCodexQuitContinuation(
     await session.request(
       "thread/queue/delete",
       { threadId, queuedSubmissionId: id },
-      assertDispatchable,
+      assertSameTarget,
     );
     const after = await queue();
     if (
@@ -88,7 +159,7 @@ export async function dispatchCodexQuitContinuation(
       after.data.some((row) => row.id === id || row.clientUserMessageId === clientUserMessageId)
     )
       throw new Error("unconfirmed-queue-mutation");
-    throw new CodexQuitQueueManual();
+    throw new CodexQuitQueueManual(reason);
   };
   if (!(await matches([...queued, id]))) return abandon();
   try {
@@ -98,10 +169,16 @@ export async function dispatchCodexQuitContinuation(
       assertDispatchable,
     );
   } catch (error) {
+    if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();
     throw error;
   }
   if (!(await matches(ordered))) return abandon();
+  try {
+    await auth();
+  } catch {
+    return abandon(CODEX_AUTH_UNAVAILABLE);
+  }
   try {
     return await session.request(
       "thread/queue/start",
@@ -109,6 +186,7 @@ export async function dispatchCodexQuitContinuation(
       assertDispatchable,
     );
   } catch (error) {
+    if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();
     throw error;
   }

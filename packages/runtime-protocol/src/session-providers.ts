@@ -1,6 +1,7 @@
 import type { ProjectAgentWorkerAction } from "./project-agent-eligibility";
 import type { ManagedAgent } from "./agents";
 import type { ApprovalRuleCapability } from "./approval-oversight";
+import type { REMOTE_SESSION_ACTIVITIES_CONTRACT } from "./generated/remote-contract";
 import type { SubagentStatus } from "./subagents";
 import { claudeModelIdentity, claudeModelOption } from "./claude-models";
 import { REMOTE_ERROR_CODES } from "./generated/remote-contract";
@@ -75,7 +76,7 @@ export type SessionCommandMenu =
   | { state: "unverified" }
   | { state: "ready"; entries: readonly SessionCommandEntry[] };
 
-export type SessionActivityKind = "background-task" | "subagent" | "terminal";
+export type SessionActivityKind = (typeof REMOTE_SESSION_ACTIVITIES_CONTRACT.kinds)[number];
 
 export interface SessionActivity {
   /** Opaque identity scoped to the parent session. */
@@ -83,7 +84,9 @@ export interface SessionActivity {
   kind: SessionActivityKind;
   /** Localizable host event, separate from the title reported by an Agent. */
   event?: "terminal-auto-adopted";
+  /** Host-selected label. Empty uses the client's localized activity kind. */
   title: string;
+  /** Unknown means the host has no current status evidence. */
   status: SubagentStatus;
   startedAt?: string | null;
   endedAt?: string | null;
@@ -113,6 +116,8 @@ interface SessionProviderIntegrationCapabilities {
   pendingInteractions?: { approval?: true; question?: true };
   queue?: { actions: readonly SessionQueueAction[] };
   projectAgent?: SessionProjectAgentCapabilities;
+  /** Local registration of Electron/Node host platform names, omitted when unrestricted. */
+  projectAgentPlatforms?: readonly string[];
   projectAgentWorkerActions?: readonly ProjectAgentWorkerAction[];
   /** A locally managed turn may be resumed after an explicit desktop quit. */
   resumeAfterQuit?: boolean;
@@ -421,6 +426,7 @@ const PROVIDERS = {
     approvalRules: { list: true, revoke: false },
     commands: { source: "none" },
     projectAgent: { lead: true, worker: true },
+    projectAgentPlatforms: ["darwin"],
     projectAgentWorkerActions: ["send", "queue", "stop"],
     queue: { actions: ["list", "add", "update", "delete", "reorder", "pause", "resume"] },
     connection: { kind: "acp" },
@@ -505,6 +511,15 @@ export function sessionProviderCapabilities(
 export function sessionProviderDeclaration(agent: unknown): SessionProviderDeclaration | undefined {
   if (agent === "antigravity") return PROVIDERS.antigravity;
   return isSessionProviderAgent(agent) ? PROVIDERS[agent] : undefined;
+}
+
+/** Providers with a platform restriction require a known host platform. */
+export function sessionProjectAgentPlatformSupported(
+  agent: unknown,
+  hostPlatform: string | undefined,
+): boolean {
+  const platforms = sessionProviderDeclaration(agent)?.projectAgentPlatforms;
+  return !platforms || (hostPlatform !== undefined && platforms.includes(hostPlatform));
 }
 
 export function sessionDetailCapabilities(agent: unknown): {

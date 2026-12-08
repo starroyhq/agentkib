@@ -1,8 +1,8 @@
 /* Scoped tokens and surface rules for the menu bar popover only (U256).
  * Strictly zero CSS backdrop-filter fake glass (U48 / U99): translucent appearance comes solely
- * from Electron native vibrancy (macOS) or acrylic (Windows 11 when enabled), with solid
- * high-contrast D22 surfaces on Windows solid mode, GPU crash recovery, and reduced-transparency /
- * increased-contrast accessibility modes.
+ * from native macOS 26 NSGlassEffectView, macOS vibrancy, or Windows 11 acrylic (when enabled),
+ * with solid high-contrast D22 surfaces on Windows solid mode, GPU crash recovery, and
+ * reduced-transparency / increased-contrast accessibility modes.
  */
 
 html[data-surface="menubar"],
@@ -11,15 +11,25 @@ html[data-surface="menubar"] #root {
   background: transparent;
 }
 
-html[data-surface="menubar"][data-popover-material="solid"],
-html[data-surface="menubar"][data-popover-material="solid"] body,
-html[data-surface="menubar"][data-popover-material="solid"] #root {
+html[data-surface="menubar"][data-popover-material="solid"]:not([data-popover-glass-window="true"]),
+html[data-surface="menubar"][data-popover-material="solid"]:not([data-popover-glass-window="true"])
+  body,
+html[data-surface="menubar"][data-popover-material="solid"]:not([data-popover-glass-window="true"])
+  #root {
   background: #ffffff;
 }
 
-html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"],
-html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] body,
-html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #root {
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:not(
+    [data-popover-glass-window="true"]
+  ),
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:not(
+    [data-popover-glass-window="true"]
+  )
+  body,
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:not(
+    [data-popover-glass-window="true"]
+  )
+  #root {
   background: #16181d;
 }
 
@@ -114,34 +124,87 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #
   --input: rgba(255, 255, 255, 0.24);
 }
 
-/* Tier 4 solid high-contrast D22 fallback: Windows solid mode, GPU crash recovery, reduced transparency, or increased contrast. */
+/* Tier 1 macOS 26 native Liquid Glass: clear outer tint + elevated floating sub-tiles (U48 / U99). */
+html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
+.menubar-popover[data-material="glass"] {
+  --mb-radius: var(--mb-glass-radius, 24px);
+}
+
+.menubar-popover[data-material="glass"] {
+  --mb-tile-radius: 14px;
+  --mb-shell-bg: rgba(255, 255, 255, 0.26);
+  --mb-shell-border: rgba(255, 255, 255, 0.56);
+  --mb-tile-bg: rgba(255, 255, 255, 0.5);
+  --mb-tile-hover: rgba(255, 255, 255, 0.74);
+  --mb-tile-border: rgba(255, 255, 255, 0.44);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.84), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --mb-pill-bg: rgba(255, 255, 255, 0.56);
+  --mb-pill-hover: rgba(255, 255, 255, 0.78);
+  --mb-pill-border: rgba(255, 255, 255, 0.48);
+  --mb-menu-bg: rgba(255, 255, 255, 0.95);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.menubar-popover[data-material="glass"] header h1,
+.menubar-popover[data-material="glass"] section > h2 {
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.45);
+}
+
+:root[data-theme="dark"] .menubar-popover[data-material="glass"] {
+  --mb-shell-bg: rgba(22, 24, 29, 0.4);
+  --mb-shell-border: rgba(255, 255, 255, 0.18);
+  --mb-tile-bg: rgba(36, 39, 48, 0.52);
+  --mb-tile-hover: rgba(50, 54, 66, 0.74);
+  --mb-tile-border: rgba(255, 255, 255, 0.14);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --mb-pill-bg: rgba(38, 41, 50, 0.6);
+  --mb-pill-hover: rgba(54, 58, 70, 0.8);
+  --mb-pill-border: rgba(255, 255, 255, 0.16);
+  --mb-menu-bg: rgba(30, 33, 40, 0.95);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+:root[data-theme="dark"] .menubar-popover[data-material="glass"] header h1,
+:root[data-theme="dark"] .menubar-popover[data-material="glass"] section > h2 {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+/* Tier 4 solid high-contrast D22 surfaces: Windows solid mode, GPU crash recovery, reduced transparency, or increased contrast. */
 .menubar-popover[data-material="solid"] {
   --mb-shell-bg: #ffffff;
-  --mb-shell-border: #94a3b8;
+  --mb-shell-border: #64748b;
   --mb-tile-bg: #f8fafc;
   --mb-tile-hover: #f1f5f9;
-  --mb-tile-border: #94a3b8;
+  --mb-tile-border: #64748b;
   --mb-tile-shadow: none;
   --mb-pill-bg: #f8fafc;
   --mb-pill-hover: #e2e8f0;
-  --mb-pill-border: #94a3b8;
+  --mb-pill-border: #64748b;
   --mb-menu-bg: #ffffff;
-  --mb-menu-border: #94a3b8;
+  --mb-menu-border: #64748b;
   --mb-menu-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
   --mb-ink: #090b0f;
   --mb-ink-muted: #334155;
   --mb-divider: #cbd5e1;
   --mb-track: #cbd5e1;
   --mb-code-bg: #e2e8f0;
-  --input: #94a3b8;
+  --mb-waiting-bg: #fef3c7;
+  --mb-waiting-fg: #78350f;
+  --mb-waiting-border: #d97706;
+  --mb-success-bg: #dcfce7;
+  --mb-success-fg: #14532d;
+  --mb-danger-bg: #fee2e2;
+  --mb-danger-fg: #7f1d1d;
+  --mb-danger-border: #dc2626;
+  --input: #64748b;
 }
 
 :root[data-theme="dark"] .menubar-popover[data-material="solid"] {
   --mb-shell-bg: #16181d;
-  --mb-shell-border: #475569;
+  --mb-shell-border: #64748b;
   --mb-tile-bg: #1f232b;
   --mb-tile-hover: #292e39;
-  --mb-tile-border: #475569;
+  --mb-tile-border: #64748b;
   --mb-tile-shadow: none;
   --mb-pill-bg: #1f232b;
   --mb-pill-hover: #2d3340;
@@ -154,47 +217,64 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #
   --mb-divider: #334155;
   --mb-track: #334155;
   --mb-code-bg: #272c36;
+  --mb-waiting-bg: #78350f;
+  --mb-waiting-fg: #fde68a;
+  --mb-waiting-border: #fbbf24;
+  --mb-success-bg: #064e3b;
+  --mb-success-fg: #a7f3d0;
+  --mb-danger-bg: #7f1d1d;
+  --mb-danger-fg: #fee2e2;
+  --mb-danger-border: #f87171;
   --input: #64748b;
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  html[data-surface="menubar"],
-  html[data-surface="menubar"] body,
-  html[data-surface="menubar"] #root {
+  html[data-surface="menubar"]:not([data-popover-glass-window="true"]),
+  html[data-surface="menubar"]:not([data-popover-glass-window="true"]) body,
+  html[data-surface="menubar"]:not([data-popover-glass-window="true"]) #root {
     background: #ffffff;
   }
 
-  html[data-surface="menubar"][data-theme="dark"],
-  html[data-surface="menubar"][data-theme="dark"] body,
-  html[data-surface="menubar"][data-theme="dark"] #root {
+  html[data-surface="menubar"][data-theme="dark"]:not([data-popover-glass-window="true"]),
+  html[data-surface="menubar"][data-theme="dark"]:not([data-popover-glass-window="true"]) body,
+  html[data-surface="menubar"][data-theme="dark"]:not([data-popover-glass-window="true"]) #root {
     background: #16181d;
   }
 
   .menubar-popover {
     --mb-shell-bg: #ffffff;
-    --mb-shell-border: #94a3b8;
+    --mb-shell-border: #64748b;
     --mb-tile-bg: #f8fafc;
     --mb-tile-hover: #f1f5f9;
-    --mb-tile-border: #94a3b8;
+    --mb-tile-border: #64748b;
     --mb-tile-shadow: none;
     --mb-pill-bg: #f8fafc;
     --mb-pill-hover: #e2e8f0;
-    --mb-pill-border: #94a3b8;
+    --mb-pill-border: #64748b;
     --mb-menu-bg: #ffffff;
-    --mb-menu-border: #94a3b8;
+    --mb-menu-border: #64748b;
     --mb-ink: #090b0f;
     --mb-ink-muted: #334155;
     --mb-divider: #cbd5e1;
     --mb-track: #cbd5e1;
     --mb-code-bg: #e2e8f0;
+    --mb-waiting-bg: #fef3c7;
+    --mb-waiting-fg: #78350f;
+    --mb-waiting-border: #d97706;
+    --mb-success-bg: #dcfce7;
+    --mb-success-fg: #14532d;
+    --mb-danger-bg: #fee2e2;
+    --mb-danger-fg: #7f1d1d;
+    --mb-danger-border: #dc2626;
+    --input: #64748b;
   }
 
   :root[data-theme="dark"] .menubar-popover {
     --mb-shell-bg: #16181d;
-    --mb-shell-border: #475569;
+    --mb-shell-border: #64748b;
     --mb-tile-bg: #1f232b;
     --mb-tile-hover: #292e39;
-    --mb-tile-border: #475569;
+    --mb-tile-border: #64748b;
     --mb-tile-shadow: none;
     --mb-pill-bg: #1f232b;
     --mb-pill-hover: #2d3340;
@@ -206,6 +286,35 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #
     --mb-divider: #334155;
     --mb-track: #334155;
     --mb-code-bg: #272c36;
+    --mb-waiting-bg: #78350f;
+    --mb-waiting-fg: #fde68a;
+    --mb-waiting-border: #fbbf24;
+    --mb-success-bg: #064e3b;
+    --mb-success-fg: #a7f3d0;
+    --mb-danger-bg: #7f1d1d;
+    --mb-danger-fg: #fee2e2;
+    --mb-danger-border: #f87171;
+    --input: #64748b;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .menubar-popover,
+  .menubar-popover[data-material="solid"] {
+    --mb-shell-border: #475569;
+    --mb-tile-border: #475569;
+    --mb-pill-border: #475569;
+    --mb-menu-border: #475569;
+    --input: #475569;
+  }
+
+  :root[data-theme="dark"] .menubar-popover,
+  :root[data-theme="dark"] .menubar-popover[data-material="solid"] {
+    --mb-shell-border: #94a3b8;
+    --mb-tile-border: #94a3b8;
+    --mb-pill-border: #94a3b8;
+    --mb-menu-border: #94a3b8;
+    --input: #94a3b8;
   }
 }
 

@@ -81,8 +81,14 @@ export function resolveQuitWorkReceipt(
   }
   if (receipt.status !== "not-dispatched") return "unknown";
   const ack = receipt.ack;
-  const reason = quitWorkReason(ack && typeof ack === "object" && "reason" in ack && ack.reason);
+  const reason = quitWorkReason(
+    ack && typeof ack === "object"
+      ? ("reason" in ack && ack.reason) || ("error" in ack && ack.error)
+      : undefined,
+  );
   if (reason)
     note(reason === codes.quitWorkManualRequired ? codes.quitWorkQueueUnconfirmed : reason);
-  return reason === codes.quitWorkManualRequired ? "manual-required" : "skipped";
+  return reason === codes.quitWorkManualRequired || reason === codes.accountUnavailable
+    ? "manual-required"
+    : "skipped";
 }

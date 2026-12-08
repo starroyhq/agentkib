@@ -53,6 +53,7 @@ import { sessionCopy, sessionCopyForSurface } from "./session-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
 import { latestSessionSchedule, showsPausedSessionQueue } from "./session-unavailable-slot";
+import "./inline-send-queue.css";
 
 export const InlineQueueRecoveryContext = createContext<
   ((sessionId: string | undefined) => void) | undefined
@@ -142,6 +143,11 @@ export function SessionSendQueue({
   const readKey = JSON.stringify([reload, automaticTurn, schedule?.revision]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
+  // Dispatch is tracked by the active turn. Keep the full snapshot when verifying a locked writer.
+  const rows =
+    panel?.hideDispatchedInline && !locked
+      ? queue?.data.filter((item) => item.status !== "dispatched")
+      : queue?.data;
   const error = current?.error;
   const fresh = current?.readKey === readKey;
   // The live state changes with every streamed chunk; the queue is read again only when the
@@ -200,7 +206,7 @@ export function SessionSendQueue({
       capabilities?.sessionId === selected &&
       capabilities.features[`queue-${action}`]?.available
     );
-  const hasRows = !!queue?.data.length;
+  const hasRows = !!rows?.length;
   const retryRead = online && !locked && current?.retryable === true;
   const resumeQueue =
     (queuePaused || showsPausedSessionQueue(schedule, live)) &&
@@ -224,7 +230,7 @@ export function SessionSendQueue({
     return () => reportInlineRecovery(undefined);
   }, [inlineRecovery, reportInlineRecovery, selected]);
   if (!panel) return null;
-  const reorderable = reorderableQueueItems(queue?.data, panel);
+  const reorderable = reorderableQueueItems(rows, panel);
   const enabled = (action: QueueControl) =>
     !!(
       access?.experimentalEnabled &&
@@ -269,218 +275,257 @@ export function SessionSendQueue({
     );
   }
   if (!hasRows && !retryRead) return null;
-  const ActionIcon = retryRead ? RotateCw : resumeQueue ? Play : Pause;
+  const showResume = toggleQueue && resumeQueue;
+  const ActionIcon = retryRead ? RotateCw : showResume ? Play : Pause;
   const actionLabel = retryRead
     ? composerLayoutCopy[locale].retry
-    : resumeQueue
+    : showResume
       ? agentCopy.resumeQueueAction
       : agentCopy.pauseQueue;
+  const compactLabel = retryRead ? actionLabel : agentCopy.queueShort;
   const actionEnabled = retryRead ? fresh : enabled(queueAction);
+  const showBay = toggleQueue || retryRead;
   return (
     // Opaque: the conversation scrolls behind the composer area.
     <div
-      className={`grid grid-cols-[minmax(0,1fr)_auto] border bg-card px-3 pt-1 text-sm ${composerLocked ? "rounded-2xl pb-1" : "mx-4 -mb-6 rounded-t-2xl border-b-0 pb-6"}`}
+      role="region"
+      aria-label={copy.queue}
+      data-tone={retryRead ? "retry" : showResume ? "paused" : "running"}
+      className={`inline-send-queue @container overflow-hidden border bg-card text-sm ${composerLocked ? "rounded-2xl" : "mx-4 -mb-6 rounded-t-2xl border-b-0"}`}
     >
-      <ul aria-label={copy.queue} className="col-start-1 row-start-1 min-w-0 empty:hidden">
-        {queue?.data.map((item) => {
-          const pending = queueItemPending(item, panel);
-          const preview = queueItemPreview(item.text);
-          const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
-          const removable = panel.strictItemActions
-            ? (item.actions?.delete?.available ?? pending)
-            : editable ||
-              (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
-          const editableText =
-            editable && !item.hasAttachments && item.actions?.update?.available !== false;
-          const canEdit = editableText && enabled("update");
-          const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
-          const canRemove =
-            (locked ? item.status === "pending" : removable) &&
-            enabled("delete") &&
-            item.actions?.delete?.available !== false;
-          const canSteer =
-            pending &&
-            enabled("steer") &&
-            (panel.strictItemActions
-              ? item.actions?.steer?.available === true
-              : item.actions?.steer?.available !== false);
-          const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
-          const canMoveUp = reorderIndex > 0 && enabled("reorder");
-          return (
-            <li
-              key={item.id}
-              className={`flex min-h-10 min-w-0 items-center gap-1 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
+      <div className={`grid ${showBay ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-1"}`}>
+        {showBay && (
+          <div className="inline-queue-control flex w-14 flex-col border-r @min-[460px]:w-auto">
+            <button
+              type="button"
+              className="flex min-h-10 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] leading-none font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[460px]:flex-row @min-[460px]:gap-1.5 @min-[460px]:px-3 @min-[460px]:text-xs"
+              aria-label={actionLabel}
+              title={actionEnabled ? actionLabel : undefined}
+              disabled={!actionEnabled}
+              onClick={() => {
+                if (retryRead) setReload((value) => value + 1);
+                else void run(queueAction);
+              }}
             >
-              <ListEnd
-                size={16}
+              <ActionIcon
+                size={14}
                 aria-hidden="true"
-                className="mr-1 shrink-0 text-muted-foreground"
+                className={showResume ? "shrink-0 fill-current" : "shrink-0"}
               />
-              {!locked && editing === item.id && editableText ? (
-                <form
-                  className="flex min-w-0 flex-1 items-center gap-2"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    if (canSave) void run("update", { queuedSubmissionId: item.id, text });
-                  }}
+              <span aria-hidden="true" className="@min-[460px]:hidden">
+                {compactLabel}
+              </span>
+              <span aria-hidden="true" className="hidden @min-[460px]:inline">
+                {actionLabel}
+              </span>
+            </button>
+            {!composerLocked && <div aria-hidden="true" className="h-6 shrink-0" />}
+          </div>
+        )}
+        <div className="min-w-0">
+          <ul aria-label={copy.queue} className="inline-queue-items divide-y empty:hidden">
+            {rows?.map((item, index) => {
+              const pending = queueItemPending(item, panel);
+              const preview = queueItemPreview(item.text);
+              const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
+              const removable = panel.strictItemActions
+                ? (item.actions?.delete?.available ?? pending)
+                : editable ||
+                  (item.status === "unknown" &&
+                    (!panel.automatic || item.actions?.delete?.available));
+              const editableText =
+                editable && !item.hasAttachments && item.actions?.update?.available !== false;
+              const canEdit = editableText && enabled("update");
+              const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
+              const canRemove =
+                (locked ? item.status === "pending" : removable) &&
+                enabled("delete") &&
+                item.actions?.delete?.available !== false;
+              const canSteer =
+                pending &&
+                enabled("steer") &&
+                (panel.strictItemActions
+                  ? item.actions?.steer?.available === true
+                  : item.actions?.steer?.available !== false);
+              const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
+              const canMoveUp = reorderIndex > 0 && enabled("reorder");
+              return (
+                <li
+                  key={item.id}
+                  className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
                 >
-                  <Textarea
-                    aria-label={copy.text}
-                    className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
-                    value={text}
-                    autoFocus
-                    onChange={(event) =>
-                      setEdit({ authority, id: item.id, text: event.target.value })
-                    }
-                    onCompositionStart={() => {
-                      composing.current = true;
-                    }}
-                    onCompositionEnd={() => {
-                      composing.current = false;
-                    }}
-                    onBlur={() => {
-                      composing.current = false;
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") {
-                        setEdit(undefined);
-                        return;
-                      }
-                      if (!enterSaves || !isSendEnter(event, composing.current)) return;
-                      event.preventDefault();
-                      if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
-                    }}
-                  />
-                  <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
-                    {copy.queueSave}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setEdit(undefined)}
-                  >
-                    {copy.cancel}
-                  </Button>
-                </form>
-              ) : (
-                <>
-                  {/* DSH edits text only, so a message with images can be withdrawn but not edited. */}
-                  {item.hasAttachments && (
-                    <span className="shrink-0 text-muted-foreground">
-                      <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
-                    </span>
-                  )}
-                  <span className="min-w-0 flex-1 truncate" title={preview}>
-                    {preview || (item.hasAttachments ? "" : item.id)}
-                  </span>
-                  {item.status === "unknown" && (
+                  {showBay ? (
                     <span
-                      role="status"
-                      className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                      aria-hidden="true"
+                      className="inline-queue-number mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums @min-[460px]:mr-0"
                     >
-                      {agentCopy.queueItemUnconfirmed}
+                      {index + 1}
                     </span>
+                  ) : (
+                    <ListEnd
+                      size={16}
+                      aria-hidden="true"
+                      className="mr-1 shrink-0 text-muted-foreground"
+                    />
                   )}
-
-                  {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-8 shrink-0 text-muted-foreground"
-                      aria-label={copy.queueSteerItem}
-                      title={canSteer ? copy.queueSteerItem : undefined}
-                      disabled={!canSteer}
-                      onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
+                  {!locked && editing === item.id && editableText ? (
+                    <form
+                      className="flex min-w-0 flex-1 items-center gap-2 py-1"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (canSave) void run("update", { queuedSubmissionId: item.id, text });
+                      }}
                     >
-                      <CornerDownRight size={16} aria-hidden="true" />
-                    </Button>
-                  )}
-
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueDelete}
-                    title={canRemove ? copy.queueDelete : undefined}
-                    disabled={!canRemove}
-                    onClick={() => canRemove && void run("delete", { queuedSubmissionId: item.id })}
-                  >
-                    <Trash2 size={16} aria-hidden="true" />
-                  </Button>
-
-                  {!locked && (
+                      <Textarea
+                        aria-label={copy.text}
+                        className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
+                        value={text}
+                        autoFocus
+                        onChange={(event) =>
+                          setEdit({ authority, id: item.id, text: event.target.value })
+                        }
+                        onCompositionStart={() => {
+                          composing.current = true;
+                        }}
+                        onCompositionEnd={() => {
+                          composing.current = false;
+                        }}
+                        onBlur={() => {
+                          composing.current = false;
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            setEdit(undefined);
+                            return;
+                          }
+                          if (!enterSaves || !isSendEnter(event, composing.current)) return;
+                          event.preventDefault();
+                          if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
+                        }}
+                      />
+                      <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
+                        {copy.queueSave}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setEdit(undefined)}
+                      >
+                        {copy.cancel}
+                      </Button>
+                    </form>
+                  ) : (
                     <>
+                      {/* DSH edits text only, so a message with images can be withdrawn but not edited. */}
+                      {item.hasAttachments && (
+                        <span className="mr-1 shrink-0 text-muted-foreground @min-[460px]:mr-0">
+                          <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
+                        </span>
+                      )}
+                      <span
+                        className="mr-1 min-w-0 flex-1 truncate @min-[460px]:mr-0"
+                        title={preview}
+                      >
+                        {preview || (item.hasAttachments ? "" : item.id)}
+                      </span>
+                      {item.status === "unknown" && (
+                        <span
+                          role="status"
+                          className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                        >
+                          {agentCopy.queueItemUnconfirmed}
+                        </span>
+                      )}
+
+                      {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                          aria-label={copy.queueSteerItem}
+                          title={canSteer ? copy.queueSteerItem : undefined}
+                          disabled={!canSteer}
+                          onClick={() =>
+                            canSteer && void run("steer", { queuedSubmissionId: item.id })
+                          }
+                        >
+                          <CornerDownRight size={16} aria-hidden="true" />
+                        </Button>
+                      )}
+
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="size-8 shrink-0 text-muted-foreground"
-                        aria-label={copy.queueUp}
-                        title={canMoveUp ? copy.queueUp : undefined}
-                        disabled={!canMoveUp}
+                        className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                        aria-label={copy.queueDelete}
+                        title={canRemove ? copy.queueDelete : undefined}
+                        disabled={!canRemove}
                         onClick={() =>
-                          canMoveUp &&
-                          void run("reorder", {
-                            queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
-                          })
+                          canRemove && void run("delete", { queuedSubmissionId: item.id })
                         }
                       >
-                        <ArrowUp size={16} aria-hidden="true" />
+                        <Trash2 size={16} aria-hidden="true" />
                       </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="size-8 shrink-0 text-muted-foreground"
-                        aria-label={copy.queueEditItem}
-                        title={canEdit ? copy.queueEditItem : undefined}
-                        disabled={!canEdit}
-                        onClick={() =>
-                          canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
-                        }
-                      >
-                        <Pencil size={16} aria-hidden="true" />
-                      </Button>
+
+                      {!locked && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={copy.queueUp}
+                            title={canMoveUp ? copy.queueUp : undefined}
+                            disabled={!canMoveUp}
+                            onClick={() =>
+                              canMoveUp &&
+                              void run("reorder", {
+                                queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
+                              })
+                            }
+                          >
+                            <ArrowUp size={16} aria-hidden="true" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={copy.queueEditItem}
+                            title={canEdit ? copy.queueEditItem : undefined}
+                            disabled={!canEdit}
+                            onClick={() =>
+                              canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
+                            }
+                          >
+                            <Pencil size={16} aria-hidden="true" />
+                          </Button>
+                        </>
+                      )}
                     </>
                   )}
-                </>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-      {error && (
-        <p
-          role="status"
-          className={
-            hasRows
-              ? "sr-only"
-              : "col-start-1 row-start-1 self-center text-xs text-muted-foreground"
-          }
-        >
-          {error}
-        </p>
-      )}
-      {(toggleQueue || retryRead) && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="col-start-2 row-start-1 mt-1 ml-1 size-8 self-start text-muted-foreground"
-          aria-label={actionLabel}
-          title={actionEnabled ? actionLabel : undefined}
-          disabled={!actionEnabled}
-          onClick={() => {
-            if (retryRead) setReload((value) => value + 1);
-            else void run(queueAction);
-          }}
-        >
-          <ActionIcon size={16} aria-hidden="true" />
-        </Button>
-      )}
+                </li>
+              );
+            })}
+          </ul>
+          {error && (
+            <p
+              role="status"
+              className={
+                hasRows
+                  ? "sr-only"
+                  : "flex min-h-10 items-center px-3 py-2.5 text-xs text-muted-foreground"
+              }
+            >
+              {error}
+            </p>
+          )}
+          {!composerLocked && <div aria-hidden="true" className="h-6 shrink-0" />}
+        </div>
+      </div>
     </div>
   );
 }

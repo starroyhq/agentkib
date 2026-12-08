@@ -382,6 +382,91 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
+    it.each(["foreground", "background"] as const)(
+      "publishes %s child tools only in the child activity",
+      async (mode) => {
+        const fixture = createFakeClaude("agentkib-subagent-tools-");
+        const background = mode === "background";
+        const tool = (id: string) => ({
+          type: "tool_use",
+          id,
+          name: "Read",
+          input: { file_path: "synthetic.txt" },
+        });
+        const childFrames = [
+          assistant([tool("child-read")], "spawn-1"),
+          result("child-read", {}, "spawn-1"),
+          {
+            type: "system",
+            subtype: "task_notification",
+            task_id: "task-spawn-1",
+            tool_use_id: "spawn-1",
+            status: "completed",
+          },
+        ];
+        fixture.setPlan({
+          onUser: [
+            assistant([agent("spawn-1", background), tool("parent-read")]),
+            task("spawn-1", { is_backgrounded: background }),
+            result("parent-read"),
+            ...(background ? [] : childFrames),
+          ],
+          ...(background && { afterResult: childFrames }),
+        });
+        const complete = Promise.withResolvers<void>();
+        const parentEvents: Record<string, unknown>[] = [];
+        const runner = new ClaudeManagedRunnerProcess(
+          fixture.workspace,
+          randomUUID(),
+          true,
+          0,
+          fixture.environment,
+          (snapshot) => {
+            if (
+              snapshot.lastOutcome === "succeeded" &&
+              snapshot.subagents?.[0]?.status === "completed"
+            )
+              complete.resolve();
+          },
+          true,
+          (type, payload) => {
+            if (type === "item-upsert") parentEvents.push(structuredClone(payload));
+          },
+        );
+        try {
+          await runner.send(
+            fixture.executable,
+            "Synthetic tool run",
+            randomUUID(),
+            runner.snapshot().revision,
+          );
+          await complete.promise;
+          const parentTools = parentEvents.filter((item) => item.kind === "tool-summary");
+          expect(parentTools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ id: "spawn-1" }),
+              expect.objectContaining({ id: "parent-read", tool_status: "running" }),
+              expect.objectContaining({ id: "parent-read", tool_status: "completed" }),
+            ]),
+          );
+          expect(parentTools.map(({ id }) => id)).not.toContain("child-read");
+          expect(runner.subagentEvents("spawn-1")).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: "child-read",
+                kind: "tool-summary",
+                tool_status: "completed",
+              }),
+            ]),
+          );
+        } finally {
+          await runner.shutdown();
+          rmSync(fixture.root, { recursive: true, force: true });
+        }
+      },
+      15_000,
+    );
+
     it("expires live child evidence when an idle worker is retired", async () => {
       const fixture = createFakeClaude("agentkib-subagent-retire-");
       fixture.setPlan({

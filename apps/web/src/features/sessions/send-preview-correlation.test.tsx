@@ -74,6 +74,37 @@ describe("request-bound user previews", () => {
     ]);
   });
 
+  it("hands off only the acknowledged queued send and clears its progress", () => {
+    const { result } = fixture();
+    act(() => result.current.setPendingSend({ ...a, sessionId: "session", sending: true }));
+    act(() =>
+      result.current.settleReceipt(
+        "device",
+        { sessionId: "session", requestId: a.requestId, kind: "send" },
+        {
+          found: true,
+          requestId: a.requestId,
+          sessionId: "session",
+          operation: "send",
+          status: "accepted",
+          completionObserved: false,
+          ack: {
+            accepted: true,
+            completed: false,
+            status: "queued",
+            queuedSubmission: {
+              id: "queued-a",
+              clientUserMessageId: a.requestId,
+              status: "pending",
+            },
+          },
+        },
+      ),
+    );
+    expect(result.current.pendingSend).toBeUndefined();
+    expect(result.current.projection.pendingMessagePreviews).toEqual([b]);
+  });
+
   it.each(["evicted page", "native removal"] as const)(
     "only uses a verified preview as an anchor after %s",
     (change) => {

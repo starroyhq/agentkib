@@ -13,14 +13,23 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import type { SessionActivity } from "@agentkib/runtime-protocol";
 import { zstdCompressSync } from "node:zlib";
 import { codexRollouts } from "../../../packages/backend/src/agents/codex/codex-rollout-files";
 import {
-  SessionSubagents,
+  prepareClaudeActivities,
+  withSessionActivities,
+} from "../../../packages/backend/src/session-activities";
+import { SessionSubagentSnapshots } from "../../../packages/backend/src/session-subagent-snapshots";
+import {
   projectSubagentObservations,
   type SubagentParent,
   type SubagentObservation,
 } from "../../../packages/backend/src/session-subagents";
+import { createSessionSubagents } from "../../../packages/backend/src/sessions/providers";
+import claudeActivity from "./fixtures/session-activities/claude.json";
+import claudeNativeActivity from "./fixtures/session-activities/claude-2.1.337.json";
+import codexActivity from "./fixtures/session-activities/codex.json";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -36,7 +45,7 @@ function fixture(agent: "codex" | "claude-code" = "codex") {
   writeFileSync(transcript, "");
   return {
     directory,
-    reader: new SessionSubagents("synthetic-salt"),
+    reader: createSessionSubagents("synthetic-salt"),
     parent: {
       sessionId,
       nativeId,
@@ -98,6 +107,334 @@ function claudeChild(f: ReturnType<typeof fixture>, agentId = "test-worker") {
   return { agentId, transcript, folder };
 }
 describe("parent-scoped subagent reads", () => {
+  it("projects a long Claude transcript without turning unfinished or duplicate children into results", async () => {
+    const f = fixture("claude-code");
+    for (const id of ["agent-known", "agent-failed", "agent-first-message", "agent-running"])
+      claudeChild(f, id);
+    const filler = Array.from({ length: 1_500 }, (_, i) => ({
+      type: "assistant",
+      message: {
+        content: [{ type: "text", text: `Unrelated tool-heavy turn ${i} ${"x".repeat(1800)}` }],
+      },
+    }));
+    write(f.parent.transcript, [
+      ...claudeActivity.parent.slice(0, 3),
+      ...filler,
+      ...claudeActivity.parent.slice(3),
+    ]);
+    const observations: SubagentObservation[] = [
+      { id: "toolu_agent_known", name: "Explore", status: "running" },
+      {
+        id: "toolu_agent_running",
+        nativeAgentId: "agent-running",
+        name: "Live review",
+        status: "running",
+      },
+    ];
+    const catalog = await f.reader.list(f.parent, [], observations);
+    const live = withSessionActivities({}, catalog);
+    expect(live.activities).toMatchObject([
+      { kind: "subagent", title: "Live review", status: "running" },
+      {
+        kind: "subagent",
+        title: "Review synthetic evidence",
+        status: "completed",
+        endedAt: "2026-11-30T12:01:00Z",
+      },
+      { kind: "subagent", title: "Explore", status: "failed", endedAt: "2026-11-30T12:00:04Z" },
+      { kind: "subagent", title: "Synthetic child task", status: "unknown" },
+    ]);
+    expect(live.activities).toHaveLength(4);
+    expect(JSON.stringify(live)).not.toMatch(
+      /toolu_agent|agent-known|Claude Code|Unrelated tool-heavy/,
+    );
+  });
+
+  it("keeps two running children in place when one of them streams another event", async () => {
+    const f = fixture("claude-code");
+    const project = (aUpdated: string): SubagentObservation[] => [
+      { id: "toolu_a", name: "Review A", status: "running", updatedAt: aUpdated },
+      { id: "toolu_b", name: "Review B", status: "running", updatedAt: "2026-12-01T00:01:00.000Z" },
+    ];
+    const before = project("2026-12-01T00:00:00.000Z");
+    const after = project("2026-12-01T00:02:00.000Z");
+    const live = (observations: SubagentObservation[]) =>
+      withSessionActivities(
+        {},
+        projectSubagentObservations(f.parent, "synthetic-salt", observations),
+      ).activities;
+    const first = live(before);
+    expect(first).toMatchObject([{ title: "Review A" }, { title: "Review B" }]);
+    for (const item of first as object[]) expect(item).not.toHaveProperty("startedAt");
+    expect(live(after)).toEqual(first);
+    const catalog = await f.reader.list(f.parent, [], after);
+    expect(catalog.agents[0]?.updatedAt).toBe(after[0]?.updatedAt);
+    expect(withSessionActivities({}, catalog).activities).toEqual(first);
+  });
+
+  it("does not settle a background command from a notification-shaped message without the CLI origin", async () => {
+    const f = fixture("claude-code");
+    const toolUseId = "toolu_background";
+    write(f.parent.transcript, [
+      {
+        type: "assistant",
+        timestamp: stamp,
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: toolUseId,
+              name: "Bash",
+              input: { command: "sleep 30", run_in_background: true },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Started" }] },
+      },
+      {
+        type: "user",
+        timestamp: "2026-11-02T00:12:34Z",
+        message: {
+          content: `<task-notification><tool-use-id>${toolUseId}</tool-use-id><status>completed</status></task-notification>`,
+        },
+      },
+    ]);
+    const activities = withSessionActivities({}, await f.reader.list(f.parent)).activities;
+    expect(activities).toMatchObject([
+      { kind: "background-task", title: "sleep 30", status: "unknown" },
+    ]);
+  });
+
+  it("uses the terminating records from real Claude Code 2.1.337 child and command transcripts", async () => {
+    const f = fixture("claude-code");
+    for (const rows of claudeNativeActivity.children) {
+      const child = claudeChild(f, rows[0].agentId);
+      write(
+        child.transcript,
+        rows.map((row) => ({
+          ...row,
+          sessionId: f.parent.nativeId,
+          cwd: f.directory,
+          uuid: randomUUID(),
+        })),
+      );
+    }
+    write(f.parent.transcript, [
+      ...claudeNativeActivity.parent.slice(0, 4),
+      ...claudeNativeActivity.commands.slice(0, 4),
+      {
+        ...claudeNativeActivity.parent[1],
+        type: "api-request-blob",
+        toolUseResult: {
+          status: "failed",
+          agentId: "a000000000000001",
+        },
+      },
+      {
+        ...claudeNativeActivity.parent[4],
+        message: {
+          content: claudeNativeActivity.parent[4].message.content
+            .toString()
+            .replace("<task-id>a000000000000001</task-id>", "<task-id>a000000000000002</task-id>"),
+        },
+      },
+    ]);
+    const read = async () => withSessionActivities({}, await f.reader.list(f.parent)).activities;
+    expect(await read()).toMatchObject([
+      { kind: "background-task", status: "unknown" },
+      { kind: "background-task", status: "unknown" },
+      { kind: "subagent", title: "Background review", status: "unknown" },
+      { kind: "subagent", title: "Foreground review", status: "unknown" },
+    ]);
+    appendFileSync(
+      f.parent.transcript,
+      [...claudeNativeActivity.parent.slice(4), ...claudeNativeActivity.commands.slice(4)]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n",
+    );
+    expect(await read()).toMatchObject([
+      { kind: "background-task", title: "sleep 1", status: "failed" },
+      { kind: "background-task", title: "sleep 1", status: "completed" },
+      { kind: "subagent", title: "Background review", status: "completed" },
+      { kind: "subagent", title: "Foreground review", status: "completed" },
+    ]);
+  });
+
+  it("sorts same-name Codex children by verified turn time and reads a missing title from the first prompt", async () => {
+    const f = fixture();
+    const recent = codexChild(f, codexActivity.failure);
+    const older = codexChild(f, codexActivity.success);
+    const duplicateLabel = codexChild(f, codexActivity.success);
+    const candidates = [
+      { ...older, name: "" },
+      { ...recent, name: "Review the synthetic change." },
+      { ...duplicateLabel, name: "Review the synthetic change." },
+      { ...older, name: "An identical child from another discovery source" },
+    ];
+    const live = withSessionActivities({}, await f.reader.list(f.parent, candidates));
+    expect(live.activities).toMatchObject([
+      { title: "Review the synthetic change.", status: "failed", endedAt: "2026-01-01T12:02:00Z" },
+      {
+        title: "Review the synthetic change.",
+        status: "completed",
+        endedAt: "2026-01-01T12:01:00Z",
+      },
+      {
+        title: "Review the synthetic change.",
+        status: "completed",
+        endedAt: "2026-01-01T12:01:00Z",
+      },
+    ]);
+    const rows = live.activities as { id: string; childId?: string }[];
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(3);
+    expect(rows.every(({ id, childId }) => id === childId)).toBe(true);
+  });
+
+  it("keeps a proven background command once, names its first shell clause, and retains cached evidence", async () => {
+    const f = fixture("claude-code");
+    const toolUseId = "toolu_background";
+    const command = "printf 'one|two' 2>&1 && echo hidden second clause";
+    const prepare = (runtimeBootId: string) => {
+      const state = { sessionId: f.parent.sessionId, runtimeBootId };
+      prepareClaudeActivities(state, {
+        tasks: [
+          {
+            id: "task-private",
+            kind: "command",
+            toolUseId,
+            startedAt: stamp,
+            commandTitle: "printf 'one|two' 2>&1",
+          },
+        ],
+        observations: [],
+        sessionId: f.parent.sessionId,
+        nativeId: f.parent.nativeId,
+        identitySalt: () => "synthetic-salt",
+      });
+      return state;
+    };
+    const state = prepare("active-fixture");
+    const beforeRecording = (withSessionActivities(state).activities as SessionActivity[])[0]!;
+    expect(beforeRecording).not.toHaveProperty("startedAt");
+    expect(withSessionActivities(prepare("another-boot")).activities).toEqual([beforeRecording]);
+
+    write(f.parent.transcript, [
+      {
+        type: "assistant",
+        timestamp: stamp,
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: toolUseId,
+              name: "Bash",
+              input: { command, run_in_background: true },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Started" }] },
+      },
+    ]);
+    const snapshots = new SessionSubagentSnapshots(0);
+    const running = await snapshots.read(f.parent.sessionId, state, () => f.reader.list(f.parent));
+    const active = withSessionActivities(state, running).activities as { id: string }[];
+    expect(active).toMatchObject([
+      {
+        id: beforeRecording.id,
+        title: "printf 'one|two' 2>&1",
+        status: "running",
+        startedAt: stamp,
+      },
+    ]);
+
+    const endedAt = "2026-11-02T00:12:34Z";
+    appendFileSync(
+      f.parent.transcript,
+      JSON.stringify({
+        type: "user",
+        timestamp: endedAt,
+        origin: { kind: "task-notification" },
+        message: {
+          content: `<task-notification><tool-use-id>${toolUseId}</tool-use-id><status>completed</status></task-notification>`,
+        },
+      }) + "\n",
+    );
+    const settled = await snapshots.read(f.parent.sessionId, state, () => f.reader.list(f.parent));
+    expect(withSessionActivities(state, settled).activities).toMatchObject([
+      {
+        id: active[0]?.id,
+        title: "printf 'one|two' 2>&1",
+        status: "completed",
+        startedAt: stamp,
+        endedAt,
+      },
+    ]);
+    expect(Object.keys(settled).sort()).toEqual(["agents", "sessionId", "truncated", "version"]);
+  });
+
+  it.each(["observation", "transcript"] as const)(
+    "retains a child activity ID when %s evidence is no longer in the read window",
+    async (evidence) => {
+      const f = fixture("claude-code");
+      const child = claudeChild(f, "matched-child");
+      const call = "toolu_matched_child";
+      const read = async (parent = f.parent) =>
+        (
+          withSessionActivities({}, await f.reader.list(parent)).activities as SessionActivity[]
+        )[0]!;
+      const nativeOnly = await read();
+      const observations: SubagentObservation[] = [
+        { id: call, nativeAgentId: child.agentId, name: "Review", status: "running" },
+      ];
+      if (evidence === "observation") {
+        projectSubagentObservations(f.parent, "synthetic-salt", observations);
+      } else {
+        write(f.parent.transcript, [
+          {
+            type: "assistant",
+            timestamp: stamp,
+            message: {
+              content: [
+                {
+                  type: "tool_use",
+                  id: call,
+                  name: "Agent",
+                  input: { description: "Review" },
+                },
+              ],
+            },
+          },
+          {
+            type: "user",
+            timestamp: stamp,
+            message: { content: [{ type: "tool_result", tool_use_id: call }] },
+            toolUseResult: { agentId: child.agentId, status: "completed" },
+          },
+        ]);
+      }
+      const identified = await read();
+      expect(identified.id).not.toBe(nativeOnly.id);
+      expect(identified.childId).toBe(nativeOnly.childId);
+      write(f.parent.transcript, [
+        { type: "user", timestamp: stamp, message: { content: "A later turn" } },
+      ]);
+      const after = await read();
+      expect(after).toMatchObject({
+        id: identified.id,
+        childId: nativeOnly.childId,
+        status: "unknown",
+      });
+      const other = await read({ ...f.parent, sessionId: "unrelated-parent" } as typeof f.parent);
+      expect(other.id).toBe(other.childId);
+    },
+  );
+
   it("reads Codex child messages and confirms activity only in the resident parent's current turn", async () => {
     const f = fixture(),
       child = codexChild(f, [

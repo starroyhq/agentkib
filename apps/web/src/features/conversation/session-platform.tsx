@@ -195,6 +195,7 @@ export const webSessionPlatform: SessionPlatform = {
   navigation: { preferences: { placement: "workspace" } },
   historySearch: { entry: "workspace", filter: "native-select", agentName, isSessionVisible },
   preview: {
+    bundledArtifactHost: import.meta.env.MODE === "production",
     canOpen: (access) =>
       access?.device?.accessMode === "full" &&
       access.device.advancedControl === true &&

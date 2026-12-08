@@ -3,6 +3,11 @@ export type MessageImageLoader = ((
   signal: AbortSignal,
 ) => Promise<{ mimeType: string; base64: string }>) & {
   cacheScope?: string;
+  inlineArtifactScope?: {
+    key: string;
+    isCurrent: () => boolean;
+    invalidate: () => void;
+  };
   awaitingAccess?: boolean;
   retryAccess?: () => void;
 };

@@ -130,3 +130,8 @@ export const composerModelCopy = {
     effortLabel: "推論の強度",
   },
 } satisfies Record<ComposerModelLocale, Record<string, string | Record<string, string>>>;
+
+export function composerEffortText(locale: ComposerModelLocale, value: string) {
+  const efforts = composerModelCopy[locale].efforts;
+  return Object.hasOwn(efforts, value) ? efforts[value as keyof typeof efforts] : value;
+}

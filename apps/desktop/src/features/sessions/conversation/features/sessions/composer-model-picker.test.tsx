@@ -113,6 +113,62 @@ async function openModels() {
 }
 
 describe("composer model picker", () => {
+  it.each([
+    ["zh-CN", "极高"],
+    ["zh-Hant", "極高"],
+    ["en-US", "Extra high"],
+    ["ja-JP", "超高"],
+  ] as const)(
+    "shows the explicit effort in the %s model button and in its options",
+    async (locale, label) => {
+      props.locale = locale;
+      props.selection = { modelId: "sol", effort: "xhigh" };
+      props.settings!.options.models[0].efforts.push("xhigh");
+      render(<ComposerModelPicker {...props} />);
+      const trigger = screen.getByRole("button", {
+        name: `${composerModelCopy[locale].chooseEffort}: GPT Sol · ${label}`,
+      });
+      expect(within(trigger).getByText(label)).toBeVisible();
+      expect(composerTerm(locale, "xhigh")).toBe(label);
+      const dialog = await openPicker();
+      expect(
+        within(dialog).getByRole("slider", { name: composerModelCopy[locale].chooseEffort }),
+      ).toHaveAttribute("aria-valuetext", label);
+    },
+  );
+
+  it("keeps just the model for a terminal follower with retained managed effort", () => {
+    render(
+      <ComposerModelPicker
+        {...props}
+        terminalModel
+        reportedSettings={{ modelId: "sol", effort: "high" }}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Model: GPT Sol" });
+    expect(trigger).toHaveTextContent(/^GPT Sol$/);
+  });
+
+  it("does not pair the old model's effort with a different saved next-turn model", () => {
+    props = {
+      ...props,
+      effortDefault: true,
+      reportedSettings: { modelId: "sol", effort: "low" },
+      settings: {
+        ...props.settings!,
+        applicationStatus: "pending",
+        executionMode: "claude-managed",
+        selected: { modelId: "terra" },
+      },
+    };
+    render(<ComposerModelPicker {...props} />);
+    const trigger = screen.getByRole("button", {
+      name: "Select reasoning effort: GPT Terra · High",
+    });
+    expect(within(trigger).getByText("High")).toBeVisible();
+    expect(within(trigger).queryByText("Low")).toBeNull();
+  });
+
   it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     "uses the verified model list and localized controls in %s",
     async (locale) => {
@@ -922,6 +978,11 @@ describe("composer model picker", () => {
   it("shows the model's default effort where an agent reports none for it", async () => {
     props = { ...props, effortDefault: true, selection: { modelId: "sol" } };
     render(<ComposerModelPicker {...props} />);
+    const trigger = screen.getByRole("button", {
+      name: "Select reasoning effort: GPT Sol · Medium",
+    });
+    expect(within(trigger).getByText("Medium")).toBeVisible();
+    expect(within(trigger).queryByText(copy.defaultEffort)).toBeNull();
     const popup = await openPicker();
     expect(within(popup).getByText(copy.defaultEffort)).toBeInTheDocument();
     expect(within(popup).getByRole("slider", { name: copy.chooseEffort })).toHaveAttribute(
@@ -1014,7 +1075,7 @@ describe("composer model picker", () => {
     });
     vi.useFakeTimers();
     fireEvent.click(within(popup).getByRole("button", { name: copy.fast }));
-    expect(trigger).toHaveTextContent(/^GPT Sol$/);
+    expect(trigger).toHaveTextContent(/^GPT Sol Low$/);
     expect(trigger).toHaveAttribute("aria-busy", "true");
     await act(async () => vi.advanceTimersByTimeAsync(299));
     expect(trigger.querySelector(".lucide-chevron-down")).toBeInTheDocument();

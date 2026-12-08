@@ -84,6 +84,32 @@ describe("unchanged stream history", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  it("cannot replace a fresh cache entry with a read that timed out", async () => {
+    const cache = new SessionSnapshotHistory();
+    const abort = new AbortController();
+    let release!: (value: ReturnType<typeof history>) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const loadOld = () =>
+      new Promise<ReturnType<typeof history>>((resolve) => {
+        release = resolve;
+        entered();
+      });
+    const version = async () => "same";
+    const old = cache.read("session", version, loadOld, abort.signal);
+    const rejected = expect(old).rejects.toThrow("read deadline");
+    await started;
+    abort.abort(new Error("read deadline"));
+    const loadFresh = vi.fn(async () => history("fresh"));
+    await cache.read("session", version, loadFresh);
+    release(history("old"));
+    await rejected;
+    expect(await cache.read("session", version, loadFresh)).toEqual(history("fresh"));
+    expect(loadFresh).toHaveBeenCalledOnce();
+  });
+
   it("keeps sessions and returned mutations isolated", async () => {
     const cache = new SessionSnapshotHistory();
     const version = async () => "same";

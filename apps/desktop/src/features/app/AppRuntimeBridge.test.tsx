@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { changeLocale, initializeI18n } from "@/core/i18n";
+import { saveRendererAccentTheme } from "@/core/theme";
 import { api } from "@/core/api";
 import { deferred } from "@/test/deferred";
 import {
@@ -546,6 +547,100 @@ describe("AppRuntimeBridge", () => {
     await waitFor(() => expect(document.documentElement.dataset.accentTheme).toBe("ocean-breeze"));
     expect(setAccentThemePreference).not.toHaveBeenCalled();
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("ocean-breeze");
+  });
+
+  it("persists Graphite Neutral (minimal-neutral) on fresh Desktop installs without overwriting existing users", async () => {
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: null,
+    });
+    setAccentThemePreference.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "minimal-neutral",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(setAccentThemePreference).toHaveBeenCalledWith("minimal-neutral"));
+    expect(document.documentElement.dataset.accentTheme).toBe("minimal-neutral");
+  });
+
+  it("preserves an existing user's saved vtron preference instead of force-switching to minimal-neutral", async () => {
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "dark",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "vtron",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(document.documentElement.dataset.accentTheme).toBe("vtron"));
+    expect(setAccentThemePreference).not.toHaveBeenCalled();
+  });
+
+  it("migrates a legacy Desktop violet cache without local Iris marker to sakura when Runtime has no saved accent", async () => {
+    window.localStorage.setItem("agentkib.accent-theme", "violet");
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: null,
+    });
+    setAccentThemePreference.mockResolvedValue({
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "sakura",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(setAccentThemePreference).toHaveBeenCalledWith("sakura"));
+    expect(document.documentElement.dataset.accentTheme).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("sakura");
+  });
+
+  it("preserves an explicit local Iris (violet) selection across restart when Runtime has no override", async () => {
+    saveRendererAccentTheme("violet", "minimal-neutral");
+    runtimeInfo.mockResolvedValue({
+      effective_theme: "dark",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "minimal-neutral",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(document.documentElement.dataset.accentTheme).toBe("violet"));
+    expect(setAccentThemePreference).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("violet");
   });
 
   it("restores sidebar width and rejects a focus response older than the completed save", async () => {

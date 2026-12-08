@@ -100,6 +100,9 @@ export function currentTask(): TaskContext | undefined {
 export function runWithTask<T>(task: TaskContext, operation: () => T): T {
   return tasks.run(task, operation);
 }
+export function runOutsideTask<T>(operation: () => T): T {
+  return tasks.exit(operation);
+}
 export async function commitTask<T>(
   operation: () => Promise<T> | T,
   scope?: TaskWorkspace,

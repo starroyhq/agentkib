@@ -84,6 +84,11 @@ function fixture() {
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
   let onIdle: (() => void) | undefined;
   const runner = {
+    client: {
+      get transportOpen() {
+        return state.connected;
+      },
+    },
     get connected() {
       return state.connected;
     },
@@ -209,7 +214,7 @@ describe("Antigravity sessions run by AgentKib", () => {
     await expect(send(first.runtimeBootId, first.revision, requestId)).resolves.toEqual(response);
     expect(f.connect).toHaveBeenCalledOnce();
     const next = await f.live();
-    expect(next.revision).toBe(1);
+    expect(next.revision).toBe(first.revision + 1);
     await expect(send(next.runtimeBootId, next.revision, randomUUID())).resolves.toMatchObject({
       accepted: true,
     });

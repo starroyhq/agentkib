@@ -300,7 +300,7 @@ describe("Web NewSessionComposer", () => {
     const fastPicker = screen.getByRole("button", {
       name: settingLabel(`gpt-6.1-sol · Medium · ${modelCopy.fast}`),
     });
-    expect(fastPicker).toHaveTextContent(/^gpt-6.1-sol$/);
+    expect(fastPicker).toHaveTextContent(/^gpt-6\.1-sol Medium$/);
     await user.keyboard("{Escape}");
 
     await write("Review the routes");

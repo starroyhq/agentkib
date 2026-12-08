@@ -461,12 +461,14 @@ describe("DeepSeek Harness model settings in the composer", () => {
     render(<SessionComposerControls session={state} {...props} />);
     // A model-only session has a single entry point.
     expect(
-      await screen.findByRole("button", { name: `${picker.chooseEffort}: DeepSeek Chat` }),
+      await screen.findByRole("button", { name: `${picker.chooseEffort}: DeepSeek Chat · High` }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: new RegExp(`^${copy.executionPolicy}:`) }),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: `${picker.chooseEffort}: DeepSeek Chat` }));
+    fireEvent.click(
+      screen.getByRole("button", { name: `${picker.chooseEffort}: DeepSeek Chat · High` }),
+    );
     const popup = await screen.findByRole("dialog");
     expect(within(popup).getByText(picker.defaultEffort)).toBeInTheDocument();
     // DSH has no service tiers, so no Fast mode to offer.

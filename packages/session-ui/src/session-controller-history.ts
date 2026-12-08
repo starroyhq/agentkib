@@ -29,6 +29,7 @@ import {
   removePersistedOverlays,
   removeSupersededHistoryRows,
   retainHistoryForSource,
+  type ConversationEvent,
   type NativeCoverage,
   type HistoryReadAttempt,
 } from "@agentkib/conversation-state";
@@ -72,6 +73,25 @@ export function isOlderSourcePage(
     !!pagination.blockSourceScope &&
     incoming.block_source_scope !== pagination.blockSourceScope
   );
+}
+
+/** Keep ordering and the contents of updates received during a latest-page read. */
+export function mergeRefreshedHistoryEvents(
+  merged: ConversationEvent[],
+  previous: ConversationEvent[],
+  raw: ConversationEvent[],
+  sameDelivery: boolean,
+  preserveOutsideCoverage?: boolean,
+) {
+  const overlays = removePersistedOverlays(
+    sameDelivery ? previous.filter((item) => item.ephemeral) : previous,
+    raw,
+    preserveOutsideCoverage,
+  );
+  const ordered = sameDelivery
+    ? merged
+    : mergeOrderedPersistedHistory(overlays, merged, "older", preserveOutsideCoverage);
+  return mergeConversationItems(ordered, overlays);
 }
 
 export function recordRefreshedHistory(

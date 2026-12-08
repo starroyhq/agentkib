@@ -77,7 +77,7 @@ export function sessionConnectionPanels(
 const managementPermission = {
   "en-US": "This device does not have session management permission.",
   "zh-CN": "此设备没有会话管理权限。",
-  "zh-Hant": "此裝置沒有會話管理權限。",
+  "zh-Hant": "此裝置沒有對話管理權限。",
   "ja-JP": "この端末にはセッションを管理する権限がありません。",
 } satisfies Record<InteractionLocale, string>;
 

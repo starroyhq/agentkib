@@ -144,7 +144,7 @@ const copy = {
     tooLarge: "回答总量超过请求上限，请减少选项或缩短回答。",
   },
   "zh-Hant": {
-    waitingApproval: "等待審批",
+    waitingApproval: "等待核准",
     waitingAnswer: "有問題待回答",
     answeredQuestion: "問題已回答",
     question: "問題",
@@ -210,7 +210,7 @@ const copy = {
     uncertain: "核對中",
     handled: "已處理",
     answeredElsewhere: "已在 {agent} 中處理",
-    noApprovePermission: "這次存取沒有審批權限，請在電腦上處理",
+    noApprovePermission: "這次存取沒有核准權限，請在電腦上處理",
     noSendPermission: "這次存取沒有回答權限，請在電腦上處理",
     unsupported: "AgentKib 尚無法處理這類請求，請在 {agent} 中處理",
     terminalOccupied: "終端機佔用中",
@@ -391,7 +391,7 @@ const webCopyOverrides: Record<
     unsupported: "AgentKib 暂不支持处理此类请求",
   },
   "zh-Hant": {
-    noApprovePermission: "目前存取未開啟審批權限",
+    noApprovePermission: "目前存取未開啟核准權限",
     noSendPermission: "目前存取未開啟回答權限",
     unsupported: "AgentKib 暫不支援處理此類請求",
   },

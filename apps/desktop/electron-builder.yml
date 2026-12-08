@@ -22,6 +22,7 @@ compression: normal
 asarUnpack:
   - dist-electron/native/koffi/**
   - dist-electron/native/desktop-notifications.dylib
+  - dist-electron/native/menubar-glass.dylib
 extraResources:
   - from: build/claude-bridge
     to: claude-bridge

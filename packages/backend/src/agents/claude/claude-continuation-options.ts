@@ -3,6 +3,7 @@ import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
+import type { ClaudeLoginCoordinator } from "./claude-login-hold";
 
 export type ClaudeContinuationOptions = {
   idleTimeoutMs?: number;
@@ -35,7 +36,28 @@ export type ClaudeContinuationOptions = {
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
   isProjectAgentMember?: (sessionId: string) => boolean;
+  login?: ClaudeLoginCoordinator;
 };
+
+export function claudeContinuationTiming(
+  continuation: ClaudeContinuationOptions,
+  environment: NodeJS.ProcessEnv,
+) {
+  const idleTimeoutMs =
+    continuation.idleTimeoutMs ??
+    (environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS === undefined
+      ? 600_000
+      : Number(environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS));
+  const interval = continuation.maintenanceIntervalMs ?? 3000;
+  if (
+    !Number.isSafeInteger(idleTimeoutMs) ||
+    idleTimeoutMs < 1 ||
+    !Number.isSafeInteger(interval) ||
+    interval < 1
+  )
+    throw new Error("invalid-Claude-continuation-timeout");
+  return { idleTimeoutMs, interval };
+}
 
 export type TerminalHandoverBridge = Pick<
   ClaudeBridge,

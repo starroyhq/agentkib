@@ -65,6 +65,8 @@ Applying a ChangeSet is optional. A tester may reject it or close the getting-st
 - [ ] Confirm Gatekeeper opens the matching app normally on its native architecture. Releases from v0.3.2 onward must be Developer ID signed and Apple notarized.
 - [ ] Confirm the installed app reports the expected version in Settings → General.
 - [ ] On the Apple Silicon smoke-test Mac, limit x64 verification to the package's x86_64 architecture, Developer ID signature, stapled notarization ticket, and Gatekeeper assessment. Keep local installation and startup checks on arm64.
+- [ ] After upgrading Electron, verify on macOS 26+ that the menu bar popover's native `NSGlassEffectView` still attaches at the bottom layer of `contentView` (below Chromium's web view) with continuous rounded corners and refreshed window shadow across height changes. For terminal troubleshooting, launching the app binary with `AGENTKIB_DISABLE_MENUBAR_GLASS=1` disables native glass and uses vibrancy (apps launched from Finder or Dock do not inherit shell environment variables).
+- [ ] After changing `apps/desktop/scripts/menubar-glass.m`, manually stage the native dylib (`node apps/desktop/scripts/stage-menubar-glass.mjs`) and verify native `NSGlassEffectView` attachment and fallback behavior on macOS.
 
 #### Windows
 

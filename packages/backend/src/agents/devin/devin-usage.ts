@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { plainTerminalText } from "../../conversation-tools";
 import { readManagedUsageLimit } from "../../managed-ledger";
+import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
+import type { DevinUsageProbeFailure } from "../../local-runtime-trace";
 import {
   parseUsageLimit,
   usageLimitView,
@@ -31,8 +33,6 @@ const OUTPUT_LIMIT = 256 * 1024;
 const READY = "\u001b]7501;state=idle";
 // Devin asks before it runs in a folder it does not trust; AgentKib never answers it.
 const TRUST_PROMPT = /trust the authors of this directory/i;
-// What `/usage` says instead of its panel: no login, no data, or no answer from the service.
-const USAGE_FAILED = /Not logged in\.|No quota data available\.|Timed out fetching account usage\./;
 // Typed text arrives as one burst; Enter apart from it is a key press, not part of a paste.
 const KEY_GAP_MS = 400;
 // Windows printed together reach the terminal together; this waits for a straggling line.
@@ -40,6 +40,13 @@ const SETTLE_MS = 300;
 const EXIT_GRACE_MS = 2_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+// What `/usage` says instead of its panel: no login, no data, or no answer from the service.
+function usageFailure(text: string): DevinUsageProbeFailure | undefined {
+  if (text.includes("Not logged in.")) return "not-logged-in";
+  if (text.includes("No quota data available.")) return "no-quota-data";
+  if (text.includes("Timed out fetching account usage.")) return "quota-fetch-timeout";
+}
 
 export function restoreDevinUsageLimit(dataDir: string, sessionId: string, bootId: string) {
   try {
@@ -55,18 +62,21 @@ export function restoreDevinUsageLimit(dataDir: string, sessionId: string, bootI
 }
 
 /** An unattended check reads the recorded quota without allocating an ACP runner. */
-export function observeDevinWorkerUsage(dataDir: string, sessionId: string, startedAt: number) {
+export function observeDevinWorkerUsage(
+  dataDir: string,
+  sessionId: string,
+  startedAt: number,
+  usageLimitPending: boolean,
+) {
   const now = Date.now();
   const kept = readManagedUsageLimit(dataDir, sessionId);
   if (!kept || now - kept.savedAt >= 7 * DAY_MS)
-    return { status: "idle", usageLimit: null, usageLimitPending: false };
+    return { status: "idle", usageLimit: null, usageLimitPending };
   const limit = parseUsageLimit(kept.limit, "devin");
   return {
     status: "idle",
     usageLimit: limit && usageLimitView(limit, kept.savedAt >= startedAt ? limit.bootId : ""),
-    // /usage can spend one check interval looking up the reset after a fresh hit.
-    usageLimitPending:
-      !!limit && limit.manual === "reset-unknown" && now - kept.savedAt < DEVIN_USAGE_TIMEOUT_MS,
+    usageLimitPending,
   };
 }
 
@@ -77,6 +87,25 @@ export interface DevinUsageWindow {
   usedPercent: number;
   /** ms since the epoch. */
   resetsAt: number;
+}
+
+/** Sessions hitting the account limit together share one `/usage` probe. */
+export class DevinUsageReads {
+  #recent?: { at: number; read: Promise<DevinUsageWindow[] | null>; known: boolean };
+
+  read(open: () => Promise<DevinUsageWindow[] | null>): Promise<DevinUsageWindow[] | null> {
+    const recent = this.#recent;
+    if (recent?.known && Date.now() - recent.at < 60_000) return recent.read;
+    const read = Promise.resolve()
+      .then(open)
+      .catch(() => null);
+    const entry = { at: Date.now(), read, known: true };
+    void read.then((windows) => {
+      entry.known = !!windows?.length;
+    });
+    this.#recent = entry;
+    return read;
+  }
 }
 
 // Devin formats the time as `%b %-d, %-I:%M %p` and adds its UTC offset in parentheses.
@@ -219,16 +248,27 @@ export function readDevinUsage(
   executable: string,
   cwd: string,
   environment: NodeJS.ProcessEnv,
-  { timeoutMs = DEVIN_USAGE_TIMEOUT_MS, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
+  {
+    timeoutMs = DEVIN_USAGE_TIMEOUT_MS,
+    signal,
+    cliVersion,
+  }: { timeoutMs?: number; signal?: AbortSignal; cliVersion?: string } = {},
 ): Promise<DevinUsageWindow[] | null> {
-  if (signal?.aborted) return Promise.resolve(null);
+  const unavailable = (stage: DevinUsageProbeFailure) => {
+    recordLocalRuntimeTrace({ kind: "devin-usage-probe", stage, cliVersion });
+    return null;
+  };
+  if (signal?.aborted) return Promise.resolve(unavailable("cancelled"));
   let child: ChildProcess | null;
   try {
     child = pseudoTerminal(executable, cwd, environment);
   } catch {
-    return Promise.resolve(null);
+    return Promise.resolve(unavailable("spawn-failed"));
   }
-  if (!child) return Promise.resolve(null);
+  if (!child) {
+    const supported = process.platform === "darwin" || process.platform === "linux";
+    return Promise.resolve(unavailable(supported ? "pty-unavailable" : "platform-unsupported"));
+  }
   const terminal = child;
   return new Promise((resolve) => {
     // What Devin shows before `/usage` is typed (only its start is read), and what follows Enter.
@@ -252,16 +292,28 @@ export function readDevinUsage(
       }
     };
     const panel = (): DevinUsageWindow[] | null => {
-      if (answer === null || USAGE_FAILED.test(screenText(answer))) return null;
+      if (answer === null || usageFailure(screenText(answer))) return null;
       const windows = devinUsageWindows(answer);
       return windows.length ? windows : null;
     };
-    const finish = (windows: DevinUsageWindow[] | null, now = false) => {
+    const finish = (
+      windows: DevinUsageWindow[] | null,
+      now = false,
+      stage?: DevinUsageProbeFailure,
+    ) => {
       if (finished) return;
       finished = true;
       for (const timer of timers.splice(0)) clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      resolve(windows);
+      if (windows) resolve(windows);
+      else {
+        const defaultStage = answer === null ? "terminal-not-ready" : "panel-unrecognized";
+        const reportedLoginFailure =
+          !typed &&
+          (stage === undefined || stage === "terminal-exited") &&
+          usageFailure(screenText(screen)) === "not-logged-in";
+        resolve(unavailable(reportedLoginFailure ? "not-logged-in" : (stage ?? defaultStage)));
+      }
       try {
         terminal.stdin?.end();
       } catch {
@@ -270,18 +322,21 @@ export function readDevinUsage(
       if (now) kill("SIGKILL");
       else later(EXIT_GRACE_MS, () => kill("SIGKILL"));
     };
-    const abort = () => finish(null, true);
+    const abort = () => finish(null, true, "cancelled");
     signal?.addEventListener("abort", abort, { once: true });
     terminal.stdin?.on("error", () => undefined);
-    terminal.once("error", () => finish(null, true));
+    terminal.once("error", () => finish(null, true, "spawn-failed"));
     // A child can exit before the last panel bytes on stdout reach the reader.
-    terminal.once("close", () => finish(panel()));
+    terminal.once("close", () =>
+      finish(panel(), false, answer === null ? "terminal-exited" : undefined),
+    );
     terminal.stdout?.on("data", (chunk: Buffer) => {
       if (finished) return;
       const text = chunk.toString("utf8");
       if (!typed) {
         screen = (screen + text).slice(-OUTPUT_LIMIT);
-        if (TRUST_PROMPT.test(screenText(screen))) return finish(null, true);
+        if (TRUST_PROMPT.test(screenText(screen)))
+          return finish(null, true, "workspace-trust-required");
         if (!screen.includes(READY)) return;
         typed = true;
         terminal.stdin?.write("/usage");
@@ -294,13 +349,14 @@ export function readDevinUsage(
       }
       if (answer === null) return;
       answer += text;
-      if (answer.length > OUTPUT_LIMIT || USAGE_FAILED.test(screenText(answer)))
-        return finish(panel());
+      const failure = usageFailure(screenText(answer));
+      if (answer.length > OUTPUT_LIMIT || failure)
+        return finish(panel(), false, failure ?? "output-limit");
       if (settling || !panel()) return;
       settling = true;
       later(SETTLE_MS, () => finish(panel()));
     });
     // The panel may have come just now; otherwise there is nothing to read.
-    later(timeoutMs, () => finish(panel(), true));
+    later(timeoutMs, () => finish(panel(), true, answer === "" ? "response-timeout" : undefined));
   });
 }

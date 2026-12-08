@@ -19,6 +19,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import type {
+  ClaudeLoginCoordinator,
+  ClaudeLoginHold,
+} from "../../../packages/backend/src/agents/claude/claude-login-hold";
+import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
@@ -68,6 +73,8 @@ function fixture(
     changeHistoryDuringResume?: boolean;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
+    login?: ClaudeLoginCoordinator;
+    userSent?: (sessionId: string) => void;
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-auto-")));
@@ -146,6 +153,14 @@ if (process.env.AUTO_EXTERNAL === "1") {
           session_id: frame.session_id });
         send({ type: "assistant", uuid: require("node:crypto").randomUUID(), parent_tool_use_id: null,
           message: { model: "synthetic-model", content: [{ type: "text", text: "Quit fixture steer started" }] } });
+        return;
+      }
+      if (frame.message.content === "fixture: revoked before execution") {
+        send({ type: "assistant", parent_tool_use_id: null, error: "authentication_failed",
+          is_api_error_message: true, uuid: require("node:crypto").randomUUID(),
+          message: { model: "<synthetic>", content: [{ type: "text", text: "Signed out" }] } });
+        send({ type: "result", subtype: "success", is_error: true, terminal_reason: "api_error",
+          api_error_status: 401, num_turns: 1, result: "Signed out", user_message_uuid: frame.uuid });
         return;
       }
       if (process.env.AUTO_QUIT_TRANSCRIPT && frame.message.content === "hold result") {
@@ -230,11 +245,20 @@ child.on("exit", (code) => process.exit(code ?? 1));
       stateListeners.add(listener);
     });
   let commandsClosed = false;
+  const loggedIn = vi.fn(() => true);
   const makeCommands = (closed: () => boolean) =>
     ({
       close: vi.fn(),
       run: vi.fn(async (command: string, args: string[]) => {
         if (closed()) throw new Error("Backend command supervisor is closed");
+        if (args.join(" ") === "auth status --json") {
+          const signedIn = loggedIn();
+          return {
+            success: signedIn,
+            exitCode: signedIn ? 0 : 1,
+            bytes: Buffer.from(JSON.stringify({ loggedIn: signedIn })),
+          };
+        }
         return {
           success: true,
           bytes:
@@ -252,7 +276,10 @@ child.on("exit", (code) => process.exit(code ?? 1));
     new ClaudeManagedReadOwner(
       {
         workspacePath: () => workspace,
-        sessions: { id: (_agent: string, id: string) => id },
+        sessions: {
+          id: (_agent: string, id: string) => id,
+          identitySalt: () => "synthetic-login-salt",
+        },
       } as unknown as BackendStore,
       {
         verifiedClaudeControlTarget: (id: string) => path.join(config, `${id}.jsonl`),
@@ -430,6 +457,7 @@ child.on("exit", (code) => process.exit(code ?? 1));
     frames,
     startExternal,
     resultGate,
+    loggedIn,
     events,
     nextState,
   };
@@ -442,6 +470,685 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+describe.skipIf(!["darwin", "linux"].includes(process.platform))(
+  "managed Claude login holds",
+  () => {
+    it("places the native opening rejected by authentication back on the queue", async () => {
+      const observed = Promise.withResolvers<string>();
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            if (event.state !== "authentication-failed") return;
+            scope = event.scope;
+            hold = {
+              generation: "revoked",
+              state: "held",
+              sessions: [{ sessionId: event.sessionId, workspaceId: event.workspaceId }],
+            };
+            observed.resolve(event.phase);
+          },
+        },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "fixture: revoked before execution" });
+      await f.control(id, "queue-add", { text: "next" });
+      const list = (await f.owner.request({ operation: "schedule-list", sessionId: id })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      const { next, revision } = list.sessions[0]!;
+      const permit = (await f.owner.request({
+        operation: "schedule-prepare",
+        sessionId: id,
+        ...next,
+        expectedRevision: revision,
+        runtimeBootId: f.owner.bootId,
+      })) as Record<string, unknown>;
+      await f.owner.request({ ...permit, operation: "schedule-dispatch" });
+      expect(await observed.promise).toBe("before-execution");
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const state = store.peek(id)!;
+      expect(state).toMatchObject({
+        paused: true,
+        work: [
+          { id: next.itemId, status: "pending", input: "fixture: revoked before execution" },
+          { status: "pending", input: "next" },
+        ],
+      });
+      expect(state.work[0]!.requestId).not.toBe(next.requestId);
+    });
+
+    it.each([false, true])(
+      "still sends from a saved login pause without a coordinator (allowQueue: %s)",
+      async (allowQueue) => {
+        const f = fixture();
+        const { id } = f.create();
+        const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        store.pause(id, "claude-auth-failed");
+        expect(store.peek(id)).toMatchObject({ paused: true, reason: "claude-auth-failed" });
+        f.loggedIn.mockReturnValue(true);
+
+        const result = await f.control(id, "send", {
+          text: "send after login",
+          ...(allowQueue && { allowQueue: true }),
+        });
+        expect(result).toMatchObject({ accepted: true });
+        expect(result).not.toHaveProperty("status", "queued");
+        expect(store.peek(id)?.work).toEqual([]);
+        await expect
+          .poll(() => f.frames().filter((frame) => frame.type === "user"))
+          .toMatchObject([{ message: { content: "send after login" } }]);
+      },
+    );
+
+    const holdCases = [
+      "scope hold",
+      "manual and scope hold",
+      "unknown queue item and scope hold",
+      "stored login pause",
+    ] as const;
+    it.each(holdCases)("queues a person's send during %s", async (scenario) => {
+      let scope: string | undefined;
+      let hold: ClaudeLoginHold | null = null;
+      const userSent = vi.fn();
+      const f = fixture({
+        userSent,
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            if (event.state !== "signed-out") return;
+            scope = event.scope;
+            hold = {
+              generation: "hold-1",
+              state: "held",
+              sessions: [{ sessionId: event.sessionId, workspaceId: event.workspaceId }],
+            };
+          },
+        },
+      });
+      const first = f.create().id;
+      const second = f.create().id;
+      if (scenario === "manual and scope hold") {
+        await f.control(second, "queue-add", { text: "existing personal input" });
+        await f.control(second, "queue-pause");
+      }
+      if (scenario === "unknown queue item and scope hold")
+        await f.control(second, "queue-add", { text: "unconfirmed previous input" });
+      await f.control(first, "queue-add", { text: "first session work" });
+      const prepared = (await f.owner.request({
+        operation: "schedule-list",
+        sessionId: first,
+      })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      f.loggedIn.mockReturnValue(false);
+      await expect(
+        f.owner.request({
+          operation: "schedule-prepare",
+          sessionId: first,
+          ...prepared.sessions[0]!.next,
+          expectedRevision: prepared.sessions[0]!.revision,
+          runtimeBootId: f.owner.bootId,
+        }),
+      ).rejects.toThrow(codes.accountUnavailable);
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      if (scenario === "stored login pause") {
+        hold = null;
+        store.pause(second, "claude-auth-failed");
+      }
+      if (scenario === "unknown queue item and scope hold") {
+        store.update(second, (state) => {
+          state.work[0]!.status = "unknown";
+        });
+        expect(store.peek(second)?.work).toMatchObject([
+          { status: "unknown", input: "unconfirmed previous input" },
+        ]);
+      }
+      const before = store.peek(second);
+      const live = await f.owner.live(second, true);
+      const send = {
+        operation: "send",
+        sessionId: second,
+        requestId: randomUUID(),
+        deviceId: "agentkib-local-owner",
+        experimentalEnabled: true,
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: live.revision,
+        text: "keep me queued",
+      };
+      await expect(f.owner.request({ ...send, requestId: randomUUID() })).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(store.peek(second)?.work ?? []).toEqual(before?.work ?? []);
+      if (scenario === "manual and scope hold")
+        expect(before).toMatchObject({ paused: true, reason: "user-paused" });
+
+      const response = await f.owner.request({ ...send, allowQueue: true });
+      expect(response).toMatchObject({
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        status: "queued",
+        queuedSubmission: {
+          id: send.requestId,
+          clientUserMessageId: send.requestId,
+          status: "pending",
+        },
+      });
+      expect(
+        readControlReceipt(f.root, {
+          requestId: send.requestId,
+          deviceId: send.deviceId,
+        }),
+      ).toMatchObject({ status: "accepted", executionMode: "claude-managed", ack: response });
+      expect(await f.owner.request(send)).toEqual(response);
+      expect(store.peek(second)?.work).toMatchObject([
+        ...(before?.work ?? []),
+        { status: "pending", input: "keep me queued", originRequestId: send.requestId },
+      ]);
+
+      expect((await f.owner.live(second, true)).schedule).toMatchObject({ paused: true });
+      if (before?.paused) {
+        const stored = store.peek(second);
+        expect(stored).toMatchObject({ paused: true, reason: before.reason });
+        expect(stored?.userScheduleStopped).toBe(before.userScheduleStopped);
+      }
+      if (scenario === "scope hold") {
+        store.pause(second, "usage-limit");
+        await expect(
+          f.control(second, "send", { text: "keep both holds", allowQueue: true }),
+        ).resolves.toMatchObject({ status: "queued" });
+        expect(store.peek(second)).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          work: [{ input: "keep me queued" }, { input: "keep both holds" }],
+        });
+      }
+
+      // The account's own persisted pause also accepts a tail input and remains paused.
+      const heldBefore = store.peek(first);
+      const whilePaused = await f.control(first, "send", {
+        text: "keep the pause",
+        allowQueue: true,
+      });
+      expect(whilePaused).toMatchObject({ status: "queued" });
+      expect(heldBefore).toMatchObject({ paused: true, reason: "claude-auth-failed" });
+      expect(store.peek(first)).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+        work: [{ input: "first session work" }, { input: "keep the pause" }],
+      });
+      for (const sessionId of [first, second])
+        expect(await f.owner.request({ operation: "schedule-list", sessionId })).toMatchObject({
+          sessions: [{ next: null }],
+        });
+      expect(userSent.mock.calls).toEqual([
+        [second],
+        ...(scenario === "scope hold" ? [[second]] : []),
+        [first],
+      ]);
+      expect(f.frames()).toEqual([]);
+    });
+
+    function takeoverFixture() {
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      let orchestration: OrchestrationService | undefined;
+      const userSent = vi.fn((sessionId: string) => orchestration?.userSpoke(sessionId));
+      const f = fixture({
+        userSent,
+        login: {
+          loginHold: (key) => {
+            scope = key;
+            return hold;
+          },
+          observeLogin: () => {},
+        },
+      });
+      const { id } = f.create();
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const reportQueued = Promise.withResolvers<void>();
+
+      return {
+        f,
+        id,
+        store,
+        userSent,
+        reportQueued: reportQueued.promise,
+        holdLogin() {
+          hold = {
+            generation: "signed-out",
+            state: "held",
+            sessions: [{ sessionId: id, workspaceId: "workspace" }],
+          };
+        },
+        async resumeLogin() {
+          hold = { ...hold!, state: "resuming" };
+          expect(await f.owner.applyLoginRecovery(scope, hold.generation, id)).toBe(true);
+          hold = null;
+        },
+        async prepare() {
+          const { sessions } = (await f.owner.request({
+            operation: "schedule-list",
+            sessionId: id,
+          })) as {
+            sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+          };
+          const { next, revision } = sessions[0]!;
+          const permit = (await f.owner.request({
+            operation: "schedule-prepare",
+            sessionId: id,
+            ...next,
+            expectedRevision: revision,
+            runtimeBootId: f.owner.bootId,
+          })) as Record<string, unknown>;
+          expect(permit.accepted).toBe(true);
+          return permit;
+        },
+        pauseLeadWithReport(report: string) {
+          const lead = new OrchestrationService(
+            f.root,
+            f.owner.bootId,
+            {
+              control: (request) => f.owner.request(request),
+              live: (sessionId) => f.owner.live(sessionId, true),
+              events: async () => [],
+              session: (sessionId) =>
+                sessionId === id
+                  ? { agent: "claude-code", workspaceId: "workspace", title: null }
+                  : null,
+              managed: async () => true,
+              workspaces: () => [{ id: "workspace", name: "Synthetic workspace" }],
+            },
+            (sessionId) => sessionId === id,
+            (sessionId, deviceId, text, canSend, reportId, _timing, options) => {
+              expect(canSend?.()).toBe(true);
+              const merged = f.owner.queueReport(sessionId, deviceId, text, reportId, options);
+              reportQueued.resolve();
+              return merged;
+            },
+          );
+          orchestration = lead;
+          cleanups.push(() => lead.close());
+          lead.designate({
+            sessionId: id,
+            deviceId: "agentkib-local-owner",
+            workspaceId: "workspace",
+          });
+          lead.registry.update(id, (record) => {
+            record.scope.maxAutoTurns = 2;
+            record.autoTurns = 2;
+            record.paused = true;
+            record.reason = "auto-turn-limit";
+            record.pendingReports.push(report);
+          });
+          return lead.registry;
+        },
+      };
+    }
+
+    it("pauses the active goal on a queued personal send and keeps the login and quota pauses", async () => {
+      const { f, id, store, holdLogin } = takeoverFixture();
+      await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+      store.update(id, (state) => {
+        state.paused = true;
+        state.reason = "usage-limit";
+      });
+      expect(store.read(id).goal?.status).toBe("active");
+      holdLogin();
+      await expect(f.control(id, "send", { allowQueue: true })).resolves.toMatchObject({
+        status: "queued",
+      });
+      expect(store.read(id)).toMatchObject({
+        paused: true,
+        reason: "usage-limit",
+        goal: { status: "paused", reason: "user-message" },
+      });
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: id })).toMatchObject({
+        sessions: [{ next: null }],
+      });
+      expect(f.frames()).toEqual([]);
+    });
+
+    it.each([true, false])(
+      "does not add a quota continue ahead of stopped personal work: %s",
+      async (personalQueued) => {
+        const { f, id, store, holdLogin, resumeLogin, prepare } = takeoverFixture();
+        const older = "Older queue item";
+        const personal = "Personal input during login hold";
+        await f.control(id, "queue-add", { text: older });
+        store.stopUserSchedule(id);
+        const deadline = Date.now() + 60_000;
+        store.update(id, (state) => {
+          state.paused = true;
+          state.reason = "usage-limit";
+          state.usageLimit = {
+            agent: "claude-code",
+            resetsAt: deadline,
+            continueAt: deadline,
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic quota hold",
+            manual: null,
+            autoContinues: 0,
+            deviceId: "agentkib-local-owner",
+            bootId: f.owner.bootId,
+          };
+        });
+        holdLogin();
+        if (personalQueued)
+          await expect(
+            f.control(id, "send", { text: personal, allowQueue: true }),
+          ).resolves.toMatchObject({
+            status: "queued",
+          });
+        expect(store.read(id).usageLimit?.continueAt).toBe(deadline);
+        expect(f.frames()).toEqual([]);
+        await resumeLogin();
+        store.update(id, (state) => {
+          state.usageLimit!.resetsAt = Date.now() - 1;
+          state.usageLimit!.continueAt = state.usageLimit!.resetsAt;
+        });
+        await expect(
+          f.owner.request({ operation: "schedule-continue", sessionId: id }),
+        ).resolves.toEqual({
+          accepted: true,
+          outcome: "continued",
+        });
+        const after = store.read(id);
+        expect(after).toMatchObject({
+          paused: true,
+          reason: "cancelled",
+          userScheduleStopped: true,
+          usageLimit: { continueAt: null },
+        });
+        expect(after.work.map(({ kind }) => kind)).toEqual(
+          personalQueued ? ["queue", "queue"] : ["queue", "continue"],
+        );
+        expect(f.frames()).toEqual([]);
+        if (!personalQueued) return;
+
+        await f.control(id, "queue-resume");
+        for (const input of [older, personal]) {
+          const permit = await prepare();
+          const finished = f.nextState(
+            id,
+            (state) => state.turnId === permit.requestId && state.lastOutcome === "succeeded",
+          );
+          await expect(
+            f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+          ).resolves.toMatchObject({
+            accepted: true,
+          });
+          await finished;
+          expect(
+            f
+              .frames()
+              .filter(({ type }) => type === "user")
+              .at(-1)?.message.content,
+          ).toBe(input);
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
+      },
+    );
+
+    it("releases a Lead turn-limit hold during login hold and sends the personal input first after recovery", async () => {
+      const { f, id, store, holdLogin, resumeLogin, prepare, pauseLeadWithReport, reportQueued } =
+        takeoverFixture();
+      const personal = "A message sent during login hold";
+      const report = "A report held by the Lead";
+      const registry = pauseLeadWithReport(report);
+      store.pause(id, "claude-auth-failed");
+      holdLogin();
+      await expect(
+        f.control(id, "send", { text: personal, allowQueue: true }),
+      ).resolves.toMatchObject({
+        status: "queued",
+      });
+      expect(registry.get(id)).toMatchObject({ paused: false, reason: null, pendingReports: [] });
+      await reportQueued;
+      expect(store.read(id).work.map(({ input }) => input)).toEqual([personal, report]);
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: id })).toMatchObject({
+        sessions: [{ next: null }],
+      });
+      expect(f.frames()).toEqual([]);
+
+      await resumeLogin();
+      for (const _ of [personal, report]) {
+        const permit = await prepare();
+        const finished = f.nextState(
+          id,
+          (state) => state.turnId === permit.requestId && state.lastOutcome === "succeeded",
+        );
+        await expect(
+          f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+        ).resolves.toMatchObject({
+          accepted: true,
+        });
+        await finished;
+      }
+      expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([
+        { message: { content: personal } },
+        { message: { content: report } },
+      ]);
+    });
+
+    it.each([true, false])(
+      "preserves an armed quota continue and changes takeover state only for allowQueue=%s",
+      async (allowQueue) => {
+        const { f, id, store, userSent, holdLogin, prepare, pauseLeadWithReport } =
+          takeoverFixture();
+        await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+        await f.control(id, "queue-add", { text: "Older input" });
+        const permit = await prepare();
+        const resetsAt = Date.now() + 60_000;
+        store.update(id, (state) => {
+          state.paused = true;
+          state.reason = "usage-limit";
+          state.usageLimit = {
+            agent: "claude-code",
+            resetsAt,
+            continueAt: resetsAt,
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic quota hold",
+            manual: null,
+            autoContinues: 0,
+            deviceId: "agentkib-local-owner",
+            bootId: f.owner.bootId,
+          };
+        });
+        const registry = allowQueue ? undefined : pauseLeadWithReport("Keep this report held");
+        const leadBefore = registry?.get(id);
+        const before = store.read(id);
+        expect(before.usageLimit?.continueAt).toBe(resetsAt);
+        expect(before.work[0]).toMatchObject({ status: "claimed" });
+        holdLogin();
+        const reply = await f.control(id, "send", allowQueue ? { allowQueue: true } : {});
+        const after = store.read(id);
+        expect(after).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          usageLimit: before.usageLimit,
+        });
+        const dispatch = () => f.owner.request({ ...permit, operation: "schedule-dispatch" });
+        if (allowQueue) {
+          expect(reply).toMatchObject({ status: "queued" });
+          expect(after.work[0]).toMatchObject({ status: "pending" });
+          await expect(dispatch()).rejects.toThrow("schedule-permit-unavailable");
+          expect(userSent).toHaveBeenCalledExactlyOnceWith(id);
+        } else {
+          expect(reply).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: codes.accountUnavailable,
+          });
+          expect(after).toEqual(before);
+          expect(registry?.get(id)).toEqual(leadBefore);
+          expect(userSent).not.toHaveBeenCalled();
+          await expect(dispatch()).resolves.toMatchObject({
+            controlOutcome: "not-dispatched",
+            error: codes.accountUnavailable,
+          });
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+      },
+    );
+
+    it("projects queue and goal resume as unavailable during a scoped login hold", async () => {
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: { loginHold: () => hold, observeLogin: () => {} },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "pending" });
+      await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+      await f.control(id, "goal-pause");
+      await f.control(id, "queue-pause");
+      const capabilities = () => f.owner.capabilities(id, true);
+      expect(await capabilities()).toMatchObject({
+        features: { "queue-resume": { available: true }, "goal-resume": { available: true } },
+      });
+
+      hold = {
+        generation: "hold-a",
+        state: "held",
+        sessions: [{ sessionId: id, workspaceId: "workspace" }],
+      };
+      expect(await capabilities()).toMatchObject({
+        features: {
+          "queue-resume": { available: false, reason: "claude-auth-failed" },
+          "goal-resume": { available: false, reason: "claude-auth-failed" },
+        },
+      });
+      for (const operation of ["queue-resume", "goal-resume"])
+        await expect(f.control(id, operation)).rejects.toMatchObject({
+          message: codes.accountUnavailable,
+          result: { accepted: false, controlOutcome: "not-dispatched" },
+        });
+    });
+
+    it("refuses a prepared dispatch from before the current login generation", async () => {
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            scope = event.scope;
+          },
+        },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "keep the obsolete permit's item" });
+      const list = (await f.owner.request({ operation: "schedule-list", sessionId: id })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      const { next, revision } = list.sessions[0]!;
+      const permit = (await f.owner.request({
+        operation: "schedule-prepare",
+        sessionId: id,
+        ...next,
+        expectedRevision: revision,
+        runtimeBootId: f.owner.bootId,
+      })) as Record<string, unknown>;
+      expect(permit.accepted).toBe(true);
+      expect(scope).not.toBe("");
+      hold = {
+        generation: "new",
+        state: "resuming",
+        sessions: [{ sessionId: id, workspaceId: "workspace" }],
+      };
+      await expect(
+        f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+    });
+
+    it("rotates a refused opening's dispatch ID without consuming it or moving the next item", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "retry this" });
+      await f.control(id, "queue-add", { text: "then this" });
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const first = store.next(id)!;
+      store.claim(id, first.id, first.deviceId);
+      store.dispatched(id, first.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "before-execution",
+      });
+      const held = store.peek(id)!;
+      expect(held).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+        settledRequests: [],
+      });
+      expect(held.work).toMatchObject([
+        { id: first.id, status: "pending", input: "retry this" },
+        { input: "then this" },
+      ]);
+      expect(held.work[0]!.requestId).not.toBe(first.requestId);
+      expect(store.next(id)).toBeNull();
+      store.resumeAfterLogin(id);
+      const retry = store.next(id)!;
+      store.claim(id, retry.id, retry.deviceId);
+      store.dispatched(id, retry.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "before-execution",
+      });
+      expect(store.peek(id)).toMatchObject({
+        paused: false,
+        work: [
+          { id: first.id, requestId: retry.requestId, status: "dispatched" },
+          { status: "pending" },
+        ],
+      });
+    });
+
+    it("finishes a partial turn and admits one continuation ahead of later messages after login", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "partially performed" });
+      await f.control(id, "queue-add", { text: "wait for continuation" });
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const first = store.next(id)!;
+      store.claim(id, first.id, first.deviceId);
+      store.dispatched(id, first.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "after-progress",
+      });
+      expect(store.peek(id)).toMatchObject({
+        paused: true,
+        work: [{ status: "failed", input: "" }, { status: "pending" }],
+      });
+      const interrupted = { turnId: first.requestId, deviceId: first.deviceId };
+      store.resumeAfterLogin(id, interrupted);
+      store.resumeAfterLogin(id, interrupted);
+      const continuation = store.next(id)!;
+      expect(continuation.kind).toBe("continue");
+      expect(store.peek(id)?.work.filter((item) => item.kind === "continue")).toHaveLength(1);
+      store.claim(id, continuation.id, continuation.deviceId);
+      store.dispatched(id, continuation.id);
+      store.complete(id, continuation.requestId, { success: true, usage: null });
+      expect(store.next(id)).toMatchObject({ input: "wait for continuation" });
+    });
+  },
+);
 
 async function stop(child: ChildProcess) {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -962,6 +1669,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toEqual([turnId, requestId]);
     });
 
+    it("withholds a quit continuation when the native login is gone", async () => {
+      const f = fixture({ quitSettings: true, quitContinuationPending: () => true });
+      const { id, nativeId } = f.create();
+      const turnId = await running(f, id);
+      await f.control(id, "queue-add", { text: "Already queued" });
+      updateNativeHistoryAtStop(f, nativeId, {
+        type: "assistant",
+        message: { role: "assistant", content: "Last progress before exit" },
+      });
+      const evidence = await f.owner.interruptForQuit(id, turnId);
+      expect(evidence).toMatchObject({ resumeQueue: true });
+      const owner = await f.reopen();
+      const before = f.frames();
+      f.loggedIn.mockReturnValue(false);
+      const note = vi.fn();
+
+      await expect(
+        owner.resumeAfterQuit(id, evidence!, randomUUID(), continuation, note),
+      ).resolves.toBe("manual-required");
+      expect(note).toHaveBeenCalledExactlyOnceWith(codes.accountUnavailable);
+      await expect(owner.checkAfterQuit(id, { ...evidence, manualOnly: true })).resolves.toBe(
+        "open-session",
+      );
+      expect(f.frames()).toEqual(before);
+      await expect(owner.request({ operation: "schedule-list" })).resolves.toMatchObject({
+        sessions: [expect.objectContaining({ sessionId: id, paused: true, next: null })],
+      });
+    });
+
     it("holds the scheduler behind an automatic quit ticket and resumes the same native session once", async () => {
       let pendingTicketSession: string | undefined;
       const results = new Map<string, ReturnType<typeof deferred>>();
@@ -1184,6 +1920,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "managed Claude Worker restart",
   () => {
+    it("records a delegated send as not dispatched without starting a signed-out runner", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      f.loggedIn.mockReturnValue(false);
+      const requestId = randomUUID();
+
+      await expect(
+        f.control(id, "send", claudeWorkerControlInput({ operation: "send", requestId })),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(f.frames()).toEqual([]);
+      expect(f.loggedIn).toHaveBeenCalledOnce();
+      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+      });
+    });
+
     it("reconciles a cold Worker during catch-up and sends only the next delegation", async () => {
       const f = fixture();
       const { id, nativeId } = f.create();
@@ -1623,6 +2380,58 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
         expect(retained.hasWorker).toBe(false);
         expect(f.frames()).toEqual(before);
+      },
+    );
+
+    it.each(["prepare", "dispatch"])(
+      "checks login once per permit across schedule %s",
+      async (when) => {
+        const f = fixture();
+        const { id } = f.create();
+        await f.control(id, "queue-add", { text: "Keep the queued message" });
+        const { sessions } = (await f.owner.request({
+          operation: "schedule-list",
+          sessionId: id,
+        })) as { sessions: Array<{ next: Record<string, unknown>; revision: number }> };
+        const { next, revision } = sessions[0]!;
+        const prepare = () =>
+          f.owner.request({
+            operation: "schedule-prepare",
+            sessionId: id,
+            ...next,
+            runtimeBootId: f.owner.bootId,
+            expectedRevision: revision,
+          });
+        if (when === "prepare") {
+          f.loggedIn.mockReturnValue(false);
+          await expect(prepare()).rejects.toThrow(codes.accountUnavailable);
+          expect(f.frames()).toEqual([]);
+          expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
+            paused: true,
+            reason: "claude-auth-failed",
+            work: [{ id: next.itemId, status: "pending", input: "Keep the queued message" }],
+          });
+        } else {
+          const {
+            accepted: _accepted,
+            expiresAt: _expiresAt,
+            ...permit
+          } = (await prepare()) as Record<string, unknown>;
+          expect(permit.permitId).toEqual(expect.any(String));
+          expect(f.loggedIn).toHaveBeenCalledTimes(1);
+          f.loggedIn.mockReturnValue(false);
+          const dispatch = () => f.owner.request({ operation: "schedule-dispatch", ...permit });
+          await expect(dispatch()).resolves.toMatchObject({ accepted: true });
+          await expect(dispatch()).rejects.toThrow("schedule-permit-unavailable");
+          await expect
+            .poll(() => f.frames().filter((frame) => frame.type === "user"))
+            .toEqual([
+              expect.objectContaining({
+                message: expect.objectContaining({ content: "Keep the queued message" }),
+              }),
+            ]);
+        }
+        expect(f.loggedIn).toHaveBeenCalledTimes(1);
       },
     );
 

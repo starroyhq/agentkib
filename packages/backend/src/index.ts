@@ -14,6 +14,7 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
+import type { ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
 import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
 import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
@@ -233,7 +234,6 @@ import {
 } from "./catalog-read-trace";
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
-import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import {
   MessageLeadReports,
   leadReportReceiptReader,
@@ -372,7 +372,18 @@ export class TypeScriptBackend {
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
+    readonly claudeLogin?: ClaudeLoginCoordinator,
+    readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
+
+  launchClaudeLogin(scope?: string) {
+    if (!this.#claudeManaged) throw new Error("backend-not-ready");
+    return this.#claudeManaged.launchLogin(scope);
+  }
+
+  async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
+    return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;
+  }
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
@@ -674,16 +685,13 @@ export class TypeScriptBackend {
       }),
     );
   }
-
   runtimeMethodPolicy(method: string): RuntimeMethodTracePolicy | undefined {
     return this.#registeredMethods.get(method);
   }
-
   finalizeScopedSubscription(seed: SessionSubscription) {
     const result = this.#sessionStream!.finalizeScopedSubscription(seed);
     return { result, stamp: this.#scope.stamp() };
   }
-
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
     if (method === RUNTIME_METHODS.handshake)
       return runtimeHandshake(params, this.environment, this.#scope.boot);
@@ -721,14 +729,15 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
-        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        const environment = { ...process.env, ...this.environment };
+        this.#providerPolicy = new ProviderPolicy(dataDir, environment, this.projectAgentPlatform);
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
-          ...process.env,
-          ...this.environment,
-        }));
+        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(
+          dataDir,
+          environment,
+        ));
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -758,10 +767,7 @@ export class TypeScriptBackend {
         this.#quota.setCostAutoRefresh(
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
-        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
         this.#insightRefresh = new InsightRefreshWorker(databasePath, {
           ...process.env,
           ...this.environment,
@@ -983,6 +989,7 @@ export class TypeScriptBackend {
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
+            login: this.claudeLogin,
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isProjectAgentMember: (id) => {
@@ -1019,7 +1026,6 @@ export class TypeScriptBackend {
         // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
         // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        // A Codex session AgentKib runs, once its web services are loaded (#requestLead loads them).
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
@@ -1328,7 +1334,7 @@ export class TypeScriptBackend {
         this.#snapshotHistory = snapshotHistory;
         this.#sessionStream = new SessionStreamHub(
           runtimeBootId,
-          async (sessionId) => {
+          async (sessionId, signal) => {
             if (sessionId === "") {
               const catalog = await this.#requestWebSession({
                 operation: "catalog",
@@ -1345,6 +1351,7 @@ export class TypeScriptBackend {
             const liveValue = await this.#request(RUNTIME_METHODS.sessionRequest, {
               host: { request: { operation: "live", sessionId, experimentalEnabled: true } },
             });
+            signal.throwIfAborted();
             const live =
               liveValue && typeof liveValue === "object" && !Array.isArray(liveValue)
                 ? (liveValue as Record<string, unknown>)
@@ -1354,6 +1361,7 @@ export class TypeScriptBackend {
             const checking = reconcilingSessionSnapshot(live);
             if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
+            signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
             const readHistory = async () =>
@@ -1401,6 +1409,7 @@ export class TypeScriptBackend {
                         : JSON.stringify([String(generation), version]);
                     },
                     readHistory,
+                    signal,
                   )
                 : web
                   ? await snapshotHistory.read(
@@ -1412,8 +1421,10 @@ export class TypeScriptBackend {
                         return version;
                       },
                       readHistory,
+                      signal,
                     )
                   : await readHistory();
+            signal.throwIfAborted();
             const follower = this.#webRead?.readFollowerSnapshot(sessionId);
             return {
               live: withSessionActivities(
@@ -1915,7 +1926,6 @@ export class TypeScriptBackend {
         throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
     }
   }
-
   async #mcpRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     const manager = this.#mcp!;
     switch (method) {
@@ -2116,7 +2126,6 @@ export class TypeScriptBackend {
         return undefined;
     }
   }
-
   async #requestHandoff(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === RUNTIME_METHODS.prepareSessionHandoff)
       return prepareSessionHandoff(
@@ -2497,7 +2506,6 @@ export class TypeScriptBackend {
     });
   }
 
-  /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
     receipt: leadReportReceiptReader(() => this.#dataDir),
@@ -2506,8 +2514,10 @@ export class TypeScriptBackend {
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
       ) as Promise<Record<string, unknown>>,
-    control: (value) =>
-      this.#withWebRead((owner) => owner.managedControl(value)) as Promise<Record<string, unknown>>,
+    control: (value, report) =>
+      this.#withWebRead((owner) => owner.managedControl(value, false, { report })) as Promise<
+        Record<string, unknown>
+      >,
     queue: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.managedQueueList({ operation: "queue-list", sessionId, limit: 100 }),
@@ -2593,10 +2603,8 @@ export class TypeScriptBackend {
       if (intent === "send")
         return this.#withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
       const request = { operation: "live", sessionId, experimentalEnabled: true };
-      return (await this.#withWebRead((owner) => owner.request(request))) as Record<
-        string,
-        unknown
-      >;
+      const snapshot = await this.#withWebRead((owner) => owner.request(request));
+      return snapshot as Record<string, unknown>;
     };
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
@@ -2625,6 +2633,7 @@ export class TypeScriptBackend {
       },
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
+      projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
@@ -2675,11 +2684,12 @@ export class TypeScriptBackend {
           return this.#withWebRead((owner) =>
             (owner.codexSessionProvider() as CodexSessionProvider).workerLive(sessionId, false),
           );
-        if (agent === "devin") {
-          if (indexed?.availability !== "readable")
-            return { status: "unavailable", reason: "session-unavailable" };
-          return observeDevinWorkerUsage(dataDir, sessionId, startedAt);
-        }
+        if (agent === "devin")
+          return indexed?.availability !== "readable"
+            ? { status: "unavailable", reason: "session-unavailable" }
+            : this.#withWebRead((owner) =>
+                owner.devinSessionProvider().observeWorkerUsage(sessionId, startedAt),
+              );
         if (agent === "antigravity")
           return this.#withWebRead((owner) =>
             (owner.antigravitySessionProvider() as AntigravitySessionProvider).workerLive(
@@ -2706,7 +2716,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeAcpDispatch) => {
+      control: (value, intent, interaction, beforeDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
@@ -2722,21 +2732,20 @@ export class TypeScriptBackend {
           );
         }
         const sessionId = value.sessionId;
-        return this.#auditApprovalDecision(
-          value,
-          { source: { kind: "project-agent" } },
-          () => {
-            const bridge = dsh(sessionId);
-            if (bridge)
-              return this.#dshSessionProvider.orchestrationRequest({ ...value, sessionId }, true);
-            if (session(sessionId)?.agent === "claude-code")
-              return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
-            return this.#withWebRead((owner) =>
-              owner.managedControl(value, false, { delegated: true, beforeAcpDispatch }),
-            );
-          },
-          interaction,
-        );
+        const dispatch = () => {
+          if (dsh(sessionId)) {
+            const request = { ...value, sessionId };
+            return this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch);
+          }
+          if (session(sessionId)?.agent === "claude-code") {
+            const request = claudeWorkerControlInput(value);
+            return this.#claudeSessionProvider!.native(request, beforeDispatch);
+          }
+          const options = { delegated: true, beforeWorkerDispatch: beforeDispatch };
+          return this.#withWebRead((owner) => owner.managedControl(value, false, options));
+        };
+        const source = { kind: "project-agent" as const };
+        return this.#auditApprovalDecision(value, { source }, dispatch, interaction);
       },
       workerReceipt: (receipt, deviceId) =>
         this.#webRead?.codexSessionProvider().receipt(receipt, deviceId),
@@ -3460,6 +3469,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>

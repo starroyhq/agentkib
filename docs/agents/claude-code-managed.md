@@ -44,7 +44,8 @@
 
 - **环境变量只有 AgentKib 进程自己的那一份。** 托管 CLI 继承 AgentKib 启动时的环境，只覆盖上文那一个变量。从程序坞、访达、`open -a` 或桌面启动器打开的 AgentKib 不经过登录 shell，`~/.zshrc` 等文件里 `export` 的 `ANTHROPIC_API_KEY` 传不过来；只有在终端里直接运行 AgentKib 的可执行文件时才会继承。AgentKib 不会为此读取或执行登录 shell。可靠的做法是在终端运行 `claude` 用 `/login` 登录（凭据由 CLI 存进钥匙串），或把 key 写进 `~/.claude/settings.json` 的 `env`，或配置 `apiKeyHelper`。设置里的 `apiKeyHelper` 在设置预览中只显示“已配置”。
 - **重试可见。** 请求失败时 CLI 自己按退避重试，并为每次重试发出 `system/api_retry`；AgentKib 把最新一次放进实时状态的 `apiRetry`（次数、上限、HTTP 状态、错误类别），桌面与 Web 的输入区显示“正在重试（第 3/10 次，HTTP 401）”，401 时附认证提示，可以随时停止本轮。2.1.311 对被拒的 key 会重试 10 次、约 3 分钟才结束本轮。
-- **认证失败可恢复。** 未登录时 CLI 立即以“Not logged in · Please run /login”结束本轮，key 被拒时最后是“Invalid API key · Fix external API key”；这两条都作为 Agent 消息留在会话里。AgentKib 把本轮记为失败、会话保持可发送，输入区说明可行的修复方式，技术详情保留 CLI 原文和 `system/init` 报告的 `apiKeySource`（claude.ai 登录时为 `none`）。后台巡检随即回收这个进程，下次发送用新进程重新读取登录和设置，不需要新建会话。
+- **认证失败可恢复。** CLI 会结束当前轮次，宿主可从原生结果区分未登录和 API key 被拒。启用宿主登录保持后，同一 Claude 登录配置的待发项停在宿主。支持排队发送的客户端可把新消息加到队尾，登录保持继续生效。旧客户端直接发送时会收到登录失效的拒绝。确认开轮未执行的项用新的派发号回原位，中途已有进展的项在恢复时先续跑。官方状态能核实同一账号时自动恢复，无法核实或换号时仍需确认。自带 API key 的配置沿用失败结清，下次启动新进程读取设置。
+- **桌面「去登录」** 打开系统终端执行 Claude Code 的官方登录。显式配置继续使用托管会话的配置目录，原生默认登录继续用默认模式，保留已有钥匙串登录域。
 - 真实 API key 和第三方供应商没有在本期验收；上面的帧形态来自 2.1.311 对本地 API 桩的离线核对，见 `qa/claude-code-followups-2026-10-27.md`。
 
 ## 额度采集与凭据
@@ -74,10 +75,10 @@
 
 已接入适配版本的选择式 `AskUserQuestion`：问题独立展示，通过 `/answer` 回传原生答案，要求浏览器发送权限而不是审批权限。支持单选、多选和自定义回答；收起问题卡片不会拒绝或取消请求。新式 text/number/preview 等未验证契约仍保持控制禁用并报告限制；不能用“允许工具”代替回答问题。权限请求里本版本不认识的字段不再终止会话，而是有界地展示给用户（最多 32 个字段，每个最多 4 KiB），回应仍只含这一次的决定与原始输入。需要自带界面才能完成的其他工具（`requires_user_interaction`）会被拒绝并附说明，不会被放行；未知的控制请求会得到错误响应（CLI 视为被拒绝），绝不默认放行。
 从 2.1.285 起，前台 Bash task 通知仅在与当前轮次的原生 Bash 工具身份匹配时接受；后台升级、与当前 Bash 工具身份不匹配的前台任务，以及类型缺失或不属于 `local_bash`、`local_agent` 的任务启动继续拒绝，不因该兼容适配开放后台执行（允许后台任务时，转入后台的 Bash 与子代理改为记作后台任务，见下文“后台任务”）。从未在本轮开始过的任务的更新或完成通知（例如恢复会话时关闭更早进程的任务），以及轮次外到达的这两类通知，只观察、不终止会话。缺失的 `parent_tool_use_id` 按主线程处理，与 `null` 相同；既不是 `null`、也不是有界非空字符串的值既不当作主线程也不当作子代理，帧被忽略并计数，也不会创建、覆盖或完成界面中的工具条目；待审批与待回答状态保持不变。
-子代理里运行的前台 Bash（帧带非空 `parent_tool_use_id`，其任务帧带 `owned_by_subagent` 或对应的 Bash 调用已在子代理帧里出现过）只做观察：不计入当前轮次的前台任务，不会因此终止会话，也不改变停止、本轮结束核对和进程树清理的行为；子代理里的 Bash 任务一旦转入后台，仍按上面的规则停止会话。子代理自身的任务帧（`task_type` 为 `local_agent`，以及只含 `local_agent` 的 `background_tasks_changed`）现在只观察、不终止会话，也不阻塞本轮结束；不允许后台任务时，后台 Bash、`local_agent` 以外的任务类型，以及 CLI 在 AgentKib 发起的轮次结束后自行继续的轮次（例如后台子代理完成后继续工作）仍会停止会话并给出原因；允许时见下文“后台任务”。子代理的 `stream_event`、`assistant`、`user` 帧不改变主线程的流式文字、用量与对话项：子代理的提示词不会显示成用户消息，子代理的文字不进入对话，它的工具调用仍以扁平条目显示。这不是对子代理的完整支持（没有嵌套展示）。真机（2.1.299，Haiku 5.5）确认：子代理工具名是 `Agent`；设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` 后子代理前台运行（`task_started` 的 `task_type` 为 `local_agent`、`is_backgrounded` 为 `false`），会话没有被终止；带 `parent_tool_use_id` 的是子代理的 `assistant`、`user` 帧，`system` 的任务帧和 `control_request` 不带；子代理发出的 `can_use_tool` 请求带 `agent_id`；之后还有 `task_updated` 与 `task_notification`（按“未跟踪”计数，不影响会话）。这次没有出现 `background_tasks_changed`。只验证了这一种简单的单个前台子代理。
+子代理里运行的前台 Bash（帧带非空 `parent_tool_use_id`，其任务帧带 `owned_by_subagent` 或对应的 Bash 调用已在子代理帧里出现过）只做观察：不计入当前轮次的前台任务，不会因此终止会话，也不改变停止、本轮结束核对和进程树清理的行为；子代理里的 Bash 任务一旦转入后台，仍按上面的规则停止会话。子代理自身的任务帧（`task_type` 为 `local_agent`，以及只含 `local_agent` 的 `background_tasks_changed`）现在只观察、不终止会话，也不阻塞本轮结束；不允许后台任务时，后台 Bash、`local_agent` 以外的任务类型，以及 CLI 在 AgentKib 发起的轮次结束后自行继续的轮次（例如后台子代理完成后继续工作）仍会停止会话并给出原因；允许时见下文“后台任务”。子代理的 `stream_event`、`assistant`、`user` 帧不改变主线程的流式文字、用量与对话项：子代理的提示词、文字和内部工具只在会话活动面板打开的子代理记录里展示。发起子代理的主线程工具调用仍显示在主会话中。真机（2.1.299，Haiku 5.5）确认：子代理工具名是 `Agent`；设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` 后子代理前台运行（`task_started` 的 `task_type` 为 `local_agent`、`is_backgrounded` 为 `false`），会话没有被终止；带 `parent_tool_use_id` 的是子代理的 `assistant`、`user` 帧，`system` 的任务帧和 `control_request` 不带；子代理发出的 `can_use_tool` 请求带 `agent_id`；之后还有 `task_updated` 与 `task_notification`（按“未跟踪”计数，不影响会话）。这次没有出现 `background_tasks_changed`。只验证了这一种简单的单个前台子代理。
 “请求已接收”与“本轮已完成”分开记录；同一会话执行时仍拒绝第二次普通发送。用户可显式选择 `next` 插入或加入 AgentKib 队列；普通发送失败不会被改成排队。只有关联本轮身份的原生终态可以确认完成。
 
-上下文占用采用最近主会话 API 的 `input_tokens`、缓存读取和缓存写入输入之和，不包含输出，也不使用 `result.usage` 的轮次统计或 `modelUsage` 的累计计数。窗口上限必须来自同一原生模型的 `modelUsage.contextWindow`；模型未匹配或尚未报告窗口时保留已报告输入，百分比保持未知。新一轮和压缩后等待新的普通 API 报告；压缩期间的主会话报告作为候选保留，压缩结束或补齐窗口不会恢复其百分比。断线或闲置 worker 回收后，旧报告标记为过期；显式发送恢复 worker 并收到新的普通报告后恢复比例。`autocompact_state` 是配置而不是正在压缩；只有 `system/status` 的压缩阶段锁定新发送和归属释放，停止及有效原生审批仍可操作。压缩结束或 `compact_boundary` 不表示本轮完成。
+上下文占用采用最近主会话 API 的 `input_tokens`、缓存读取和缓存写入输入之和，不包含输出，也不使用 `result.usage` 的轮次统计或 `modelUsage` 的累计计数。百分比根据本轮输入计数和同一轮、同一原生模型的 `modelUsage.contextWindow` 计算。新读数缺少窗口时，已有的完整读数会继续显示并标为过期。压缩期间跳过用量报告，主会话的 `compact_boundary` 给出有效的 `compact_metadata.post_tokens` 时先显示纯 Token 数，等下一份完整的普通报告再显示百分比。断线或闲置 worker 回收后，旧报告标记为过期，显式发送恢复 worker 并收到新的完整报告后恢复比例。`autocompact_state` 是压缩配置。只有 `system/status` 的压缩阶段锁定新发送和归属释放，停止及有效原生审批仍可操作。轮次是否完成以原生终态为准。
 
 用量报告代次绑定当前 Backend 内的 runner 状态实例；新实例即使从报告编号 1 开始，也能取代旧实例的过期用量。闲置 worker 退休和重启复用同一状态实例，保留代次及报告编号。仅从持久快照恢复的旧用量不继承上一个 Backend 进程的报告代次。
 
@@ -92,7 +93,7 @@
 | 权限请求里不认识的字段 | 有界地展示给用户，仍由用户决定允许或拒绝 |
 | 需要自带界面的其他工具（`requires_user_interaction`） | 拒绝并附说明，让模型转告用户在 Claude Code 终端里完成这一步 |
 | 子代理（`local_agent`）的任务帧，以及只含子代理的后台任务集 | 只观察，不终止会话，不使待处理的审批或问题失效 |
-| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项 |
+| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项。找不到子代理登记时记 `unregisteredSubagentFrames`，每个托管运行器只记一行日志，日志只含固定原因和可用的 CLI 版本 |
 | 不允许后台任务时的后台 Bash；`local_bash`、`local_agent` 以外的任务类型 | 停止会话（原因码 `claude-background-task`）；允许时后台 Bash 与子代理见下文“后台任务” |
 | AgentKib 发起的轮次结束后 CLI 自行继续（空闲时的主线程内容帧、轮次外的审批请求），且不是后台任务或定时任务引起的 | 停止会话（`claude-unrequested-turn`）；后台任务结束或定时任务到点时 CLI 自己开始的轮次见下文“后台任务” |
 | 不属于任何轮次的 `result`：重启后 CLI 先发的空结果，或 CLI 开始处理这条消息之前到达的结果 | 忽略并计数（`strayResults`），不结束当前轮次 |
@@ -104,7 +105,7 @@
 
 停止之后，会话进入“结果未确认”。已派发的插话缺少启动帧或完整的结果 UUID 时，确认旧进程树已退出后可在会话页点“核对”。Linux 由独立监督进程回收已脱离进程组的后代，内核确认没有子进程后才记录退出证明。Windows 由 Job Object 确认受监督进程全部退出。Windows 核对时还按进程实例和原生会话检查外部写入者，只结算退出证明覆盖的插话回执。原插话的结果保留未知，其他回执和队列状态各凭自己的证据处理。支持发送的会话在安全检查通过后可发新消息。证据暂缺时可用“刷新状态”。原因会写入会话状态，在后端重启后保留。
 
-认证失败是例外：它不停止会话。主线程 `assistant` 帧带 `error: "authentication_failed"`，或错误 `result` 的 `api_error_status` 为 401 时，本轮按已知失败结束，会话保持空闲、可以发送，原因码 `claude-auth-failed` 后附 CLI 原文、HTTP 状态和 `apiKeySource`（见下文“登录与 API key”）。其他带 `is_error` 的 `result` 仍按上面的规则进入“结果待核对”。
+主线程 `assistant` 帧带 `error: "authentication_failed"`，或错误 `result` 的 `api_error_status` 为 401，且收到完整终态时，会结束该轮并保留会话。技术详情随 `claude-auth-failed` 提供。宿主登录保持只在原生帧证明尚未执行时重新派发，缺少终态的工作继续核对原回执。其他带 `is_error` 的 `result` 仍按上面的规则进入“结果待核对”。
 
 托管会话对帧的处理验证到 `2.1.299`；更新版本只作说明，不作门控，失败原因会注明 CLI 版本。2026-10-14 用真实 CLI 2.1.299 和 Haiku 5.5 做了真机验收（启动、一轮后空闲 20 秒、Bash 审批、前台子代理、MCP 工具审批、释放后用同一 UUID 续接），结果见 `qa/claude-live-acceptance-2026-10-14.md`。已确认：设置该变量后子代理前台运行；子代理帧的 `parent_tool_use_id` 形态；`can_use_tool` 的真实字段（`tool_name`、`display_name`、`input`、`description`、`permission_suggestions`、`blocked_path`、`tool_use_id`，子代理另有 `agent_id`，MCP 工具另有 `mcp_server: {name, source}` 与 `server_policy_ask_only`）；`echo` 等只读命令由 CLI 自己放行，不会发出 `can_use_tool`，要写文件的命令才会；一轮结束后空闲 20 秒内没有任何帧，也没有 `background_tasks_changed`；真实运行里出现过 `command_lifecycle`、`rate_limit_event`、`hook_started`/`hook_response` 等帧，均未影响会话。仍待确认：CLI 对 `error` 类型控制响应的反应、`requires_user_interaction` 的工具被拒绝之后的表现，以及 `ambient` 类后台任务是否会在更长的会话里出现（本次只跑了短会话）。后台任务完成后的自发轮次已在 2026-11-13 核对，见下文“后台任务”。
 
@@ -206,7 +207,7 @@ capabilities 附带 CLI 在 initialize 时报告的命令目录（含 `builtin`�
 - 正常释放仅在本轮已结束且自有进程停止后完成；运行中先取消并等待确认。旧审批/问题不能跨轮次或重启继续使用。最多 8 个执行进程；私有锁不能约束官方客户端，也不承诺跨客户端原子排他。
 - Linux 和 Windows 的桌面与配对 Web 都可核对已有托管会话的插话回执，仍需设备管理权限。两平台的桌面和配对 Web 保留只读历史及现有独立续接能力。Claude Desktop Chat/Cowork 不在本功能范围。
 
-桌面和配对 Web 的待发队列把暂停和恢复放在首项右侧。会话写入锁定时，仍可按权限移除未被认领的待发项。若从锁卡建立分支，等新会话确认并可打开后才转移草稿和附件。分支未确认或被拒时，原稿留在原会话。
+桌面和配对 Web 的待发队列把暂停和恢复放在首项右侧。托管会话开始派发一条消息后，正常会话的待发区会移除该项。会话写入锁定时，仍可按权限移除未被认领的待发项。若从锁卡建立分支，等新会话确认并可打开后才转移草稿和附件。分支未确认或被拒时，原稿留在原会话。
 
 诊断导出使用 16 位十六进制短指纹关联发送、宿主准入与回执。配对连接有可核验的入口记录时，导出标出直连或中继，省略消息正文和原始会话、设备及请求 ID。
 

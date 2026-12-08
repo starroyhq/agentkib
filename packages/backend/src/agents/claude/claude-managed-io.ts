@@ -24,6 +24,20 @@ export type FinalizedClaudeTextBlock = {
   text: string;
 };
 
+export function claudeSubmittedUserItem(id: string, content: string, attachmentCount: number) {
+  return {
+    id,
+    kind: "user-message" as const,
+    turn_id: id,
+    timestamp: null,
+    tool_name: null,
+    tool_status: null,
+    duration_ms: null,
+    attachment_count: attachmentCount,
+    ...truncateUtf8(content),
+  };
+}
+
 export function claudeAssistantSnapshot(
   blocks: readonly FinalizedClaudeTextBlock[],
   tools: readonly { index: number; item: Record<string, unknown> }[],

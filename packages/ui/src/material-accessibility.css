@@ -1,0 +1,123 @@
+/* The menu bar popup manages its native material and accessibility separately. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root:not([data-surface="menubar"]) {
+    &
+      :where(
+        [data-slot="dialog-overlay"],
+        [data-slot="alert-dialog-overlay"],
+        [data-slot="sheet-overlay"]
+      ) {
+      background: rgb(0 0 0 / 50%);
+    }
+
+    & .sidebar-mobile-backdrop {
+      background: rgb(0 0 0 / 45%);
+    }
+
+    &
+      :where(
+        [data-slot="dialog-content"],
+        [data-slot="alert-dialog-content"],
+        [data-slot="select-content"],
+        [data-slot="dropdown-menu-content"],
+        [data-slot="dropdown-menu-sub-content"],
+        [data-slot="tooltip-content"]
+      ) {
+      animation: none;
+    }
+
+    &
+      :where(
+        [data-slot="attachment-upload-overlay"],
+        [data-slot="attachment-upload-overlay"] [role="progressbar"],
+        .reader-composer
+      ) {
+      background: var(--background);
+    }
+
+    & .reader-composer {
+      border-top: 1px solid var(--border);
+    }
+
+    & [data-slot="session-image-preview-close"] {
+      background-color: black;
+      transition-property: none;
+    }
+
+    & [data-session-index-preview] {
+      background: var(--popover);
+    }
+
+    & .session-index-list {
+      mask-image: none;
+      border-block: solid var(--border);
+      border-block-width: clamp(0px, var(--session-index-top, 0px), 1px)
+        clamp(0px, var(--session-index-bottom, 0px), 1px);
+    }
+
+    & .aui-table-scroll {
+      background-image: none;
+      border-color: var(--border);
+    }
+
+    & .session-code-block-fade {
+      display: none;
+    }
+
+    & [data-content-fade] {
+      height: 1px;
+      background: var(--border);
+    }
+
+    & [data-agent-filter-edge]::before {
+      background: var(--agent-filter-fade-surface);
+    }
+
+    & [data-agent-filter-edge="left"]::before {
+      border-right: 1px solid var(--border);
+    }
+
+    & [data-agent-filter-edge="right"]::before {
+      border-left: 1px solid var(--border);
+    }
+
+    & [data-slot="badge"][data-variant="destructive"] {
+      background: color-mix(in srgb, var(--destructive) 10%, var(--background));
+      color: var(--destructive-text);
+    }
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  /* Outrank the desktop palette selectors with both theme attributes. */
+  html:root[data-theme]:not([data-surface="menubar"]) {
+    --border: color-mix(in srgb, var(--foreground) 65%, var(--background));
+    --border-subtle: var(--border);
+    --input: var(--border);
+    --sidebar-border: var(--border);
+    --muted-foreground: var(--foreground);
+  }
+
+  html:root:not([data-surface="menubar"]) {
+    /* Inset outlines add the edge without shifting a card or taking over focus rings. */
+    &
+      :where(
+        button:not(.sidebar-mobile-backdrop),
+        [role="button"],
+        [role="switch"],
+        [data-slot="card"],
+        [data-slot="dialog-content"]:not([data-session-image-preview]),
+        [data-slot="alert-dialog-content"],
+        [data-slot="sheet-content"],
+        [data-slot="select-content"],
+        [data-slot="dropdown-menu-content"],
+        [data-slot="dropdown-menu-sub-content"],
+        [data-slot="tooltip-content"],
+        [data-worker-report-group],
+        .session-code-block
+      ):not(:focus-visible) {
+      outline: 1px solid var(--border);
+      outline-offset: -1px;
+    }
+  }
+}

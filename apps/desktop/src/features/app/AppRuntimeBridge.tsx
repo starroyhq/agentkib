@@ -11,11 +11,12 @@ import { api } from "@/core/api";
 import { desktopApi } from "@/core/desktop";
 import { cacheEffectiveLocale, changeLocale } from "@/core/i18n";
 import {
-  accentThemePreference,
   applyAccentTheme,
   applyTheme,
+  backendAccentThemePreference,
   cacheAccentTheme,
   cacheEffectiveTheme,
+  resolveRuntimeAccentTheme,
 } from "@/core/theme";
 import { useAppDialogs } from "@/components/AppDialogProvider";
 import { useAppStore } from "@/stores/app-store";
@@ -99,7 +100,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       clearRuntimeError();
       if (nextRuntime.accent_theme_preference == null) {
         try {
-          nextRuntime = await api.setAccentThemePreference(accentThemePreference());
+          nextRuntime = await api.setAccentThemePreference(backendAccentThemePreference());
         } catch (error) {
           if (!disposed) setMessage(localizeMessage(error));
         }
@@ -109,7 +110,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       setRuntime(nextRuntime);
       applyTheme(nextRuntime.effective_theme);
       cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-      const accentTheme = nextRuntime.accent_theme_preference ?? accentThemePreference();
+      const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
       applyAccentTheme(accentTheme);
       cacheAccentTheme(accentTheme);
       cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
@@ -184,13 +185,13 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
           clearRuntimeError();
           let nextRuntime =
             runtime.accent_theme_preference == null
-              ? await api.setAccentThemePreference(accentThemePreference())
+              ? await api.setAccentThemePreference(backendAccentThemePreference())
               : runtime;
           nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
           setRuntime(nextRuntime);
           applyTheme(nextRuntime.effective_theme);
           cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-          const accentTheme = nextRuntime.accent_theme_preference ?? accentThemePreference();
+          const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
           applyAccentTheme(accentTheme);
           cacheAccentTheme(accentTheme);
           cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
@@ -307,7 +308,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   return (
     <div
       role="alert"
-      className="fixed left-1/2 top-16 z-50 flex max-w-[min(560px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-xl border border-destructive/30 bg-background/95 px-4 py-3 text-sm shadow-lg backdrop-blur"
+      className="fixed left-1/2 top-16 z-50 flex max-w-[min(560px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-xl border border-destructive bg-popover px-4 py-3 text-sm shadow-lg"
     >
       <AlertTriangle className="shrink-0 text-destructive-icon" size={18} aria-hidden="true" />
       <div className="min-w-0 flex-1">

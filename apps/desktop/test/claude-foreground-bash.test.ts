@@ -646,7 +646,7 @@ readline.createInterface({input: process.stdin}).on('line', (line) => {
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "Claude managed runner with a sub-agent that runs Bash",
   () => {
-    it("completes the turn and publishes the sub-agent's calls as tool entries", async () => {
+    it("completes the turn and publishes child Bash only in the sub-agent activity", async () => {
       const f = synthetic("finish");
       await f.runner.send(f.executable, "delegate", randomUUID(), 0);
       await expect.poll(() => f.runner.snapshot().status, { timeout: 8000 }).not.toBe("running");
@@ -657,7 +657,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         hasWorker: true,
       });
       expect(f.results).toHaveLength(1);
-      expect(f.published("toolu_sub_bash")).toMatchObject({
+      expect(f.published("toolu_sub_bash")).toBeUndefined();
+      expect(
+        f.runner.subagentEvents("toolu_agent")?.findLast((item) => item.id === "toolu_sub_bash"),
+      ).toMatchObject({
         kind: "tool-summary",
         tool_name: "Bash",
         tool_status: "completed",

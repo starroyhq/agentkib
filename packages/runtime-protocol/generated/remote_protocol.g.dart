@@ -44,6 +44,7 @@ abstract final class AgentKibRemoteContract {
       "answerNotesVersion": 1,
       "push": 1,
       "approvalActionsVersion": 1,
+      "activityEnvelopeVersion": 2,
       "accountLoginProofVersion": 1,
       "directConnection": 1,
     },
@@ -66,6 +67,7 @@ abstract final class AgentKibRemoteContract {
     "answerNotesVersion": 1,
     "push": 1,
     "approvalActionsVersion": 1,
+    "activityEnvelopeVersion": 2,
     "accountLoginProofVersion": 1,
     "directConnection": 1,
   };
@@ -95,6 +97,8 @@ abstract final class AgentKibRemoteContract {
       "answerNotesVersion": "answerNotesVersion",
       "push": "push",
       "historySearch": "historySearch",
+      "sessionHistoryOutline": "sessionHistoryOutline",
+      "sessionSummary": "sessionSummary",
       "accountLogin": "accountLogin",
       "disabledSessionProviders": "disabledSessionProviders",
       "directConnection": "directConnection",
@@ -2269,6 +2273,31 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const remoteSessionActivitiesContract = {
+    "container": "live",
+    "field": "activities",
+    "legacyField": "subagents",
+    "optional": true,
+    "kinds": [
+      "background-task",
+      "subagent",
+      "terminal",
+    ],
+    "activeStatuses": [
+      "starting",
+      "running",
+      "waiting-input",
+      "waiting-approval",
+    ],
+    "finishedStatuses": [
+      "completed",
+      "failed",
+      "stopped",
+    ],
+    "unprovenStatus": "unknown",
+    "unnamedTitle": "",
+  };
+
   static const remoteSessionStateContract = {
     "container": "live",
     "field": "state",
@@ -3460,6 +3489,57 @@ abstract final class AgentKibRemoteContract {
     "cacheBytes": 33554432,
   };
 
+  static const remoteSessionHistoryProjectionContract = {
+    "outline": {
+      "path": "/history/outline",
+      "method": "GET",
+      "lan": true,
+      "capability": "sessionHistoryOutline",
+      "feature": "historyOutline",
+      "userPreview": {
+        "lines": 2,
+        "characters": 200,
+      },
+      "assistantPreview": {
+        "lines": 3,
+        "characters": 300,
+      },
+    },
+    "summary": {
+      "path": "/history/summary",
+      "method": "GET",
+      "lan": true,
+      "capability": "sessionSummary",
+      "features": {
+        "changes": "historyChanges",
+        "sources": "historySources",
+      },
+      "sourceKinds": [
+        "image",
+        "link",
+        "search",
+      ],
+      "rootStatuses": [
+        "outside-git",
+        "missing",
+      ],
+    },
+    "pageRows": 200,
+    "cursorBytes": 1024,
+    "jumpCursorPrefix": "ho1-",
+    "unavailableError": "history-projection-unavailable",
+    "staleError": "history-source-stale",
+    "warnings": [
+      "scan-budget-exceeded",
+      "history-partial",
+      "edit-result-unverified",
+      "shell-edits-untracked",
+      "branched-edits-untracked",
+      "subagent-history-partial",
+      "source-records-partial",
+    ],
+  };
+
   static const remoteRouteBase = "/api/web/v1";
 
   static const remoteRoute = {
@@ -4145,6 +4225,7 @@ abstract final class AgentKibRemoteContract {
     "historyReadFailed": "history-read-failed",
     "historyReadMissing": "history-read-missing",
     "historySourceUnavailable": "history-source-unavailable",
+    "historyProjectionUnavailable": "history-projection-unavailable",
     "imageChanged": "image_changed",
     "imageTooLarge": "image_too_large",
     "imageUnavailable": "image_unavailable",
@@ -4152,6 +4233,7 @@ abstract final class AgentKibRemoteContract {
     "incompatibleProtocol": "incompatible_protocol",
     "interactionDecisionUnavailable": "interaction_decision_unavailable",
     "interactionExpired": "interaction_expired",
+    "interactionHandledElsewhere": "interaction-handled-elsewhere",
     "interactionNoLongerPending": "interaction-no-longer-pending",
     "interactionNotActionable": "interaction-not-actionable",
     "interactionStateChanged": "interaction-state-changed",
@@ -6961,6 +7043,18 @@ abstract final class AgentKibRemoteContract {
         "detail": "history-source-unavailable",
       },
     },
+    "historyProjectionUnavailable": {
+      "code": "history-projection-unavailable",
+      "retry": "after-user-action",
+      "http": {
+        "status": 404,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "history-projection-unavailable",
+      },
+    },
     "imageChanged": {
       "code": "image_changed",
       "retry": "after-refresh",
@@ -7041,6 +7135,17 @@ abstract final class AgentKibRemoteContract {
       "retry": "after-refresh",
       "http": {
         "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "interactionHandledElsewhere": {
+      "code": "interaction-handled-elsewhere",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "interaction_expired",
       },
       "ipc": {
         "kind": "none",

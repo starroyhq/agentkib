@@ -518,7 +518,10 @@ export function AttachmentTypeIcon({
 function AttachmentUploadOverlay({ label, percent }: { label: string; percent: number }) {
   if (!useDelayedBusy(true)) return null;
   return (
-    <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[11px] bg-background/65 backdrop-blur-[1px]">
+    <div
+      data-slot="attachment-upload-overlay"
+      className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[11px] bg-background/72"
+    >
       <span
         role="progressbar"
         aria-label={label}
@@ -531,17 +534,20 @@ function AttachmentUploadOverlay({ label, percent }: { label: string; percent: n
   );
 }
 
-export function AttachmentFilename({ name }: { name: string }) {
+export function AttachmentFilename({ name, muted = false }: { name: string; muted?: boolean }) {
   const { stem, ext } = splitAttachmentFilename(name);
+  const textColor = muted ? "text-muted-foreground" : "text-foreground/90";
   if (!ext) {
     return (
-      <span className="min-w-0 flex-1 truncate text-[10px] font-medium leading-none text-foreground/90">
+      <span className={`min-w-0 flex-1 truncate text-[10px] font-medium leading-none ${textColor}`}>
         {name}
       </span>
     );
   }
   return (
-    <span className="flex min-w-0 flex-1 items-baseline text-[10px] font-medium leading-none text-foreground/90">
+    <span
+      className={`flex min-w-0 flex-1 items-baseline text-[10px] font-medium leading-none ${textColor}`}
+    >
       <span className="sr-only">{name}</span>
       <span aria-hidden="true" className="min-w-0 truncate">
         {stem}
@@ -688,7 +694,10 @@ function ComposerAttachmentCard({
                       ))}
                     </tbody>
                   </table>
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent" />
+                  <div
+                    data-content-fade=""
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent"
+                  />
                 </div>
               ) : contentPreview?.kind === "text" ? (
                 <div
@@ -705,7 +714,10 @@ function ComposerAttachmentCard({
                       </div>
                     ))}
                   </div>
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent" />
+                  <div
+                    data-content-fade=""
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent"
+                  />
                 </div>
               ) : (
                 <div

@@ -26,7 +26,9 @@ import {
 } from "./managed-ledger";
 import {
   importReportKeys,
+  latestWorkerQuotaHoldKey,
   readReportKeys,
+  readWorkerQuotaTurns,
   REPORT_KEYS_TABLE,
   reportKeyWriter,
 } from "./orchestration-report-keys";
@@ -288,7 +290,11 @@ function retainReportedTurns(turns: string[], now: number): string[] {
       limitKey = key;
     }
   }
-  if (limitKey && !recent.includes(limitKey)) recent[0] = limitKey;
+  const lastQuotaKey = latestWorkerQuotaHoldKey(turns);
+  const quotaKeys = [limitKey, lastQuotaKey];
+  const missing = quotaKeys.filter((key): key is string => !!key && !recent.includes(key));
+  for (let slot = 0; missing.length; slot++)
+    if (!quotaKeys.includes(recent[slot])) recent[slot] = missing.shift()!;
   return recent;
 }
 
@@ -497,6 +503,14 @@ export class LeadRegistry {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
   }
 
+  /** Read the lead at the serial queue's existing write boundary without opening another writer. */
+  readReportLead(database: DatabaseSync, sessionId: string): Lead | null {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
+    return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
+  }
+
   userDelegationPaused(sessionId: string): boolean {
     return this.pauseReason(sessionId) === "user-paused";
   }
@@ -518,18 +532,32 @@ export class LeadRegistry {
     })?.reason;
   }
 
-  /** Every lead, with any restart migration projected without writing it back. */
-  list(): Lead[] {
+  #listRecords() {
     const database = this.#open();
     try {
       return (
         database.prepare("SELECT record FROM orchestration_leads").all() as Array<{
           record: string;
         }>
-      ).map((row) => this.#readRecord(row.record).lead);
+      ).map((row) => this.#readRecord(row.record));
     } finally {
       database.close();
     }
+  }
+
+  /** Every lead, with any restart migration projected without writing it back. */
+  list(): Lead[] {
+    return this.#listRecords().map(({ lead }) => lead);
+  }
+
+  /** Workers hidden from the projection still occupy slots in the assignment ledger. */
+  assignmentSnapshot(sessionId: string): { leads: Lead[]; assignedWorkers: number } {
+    const records = this.#listRecords();
+    const target = records.find(({ lead }) => lead.sessionId === sessionId);
+    return {
+      leads: records.map(({ lead }) => lead),
+      assignedWorkers: target ? target.lead.lanes.length + target.unsupportedLanes.length : 0,
+    };
   }
 
   /** The lead a session is a lane of, if any. */
@@ -783,6 +811,14 @@ export class LeadRegistry {
       withManagedLedgerReader(this.dataDir, (database) =>
         readReportKeys(database, lead, lane, candidates),
       ) ?? new Set()
+    );
+  }
+
+  unresolvedWorkerQuotaTurns(leadId: string, laneId: string): string[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        readWorkerQuotaTurns(database, leadId, laneId),
+      ) ?? []
     );
   }
 

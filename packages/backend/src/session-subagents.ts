@@ -19,7 +19,15 @@ import {
 } from "./agents/codex/codex-rollout-files";
 import type { ConversationEventPage } from "./session-events";
 import { codexErrorText } from "./agents/codex/codex-turn-error";
-import type { SubagentStatus, SubagentSummary } from "@agentkib/runtime-protocol";
+import type { SubagentCatalog, SubagentStatus, SubagentSummary } from "@agentkib/runtime-protocol";
+import {
+  activityEvidence,
+  activityTime,
+  activityTitle,
+  firstActivitySentence,
+  type ActivityBackgroundEvidence,
+  type ActivityChildEvidence,
+} from "./session-activity-evidence";
 export type { SubagentStatus, SubagentSummary } from "@agentkib/runtime-protocol";
 
 export interface SubagentObservation {
@@ -49,12 +57,15 @@ export interface CodexSubagentSource {
   parentNativeId: string;
   name: string;
   transcript: string;
+  startedAt?: string;
 }
 type Source = {
   summary: SubagentSummary;
   transcript?: string;
   nativeId?: string;
   parentNativeId?: string;
+  activity?: ActivityChildEvidence;
+  dispatchTitle?: string;
 };
 const MAX_CHILDREN = 128,
   MAX_SCAN_BYTES = 1024 * 1024,
@@ -87,12 +98,60 @@ const scopedId = (parent: SubagentIdentity, salt: string, id: string) =>
 export const subagentObservationId = (parent: SubagentIdentity, salt: string, id: string) =>
   scopedId(parent, salt, `call:${id}`);
 
+export const backgroundActivityId = (
+  parent: SubagentIdentity,
+  salt: string,
+  nativeId: string,
+  fromTask = false,
+) => scopedId(parent, salt, `${fromTask ? "background-task" : "background"}:${nativeId}`);
+
+type ActivityLinks = { callByNative: Map<string, string>; nativeByCall: Map<string, string> };
+// The managed publishers and history reader share these verified pairs for this process only.
+const activityLinks = new Map<string, ActivityLinks>();
+
+function linksFor(parent: SubagentIdentity, salt: string, create: boolean) {
+  const key = scopedId(parent, salt, "activity-links");
+  const current = activityLinks.get(key);
+  if (!current && !create) return;
+  const links = current ?? {
+    callByNative: new Map<string, string>(),
+    nativeByCall: new Map<string, string>(),
+  };
+  activityLinks.delete(key);
+  activityLinks.set(key, links);
+  if (activityLinks.size > 256) activityLinks.delete(activityLinks.keys().next().value!);
+  return links;
+}
+
+function rememberActivityLink(links: ActivityLinks, call: string, native: string): void {
+  if (
+    !safeId.test(call) ||
+    !safeId.test(native) ||
+    links.callByNative.has(native) ||
+    links.nativeByCall.has(call)
+  )
+    return;
+  links.callByNative.set(native, call);
+  links.nativeByCall.set(call, native);
+  if (links.callByNative.size <= MAX_CHILDREN) return;
+  const oldest = links.callByNative.keys().next().value!;
+  links.nativeByCall.delete(links.callByNative.get(oldest)!);
+  links.callByNative.delete(oldest);
+}
+
+function observeActivityLinks(links: ActivityLinks, observations: SubagentObservation[]): void {
+  for (const { id, nativeAgentId, status } of observations.slice(0, MAX_CHILDREN))
+    if (nativeAgentId && statuses.has(status)) rememberActivityLink(links, id, nativeAgentId);
+}
+
 /** Safe synchronous projection for native progress publications; never forwards private fields. */
 export function projectSubagentObservations(
   parent: SubagentParent,
   salt: string,
   observations: SubagentObservation[],
 ) {
+  if (observations.some(({ nativeAgentId }) => nativeAgentId))
+    observeActivityLinks(linksFor(parent, salt, true)!, observations);
   const ids = new Map(
     observations
       .filter((value) => safeId.test(value.id))
@@ -112,13 +171,22 @@ export function projectSubagentObservations(
         ? { updatedAt: value.updatedAt }
         : {}),
     }));
-  return {
+  const catalog: SubagentCatalog = {
     version: 1 as const,
     sessionId: parent.sessionId,
     agents,
     truncated: observations.length > MAX_CHILDREN,
     partial: true as const,
   };
+  activityEvidence.set(catalog, {
+    children: new Map(
+      observations.flatMap((value) => {
+        const id = ids.get(value.id);
+        return id ? [[id, { title: activityTitle(value.name) }]] : [];
+      }),
+    ),
+  });
+  return catalog;
 }
 
 function activeCodexChildren(
@@ -312,7 +380,11 @@ async function codexHeader(
     closeSync(fd);
   }
 }
-function codexTurn(rows: Record<string, any>[]): { status: SubagentStatus; turnId: string | null } {
+function codexTurn(rows: Record<string, any>[]): {
+  status: SubagentStatus;
+  turnId: string | null;
+  time?: string;
+} {
   for (const row of [...rows].reverse()) {
     if (row.type !== "event_msg") continue;
     const type = row.payload?.type;
@@ -321,14 +393,49 @@ function codexTurn(rows: Record<string, any>[]): { status: SubagentStatus; turnI
       return {
         status: codexErrorText(row.payload?.error) ? "failed" : "completed",
         turnId: typeof turnId === "string" ? turnId : null,
+        time: activityTime(row.timestamp),
       };
     if (["turn_aborted", "task_aborted"].includes(type))
-      return { status: "stopped", turnId: typeof turnId === "string" ? turnId : null };
+      return {
+        status: "stopped",
+        turnId: typeof turnId === "string" ? turnId : null,
+        time: activityTime(row.timestamp),
+      };
     if (["task_started", "turn_started"].includes(type))
-      return { status: "unknown", turnId: typeof turnId === "string" ? turnId : null };
+      return {
+        status: "unknown",
+        turnId: typeof turnId === "string" ? turnId : null,
+        time: activityTime(row.timestamp),
+      };
   }
   return { status: "unknown", turnId: null };
 }
+
+function firstCodexChildMessage(rows: Record<string, any>[]): string {
+  for (const { type, payload } of rows) {
+    const text =
+      type === "event_msg" && payload?.type === "user_message"
+        ? payload.message
+        : type === "response_item" &&
+            payload?.type === "message" &&
+            payload.role === "user" &&
+            Array.isArray(payload.content)
+          ? payload.content.find((part: any) => part?.type === "input_text")?.text
+          : undefined;
+    if (typeof text === "string" && text.trim() && !text.trimStart().startsWith("<"))
+      return firstActivitySentence(text);
+  }
+  return "";
+}
+
+type ActivityHistoryEntry = ActivityChildEvidence & { id: string };
+type SubagentActivityReader = {
+  parentHistory(rows: Record<string, unknown>[]): {
+    children: ReadonlyMap<string, ActivityHistoryEntry>;
+    background: readonly ActivityHistoryEntry[];
+  };
+  childPrompt(rows: Record<string, unknown>[]): { title: string; startedAt?: string };
+};
 
 /** Parent-scoped, read-only projection. No native ids, filesystem paths or control handles leave it. */
 export class SessionSubagents {
@@ -343,7 +450,10 @@ export class SessionSubagents {
     string,
     Map<string, { turnId: string; identity: string; status: SubagentStatus }>
   >();
-  constructor(readonly salt: string) {}
+  constructor(
+    readonly salt: string,
+    private readonly activityReader: SubagentActivityReader,
+  ) {}
   clear(): void {
     this.#paging.clear();
     this.#rows.clear();
@@ -406,12 +516,21 @@ export class SessionSubagents {
     observations: SubagentObservation[] = [],
   ) {
     const sources = await this.#sources(parent, codex, observations);
-    return {
+    const catalog: SubagentCatalog = {
       version: 1 as const,
       sessionId: parent.sessionId,
       agents: sources.values.map((value) => value.summary),
       truncated: sources.truncated,
     };
+    activityEvidence.set(catalog, {
+      children: new Map(
+        sources.values.flatMap(({ summary, activity }) =>
+          activity ? [[summary.id, activity]] : [],
+        ),
+      ),
+      background: sources.background,
+    });
+    return catalog;
   }
   async events(
     parent: SubagentParent,
@@ -479,6 +598,8 @@ export class SessionSubagents {
   ) {
     if (parent.transcript) sourceIdentity(parent.transcript);
     const sources = new Map<string, Source>();
+    let background: ActivityBackgroundEvidence[] | undefined;
+    let links: ActivityLinks | undefined;
     let truncated = false;
     const budget: ScanBudget = { remaining: MAX_SCAN_BUDGET, truncated: false };
     if (!parent.transcript) {
@@ -555,10 +676,25 @@ export class SessionSubagents {
                 candidate.nativeId,
                 activeCodexChildren(data.values, native.turnId),
               );
+            const selectedTitle = activityTitle(candidate.name);
+            const title =
+              selectedTitle ||
+              firstCodexChildMessage(
+                data.truncated && !isCompressedRollout(file)
+                  ? this.#read(file, budget, HEADER_BYTES, true).values
+                  : data.values,
+              );
             sources.set(candidate.nativeId, {
               nativeId: candidate.nativeId,
               parentNativeId: candidate.parentNativeId,
               transcript: file,
+              activity: {
+                title,
+                startedAt:
+                  activityTime(candidate.startedAt) ??
+                  (native.status === "unknown" ? native.time : undefined),
+                endedAt: native.status !== "unknown" ? native.time : undefined,
+              },
               summary: {
                 id,
                 ...(candidate.parentNativeId !== parent.nativeId
@@ -596,32 +732,30 @@ export class SessionSubagents {
       }
       truncated ||= files.length > MAX_CHILDREN;
       const parentData = this.#read(parent.transcript, budget);
-      const names = new Map<string, string>(),
-        calls = new Map<string, string>(),
-        completions = new Map<string, SubagentStatus>();
-      for (const row of parentData.values) {
-        const blocks = Array.isArray(row.message?.content) ? row.message.content : [];
-        for (const block of blocks) {
-          if (
-            block?.type === "tool_use" &&
-            ["Agent", "Task"].includes(block.name) &&
-            typeof block.id === "string"
-          )
-            calls.set(
-              block.id,
-              name(block.input?.description ?? block.input?.subagent_type, "Claude Code"),
-            );
-          if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
-          const result = row.toolUseResult ?? row.tool_use_result;
-          const native = result?.agentId ?? result?.agent_id;
-          if (typeof native !== "string" || !safeId.test(native)) continue;
-          names.set(native, calls.get(block.tool_use_id) ?? "Claude Code");
-          // A background dispatch response completes the tool call, not the child agent.
-          if (result?.status === "completed" || result?.status === "failed")
-            completions.set(native, result.status);
-          else if (block.is_error === true) completions.set(native, "failed");
-        }
+      const prefix = parentData.truncated
+        ? this.#read(parent.transcript, budget, MAX_SCAN_BYTES, true).values
+        : [];
+      const history = this.activityReader.parentHistory([...prefix, ...parentData.values]);
+      links = linksFor(
+        parent,
+        this.salt,
+        history.children.size > 0 || observations.some(({ nativeAgentId }) => nativeAgentId),
+      );
+      if (links) {
+        for (const [native, call] of history.children) rememberActivityLink(links, call.id, native);
+        observeActivityLinks(links, observations);
       }
+      background = history.background.slice(-MAX_CHILDREN).map((call) => ({
+        toolId: call.id,
+        activity: {
+          id: backgroundActivityId(parent, this.salt, call.id),
+          kind: "background-task",
+          title: call.title,
+          status: call.status ?? "unknown",
+          startedAt: call.startedAt,
+          endedAt: call.endedAt,
+        },
+      }));
       for (const filename of files.slice(0, MAX_CHILDREN)) {
         const native = filename.slice(6, -6),
           file = path.join(folder, filename);
@@ -663,14 +797,25 @@ export class SessionSubagents {
           )
             continue;
           const id = this.#id(parent, native);
+          const call = history.children.get(native);
+          const activityCall = links?.callByNative.get(native);
+          const first = this.activityReader.childPrompt(data.values);
           sources.set(native, {
             transcript: file,
             nativeId: native,
+            dispatchTitle: call?.title,
+            activity: {
+              id: activityCall ? subagentObservationId(parent, this.salt, activityCall) : undefined,
+              title: call?.title || first.title,
+              status: call?.status,
+              startedAt: call?.startedAt ?? first.startedAt,
+              endedAt: call?.endedAt,
+            },
             summary: {
               id,
-              name: names.get(native) ?? "Claude Code",
+              name: call?.title || "Claude Code",
               agent: parent.agent,
-              status: completions.get(native) ?? "unknown",
+              status: call?.status ?? "unknown",
               readable: true,
             },
           });
@@ -679,6 +824,11 @@ export class SessionSubagents {
         }
       }
     }
+    const sourcesByActivity = new Map(
+      [...sources.values()].flatMap((source) =>
+        source.activity?.id ? [[source.activity.id, source] as const] : [],
+      ),
+    );
     const observationIds = new Map(
       observations
         .filter((value) => safeId.test(value.id))
@@ -686,10 +836,10 @@ export class SessionSubagents {
     );
     for (const observation of observations.slice(0, MAX_CHILDREN)) {
       if (!safeId.test(observation.id) || !statuses.has(observation.status)) continue;
-      const native = observation.nativeAgentId,
-        existing = native ? sources.get(native) : undefined;
       // Runtime identity stays stable when the native transcript becomes available later.
       const id = this.#id(parent, `call:${observation.id}`);
+      const native = links ? links.nativeByCall.get(observation.id) : observation.nativeAgentId;
+      const existing = (native ? sources.get(native) : undefined) ?? sourcesByActivity.get(id);
       observationIds.set(observation.id, id);
       const summary: SubagentSummary = {
         id,
@@ -702,12 +852,21 @@ export class SessionSubagents {
         summary.updatedAt = observation.updatedAt;
       if (observation.parentId && observationIds.has(observation.parentId))
         summary.parentId = observationIds.get(observation.parentId);
-      if (existing) existing.summary = summary;
-      else sources.set(`call:${observation.id}`, { summary });
+      const title = activityTitle(observation.name);
+      if (existing) {
+        existing.summary = summary;
+        existing.activity = {
+          ...existing.activity,
+          title: existing.dispatchTitle || title || existing.activity?.title || "",
+        };
+      } else {
+        sources.set(`call:${observation.id}`, { summary, activity: { title } });
+      }
     }
     truncated ||= observations.length > MAX_CHILDREN;
     return {
       values: [...sources.values()].slice(0, MAX_CHILDREN),
+      background,
       truncated: truncated || budget.truncated || sources.size > MAX_CHILDREN,
     };
   }

@@ -32,6 +32,7 @@ export function SessionImagePreview({
         <Dialog.Backdrop className="fixed inset-0 z-[100] bg-black/85" />
         <Dialog.Popup
           data-slot="dialog-content"
+          data-session-image-preview=""
           aria-modal="true"
           initialFocus={close}
           finalFocus={returnFocus}
@@ -50,7 +51,8 @@ export function SessionImagePreview({
           <Dialog.Close
             ref={close}
             aria-label={closeLabel}
-            className="fixed top-[max(1rem,env(safe-area-inset-top))] right-[max(1rem,env(safe-area-inset-right))] grid size-11 place-items-center rounded-full bg-black/50 text-white transition-colors hover:bg-black/75 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            data-slot="session-image-preview-close"
+            className="fixed top-[max(1rem,env(safe-area-inset-top))] right-[max(1rem,env(safe-area-inset-right))] grid size-11 place-items-center rounded-full border border-white/20 bg-black/75 text-white transition-colors hover:bg-black/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           >
             <X aria-hidden="true" className="size-6" />
           </Dialog.Close>

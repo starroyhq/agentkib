@@ -19,7 +19,7 @@ export const codePairingCopy: Record<
     code: "授權碼",
     connect: "連線並開始使用",
     scope:
-      "授權後可存取 AgentKib 的全部工作區（包括之後新增的工作區），控制任務、處理審批及查看檔案和產物。",
+      "授權後可存取 AgentKib 的全部工作區（包括之後新增的工作區），控制任務、處理核准及查看檔案和產物。",
     safety: "授權碼 5 分鐘內有效，僅可使用一次。",
   },
   "en-US": {

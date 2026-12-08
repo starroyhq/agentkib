@@ -99,7 +99,7 @@ export async function leadOverview(
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return {
     sessionId,
-    ...(reportWait && { reportWait }),
+    ...(reportWait && { reportWait: { count: reportWait.count, since: reportWait.since } }),
     // Keep dormant assignments accessible for removal from the project panel.
     paused: !enabled || current.paused,
     reason: enabled ? current.reason : ANTIGRAVITY_ACP_DISABLED,

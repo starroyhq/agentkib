@@ -180,7 +180,7 @@ export function runtimeHandshake(
     protocolVersion: PROTOCOL_VERSION,
     runtime: { name: "agentkib-typescript", version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" },
     pid: process.pid,
-    capabilities: [...REMOTE_CAPABILITIES.runtime],
+    capabilities: [...REMOTE_CAPABILITIES.runtime, REMOTE_CAPABILITIES.access.sendQueueVersion],
     boot,
   };
 }

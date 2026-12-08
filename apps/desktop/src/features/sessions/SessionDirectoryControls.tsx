@@ -123,9 +123,10 @@ export function SessionDirectoryControls({
         aria-current={newSessionActive ? "page" : undefined}
         aria-keyshortcuts={ariaShortcut(newSessionShortcut)}
         disabled={newSessionState !== "ready"}
+        data-session-disabled-action={newSessionState !== "ready" || undefined}
         onClick={() => startDesktopNewSession(hub)}
         className={cn(
-          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent pointer-coarse:min-h-11",
+          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11",
           hasAgentFilter && "mt-1.5",
           newSessionActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
         )}
@@ -134,7 +135,7 @@ export function SessionDirectoryControls({
         <span className="min-w-0 flex-1 truncate">{tr("sessions.newConversation")}</span>
         <kbd
           className={cn(
-            "shrink-0 font-sans text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 tabular-nums group-hover/new-session:text-muted-foreground @max-[13rem]:hidden",
+            "shrink-0 font-sans text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 tabular-nums group-hover/new-session:text-muted-foreground group-disabled/new-session:text-muted-foreground @max-[13rem]:hidden",
             newSessionActive && "text-muted-foreground",
           )}
           aria-hidden
@@ -180,7 +181,7 @@ export function SessionDirectoryControls({
             >
               <SlidersHorizontal size={15} aria-hidden="true" />
               {activeFilterCount > 0 && (
-                <span className="absolute -top-1 -right-1 grid size-5 place-items-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                <span className="absolute -top-1 -right-1 grid size-5 place-items-center rounded-full bg-status-running text-[11px] font-medium text-white dark:text-[#111215]">
                   {activeFilterCount}
                 </span>
               )}

@@ -1,8 +1,14 @@
 import { ApiError, type Access, type WebClient } from "@agentkib/web-client";
 import { useMemo, useSyncExternalStore } from "react";
+import { inlineArtifactImageCache } from "../../inline-artifact-image-cache";
 import { clearMessageImageCache, type MessageImageLoader } from "../../message-image-cache";
 import type { SessionPlatform } from "../../session-platform";
 import { capabilityAccessBinding } from "../../use-session-capabilities";
+
+function clearSessionImageCaches(scope?: string) {
+  clearMessageImageCache(scope);
+  inlineArtifactImageCache.clear(scope);
+}
 
 type Owner = {
   client: WebClient;
@@ -118,7 +124,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     if (!base) return;
     for (const [key, state] of sessionScopes)
       if (state.base === base) {
-        clearMessageImageCache(state.scope);
+        clearSessionImageCaches(state.scope);
         sessionScopes.delete(key);
       }
   }
@@ -129,7 +135,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
       owner.verified = false;
       if (owner.client.connection.type === "lan-http") owner.readAfterPending = true;
     }
-    clearMessageImageCache();
+    clearSessionImageCaches();
     sessionScopes.clear();
     publishImageAccess();
   }
@@ -290,20 +296,20 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     sessionScopes.set(key, state);
     if (sessionScopes.size > 256) {
       const oldest = sessionScopes.keys().next().value!;
-      clearMessageImageCache(sessionScopes.get(oldest)!.scope);
+      clearSessionImageCaches(sessionScopes.get(oldest)!.scope);
       sessionScopes.delete(oldest);
     }
     return state;
   }
   function advanceSessionScope(state: SessionScope, sessionId: string, blocked: boolean) {
-    clearMessageImageCache(state.scope);
+    clearSessionImageCaches(state.scope);
     state.scope = JSON.stringify([state.base, sessionId, ++nextNonce]);
     state.blocked = blocked;
   }
   function forgetSessionImages(client: WebClient, sessionId: string) {
     if (owner?.client !== client || !owner.binding) return;
     const key = JSON.stringify([owner.binding, sessionId]);
-    clearMessageImageCache(key);
+    clearSessionImageCaches(key);
     const state = sessionScopes.get(key);
     if (state && !state.blocked) advanceSessionScope(state, sessionId, true);
   }
@@ -356,6 +362,18 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
   ): MessageImageLoader {
     const cacheScope = sessionImageCacheScope(client, access, sessionId, indexEnabled);
     const currentOwner = owner;
+    const isScopeCurrent = () =>
+      isCurrent() && sessionImageCacheScope(client, access, sessionId, indexEnabled) === cacheScope;
+    const inlineArtifactScope =
+      cacheScope && access?.device?.files
+        ? {
+            key: cacheScope,
+            isCurrent: isScopeCurrent,
+            invalidate: () => {
+              if (isScopeCurrent()) invalidateSessionImages(client);
+            },
+          }
+        : undefined;
     const awaitingAccess =
       !cacheScope &&
       !!owner &&
@@ -381,11 +399,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     return Object.assign(
       async (imageId: string, signal: AbortSignal) => {
         const proof = revision;
-        const current = () =>
-          proof === revision &&
-          isCurrent() &&
-          !signal.aborted &&
-          sessionImageCacheScope(client, access, sessionId, indexEnabled) === cacheScope;
+        const current = () => proof === revision && !signal.aborted && isScopeCurrent();
         if (!cacheScope || !current()) abortImageRead();
         try {
           const result = await client.sessionImage(sessionId, imageId, signal);
@@ -401,7 +415,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
           throw error;
         }
       },
-      { cacheScope, awaitingAccess, retryAccess },
+      { cacheScope, awaitingAccess, retryAccess, inlineArtifactScope },
     );
   }
   return {

@@ -505,7 +505,7 @@ async function fixture({
     queued,
     // Seed app-server's FIFO as it would have been before AgentKib owned the queue.
     // Go through the native RPC so the fixture retains IDs and payloads for restart checks.
-    enqueueLegacyNative: async (text: string) => {
+    enqueueNativeBeforeUpgrade: async (text: string) => {
       expect(latest()?.status).toBe("inProgress");
       const clientUserMessageId = randomUUID();
       const input = [{ type: "text", text }];
@@ -633,7 +633,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   it("reports an immediate upgrade continuation before its completion and the original queue", async () => {
     const f = await fixture({ finishContinuationImmediately: true });
     const lead = await f.assignLead();
-    await f.enqueueLegacyNative("Original queued task");
+    await f.enqueueNativeBeforeUpgrade("Original queued task");
     const queuedId = f.queued[0]!.id;
     await f.before.update();
     expect(f.nativeRuns).toEqual(["Original task"]);
@@ -798,7 +798,8 @@ describe("Codex quit continuation through the backend runtime", () => {
     async (exit) => {
       const f = await fixture();
       if (exit !== "quit") f.appendLongTurnOutput();
-      for (const text of ["First queued", "Second queued"]) await f.enqueueLegacyNative(text);
+      for (const text of ["First queued", "Second queued"])
+        await f.enqueueNativeBeforeUpgrade(text);
       const lead = await f.assignLead();
       const originalIds = f.queued.map((item) => item.id);
       const preview = await f.before.preview();
@@ -1030,7 +1031,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     async (change) => {
       const f = await fixture();
       f.appendLongTurnOutput();
-      await f.enqueueLegacyNative("First queued");
+      await f.enqueueNativeBeforeUpgrade("First queued");
       await f.before.update();
       const journalFile = join(f.data, "quit-work.json");
       const journal = JSON.parse(readFileSync(journalFile, "utf8")) as {
@@ -1105,7 +1106,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     "holds a logged-out upgrade continuation %s",
     async (when) => {
       const f = await fixture({ signOutOnReorder: when === "after reorder" });
-      await f.enqueueLegacyNative("First queued");
+      await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
       await f.before.update();
       if (when === "before enqueue") f.signOut();
@@ -1142,7 +1143,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     async (scenario) => {
       const incompleteQueue = scenario === "unsafe queue at quit";
       const f = await fixture({ incompleteQueue, cannotReorder: !incompleteQueue });
-      await f.enqueueLegacyNative("First queued");
+      await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
       const preview = await f.before.preview();
       expect(preview.work).toContainEqual(
@@ -1185,7 +1186,7 @@ describe("Codex quit continuation through the backend runtime", () => {
 
   it("keeps a lost continuation enqueue unconfirmed across restart without resubmitting", async () => {
     const f = await fixture({ lostContinuationAdd: true });
-    await f.enqueueLegacyNative("First queued");
+    await f.enqueueNativeBeforeUpgrade("First queued");
     const preview = await f.before.preview();
     const id = preview.work.find((item) => item.agent === "codex")!.id;
     await f.before.quit(preview.ticket);

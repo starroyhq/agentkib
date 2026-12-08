@@ -1,3 +1,4 @@
+import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
 import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
@@ -72,6 +73,7 @@ export class CodexHostQueue {
     changed: (id: string) => void,
     options: Options,
     private readonly readNative: (id: string) => Promise<NativeQueue>,
+    queuedReports?: ConstructorParameters<typeof SerialSessionQueue>[8],
   ) {
     this.serial = new SerialSessionQueue(
       dataDir,
@@ -91,6 +93,7 @@ export class CodexHostQueue {
       changed,
       undefined,
       options,
+      queuedReports,
     );
   }
 
@@ -149,7 +152,12 @@ export class CodexHostQueue {
     return true;
   }
 
-  control(value: Record<string, unknown>, delegated: boolean, assertEnqueue: () => void) {
+  control(
+    value: Record<string, unknown>,
+    delegated: boolean,
+    assertEnqueue: () => void,
+    report?: LeadReportDispatch,
+  ) {
     if (
       typeof value.sessionId !== "string" ||
       value.ownerWaitOnly ||
@@ -188,10 +196,10 @@ export class CodexHostQueue {
       )
     ) {
       return this.#nativeReorderPrefix(sessionId).then((prefix) =>
-        this.serial.control(request, delegated, undefined, assertEnqueue, prefix),
+        this.serial.control(request, delegated, report, assertEnqueue, prefix),
       );
     }
-    return this.serial.control(request, delegated, undefined, assertEnqueue);
+    return this.serial.control(request, delegated, report, assertEnqueue);
   }
 
   generation(id: string) {

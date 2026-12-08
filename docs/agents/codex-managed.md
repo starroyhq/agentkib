@@ -188,9 +188,9 @@ Web 将 Codex 控制和管理操作的 requestId、sessionId/workspaceId、kind 
 
 `POST /api/web/v1/codex/<action>` 保留兼容 `inspect`、`resume`、`steer`、原生 `queue-add/update/delete/reorder`、`rename/archive/unarchive/fork/settings`，另有 `compact`（`thread/compact/start`）和 `terminals-clean`（`thread/backgroundTerminals/clean`），两者按发送权限授权；`delete`（`thread/delete`）与重命名、归档一样按整理权限授权。写操作携带唯一 requestId、bootId 和适用的 expectedRevision。inspect 只读核对，不发送模型消息；内部 resume 不要求用户勾选，仍由官方 writer 锁决定是否成功。正常输入区不再提供手动 resume 入口。
 
-CLI 0.148.0 至 0.167.0 的已核实稳定版本中，AgentKib 为托管会话保存待发消息。原生确认空闲时，每次只派一项。原生忙时收回本次尚未开轮的项，等下一次原生完成或空闲通知。结果无法确认时保留原请求，等核对或人工处理。0.147.0 无原生队列，宿主确认空闲后直接派发。其他有原生队列的 CLI 仍按原来的原生流程处理。
+CLI 0.148.0 至 0.167.0 的已核实稳定版本中，AgentKib 为托管会话保存待发消息。原生确认空闲时，每次只派一项。原生忙时收回本次尚未开轮的项，等下一次原生完成或空闲通知。结果无法确认时保留原请求。宿主核对原生队列和轮次，确认未派发后才允许删除或恢复该项。0.147.0 无原生队列，宿主确认空闲后直接派发。其他有原生队列的 CLI 仍按原来的原生流程处理。
 
-升级前的原生项和从其他 Codex 客户端排的消息继续由 Codex 处理，也可能在额度不足时被原生取走。原生中断后暂停时，宿主可按自身条目 ID 开轮，旧原生项仍等到原生恢复。`queue-start` 不对客户端开放。含附件的旧原生条目仍只支持删除后重新添加。队列投影不返回本机绝对附件路径。
+升级前的原生项和从其他 Codex 客户端排的消息继续由 Codex 处理，也可能在额度不足时被原生取走。两种待发项同屏时，可以重排宿主项，原生项保持在前且顺序不变。原生中断后暂停时，宿主可按自身条目 ID 开轮，旧原生项仍等到原生恢复。`queue-start` 不对客户端开放。含附件的旧原生条目仍只支持删除后重新添加。队列投影不返回本机绝对附件路径。
 
 归档使用官方 thread/archive；取消归档恢复历史可见性，下次发送仍须通过自动续接校验。AgentKib 没有自己的归档，归档的会话出现在 Codex Desktop 的归档里。
 

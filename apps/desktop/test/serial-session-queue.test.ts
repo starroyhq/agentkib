@@ -1,3 +1,4 @@
+import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
@@ -184,8 +185,180 @@ function reportPump(f: Awaited<ReturnType<typeof fixture>>, workspace: () => str
   return { service, lead, sent, twoReports: twoReports.promise };
 }
 
+function codexReports(
+  f: Awaited<ReturnType<typeof fixture>>,
+  service: OrchestrationService,
+  suppressWake = false,
+) {
+  const queue = new CodexHostQueue(
+    f.directory,
+    f.queue.bootId,
+    () => ({ agent: "codex", workspaceId: "workspace", nativeId: "native", enabled: true }),
+    async () => ({
+      sessionId: f.sessionId,
+      workspaceId: "workspace",
+      runtimeBootId: f.queue.bootId,
+      revision: 4,
+      status: "idle",
+      sendEnabled: true,
+    }),
+    f.send,
+    f.changed,
+    { reconcile: async () => ({ outcome: "unknown" }) },
+    async () => ({ data: [], complete: true }),
+    () => ({
+      check: service.serialLeadReports.check,
+      return(report) {
+        const wake = service.serialLeadReports.return(report);
+        if (!suppressWake) return wake;
+      },
+    }),
+  );
+  return {
+    serial: queue.serial,
+    queue: (text: string, report?: { beforeDispatch(): void }) =>
+      queue.control(
+        {
+          operation: "queue-add",
+          sessionId: f.sessionId,
+          deviceId: "device-a",
+          requestId: randomUUID(),
+          runtimeBootId: f.queue.bootId,
+          expectedRevision: 4,
+          experimentalEnabled: true,
+          text,
+        },
+        false,
+        () => {},
+        report,
+      ),
+  };
+}
+
 describe("host-scheduled inputs for providers with a serial queue", () => {
   const unknownCodexAttempt = { reconcile: async () => ({ outcome: "unknown" as const }) };
+
+  it.each([
+    "released",
+    "generation changed",
+    "edited then moved",
+    "paused",
+    "different device",
+  ] as const)(
+    "rechecks Codex report authorization after queue acceptance (%s)",
+    async (scenario) => {
+      const f = await fixture("codex", unknownCodexAttempt);
+      const { service, lead } = reportPump(f, () => "workspace");
+      try {
+        const host = codexReports(f, service, scenario === "different device");
+        const authorize = vi.fn();
+        expect(await host.queue("Queued report", { beforeDispatch: authorize })).toMatchObject({
+          accepted: true,
+        });
+        expect(await host.queue("Personal message")).toMatchObject({ accepted: true });
+        if (scenario === "edited then moved") {
+          const [report] = host.serial.list(f.sessionId).data;
+          expect(
+            await f.control(host.serial)("queue-update", {
+              queuedSubmissionId: report!.id,
+              text: "Edited report",
+            }),
+          ).toMatchObject({ accepted: true });
+        }
+        const attempt = await f.prepare(host.serial);
+        if (
+          scenario === "released" ||
+          scenario === "generation changed" ||
+          scenario === "edited then moved"
+        ) {
+          service.registry.remove(f.sessionId);
+          if (scenario !== "released")
+            service.registry.create({ ...lead, createdAt: "2026-12-07T00:01:00.000Z" });
+        } else {
+          service.registry.update(f.sessionId, (current) => {
+            if (scenario === "paused") {
+              current.paused = true;
+              current.reason = "user-paused";
+            } else {
+              current.deviceId = "device-b";
+            }
+          });
+        }
+        expect(await host.serial.schedule(attempt)).toMatchObject({
+          accepted: false,
+          completed: true,
+          controlOutcome: "not-dispatched",
+          reason: REMOTE_ERROR_CODES.accessChanged,
+        });
+        expect(authorize).toHaveBeenCalledOnce();
+        expect(f.requests).toEqual([]);
+        expect(host.serial.list(f.sessionId).data.map(({ text }) => text)).toEqual([
+          "Personal message",
+        ]);
+        expect(
+          service.registry.get(f.sessionId)?.reportDeliveries?.map(({ text }) => text) ?? [],
+        ).toEqual(
+          scenario === "paused" || scenario === "different device" ? ["Queued report"] : [],
+        );
+      } finally {
+        await service.close();
+      }
+    },
+  );
+
+  it.each(["withdrawn", "unknown"] as const)(
+    "rechecks the Codex report before native start and handles withdrawal outcome %s",
+    async (outcome) => {
+      const f = await fixture("codex", unknownCodexAttempt);
+      const { service } = reportPump(f, () => "workspace");
+      try {
+        const host = codexReports(f, service);
+        await host.queue("Queued report", { beforeDispatch() {} });
+        const attempt = await f.prepare(host.serial);
+        const denied = Promise.withResolvers<unknown>();
+        f.send.mockImplementationOnce(
+          async (_request, beforeAdd, _restricted, _item, beforeStart) => {
+            beforeAdd();
+            service.pause(f.sessionId, "user-paused");
+            try {
+              beforeStart();
+              f.requests.push({ text: "Unexpected native start" });
+              return { accepted: true };
+            } catch (error) {
+              denied.resolve(error);
+              return {
+                accepted: false,
+                controlOutcome: outcome === "withdrawn" ? "not-dispatched" : "unknown",
+                reason:
+                  outcome === "withdrawn"
+                    ? REMOTE_ERROR_CODES.accessChanged
+                    : REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+              };
+            }
+          },
+        );
+        expect(await host.serial.schedule(attempt)).toMatchObject({
+          accepted: false,
+          controlOutcome: outcome === "withdrawn" ? "not-dispatched" : "unknown",
+        });
+        expect(await denied.promise).toEqual(new Error(REMOTE_ERROR_CODES.accessChanged));
+        expect(f.requests).toEqual([]);
+        const kept = host.serial.list(f.sessionId).data;
+        const handedBack = service.registry.get(f.sessionId)?.reportDeliveries ?? [];
+        if (outcome === "withdrawn") {
+          expect(kept).toEqual([]);
+          expect(handedBack).toMatchObject([{ text: "Queued report" }]);
+        } else {
+          expect(kept).toMatchObject([
+            { id: attempt.itemId, requestId: attempt.requestId, status: "unknown" },
+          ]);
+          expect(handedBack).toEqual([]);
+        }
+      } finally {
+        await service.close();
+      }
+    },
+  );
 
   it("retains or edits Codex attachments without projecting their paths", async () => {
     const f = await fixture("codex", unknownCodexAttempt);
@@ -236,7 +409,9 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
   });
 
   it("keeps the native Codex fence through delete and resume until the attempt is settled", async () => {
-    const reconcile = vi.fn(async () => ({ outcome: "unknown" as const }));
+    const reconcile = vi
+      .fn<NonNullable<ConstructorParameters<typeof SerialSessionQueue>[7]>["reconcile"]>()
+      .mockResolvedValue({ outcome: "not-dispatched" });
     const f = await fixture("codex", { reconcile });
     const control = f.control();
     await control("queue-add", { text: "Unconfirmed native add" });
@@ -262,10 +437,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await expect(control("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
     expect(f.queue.list(f.sessionId).data[0]?.requestId).toBe(first.requestId);
     expect(f.requests).toEqual([]);
+
+    await f.queue.scheduleList();
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
+    expect(await control("queue-delete", { queuedSubmissionId: first.itemId })).toMatchObject({
+      accepted: true,
+    });
+    expect(await control("queue-resume")).toMatchObject({ accepted: true });
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
   });
 
   it.each(["unknown", "read error"] as const)(
-    "retries an unconfirmed Codex attempt after a %s in the same process",
+    "retries an unconfirmed Codex attempt after a first read of %s in the same process",
     async (firstRead) => {
       const reconcile = vi
         .fn<NonNullable<ConstructorParameters<typeof SerialSessionQueue>[7]>["reconcile"]>()

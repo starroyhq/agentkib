@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -335,6 +336,7 @@ export class SerialSessionQueue {
     scope: QueueScope,
     item: ClaudeHostWork,
     outcome: "accepted" | "not-dispatched",
+    status: "unknown" | "dispatched" = "unknown",
   ) {
     this.#store.update(scope.key, (state, database) => {
       const current = state.work.find(
@@ -342,7 +344,7 @@ export class SerialSessionQueue {
           work.id === item.id &&
           work.requestId === item.requestId &&
           work.deviceId === item.deviceId &&
-          work.status === "unknown",
+          work.status === status,
       );
       if (!current) return;
       if (outcome === "not-dispatched")
@@ -615,15 +617,19 @@ export class SerialSessionQueue {
         // the host row here would discard the proof needed to settle that attempt.
         if (codex && item.status === "unknown")
           return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-        if (!structured && request.operation === "queue-update") {
-          const origin = queuedLeadReportOrigin(
-            database,
-            scope.sessionId,
-            item.id,
-            item.originRequestId,
-          );
+        const canTrackReport =
+          !structuredQueueOptions[scope.agent] && request.operation === "queue-update";
+        const origin = canTrackReport
+          ? queuedLeadReportOrigin(database, scope.sessionId, item.id, item.originRequestId)
+          : undefined;
+        if (canTrackReport) {
           if (report && origin?.generation !== leadGeneration)
             return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
+          if (
+            origin !== undefined &&
+            (request.input || request.historyReferences || request.historyInputHash)
+          )
+            return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
           // An edit can replace the origin request ID, but cannot change report ownership.
           receipt.projectAgentLeadCreatedAt = origin === null ? null : origin?.generation;
           if (origin)
@@ -631,7 +637,10 @@ export class SerialSessionQueue {
               ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
               : origin.routing;
         }
-        if (item.originRequestId && (request.operation === "queue-delete" || !structured)) {
+        if (
+          item.originRequestId &&
+          (request.operation === "queue-delete" || !structured || origin !== undefined)
+        ) {
           state.settledRequests.push(item.originRequestId);
           state.settledRequests = state.settledRequests.slice(-200);
         }
@@ -655,7 +664,7 @@ export class SerialSessionQueue {
           item.requiresAttachments =
             Array.isArray(item.input) && item.input.some(({ type }) => type !== "text");
         }
-        if (!structured) item.originRequestId = request.requestId;
+        if (!structured || origin !== undefined) item.originRequestId = request.requestId;
         item.editedByDeviceId = request.deviceId;
         if (
           isActionPause(state) &&
@@ -888,6 +897,34 @@ export class SerialSessionQueue {
     let dispatched = false;
     let reportRefused = false;
     let reportToReturn: QueuedLeadReport | undefined;
+    const checkReport = (database: DatabaseSync, item: ClaudeHostWork) => {
+      if (structuredQueueOptions[scope.agent]) return;
+      const origin = queuedLeadReportOrigin(
+        database,
+        scope.sessionId,
+        item.id,
+        item.originRequestId,
+      );
+      if (origin === undefined) return;
+      if (
+        origin &&
+        retainedLeadGeneration(database, scope.sessionId) === origin.generation &&
+        typeof item.input === "string"
+      ) {
+        const candidate = {
+          sessionId: scope.sessionId,
+          deviceId: item.deviceId,
+          itemId: item.id,
+          text: item.input,
+          ...origin,
+        };
+        const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
+        if (decision === "send") return;
+        if (decision === "return") reportToReturn = candidate;
+      }
+      reportRefused = true;
+      throw new Error(REMOTE_ERROR_CODES.accessChanged);
+    };
     const assertCurrent = () => {
       if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
       if (
@@ -908,37 +945,18 @@ export class SerialSessionQueue {
         )
       )
         throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+      if (
+        codex &&
+        !withManagedLedgerReader(this.#store.dataDir, (database) => {
+          checkReport(database, permit.item);
+          return true;
+        })
+      )
+        throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
     };
     const beforeNativeDispatch = () => {
       assertCurrent();
-      this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
-        if (structuredQueueOptions[scope.agent]) return;
-        const origin = queuedLeadReportOrigin(
-          database,
-          scope.sessionId,
-          item.id,
-          item.originRequestId,
-        );
-        if (origin === undefined) return;
-        if (
-          origin &&
-          retainedLeadGeneration(database, scope.sessionId) === origin.generation &&
-          typeof item.input === "string"
-        ) {
-          const candidate = {
-            sessionId: scope.sessionId,
-            deviceId: item.deviceId,
-            itemId: item.id,
-            text: item.input,
-            ...origin,
-          };
-          const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
-          if (decision === "send") return;
-          if (decision === "return") reportToReturn = candidate;
-        }
-        reportRefused = true;
-        throw new Error(REMOTE_ERROR_CODES.accessChanged);
-      });
+      this.#store.dispatched(scope.key, permit.item.id, checkReport);
       if (!codex) this.#permits.delete(request.permitId);
       dispatched = true;
     };
@@ -987,7 +1005,8 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
-    if (!dispatched && reportRefused) {
+    // If an add already ran, only a positive withdrawal permits a report handoff.
+    if (reportRefused && (!dispatched || result.controlOutcome === "not-dispatched")) {
       let wake: (() => void) | void = undefined;
       if (reportToReturn) {
         try {
@@ -995,7 +1014,9 @@ export class SerialSessionQueue {
           if (!authority) throw new Error("report-pump-unavailable");
           wake = authority.return(reportToReturn);
         } catch {
-          this.#store.releaseClaim(scope.key, permit.item.id);
+          if (dispatched)
+            this.#settleCodexDispatch(scope, permit.item, "not-dispatched", "dispatched");
+          else this.#store.releaseClaim(scope.key, permit.item.id);
           return refusal(REMOTE_ERROR_CODES.workerBusy);
         }
       }

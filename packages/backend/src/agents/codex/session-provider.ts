@@ -437,6 +437,7 @@ type CodexSessionHost = {
   isShuttingDown(): boolean;
   isClosing(): boolean;
   userDelegationPaused?(sessionId: string): boolean;
+  serialLeadReports?: ConstructorParameters<typeof CodexHostQueue>[8];
   assertOpen(): void;
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -560,6 +561,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.host.observeLane((observer) => observer.taskStarted?.(id, origin, turnId)),
       },
       (sessionId) => this.#nativeQueue({ operation: "queue-list", sessionId }),
+      host.serialLeadReports,
     );
     this.#desktopFollower = new CodexDesktopFollower({
       dataDir: host.dataDir,
@@ -797,9 +799,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: { beforeDispatch(): void },
     beforeDecisionDispatch?: () => void,
   ) {
-    const queued = this.#hostQueue.control(value, false, () =>
-      this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy),
-    );
+    const enqueue = () =>
+      this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
+    const queued = this.#hostQueue.control(value, false, enqueue, report);
     if (queued) return queued;
     const result = this.host.admitControl(value, (request, fingerprint) =>
       this.#codexControl(request, fingerprint, {

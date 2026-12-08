@@ -1,0 +1,59 @@
+{
+  "subagentCatalog": [
+    {
+      "id": "probe-01",
+      "createdAt": 1796169600000,
+      "mode": "one-shot",
+      "label": "Review the migrations"
+    },
+    {
+      "id": "probe-02",
+      "createdAt": 1796169660000,
+      "mode": "one-shot",
+      "label": "Check build output"
+    },
+    {
+      "id": "probe-03",
+      "createdAt": 1796169720000,
+      "mode": "one-shot",
+      "label": "Check build output"
+    },
+    {
+      "id": "probe-04",
+      "createdAt": 1796169780000,
+      "mode": "continuable",
+      "label": "Compare reference notes"
+    },
+    { "id": "probe-05", "createdAt": 1796169840000, "mode": "external", "label": null },
+    {
+      "id": "probe-06",
+      "createdAt": 1796169900000,
+      "mode": "one-shot",
+      "label": "Review permissions"
+    },
+    {
+      "id": "probe-07",
+      "createdAt": 1796169960000,
+      "mode": "one-shot",
+      "label": "Check the preview"
+    },
+    {
+      "id": "probe-08",
+      "createdAt": 1796170020000,
+      "mode": "one-shot",
+      "label": "Review the index"
+    },
+    { "id": "probe-09", "createdAt": null, "mode": "unknown", "label": "\u0000\u200b  " }
+  ],
+  "subagentTiming": {
+    "probe-01": { "settledMs": 40, "lastTurnCompleted": true },
+    "probe-02": { "settledMs": 42, "lastTurnCompleted": true },
+    "probe-03": { "settledMs": 7, "lastTurnCompleted": true },
+    "probe-04": { "settledMs": 16, "lastTurnCompleted": false },
+    "probe-05": { "settledMs": 0 },
+    "probe-06": { "active": true, "settledMs": 0 },
+    "probe-07": { "settledMs": 9, "lastTurnCompleted": true },
+    "probe-08": { "settledMs": 1, "lastTurnCompleted": true },
+    "probe-09": { "settledMs": 0 }
+  }
+}

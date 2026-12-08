@@ -1,4 +1,5 @@
-import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
+import { SessionHeaderStatus, SessionPanelsContext, SessionSendQueue } from "@agentkib/session-ui";
+import { useState } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,6 +42,92 @@ beforeEach(() => {
   vi.mocked(useSession).mockImplementation(() => state);
 });
 afterEach(cleanup);
+
+it("clears a transcript line range when the file panel closes or changes scope", async () => {
+  const artifact = {
+    id: "report",
+    name: "report.txt",
+    kind: "file",
+    mime: "text/plain",
+    previewKind: "text",
+    revision: "revision",
+    size: 13,
+  };
+  const request = vi.fn(async (path: string) => {
+    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
+    if (path.startsWith("artifacts/resolve?")) return { artifact };
+    if (path.startsWith("artifacts?")) return { artifacts: [artifact] };
+    if (path.startsWith("files/text?")) return { text: "first\nsecond\n" };
+    throw new Error(`unexpected path ${path}`);
+  });
+  state = {
+    ...state,
+    online: true,
+    access: {
+      ...state.access!,
+      status: "approved",
+      bootId: "boot-1",
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        files: true,
+        send: false,
+        approve: false,
+        attachments: false,
+      },
+    },
+    current: { ...state.current!, workspace_id: "workspace" },
+    client: { request } as never,
+    page: {
+      ...state.page!,
+      events: [message("tail", "[Referenced line](file:///project/report.txt#L2)")],
+    },
+  };
+  function Conversation() {
+    const [filesOpen, setFilesOpen] = useState(false);
+    return (
+      <SessionPanelsContext
+        value={{ filesOpen, setFilesOpen, actionsOpen: false, setActionsOpen: () => {} }}
+      >
+        <button onClick={() => setFilesOpen(true)}>Open file list</button>
+        <SessionReader />
+      </SessionPanelsContext>
+    );
+  }
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
+  try {
+    const view = render(<Conversation />);
+    const link = () => screen.getByRole("button", { name: "Referenced line" });
+    fireEvent.click(link());
+    expect(await screen.findByText("second", { selector: "mark" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件面板" }));
+    expect(await screen.findByRole("button", { name: "Referenced line" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open file list" }));
+    expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
+    expect(screen.queryByText("second", { selector: "mark" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件面板" }));
+
+    fireEvent.click(link());
+    expect(await screen.findByText("second", { selector: "mark" })).toBeVisible();
+    state.access = { ...state.access!, bootId: "boot-2" };
+    view.rerender(<Conversation />);
+    fireEvent.click(await screen.findByRole("button", { name: "report.txt" }));
+    expect(await screen.findByText("first second", { selector: "pre" })).toBeVisible();
+    expect(screen.queryByText("second", { selector: "mark" })).toBeNull();
+    expect(
+      request.mock.calls.filter(([path]) => path.startsWith("artifacts/resolve?")),
+    ).toHaveLength(2);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("replaces the Web composer during a verified restart and restores text and attachments", async () => {
   state = {
@@ -1253,3 +1340,85 @@ describe("conversation reading position", () => {
     await waitFor(() => expect(node.scrollTop).toBe(900));
   });
 });
+
+it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
+  "renders Claude visible updates as ordinary replies without a summary label in %s",
+  (locale) => {
+    const turnId = "claude-turn";
+    state = {
+      ...state,
+      locale,
+      t: dictionaries[locale],
+      current: { ...state.current!, agent: "claude-code" },
+      page: {
+        events: [
+          {
+            id: "prompt",
+            kind: "user-message",
+            content: "Check the workspace",
+            turn_id: turnId,
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "first-tool",
+            kind: "tool-summary",
+            content: "",
+            turn_id: turnId,
+            tool_name: "Read",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "claude-update",
+            kind: "agent-message",
+            content: "Checked the configuration files and moving to tests.",
+            turn_id: turnId,
+            message_phase: "commentary",
+            claude_update_summary: true,
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "second-tool",
+            kind: "tool-summary",
+            content: "",
+            turn_id: turnId,
+            tool_name: "Write",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "final-answer",
+            kind: "agent-message",
+            content: "All checks are complete.",
+            turn_id: turnId,
+            message_phase: "final_answer",
+            turn_meta: { outcome: "completed" },
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: undefined,
+      },
+    };
+    const { container } = render(<SessionReader />);
+    const update = container.querySelector<HTMLElement>('[data-event-id="claude-update"]')!;
+    const answer = container.querySelector<HTMLElement>('[data-event-id="final-answer"]')!;
+    expect(update).toHaveTextContent("Checked the configuration files and moving to tests.");
+    expect(container.querySelector("[data-claude-update-summary]")).toBeNull();
+    expect(update.className).toBe(answer.className);
+    expect(update.className).not.toContain("text-muted-foreground");
+    expect(screen.queryByText(/·\s*(Summary|摘要|要約)/)).not.toBeInTheDocument();
+    expect(
+      update.parentElement?.querySelector('[data-message-actions="true"]'),
+    ).toBeInTheDocument();
+    const order = Array.from(container.querySelectorAll("[data-process-tools], [data-event-id]"));
+    expect(
+      order.map(
+        (node) => node.getAttribute("data-process-tools") ?? node.getAttribute("data-event-id"),
+      ),
+    ).toEqual(["prompt", "Read", "claude-update", "Write", "final-answer"]);
+  },
+);

@@ -1,7 +1,8 @@
 import { frameOrigin } from "./claude-frame-policy";
-import { claudeToolDetail, redactToolText } from "../../conversation-tools";
+import { claudeToolDetail } from "../../conversation-tools";
 import { truncateUtf8 } from "../../session-event-values";
 import type { ConversationEvent } from "../../session-events";
+import { activityTitle, firstActivitySentence } from "../../session-activity-evidence";
 
 type Json = Record<string, unknown>;
 export type ClaudeSubagentStatus =
@@ -88,6 +89,8 @@ export class ClaudeSubagentState {
   #tools = new Map<string, string>();
   #requests = new Map<string, { owner: string; status: "waiting-input" | "waiting-approval" }>();
 
+  constructor(private readonly onMissingSpawner?: () => void) {}
+
   checkpoint() {
     return structuredClone({
       agents: this.#agents,
@@ -144,7 +147,10 @@ export class ClaudeSubagentState {
     const origin = frameOrigin(frame);
     if (origin.kind === "unattributed") return;
     const owner = origin.kind === "subagent" ? this.#agents.get(origin.spawner) : undefined;
-    if (origin.kind === "subagent" && !owner) return;
+    if (origin.kind === "subagent" && !owner) {
+      this.onMissingSpawner?.();
+      return;
+    }
     if (frame.type === "assistant" || frame.type === "user") {
       const message = record(frame.message) ? frame.message : {};
       const blocks = Array.isArray(message.content) ? message.content.filter(record) : [];
@@ -321,7 +327,7 @@ export class ClaudeSubagentState {
           id,
           spawnToolId: id,
           ...(parent ? { parentId: parent.summary.id } : {}),
-          name: "Agent",
+          name: "",
           agent: "claude-code",
           status: "starting",
           updatedAt: new Date().toISOString(),
@@ -333,13 +339,11 @@ export class ClaudeSubagentState {
       };
       this.#agents.set(id, row);
     }
-    const name =
-      typeof input.description === "string" && input.description.trim()
-        ? input.description
-        : typeof input.subagent_type === "string" && input.subagent_type.trim()
-          ? input.subagent_type
-          : undefined;
-    if (name) row.summary.name = truncateUtf8(redactToolText(name.trim()), 256).content;
+    const title =
+      activityTitle(input.description) ||
+      activityTitle(input.subagent_type) ||
+      firstActivitySentence(input.prompt);
+    if (title) row.summary.name = title;
     row.background ||= input.run_in_background === true;
   }
   #bindNative(row: Observation, value: unknown): void {

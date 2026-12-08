@@ -480,7 +480,7 @@ describe("WebAccessService loopback security boundary", () => {
       expect(after.slice(2)).toEqual(before.slice(2));
       expect(stream.chunks.join("")).toContain("event: unavailable");
       expect(schedule).not.toHaveBeenCalled();
-      expect(wake).toHaveBeenCalledExactlyOnceWith(device);
+      expect(wake).toHaveBeenCalledExactlyOnceWith();
       expect(
         (await http("/api/web/v1/access", { headers: { Cookie: scopedCookie } })).json(),
       ).toMatchObject({
@@ -4055,6 +4055,53 @@ describe("WebAccessService loopback security boundary", () => {
     expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
   });
 
+  it("omits unproven dispatch peer links in history, snapshots, and item updates", async () => {
+    await bootstrap();
+    await pair(false, false);
+    const peer = { label: "Worker", role: "Review", sessionId: "other", messageId: "prompt" };
+    const worker_dispatch = {
+      dispatchId: randomUUID(),
+      direction: "sent",
+      source: "worker-send",
+      status: "queued",
+      peer,
+    };
+    const row = { id: "dispatch", kind: "tool-summary", worker_dispatch };
+    const expected = {
+      ...row,
+      worker_dispatch: {
+        ...worker_dispatch,
+        peer: {
+          label: peer.label,
+          role: peer.role,
+        },
+      },
+    };
+    runtime.mockImplementation(async (params) =>
+      (params as { operation: string }).operation === "events"
+        ? { events: [row], next_cursor: null }
+        : { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true },
+    );
+    const history = await http("/api/web/v1/events?sessionId=s");
+    expect(history.status).toBe(200);
+    expect(history.json().events).toEqual([expected]);
+
+    const stream = openStream();
+    try {
+      await stream.nextFrame("session-ready");
+      const snapshot = stream.nextFrame("session-event");
+      pushEvent("snapshot", { live: {}, items: [row] }, 1);
+      expect(await snapshot).toMatchObject({ payload: { items: [expected] } });
+      expect(stream.chunks.join("")).not.toContain("prompt");
+      const upsert = stream.nextFrame("session-event");
+      pushEvent("item-upsert", row, 2);
+      expect(await upsert).toMatchObject({ payload: expected });
+      expect(stream.chunks.join("")).not.toContain('"sessionId":"other"');
+    } finally {
+      stream.close();
+    }
+  });
+
   it("sends Claude updates only to clients that opt in to history and stream summaries", async () => {
     await bootstrap();
     await pair(true, true);
@@ -5353,43 +5400,335 @@ describe("WebAccessService loopback security boundary", () => {
       status: 409,
       error: "interaction_expired",
       outcome: "not-dispatched",
+      reason: "stale-turn",
     },
-    { runtimeBootId: "other", status: 502, error: "outcome_unknown", outcome: "unknown" },
-  ])("reports expiry only for a correlated runtime refusal ($runtimeBootId)", async (expected) => {
-    await pendingInteractionSnapshot({ approvals: [pendingCommand("ls")] });
+    {
+      runtimeBootId: "other",
+      status: 502,
+      error: "outcome_unknown",
+      outcome: "unknown",
+      reason: "interaction-handled-elsewhere",
+    },
+    {
+      runtimeBootId: "runtime-one",
+      status: 409,
+      error: "interaction_expired",
+      outcome: "not-dispatched",
+      reason: "interaction-answered-elsewhere",
+    },
+    {
+      runtimeBootId: "runtime-one",
+      status: 409,
+      error: "interaction_expired",
+      outcome: "not-dispatched",
+      reason: "interaction-handled-elsewhere",
+    },
+  ])(
+    "keeps stale and uncorrelated provider refusals generic ($runtimeBootId, $reason)",
+    async (expected) => {
+      await pendingInteractionSnapshot({ approvals: [pendingCommand("ls")] });
+      await pair(false, true);
+      const native = runtime.getMockImplementation()!;
+      runtime.mockImplementation(async (value) => {
+        const { operation, requestId } = value as { operation: string; requestId?: string };
+        if (operation !== "approve") return native(value);
+        return {
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          // Missing session correlation cannot prove another submit handled this wait.
+          reason: expected.reason,
+          requestId,
+          runtimeBootId: expected.runtimeBootId,
+        };
+      });
+      const response = await http("/api/web/v1/approve", {
+        method: "POST",
+        body: {
+          bootId,
+          sessionId: "s",
+          turnId: "turn",
+          approvalId: 7,
+          requestId: randomUUID(),
+          expectedRevision: 4,
+          interactionDecisionId: "choice:accept",
+          interactionRuntimeBootId: "runtime-one",
+        },
+      });
+      expect(response.status).toBe(expected.status);
+      expect(response.json()).toMatchObject({
+        error: expected.error,
+        controlOutcome: expected.outcome,
+        ...(expected.error === "interaction_expired" && { reason: "interaction-state-changed" }),
+      });
+    },
+  );
+
+  it("uses a confirmed different decision for the same wait, but preserves an earlier refusal", async () => {
+    const snapshot = await pendingInteractionSnapshot({ approvals: [pendingCommand("ls")] });
     await pair(false, true);
     const native = runtime.getMockImplementation()!;
     runtime.mockImplementation(async (value) => {
-      const { operation, requestId } = value as { operation: string; requestId?: string };
-      if (operation !== "approve") return native(value);
+      const params = value as { operation: string; requestId?: string; sessionId?: string };
+      if (params.operation !== "approve") return native(value);
       return {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason: "stale-turn",
-        requestId,
-        runtimeBootId: expected.runtimeBootId,
+        accepted: true,
+        requestId: params.requestId,
+        sessionId: params.sessionId,
+        runtimeBootId: "runtime-one",
       };
     });
-    const response = await http("/api/web/v1/approve", {
-      method: "POST",
-      body: {
-        bootId,
-        sessionId: "s",
-        turnId: "turn",
-        approvalId: 7,
-        requestId: randomUUID(),
-        expectedRevision: 4,
-        interactionDecisionId: "choice:accept",
-        interactionRuntimeBootId: "runtime-one",
-      },
+    const body = {
+      bootId,
+      sessionId: "s",
+      turnId: "turn",
+      approvalId: 7,
+      expectedRevision: 4,
+      interactionDecisionId: "choice:accept",
+      interactionRuntimeBootId: "runtime-one",
+    };
+    const post = (input: unknown) => http("/api/web/v1/approve", { method: "POST", body: input });
+    const early = { ...body, requestId: randomUUID(), expectedRevision: 3 };
+    expect((await post(early)).json()).toMatchObject({ reason: "interaction-state-changed" });
+    expect((await post({ ...body, requestId: randomUUID() })).status).toBe(200);
+    snapshot.approvals = [];
+    snapshot.revision = 5;
+    expect((await post(early)).json()).toMatchObject({ reason: "interaction-state-changed" });
+    const concurrent = { ...body, requestId: randomUUID() };
+    expect((await post(concurrent)).json()).toMatchObject({
+      error: "interaction_expired",
+      reason: "interaction-handled-elsewhere",
+      controlOutcome: "not-dispatched",
     });
-    expect(response.status).toBe(expected.status);
-    expect(response.json()).toMatchObject({
-      error: expected.error,
-      controlOutcome: expected.outcome,
+    expect(
+      (await post({ ...concurrent, requestId: randomUUID(), turnId: "other-turn" })).json(),
+    ).toMatchObject({ reason: "interaction-state-changed" });
+    snapshot.runtimeBootId = "runtime-two";
+    expect((await post({ ...concurrent, requestId: randomUUID() })).json()).toMatchObject({
+      reason: "interaction-state-changed",
+    });
+    expect(
+      runtime.mock.calls.filter(
+        ([value]) => (value as { operation: string }).operation === "approve",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it.each(["approve", "answer"])(
+    "matches the shared unknown receipt example for %s",
+    async (operation) => {
+      await pendingInteractionSnapshot();
+      await pair(true, true);
+      const requestId = randomUUID();
+      receiptQuery.mockResolvedValueOnce({
+        found: true,
+        requestId,
+        sessionId: "s",
+        operation,
+        status: "unknown",
+        runtimeBootId: "runtime-one",
+      });
+      const { scenarios } = JSON.parse(
+        await readFile(
+          new URL(
+            "../../../../../packages/runtime-protocol/test/fixtures/interaction-refusals.json",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+      const example = scenarios.find(({ id }: { id: string }) => id === "outcome-unknown");
+      const { httpStatus, reason, ...body } = example.response;
+      const response = await http(`/api/web/v1/${operation}`, {
+        method: "POST",
+        body: {
+          bootId,
+          sessionId: "s",
+          turnId: "turn",
+          requestId,
+          expectedRevision: 4,
+          interactionDecisionId: operation === "approve" ? "choice:accept" : "answer",
+          interactionRuntimeBootId: "runtime-one",
+          ...(operation === "approve" ? { approvalId: 7 } : { questionId: "q", answers: {} }),
+        },
+      });
+      expect(response.status).toBe(httpStatus);
+      expect(response.json()).toEqual(reason === null ? body : { ...body, reason });
+      expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+    },
+  );
+
+  it("preserves a correlated provider's explicit reason on receipt replay", async () => {
+    await pendingInteractionSnapshot({
+      executionMode: "dsh-follower",
+      approvals: [pendingCommand("ls")],
+    });
+    await pair(false, true);
+    const native = runtime.getMockImplementation()!;
+    const requestId = randomUUID();
+    const ack = {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "interaction-handled-elsewhere",
+      requestId,
+      sessionId: "s",
+      runtimeBootId: "runtime-one",
+    };
+    runtime.mockImplementation((value) =>
+      (value as { operation: string }).operation === "approve"
+        ? Promise.resolve(ack)
+        : native(value),
+    );
+    const post = (id = requestId) =>
+      http("/api/web/v1/approve", {
+        method: "POST",
+        body: {
+          bootId,
+          sessionId: "s",
+          turnId: "turn",
+          approvalId: 7,
+          requestId: id,
+          expectedRevision: 4,
+          interactionDecisionId: "choice:accept",
+          interactionRuntimeBootId: "runtime-one",
+        },
+      });
+    const expected = {
+      error: "interaction_expired",
+      reason: "interaction-handled-elsewhere",
+      controlOutcome: "not-dispatched",
+    };
+    expect((await post()).json()).toMatchObject(expected);
+    const priorRequestId = randomUUID();
+    // A fresh service-side lookup can classify a verified durable refusal without memory evidence.
+    receiptQuery.mockResolvedValueOnce({
+      found: true,
+      requestId: priorRequestId,
+      sessionId: "s",
+      operation: "approve",
+      status: "not-dispatched",
+      runtimeBootId: "runtime-one",
+      ack: { ...ack, requestId: priorRequestId },
+    });
+    expect((await post(priorRequestId)).json()).toMatchObject(expected);
+    expect((await post()).json()).toMatchObject(expected);
+    expect(
+      runtime.mock.calls.filter(
+        ([value]) => (value as { operation: string }).operation === "approve",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("recognizes a different answer after the original question leaves the current snapshot", async () => {
+    const snapshot = await pendingInteractionSnapshot({
+      executionMode: "dsh-follower",
+      questions: [
+        {
+          requestId: "question",
+          turnId: "turn",
+          supported: true,
+          questions: [
+            {
+              id: "q",
+              question: "Pick one",
+              options: [{ label: "A" }],
+              multiSelect: false,
+              allowCustom: false,
+            },
+          ],
+        },
+      ],
+    });
+    await pair(true, false);
+    const native = runtime.getMockImplementation()!;
+    runtime.mockImplementation(async (value) => {
+      const params = value as { operation: string; requestId?: string; sessionId?: string };
+      if (params.operation !== "answer") return native(value);
+      return {
+        accepted: true,
+        requestId: params.requestId,
+        sessionId: params.sessionId,
+        runtimeBootId: "runtime-one",
+      };
+    });
+    const post = (expectedRevision: number) =>
+      http("/api/web/v1/answer", {
+        method: "POST",
+        body: {
+          bootId,
+          sessionId: "s",
+          turnId: "turn",
+          questionId: "question",
+          requestId: randomUUID(),
+          expectedRevision,
+          answers: { q: ["A"] },
+          interactionDecisionId: "answer",
+          interactionRuntimeBootId: "runtime-one",
+        },
+      });
+    expect((await post(4)).status).toBe(200);
+    snapshot.questions = [];
+    snapshot.revision = 5;
+    expect((await post(5)).json()).toMatchObject({
+      error: "interaction_expired",
+      reason: "interaction-handled-elsewhere",
+      controlOutcome: "not-dispatched",
+    });
+    expect(
+      runtime.mock.calls.filter(
+        ([value]) => (value as { operation: string }).operation === "answer",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not use a legacy receipt replay as evidence of a freshly accepted decision", async () => {
+    const snapshot = await pendingInteractionSnapshot({
+      executionMode: "dsh-follower",
+      approvals: [pendingCommand("ls")],
+    });
+    await pair(false, true);
+    const requestId = randomUUID();
+    const ack = { accepted: true, requestId, sessionId: "s", runtimeBootId: "runtime-one" };
+    const native = runtime.getMockImplementation()!;
+    runtime.mockImplementation((value) =>
+      (value as { operation: string }).operation === "approve"
+        ? Promise.resolve(ack)
+        : native(value),
+    );
+    receiptQuery.mockResolvedValueOnce({
+      found: true,
+      requestId,
+      sessionId: "s",
+      operation: "approve",
+      status: "accepted",
+      executionMode: "dsh-follower",
+      ack,
+    });
+    const body = {
+      bootId,
+      sessionId: "s",
+      turnId: "turn",
+      approvalId: 7,
+      expectedRevision: 4,
+    };
+    const post = (input: unknown) => http("/api/web/v1/approve", { method: "POST", body: input });
+    expect((await post({ ...body, requestId, decision: "accept" })).status).toBe(200);
+    snapshot.approvals = [];
+    snapshot.revision = 5;
+    const expired = await post({
+      ...body,
+      requestId: randomUUID(),
+      interactionDecisionId: "choice:accept",
+      interactionRuntimeBootId: "runtime-one",
+    });
+    expect(expired.json()).toMatchObject({
+      error: "interaction_expired",
+      reason: "interaction-state-changed",
+      controlOutcome: "not-dispatched",
     });
   });
+
   it("rejects unavailable send and only forwards exact supported numeric approvals", async () => {
     await bootstrap();
     await pair(true, true);

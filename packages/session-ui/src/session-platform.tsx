@@ -22,6 +22,8 @@ import type { ConfirmWorkspaceResume } from "./agents/codex/workspace-resume";
 import type { ArtifactBrowser } from "./artifact-browser";
 import type { ArtifactPanelsUI } from "./artifact-panel";
 import type { InteractionLocale } from "./interaction-model";
+import type { LivePreviewProps } from "./conversation/sessions/live-preview";
+import type { TranscriptLinkActivation } from "./transcript-file-links";
 import type { createComposerAttachmentDrafts } from "./use-composer-attachments";
 import type { WarmSessionStreamPool } from "./warm-session-stream";
 
@@ -160,12 +162,8 @@ type SharedSessionPlatform = {
     canOpen(access: Access | null | undefined): boolean;
     /** The UI and artifact host ship together with raster ticket verification. */
     bundledArtifactHost?: boolean;
-    Panel: ComponentType<{
-      client: WebClient;
-      locale: InteractionLocale;
-      page?: ConversationEventPage;
-      live?: Live;
-    }>;
+    Panel: ComponentType<LivePreviewProps>;
+    browserLinkAction?(activation: TranscriptLinkActivation): "panel" | "external";
   };
   controls: {
     /** A presentation input. Current device and session grants still apply. */

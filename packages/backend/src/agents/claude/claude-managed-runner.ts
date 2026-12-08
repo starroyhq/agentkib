@@ -6,9 +6,9 @@ import { homedir } from "node:os";
 import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
-import { sanitizeSessionText } from "../../session-handoff";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
 import { TurnSummaryProjection } from "../../session-turn-summary";
+import { rememberClaudeTaskTitle, trackedClaudeTask } from "./claude-activity-history";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
 import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
 import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
@@ -119,7 +119,6 @@ const MAX_SCHEDULED = 64;
 export const CLAUDE_SELF_TURN_LIMIT = 25;
 const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
-const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -254,6 +253,7 @@ export type ClaudeBackgroundTask = {
   /** The tool call that started it, when the CLI named one. */
   toolUseId: string | null;
   description: string | null;
+  commandTitle?: string;
   startedAt: string;
 };
 export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
@@ -286,7 +286,9 @@ export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
 
 /** Claude stream-json protocol state shared by the managed process transport. */
 export class ClaudeRunnerState {
-  readonly subagentObservation = new ClaudeSubagentState();
+  readonly subagentObservation = new ClaudeSubagentState(() =>
+    this.diagnostics.record("unregisteredSubagentFrames", "missing-registration"),
+  );
   revision = 0;
   turnId = "";
   planProgress: SessionPlanProgress | null = null;
@@ -322,6 +324,7 @@ export class ClaudeRunnerState {
   exitedForegroundTurnId?: string;
   foregroundBashContract = false;
   bashToolIds = new Set<string>();
+  readonly #backgroundCommandTitles = new Map<string, string>();
   foregroundTasks = new Map<string, string>();
   // What sub-agents did, observed only: Bash tool ID -> spawning Agent call, task ID -> Bash tool
   // ID. They never feed bashToolIds or foregroundTasks, which gate `result` and the stop
@@ -550,6 +553,7 @@ export class ClaudeRunnerState {
     this.turnContent = false;
     this.workerProgress = 0;
     this.workerTools.clear();
+    this.#backgroundCommandTitles.clear();
     this.workerToolsComplete = true;
     this.selfTurns = origin === "self" ? this.selfTurns + 1 : 0;
     this.streamText = "";
@@ -669,6 +673,7 @@ export class ClaudeRunnerState {
     this.subagentBashToolIds.clear();
     this.subagentTasks.clear();
     this.backgroundTasks.clear();
+    this.#backgroundCommandTitles.clear();
     this.backgroundTaskIds.clear();
     this.scheduled.clear();
     this.schedulingCalls.clear();
@@ -1455,16 +1460,18 @@ export class ClaudeRunnerState {
       (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.length)
     )
       this.workerProgress++;
-    if (block?.type !== "tool_use" || this.workerTools.has(block.id)) return;
+    if (block?.type !== "tool_use") return;
     if (
       typeof block.id !== "string" ||
       !block.id ||
       block.id.length > 256 ||
-      this.workerTools.size >= 4096
+      (!this.workerTools.has(block.id) && this.workerTools.size >= 4096)
     ) {
       this.workerToolsComplete = false;
       return;
     }
+    rememberClaudeTaskTitle(block, this.#backgroundCommandTitles, this.backgroundTasks);
+    if (this.workerTools.has(block.id)) return;
     // Other tools may themselves run commands. Hold off on a silence report for those tools too,
     // but a tool request can precede approval and does not establish the command's start time.
     this.workerTools.set(block.id, undefined);
@@ -1681,22 +1688,15 @@ export class ClaudeRunnerState {
     if (!this.backgroundTasks.has(task) && this.backgroundTasks.size >= MAX_BACKGROUND_TASKS)
       throw new ClaudeProtocolError("claude-background-task", "too many Claude background tasks");
     this.backgroundTaskIds.add(task);
-    this.backgroundTasks.set(task, {
-      id: task,
-      kind: this.backgroundTasks.get(task)?.kind ?? kind,
-      toolUseId:
-        typeof tool === "string" && tool && Buffer.byteLength(tool) <= 256
-          ? tool
-          : (this.backgroundTasks.get(task)?.toolUseId ?? null),
-      description:
-        typeof description === "string" && description.trim()
-          ? truncateUtf8(
-              sanitizeSessionText(description.replace(/\s+/g, " ").trim(), { value: 0 }),
-              MAX_BACKGROUND_DESCRIPTION,
-            ).content
-          : (this.backgroundTasks.get(task)?.description ?? null),
-      startedAt: this.backgroundTasks.get(task)?.startedAt ?? new Date().toISOString(),
-    });
+    const tracked = trackedClaudeTask(
+      task,
+      kind,
+      tool,
+      description,
+      this.backgroundTasks.get(task),
+      this.#backgroundCommandTitles,
+    );
+    this.backgroundTasks.set(task, tracked);
   }
 
   /**
@@ -3287,20 +3287,13 @@ export class ClaudeManagedRunnerProcess {
   }
   #conversationItems(frame: JsonObject): Array<{ index: number; item: Record<string, unknown> }> {
     const items: Array<{ index: number; item: Record<string, unknown> }> = [];
-    const origin = frameOrigin(frame);
-    // State ignores these frames; projecting their tools would still mutate the conversation.
-    if (origin.kind === "unattributed") return items;
+    // The activity projection already processes child frames before this parent-only view.
+    if (frameOrigin(frame).kind !== "main") return items;
     const blocks = Array.isArray(frame.message?.content) ? frame.message.content : [];
     if (frame.type === "user") {
-      // A sub-agent's first user frame is the prompt that drives it; it is not the user's message.
-      const mainThread = origin.kind === "main";
       const id =
-        (mainThread &&
-          typeof frame.uuid === "string" &&
-          uuidPattern.test(frame.uuid) &&
-          frame.uuid) ||
-        (mainThread &&
-          typeof frame.message?.id === "string" &&
+        (typeof frame.uuid === "string" && uuidPattern.test(frame.uuid) && frame.uuid) ||
+        (typeof frame.message?.id === "string" &&
           uuidPattern.test(frame.message.id) &&
           frame.message.id) ||
         "";
@@ -3364,10 +3357,9 @@ export class ClaudeManagedRunnerProcess {
           item.tool_status = block.is_error === true ? "failed" : "completed";
           const toolInput = this.#toolInputs.get(toolId);
           const plan = toolInput?.plan;
-          // A failed, sub-agent or late result cannot replace this turn's progress.
+          // A failed or late result cannot replace this turn's progress.
           if (
             plan &&
-            mainThread &&
             this.state.status !== "idle" &&
             plan.turnId === this.state.turnId &&
             block.is_error !== true &&
@@ -3429,7 +3421,6 @@ export class ClaudeManagedRunnerProcess {
             this.#toolInputs.delete(oldest);
           }
         const plan =
-          origin.kind === "main" &&
           block.name === "TodoWrite" &&
           this.state.status !== "idle" &&
           Array.isArray(block.input?.todos)

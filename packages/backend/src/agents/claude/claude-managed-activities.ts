@@ -28,7 +28,6 @@ export function projectClaudeManagedActivities(
     tasks,
     observations = [],
     includeSubagents = false,
-    bootId,
     readIdentitySalt,
   }: {
     id: string;
@@ -36,7 +35,6 @@ export function projectClaudeManagedActivities(
     tasks: unknown;
     observations?: ClaudeRunnerSnapshot["subagents"];
     includeSubagents?: boolean;
-    bootId: string;
     readIdentitySalt: () => string;
   },
 ): void {
@@ -71,7 +69,6 @@ export function projectClaudeManagedActivities(
       observations,
       sessionId: id,
       nativeId,
-      bootId,
       identitySalt,
       terminalAutoAdoptedAt: record?.terminalAutoAdoptedAt,
     },

@@ -21,6 +21,7 @@ import {
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
@@ -542,7 +543,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const queuePath = `/managed/queue?${new URLSearchParams({ sessionId, agent: "antigravity" })}`;
     const queue = (operation: string, fields: Record<string, unknown> = {}) => {
       const request =
-        operation === "queue-update" && editor === "desktop" ? host.desktop : host.http;
+        editor === "desktop" && (operation === "queue-update" || operation === "queue-resume")
+          ? host.desktop
+          : host.http;
       return live().then(({ body }) =>
         request("/managed/action", {
           operation,
@@ -655,7 +658,16 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
     await host.tickClaudeQueue();
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
-    expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+    const workChanged = vi.spyOn(ClaudeHostScheduler.prototype, "sessionWorkChanged");
+    try {
+      expect(await queue("queue-resume")).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(workChanged).toHaveBeenCalledExactlyOnceWith(sessionId);
+    } finally {
+      workChanged.mockRestore();
+    }
     await host.tickClaudeQueue();
     if (editor === "phone") {
       expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
@@ -663,8 +675,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
       });
-      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({ status: 200 });
-      expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(await host.http(queuePath)).toMatchObject({
+        status: 200,
+        body: { paused: false, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+      });
       await host.tickClaudeQueue();
     }
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
@@ -785,6 +803,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         },
       },
     });
+    const state = await live();
+    const revision = state.body.revision;
+    expect(Number.isSafeInteger(revision)).toBe(true);
     expect(await host.http(`/managed/inspect?sessionId=${sessionId}`)).toEqual({
       status: 200,
       body: {
@@ -792,20 +813,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         executionMode: "acp-managed",
         runtimeBootId,
         status: "idle",
-        revision: 0,
+        revision,
         turnId: null,
         approvals: [],
         reason: null,
       },
     });
-    expect(await live()).toMatchObject({
+    expect(state).toMatchObject({
       status: 200,
       body: {
         sessionId,
         runtimeBootId,
         executionMode: "acp-managed",
         status: "idle",
-        revision: 0,
+        revision,
         turnId: null,
         sendEnabled: true,
         stopEnabled: false,
@@ -949,9 +970,10 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const initial = (await request("live")) as SessionProviderResponse<"live">;
     expect(initial).toMatchObject({
       operation: "live",
-      result: { sessionId, status: "idle", revision: 0, execution: { owner: "agentkib" } },
+      result: { sessionId, status: "idle", execution: { owner: "agentkib" } },
     });
-    const { runtimeBootId } = initial.result;
+    const { runtimeBootId, revision } = initial.result;
+    expect(Number.isSafeInteger(revision)).toBe(true);
     expect(await request("capabilities")).toMatchObject({
       operation: "capabilities",
       result: {
@@ -1014,13 +1036,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   it("dispatches prompt, permission choice and cancellation to the attached ACP session", async () => {
     const initial = await live();
-    expect(initial).toMatchObject({ status: 200, body: { status: "idle", revision: 0 } });
+    expect(initial).toMatchObject({ status: 200, body: { status: "idle" } });
+    expect(Number.isSafeInteger(initial.body.revision)).toBe(true);
     await accepted("send", initial.body, { text: "Continue the baseline session" });
     const sending = (await live()).body;
     const turnId = sending.turnId as string;
     expect(sending).toMatchObject({
       status: "running",
-      revision: 2,
+      revision: Number(initial.body.revision) + 2,
       sendEnabled: false,
       stopEnabled: true,
     });
@@ -1155,12 +1178,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ],
   ] as const)("rejects unsupported %s payload %j", async (path, fields, error) => {
     const requestId = randomUUID();
+    const state = await live();
     expect(
       await host.http(path, {
         sessionId,
         requestId,
         bootId: host.bootId,
-        expectedRevision: 0,
+        expectedRevision: state.body.revision,
         ...fields,
       }),
     ).toMatchObject({ status: 409, body: { error, controlOutcome: "not-dispatched" } });

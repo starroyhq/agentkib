@@ -1,14 +1,21 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { conversationWords } from "@/core/i18n";
 import { SessionReader } from "./desktop-session-reader";
 import { useSession } from "../../desktop-session-context";
-import { webLayoutCopy } from "@agentkib/session-ui";
+import {
+  SessionActivitiesProvider,
+  SessionActivityButton,
+  SessionPanelsContext,
+  webLayoutCopy,
+} from "@agentkib/session-ui";
+import { Button } from "@agentkib/ui/button";
 import { contextUsageCopy } from "@agentkib/session-ui";
-import type { ConversationEvent } from "@agentkib/web-client";
+import { WebClient, type ArtifactEntry, type ConversationEvent } from "@agentkib/web-client";
 
 vi.mock("../../desktop-session-context", () => ({ useSession: vi.fn() }));
 vi.mock("./desktop-session-operations", () => ({ DesktopSessionOperations: () => null }));
@@ -193,33 +200,118 @@ it("updates activities for the displayed session without showing another session
     title: "Review changes",
     status: "running",
   } as const;
-  localStorage.setItem("agentkib.session-activities.open", "true");
-  const view = reader();
-  const panel = screen.getByRole("region", { name: "Session activities" });
-  expect(view.viewport).not.toContainElement(panel);
-  expect(panel.parentElement).toHaveStyle({ bottom: "80px" });
+  const content = () => (
+    <SessionActivitiesProvider session={state}>
+      <SessionActivityButton
+        Button={Button}
+        sessionId={state.selected}
+        locale={state.locale}
+        capabilities={{
+          kinds: ["subagent"],
+          canOpenSubagentHistory: false,
+          canStopIndividually: false,
+        }}
+        live={state.live}
+      />
+      <SessionReader />
+    </SessionActivitiesProvider>
+  );
+  const view = render(content());
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
 
   state = { ...state, live: { ...state.live!, activities: [activity] } };
-  view.update();
-  expect(screen.getByText(activity.title)).toBeVisible();
-  expect(screen.getByText("Running")).toBeVisible();
-
-  composerHeight = 160;
-  resize();
-  expect(panel.parentElement).toHaveStyle({ bottom: "160px" });
+  view.rerender(content());
+  const activityButton = screen.getByRole("button", { name: "Session activities" });
+  expect(activityButton).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+  fireEvent.click(activityButton);
+  const panel = screen.getByRole("dialog", { name: "Session activities" });
+  expect(view.container.querySelector("section.reader-scroll")).not.toContainElement(panel);
+  expect(screen.getByText(activity.title)).toBeInTheDocument();
+  expect(screen.getByLabelText("Running")).toBeInTheDocument();
 
   state = {
     ...state,
     live: { ...state.live!, activities: [{ ...activity, status: "completed" }] },
   };
-  view.update();
-  expect(screen.getByText("Completed")).toBeVisible();
+  view.rerender(content());
+  expect(screen.getByText("Completed")).toBeInTheDocument();
 
   state = { ...state, live: { ...state.live!, sessionId: "another-session" } };
-  view.update();
-  expect(panel).toBeVisible();
+  view.rerender(content());
   expect(screen.queryByText(activity.title)).not.toBeInTheDocument();
-  localStorage.removeItem("agentkib.session-activities.open");
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+});
+
+it("opens a transcript file in place of the selected activity output", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(min-width: 1280px)",
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const output = {
+    id: "activity-output",
+    name: "activity.txt",
+    kind: "file",
+    mime: "text/plain",
+    size: 10,
+    modifiedAt: "2026-12-01T00:00:00Z",
+    revision: "activity-1",
+    previewKind: "text",
+  } satisfies ArtifactEntry;
+  const referenced = { ...output, id: "reference", name: "report.txt", revision: "report-1" };
+  const client = new WebClient();
+  const request = vi.spyOn(client, "request").mockImplementation(async (path) => {
+    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
+    if (path.startsWith("artifacts/resolve?")) return { artifact: referenced };
+    if (path.startsWith("artifacts?")) return { artifacts: [output] };
+    if (path.startsWith("files/text?"))
+      return { text: path.includes("artifactId=reference") ? "Referenced file" : "Activity file" };
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  state = {
+    ...state,
+    client,
+    access: {
+      ...state.access!,
+      status: "approved",
+      device: { ...state.access?.device, files: true },
+    },
+    current: { ...state.current!, availability: "readable", workspace_id: "workspace" },
+    page: { ...state.page!, events: [item("path", "Report: \`src/report.txt\`")] },
+  } as Session;
+  function ReaderWithPanels() {
+    const [filesOpen, setFilesOpen] = useState(false);
+    return (
+      <SessionActivitiesProvider session={state}>
+        <SessionPanelsContext
+          value={{ filesOpen, setFilesOpen, actionsOpen: false, setActionsOpen: vi.fn() }}
+        >
+          <SessionActivityButton Button={Button} sessionId={state.selected} locale={state.locale} />
+          <SessionReader />
+        </SessionPanelsContext>
+      </SessionActivitiesProvider>
+    );
+  }
+
+  await act(async () => {
+    render(<ReaderWithPanels />);
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "activity.txt" }));
+  });
+  expect(screen.getByText("Activity file")).toBeVisible();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "src/report.txt" }));
+  });
+  expect(screen.queryByText("Activity file")).not.toBeInTheDocument();
+  expect(screen.getByText("Referenced file")).toBeVisible();
+  expect(request).toHaveBeenCalledWith(
+    "artifacts/resolve?workspaceId=workspace&sessionId=session&reference=src%2Freport.txt",
+    undefined,
+    expect.any(AbortSignal),
+  );
 });
 
 it.each(["live-first", "history-first"])(

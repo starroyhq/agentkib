@@ -113,7 +113,7 @@ function clipText(value: string | undefined, bytes: number): string | undefined 
   return output.trimEnd() + "…";
 }
 
-function displayCommand(
+export function displayCommand(
   command: SessionPendingInteraction["command"],
 ): SessionPendingInteraction["command"] {
   if (typeof command !== "string" && !Array.isArray(command)) return;

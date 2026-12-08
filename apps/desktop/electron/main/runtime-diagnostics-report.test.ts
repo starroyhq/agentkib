@@ -24,6 +24,61 @@ afterEach(async () => {
 });
 
 describe("local runtime diagnostics report", () => {
+  it("exports bounded schedule samples and the worker refusal evidence", async () => {
+    const [file] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(file!), { recursive: true });
+    const lock = {
+      currentWriter: false,
+      localExiting: false,
+      processAlive: true,
+      devinProcess: true,
+      processStartedBeforeLock: true,
+    };
+    const requestFingerprint = "aa".repeat(8);
+    const worker = row("request", {
+      method: "orchestration.worker",
+      operation: "worker_send",
+      stage: "worker-control",
+      decisionStage: "eligibility",
+      outcome: "refused",
+      reason: "session-open-elsewhere",
+      durationMs: 10,
+      requestFingerprint,
+      lock: { ...lock, pid: 4321 },
+    });
+    const schedule = row("schedule-result", {
+      agent: "devin",
+      itemKind: "queue",
+      itemFingerprint: "bb".repeat(8),
+      requestFingerprint,
+      attempt: 1,
+      stage: "pre-send",
+      result: "transient",
+      paused: false,
+      durationMs: 10,
+      lock,
+    });
+    await writeFile(
+      file!,
+      ndjson(
+        worker,
+        ...Array.from({ length: 51 }, (_, i) => ({
+          ...schedule,
+          at: AT + i,
+          text: "private prompt",
+        })),
+      ),
+    );
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["schedule-result"]).toBe(51);
+    expect(report.recentScheduleResults).toHaveLength(50);
+    expect(report.recentScheduleResults[0]).toEqual({ ...schedule, at: AT + 50 });
+    expect(report.recentFailures).toMatchObject([
+      { decisionStage: "eligibility", requestFingerprint, lock },
+    ]);
+    expect(JSON.stringify(report)).not.toMatch(/private prompt|"pid"/);
+  });
+
   it("exports fixed catalog dimensions and per-minute delays without storing identifiers", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });

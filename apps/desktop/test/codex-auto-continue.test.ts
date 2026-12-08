@@ -18,6 +18,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mergeNativeCoverage, type ConversationEvent } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -5849,6 +5850,92 @@ describe("Codex automatic CLI continuation", () => {
       }),
     );
   });
+
+  it.each(["paginated", "legacy"] as const)(
+    "shows the resumed %s runner's active messages once across history and live events",
+    async (resume) => {
+      const upserts: ConversationEvent[] = [];
+      const commentaryPublished = Promise.withResolvers<void>();
+      const userText = "Synthetic direct input";
+      const replyText = "Synthetic progress report.";
+      const turnId = "new-turn";
+      const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
+        if (type !== "item-upsert" || state.turnId !== turnId) return;
+        upserts.push(payload as unknown as ConversationEvent);
+        if (payload.kind === "agent-message" && payload.content === replyText)
+          commentaryPublished.resolve();
+      });
+      if (resume === "paginated")
+        f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+      const earlier = [{ id: "finished-turn", status: "completed", items: [] }];
+      f.setPolicyReply({
+        thread: {
+          id: nativeId,
+          cwd: f.workspace,
+          status: { type: "idle" },
+          turns: resume === "legacy" ? earlier : [],
+        },
+        ...(resume === "paginated" && { initialTurnsPage: { data: earlier } }),
+      });
+      expect(await f.send({ text: userText })).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      const server = f.servers.at(-1)!;
+      for (const item of [
+        {
+          id: "runtime-user",
+          type: "userMessage",
+          content: [{ type: "text", text: userText }],
+        },
+        { id: "runtime-reply", type: "agentMessage", phase: "commentary", text: replyText },
+      ])
+        server.emit("notification", {
+          method: "item/completed",
+          params: { threadId: nativeId, turnId, item },
+        });
+      await commentaryPublished.promise;
+
+      const rollout = [
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        ...[
+          { role: "user", type: "input_text", text: userText },
+          { role: "assistant", type: "output_text", text: replyText },
+        ].map(({ role, type, text }) => ({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role,
+            ...(role === "assistant" && { phase: "commentary" }),
+            content: [{ type, text }],
+            internal_chat_message_metadata_passthrough: { turn_id: turnId },
+          },
+        })),
+      ];
+      writeFileSync(
+        f.compressedTranscript,
+        zstdCompressSync(f.history + rollout.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+      const page = await f.web.request({ operation: "events", sessionId: f.summary.id, limit: 20 });
+      const history = page.events as ConversationEvent[];
+      const currentMessages = (events: ConversationEvent[]) =>
+        events
+          .filter((event) => event.turn_id === turnId)
+          .map(({ kind, content }) => [kind, content]);
+      const expected = [
+        ["user-message", userText],
+        ["agent-message", replyText],
+      ];
+      expect(currentMessages(history)).toEqual(expected);
+      expect(await f.live()).toMatchObject({ status: "running", turnId });
+      const visible = mergeNativeCoverage(history, {
+        items: upserts,
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+        removedItemIds: [],
+        preserveItemsOutsideCoverage: true,
+      });
+      expect(currentMessages(visible)).toEqual(expected);
+    },
+  );
 
   it("reports a resumed Worker's reply before it is visible in native history", async () => {
     const f = fixture(true);

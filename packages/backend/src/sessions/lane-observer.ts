@@ -6,6 +6,7 @@ export type LaneObserver = {
     turnId?: string,
     updateTitle?: boolean,
     continuation?: boolean,
+    queueItemId?: string,
   ): void;
   turnEnded(
     sessionId: string,

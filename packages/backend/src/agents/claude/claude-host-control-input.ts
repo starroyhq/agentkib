@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { bindWorkerDispatchAttempt } from "../../orchestration/worker-dispatch-ledger";
+import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
 import { validHistoryControl } from "../../history-control-schema";
 import {
@@ -212,13 +212,12 @@ export function appendClaudeQueuedInput(
     "queue-storage-limit",
   );
   if (isClaudeWorkerControl(value))
-    bindWorkerDispatchAttempt(
+    bindWorkerDispatchQueueItem(
       database,
       sessionId,
       deviceId,
       originRequestId,
       queuedSubmission.id,
-      queuedSubmission.requestId,
     );
   return { completed: false, queuedSubmission };
 }

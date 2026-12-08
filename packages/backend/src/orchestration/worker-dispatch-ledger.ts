@@ -17,8 +17,11 @@ type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
 type DispatchReceipt = {
   request_id: string;
-  operation: DispatchOperation;
-  result: string;
+  operation: DispatchOperation | "queue-steer";
+  result: string | null;
+  worker_id: string;
+  work_id: string | null;
+  steer_request_id: string | null;
 };
 
 const TABLE = `
@@ -30,25 +33,46 @@ const TABLE = `
     reason TEXT, observed_receipt INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS worker_dispatches_lead ON worker_dispatches(lead_id);`;
-const ATTEMPTS = `
-  CREATE TABLE IF NOT EXISTS worker_dispatch_attempts (
-    dispatch_id TEXT PRIMARY KEY REFERENCES worker_dispatches(request_id) ON DELETE CASCADE,
-    worker_id TEXT NOT NULL, work_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
-    UNIQUE(worker_id, work_id), UNIQUE(worker_id, attempt_id)
+const QUEUE_ITEMS = `
+  CREATE TABLE IF NOT EXISTS worker_dispatch_queue_items (
+    worker_id TEXT NOT NULL, work_id TEXT NOT NULL,
+    dispatch_id TEXT NOT NULL UNIQUE REFERENCES worker_dispatches(request_id) ON DELETE CASCADE,
+    steer_request_id TEXT UNIQUE,
+    PRIMARY KEY(worker_id, work_id)
   )`;
 
-const RECEIPTS = `
-  SELECT dispatch.request_id, dispatch.operation, command.result
+function hasQueueItems(db: DatabaseSync): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_dispatch_queue_items'",
+      )
+      .get(),
+  );
+}
+
+function receiptQuery(queueItems: boolean): string {
+  const steer = queueItems ? "item.steer_request_id" : "NULL";
+  const operation = `CASE WHEN ${steer} IS NULL THEN dispatch.operation ELSE 'queue-steer' END`;
+  return `
+  SELECT dispatch.request_id, dispatch.worker_id, ${operation} AS operation, command.result,
+    ${queueItems ? "item.work_id" : "NULL"} AS work_id, ${steer} AS steer_request_id
   FROM worker_dispatches AS dispatch
-  JOIN managed_commands AS command ON command.request_id=dispatch.request_id
-    AND command.session_id=dispatch.worker_id AND command.device_id=dispatch.device_id
+  ${queueItems ? "LEFT JOIN worker_dispatch_queue_items AS item ON item.dispatch_id=dispatch.request_id" : ""}
+  JOIN managed_commands AS command ON command.request_id=COALESCE(${steer},dispatch.request_id)
+    AND command.session_id=dispatch.worker_id
+    AND (${steer} IS NOT NULL OR command.device_id=dispatch.device_id)
     AND json_extract(command.evidence,'$.workspaceId')=dispatch.workspace_id
-    AND json_extract(command.evidence,'$.operation')=dispatch.operation
+    AND json_extract(command.evidence,'$.operation')=${operation}
   WHERE dispatch.status IN ('queued','unknown')
-    AND command.phase='resolved' AND command.result IS NOT NULL`;
+    AND ((command.phase='resolved' AND command.result IS NOT NULL)
+      OR (${steer} IS NOT NULL AND command.phase='dispatched'))`;
+}
 const READ_BATCH = 32;
 
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
+  if (result === null)
+    return { status: "unknown", reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed };
   let ack: Record<string, unknown>;
   try {
     const decoded: unknown = JSON.parse(result);
@@ -61,6 +85,10 @@ function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome
   if (ack.controlOutcome === "unknown") return { status: "unknown", reason };
   if (ack.status === "cancelled") return { status: "not-dispatched", reason };
   if (ack.controlOutcome === "not-dispatched") return { status: "not-dispatched", reason };
+  if (operation === "queue-steer")
+    return ack.accepted === true && ack.controlOutcome === "accepted"
+      ? { status: "sent" }
+      : undefined;
   if (ack.accepted !== true) return;
   if (ack.status === "waiting-for-owner")
     return { status: "queued", reason: REMOTE_ERROR_CODES.codexWaitingForOwner };
@@ -68,13 +96,12 @@ function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome
 }
 
 /** The caller holds the same transaction that admits the hosted queue item. */
-export function bindWorkerDispatchAttempt(
+export function bindWorkerDispatchQueueItem(
   db: DatabaseSync,
   workerId: string,
   deviceId: string,
   dispatchId: string,
   workId: string,
-  attemptId: string,
 ): void {
   try {
     if (
@@ -86,28 +113,73 @@ export function bindWorkerDispatchAttempt(
         .get(dispatchId, workerId, deviceId)
     )
       return;
-    db.exec(ATTEMPTS);
+    db.exec(QUEUE_ITEMS);
     db.prepare(
-      "INSERT INTO worker_dispatch_attempts(dispatch_id,worker_id,work_id,attempt_id) VALUES(?,?,?,?)",
-    ).run(dispatchId, workerId, workId, attemptId);
+      "INSERT INTO worker_dispatch_queue_items(dispatch_id,worker_id,work_id) VALUES(?,?,?)",
+    ).run(dispatchId, workerId, workId);
   } catch {
     // Missing projection evidence must not block queue admission.
   }
 }
 
-export function rebindWorkerDispatchAttempt(
+export function bindWorkerDispatchQueueSteer(
   db: DatabaseSync,
   workerId: string,
   workId: string,
-  previousId: string,
-  nextId: string,
+  requestId: string,
 ): void {
   try {
     db.prepare(
-      "UPDATE worker_dispatch_attempts SET attempt_id=? WHERE worker_id=? AND work_id=? AND attempt_id=?",
-    ).run(nextId, workerId, workId, previousId);
+      "UPDATE worker_dispatch_queue_items SET steer_request_id=? WHERE worker_id=? AND work_id=? AND steer_request_id IS NULL",
+    ).run(requestId, workerId, workId);
   } catch {
-    // Compatibility: Older ledgers have no dispatch attempt mapping.
+    // Compatibility: Older queues have no dispatch item mapping.
+  }
+}
+
+/** The caller has verified the current queue item or its exact steer receipt. */
+export function settleWorkerDispatchQueueItem(
+  db: DatabaseSync,
+  workerId: string,
+  workId: string,
+  outcome: DispatchOutcome,
+  steerRequestId: string | null = null,
+): { lead_id: string } | undefined {
+  try {
+    const reason = outcome.reason ?? null;
+    return db
+      .prepare(
+        `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1
+        WHERE request_id=(SELECT dispatch_id FROM worker_dispatch_queue_items
+          WHERE worker_id=? AND work_id=? AND steer_request_id IS ?)
+          AND worker_id=? AND status IN ('queued','unknown')
+          AND (status<>? OR reason IS NOT ? OR observed_receipt=0)
+        RETURNING lead_id`,
+      )
+      .get(
+        outcome.status,
+        reason,
+        workerId,
+        workId,
+        steerRequestId,
+        workerId,
+        outcome.status,
+        reason,
+      ) as { lead_id: string } | undefined;
+  } catch {
+    // Missing projection evidence or a projection failure cannot block a queue operation.
+  }
+}
+
+const changedListeners = new Map<string, Set<(leadId: string) => void>>();
+
+export function notifyWorkerDispatchHistory(dataDir: string, leadId: string): void {
+  for (const changed of changedListeners.get(dataDir) ?? []) {
+    try {
+      changed(leadId);
+    } catch {
+      // The host has already committed the queue operation.
+    }
   }
 }
 
@@ -121,6 +193,11 @@ export class WorkerDispatchLedger {
     private readonly changed?: (leadId: string) => void,
   ) {
     this.#unsubscribe = observeManagedCommandResolutions(dataDir, (id) => this.readReceipt(id));
+    if (changed) {
+      const listeners = changedListeners.get(dataDir) ?? new Set();
+      listeners.add(changed);
+      changedListeners.set(dataDir, listeners);
+    }
   }
 
   remember(
@@ -178,21 +255,20 @@ export class WorkerDispatchLedger {
     );
   }
 
-  started(workerId: string, requestId: string, attemptId?: string): void {
-    const identity =
-      attemptId === undefined
-        ? "?"
-        : `(SELECT dispatch_id FROM worker_dispatch_attempts
-          WHERE worker_id=worker_dispatches.worker_id AND attempt_id=?)`;
+  started(workerId: string, requestId: string, workId?: string): void {
+    if (workId) {
+      this.#write((db) => settleWorkerDispatchQueueItem(db, workerId, workId, { status: "sent" }));
+      return;
+    }
     this.#write(
       (db) =>
         db
           .prepare(
             `UPDATE worker_dispatches SET status='sent',reason=NULL
-        WHERE request_id=${identity} AND worker_id=? AND status IN ('queued','unknown')
+        WHERE request_id=? AND worker_id=? AND status IN ('queued','unknown')
         RETURNING lead_id`,
           )
-          .get(attemptId ?? requestId, workerId) as { lead_id: string } | undefined,
+          .get(requestId, workerId) as { lead_id: string } | undefined,
     );
   }
 
@@ -203,13 +279,25 @@ export class WorkerDispatchLedger {
   }
 
   readReceipt(requestId: string): void {
-    this.#reconcile((db) => db.prepare(`${RECEIPTS} AND dispatch.request_id=?`).all(requestId));
+    this.#reconcile((db) => {
+      const queueItems = hasQueueItems(db);
+      const mapped = queueItems
+        ? db
+            .prepare("SELECT dispatch_id FROM worker_dispatch_queue_items WHERE steer_request_id=?")
+            .get(requestId)
+        : undefined;
+      return db
+        .prepare(`${receiptQuery(queueItems)} AND dispatch.request_id=? AND command.request_id=?`)
+        .all(mapped?.dispatch_id ?? requestId, requestId);
+    });
   }
 
   reconcile(): void {
     const rows = this.#reconcile((db) =>
       db
-        .prepare(`${RECEIPTS} AND dispatch.request_id>? ORDER BY dispatch.request_id LIMIT ?`)
+        .prepare(
+          `${receiptQuery(hasQueueItems(db))} AND dispatch.request_id>? ORDER BY dispatch.request_id LIMIT ?`,
+        )
         .all(this.#cursor, READ_BATCH),
     );
     this.#cursor = rows?.length === READ_BATCH ? rows.at(-1)!.request_id : "";
@@ -217,6 +305,9 @@ export class WorkerDispatchLedger {
 
   close(): void {
     this.#unsubscribe();
+    const listeners = changedListeners.get(this.dataDir);
+    if (this.changed) listeners?.delete(this.changed);
+    if (!listeners?.size) changedListeners.delete(this.dataDir);
   }
 
   #reconcile(read: (db: DatabaseSync) => unknown[]): DispatchReceipt[] | undefined {
@@ -225,7 +316,18 @@ export class WorkerDispatchLedger {
       if (!rows) return;
       for (const row of rows) {
         const outcome = receiptOutcome(row);
-        if (outcome) this.#outcome(row.request_id, outcome, true);
+        if (!outcome) continue;
+        if (row.steer_request_id && row.work_id) {
+          this.#write((db) =>
+            settleWorkerDispatchQueueItem(
+              db,
+              row.worker_id,
+              row.work_id!,
+              outcome,
+              row.steer_request_id,
+            ),
+          );
+        } else this.#outcome(row.request_id, outcome, true);
       }
       return rows;
     } catch {

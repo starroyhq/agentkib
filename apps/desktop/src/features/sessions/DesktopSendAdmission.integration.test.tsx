@@ -119,6 +119,7 @@ async function open(
   }[] = [];
   const stops: { turnId: string; expectedRevision: number }[] = [];
   const steers: { turnId: string; expectedRevision: number; text: string }[] = [];
+  const queueAppends: unknown[] = [];
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string, body?: unknown) {
       const operation = path.split("?")[0]!;
@@ -141,6 +142,13 @@ async function open(
       ) {
         steers.push(body as (typeof steers)[number]);
         return respond(await respondToSteer());
+      }
+      if (
+        operation === "managed/action" &&
+        (body as { operation?: string })?.operation === "queue-add"
+      ) {
+        queueAppends.push(body);
+        return respond({ accepted: true });
       }
       if (operation === "access") return respond(access);
       if (operation === "live") {
@@ -188,6 +196,7 @@ async function open(
             attachments: { available: true },
             context: { available: true },
             steer: { available: observedLive.status === "running" },
+            "queue-add": { available: true },
           },
         });
       }
@@ -273,6 +282,7 @@ async function open(
     writes,
     stops,
     steers,
+    queueAppends,
     view,
     send,
     holdSteerCheck() {
@@ -308,6 +318,29 @@ async function open(
 }
 
 const desktopScenarios = scenarios.filter(({ client }) => client === "desktop");
+
+it("carries the clicked Claude runtime boot through desktop IPC without a queue scope", async () => {
+  const scenario = desktopScenarios.find(
+    (item) => item.executionMode === "claude-managed" && item.hostSendAdmissionVersion === 1,
+  )!;
+  const host = await open(scenario, async () => ({ status: "accepted" }));
+  act(() => {
+    host.publishLive({ status: "running", queueAppendScope: null });
+  });
+  await act(async () => {
+    await host.view.result.current.runSessionAction("queue-add", { text: draft });
+  });
+  expect(host.queueAppends).toEqual([
+    expect.objectContaining({
+      operation: "queue-add",
+      expectedRevision: scenario.shown.revision,
+      desktopQueueRuntimeBootId: "runtime",
+      bootId: "host",
+    }),
+  ]);
+  expect(host.queueAppends[0]).not.toHaveProperty("expectedQueueAppendScope");
+});
+
 it.each(desktopScenarios)("uses the expected client path for $id", async (scenario) => {
   const { expected, shown } = scenario;
   let nativeInputs = 0;

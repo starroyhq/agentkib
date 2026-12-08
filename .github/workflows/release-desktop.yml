@@ -355,7 +355,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows && "$RUNNER_ARCH" == X64 && "${{ matrix.updater_channel }}" == arm64 ]]; then
-            pnpm install --frozen-lockfile --force
+            pnpm install --frozen-lockfile --cpu x64,arm64
             echo "AGENTKIB_PACKAGE_ARCH=arm64" >> "$GITHUB_ENV"
             echo "AGENTKIB_QUOTA_TARGET=aarch64-pc-windows-msvc" >> "$GITHUB_ENV"
           else

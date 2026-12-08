@@ -117,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$WINDOWS_ARCH" == arm64 ]]; then
-            pnpm install --frozen-lockfile --force
+            pnpm install --frozen-lockfile --cpu x64,arm64
             # The released source predates cross-architecture Koffi staging.
             cp "$GITHUB_WORKSPACE/.signing-helpers/apps/desktop/scripts/stage-backend-native.mjs" scripts/
             echo "AGENTKIB_PACKAGE_ARCH=arm64" >> "$GITHUB_ENV"

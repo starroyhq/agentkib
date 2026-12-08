@@ -215,6 +215,9 @@ test("Windows releases sign both NSIS architectures before staging update metada
     expression(desktop["runs-on"]),
     `matrix.artifact == 'windows-arm64-preview' && ${shouldPublish} && 'windows-2025' || matrix.os`,
   );
+  const install = named(desktop, "Install dependencies");
+  assert.match(install.run, /pnpm install --frozen-lockfile --cpu x64,arm64/);
+  assert.match(install.run, /AGENTKIB_PACKAGE_ARCH=arm64/);
   const nativeSmoke = jobs["windows-arm64-signed-smoke"];
   assert.equal(nativeSmoke["runs-on"], "windows-11-arm");
   assert.deepEqual(nativeSmoke.needs, ["preflight", "desktop"]);

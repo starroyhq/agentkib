@@ -632,29 +632,14 @@ function MessageBlock({
             )}
             {blocks.map((group) => {
               if (group.kind === "message") {
-                const event = group.events[0];
-                const eventId = event.id;
-                if (isClaudeUpdateSummary(event))
-                  return (
-                    <div
-                      key={eventId}
-                      data-event-id={eventId}
-                      data-claude-update-summary=""
-                      className="flex min-w-0 flex-col gap-0.5 text-sm leading-6 text-muted-foreground"
-                    >
-                      <div data-message-body className="min-w-0 select-text">
-                        <SafeMarkdown text={event.content ?? ""} literal locale={locale} />
-                      </div>
-                      <span className="text-xs">· {copy.claudeUpdateSummary}</span>
-                    </div>
-                  );
+                const eventId = group.events[0].id;
                 const pending = recoverPending?.find(
                   (preview) => (preview.presentationId ?? preview.requestId) === eventId,
                 );
                 return (
                   <MessageRows
                     events={group.events}
-                    key={group.events[0].id}
+                    key={eventId}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
                     receiptPhase={messageReceiptPhases?.get(pending?.requestId ?? eventId)}
                     pending={pending}

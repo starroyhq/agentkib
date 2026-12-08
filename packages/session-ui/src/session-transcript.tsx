@@ -42,7 +42,11 @@ import { SessionImagePreview } from "./session-image-preview";
 import { SentAttachmentStrip } from "./sent-attachments";
 import { HistoryQuestionCard } from "./interaction-card";
 import { observedQuestionRequest } from "./interaction-model";
-import { useWorkerDisplayNames, type WorkerDisplayCandidate } from "./worker-display-name";
+import {
+  canonicalWorkerSessionId,
+  useWorkerDisplayNames,
+  type WorkerDisplayCandidate,
+} from "./worker-display-name";
 import { WorkerReportGroup, workerReportEntriesOf } from "./worker-report-card";
 import { isKnownWorkerReportKind } from "./worker-report-copy";
 import {
@@ -1001,27 +1005,29 @@ export function SessionTranscript({
   // their DOM nodes and discarded keyboard focus and process expansion.
   if (current !== projection) setProjection(current);
   const workerDisplayNames = useWorkerDisplayNames();
-  const reportPeers = useMemo<WorkerDisplayCandidate[]>(() => {
-    const peers: WorkerDisplayCandidate[] = [];
+  const teamReportPeers = useMemo<WorkerDisplayCandidate[]>(() => {
+    const latestByMember = new Map<string, WorkerDisplayCandidate>();
     for (const message of current.messages) {
       if (message.role !== "report") continue;
       for (const { part } of workerReportEntriesOf(message.events).entries) {
-        peers.push({
-          sessionId: part.workerSessionId,
+        const canonicalId = canonicalWorkerSessionId(workerDisplayNames, part.workerSessionId);
+        if (!canonicalId || !workerDisplayNames.teamMemberIds.has(canonicalId)) continue;
+        latestByMember.set(canonicalId, {
+          sessionId: canonicalId,
           recordedName: part.workerName,
           roleLabel: part.workerRoleLabel,
         });
       }
     }
-    return peers;
-  }, [current.messages]);
+    return [...latestByMember.values()];
+  }, [current.messages, workerDisplayNames]);
   const showIndex = !!onIndexEntries;
   const indexEntries = useMemo(
     () =>
       showIndex
-        ? projectSessionIndex(current.messages, locale, workerDisplayNames, reportPeers)
+        ? projectSessionIndex(current.messages, locale, workerDisplayNames, teamReportPeers)
         : [],
-    [current.messages, locale, reportPeers, showIndex, workerDisplayNames],
+    [current.messages, locale, teamReportPeers, showIndex, workerDisplayNames],
   );
   useLayoutEffect(() => {
     onIndexEntries?.(indexEntries);
@@ -1080,7 +1086,7 @@ export function SessionTranscript({
             loadingEarlier={loadingEarlier}
             agentMark={agentMark}
             onOpenSession={onOpenSession}
-            reportPeers={reportPeers}
+            reportPeers={teamReportPeers}
           />
           {resultMarker && resultMessage === message && (
             <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">

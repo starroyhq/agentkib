@@ -1089,10 +1089,10 @@ export function WorkspaceSessionsPage({
                       selected={selected}
                       sessions={
                         workspace.remote
-                          ? sessions
+                          ? visibleSessions
                           : managedCatalog.sessions.length
-                            ? managedCatalog.sessions
-                            : sessions
+                            ? managedCatalog.sessions.filter(isSessionVisible)
+                            : visibleSessions
                       }
                       incomplete={warnings.length > 0}
                     />

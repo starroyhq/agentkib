@@ -54,7 +54,7 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
-import { WorkerDisplayNameProvider } from "../../worker-display-name";
+import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
@@ -141,6 +141,7 @@ type SessionReaderProps = {
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
+  displaySessions?: readonly WorkerDisplaySession[];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
   Composer: ComponentType<
@@ -171,6 +172,7 @@ export function SessionReader({
   queue,
   agentMark,
   onOpenSession,
+  displaySessions,
   Transcript,
   Operations,
   Composer,
@@ -507,7 +509,7 @@ export function SessionReader({
   );
   return (
     <WorkerDisplayNameProvider
-      sessions={session.sessions ?? []}
+      sessions={displaySessions ?? session.sessions ?? []}
       leadId={selected}
       untitled={t.untitled}
       displayTitle={session.displaySessionTitle}

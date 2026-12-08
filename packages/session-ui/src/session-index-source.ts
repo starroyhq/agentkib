@@ -67,11 +67,14 @@ function reportHeading(
     entries.length === 1
       ? workerReportBadgeAndTone(first, locale).badge
       : workerReportCopy(locale).groupTitle(entries.length);
-  const batchPeers = sorted.map(({ part }) => ({
-    sessionId: part.workerSessionId,
-    recordedName: part.workerName,
-    roleLabel: part.workerRoleLabel,
-  }));
+  const isBatch = sorted.length > 1;
+  const batchPeers = isBatch
+    ? sorted.map(({ part }) => ({
+        sessionId: part.workerSessionId,
+        recordedName: part.workerName,
+        roleLabel: part.workerRoleLabel,
+      }))
+    : [];
   const name = workerDisplayNames
     ? resolveWorkerDisplayName(
         workerDisplayNames,
@@ -80,7 +83,8 @@ function reportHeading(
           recordedName: first.workerName,
           roleLabel: first.workerRoleLabel,
         },
-        [...teamPeers, ...batchPeers],
+        isBatch ? batchPeers : teamPeers,
+        { scope: isBatch ? "batch" : "team" },
       ).fullName
     : first.workerName;
   return name + " · " + label;

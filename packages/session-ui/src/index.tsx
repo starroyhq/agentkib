@@ -460,13 +460,16 @@ export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
   WorkerDisplayNameProvider,
+  canonicalWorkerSessionId,
   createWorkerDisplayNameResolver,
   resolveWorkerDisplayName,
   useWorkerDisplayNames,
+  type ResolveWorkerDisplayOptions,
   type ResolvedWorkerDisplay,
   type WorkerDisplayCandidate,
   type WorkerDisplayNameResolver,
   type WorkerDisplaySession,
+  type WorkerDisplayTeamMember,
 } from "./worker-display-name";
 export {
   WorkerReportCard,

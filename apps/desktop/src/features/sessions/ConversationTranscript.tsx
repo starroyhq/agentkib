@@ -1,8 +1,13 @@
 import { useMemo } from "react";
 import { displaySessionTitle } from "@agentkib/session-catalog";
-import { SessionTranscript, WorkerDisplayNameProvider } from "@agentkib/session-ui";
+import {
+  SessionTranscript,
+  WorkerDisplayNameProvider,
+  type WorkerDisplaySession,
+} from "@agentkib/session-ui";
 import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
+import { unwrapRemoteRecordId } from "@/features/remote/remote-catalog-store";
 
 export interface ConversationTranscriptProps {
   events: ConversationEvent[];
@@ -14,6 +19,35 @@ export interface ConversationTranscriptProps {
   historyDetailTurnId?: string;
   loadingEarlier?: boolean;
   loadEarlier?: (turnId?: string) => void;
+}
+
+export function scopeTranscriptWorkerDisplay(
+  sessions: readonly ConversationSessionSummary[],
+  selected?: ConversationSessionSummary,
+): {
+  sessions: WorkerDisplaySession[];
+  leadId?: string;
+  normalizeId?: (id: string) => string;
+} {
+  const remoteHostId = selected?.remote?.host_id;
+  if (!remoteHostId) {
+    return {
+      sessions: sessions.filter((candidate) => !candidate.remote),
+      leadId: selected?.id,
+    };
+  }
+  const normalizeId = (id: string) => unwrapRemoteRecordId(remoteHostId, id);
+  return {
+    sessions: sessions
+      .filter((candidate) => candidate.remote?.host_id === remoteHostId)
+      .map((candidate) => ({
+        ...candidate,
+        id: candidate.remote!.original_id,
+        remote: undefined,
+      })),
+    leadId: selected.remote?.original_id ?? selected.id,
+    normalizeId,
+  };
 }
 
 export function ConversationTranscript({
@@ -28,20 +62,10 @@ export function ConversationTranscript({
   loadEarlier,
 }: ConversationTranscriptProps) {
   const { tr, locale } = useI18n();
-  const displaySessions = useMemo(() => {
-    if (!sessions) return undefined;
-    const remoteHostId = selected?.remote?.host_id;
-    if (remoteHostId) {
-      return sessions
-        .filter((candidate) => candidate.remote?.host_id === remoteHostId)
-        .map((candidate) => ({
-          ...candidate,
-          id: candidate.remote!.original_id,
-          remote: undefined,
-        }));
-    }
-    return sessions.filter((candidate) => !candidate.remote);
-  }, [selected?.remote?.host_id, sessions]);
+  const displayScope = useMemo(
+    () => (sessions ? scopeTranscriptWorkerDisplay(sessions, selected) : undefined),
+    [selected, sessions],
+  );
   const transcript = (
     <SessionTranscript
       key={sessionKey}
@@ -65,11 +89,12 @@ export function ConversationTranscript({
       }}
     />
   );
-  if (!displaySessions) return transcript;
+  if (!displayScope) return transcript;
   return (
     <WorkerDisplayNameProvider
-      sessions={displaySessions}
-      leadId={selected?.remote?.original_id ?? selected?.id}
+      sessions={displayScope.sessions}
+      leadId={displayScope.leadId}
+      normalizeId={displayScope.normalizeId}
       untitled={tr("conversations.untitled")}
       displayTitle={displaySessionTitle}
     >

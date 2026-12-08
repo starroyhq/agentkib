@@ -1508,3 +1508,130 @@ it("resolves authorized Worker titles in Web SessionReader and quietly falls bac
   expect(within(items[1]).getByText("worker-2")).toBeVisible();
   expect(items[1].textContent).not.toContain("已删除");
 });
+
+it("resolves singular indexedSessionId on Web Claude rows and keeps separate-batch unauthorized worker-N free of suffixes", () => {
+  state = {
+    ...state,
+    selected: "lead-1",
+    current: {
+      id: "lead-1",
+      agent: "codex",
+      workspace_id: "w-1",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    },
+    sessions: [
+      {
+        id: "lead-1",
+        workspace_id: "w-1",
+        agent: "codex",
+        title: "主控计划",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        orchestration: { role: "lead", workers: 1, paused: false },
+      },
+      {
+        id: "claude-canon-55aa",
+        indexedSessionId: "claude-native-old",
+        workspace_id: "w-1",
+        agent: "claude-code",
+        title: "Claude 联调",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+      },
+    ],
+    sourceTitle: (id: string) => (id === "lead-1" ? "主控计划" : id),
+    page: {
+      events: [
+        {
+          id: "rep-claude-alias",
+          kind: "user-message",
+          content: "",
+          attachment_count: 0,
+          truncated: false,
+          worker_reports: {
+            reportId: "rep-claude-alias",
+            parts: [
+              {
+                kind: "turn-ended",
+                workerSessionId: "claude-native-old",
+                workerName: "worker-1",
+                agent: "claude-code",
+                outcome: "completed",
+                occurredAt: "2026-12-08T10:00:00Z",
+                requiresUser: false,
+              },
+            ],
+          },
+        },
+        {
+          id: "mid-user",
+          kind: "user-message",
+          content: "继续",
+          attachment_count: 0,
+          truncated: false,
+        },
+        {
+          id: "rep-unauth-1",
+          kind: "user-message",
+          content: "",
+          attachment_count: 0,
+          truncated: false,
+          worker_reports: {
+            reportId: "rep-unauth-1",
+            parts: [
+              {
+                kind: "turn-ended",
+                workerSessionId: "unauth-12aa",
+                workerName: "worker-2",
+                agent: "codex",
+                outcome: "completed",
+                occurredAt: "2026-12-08T10:01:00Z",
+                requiresUser: false,
+              },
+            ],
+          },
+        },
+        {
+          id: "mid-user-2",
+          kind: "user-message",
+          content: "再继续",
+          attachment_count: 0,
+          truncated: false,
+        },
+        {
+          id: "rep-unauth-2",
+          kind: "user-message",
+          content: "",
+          attachment_count: 0,
+          truncated: false,
+          worker_reports: {
+            reportId: "rep-unauth-2",
+            parts: [
+              {
+                kind: "turn-ended",
+                workerSessionId: "unauth-41bb",
+                workerName: "worker-2",
+                agent: "codex",
+                outcome: "completed",
+                occurredAt: "2026-12-08T10:02:00Z",
+                requiresUser: false,
+              },
+            ],
+          },
+        },
+      ],
+      warnings: [],
+      next_cursor: undefined,
+    },
+  } as unknown as ReturnType<typeof useSession>;
+
+  const { container } = render(<SessionReader />);
+  expect(screen.getByRole("region", { name: "Worker 汇报：Claude 联调" })).toBeInTheDocument();
+  expect(screen.getAllByRole("region", { name: "Worker 汇报：worker-2" })).toHaveLength(2);
+  expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+  expect(container.textContent).not.toContain("12aa");
+  expect(container.textContent).not.toContain("41bb");
+});

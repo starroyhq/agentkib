@@ -427,6 +427,7 @@ export function WorkerReportCard({
       roleLabel: part.workerRoleLabel,
     },
     teamPeers,
+    { scope: "team" },
   );
   const copy = workerReportCopy(locale);
   const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);
@@ -561,16 +562,14 @@ export function WorkerReportGroup({
   const sorted = useMemo(() => sortWorkerReportEntries(entries), [entries]);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [expandedReplies, setExpandedReplies] = useState<Record<string, boolean>>({});
-  const groupPeers = useMemo<WorkerDisplayCandidate[]>(
-    () => [
-      ...teamPeers,
-      ...sorted.map(({ part }) => ({
+  const batchPeers = useMemo<WorkerDisplayCandidate[]>(
+    () =>
+      sorted.map(({ part }) => ({
         sessionId: part.workerSessionId,
         recordedName: part.workerName,
         roleLabel: part.workerRoleLabel,
       })),
-    ],
-    [sorted, teamPeers],
+    [sorted],
   );
 
   if (sorted.length === 1) {
@@ -668,7 +667,8 @@ export function WorkerReportGroup({
               recordedName: part.workerName,
               roleLabel: part.workerRoleLabel,
             },
-            groupPeers,
+            batchPeers,
+            { scope: "batch" },
           );
           const open = isRowOpen(entry);
           const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);

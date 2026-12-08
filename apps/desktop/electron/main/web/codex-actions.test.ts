@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -676,6 +676,14 @@ it("deletes with organize permission and takes the conversation's uploads with i
   expect((await http("/attachments?sessionId=session")).data.attachments).toEqual([]);
 });
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 it.each(["rename", "timeout", "revoke"])("prepares delete outside admission: %s", async (event) => {
   await pair({ organize: true, attachments: true });
   status = "idle";
@@ -687,13 +695,6 @@ it.each(["rename", "timeout", "revoke"])("prepares delete outside admission: %s"
     return { sessions: [...catalog.sessions, { ...catalog.sessions[0], id: otherSession }] };
   });
 
-  function deferred() {
-    let resolve!: () => void;
-    const promise = new Promise<void>((done) => {
-      resolve = done;
-    });
-    return { promise, resolve };
-  }
   const streaming = deferred();
   const finishUpload = deferred();
   async function* bytes() {
@@ -753,6 +754,102 @@ it.each(["rename", "timeout", "revoke"])("prepares delete outside admission: %s"
     runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
   ).toHaveLength(event === "rename" ? 1 : 0);
   expect(await store.list(deviceId, otherSession)).toMatchObject([{ id: (await upload).id }]);
+});
+
+it("reports a timed-out duplicate as unknown once the original delete reaches the runtime", async () => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const captured = deferred();
+  const dispatchOriginal = deferred();
+  const dispatched = deferred();
+  const finishDelete = deferred();
+  const streaming = deferred();
+  const finishUpload = deferred();
+  const store = service.attachmentStore;
+  const capture = store.captureSessionRemoval.bind(store);
+  const captureSpy = vi
+    .spyOn(store, "captureSessionRemoval")
+    .mockImplementationOnce(async (...args) => {
+      const snapshot = await capture(...args);
+      captured.resolve();
+      await dispatchOriginal.promise;
+      return snapshot;
+    });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "delete") {
+      dispatched.resolve();
+      await finishDelete.promise;
+    }
+    return runtimeHandler(input);
+  });
+  async function* bytes() {
+    streaming.resolve();
+    await finishUpload.promise;
+    yield Buffer.from("test");
+  }
+  const deviceId = (await http("/access")).data.device.id as string;
+  const body = deletion();
+  const original = http("/managed/action", body);
+  let upload: Promise<unknown> | undefined;
+  let duplicate: ReturnType<typeof http> | undefined;
+  try {
+    await Promise.race([captured.promise, original]);
+    upload = store.upload(
+      bytes(),
+      { deviceId, sessionId: "other" },
+      "other.txt",
+      "text/plain",
+      () => {},
+    );
+    await streaming.promise;
+    const duplicateWaiting = deferred();
+    captureSpy.mockImplementationOnce((...args) => {
+      duplicateWaiting.resolve();
+      return capture(...args);
+    });
+    duplicate = http("/managed/action", body);
+    await Promise.race([duplicateWaiting.promise, duplicate]);
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    dispatchOriginal.resolve();
+    await Promise.race([dispatched.promise, original]);
+    expect(await duplicate).toMatchObject({
+      status: 409,
+      data: { error: REMOTE_ERROR_CODES.outcomeUnknown, controlOutcome: "unknown" },
+    });
+  } finally {
+    dispatchOriginal.resolve();
+    finishDelete.resolve();
+    finishUpload.resolve();
+    await Promise.all([original, upload, duplicate]);
+    captureSpy.mockRestore();
+  }
+  expect((await original).status).toBe(200);
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(1);
+});
+
+it("deletes with a damaged attachment index and leaves the uploads in place", async () => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const upload = await http(
+    "/attachments?sessionId=session&name=kept.txt&mime=text%2Fplain",
+    "bytes",
+    true,
+  );
+  expect(upload.status).toBe(201);
+  const index = join(dir, "attachments", "index.json");
+  await writeFile(index, "{");
+
+  expect(await http("/managed/action", deletion())).toMatchObject({
+    status: 200,
+    data: { accepted: true },
+  });
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(1);
+  expect(await readFile(index, "utf8")).toBe("{");
+  expect(await readFile(join(dir, "attachments", upload.data.id), "utf8")).toBe("bytes");
 });
 
 it.each(["receipt request", "background observation"])(

@@ -1,10 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
 import type { AttachmentStore } from "./attachments";
 import { snapshotField } from "./catalog-stream";
 import type { ObservedControlReceipt, OutcomeReceipt } from "./control-receipt-observation";
 import { correlatedControlOutcome } from "./conversation-transport";
-import { HttpError } from "./http-error";
 
 const UPLOAD_SNAPSHOT_WAIT_MS = 1_000;
 
@@ -36,11 +34,11 @@ export async function captureDeletedSessionUploads(store: AttachmentStore, sessi
   const pending = new AbortController();
   try {
     const remove = await Promise.race([
-      store.captureSessionRemoval(sessionId, pending.signal),
-      delay(UPLOAD_SNAPSHOT_WAIT_MS, undefined, { signal: pending.signal, ref: false }).then(() => {
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-      }),
+      // A storage error leaves uploads intact and cannot prevent native deletion.
+      store.captureSessionRemoval(sessionId, pending.signal).catch(() => undefined),
+      delay(UPLOAD_SNAPSHOT_WAIT_MS, "timed-out" as const, { signal: pending.signal, ref: false }),
     ]);
+    if (typeof remove !== "function") return remove;
     return async () => {
       try {
         await remove();

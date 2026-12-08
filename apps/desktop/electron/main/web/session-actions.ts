@@ -242,7 +242,16 @@ export async function admitSessionAction(
   if (operation === "delete") {
     // The upload store can wait on a streaming upload. Reserve Web admission only afterwards.
     const grantStamp = svc.grantStamp(hash);
-    removeDeletedUploads = await captureDeletedSessionUploads(svc.attachmentStore, sessionId);
+    const captured = await captureDeletedSessionUploads(svc.attachmentStore, sessionId);
+    if (captured === "timed-out") {
+      control.priorUncertain ||= svc.requests.has(requestId);
+      throw HttpError.fromContract(
+        control.priorUncertain
+          ? REMOTE_ERROR_CONTRACT.outcomeUnknown
+          : REMOTE_ERROR_CONTRACT.operationBusy,
+      );
+    }
+    removeDeletedUploads = captured;
     if ((await codexScope(svc, sessionId, hash, !generic)) !== workspaceId)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const current = svc.grant(hash, permission);

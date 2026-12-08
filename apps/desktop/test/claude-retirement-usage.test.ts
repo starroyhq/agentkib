@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -35,6 +35,8 @@ function fixture() {
   writeFileSync(
     executable,
     `#!${process.execPath}\n${String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
 const readline = require("node:readline");
 const input = readline.createInterface({ input: process.stdin });
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
@@ -43,16 +45,28 @@ input.on("line", (line) => {
   if (value.type === "control_request") {
     send({ type: "control_response", response: {
       subtype: "success", request_id: value.request_id,
+      ...(value.request.subtype === "initialize" && {
+        response: { models: [
+          { value: "selected-a", resolvedModel: "synthetic-model", displayName: "A" },
+          { value: "selected-b", resolvedModel: "new-model", displayName: "B" },
+        ] },
+      }),
     } });
   } else if (value.type === "user") {
     const append = row => require('node:fs').appendFileSync(process.env.CLAUDE_CONFIG_DIR+'/'+value.session_id+'.jsonl', JSON.stringify({sessionId:value.session_id,cwd:process.cwd(),...row})+'\n');
     append({type:'user',uuid:value.uuid,message:value.message});
     append({type:'assistant',uuid:require('node:crypto').randomUUID(),parentUuid:value.uuid,message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}});
+    const control = path.join(process.env.CLAUDE_CONFIG_DIR, 'usage-mode');
+    const mode = fs.existsSync(control) ? fs.readFileSync(control, 'utf8') : 'full';
+    const model = mode === 'new-model' ? 'new-model' : 'synthetic-model';
+    const count = mode === 'full' ? 10 : 25;
+    if (mode === 'compacting') send({ type: "system", subtype: "status", status: "compacting" });
     send({ type: "assistant", parent_tool_use_id: null, message: {
-      id: value.uuid, model: "synthetic-model", usage: { input_tokens: 10 }, content: [],
+      id: value.uuid, model, ...(mode === 'missing' || mode === 'new-model' ? {} :
+        { usage: { input_tokens: count } }), content: [],
     } });
-    send({ type: "result", subtype: "success", modelUsage: {
-      "synthetic-model": { contextWindow: 100 },
+    send({ type: "result", subtype: "success", modelUsage: mode === 'partial' ? {} : {
+      [model]: { contextWindow: mode === 'recovered' ? 200 : 100 },
     } });
   }
 });
@@ -67,6 +81,102 @@ input.on("line", (line) => {
   };
   cleanups.push(async () => rmSync(directory, { recursive: true, force: true }));
   return { directory, home, workspace, bin, executable, environment };
+}
+
+function managedFixture(f: ReturnType<typeof fixture>) {
+  const events: Array<{ id: string; type: string; live: Record<string, unknown> }> = [];
+  const run = vi.fn(async (command: string, args: string[]) => {
+    if (command === "/bin/ps") return { success: true, bytes: Buffer.from("") };
+    if (args[0] === "agents") return { success: true, bytes: Buffer.from("[]\n") };
+    expect(args).toEqual(["--version"]);
+    return { success: true, bytes: Buffer.from("2.1.286 (Claude Code)\n") };
+  });
+  let complete: ((id: string, turnId: unknown) => void) | undefined;
+  function open() {
+    const owner = new ClaudeManagedReadOwner(
+      {
+        workspacePath: () => f.workspace,
+        sessions: { id: (_agent: string, id: string) => id },
+      } as unknown as BackendStore,
+      {
+        verifiedClaudeControlTarget: (id: string) =>
+          path.join(f.environment.CLAUDE_CONFIG_DIR, `${id}.jsonl`),
+      } as unknown as SessionReaders,
+      { run } as unknown as Commands,
+      f.directory,
+      f.environment,
+      randomUUID(),
+      {
+        publish: (id, type, _payload, live) => {
+          events.push({ id, type, live });
+          if (type === "state" && live.status === "idle") complete?.(id, live.turnId);
+        },
+        alias: () => undefined,
+      },
+    );
+    cleanups.push(() => owner.shutdown());
+    return owner;
+  }
+  const create = () => {
+    const sessionId = randomUUID();
+    const sourceSessionId = randomUUID();
+    const directory = path.join(f.directory, "claude-managed");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(directory, `${sessionId}.json`),
+      JSON.stringify({
+        version: 1,
+        id: sessionId,
+        workspaceId: "workspace",
+        workspace: f.workspace,
+        registeredWorkspace: f.workspace,
+        home: f.environment.CLAUDE_CONFIG_DIR,
+        nativeId: sourceSessionId,
+        title: "Synthetic",
+        createdAt: new Date().toISOString(),
+        adopted: false,
+        released: false,
+        fresh: true,
+        fingerprint: null,
+        completedRequests: [],
+        snapshot: {
+          status: "idle",
+          revision: 0,
+          turnId: null,
+          sendEnabled: true,
+          stopEnabled: false,
+          approvals: [],
+          questions: [],
+          streamText: "",
+        },
+      }),
+      { mode: 0o600 },
+    );
+    return { sessionId, sourceSessionId };
+  };
+  const dispatch = async (owner: ClaudeManagedReadOwner, id: string) => {
+    const live = await owner.live(id, true);
+    const requestId = randomUUID();
+    const ended = Promise.withResolvers<void>();
+    complete = (endedId, turnId) => {
+      if (endedId === id && turnId === requestId) ended.resolve();
+    };
+    await expect(
+      owner.request({
+        operation: "send",
+        sessionId: id,
+        requestId,
+        deviceId: "agentkib-local-owner",
+        runtimeBootId: owner.bootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "synthetic ordinary request",
+      }),
+    ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    await ended.promise;
+    complete = undefined;
+  };
+  return { open, create, dispatch, events };
 }
 
 function expectStaleUsage(value: unknown, reportId: number | undefined) {
@@ -202,88 +312,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("keeps live, usage reads, and events consistent after independent worker retirement", async () => {
       const f = fixture();
-      const events: Array<{ id: string; type: string; live: Record<string, unknown> }> = [];
-      const run = vi.fn(async (command: string, args: string[]) => {
-        if (command === "/bin/ps") return { success: true, bytes: Buffer.from("") };
-        if (args[0] === "agents") return { success: true, bytes: Buffer.from("[]\n") };
-        expect(args).toEqual(["--version"]);
-        return { success: true, bytes: Buffer.from("2.1.286 (Claude Code)\n") };
-      });
-      const owner = new ClaudeManagedReadOwner(
-        {
-          workspacePath: () => f.workspace,
-          sessions: { id: (_agent: string, id: string) => id },
-        } as unknown as BackendStore,
-        {
-          verifiedClaudeControlTarget: (id: string) =>
-            path.join(f.environment.CLAUDE_CONFIG_DIR, `${id}.jsonl`),
-        } as unknown as SessionReaders,
-        { run } as unknown as Commands,
-        f.directory,
-        f.environment,
-        randomUUID(),
-        {
-          publish: (id, type, _payload, live) => events.push({ id, type, live }),
-          alias: () => undefined,
-        },
-      );
-      cleanups.push(() => owner.shutdown());
+      const { open, create, dispatch, events } = managedFixture(f);
+      const owner = open();
       const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
-      const create = () => {
-        const sessionId = randomUUID();
-        const sourceSessionId = randomUUID();
-        const directory = path.join(f.directory, "claude-managed");
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        writeFileSync(
-          path.join(directory, `${sessionId}.json`),
-          JSON.stringify({
-            version: 1,
-            id: sessionId,
-            workspaceId: "workspace",
-            workspace: f.workspace,
-            registeredWorkspace: f.workspace,
-            home: f.environment.CLAUDE_CONFIG_DIR,
-            nativeId: sourceSessionId,
-            title: "Synthetic",
-            createdAt: new Date().toISOString(),
-            adopted: false,
-            released: false,
-            fresh: true,
-            fingerprint: null,
-            completedRequests: [],
-            snapshot: {
-              status: "idle",
-              revision: 0,
-              turnId: null,
-              sendEnabled: true,
-              stopEnabled: false,
-              approvals: [],
-              questions: [],
-              streamText: "",
-            },
-          }),
-          { mode: 0o600 },
-        );
-        return { sessionId, sourceSessionId };
-      };
-      const dispatch = async (id: string) => {
-        const live = await owner.live(id, true);
-        await expect(
-          owner.request({
-            operation: "send",
-            sessionId: id,
-            requestId: randomUUID(),
-            deviceId: "agentkib-local-owner",
-            runtimeBootId: owner.bootId,
-            expectedRevision: live.revision,
-            experimentalEnabled: true,
-            text: "synthetic ordinary request",
-          }),
-        ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
-        await expect.poll(async () => (await owner.live(id, true)).status).toBe("idle");
-      };
       const first = create();
-      await dispatch(first.sessionId);
+      await dispatch(owner, first.sessionId);
       const before = await owner.live(first.sessionId, true);
       expect(before.usage).toMatchObject({ state: "ready", percent: 10, reportId: 1 });
       const reportGeneration = (before.usage as Record<string, unknown>).reportGeneration;
@@ -307,7 +340,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const eventOffset = events.length;
 
       const second = create();
-      await dispatch(second.sessionId);
+      await dispatch(owner, second.sessionId);
       expect(firstRunner?.hasWorker).toBe(true);
       await expect(firstRunner!.retireIfInactive()).resolves.toBe(true);
       expect(firstRunner?.hasWorker).toBe(false);
@@ -330,7 +363,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(firstRunner?.hasWorker).toBe(false);
       expect(send).toHaveBeenCalledTimes(2);
 
-      await dispatch(first.sessionId);
+      await dispatch(owner, first.sessionId);
       expect(send.mock.contexts[2]).toBe(firstRunner);
       expect(firstRunner?.hasWorker).toBe(true);
       const restarted = await owner.live(first.sessionId, true);
@@ -344,5 +377,145 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         restarted.usage,
       );
     });
+    it.each(["settings", "startup"] as const)(
+      "drops the previous model's reading when the CLI confirms a model change through %s",
+      async (change) => {
+        const f = fixture();
+        const completed = Promise.withResolvers<void>();
+        const nativeId = randomUUID();
+        const original = new ClaudeManagedRunnerProcess(
+          f.workspace,
+          nativeId,
+          true,
+          0,
+          f.environment,
+          (snapshot) => {
+            if (snapshot.status === "idle" && snapshot.lastOutcome === "succeeded")
+              completed.resolve();
+          },
+        );
+        cleanups.push(() => original.shutdown());
+        await original.send(f.executable, "verified reading", randomUUID(), 0);
+        await completed.promise;
+        const saved = original.snapshot();
+        expect(saved.usage).toMatchObject({ state: "ready", usedTokens: 10, contextWindow: 100 });
+        if (change === "settings") {
+          await original.configure({ model: "selected-b" }, saved.revision);
+          expect(original.snapshot().usage).toMatchObject({ available: false });
+          return;
+        }
+        await original.shutdown();
+        const reopened = new ClaudeManagedRunnerProcess(
+          f.workspace,
+          nativeId,
+          false,
+          saved.revision,
+          f.environment,
+          () => {},
+          false,
+          undefined,
+          { model: "selected-b", usageSnapshot: saved },
+        );
+        cleanups.push(() => reopened.shutdown());
+        await reopened.prepare(f.executable);
+        expect(reopened.snapshot().usage).toMatchObject({ available: false });
+      },
+    );
+
+    it.each(["current", "legacy"] as const)(
+      "keeps a %s reading through empty reports and restarts without lending it to another model",
+      async (format) => {
+        const f = fixture();
+        const { open, create, dispatch, events } = managedFixture(f);
+        const { sessionId } = create();
+        const mode = path.join(f.environment.CLAUDE_CONFIG_DIR, "usage-mode");
+        const recordPath = path.join(f.directory, "claude-managed", sessionId + ".json");
+        const readSaved = () => JSON.parse(readFileSync(recordPath, "utf8")).snapshot;
+        const first = open();
+        await dispatch(first, sessionId);
+        const original = await first.live(sessionId, true);
+        expect(original.usage).toMatchObject({
+          state: "ready",
+          usedTokens: 10,
+          contextWindow: 100,
+        });
+        const lastReading = {
+          available: true,
+          state: "stale",
+          usedTokens: 10,
+          contextWindow: 100,
+          updatedAt: (original.usage as { updatedAt: string }).updatedAt,
+        };
+
+        writeFileSync(mode, "missing");
+        await dispatch(first, sessionId);
+        expect((await first.live(sessionId, true)).usage).toMatchObject(lastReading);
+        writeFileSync(mode, "compacting");
+        await dispatch(first, sessionId);
+        expect((await first.live(sessionId, true)).usage).toMatchObject(lastReading);
+        await first.shutdown();
+        const savedReason =
+          format === "legacy" ? "connection-unavailable" : "context-report-pending";
+        if (format === "legacy") {
+          const saved = JSON.parse(readFileSync(recordPath, "utf8"));
+          saved.snapshot.usage = { ...lastReading, reason: savedReason };
+          writeFileSync(recordPath, JSON.stringify(saved));
+        }
+
+        const reopened = open();
+        const offset = events.length;
+        let savedBeforeSend: unknown;
+        const send = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+          this: ClaudeManagedRunnerProcess,
+          ...args
+        ) {
+          savedBeforeSend = readSaved();
+          return send.apply(this, args);
+        });
+        writeFileSync(mode, "partial");
+        await dispatch(reopened, sessionId);
+        expect(savedBeforeSend).toMatchObject({
+          model: "synthetic-model",
+          usage: { ...lastReading, reason: savedReason },
+        });
+        const live = await reopened.live(sessionId, true);
+        expect(live.usage).toMatchObject(lastReading);
+        expect(await reopened.request({ operation: "usage", sessionId })).toMatchObject(
+          lastReading,
+        );
+        expect(readSaved()).toMatchObject({ model: "synthetic-model", usage: lastReading });
+        expect(events.slice(offset).filter((event) => event.type === "state")).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              live: expect.objectContaining({
+                status: "running",
+                usage: expect.objectContaining(lastReading),
+              }),
+            }),
+          ]),
+        );
+        expect(live.usage).not.toHaveProperty("percent");
+        await reopened.shutdown();
+
+        const recovered = open();
+        expect((await recovered.live(sessionId, true)).usage).toMatchObject(lastReading);
+        writeFileSync(mode, "recovered");
+        await dispatch(recovered, sessionId);
+        const ready = await recovered.live(sessionId, true);
+        expect(ready.usage).toMatchObject({
+          state: "ready",
+          usedTokens: 25,
+          contextWindow: 200,
+          percent: 12.5,
+          reportId: 1,
+        });
+
+        writeFileSync(mode, "new-model");
+        await dispatch(recovered, sessionId);
+        expect((await recovered.live(sessionId, true)).usage).toMatchObject({ available: false });
+        expect(readSaved().usage).not.toHaveProperty("contextWindow");
+      },
+    );
   },
 );

@@ -7,6 +7,10 @@ import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
+import {
+  ClaudeManagedContextUsage,
+  reportClaudeContextWindow,
+} from "./claude-managed-context-usage";
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { rememberClaudeTaskTitle, trackedClaudeTask } from "./claude-activity-history";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
@@ -163,6 +167,7 @@ export type ClaudeRunnerTerminalResult = {
   costUsd: number | null;
 };
 export type ClaudeRunnerOptions = {
+  usageSnapshot?: Record<string, unknown>;
   /** Disposable CLI initialization. The auto probe uses the same feature settings as a session. */
   catalogOnly?: true | "auto-permission";
   model?: string;
@@ -386,6 +391,7 @@ export class ClaudeRunnerState {
   // What was ignored or refused, by category. Not part of any snapshot or checkpoint.
   readonly diagnostics = new ClaudeProtocolDiagnostics();
 
+  contextReading?: ClaudeManagedContextUsage;
   constructor(readonly sessionId: string) {}
 
   checkpoint() {
@@ -483,6 +489,8 @@ export class ClaudeRunnerState {
 
   snapshot(): ClaudeRunnerSnapshot {
     const max = Math.floor((512 * 1024 - 2) / 6);
+    const usage =
+      this.contextReading?.project(this.contextUsage, this.usageModel) ?? this.contextUsage;
     let end = 0;
     for (const character of this.streamText) {
       const next = end + character.length;
@@ -500,7 +508,7 @@ export class ClaudeRunnerState {
       model: this.model,
       tokenUsage: this.usage,
       usage: projectContextUsage(
-        { ...this.contextUsage, reportGeneration: this.#usageGeneration },
+        { ...usage, reportGeneration: this.#usageGeneration },
         this.revision,
       )!,
       activity: this.activity,
@@ -1050,23 +1058,12 @@ export class ClaudeRunnerState {
         const failed = unsuccessfulClaudeResult(frame, hostInput || undefined);
         if (this.foregroundTasks.size && !failed)
           throw new Error("Claude result with unresolved foreground tasks");
-        // result usage is a per-turn aggregate; only the latest main-loop API input
-        // report measures context occupancy. modelUsage supplies the native limit.
-        if (object(frame.modelUsage) && this.usageModel) {
-          const window = frame.modelUsage[this.usageModel]?.contextWindow;
-          if (Number.isSafeInteger(window) && window > 0) {
-            this.modelWindows.set(this.usageModel, window);
-            const waitingForWindow =
-              this.contextUsage.state === "pending" &&
-              this.contextUsage.reason === "model-context-window-unavailable";
-            this.contextUsage = {
-              ...this.contextUsage,
-              contextWindow: window,
-              state: waitingForWindow ? "ready" : this.contextUsage.state,
-              reason: waitingForWindow ? undefined : this.contextUsage.reason,
-            };
-          }
-        }
+        this.contextUsage = reportClaudeContextWindow(
+          this.contextUsage,
+          this.usageModel,
+          frame.modelUsage,
+          this.modelWindows,
+        );
         if (!this.initialized) throw new Error("Claude resume failed before initialization");
         if (!this.turnId || this.status === "idle")
           throw new ClaudeProtocolError(
@@ -1135,7 +1132,10 @@ export class ClaudeRunnerState {
         this.#turnEnded(this.terminalResult.success ? "succeeded" : "cancelled");
         break;
       case "system":
-        if (frame.subtype === "init" && typeof frame.model === "string") this.model = frame.model;
+        if (frame.subtype === "init" && typeof frame.model === "string") {
+          this.model = frame.model;
+          this.contextReading?.observeModel(frame.model);
+        }
         if (frame.subtype === "init")
           this.apiKeySource =
             typeof frame.apiKeySource === "string" &&
@@ -1248,8 +1248,9 @@ export class ClaudeRunnerState {
   }
 
   #observeUsage(message: unknown): void {
-    if (!object(message)) return;
-    if (!object(message.usage) || message.model === "<synthetic>") return;
+    if (!object(message) || message.model === "<synthetic>") return;
+    this.contextReading?.observeModel(message.model);
+    if (!object(message.usage)) return;
     if (typeof message.model !== "string" || !message.model) {
       this.#staleUsage("model-context-window-unavailable");
       return;
@@ -1973,6 +1974,7 @@ export class ClaudeManagedRunnerProcess {
     if (!["darwin", "linux", "win32"].includes(process.platform))
       throw new Error("managed Claude process supervision is unavailable");
     this.state = new ClaudeRunnerState(sessionId);
+    this.state.contextReading = new ClaudeManagedContextUsage(options.usageSnapshot);
     this.state.revision = revision;
     this.state.foregroundBashContract = foregroundBashContract;
     // Keep background work on the platform where those native frames and cleanup
@@ -2205,9 +2207,12 @@ export class ClaudeManagedRunnerProcess {
         if (next.permissionMode === "auto" && ack.mode !== "auto")
           throw new Error("unsupported-permission-mode");
       }
+      const modelChanged = next.model !== this.#settings.model;
       this.#settings = next;
       this.#effectiveSettings = { ...this.#effectiveSettings, ...settings };
       // The CLI acknowledged the change, so this is the mode it now runs in.
+      if (modelChanged)
+        this.state.contextReading?.observeSelection(next.model ?? "default", this.#models);
       if (settings.permissionMode !== undefined) this.#observePermission(settings.permissionMode);
       this.#settingsAcknowledged = true;
       this.state.revision++;
@@ -3076,6 +3081,11 @@ export class ClaudeManagedRunnerProcess {
           )
             this.#effectiveSettings.permissionMode ??= this.#settings.permissionMode;
           this.#effectiveSettings.model ??= this.#settings.model;
+          if (this.#effectiveSettings.model)
+            this.state.contextReading?.observeSelection(
+              this.#effectiveSettings.model,
+              this.#models,
+            );
           this.#effectiveSettings.effort ??= this.#settings.effort;
           this.#settingsAcknowledged = true;
         }

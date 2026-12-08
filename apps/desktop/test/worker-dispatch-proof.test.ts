@@ -3,7 +3,7 @@ import { parseAntigravityReplay } from "../../../packages/backend/src/agents/ant
 import { dshConversationEvents } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { acpToolCall, codexItemTool } from "../../../packages/backend/src/conversation-tools";
 import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
-import { createSentAttachments } from "../../../packages/backend/src/sessions/sent-attachments";
+import { readDispatchProof as adapter } from "../../../packages/backend/src/sessions/providers";
 
 const requestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
 const otherRequestId = "c08064e7-66e8-4303-bb7f-4d23910f821e";
@@ -17,7 +17,6 @@ const terminal = { kind: "tool-summary", tool_status: "failed" };
 const outputBlock = { type: "text", label: "output", text: output };
 const inputBlock = { type: "text", label: "input", text: output };
 const proof = { requestId, operation: "queue-add" };
-const adapter = createSentAttachments("", {}).workerDispatchAdapter;
 
 function detail(server: string, tool = "worker_send") {
   return { mcp: { server, tool }, content: [inputBlock, outputBlock] };

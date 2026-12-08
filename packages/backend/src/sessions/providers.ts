@@ -3,6 +3,7 @@ import type { AntigravitySessionProvider } from "../agents/antigravity/session-p
 import type { CodexSessionProvider } from "../agents/codex/session-provider";
 import type { DevinSessionProvider } from "../agents/devin/session-provider";
 import { createAntigravityHistoryReader } from "../agents/antigravity/history-reader";
+import { antigravityWorkerDispatchProof } from "../agents/antigravity/worker-dispatch-proof";
 import { claudeHandoffProvider } from "../agents/claude/handoff-provider";
 import { createClaudeHistoryReader } from "../agents/claude/history-reader";
 import { claudeReadStateProvider } from "../agents/claude/read-state-provider";
@@ -15,6 +16,8 @@ import { createDevinHistoryReader } from "../agents/devin/history-reader";
 import { devinReadStateProvider } from "../agents/devin/read-state-provider";
 import { dshHandoffProvider } from "../agents/dsh/handoff-provider";
 import { createDshHistoryReader } from "../agents/dsh/history-reader";
+import { dshWorkerDispatchProof } from "../agents/dsh/worker-dispatch-proof";
+import type { WorkerDispatchAdapter } from "../orchestration/worker-dispatch-proof";
 import {
   SessionProviderRegistry,
   type SessionProvider,
@@ -61,6 +64,7 @@ type SessionProviderReader = {
   history(context: SessionHistoryContext): SessionHistoryProvider;
   readState?: ReadStateProvider;
   handoff?: HandoffProvider;
+  workerDispatch?: WorkerDispatchAdapter;
 };
 
 // These readers are available to the index and handoff workers without a live executor.
@@ -77,7 +81,11 @@ const providerReaders: Readonly<Record<LiveSessionAgent, SessionProviderReader>>
     readState: claudeReadStateProvider,
     handoff: claudeHandoffProvider,
   },
-  "deepseek-harness": { history: createDshHistoryReader, handoff: dshHandoffProvider },
+  "deepseek-harness": {
+    history: createDshHistoryReader,
+    handoff: dshHandoffProvider,
+    workerDispatch: dshWorkerDispatchProof,
+  },
   devin: {
     catalog: (session, { devin }) => devin.continuation(session),
     history: createDevinHistoryReader,
@@ -87,6 +95,7 @@ const providerReaders: Readonly<Record<LiveSessionAgent, SessionProviderReader>>
   antigravity: {
     catalog: (session, { antigravity }) => antigravity.continuation(session),
     history: createAntigravityHistoryReader,
+    workerDispatch: antigravityWorkerDispatchProof,
   },
 };
 
@@ -104,6 +113,13 @@ export function getSessionProviderReader(agent: string): SessionProviderReader |
 export function sessionProviderReaders(): readonly SessionProviderReader[] {
   return Object.values(providerReaders);
 }
+
+export const readDispatchProof: WorkerDispatchAdapter = (event) => {
+  for (const reader of sessionProviderReaders()) {
+    const proof = reader.workerDispatch?.(event);
+    if (proof) return proof;
+  }
+};
 
 /** Keep the original options and settings shape on the legacy channels. */
 export function withProviderCapabilities(

@@ -19,6 +19,7 @@ const RECENT_READ_DEADLINES = 50;
 const RECENT_SNAPSHOT_READS = 50;
 const RECENT_ANTIGRAVITY_ADMISSIONS = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
+const RECENT_SCHEDULE_RESULTS = 50;
 const REQUEST_GROUPS = 32;
 const REQUEST_OUTCOME_GROUPS = 128;
 
@@ -29,6 +30,7 @@ type DevinUsageProbe = Extract<LocalRuntimeTraceRow, { kind: "devin-usage-probe"
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
 type SnapshotRead = Extract<LocalRuntimeTraceRow, { kind: "session-snapshot-read" }>;
 type AntigravityAdmission = Extract<LocalRuntimeTraceRow, { kind: "antigravity-worker-admission" }>;
+type ScheduleResult = Extract<LocalRuntimeTraceRow, { kind: "schedule-result" }>;
 type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
 type Sqlite = Extract<LocalRuntimeTraceRow, { kind: "sqlite" }>;
@@ -56,7 +58,11 @@ type RequestOutcome = NonNullable<Request["outcome"]> | "unclassified";
 type FailureOutcome = Extract<RequestOutcome, "refused" | "failed" | "unknown" | "partial">;
 type RequestOutcomeFields = Pick<Request, "method" | "operation" | "stage" | "reason">;
 type RequestOutcomeSummary = RequestOutcomeFields & { outcome: RequestOutcome; count: number };
-type FailureSample = RequestOutcomeFields & { outcome: FailureOutcome; at: number };
+type FailureSample = RequestOutcomeFields &
+  Pick<Request, "decisionStage" | "requestFingerprint" | "lock"> & {
+    outcome: FailureOutcome;
+    at: number;
+  };
 type SqliteSummary = Pick<Sqlite, "database" | "operation"> & {
   count: number;
   totalWaitMs: number;
@@ -153,6 +159,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentSnapshotReads: SnapshotRead[] = [];
   const recentAntigravityAdmissions: AntigravityAdmission[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
+  const recentScheduleResults: ScheduleResult[] = [];
   const requests = new Map<string, RequestSummary>();
   const requestOutcomes = new Map<string, RequestOutcomeSummary>();
   const sqlite = new Map<string, SqliteSummary>();
@@ -187,6 +194,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "devin-usage-probe": 0,
     "control-delivery": 0,
     "antigravity-worker-admission": 0,
+    "schedule-result": 0,
   };
   let ignoredLines = 0;
   let droppedRecords = 0;
@@ -232,6 +240,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentAntigravityAdmissions, row, RECENT_ANTIGRAVITY_ADMISSIONS);
         if (row.kind === "event-loop-delay")
           keepRecent(recentEventLoopDelays, row, RECENT_EVENT_LOOP_DELAYS);
+        if (row.kind === "schedule-result")
+          keepRecent(recentScheduleResults, row, RECENT_SCHEDULE_RESULTS);
         if (row.kind === "dropped") droppedRecords += row.count;
         if (row.kind === "request") {
           const { method, operation, durationMs, stage, reason } = row;
@@ -264,8 +274,21 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           if (outcome === "unclassified") unclassifiedRequests++;
           if (outcome === "partial") partialRequests++;
           if (isGenericReason(reason)) genericReasonRequests++;
-          if (isFailureOutcome(outcome))
-            keepRecent(recentFailures, { at: row.at, ...dimensions, outcome }, RECENT_FAILURES);
+          if (isFailureOutcome(outcome)) {
+            const { decisionStage, requestFingerprint, lock } = row;
+            keepRecent(
+              recentFailures,
+              {
+                at: row.at,
+                ...dimensions,
+                outcome,
+                ...(decisionStage && { decisionStage }),
+                ...(requestFingerprint && { requestFingerprint }),
+                ...(lock && { lock }),
+              },
+              RECENT_FAILURES,
+            );
+          }
         } else if (row.kind === "catalog-read-stage") {
           const summary = catalogStages.get(row.stage) ?? {
             stage: row.stage,
@@ -344,6 +367,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentSnapshotReads,
     recentAntigravityAdmissions,
     recentEventLoopDelays,
+    recentScheduleResults,
     trace: {
       filesRead: seenFiles.size,
       counts,

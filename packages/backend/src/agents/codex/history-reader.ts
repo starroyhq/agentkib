@@ -183,8 +183,9 @@ export function createCodexHistoryReader({
           candidates.push({
             nativeId: source.session.native_ref,
             parentNativeId: source.session.spawned_by_session_id,
-            name: source.session.title ?? "Codex",
+            name: source.session.title ?? "",
             transcript: source.transcript,
+            startedAt: source.session.created_at ?? undefined,
           });
         }
         if (!next.size) break;

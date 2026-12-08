@@ -79,6 +79,44 @@ describe("notification activity snapshot", () => {
     expect(finished.snapshot.version).not.toBe(active.snapshot.version);
   });
 
+  it("collapses authorized Workers into their lead and reports overflow with per-row start times", () => {
+    const lead = session("lead", "idle", { orchestration: { role: "lead" } });
+    const worker = (id: string, workspace_id = "visible") =>
+      session(id, "running", { workspace_id, orchestration: { role: "worker", leadId: "lead" } });
+    const clock = new NotificationActivityWork();
+    const rows = [
+      worker("worker-1"),
+      worker("worker-2"),
+      worker("hidden", "private"),
+      lead,
+      ...["one", "two", "three", "four"].map((id) => session(id, "running")),
+    ];
+    clock.observe([worker("worker-1"), lead], homeSessionGroups([worker("worker-1"), lead]), NOW);
+    clock.observe(rows, homeSessionGroups(rows), NOW + 20_000);
+    const { snapshot } = projectNotificationActivity(
+      rows,
+      {
+        ...scope,
+        observedStart: (id) => clock.observedStart(id),
+      },
+      NOW + 20_000,
+    );
+    expect(snapshot.running).toBe(6);
+    expect(snapshot.runningItems).toHaveLength(3);
+    expect(snapshot.runningMore).toBe(2);
+    expect(snapshot.runningItems?.find(({ sessionId }) => sessionId === "lead")).toMatchObject({
+      startedAt: NOW,
+      activeWorkers: 2,
+    });
+    expect(snapshot.runningItems?.filter(({ sessionId }) => sessionId !== "lead")).toEqual([
+      expect.objectContaining({ startedAt: NOW + 20_000 }),
+      expect.objectContaining({ startedAt: NOW + 20_000 }),
+    ]);
+    expect(snapshot.runningItems?.some(({ sessionId }) => sessionId.startsWith("worker"))).toBe(
+      false,
+    );
+  });
+
   it("chooses the newest approval ahead of a later question and counts each active session once", () => {
     const { snapshot } = projectNotificationActivity(
       [

@@ -274,11 +274,7 @@ async function admin(svc: WebAccessService, input: WebAdminRequest): Promise<Web
       if (config.enabled) await svc.start(true, !wasListening);
       const listenerStarted = !wasListening && svc.server?.listening === true;
       if (grantsChanged && !listenerStarted && svc.options.mode !== "lan")
-        await changeAuthorization(svc, {
-          retryDevices: svc.credentials.flatMap(({ device }) =>
-            svc.isFullAccess(device) ? [] : [device.id],
-          ),
-        });
+        svc.scheduler?.authorizationChanged();
       break;
     }
     case "generate-code":
@@ -719,7 +715,6 @@ export async function changeAuthorization(
     restart,
     fenceExpiry = false,
     persist,
-    retryDevices = [],
     edits = [],
     tierChange,
     resetRelayOutputs = false,
@@ -732,7 +727,6 @@ export async function changeAuthorization(
     restart?: StreamTermination;
     fenceExpiry?: boolean;
     persist?: "before" | "after" | "revoke";
-    retryDevices?: readonly string[];
     edits?: readonly (readonly [Credential, Partial<Pick<Credential, "account" | "expiresAt">>])[];
     tierChange?: { credential: Credential; access: WebAccessLevel };
     resetRelayOutputs?: boolean;
@@ -807,7 +801,6 @@ export async function changeAuthorization(
     );
   await Promise.all(invalidations);
   if (persist === "revoke") svc.revocationPending = false;
-  for (const deviceId of retryDevices) svc.scheduler?.authorizationChanged(deviceId);
 }
 
 function revokeCredentialOutputs(svc: WebAccessService, credential: Credential) {

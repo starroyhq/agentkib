@@ -286,7 +286,9 @@ export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
 
 /** Claude stream-json protocol state shared by the managed process transport. */
 export class ClaudeRunnerState {
-  readonly subagentObservation = new ClaudeSubagentState();
+  readonly subagentObservation = new ClaudeSubagentState(() =>
+    this.diagnostics.record("unregisteredSubagentFrames", "missing-registration"),
+  );
   revision = 0;
   turnId = "";
   planProgress: SessionPlanProgress | null = null;

@@ -202,6 +202,7 @@ export type DiagnosticCategory =
   | "unknownPermissionFields"
   | "observedTaskTypes"
   | "unattributedFrames"
+  | "unregisteredSubagentFrames"
   | "strayResults";
 
 const DIAGNOSTIC_LABELS: Record<DiagnosticCategory, string> = {
@@ -212,6 +213,7 @@ const DIAGNOSTIC_LABELS: Record<DiagnosticCategory, string> = {
   unknownPermissionFields: "showed unknown permission field",
   observedTaskTypes: "observed task type",
   unattributedFrames: "ignored unattributed frame",
+  unregisteredSubagentFrames: "subagent frame has no registered activity",
   strayResults: "ignored result that ends no turn",
 };
 

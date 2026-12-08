@@ -11,6 +11,7 @@ import { desktopApi } from "@/core/desktop";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
+import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-access";
 import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
@@ -28,6 +29,12 @@ vi.mock("@/features/agents/AgentIcon", () => ({
 }));
 vi.mock("@/features/agents/agent-provider-policy", () => ({
   useDisabledLocalSessionProviders: vi.fn(() => new Set<string>()),
+}));
+vi.mock("./new-session/desktop-new-session-access", () => ({
+  useDesktopNewSessionAccess: vi.fn(() => ({
+    client: {},
+    access: { disabledSessionProviders: {} },
+  })),
 }));
 vi.mock("@/core/desktop", () => ({
   desktopApi: vi.fn(),
@@ -118,6 +125,10 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
       claude: { request: claudeRequest },
     } as unknown as ReturnType<typeof desktopApi>);
     vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set());
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: { disabledSessionProviders: {} } as never,
+    });
     useSessionViewStore.setState({
       agent: "all",
       host: "all",
@@ -674,8 +685,13 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
       expect.objectContaining({ operation: "lead-assign-workers" }),
     );
 
-    // Disabled agent provider rejects drop silently.
-    vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set(["codex"]));
+    // Disabled agent provider in host access (including Antigravity ACP disabled) rejects drop silently.
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: {
+        disabledSessionProviders: { codex: "session-unavailable" },
+      } as never,
+    });
     hub.sessions = [lead, cand];
     hub.selected = lead;
     rerender(
@@ -690,6 +706,43 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     fireEvent.dragOver(drawer, { dataTransfer: dtDisabled });
     expect(dtDisabled.dropEffect).toBe("none");
     fireEvent.drop(drawer, { dataTransfer: dtDisabled });
+    expect(claudeRequest).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-assign-workers" }),
+    );
+
+    // Non-selected Antigravity lead with ACP disabled in host access rejects dropping an enabled Codex candidate.
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: {
+        disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
+      } as never,
+    });
+    const agLead = makeSession({
+      id: "ag-lead-dnd",
+      agent: "antigravity",
+      title: "Antigravity 主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const agTeamWorker = makeSession({
+      id: "ag-team-w1",
+      agent: "codex",
+      title: "团队 Codex Worker",
+      orchestration: { role: "worker", leadId: agLead.id, name: "worker-1" },
+    });
+    hub.sessions = [agLead, agTeamWorker, cand];
+    hub.selected = agTeamWorker;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    const dtAcpOff = createDataTransfer();
+    fireEvent.dragStart(screen.getByRole("button", { name: /待指派会话/ }), {
+      dataTransfer: dtAcpOff,
+    });
+    fireEvent.dragOver(drawer, { dataTransfer: dtAcpOff });
+    expect(dtAcpOff.dropEffect).toBe("none");
+    fireEvent.drop(drawer, { dataTransfer: dtAcpOff });
     expect(claudeRequest).not.toHaveBeenCalledWith(
       expect.objectContaining({ operation: "lead-assign-workers" }),
     );

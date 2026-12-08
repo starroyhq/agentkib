@@ -6,6 +6,7 @@ import {
   readStateCopy,
   SessionContinuationDot,
   sessionContinuationCopy,
+  sessionProviderControlsDisabled,
   useKeepWindowedSessionRow,
   workerModelSummary,
 } from "@agentkib/session-ui";
@@ -26,6 +27,7 @@ import { displaySessionTitle } from "@/features/workspace/session-title";
 import { SessionDirectoryHoverCard } from "./SessionDirectoryHoverCard";
 import { sessionAgentNames, worktreeLabel } from "./session-labels";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+import type { DrawerProviderAccess } from "./worker-drawer-dnd";
 
 export type WorkerStatusDetail = ProjectAgentState["workers"][number];
 
@@ -53,6 +55,7 @@ export function SidebarWorkerRow({
   selected,
   readOnly,
   providerDisabled = false,
+  access,
   busy,
   onSelect,
   onStop,
@@ -66,6 +69,7 @@ export function SidebarWorkerRow({
   selected: boolean;
   readOnly: boolean;
   providerDisabled?: boolean;
+  access?: DrawerProviderAccess;
   busy: boolean;
   onSelect: () => void;
   onStop: () => void;
@@ -91,8 +95,12 @@ export function SidebarWorkerRow({
     !readOnly &&
     statusKind === "running" &&
     (detail?.stopEnabled === true || (detail?.stopEnabled === undefined && stopAction !== false));
+  const workerProviderDisabled = sessionProviderControlsDisabled(access, worker.agent);
   const stopDisabled =
-    busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
+    busy ||
+    providerDisabled ||
+    workerProviderDisabled ||
+    (stopAction !== undefined && stopAction !== true);
   const roleEditDisabled = busy || providerDisabled;
 
   const unavailableReason =

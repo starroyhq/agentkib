@@ -25,6 +25,7 @@ import {
   canLocallyAssignToDrawer,
   WORKER_ASSIGN_MIME,
   WORKER_REMOVE_MIME,
+  type DrawerProviderAccess,
   type WorkerDrawerDragPayload,
   type WorkerDrawerModel,
 } from "./worker-drawer-dnd";
@@ -114,7 +115,7 @@ export function useWorkerDrawerDrop({
   model,
   sessions,
   workspaces,
-  disabledProviders,
+  access,
   targetGroupId,
   drawerOpen,
   setDrawerOpen,
@@ -125,7 +126,7 @@ export function useWorkerDrawerDrop({
   model: WorkerDrawerModel;
   sessions: readonly ConversationSessionSummary[];
   workspaces: readonly WorkspaceSummary[];
-  disabledProviders: ReadonlySet<string>;
+  access?: DrawerProviderAccess;
   targetGroupId?: string;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
@@ -261,7 +262,7 @@ export function useWorkerDrawerDrop({
           model,
           sessions,
           workspaces,
-          disabledProviders,
+          access,
           targetGroupId,
         }) &&
         model.kind !== "hidden" &&
@@ -272,7 +273,7 @@ export function useWorkerDrawerDrop({
         assignCheckRef.current = null;
       }
     },
-    [disabledProviders, model, prefetchAssignOptions, sessions, targetGroupId, workspaces],
+    [access, model, prefetchAssignOptions, sessions, targetGroupId, workspaces],
   );
 
   const startRemoveDrag = useCallback(
@@ -308,7 +309,7 @@ export function useWorkerDrawerDrop({
       model,
       sessions,
       workspaces,
-      disabledProviders,
+      access,
       targetGroupId,
     });
     if (!locallyOk) return false;
@@ -322,7 +323,7 @@ export function useWorkerDrawerDrop({
       return false;
     }
     return true;
-  }, [disabledProviders, model, sessions, targetGroupId, workspaces]);
+  }, [access, model, sessions, targetGroupId, workspaces]);
 
   const handleDrawerDragOver = useCallback(
     (event: DragEvent) => {

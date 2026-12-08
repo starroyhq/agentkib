@@ -23,12 +23,40 @@ import {
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { selectWorkerTurnReply } from "../../worker-turn-reply";
-import { devinWriterPid, registerDevinAcpProcess, shutdownDevinAcp } from "./devin-acp-processes";
+import {
+  devinWriterPid,
+  registerDevinAcpProcess,
+  shutdownDevinAcp,
+  type DevinProcess,
+} from "./devin-acp-processes";
 import { DevinRoleLogin } from "./devin-role-login";
 import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
 import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
 
 export { devinChildEnvironment } from "./devin-role-login";
+
+export async function withDevinAcpProbe<T>(
+  ticket: Parameters<typeof AntigravityAcp.spawn>[0],
+  args: string[],
+  workspace: string,
+  environment: NodeJS.ProcessEnv,
+  timeout: number,
+  run: (client: AntigravityAcp, writer: DevinProcess | undefined) => Promise<T>,
+): Promise<T> {
+  let writer: DevinProcess | undefined;
+  const client = AntigravityAcp.spawn(ticket, args, workspace, environment, {
+    timeout,
+    onSpawn: (acp, child) => {
+      writer = registerDevinAcpProcess(acp, child);
+    },
+  });
+  try {
+    await initializeAcpProbe(client, timeout);
+    return await run(client, writer);
+  } finally {
+    await shutdownDevinAcp(client);
+  }
+}
 
 export function devinWorkerPromptObserver(
   host: {

@@ -44,7 +44,7 @@ import { SidebarWorkerRoleDialog } from "./SidebarWorkerRoleDialog";
 import { SidebarWorkerRow, type WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useSessionViewStore } from "./session-view-store";
 import { workerDrawerCopy } from "./worker-drawer-copy";
-import type { WorkerDrawerModel } from "./worker-drawer-dnd";
+import type { DrawerProviderAccess, WorkerDrawerModel } from "./worker-drawer-dnd";
 
 const MIN_DRAWER_HEIGHT = 120;
 const MIN_UPPER_LIST_HEIGHT = 180;
@@ -73,6 +73,7 @@ function defaultDrawerHeight(containerHeight: number): number {
 
 export function SidebarWorkerDrawer({
   model,
+  access,
   directoryRef,
   selectedSessionId,
   workerCandidateSessions,
@@ -96,6 +97,7 @@ export function SidebarWorkerDrawer({
   onRequestRemoveWorker,
 }: {
   model: WorkerDrawerModel;
+  access?: DrawerProviderAccess;
   directoryRef: RefObject<HTMLDivElement | null>;
   selectedSessionId?: string;
   workerCandidateSessions: ConversationSessionSummary[];
@@ -538,6 +540,7 @@ export function SidebarWorkerDrawer({
                     selected={selectedSessionId === worker.id}
                     readOnly={model.readOnly}
                     providerDisabled={model.providerDisabled}
+                    access={access}
                     busy={operationBusy || stoppingWorkerId === worker.id}
                     onSelect={() => onSelectSession(worker.id)}
                     onStop={() => void handleStopWorker(model.ownerLead.id, worker.id)}

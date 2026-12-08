@@ -3,8 +3,11 @@ import {
   PROJECT_AGENT_MAX_WORKERS,
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
-import { isWorkspaceResumeRefusal } from "@agentkib/session-ui";
+import { isWorkspaceResumeRefusal, sessionProviderControlsDisabled } from "@agentkib/session-ui";
+import type { Access } from "@agentkib/web-client";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
+
+export type DrawerProviderAccess = Pick<Access, "disabledSessionProviders"> | null | undefined;
 
 /** Distinct MIME types isolate Worker Drawer drag-and-drop from sidebar reordering. */
 export const WORKER_ASSIGN_MIME = "application/x-agentkib-worker-assign";
@@ -169,15 +172,26 @@ export function isWorkerHiddenInUpperDirectory(
   return true;
 }
 
+export function isDrawerProviderDisabled(
+  access: DrawerProviderAccess,
+  session: Pick<ConversationSessionSummary, "id" | "agent">,
+  activeCapabilities?: HostSessionProjectAgent,
+): boolean {
+  return (
+    sessionProviderControlsDisabled(access, session.agent) ||
+    (activeCapabilities?.sessionId === session.id && activeCapabilities.providerDisabled === true)
+  );
+}
+
 export function resolveWorkerDrawerModel({
   selected,
   sessions,
-  disabledProviders,
+  access,
   activeCapabilities,
 }: {
   selected: ConversationSessionSummary | undefined;
   sessions: readonly ConversationSessionSummary[];
-  disabledProviders: ReadonlySet<string>;
+  access?: DrawerProviderAccess;
   activeCapabilities?: HostSessionProjectAgent;
 }): WorkerDrawerModel {
   if (!selected) return { kind: "hidden" };
@@ -201,10 +215,7 @@ export function resolveWorkerDrawerModel({
     const readOnly = Boolean(ownerLead.remote);
     const isPaused = ownerLead.orchestration?.role === "lead" && ownerLead.orchestration.paused;
     const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;
-    const providerDisabled =
-      disabledProviders.has(ownerLead.agent) ||
-      (activeCapabilities?.sessionId === ownerLead.id &&
-        activeCapabilities.providerDisabled === true);
+    const providerDisabled = isDrawerProviderDisabled(access, ownerLead, activeCapabilities);
     const canOpenAssign =
       !readOnly &&
       !providerDisabled &&
@@ -236,10 +247,7 @@ export function resolveWorkerDrawerModel({
     const readOnly = Boolean(selected.remote);
     const isPaused = selected.orchestration.paused;
     const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;
-    const providerDisabled =
-      disabledProviders.has(selected.agent) ||
-      (activeCapabilities?.sessionId === selected.id &&
-        activeCapabilities.providerDisabled === true);
+    const providerDisabled = isDrawerProviderDisabled(access, selected, activeCapabilities);
     const canOpenAssign =
       !readOnly && !providerDisabled && !selected.archived && selected.availability === "readable";
     const canAssign = canOpenAssign && !isAtCap && !isPaused;
@@ -258,9 +266,7 @@ export function resolveWorkerDrawerModel({
   }
 
   // Row D: host projects lead === true, but session is temporarily ineligible -> disabled Worker (0) (U16).
-  const providerDisabled =
-    disabledProviders.has(selected.agent) ||
-    (activeCapabilities?.sessionId === selected.id && activeCapabilities.providerDisabled === true);
+  const providerDisabled = isDrawerProviderDisabled(access, selected, activeCapabilities);
   const hostLeadRejected =
     activeCapabilities?.sessionId === selected.id &&
     activeCapabilities.leadCapable === false &&
@@ -304,7 +310,7 @@ export function canLocallyAssignToDrawer({
   model,
   sessions,
   workspaces,
-  disabledProviders,
+  access,
   targetGroupId,
 }: {
   dragged: ConversationSessionSummary;
@@ -312,7 +318,7 @@ export function canLocallyAssignToDrawer({
   model: WorkerDrawerModel;
   sessions: readonly ConversationSessionSummary[];
   workspaces: readonly WorkspaceSummary[];
-  disabledProviders: ReadonlySet<string>;
+  access?: DrawerProviderAccess;
   targetGroupId?: string;
 }): boolean {
   if (model.kind === "hidden" || model.kind === "disabled") return false;
@@ -322,7 +328,7 @@ export function canLocallyAssignToDrawer({
   if (dragged.remote || dragged.archived || dragged.sidechain) return false;
   if (dragged.availability !== "readable") return false;
   if (dragged.origin === "execution" || dragged.origin === "auxiliary") return false;
-  if (disabledProviders.has(dragged.agent)) return false;
+  if (sessionProviderControlsDisabled(access, dragged.agent)) return false;
   if (!resolveHostProjectAgentWorker(dragged)) return false;
   if (dragged.orchestration?.role === "lead" || dragged.orchestration?.role === "worker") {
     return false;

@@ -15,6 +15,7 @@ import { useDelayedBusy } from "../../delayed-busy";
 import { LoadingSkeleton } from "../../loading-feedback";
 import { useSessionPlatform } from "../../session-platform";
 import type { SessionSurface } from "../../session-surface-copy";
+import type { TranscriptPreviewRequest } from "../../transcript-file-links";
 import { livePreviewCopy } from "./live-preview-copy";
 
 export type LivePreviewProps = {
@@ -22,6 +23,8 @@ export type LivePreviewProps = {
   locale: InteractionLocale;
   page?: ConversationEventPage;
   live?: Live;
+  linkRequest?: TranscriptPreviewRequest;
+  onClose?: () => void;
 };
 
 /** A dev server's address is in recent output; older loaded pages are not scanned. */

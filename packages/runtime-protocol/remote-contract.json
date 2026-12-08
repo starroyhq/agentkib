@@ -40,6 +40,7 @@
       "answerNotesVersion": 1,
       "push": 1,
       "approvalActionsVersion": 1,
+      "activityEnvelopeVersion": 2,
       "accountLoginProofVersion": 1,
       "directConnection": 1
     }
@@ -6181,6 +6182,17 @@
       "retry": "after-refresh",
       "http": {
         "status": 409
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
+    "interactionHandledElsewhere": {
+      "code": "interaction-handled-elsewhere",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "interaction_expired"
       },
       "ipc": {
         "kind": "none"

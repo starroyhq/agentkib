@@ -10,6 +10,7 @@ import { DesktopUserTodoProvider } from "@/features/sessions/DesktopUserTodoProv
 import { cachedEffectiveLocale, initializeI18n } from "./core/i18n";
 import { applyPlatformAttribute } from "./core/platform";
 import { desktopApi } from "./core/desktop";
+import { openActivatedExternalLink } from "./core/external-links";
 import { PathDisplayProvider } from "./lib/usePathDisplay";
 import {
   accentThemePreference,
@@ -51,7 +52,14 @@ async function bootstrap() {
   await initializeI18n(locale);
   // The menu bar popover is its own window with the same bundle; it has no router.
   const popover = new URLSearchParams(window.location.search).get("surface") === "menubar";
-  if (popover) document.documentElement.dataset.surface = "menubar";
+  if (popover) {
+    document.documentElement.dataset.surface = "menubar";
+  } else {
+    const openLink = (event: MouseEvent) =>
+      openActivatedExternalLink(event, (url) => desktopApi().shell.openExternal(url));
+    document.addEventListener("click", openLink);
+    document.addEventListener("auxclick", openLink);
+  }
   const app = popover ? (
     <DesktopConversationWindowProvider>
       <DesktopUserTodoProvider>

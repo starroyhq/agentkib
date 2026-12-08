@@ -119,7 +119,14 @@ function EmbeddedRoot() {
 function EmbeddedShell() {
   const props = useEmbedded();
   const session = useSession();
+  const windowConversation = useDesktopConversationWindow();
   const { refresh: refreshSession, setHistorySearchOpen } = session;
+  useEffect(() => {
+    const current =
+      session.capabilities?.sessionId === session.selected ? session.capabilities : undefined;
+    windowConversation?.publishCapabilities(current);
+    return () => windowConversation?.publishCapabilities(undefined);
+  }, [windowConversation, session.capabilities, session.selected]);
   const platform = useSessionPlatform();
   const provider = resolveSessionProvider(
     session.current?.id === session.selected ? session.current : undefined,

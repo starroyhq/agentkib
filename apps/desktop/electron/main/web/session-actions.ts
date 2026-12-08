@@ -554,14 +554,15 @@ async function prepareSessionAction(
     if (svc.grantStamp(hash) !== stamp)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   }
-  const settingsSnapshot = acpSettingsWrite
-    ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
-    : undefined;
-  const acpSettings = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
+  const settingsSnapshot =
+    acpSettingsWrite || (operation === "settings" && capabilities.executionMode === "codex-managed")
+      ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
+      : undefined;
+  const settingsAdmission = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
   // Compatibility: Without a settings watermark, read the live snapshot separately.
   const snapshot = (
-    acpSettings?.settingsRevisionFloor !== undefined
-      ? acpSettings
+    settingsAdmission?.settingsRevisionFloor !== undefined
+      ? settingsAdmission
       : await svc.runtime({
           operation: "live",
           sessionId,
@@ -741,8 +742,8 @@ async function prepareSessionAction(
     if (!settings.available || !settings.settings)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable);
     Object.assign(params, settings.settings);
-    if (acpSettings?.settingsRevisionFloor !== undefined) {
-      params.expectedSettingsScope = acpSettings.settingsScope;
+    if (acpSettingsWrite && settingsAdmission?.settingsRevisionFloor !== undefined) {
+      params.expectedSettingsScope = settingsAdmission.settingsScope;
     }
   }
   if (operation === "goal-set") {

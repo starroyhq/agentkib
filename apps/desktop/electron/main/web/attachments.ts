@@ -301,21 +301,43 @@ export class AttachmentStore {
     });
   }
   /**
-   * A deleted conversation takes its uploads with it, sent or not, from every device. Its
-   * request records go first: a manifest never names a file the index no longer has.
+   * Capture this deletion's uploads and request records before dispatch. A restored
+   * conversation can reuse the session ID and take new uploads before confirmation.
    */
-  removeSession(sessionId: string) {
+  captureSessionRemoval(sessionId: string, signal?: AbortSignal) {
     return this.serialize(async () => {
-      const items = await this.load();
-      const requests = await this.requests();
-      const keptRequests = requests.filter((request) => request.sessionId !== sessionId);
-      if (keptRequests.length !== requests.length) await this.saveRequests(keptRequests);
-      const removed = items.filter((item) => item.sessionId === sessionId);
-      if (removed.length) {
-        await this.save(items.filter((item) => item.sessionId !== sessionId));
-        for (const item of removed) await this.removeFiles(item);
-      }
-      return removed.length;
+      signal?.throwIfAborted();
+      const ids = new Set(
+        (await this.load()).filter((item) => item.sessionId === sessionId).map((item) => item.id),
+      );
+      const requestKey = ({ deviceId, requestId, fingerprint }: AttachmentRequest) =>
+        JSON.stringify([deviceId, requestId, fingerprint]);
+      const keys = new Set(
+        (await this.requests())
+          .filter((request) => request.sessionId === sessionId)
+          .map(requestKey),
+      );
+      return () =>
+        this.serialize(async () => {
+          const items = await this.load();
+          const requests = await this.requests();
+          const keptRequests = requests.filter(
+            (request) => request.sessionId !== sessionId || !keys.has(requestKey(request)),
+          );
+          const retained = new Set(keptRequests.flatMap((request) => request.ids));
+          const removed = new Set(
+            items.filter(
+              (item) => item.sessionId === sessionId && ids.has(item.id) && !retained.has(item.id),
+            ),
+          );
+          // Save the request records first, so a retained request never loses its file.
+          if (keptRequests.length !== requests.length) await this.saveRequests(keptRequests);
+          if (removed.size) {
+            await this.save(items.filter((item) => !removed.has(item)));
+            for (const item of removed) await this.removeFiles(item);
+          }
+          return removed.size;
+        });
     });
   }
   /** Mark before dispatch: unknown execution outcomes retain referenced files. */

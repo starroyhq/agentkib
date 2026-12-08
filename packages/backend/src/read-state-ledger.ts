@@ -131,6 +131,17 @@ function migrate(db: DatabaseSync): void {
 export class ReadStateLedger {
   constructor(readonly dataDir: string) {}
 
+  forget(key: string): void {
+    this.#write((db) => {
+      db.prepare("DELETE FROM conversation_read_sources WHERE key=?").run(key);
+      db.prepare("DELETE FROM conversation_read_results WHERE key=?").run(key);
+      db.prepare("DELETE FROM conversation_read_cursors WHERE key=?").run(key);
+      db.prepare("DELETE FROM conversation_native_read_receipts WHERE key=?").run(key);
+      db.prepare("DELETE FROM conversation_native_read_handoffs WHERE key=?").run(key);
+    });
+    pendingObservations.delete(`${pathIdentity(this.dataDir)}\0${key}`);
+  }
+
   #write<T>(operation: (db: DatabaseSync) => T): T {
     const db = openManagedLedger(this.dataDir, true)!;
     try {

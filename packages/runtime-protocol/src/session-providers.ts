@@ -472,7 +472,7 @@ const MANAGEMENT_CAPABILITIES = {
   codex: ["rename", "archive", "unarchive", "delete", "fork"],
   "claude-code": ["rename", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
-  devin: [],
+  devin: ["rename", "delete"],
   antigravity: [],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 
@@ -498,6 +498,21 @@ export function sessionManagementCapabilities(
     capabilities.features?.[conditional.action]?.available === true
     ? [...registered, conditional.action]
     : registered;
+}
+
+const resumeCommandScopes: Readonly<
+  Partial<Record<LiveSessionAgent, "workspace" | "desktop-local">>
+> = {
+  codex: "workspace",
+  "claude-code": "workspace",
+  devin: "desktop-local",
+};
+
+/** Host authorization policy, kept outside the Provider declaration sent to clients. */
+export function sessionResumeCommandScope(agent: unknown) {
+  return typeof agent === "string" && Object.hasOwn(resumeCommandScopes, agent)
+    ? resumeCommandScopes[agent as LiveSessionAgent]
+    : undefined;
 }
 
 /** The providers wired through the shared session registry. */

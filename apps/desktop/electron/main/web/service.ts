@@ -567,6 +567,7 @@ export class WebAccessService {
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
+        hasWaitingUsers: () => (this.options.sharedControl?.waitingUserAdmissions ?? 0) > 0,
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
           const holder = webControlLock("schedule-dispatch");
@@ -739,8 +740,8 @@ export class WebAccessService {
     return save(this, config, remotePairingInitialized, credentials, revoking);
   }
   /** @internal */
-  start(connectRelay?: boolean, wakeScheduledDevices?: boolean) {
-    return start(this, connectRelay, wakeScheduledDevices);
+  start(connectRelay?: boolean, wakeSchedules?: boolean) {
+    return start(this, connectRelay, wakeSchedules);
   }
   /** Also called on OS resume and when settings request their current status. */
   checkLanAddress(): Promise<void> {

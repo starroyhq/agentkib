@@ -5280,6 +5280,180 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect((await next(f.owner, created.sessionId)).next).toBeNull();
     });
 
+    it.each([
+      { phase: "prepare", reason: "unsupported-model", resume: "settings" },
+      { phase: "dispatch", reason: "unsupported-effort", resume: "queue-resume" },
+    ])(
+      "persists a $reason schedule refusal during $phase until $resume",
+      async ({ phase, reason, resume }) => {
+        const completed = deferred<void>();
+        const f = fixture("2.1.286", 0, "ordinary", (live) => {
+          if (live.lastOutcome === "succeeded") completed.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+        const itemId = queued.queuedSubmission.id;
+        if (phase === "prepare") {
+          const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare");
+          runner.mockRejectedValueOnce(new Error(reason));
+          await expect(prepare(f.owner, sessionId)).rejects.toThrow(reason);
+          runner.mockRestore();
+        } else {
+          const permit = await prepare(f.owner, sessionId);
+          const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+          runner.mockRejectedValueOnce(new Error(reason));
+          await expect(dispatch(f.owner, permit)).resolves.toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: reason,
+          });
+          runner.mockRestore();
+          const { permitId, requestId, deviceId } = permit;
+          await expect(
+            f.owner.request({
+              operation: "schedule-recover",
+              sessionId,
+              itemId,
+              requestId,
+              deviceId,
+              permitId,
+              runtimeBootId: f.owner.bootId,
+            }),
+          ).resolves.toEqual({ status: "not-dispatched" });
+        }
+
+        expect(await next(f.owner, sessionId)).toMatchObject({ paused: true, reason, next: null });
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+        await f.owner.shutdown();
+        const reopened = f.makeOwner();
+        const now = Date.now();
+        const clock = vi.spyOn(Date, "now");
+        for (const elapsed of [0, 5_000, 120_000, 600_000]) {
+          clock.mockReturnValue(now + elapsed);
+          expect(await next(reopened, sessionId)).toMatchObject({
+            paused: true,
+            reason,
+            next: null,
+          });
+        }
+        clock.mockRestore();
+        await control(
+          reopened,
+          sessionId,
+          resume,
+          resume === "settings" ? { model: "fixture-model" } : {},
+        );
+        expect(await next(reopened, sessionId)).toMatchObject({ paused: false, next: { itemId } });
+        expect(await dispatch(reopened, await prepare(reopened, sessionId))).toMatchObject({
+          accepted: true,
+        });
+        await completed.promise;
+        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+        expect((await next(reopened, sessionId)).next).toBeNull();
+      },
+    );
+
+    it.each(["pending", "prepared"] as const)(
+      "persists a desktop workspace refusal only for the current pending attempt (%s)",
+      async (phase) => {
+        const completed = deferred<void>();
+        const f = fixture("2.1.286", 0, "turn-control-gate", (live) => {
+          if (live.lastOutcome === "succeeded") completed.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+        const { itemId, requestId, deviceId } = (await next(f.owner, sessionId)).next;
+        expect(itemId).toBe(queued.queuedSubmission.id);
+        const refusal = {
+          operation: "schedule-pause-refusal",
+          sessionId,
+          runtimeBootId: f.owner.bootId,
+          itemId,
+          requestId,
+          deviceId,
+          reason: "workspace_not_authorized",
+        };
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const unchanged = host.peek(sessionId);
+        await expect(f.owner.request({ ...refusal, runtimeBootId: randomUUID() })).rejects.toThrow(
+          "invalid-schedule-request",
+        );
+        for (const mismatch of [
+          { itemId: randomUUID() },
+          { requestId: randomUUID() },
+          { deviceId: "browser-device-b" },
+          { reason: "session-busy" },
+        ]) {
+          await expect(f.owner.request({ ...refusal, ...mismatch })).resolves.toEqual({
+            accepted: false,
+          });
+        }
+        expect(host.peek(sessionId)).toEqual(unchanged);
+
+        if (phase === "prepared") {
+          const permit = await prepare(f.owner, sessionId);
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: false });
+          expect(host.peek(sessionId)).toMatchObject({
+            paused: false,
+            work: [{ id: itemId, requestId, status: "claimed" }],
+          });
+          const { permitId } = permit;
+          await expect(
+            f.owner.request({ ...refusal, operation: "schedule-recover", permitId }),
+          ).resolves.toEqual({ status: "not-dispatched" });
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+          await expect(dispatch(f.owner, permit)).rejects.toThrow("schedule-permit-unavailable");
+        } else {
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+        }
+
+        expect(host.peek(sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          work: [{ id: itemId, requestId, deviceId, status: "pending" }],
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+        await f.owner.shutdown();
+        const reopened = f.makeOwner();
+        expect(await next(reopened, sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          next: null,
+        });
+        await control(reopened, sessionId, "queue-resume");
+        expect(await next(reopened, sessionId)).toMatchObject({ next: { itemId } });
+        const resumed = await prepare(reopened, sessionId);
+        expect(await dispatch(reopened, resumed)).toMatchObject({ accepted: true });
+        await f.waitForResultGate(resumed.requestId);
+        await expect(
+          reopened.request({
+            ...refusal,
+            runtimeBootId: reopened.bootId,
+            requestId: resumed.requestId,
+          }),
+        ).resolves.toEqual({ accepted: false });
+        expect(await reopened.live(sessionId, true)).toMatchObject({ status: "running" });
+        f.releaseResult(resumed.requestId);
+        await completed.promise;
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+      },
+    );
+
+    it("keeps a temporary schedule refusal pending without a persistent pause", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+      const runner = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare");
+      runner.mockRejectedValueOnce(new Error("session-busy"));
+      await expect(prepare(f.owner, sessionId)).rejects.toThrow("session-busy");
+      runner.mockRestore();
+      expect(await next(f.owner, sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+        next: { itemId: queued.queuedSubmission.id },
+      });
+    });
+
     it("invalidates prepared permits synchronously and preserves the original author without resume confirmation", async () => {
       const f = fixture();
       const created = await create(f.owner);

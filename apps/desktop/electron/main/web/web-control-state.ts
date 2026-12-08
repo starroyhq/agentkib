@@ -28,6 +28,8 @@ export function webControlLock(operation: string): LocalRuntimeTraceLockHolder {
 export function createWebControlState() {
   return {
     admission: false,
+    // Maintained by the user admission queue shared by desktop and remote transports.
+    waitingUserAdmissions: 0,
     admissionHolder: undefined as LocalRuntimeTraceLockHolder | undefined,
     active: new Map<string, LocalRuntimeTraceLockHolder>(),
     receiptObservation: new ControlReceiptObservation(),

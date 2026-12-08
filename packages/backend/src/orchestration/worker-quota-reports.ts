@@ -107,7 +107,9 @@ export class WorkerQuotaReports {
     if (!latest || latest.usageLimitPending === true) return supervise(latest);
     const liveLimit = workerLimit(latest);
     if (!liveLimit && latest.status !== "idle") return supervise(latest);
-    const recovery = lane.reportedTurns.findLast((id) => /^limit:unknown:\d+:cleared$/.test(id));
+    const recovery = [...lane.reportedTurns]
+      .reverse()
+      .find((id) => /^limit:unknown:\d+:cleared$/.test(id));
     const recoveredAt = recovery === undefined ? undefined : Number(recovery.split(":")[2]);
     const ordered = [...candidates.values()].sort((a, b) => a.occurredAt - b.occurredAt);
     // After a confirmed recovery, only a native terminal after the boundary can stand

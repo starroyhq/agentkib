@@ -3,6 +3,10 @@ import type { AntigravitySessionProvider } from "../agents/antigravity/session-p
 import type { CodexSessionProvider } from "../agents/codex/session-provider";
 import type { DevinSessionProvider } from "../agents/devin/session-provider";
 import { createAntigravityHistoryReader } from "../agents/antigravity/history-reader";
+import {
+  claudeActivityHistory,
+  firstClaudeChildMessage,
+} from "../agents/claude/claude-activity-history";
 import { claudeHandoffProvider } from "../agents/claude/handoff-provider";
 import { createClaudeHistoryReader } from "../agents/claude/history-reader";
 import { claudeReadStateProvider } from "../agents/claude/read-state-provider";
@@ -20,6 +24,7 @@ import {
   type SessionProvider,
   type SessionProviders,
 } from "../session-provider";
+import { SessionSubagents } from "../session-subagents";
 import type { HandoffProvider } from "./handoff-provider";
 import type { SessionHistoryContext, SessionHistoryProvider } from "./history-provider";
 import type { ReadStateProvider } from "./read-state-provider";
@@ -46,6 +51,13 @@ export function createSessionProviders(
     },
     enabled,
   );
+}
+
+export function createSessionSubagents(salt: string): SessionSubagents {
+  return new SessionSubagents(salt, {
+    parentHistory: claudeActivityHistory,
+    childPrompt: firstClaudeChildMessage,
+  });
 }
 
 type CatalogProviders = {

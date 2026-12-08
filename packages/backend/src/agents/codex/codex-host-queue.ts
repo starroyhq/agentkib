@@ -198,10 +198,10 @@ export class CodexHostQueue {
       )
     ) {
       return this.#nativeReorderPrefix(sessionId).then((prefix) =>
-        this.serial.control(request, delegated, report, assertEnqueue, prefix),
+        this.serial.control(request, delegated, report, undefined, assertEnqueue, prefix),
       );
     }
-    return this.serial.control(request, delegated, report, assertEnqueue);
+    return this.serial.control(request, delegated, report, undefined, assertEnqueue);
   }
 
   generation(id: string) {

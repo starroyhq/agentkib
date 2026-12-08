@@ -32,6 +32,7 @@ type NativeQueueOptions<Runner extends NativeQueueRunner> = {
   cwd(record: ManagedRecord): string;
   executable(): string | null;
   trackSession(session: CodexAppServerSession, release: (() => void) | undefined): void;
+  coldReads: Map<string, ReturnType<typeof readManagedQueue>>;
 };
 
 /** Compatibility: Keep existing native queue ownership. */
@@ -92,70 +93,88 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
   if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
     throw new Error("session-workspace-mismatch");
-  options.assertHome(record);
+  const home = options.assertHome(record);
   const cwd = options.cwd(record);
-  if (!record.native_id) throw new Error("native-session-unconfirmed");
+  const nativeId = record.native_id;
+  if (!nativeId) throw new Error("native-session-unconfirmed");
   let runner = options.runner(request.sessionId);
   if (runner && !runner.session.connected) {
     await options.closeRunner(request.sessionId, runner);
     runner = undefined;
   }
   if (runner?.session.connected) {
-    if (record.native_id !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
+    if (nativeId !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
     if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
-    return readManagedQueue(runner.session, record.native_id, request.limit ?? 100);
+    return readManagedQueue(runner.session, nativeId, request.limit ?? 100);
   }
 
-  let release: (() => void) | undefined;
-  let session: CodexAppServerSession | undefined;
-  try {
-    release = acquireManagedSessionLease(host.dataDir, request.sessionId);
-    const latest = readManagedRecords(host.dataDir, host.store).find(
-      (item) => item.id === request.sessionId,
-    );
-    if (
-      !latest ||
-      latest.released ||
-      latest.archived ||
-      latest.native_id !== record.native_id ||
-      latest.workspace_id !== record.workspace_id
-    )
-      throw new Error("session-unavailable");
-    if (pathIdentity(workspace) !== pathIdentity(canonicalize(latest.workspace)))
-      throw new Error("session-workspace-mismatch");
-    const executable = options.executable();
-    if (!executable) throw new Error("codex-cli-unavailable");
-    const home = options.assertHome(latest);
-    host.assertOpen();
-    session = await CodexAppServerSession.start(
-      executable,
-      cwd,
-      home,
-      { ...process.env, ...host.environment },
-      undefined,
-      (started) => {
-        session = started;
-        options.trackSession(started, release);
-      },
-    );
-    host.assertOpen();
-    const response = await session.request("thread/read", {
-      threadId: latest.native_id,
-      includeTurns: false,
-    });
-    const thread = isObject(response) ? response.thread : null;
-    if (!isObject(thread) || thread.id !== latest.native_id)
-      throw new Error("thread-identity-mismatch");
-    if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
-      throw new Error("codex-context-outside-workspace");
-    return await readManagedQueue(session, latest.native_id, request.limit ?? 100);
-  } finally {
+  // Retries from separate viewers can overlap the same transient reader's lease.
+  // Join only an in-flight observation of the same verified identity and limit.
+  const key = JSON.stringify([
+    request.sessionId,
+    nativeId,
+    record.workspace_id,
+    pathIdentity(workspace),
+    pathIdentity(cwd),
+    pathIdentity(home),
+    request.limit ?? 100,
+  ]);
+  const existing = options.coldReads.get(key);
+  if (existing) return existing;
+  const reading = (async () => {
+    let release: (() => void) | undefined;
+    let session: CodexAppServerSession | undefined;
     try {
-      await session?.close();
+      release = acquireManagedSessionLease(host.dataDir, request.sessionId);
+      const latest = readManagedRecords(host.dataDir, host.store).find(
+        (item) => item.id === request.sessionId,
+      );
+      if (
+        !latest ||
+        latest.released ||
+        latest.archived ||
+        latest.native_id !== nativeId ||
+        latest.workspace_id !== record.workspace_id
+      )
+        throw new Error("session-unavailable");
+      if (pathIdentity(workspace) !== pathIdentity(canonicalize(latest.workspace)))
+        throw new Error("session-workspace-mismatch");
+      const executable = options.executable();
+      if (!executable) throw new Error("codex-cli-unavailable");
+      if (pathIdentity(options.assertHome(latest)) !== pathIdentity(home))
+        throw new Error("session-unavailable");
+      host.assertOpen();
+      session = await CodexAppServerSession.start(
+        executable,
+        cwd,
+        home,
+        { ...process.env, ...host.environment },
+        undefined,
+        (started) => {
+          session = started;
+          options.trackSession(started, release);
+        },
+      );
+      host.assertOpen();
+      const response = await session.request("thread/read", {
+        threadId: nativeId,
+        includeTurns: false,
+      });
+      const thread = isObject(response) ? response.thread : null;
+      if (!isObject(thread) || thread.id !== nativeId) throw new Error("thread-identity-mismatch");
+      if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
+        throw new Error("codex-context-outside-workspace");
+      return await readManagedQueue(session, nativeId, request.limit ?? 100);
     } finally {
-      if (!session || session.closed) release?.();
+      try {
+        await session?.close();
+      } finally {
+        if (!session || session.closed) release?.();
+      }
     }
-  }
+  })().finally(() => options.coldReads.delete(key));
+  options.coldReads.set(key, reading);
+  return reading;
 }
 
 /** Validate a mutation against a complete native queue before preparing its RPC. */

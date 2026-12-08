@@ -533,6 +533,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   >();
   #startingRunners = new Map<string, ManagedRunner>();
   #transientSessions = new Set<CodexAppServerSession>();
+  #coldQueueReads = new Map<string, ReturnType<typeof readManagedQueue>>();
   #subagentObservers = new WeakMap<object, { identity: string; id: string }>();
   readonly #desktopFollower: CodexDesktopFollower;
   readonly #followerRename: CodexFollowerRename;
@@ -2450,6 +2451,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       cwd: (record) => this.#managedCwd(record),
       executable: () => this.#codexReader(),
       trackSession: (session, release) => this.#trackTransientSession(session, release),
+      coldReads: this.#coldQueueReads,
     });
   }
 

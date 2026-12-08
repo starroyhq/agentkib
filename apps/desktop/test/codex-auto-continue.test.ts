@@ -6568,6 +6568,86 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it.each([false, true])(
+    "shares overlapping cold Codex queue reads with host rows %s",
+    async (hostRows) => {
+      const f = fixture();
+      if (hostRows) f.setServerUserAgent("agentkib/0.167.0");
+      await f.send();
+      if (hostRows)
+        expect(await f.send({ operation: "queue-add", text: "Hosted input" })).toMatchObject({
+          accepted: true,
+        });
+      const managed = f.servers.at(-1)!;
+      managed.complete();
+      await managed.close();
+      const record = readManagedRecord(f.root, f.summary.id)!;
+      saveManagedRecord(f.root, { ...record, released: false });
+      const reachedList = Promise.withResolvers<void>();
+      const queue = Promise.withResolvers<{ data: unknown[]; nextCursor: null }>();
+      f.intercept((method) => {
+        if (method === "thread/queue/list") {
+          reachedList.resolve();
+          return queue.promise;
+        }
+      });
+      const request = { operation: "queue-list", sessionId: f.summary.id };
+      const first = f.web.managedQueueList(request);
+      await reachedList.promise;
+      const second = f.web.managedQueueList(request);
+      const both = Promise.allSettled([first, second]);
+      queue.resolve({
+        data: [{ id: "next", input: [{ type: "text", text: "Synthetic queued" }] }],
+        nextCursor: null,
+      });
+      const nativeRow = { id: "next" };
+      const hostRow = hostRows ? [{ text: "Hosted input" }] : [];
+      const expected = { complete: true, data: [nativeRow, ...hostRow] };
+      expect(
+        (await both).map((result) =>
+          result.status === "fulfilled" ? result.value : { error: result.reason.message },
+        ),
+      ).toMatchObject([expected, expected]);
+      expect(f.servers).toHaveLength(2);
+      f.intercept((method) => {
+        if (method === "thread/queue/list") return { data: [], nextCursor: null };
+      });
+      await expect(f.web.managedQueueList(request)).resolves.toMatchObject({ data: hostRow });
+      expect(f.servers).toHaveLength(3);
+      expect(f.methods.filter((method) => method === "thread/resume")).toHaveLength(1);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it("does not cache a failed cold Codex queue read", async () => {
+    const f = fixture();
+    await f.send();
+    const managed = f.servers.at(-1)!;
+    managed.complete();
+    await managed.close();
+    const record = readManagedRecord(f.root, f.summary.id)!;
+    saveManagedRecord(f.root, { ...record, released: false });
+    const request = { operation: "queue-list", sessionId: f.summary.id };
+    await expect(f.web.managedQueueList(request)).resolves.toMatchObject({ data: [] });
+    let attempts = 0;
+    f.intercept((method) => {
+      if (method === "thread/queue/list" && ++attempts === 1)
+        return new Error("synthetic native read timeout");
+    });
+    const release = acquireManagedSessionLease(f.root, f.summary.id);
+    try {
+      await expect(f.web.managedQueueList(request)).rejects.toThrow(
+        "session-managed-by-another-runtime",
+      );
+      expect(attempts).toBe(0);
+    } finally {
+      release();
+    }
+    await expect(f.web.managedQueueList(request)).rejects.toThrow("synthetic native read timeout");
+    await expect(f.web.managedQueueList(request)).resolves.toMatchObject({ data: [] });
+    expect(attempts).toBe(2);
+  });
+
   it("reads an inactive session without a runner and only resumes it on send", async () => {
     const f = fixture();
     expect(await f.live()).toMatchObject({

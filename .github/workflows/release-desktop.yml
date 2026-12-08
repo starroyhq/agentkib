@@ -249,6 +249,7 @@ jobs:
       contents: read
       actions: read
     runs-on: ${{ matrix.os }}
+    environment: ${{ matrix.name == 'Windows' && needs.preflight.outputs.should_publish == 'true' && 'certum-signing' || '' }}
     # Allow branch builds to save dependency caches for subsequent runs.
     cache-mode: write
     strategy:
@@ -391,6 +392,23 @@ jobs:
           test -s "$key_path"
           echo "APPLE_API_KEY_PATH=$key_path" >> "$GITHUB_ENV"
 
+      - name: Connect to Certum SimplySign
+        if: runner.os == 'Windows' && env.SHOULD_PUBLISH == 'true'
+        uses: dismine/windows-app-signing-setup-action@89ae3b032d4bc7a5b98d1a42a34e61ecb6faad64
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_THUMBPRINT }}
+          capture-diagnostics: "false"
+
+      - name: Configure Certum signatures for the NSIS build
+        if: runner.os == 'Windows' && env.SHOULD_PUBLISH == 'true'
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: ./.release-helpers/.github/scripts/configure-windows-certum.ps1 -DesktopDirectory apps/desktop
+
       - name: Build Electron bundles
         shell: bash
         env:
@@ -428,6 +446,9 @@ jobs:
             fi
           elif [[ "$RUNNER_OS" == Windows ]]; then
             args+=(--win nsis)
+            if [[ "$SHOULD_PUBLISH" == true ]]; then
+              args+=(--config electron-builder.certum.json)
+            fi
             if [[ "${{ matrix.arch }}" == arm64-preview ]]; then
               args+=(--arm64)
             else
@@ -455,6 +476,17 @@ jobs:
           else
             pnpm exec electron-builder "${args[@]}"
           fi
+
+      - name: Verify signed Windows installation and update assets
+        if: runner.os == 'Windows' && env.SHOULD_PUBLISH == 'true'
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+          WINDOWS_ARCH: ${{ matrix.updater_channel }}
+        run: |
+          ./.release-helpers/.github/scripts/verify-windows-certum.ps1 `
+            -ArtifactDirectory apps/desktop/release-electron -Version $env:APP_VERSION -Architecture $env:WINDOWS_ARCH
 
       - name: Smoke test Linux bundles
         if: runner.os == 'Linux'
@@ -871,8 +903,12 @@ jobs:
           ${prefix}_macos-x64.zip
           ${prefix}_macos-x64.zip.sha256
           ${prefix}_windows-arm64.exe
+          ${prefix}_windows-arm64.exe.blockmap
+          ${prefix}_windows-arm64.exe.blockmap.sha256
           ${prefix}_windows-arm64.exe.sha256
           ${prefix}_windows-x64.exe
+          ${prefix}_windows-x64.exe.blockmap
+          ${prefix}_windows-x64.exe.blockmap.sha256
           ${prefix}_windows-x64.exe.sha256
           latest-linux-arm64.yml
           latest-linux.yml

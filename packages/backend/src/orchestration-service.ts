@@ -86,6 +86,7 @@ import {
   reportFailure,
   sealReportBatch,
   traceReportDelivery,
+  type QueuedReportRouting,
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
@@ -1752,7 +1753,9 @@ export class OrchestrationService {
     );
   }
 
-  #assignedReport(lead: Lead, { sourceLaneIds }: Pick<ReportDelivery, "sourceLaneIds">): boolean {
+  #assignedReport(lead: Lead, { quitLaneId, sourceLaneIds }: QueuedReportRouting): boolean {
+    if (quitLaneId)
+      return lead.lanes.some((lane) => lane.id === quitLaneId && this.#inAssignedWorkspace(lane));
     return (
       sourceLaneIds?.every((id) =>
         lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
@@ -1844,12 +1847,7 @@ export class OrchestrationService {
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
           leadReportPauseAllows(current, report, this.#readyUsageHolds.has(leadId)) &&
-          (briefing ||
-            (report.quitLaneId
-              ? current.lanes.some(
-                  (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
-                )
-              : this.#assignedReport(current, report)));
+          (briefing || this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             if (this.registry.pruneDepartedReportSources(lead, report)) {

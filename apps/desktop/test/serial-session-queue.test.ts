@@ -22,6 +22,7 @@ import {
   readManagedUsageLimit,
   saveManagedUsageLimit,
 } from "../../../packages/backend/src/managed-ledger";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   defaultLeadScope,
@@ -88,7 +89,7 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
   const queue = open("boot");
   const control =
     (owner = queue) =>
-    (operation: string, fields = {}, report?: { beforeDispatch(): void }) =>
+    (operation: string, fields = {}, report?: Parameters<SerialSessionQueue["control"]>[2]) =>
       owner.control(
         {
           operation,
@@ -147,6 +148,34 @@ function registerLead(f: Awaited<ReturnType<typeof fixture>>) {
     scope: defaultLeadScope(["workspace"]),
   });
   return { registry, lead };
+}
+
+function reportPump(f: Awaited<ReturnType<typeof fixture>>, workspace: () => string) {
+  const sent: string[] = [];
+  const twoReports = Promise.withResolvers<void>();
+  const service = new OrchestrationService(
+    f.directory,
+    f.queue.bootId,
+    {
+      control: async () => ({}),
+      events: async () => [],
+      live: async () => ({}),
+      managed: async () => true,
+      session: (id) => ({
+        agent: "devin",
+        workspaceId: id === f.sessionId ? "workspace" : workspace(),
+      }),
+      workspaces: () => [{ id: "workspace", name: "Fixture" }],
+    },
+    (id) => id === f.sessionId,
+    (_id, _device, text) => {
+      sent.push(text);
+      if (sent.length === 2) twoReports.resolve();
+      return false;
+    },
+  );
+  const { lead } = registerLead(f);
+  return { service, lead, sent, twoReports: twoReports.promise };
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
@@ -226,6 +255,95 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(owner.list(f.sessionId).data).toMatchObject([{ text: "Personal message" }]);
     },
   );
+
+  it.each(["assigned", "removed", "moved"] as const)(
+    "checks the %s Worker of a queued quit report at native dispatch",
+    async (scenario) => {
+      const f = await fixture("devin");
+      let workspaceId = "workspace";
+      const { service } = reportPump(f, () => workspaceId);
+      try {
+        service.registry.registerWorkers(
+          f.sessionId,
+          () => [
+            {
+              id: "worker-lane",
+              sessionId: "worker-session",
+              name: "Worker",
+              agent: "devin",
+              workspaceId,
+              policyId: null,
+              title: null,
+              createdAt: "2026-12-07T00:00:00.000Z",
+              reportedTurns: [],
+              lastReport: null,
+            },
+          ],
+          null,
+        );
+        const owner = f.open("report-boot", service.serialLeadReports);
+        await f.control(owner)(
+          "queue-add",
+          { text: "Quit report" },
+          {
+            beforeDispatch() {},
+            queueRouting: { quitLaneId: "worker-lane" },
+          },
+        );
+        const prepared = await f.prepare(owner);
+        service.pause(f.sessionId, "auto-turn-limit");
+        if (scenario === "removed")
+          service.registry.update(f.sessionId, (lead) => {
+            lead.lanes = [];
+          });
+        if (scenario === "moved") workspaceId = "other-workspace";
+        const result = await owner.schedule(prepared);
+        expect(result).toMatchObject(
+          scenario === "assigned"
+            ? { accepted: true }
+            : {
+                accepted: false,
+                controlOutcome: "not-dispatched",
+                reason: REMOTE_ERROR_CODES.accessChanged,
+              },
+        );
+        expect(f.requests.map(({ text }) => text)).toEqual(
+          scenario === "assigned" ? ["Quit report"] : [],
+        );
+      } finally {
+        await service.close();
+      }
+    },
+  );
+
+  it("delivers returned reports in their serial queue order after resume", async () => {
+    const f = await fixture("devin");
+    const { service, lead, sent, twoReports } = reportPump(f, () => "workspace");
+    try {
+      const owner = f.open("report-boot", service.serialLeadReports);
+      const messages = ["First report", "Second report"];
+      for (const text of messages)
+        await f.control(owner)("queue-add", { text }, { beforeDispatch() {} });
+
+      service.pause(f.sessionId, "user-paused");
+      for (const _ of messages) {
+        expect(await owner.schedule(await f.prepare(owner))).toMatchObject({
+          controlOutcome: "not-dispatched",
+          completed: true,
+        });
+      }
+      expect(f.requests).toEqual([]);
+      expect(sent).toEqual([]);
+      expect(service.registry.get(f.sessionId)?.reportDeliveries?.map(({ text }) => text)).toEqual(
+        messages,
+      );
+      service.resume(f.sessionId, lead.deviceId);
+      await twoReports;
+      expect(sent).toEqual(messages);
+    } finally {
+      await service.close();
+    }
+  });
 
   it("keeps the serial queue item when the report pump could not take it back", async () => {
     const f = await fixture("devin");

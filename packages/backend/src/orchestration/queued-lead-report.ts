@@ -3,7 +3,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import { returnedLeadReportId } from "./lead-report-identities";
-import { leadReportPauseAllows, type QueuedReportRouting } from "../report-delivery";
+import {
+  leadReportPauseAllows,
+  openReportBatch,
+  type QueuedReportRouting,
+} from "../report-delivery";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
@@ -87,8 +91,15 @@ export function retainReturnedLeadReport(registry: LeadRegistry, report: QueuedL
     registry.updateReports(report.sessionId, (lead) => {
       if (lead.createdAt !== report.generation || lead.reason === "authorization-changed") return;
       const deliveries = (lead.reportDeliveries ??= []);
-      if (!deliveries.some((entry) => entry.reportId === reportId))
-        deliveries.unshift({ ...report.routing, reportId, text: report.text });
+      if (deliveries.some((entry) => entry.reportId === reportId)) return;
+      // Returned items are already due. Preserve their serial order without holding them
+      // behind an open batch. The pump still gives briefings and quit reports priority.
+      const open = openReportBatch(lead);
+      deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, {
+        ...report.routing,
+        reportId,
+        text: report.text,
+      });
     });
   } catch (error) {
     // Role release can finish while the provider settles the refusal.

@@ -571,6 +571,7 @@ export class WebAccessService {
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
+        trace: this.options.traceRequest,
         hasWaitingUsers: () => (this.options.sharedControl?.waitingUserAdmissions ?? 0) > 0,
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
@@ -657,15 +658,17 @@ export class WebAccessService {
     target: PushTarget,
     session: NotificationActivitySession,
     kind: PushAlertKind,
+    forActivity = false,
   ): Promise<PushAlertContext | undefined> {
-    return notificationAlertContext(this, target, session, kind);
+    return notificationAlertContext(this, target, session, kind, forActivity);
   }
 
   notificationActivityForTarget(
     target: PushTarget,
     sessions: readonly NotificationActivitySession[],
+    observedStart?: (id: string) => number | undefined,
   ) {
-    return notificationActivityForTarget(this, target, sessions);
+    return notificationActivityForTarget(this, target, sessions, observedStart);
   }
 
   /** Native preview data follows the receiving phone's read scope. */
@@ -673,8 +676,9 @@ export class WebAccessService {
     target: PushTarget,
     sessionId: string,
     kind: Parameters<typeof terminalInteractionPushSummary>[3],
+    forActivity = false,
   ): Promise<string | undefined> {
-    return terminalInteractionPushSummary(this, target, sessionId, kind);
+    return terminalInteractionPushSummary(this, target, sessionId, kind, forActivity);
   }
 
   /** A subscription or its transport availability changed. */
@@ -1342,6 +1346,7 @@ export class WebAccessService {
           ? {
               [REMOTE_CAPABILITIES.access.push]: {
                 version: REMOTE_FEATURE_VERSIONS.push,
+                activityEnvelopeVersion: REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion,
                 subscribed: !!credential.push,
                 ...(this.options.notificationPolicy && !this.options.acceptanceSessionId
                   ? { approvalActionsVersion: REMOTE_FEATURE_VERSIONS.approvalActionsVersion }

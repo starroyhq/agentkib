@@ -39,6 +39,7 @@ export const REMOTE_VERSIONS = {
     answerNotesVersion: 1,
     push: 1,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
     accountLoginProofVersion: 1,
     directConnection: 1,
   },
@@ -61,6 +62,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   answerNotesVersion: 1,
   push: 1,
   approvalActionsVersion: 1,
+  activityEnvelopeVersion: 2,
   accountLoginProofVersion: 1,
   directConnection: 1,
 } as const;

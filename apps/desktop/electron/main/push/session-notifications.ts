@@ -186,10 +186,12 @@ export function createSessionNotifications(
     deviceId: () => remote.pushDeviceId(),
     send: (input) => remote.pushSend(input),
     trace: options.trace,
-    terminalSummary: (target, sessionId, kind) =>
-      remote.terminalInteractionPushSummary(target, sessionId, kind),
-    alertContext: (target, session, kind) => remote.notificationAlertContext(target, session, kind),
-    activitySnapshot: (target, sessions) => remote.notificationActivityForTarget(target, sessions),
+    terminalSummary: (target, sessionId, kind, forActivity) =>
+      remote.terminalInteractionPushSummary(target, sessionId, kind, forActivity),
+    alertContext: (target, session, kind, forActivity) =>
+      remote.notificationAlertContext(target, session, kind, forActivity),
+    activitySnapshot: (target, sessions, observedStart) =>
+      remote.notificationActivityForTarget(target, sessions, observedStart),
     workerResults: () => policy.read().workerResults,
     workerStatus: options.workerStatus,
     delivery: (kind, present, now) => policy.delivery(kind, present, now),

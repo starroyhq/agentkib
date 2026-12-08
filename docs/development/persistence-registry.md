@@ -50,7 +50,7 @@
 | `profile` | `web/notification-worker-results.json`            | `push/policy.ts`                                           | 严格。失败回默认关，仅影响 Worker 结果开关。                                                   |
 | `profile` | `web/notification-desktop.json`                   | `push/policy.ts`                                           | 严格。失败回各版默认值，仅影响电脑总开关。                                                     |
 | `profile` | `web/notification-desktop-permission-requested`   | `push/policy.ts`、`push/desktop-notification-startup.ts`   | 旧版忽略标记。沙盒禁止触发系统授权。                                                           |
-| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。                       |
+| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。`credentials[].push.activityEnvelopeVersion` 可选，只取 2，且必须和 `activityDetails: 1` 一起出现。旧版忽略该字段。 |
 | `profile` | `web-lan/web-access.json`                         | `web/access-state.ts`、`web/lan-service.ts`                | 同配对规则，另验证局域网绑定。                                                                 |
 | `profile` | `web/attachments/index.json`                      | `web/attachments.ts`                                       | 版本严格，读取失败时附件索引不可用。                                                           |
 | `profile` | `web/attachments/requests.json`                   | `web/attachments.ts`                                       | 版本严格，读取失败时附件请求记录不可用。                                                       |

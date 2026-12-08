@@ -2411,6 +2411,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         { event: "terminal-auto-adopted", kind: "terminal", status: "completed" },
       ]);
       expect(f.attributionChanged).toHaveBeenCalledOnce();
+      const original = await f.owner.live(f.id, true);
+      expect(original.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
 
       await expect(
         f.owner.request({
@@ -2419,7 +2421,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           deviceId: "desktop-local",
           requestId: randomUUID(),
           runtimeBootId: f.owner.bootId,
-          expectedRevision: (await f.owner.live(f.id, true)).revision,
+          expectedRevision: original.revision,
         }),
       ).resolves.toMatchObject({ accepted: true });
       expect(f.attributionChanged).toHaveBeenCalledTimes(2);
@@ -2452,6 +2454,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(take()).resolves.toBe(true);
       expect(f.owner.managedWorkspace(f.id)).toBe("workspace");
       expect(f.attributionChanged).toHaveBeenCalledTimes(3);
+      const current = await f.owner.live(f.id, true);
+      expect(current.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.queueAppendScope).not.toBe(original.queueAppendScope);
+      const requestId = randomUUID();
+      await expect(
+        control(f.owner, f.id, "queue-add", {
+          requestId,
+          expectedQueueAppendScope: original.queueAppendScope,
+          text: "Do not append to an ownership cycle",
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
+        {
+          status: "not-dispatched",
+        },
+      );
+      expect(
+        new ClaudeHostStateStore(f.root, f.owner.bootId)
+          .read(f.id)
+          .work.filter((work) => work.kind === "queue"),
+      ).toEqual([]);
     });
 
     it("hands off on the first detached send, keeping the original request and terminal settings", async () => {
@@ -4961,6 +4984,160 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           status: "not-dispatched",
           ack: sent,
         });
+      },
+    );
+
+    it("queues a Worker task once when the running Claude turn ends after its snapshot", async () => {
+      const firstTurnId = randomUUID();
+      const firstFinished = deferred<void>();
+      const queuedFinished = deferred<void>();
+      let queuedTurnId: string | undefined;
+      const f = fixture("2.1.286", 0, "queue-append", (live) => {
+        if (live.status !== "idle") return;
+        if (live.turnId === firstTurnId) firstFinished.resolve();
+        if (queuedTurnId && live.turnId === queuedTurnId) queuedFinished.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+      await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+      await f.waitForResultGate(firstTurnId);
+      const running = await f.owner.live(sessionId, true);
+      expect(running.status).toBe("running");
+      expect(running.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+
+      nativeControl.mockImplementationOnce(async (request) => {
+        expect(request).toMatchObject({
+          operation: "queue-add",
+          expectedRevision: running.revision,
+        });
+        f.releaseResult(firstTurnId);
+        await firstFinished.promise;
+        const idle = await f.owner.live(sessionId, true);
+        expect(Number(idle.revision)).toBeGreaterThan(Number(running.revision));
+        expect(idle.queueAppendScope).toBe(running.queueAppendScope);
+        return f.owner.request(claudeWorkerControlInput(request));
+      });
+
+      const response = await authority.call(lead, "worker_send", {
+        worker: brief.reviewer,
+        text: "Worker follow-up",
+      });
+      expect(JSON.parse(response.text), response.text).toMatchObject({
+        accepted: true,
+        operation: "queue-add",
+      });
+      expect(nativeControl).toHaveBeenCalledTimes(1);
+      const [request] = nativeControl.mock.calls[0]!;
+      const readQueue = () => new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work;
+      expect(readQueue()).toMatchObject([
+        { originRequestId: request.requestId, status: "pending" },
+      ]);
+      await f.owner.request(claudeWorkerControlInput(request));
+      expect(readQueue()).toHaveLength(1);
+      const permit = await prepare(f.owner, sessionId);
+      queuedTurnId = permit.requestId;
+      expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true });
+      await f.waitForResultGate(permit.requestId);
+      f.releaseResult(permit.requestId);
+      await queuedFinished.promise;
+      expect((await next(f.owner, sessionId)).next).toBeNull();
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([firstTurnId, permit.requestId]);
+    });
+
+    it.each([
+      [undefined, "workspace", "stale-Claude-revision"],
+      ["unregistered-owner-reason", "workspace", "stale-Claude-revision"],
+      ["claude-owner-busy", "workspace", "claude-owner-busy"],
+      ["claude-owner-check-unavailable", "workspace", "claude-owner-check-unavailable"],
+      ["control-outcome-unconfirmed", "workspace", "control-outcome-unconfirmed"],
+      ["claude-owner-busy", "other-workspace", "workspace-not-allowed"],
+    ] as const)(
+      "refuses a managed Worker queue-add without the original queue scope (reason %s, workspace %s)",
+      async (reason, workspaceId, expectedReason) => {
+        const f = fixture("2.1.286", 0, "queue-append");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const firstTurnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const live = f.owner.live.bind(f.owner);
+        expect(await live(sessionId, true)).toMatchObject({ status: "running" });
+        vi.spyOn(f.owner, "live").mockImplementation(async (...args) => ({
+          ...(await live(...args)),
+          queueAppendScope: null,
+          sendEnabled: false,
+          reason,
+          workspaceId,
+        }));
+        const diagnostics = startLocalRuntimeDiagnostics(f.root);
+        const response = await authority
+          .call(lead, "worker_send", { worker: brief.reviewer, text: "Keep out of the queue" })
+          .finally(() => diagnostics.close());
+        const result = JSON.parse(response.text);
+        expect(result, JSON.stringify(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: expectedReason,
+        });
+        if (workspaceId === "workspace") {
+          expect(result.requestId).toEqual(expect.any(String));
+          const receipt = await authority.call(lead, "worker_read", {
+            worker: brief.reviewer,
+            requestId: result.requestId,
+          });
+          expect(JSON.parse(receipt.text), receipt.text).toMatchObject({
+            worker: brief.reviewer,
+            receipt: { requestId: result.requestId, controlOutcome: "not-dispatched" },
+          });
+          const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
+          expect(trace).toContain('"check":"queue-scope-unavailable"');
+          expect(trace).not.toContain(result.requestId);
+        } else {
+          expect(result).not.toHaveProperty("requestId");
+        }
+        expect(nativeControl).not.toHaveBeenCalled();
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+      },
+    );
+
+    it.each(["pause", "remove"] as const)(
+      "refuses scoped Worker queue-add if the Lead takes action to %s before admission",
+      async (action) => {
+        const f = fixture("2.1.286", 0, "queue-append");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const firstTurnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const running = await f.owner.live(sessionId, true);
+        expect(running.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+        nativeControl.mockImplementationOnce((request) => {
+          expect(request.expectedQueueAppendScope).toBe(running.queueAppendScope);
+          if (action === "pause") authority.pause(lead);
+          else authority.removeWorker(lead, sessionId);
+          return f.owner.request(claudeWorkerControlInput(request));
+        });
+        const result = JSON.parse(
+          (
+            await authority.call(lead, "worker_send", {
+              worker: brief.reviewer,
+              text: "Keep out of the queue",
+            })
+          ).text,
+        );
+        expect(result, JSON.stringify(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "delegation-paused",
+        });
+        expect(nativeControl).toHaveBeenCalledTimes(1);
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
       },
     );
 

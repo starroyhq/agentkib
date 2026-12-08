@@ -339,3 +339,36 @@ export function resolveWorkerDisplayName(
   const fullName = disambiguator ? `${displayName} · ${disambiguator}` : displayName;
   return { displayName, disambiguator, fullName, roleLabel, fromCatalog: true };
 }
+
+export interface WorkerRoleChangeMember {
+  sessionId: string;
+  name: string;
+}
+
+export function resolveWorkerRoleChangeName(
+  resolver: WorkerDisplayNameResolver,
+  workers: readonly WorkerRoleChangeMember[],
+  workerSessionId: string,
+  genericWorkerLabel: string,
+): string {
+  const lookup = normalizeLookupId(workerSessionId, resolver.normalizeId);
+  const matched = lookup ? resolver.sessionsById.get(lookup) : undefined;
+  const catalogTitle = matched ? resolver.titleOf(matched).trim() : "";
+
+  const currentWorker = workers.find((worker) => {
+    const workerLookup = normalizeLookupId(worker.sessionId, resolver.normalizeId);
+    if (!workerLookup) return false;
+    if (matched) {
+      const workerMatched = resolver.sessionsById.get(workerLookup);
+      if (workerMatched && workerMatched.id === matched.id) return true;
+    }
+    return lookup !== undefined && workerLookup === lookup;
+  });
+  if (currentWorker) {
+    if (catalogTitle) return catalogTitle;
+    return currentWorker.name.trim() || genericWorkerLabel;
+  }
+
+  if (catalogTitle) return catalogTitle;
+  return genericWorkerLabel;
+}

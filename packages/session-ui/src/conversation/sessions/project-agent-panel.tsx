@@ -13,9 +13,11 @@ import {
   isWorkspaceResumeRefusal,
   type WorkspaceResumeTickets,
 } from "../../agents/codex/workspace-resume";
+import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
+  projectAgentLocale,
   workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
@@ -31,6 +33,7 @@ import { useSessionPlatform } from "../../session-platform";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
+import { resolveWorkerRoleChangeName, useWorkerDisplayNames } from "../../worker-display-name";
 import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
 import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
 import {
@@ -319,6 +322,8 @@ export function ProjectAgentPanel({
     ? "text-muted-foreground"
     : `${TOUCH_TARGET} text-muted-foreground`;
   const text = projectAgentCopy(locale);
+  const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
+  const workerDisplayNames = useWorkerDisplayNames();
   const hasTodos = useUserTodos()?.summary !== undefined;
   const [agent, setAgent] = useState<ProjectAgent | null>();
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
@@ -682,7 +687,6 @@ export function ProjectAgentPanel({
   const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
   const mayRelease = desktop || (full && !!device?.manage);
   const mayStop = desktop || (full && !!device?.send);
-  const workerNames = new Map(agent.workers.map((worker) => [worker.sessionId, worker.name]));
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
   const { loops, workerBadges } = projectReviewLoops(agent);
 
@@ -884,8 +888,12 @@ export function ProjectAgentPanel({
                   change.updatedBy === "project-agent"
                     ? text.roleActorProjectAgent
                     : text.roleActorUser;
-                const workerName =
-                  workerNames.get(change.workerSessionId) ?? change.workerSessionId;
+                const workerName = resolveWorkerRoleChangeName(
+                  workerDisplayNames,
+                  agent.workers,
+                  change.workerSessionId,
+                  genericWorkerLabel,
+                );
                 const summary =
                   change.roleLabel !== null
                     ? text.roleChangedSet(actor, workerName, change.roleLabel)

@@ -463,6 +463,7 @@ export {
   canonicalWorkerSessionId,
   createWorkerDisplayNameResolver,
   resolveWorkerDisplayName,
+  resolveWorkerRoleChangeName,
   useWorkerDisplayNames,
   type ResolveWorkerDisplayOptions,
   type ResolvedWorkerDisplay,
@@ -470,6 +471,7 @@ export {
   type WorkerDisplayNameResolver,
   type WorkerDisplaySession,
   type WorkerDisplayTeamMember,
+  type WorkerRoleChangeMember,
 } from "./worker-display-name";
 export {
   WorkerReportCard,

@@ -13,6 +13,7 @@ import { desktopApi } from "@/core/desktop";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
+import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-access";
 import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
@@ -30,6 +31,12 @@ vi.mock("@/features/agents/AgentIcon", () => ({
 }));
 vi.mock("@/features/agents/agent-provider-policy", () => ({
   useDisabledLocalSessionProviders: vi.fn(() => new Set<string>()),
+}));
+vi.mock("./new-session/desktop-new-session-access", () => ({
+  useDesktopNewSessionAccess: vi.fn(() => ({
+    client: {},
+    access: { disabledSessionProviders: {} },
+  })),
 }));
 vi.mock("@/core/desktop", () => ({
   desktopApi: vi.fn(),
@@ -82,6 +89,10 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       claude: { request: claudeRequest },
     } as unknown as ReturnType<typeof desktopApi>);
     vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set());
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: { disabledSessionProviders: {} } as never,
+    });
     useSessionViewStore.setState({
       agent: "all",
       host: "all",
@@ -452,8 +463,13 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       within(drawer).getByRole("button", { name: workerDrawerCopy["zh-CN"].assignLabel }),
     ).not.toBeDisabled();
 
-    // Disabling the lead's Agent provider disables + (solid disabled styling).
-    vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set(["claude-code"]));
+    // Disabling the lead's Agent provider in host access disables + (solid disabled styling).
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: {
+        disabledSessionProviders: { "claude-code": "session-unavailable" },
+      } as never,
+    });
     hub.selected = pausedLead;
     rerender(
       <AppDialogProvider>
@@ -1170,5 +1186,163 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(within(upperTree).queryByText("自动未读 Worker")).toBeNull();
     expect(within(upperTree).getByText("DesignDocs")).toBeVisible();
     expect(within(upperTree).getByText("独立未读会话")).toBeVisible();
+  });
+
+  it("arch 7.2: disables +, Stop, and Set role via host access when non-selected Antigravity lead has ACP disabled", async () => {
+    const user = userEvent.setup();
+    const agLead = makeSession({
+      id: "ag-lead-acp-off",
+      agent: "antigravity",
+      title: "Antigravity 主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const codexWorker = makeSession({
+      id: "codex-w-1",
+      agent: "codex",
+      title: "Codex Worker",
+      orchestration: { role: "worker", leadId: agLead.id, name: "worker-1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: agLead.id,
+            paused: false,
+            pendingReports: 0,
+            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+            workers: [
+              {
+                sessionId: codexWorker.id,
+                name: "worker-1",
+                title: "Codex Worker",
+                status: "running",
+                stopEnabled: true,
+              },
+            ],
+            roleChanges: [],
+          },
+        };
+      }
+      return { ok: true };
+    });
+    // Agent switch is ON, but host access reports Antigravity ACP control disabled.
+    vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set());
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: {
+        disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
+      } as never,
+    });
+    hub.sessions = [agLead, codexWorker];
+    // Selected session is the Codex Worker, so the Antigravity lead is NOT the active session.
+    hub.selected = codexWorker;
+    useSessionViewStore.setState({
+      workerDrawerOpen: true,
+      activeSessionProjectAgent: {
+        sessionId: codexWorker.id,
+        lead: true,
+        worker: true,
+        providerDisabled: false,
+      },
+    });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+
+    expect(
+      within(drawer).getByRole("button", { name: workerDrawerCopy["zh-CN"].assignLabel }),
+    ).toBeDisabled();
+
+    const inlineStop = await within(drawer).findByRole("button", { name: "停止" });
+    expect(inlineStop).toBeDisabled();
+
+    const moreBtn = within(drawer).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].workerMenuLabel("Codex Worker"),
+    });
+    await user.click(moreBtn);
+    expect(await screen.findByRole("menuitem", { name: "设置职责…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(await screen.findByRole("menuitem", { name: "停止" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("arch 7.2: disables Stop but keeps Set role and + enabled when only the Worker's provider is disabled in host access", async () => {
+    const user = userEvent.setup();
+    const claudeLead = makeSession({
+      id: "claude-lead-ok",
+      agent: "claude-code",
+      title: "Claude 主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const agWorker = makeSession({
+      id: "ag-w-acp-off",
+      agent: "antigravity",
+      title: "Antigravity Worker",
+      orchestration: { role: "worker", leadId: claudeLead.id, name: "worker-1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: claudeLead.id,
+            paused: false,
+            pendingReports: 0,
+            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+            workers: [
+              {
+                sessionId: agWorker.id,
+                name: "worker-1",
+                title: "Antigravity Worker",
+                status: "running",
+                stopEnabled: true,
+              },
+            ],
+            roleChanges: [],
+          },
+        };
+      }
+      return { ok: true };
+    });
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: {
+        disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
+      } as never,
+    });
+    hub.sessions = [claudeLead, agWorker];
+    hub.selected = claudeLead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+
+    // Lead's provider (claude-code) is available -> + stays enabled.
+    expect(
+      within(drawer).getByRole("button", { name: workerDrawerCopy["zh-CN"].assignLabel }),
+    ).not.toBeDisabled();
+
+    // Stop requires both lead & worker providers available -> disabled.
+    const inlineStop = await within(drawer).findByRole("button", { name: "停止" });
+    expect(inlineStop).toBeDisabled();
+
+    // Menu: Stop disabled, Set role enabled (requires only lead's provider).
+    const moreBtn = within(drawer).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].workerMenuLabel("Antigravity Worker"),
+    });
+    await user.click(moreBtn);
+    expect(await screen.findByRole("menuitem", { name: "停止" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(await screen.findByRole("menuitem", { name: "设置职责…" })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 });

@@ -36,7 +36,6 @@ import { useShallow } from "zustand/react/shallow";
 import { Folder, FolderOpen, LoaderCircle, MessageSquare, Monitor } from "lucide-react";
 import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { useSessionHub } from "./SessionHubContext";
@@ -61,6 +60,7 @@ import {
   hasProjectAgentControl,
   requestProjectAgentControl,
 } from "./conversation/features/sessions/project-agent-adapter";
+import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-access";
 import { SidebarWorkerDrawer } from "./SidebarWorkerDrawer";
 import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
@@ -93,7 +93,7 @@ export function SessionDirectory({
   const selected =
     !hub.selected?.remote && hub.selected?.availability === "readable" ? hub.selected : undefined;
   const selectedLive = useConversationDisplayLive(selected?.id);
-  const disabledProviders = useDisabledLocalSessionProviders();
+  const { access: hostAccess } = useDesktopNewSessionAccess();
   const drawerCopy = workerDrawerCopy[locale];
   const [drawerStatusRevision, setDrawerStatusRevision] = useState(0);
   const directoryRef = useRef<HTMLDivElement>(null);
@@ -155,10 +155,10 @@ export function SessionDirectory({
       resolveWorkerDrawerModel({
         selected: selectedWithLive,
         sessions: sessionsWithLive,
-        disabledProviders,
+        access: hostAccess,
         activeCapabilities: view.activeSessionProjectAgent,
       }),
-    [disabledProviders, selectedWithLive, sessionsWithLive, view.activeSessionProjectAgent],
+    [hostAccess, selectedWithLive, sessionsWithLive, view.activeSessionProjectAgent],
   );
   // Query host lead eligibility for a standalone candidate session so non-controllable sessions
   // (e.g. capable=false / lead-not-controllable) render disabled immediately (A1 / U16).
@@ -255,7 +255,7 @@ export function SessionDirectory({
     model: drawerModel,
     sessions: sessionsWithLive,
     workspaces: hub.workspaces,
-    disabledProviders,
+    access: hostAccess,
     targetGroupId: ownerLeadGroup?.id,
     drawerOpen: view.workerDrawerOpen,
     setDrawerOpen: view.setWorkerDrawerOpen,
@@ -868,6 +868,7 @@ export function SessionDirectory({
       </div>
       <SidebarWorkerDrawer
         model={drawerModel}
+        access={hostAccess}
         directoryRef={directoryRef}
         selectedSessionId={selectedId}
         workerCandidateSessions={ownerLeadGroup?.sessions ?? []}

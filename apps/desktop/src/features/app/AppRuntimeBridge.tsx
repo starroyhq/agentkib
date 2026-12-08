@@ -11,11 +11,12 @@ import { api } from "@/core/api";
 import { desktopApi } from "@/core/desktop";
 import { cacheEffectiveLocale, changeLocale } from "@/core/i18n";
 import {
-  accentThemePreference,
   applyAccentTheme,
   applyTheme,
+  backendAccentThemePreference,
   cacheAccentTheme,
   cacheEffectiveTheme,
+  resolveRuntimeAccentTheme,
 } from "@/core/theme";
 import { useAppDialogs } from "@/components/AppDialogProvider";
 import { useAppStore } from "@/stores/app-store";
@@ -99,7 +100,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       clearRuntimeError();
       if (nextRuntime.accent_theme_preference == null) {
         try {
-          nextRuntime = await api.setAccentThemePreference(accentThemePreference());
+          nextRuntime = await api.setAccentThemePreference(backendAccentThemePreference());
         } catch (error) {
           if (!disposed) setMessage(localizeMessage(error));
         }
@@ -109,7 +110,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       setRuntime(nextRuntime);
       applyTheme(nextRuntime.effective_theme);
       cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-      const accentTheme = nextRuntime.accent_theme_preference ?? accentThemePreference();
+      const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
       applyAccentTheme(accentTheme);
       cacheAccentTheme(accentTheme);
       cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
@@ -184,13 +185,13 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
           clearRuntimeError();
           let nextRuntime =
             runtime.accent_theme_preference == null
-              ? await api.setAccentThemePreference(accentThemePreference())
+              ? await api.setAccentThemePreference(backendAccentThemePreference())
               : runtime;
           nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
           setRuntime(nextRuntime);
           applyTheme(nextRuntime.effective_theme);
           cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-          const accentTheme = nextRuntime.accent_theme_preference ?? accentThemePreference();
+          const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
           applyAccentTheme(accentTheme);
           cacheAccentTheme(accentTheme);
           cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);

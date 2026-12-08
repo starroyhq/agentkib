@@ -905,19 +905,39 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
 
   it("ends a turn Antigravity could not run as failed and keeps the session usable", async () => {
     const cli = fakeCli();
-    const runner = await AntigravityManagedRunner.connect("/bin/agy", "/tmp", "known", {});
+    const ended = vi.fn();
+    const runner = await AntigravityManagedRunner.connect(
+      "/bin/agy",
+      "/tmp",
+      "known",
+      {},
+      undefined,
+      undefined,
+      0,
+      { ended, waiting: vi.fn() },
+    );
     cli.prompt((frame) =>
       cli.send({
         id: frame.id,
         error: { code: -32603, message: "RESOURCE_EXHAUSTED: quota exceeded" },
       }),
     );
-    await runner.send("Hello", Number(runner.snapshot().revision));
+    await runner.send("Hello", Number(runner.snapshot().revision), undefined, {
+      requestId: "confirmed-request",
+      accepted: Promise.resolve(true),
+    });
     await settle(() => runner.snapshot().status === "idle" && runner.snapshot().turnId === null);
     expect(runner.snapshot()).toMatchObject({
       reason: "antigravity-usage-limited",
       sendEnabled: true,
     });
+    expect(ended).toHaveBeenCalledExactlyOnceWith(
+      "confirmed-request",
+      "usage-limit",
+      expect.any(Number),
+      null,
+      expect.any(Number),
+    );
     expect(runner.connected).toBe(true);
     expect(antigravityTurnFailure("Please sign in to continue")).toBe("antigravity-login-required");
     expect(antigravityTurnFailure("model crashed")).toBe("antigravity-run-failed");

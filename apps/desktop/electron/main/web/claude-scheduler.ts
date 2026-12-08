@@ -621,7 +621,13 @@ export class ClaudeHostScheduler {
           const rejection = scheduleRejection(reason, outcome?.controlOutcome);
           let paused =
             typeof outcome?.schedulePaused === "boolean" ? outcome.schedulePaused : undefined;
-          if (rejection !== "unknown" && reason === REMOTE_ERROR_CODES.workerRemoved) {
+          if (
+            rejection !== "unknown" &&
+            (reason === REMOTE_ERROR_CODES.workerRemoved ||
+              (serial &&
+                reason === REMOTE_ERROR_CODES.accessChanged &&
+                outcome?.completed === true))
+          ) {
             trace(rejection, reason, paused, outcome);
             continue;
           }

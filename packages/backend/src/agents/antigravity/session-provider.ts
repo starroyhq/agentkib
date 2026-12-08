@@ -179,6 +179,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.acpEnabled ? validateAntigravityControl(request, context) : { available: false };
   readonly typed = this;
   readonly #acpEnabled: boolean;
+  readonly #initialRevision: number;
   readonly #store: AntigravityLocalStore;
   readonly #listRecovery: AntigravityListRecovery;
   get acpEnabled(): boolean {
@@ -265,9 +266,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #settingsFile() {
     return path.join(this.host.dataDir, "antigravity-session-settings.json");
   }
-
   constructor(private readonly host: AntigravitySessionHost) {
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
+    // Keep restart epochs apart and leave room for increments within a safe integer.
+    this.#initialRevision =
+      2 ** 52 + createHash("sha256").update(host.runtimeBootId).digest().readUIntBE(0, 6);
     this.#store = new AntigravityLocalStore(host.environment);
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -282,7 +285,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#runners.get(id)?.runner.invalidateSettingsScope(),
     );
   }
-
   close(): void {
     this.#listRecovery.close();
     this.#unobserveRoles();
@@ -576,7 +578,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.host.publishConversationEvent?.(created, type, eventPayload, current);
         },
         undefined,
-        0,
+        this.#initialRevision,
         undefined,
         {
           create: true,
@@ -1040,12 +1042,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (this.#runnerFlights.get(sessionId) === flight) this.#runnerFlights.delete(sessionId);
     }
   }
-
   #inactiveRevision(sessionId: string, cached?: AntigravityRunnerRecord): number {
     const last = cached?.runner.snapshot().revision ?? this.#retiredRevisions.get(sessionId);
-    return typeof last === "number" && Number.isSafeInteger(last) && last >= 0 ? last + 1 : 0;
+    return Number.isSafeInteger(last) ? Number(last) + 1 : this.#initialRevision;
   }
-
   async #connectRunner(
     sessionId: string,
     workspaceId: string,

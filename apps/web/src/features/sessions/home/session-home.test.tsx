@@ -448,4 +448,62 @@ describe("Web home", () => {
       );
     },
   );
+
+  it.each([true, false])(
+    "uses D22 semantic status tokens on waiting, failed, completed and running Web home rows (wide=%s)",
+    (wide) => {
+      setup({
+        wide,
+        list: [
+          session("wait", "Approve deploy", { continuation: { status: "awaiting-approval" } }),
+          session("run", "Build packages", {
+            continuation: { status: "running", executionLocation: "agentkib" },
+          }),
+          session("fail", "Nightly job failed", { readState: unread("failed") }),
+          session("done", "Release notes ready", { readState: unread("completed") }),
+        ],
+      });
+
+      const cases = [
+        {
+          label: /Approve deploy/,
+          soft: "bg-status-waiting-soft",
+          text: "text-status-waiting-text",
+        },
+        {
+          label: /Build packages/,
+          soft: "bg-status-running-soft",
+          text: "text-status-running-text",
+        },
+        {
+          label: /Nightly job failed/,
+          soft: "bg-status-failed-soft",
+          text: "text-status-failed-text",
+        },
+        {
+          label: /Release notes ready/,
+          soft: "bg-status-completed-soft",
+          text: "text-status-completed-text",
+        },
+      ] as const;
+
+      for (const { label, soft, text } of cases) {
+        const button = row(label);
+        const iconCircle = button.querySelector("span.rounded-full")!;
+        expect(iconCircle.className).toContain(soft);
+        expect(iconCircle.className).toContain(text);
+        if (wide) {
+          const pill = button.querySelector("span.rounded-md")!;
+          expect(pill.className).toContain(soft);
+          expect(pill.className).toContain(text);
+        } else {
+          expect(button.innerHTML).toContain(text);
+        }
+        expect(button.innerHTML).not.toMatch(
+          /bg-amber-500\/10|bg-emerald-500\/10|bg-destructive\/10/,
+        );
+        expect(button.innerHTML).not.toMatch(/text-amber-700|text-emerald-700/);
+      }
+    },
+  );
 });

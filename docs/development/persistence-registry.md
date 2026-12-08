@@ -26,7 +26,7 @@
 | `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `runtime` | `claude-bridge/lead-report-receipts/{uuid}.json`  | `claude-bridge-reports.ts`                                 | 终端收据按绑定保存。字段兼容失败影响同绑定汇报去重。                                           |
 | `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
-| `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。旧接管重建会移除部分新字段。 |
+| `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。U297 新增可选 `snapshot.backgroundTasks[].commandTitle`，为脱敏后的首段标题，最多 120 字。落盘只保留可识别的命令名和省略标记，避免保存命令全文、参数、路径和密钥。读取忽略无效值。旧记录缺少该字段、旧接管重建丢弃该字段时，继续用原有描述或空标题。 |
 | `runtime` | `claude-managed/{session-id}.lock`                | `claude-managed-read.ts`                                   | 每会话写入锁，影响该会话。                                                                     |
 | `runtime` | `codex-managed/executions.sqlite{sqlite-sidecar}` | `managed-ledger.ts`、下表各模块                            | 单库多格式，往返检查现有 schema、回执、主控、报告和设置。                                      |
 | `runtime` | `remote/devices.json`                             | `remote-agent.ts`                                          | 根已知字段类型严格，条目未知键保留。失败可能使后台无法启动。                                   |
@@ -50,7 +50,7 @@
 | `profile` | `web/notification-worker-results.json`            | `push/policy.ts`                                           | 严格。失败回默认关，仅影响 Worker 结果开关。                                                   |
 | `profile` | `web/notification-desktop.json`                   | `push/policy.ts`                                           | 严格。失败回各版默认值，仅影响电脑总开关。                                                     |
 | `profile` | `web/notification-desktop-permission-requested`   | `push/policy.ts`、`push/desktop-notification-startup.ts`   | 旧版忽略标记。沙盒禁止触发系统授权。                                                           |
-| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。                       |
+| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。`credentials[].push.activityEnvelopeVersion` 可选，只取 2，且必须和 `activityDetails: 1` 一起出现。旧版忽略该字段。 |
 | `profile` | `web-lan/web-access.json`                         | `web/access-state.ts`、`web/lan-service.ts`                | 同配对规则，另验证局域网绑定。                                                                 |
 | `profile` | `web/attachments/index.json`                      | `web/attachments.ts`                                       | 版本严格，读取失败时附件索引不可用。                                                           |
 | `profile` | `web/attachments/requests.json`                   | `web/attachments.ts`                                       | 版本严格，读取失败时附件请求记录不可用。                                                       |

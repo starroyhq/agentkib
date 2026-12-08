@@ -1324,6 +1324,64 @@ test("every error has a shared response example for its HTTP and IPC representat
   }
 });
 
+const { scenarios: interactionRefusals } = JSON.parse(
+  readFileSync(new URL("./fixtures/interaction-refusals.json", import.meta.url), "utf8"),
+) as {
+  scenarios: {
+    id: string;
+    response: { httpStatus: number; error: string; reason: string | null };
+    expected: { automaticRetries: number };
+  }[];
+};
+
+test("shared interaction refusals use registered HTTP error and reason pairs", () => {
+  const errors = Object.values(REMOTE_ERROR_CONTRACT);
+  for (const { id, response, expected } of interactionRefusals) {
+    const { httpStatus, error, reason } = response;
+    assert.ok(
+      errors.some(({ code }) => code === error),
+      `${id}: ${error}`,
+    );
+    const registered = errors.find(({ code }) => code === (reason ?? error));
+    assert.ok(registered && "http" in registered, `${id}: ${reason ?? error}`);
+    const { http } = registered;
+    const statusOverrides = "overrides" in http ? Object.values(http.overrides) : [];
+    const primary = "reasonFor" in http ? http.reasonFor : null;
+    const additional = "additional" in http ? Object.values(http.additional) : [];
+    assert.ok(
+      (primary === (reason === null ? null : error) &&
+        [http.status, ...statusOverrides].includes(httpStatus)) ||
+        (reason !== null &&
+          additional.some((shape) => shape.reasonFor === error && shape.status === httpStatus)),
+      `${id}: HTTP ${httpStatus} ${error}${reason ? ` / ${reason}` : ""}`,
+    );
+    assert.equal(expected.automaticRetries, 0, id);
+  }
+});
+
+test("an interaction known to be handled elsewhere stays an expired, unreplayed write", () => {
+  assert.deepEqual(REMOTE_ERROR_CONTRACT.interactionHandledElsewhere, {
+    code: "interaction-handled-elsewhere",
+    retry: "after-refresh",
+    http: { status: 409, reasonFor: "interaction_expired" },
+    ipc: { kind: "none" },
+  });
+
+  const handledElsewhere = interactionRefusals.find(({ id }) => id === "expired-handled-elsewhere");
+  assert.deepEqual(handledElsewhere?.response, {
+    httpStatus: REMOTE_ERROR_CONTRACT.interactionHandledElsewhere.http.status,
+    error: REMOTE_ERROR_CODES.interactionExpired,
+    reason: REMOTE_ERROR_CODES.interactionHandledElsewhere,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+  });
+  assert.deepEqual(handledElsewhere?.expected, {
+    cardState: "handled-elsewhere",
+    automaticRetries: 0,
+    retryable: false,
+    reconcileOnly: false,
+  });
+});
+
 test("shared retry examples exercise every policy without changing response bodies", () => {
   const examples = Object.entries(fixture.errorRetryExamples) as [
     keyof typeof REMOTE_ERROR_CONTRACT,

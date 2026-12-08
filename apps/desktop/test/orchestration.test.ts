@@ -55,6 +55,8 @@ import {
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { reportSessionLockEvidence } from "../../../packages/backend/src/session-lock-evidence";
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import {
@@ -2817,6 +2819,56 @@ describe("Project Agent notification projection", () => {
 });
 
 describe("Worker control outcomes", () => {
+  it.each(["eligibility", "pre-send", "native"] as const)(
+    "records the Devin %s refusal evidence only in diagnostics",
+    async (stage) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      cleanups.push(() => trace.mockRestore());
+      const facts = {
+        currentWriter: false,
+        localExiting: false,
+        processAlive: true,
+        devinProcess: true,
+        processStartedBeforeLock: true,
+      };
+      const { lanes } = host({
+        control: async () => {
+          reportSessionLockEvidence(stage === "native" ? { stage } : { stage, facts });
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "session-open-elsewhere",
+          };
+        },
+      });
+      const orchestration = service(lanes);
+      await assignWorker(orchestration);
+
+      const result = parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: "private worker prompt",
+        }),
+      );
+      expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(result.requestId).toEqual(expect.any(String));
+      expect(result).not.toHaveProperty("decisionStage");
+      expect(result).not.toHaveProperty("lock");
+      expect(trace).toHaveBeenCalledWith({
+        kind: "request",
+        method: "orchestration.worker",
+        operation: "worker_send",
+        durationMs: expect.any(Number),
+        stage: "worker-control",
+        decisionStage: stage,
+        requestFingerprint: controlRequestFingerprint(result.requestId),
+        outcome: "refused",
+        reason: "session-open-elsewhere",
+        ...(stage !== "native" && { lock: facts }),
+      });
+    },
+  );
+
   it.each(["worker_send", "worker_stop"] as const)(
     "preserves and records the unknown phase without exposing an exception from %s",
     async (name) => {
@@ -8702,6 +8754,7 @@ describe("orchestration service", () => {
       revision: 4,
       sendEnabled: false,
       queueEnabled: true,
+      queueAppendScope: "a".repeat(64),
       workerQueue,
     };
     lives.set(session, running);
@@ -8755,6 +8808,7 @@ describe("orchestration service", () => {
       accepted: true,
       operation: "queue-add",
     });
+    expect(controls().at(-1)).toMatchObject({ expectedQueueAppendScope: running.queueAppendScope });
   });
 
   it("keeps the current task title until the exact queued Claude request starts", async () => {

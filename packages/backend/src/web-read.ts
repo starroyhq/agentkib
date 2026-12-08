@@ -1,3 +1,5 @@
+import { scheduleRejectionReason } from "./schedule-rejection";
+import { withSessionLockEvidence } from "./session-lock-evidence";
 import {
   prepareCodexWorkspaceResume,
   confirmCodexWorkspaceRoles,
@@ -703,7 +705,20 @@ export class WebReadRequests {
   }
 
   serialSchedule(request: Record<string, unknown>) {
-    return this.#runOperation(() => this.#serialQueue.schedule(request));
+    return this.#runOperation(() =>
+      withSessionLockEvidence(async (read) => {
+        const result = await this.#serialQueue.schedule(request).catch((error: unknown) => {
+          if (request.operation !== "schedule-prepare" || !read()) throw error;
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
+          };
+        });
+        const evidence = result.accepted === false ? read() : undefined;
+        return evidence ? { ...result, scheduleLock: evidence } : result;
+      }),
+    );
   }
 
   invalidateSerialSchedule(deviceId: string, quitting: boolean) {

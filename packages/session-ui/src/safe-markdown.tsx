@@ -1,6 +1,11 @@
 import { Check, Copy } from "lucide-react";
 import { ContextMenu } from "@base-ui/react/context-menu";
-import { fileReferencePath, looksLikeFilePath } from "@agentkib/conversation-state";
+import {
+  fileReferenceLines,
+  fileReferencePath,
+  looksLikeFilePath,
+  type FileReferenceLines,
+} from "@agentkib/conversation-state";
 import { createContext, useContext, type MouseEvent, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -67,10 +72,12 @@ function pathToCopy(reference: string): string {
 function LocalPathChip({
   path,
   reference,
+  lines,
   children,
 }: {
   path: string;
   reference: string;
+  lines?: FileReferenceLines;
   children: ReactNode;
 }) {
   const locale = useContext(TranscriptLocale);
@@ -108,6 +115,7 @@ function LocalPathChip({
           title={displayedPath}
           onClick={(event) => {
             if (reveal && (event.metaKey || event.ctrlKey)) reveal(path);
+            else if (lines) open(path, lines);
             else open(path);
           }}
         >
@@ -199,7 +207,7 @@ const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, 
     const path = fileReferencePath(children);
     if (path)
       return (
-        <LocalPathChip path={path} reference={children}>
+        <LocalPathChip path={path} reference={children} lines={fileReferenceLines(children)}>
           {children}
         </LocalPathChip>
       );
@@ -298,7 +306,7 @@ const markdownComponents: Components = {
     const path = href && fileReferencePath(href);
     if (href && path)
       return (
-        <LocalPathChip path={path} reference={href}>
+        <LocalPathChip path={path} reference={href} lines={fileReferenceLines(href)}>
           {label}
         </LocalPathChip>
       );

@@ -1422,3 +1422,89 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     ).toEqual(["prompt", "Read", "claude-update", "Write", "final-answer"]);
   },
 );
+
+it("resolves authorized Worker titles in Web SessionReader and quietly falls back to worker-N when missing from the catalog", () => {
+  state = {
+    ...state,
+    selected: "lead-1",
+    current: {
+      id: "lead-1",
+      agent: "codex",
+      workspace_id: "w-1",
+      orchestration: { role: "lead", workers: 2, paused: false },
+    },
+    sessions: [
+      {
+        id: "lead-1",
+        workspace_id: "w-1",
+        agent: "codex",
+        title: "主控计划",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        orchestration: { role: "lead", workers: 2, paused: false },
+      },
+      {
+        id: "worker-sess-8f2a",
+        workspace_id: "w-1",
+        agent: "codex",
+        title: "接口联调",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+      },
+    ],
+    sourceTitle: (id: string) => (id === "lead-1" ? "主控计划" : id),
+    page: {
+      events: [
+        {
+          id: "report-authorized",
+          kind: "user-message",
+          content: "",
+          attachment_count: 0,
+          truncated: false,
+          worker_reports: {
+            reportId: "rep-1",
+            parts: [
+              {
+                kind: "turn-ended",
+                workerSessionId: "worker-sess-8f2a",
+                workerName: "worker-1",
+                workerRoleLabel: "接口联调",
+                agent: "codex",
+                outcome: "completed",
+                occurredAt: "2026-12-08T10:00:00Z",
+                requiresUser: false,
+                reply: "接口联调完成",
+              },
+              {
+                kind: "turn-ended",
+                workerSessionId: "worker-outside-scope",
+                workerName: "worker-2",
+                agent: "claude-code",
+                outcome: "completed",
+                occurredAt: "2026-12-08T10:01:00Z",
+                requiresUser: false,
+                reply: "跨工作区汇报",
+              },
+            ],
+          },
+        },
+      ],
+      warnings: [],
+      next_cursor: undefined,
+    },
+  } as unknown as ReturnType<typeof useSession>;
+
+  const { container } = render(<SessionReader />);
+  const items = container.querySelectorAll<HTMLElement>("[data-worker-report-item]");
+  expect(items).toHaveLength(2);
+  expect(within(items[0]).getByText("接口联调")).toBeVisible();
+  expect(within(items[0]).queryByText("worker-1")).not.toBeInTheDocument();
+  // Role badge omitted because title matches workerRoleLabel.
+  expect(items[0].querySelector("[data-worker-role-label]")).toBeNull();
+  // Unauthorized / absent Worker quietly keeps worker-2 without "已删除".
+  expect(within(items[1]).getByText("worker-2")).toBeVisible();
+  expect(items[1].textContent).not.toContain("已删除");
+});

@@ -119,7 +119,6 @@ export function orchestrationLabel(
   }
   const lead = sessions.find((candidate) => candidate.id === orchestration.leadId);
   return tr("sessions.workerOf", {
-    name: orchestration.name,
     lead: lead ? displaySessionTitle(lead.title, tr) : tr("sessions.projectAgent"),
   });
 }

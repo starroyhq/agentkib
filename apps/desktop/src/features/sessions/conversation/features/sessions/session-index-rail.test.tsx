@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SessionDetail } from "@agentkib/session-ui";
+import { SessionDetail, WorkerDisplayNameProvider } from "@agentkib/session-ui";
 import type { ConversationEvent, ConversationSentAttachment } from "@agentkib/web-client";
 import { SessionIndexRail } from "../../../../../../../../packages/session-ui/src/session-index-rail";
 import type { SessionIndexEntry } from "../../../../../../../../packages/session-ui/src/session-index-source";
@@ -382,5 +382,123 @@ describe("loaded session index", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(container.querySelector("[data-session-index-preview]")).toBeNull();
     expect(tabs()).toHaveLength(1);
+  });
+
+  it("shows the resolved Worker conversation title (with disambiguator when colliding) in index rail hover previews", () => {
+    vi.useFakeTimers();
+    const singleReport = report[0]!;
+    const workerSessionId = singleReport.worker_reports!.parts[0]!.workerSessionId;
+    const eventsWithSingle = [
+      first,
+      response,
+      {
+        ...singleReport,
+        worker_reports: {
+          ...singleReport.worker_reports!,
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "sess-index-8f2a",
+              workerRoleLabel: undefined,
+            },
+          ],
+        },
+      },
+      event("report-reply", "agent-message", "Reviewed."),
+      last,
+    ];
+    const viewportRef = createRef<HTMLElement>();
+    const { container, rerender } = render(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "sess-index-8f2a",
+            title: "Auth token refactor",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          { id: workerSessionId, title: "Other worker" },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: eventsWithSingle, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    const rail = within(screen.getByRole("navigation", { name: label }));
+    const reportButton = rail.getByRole("button", { name: "Auth token refactor · Completed" });
+    fireEvent.mouseEnter(reportButton);
+    act(() => vi.advanceTimersByTime(80));
+    expect(container.querySelector("[data-session-index-preview]")?.textContent).toBe(
+      "Auth token refactor · CompletedReviewed.",
+    );
+
+    // Two untitled workers in the same team -> index hover includes disambiguator suffix.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "sess-index-8f2a",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          {
+            id: "sess-index-1c3d",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: eventsWithSingle, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      rail.getByRole("button", { name: "Untitled session · 8f2a · Completed" }),
+    ).toBeInTheDocument();
   });
 });

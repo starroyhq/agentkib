@@ -449,6 +449,16 @@ export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
+  WorkerDisplayNameProvider,
+  createWorkerDisplayNameResolver,
+  resolveWorkerDisplayName,
+  useWorkerDisplayNames,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+  type WorkerDisplaySession,
+} from "./worker-display-name";
+export {
   WorkerReportCard,
   WorkerReportGroup,
   WORKER_REPLY_COLLAPSE_CHARS,

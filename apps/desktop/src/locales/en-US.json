@@ -280,7 +280,7 @@
   "sessions.projectAgent": "Project Agent",
   "sessions.projectAgentPaused": "Project Agent · Paused",
   "sessions.projectAgentRecovering": "Project Agent · Resuming",
-  "sessions.workerOf": "Worker {{name}} · Delegated by {{lead}}",
+  "sessions.workerOf": "Worker · Delegated by {{lead}}",
   "sessions.showCollections": "Show sessions without a project folder",
   "sessions.hideCollections": "Hide sessions without a project folder",
   "sessions.collectionSession": "No project folder",

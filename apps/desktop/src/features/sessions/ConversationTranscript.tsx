@@ -1,10 +1,14 @@
-import { SessionTranscript } from "@agentkib/session-ui";
-import type { ConversationEvent } from "@/core/types";
+import { useMemo } from "react";
+import { displaySessionTitle } from "@agentkib/session-catalog";
+import { SessionTranscript, WorkerDisplayNameProvider } from "@agentkib/session-ui";
+import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 
 export interface ConversationTranscriptProps {
   events: ConversationEvent[];
   sessionKey: string;
+  selected?: ConversationSessionSummary;
+  sessions?: readonly ConversationSessionSummary[];
   incomplete?: boolean;
   hasEarlier?: boolean;
   historyDetailTurnId?: string;
@@ -15,6 +19,8 @@ export interface ConversationTranscriptProps {
 export function ConversationTranscript({
   events,
   sessionKey,
+  selected,
+  sessions,
   incomplete,
   hasEarlier,
   historyDetailTurnId,
@@ -22,7 +28,21 @@ export function ConversationTranscript({
   loadEarlier,
 }: ConversationTranscriptProps) {
   const { tr, locale } = useI18n();
-  return (
+  const displaySessions = useMemo(() => {
+    if (!sessions) return undefined;
+    const remoteHostId = selected?.remote?.host_id;
+    if (remoteHostId) {
+      return sessions
+        .filter((candidate) => candidate.remote?.host_id === remoteHostId)
+        .map((candidate) => ({
+          ...candidate,
+          id: candidate.remote!.original_id,
+          remote: undefined,
+        }));
+    }
+    return sessions.filter((candidate) => !candidate.remote);
+  }, [selected?.remote?.host_id, sessions]);
+  const transcript = (
     <SessionTranscript
       key={sessionKey}
       events={events}
@@ -44,5 +64,16 @@ export function ConversationTranscript({
         timestamp: tr("sessions.recordTime"),
       }}
     />
+  );
+  if (!displaySessions) return transcript;
+  return (
+    <WorkerDisplayNameProvider
+      sessions={displaySessions}
+      leadId={selected?.remote?.original_id ?? selected?.id}
+      untitled={tr("conversations.untitled")}
+      displayTitle={displaySessionTitle}
+    >
+      {transcript}
+    </WorkerDisplayNameProvider>
   );
 }

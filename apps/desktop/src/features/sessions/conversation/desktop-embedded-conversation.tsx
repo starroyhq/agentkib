@@ -18,6 +18,7 @@ import {
   SessionDetail,
   SessionActivitiesProvider,
   SessionPlatformProvider,
+  WorkerDisplayNameProvider,
 } from "@agentkib/session-ui";
 import {
   createContext,
@@ -414,24 +415,32 @@ function EmbeddedReader() {
   if (id && readable && selected === id)
     return <SessionReader onOpenSession={props.onSessionChange} />;
   if (id && preview) {
-    const summary = props.readInitialCatalog?.(id)?.sessions.find((record) => record.id === id);
+    const initialSessions = props.readInitialCatalog?.(id)?.sessions;
+    const summary = initialSessions?.find((record) => record.id === id);
     return (
-      <SessionDetail
-        layout="desktop"
-        sessionId={id}
-        locale={session.locale}
-        labels={t}
-        jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
-        viewportRef={session.scroll}
-        history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
-        composer={
-          <ReturningConversationComposer
-            id={id}
-            agent={summary?.agent}
-            showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
-          />
-        }
-      />
+      <WorkerDisplayNameProvider
+        sessions={initialSessions ?? session.sessions}
+        leadId={id}
+        untitled={t.untitled}
+        displayTitle={session.displaySessionTitle}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId={id}
+          locale={session.locale}
+          labels={t}
+          jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
+          viewportRef={session.scroll}
+          history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
+          composer={
+            <ReturningConversationComposer
+              id={id}
+              agent={summary?.agent}
+              showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
+            />
+          }
+        />
+      </WorkerDisplayNameProvider>
     );
   }
   return <EmbeddedSessionLoading label={t.loading} />;

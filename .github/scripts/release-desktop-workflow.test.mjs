@@ -211,6 +211,18 @@ test("Windows releases sign both NSIS architectures before staging update metada
   );
   const build = named(desktop, "Build Electron bundles");
   assert.match(build.run, /args\+=\(--config electron-builder\.certum\.json\)/);
+  assert.equal(
+    expression(desktop["runs-on"]),
+    `matrix.artifact == 'windows-arm64-preview' && ${shouldPublish} && 'windows-2025' || matrix.os`,
+  );
+  const nativeSmoke = jobs["windows-arm64-signed-smoke"];
+  assert.equal(nativeSmoke["runs-on"], "windows-11-arm");
+  assert.deepEqual(nativeSmoke.needs, ["preflight", "desktop"]);
+  assert.equal(expression(nativeSmoke.if), shouldPublish);
+  assert.equal(
+    named(nativeSmoke, "Download signed ARM64 installer").with.name,
+    "agentkib-desktop-windows-arm64-preview",
+  );
   const assets = named(jobs["publish-release"], "Validate release assets and checksums").run;
   for (const arch of ["x64", "arm64"]) {
     assert.ok(assets.includes(`_windows-${arch}.exe.blockmap\n`));
@@ -232,6 +244,7 @@ test("publishing requires successful tests, verified platform packages and an un
     "preflight",
     "release-helpers",
     "selected-tests",
+    "windows-arm64-signed-smoke",
   ]);
   assert.equal(
     expression(publish.if),

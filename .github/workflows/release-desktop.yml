@@ -248,8 +248,13 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ${{ matrix.os }}
+    # SimplySign's login automation needs the x64 Windows runner. The signed
+    # ARM64 installer is exercised separately on a native ARM64 runner.
+    runs-on: ${{ matrix.artifact == 'windows-arm64-preview' && needs.preflight.outputs.should_publish == 'true' && 'windows-2025' || matrix.os }}
     environment: ${{ matrix.name == 'Windows' && needs.preflight.outputs.should_publish == 'true' && 'certum-signing' || '' }}
+    concurrency:
+      group: ${{ matrix.name == 'Windows' && needs.preflight.outputs.should_publish == 'true' && 'certum-signing-session' || format('desktop-{0}-{1}', github.run_id, matrix.artifact) }}
+      queue: max
     # Allow branch builds to save dependency caches for subsequent runs.
     cache-mode: write
     strategy:
@@ -347,7 +352,15 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows && "$RUNNER_ARCH" == X64 && "${{ matrix.updater_channel }}" == arm64 ]]; then
+            pnpm install --frozen-lockfile --force
+            echo "AGENTKIB_PACKAGE_ARCH=arm64" >> "$GITHUB_ENV"
+            echo "AGENTKIB_QUOTA_TARGET=aarch64-pc-windows-msvc" >> "$GITHUB_ENV"
+          else
+            pnpm install --frozen-lockfile
+          fi
 
       - name: Clean previous Electron bundle outputs
         shell: bash
@@ -516,7 +529,7 @@ jobs:
         run: ./.release-helpers/.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron
 
       - name: Smoke test Windows ARM64 preview installer
-        if: runner.os == 'Windows' && matrix.arch == 'arm64-preview'
+        if: runner.os == 'Windows' && matrix.arch == 'arm64-preview' && env.SHOULD_PUBLISH != 'true'
         shell: pwsh
         run: ./.release-helpers/.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron -SkipQuota
 
@@ -817,6 +830,28 @@ jobs:
           path: ${{ env.DESKTOP_RELEASE_DIR }}/*
           if-no-files-found: error
 
+  windows-arm64-signed-smoke:
+    name: Test signed Windows installer on native ARM64
+    needs: [preflight, desktop]
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: windows-11-arm
+    steps:
+      - name: Check out release helpers
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Download signed ARM64 installer
+        uses: actions/download-artifact@v8
+        with:
+          name: agentkib-desktop-windows-arm64-preview
+          path: signed-candidate
+          digest-mismatch: error
+      - name: Smoke test the signed installer on ARM64
+        shell: pwsh
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot signed-candidate -SkipQuota
+
   publish-release:
     name: Publish GitHub Release
     needs:
@@ -825,13 +860,14 @@ jobs:
       - release-helpers
       - desktop
       - fedora-x64
+      - windows-arm64-signed-smoke
     # A valid warm build skips the collector matrix. Check the direct
     # prerequisites explicitly so that this skip does not block publication.
     if: >-
       ${{ !cancelled() && needs.preflight.outputs.should_publish == 'true' &&
         needs.preflight.result == 'success' && needs.selected-tests.result == 'success' &&
         needs.release-helpers.result == 'success' && needs.desktop.result == 'success' &&
-        needs.fedora-x64.result == 'success' }}
+        needs.fedora-x64.result == 'success' && needs.windows-arm64-signed-smoke.result == 'success' }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write

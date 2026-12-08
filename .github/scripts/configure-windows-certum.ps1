@@ -8,16 +8,6 @@ if ([string]::IsNullOrWhiteSpace($env:CERTUM_PUBLISHER_NAME)) {
   throw 'CERTUM_PUBLISHER_NAME is required.'
 }
 
-# SimplySign Desktop provides a 64-bit x86 signing provider. Run SignTool
-# under Windows x64 emulation when packaging on the native ARM64 runner.
-if ($env:RUNNER_ARCH -eq 'ARM64') {
-  $sdkBins = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-  $signTool = Get-ChildItem -Path "$sdkBins\*\x64\signtool.exe" -File |
-    Sort-Object FullName -Descending | Select-Object -First 1
-  if (-not $signTool) { throw 'Windows SDK x64 SignTool was not found.' }
-  "SIGNTOOL_PATH=$($signTool.FullName)" >> $env:GITHUB_ENV
-}
-
 @{
   extends = './electron-builder.yml'
   win = @{

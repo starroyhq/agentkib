@@ -10,7 +10,6 @@ import {
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -43,6 +42,7 @@ import {
 import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
+import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import {
@@ -173,7 +173,8 @@ export function SessionReader({
   Composer,
   ContextUsage,
 }: SessionReaderProps) {
-  const { kind, preview, desktop, notifications } = useSessionPlatform();
+  const platform = useSessionPlatform();
+  const { kind, preview, desktop, notifications } = platform;
   const {
     historyReferences = [],
     t,
@@ -199,11 +200,6 @@ export function SessionReader({
     liveContentVersion,
     client,
   } = session;
-  const [fileReference, setFileReference] = useState<{
-    scope: string;
-    path: string;
-    serial: number;
-  }>();
   const filesOpen = panels?.filesOpen ?? false;
   const setFilesOpen = panels?.setFilesOpen;
   const fileScope = JSON.stringify([
@@ -220,13 +216,16 @@ export function SessionReader({
     online &&
     current?.id === selected &&
     !!current.workspace_id;
-  const openFile = useCallback(
-    (path: string) => {
-      setFileReference((entry) => ({ scope: fileScope, path, serial: (entry?.serial ?? 0) + 1 }));
-      setFilesOpen?.(true);
-    },
-    [fileScope, setFilesOpen],
-  );
+  const { openFile, openWeb, fileReference, linkRequest, canPreviewWeb } = useTranscriptPanelLinks({
+    platform,
+    access,
+    locale,
+    scope: fileScope,
+    online,
+    canOpenFile,
+    filesOpen,
+    setFilesOpen,
+  });
   const inlineArtifactScope = imageLoader?.inlineArtifactScope;
   const fileLinks = useMemo(() => {
     if (!canOpenFile) return;
@@ -273,10 +272,6 @@ export function SessionReader({
     inlineArtifactScope,
     client,
   ]);
-  useEffect(() => {
-    if (!canOpenFile || !filesOpen || fileReference?.scope !== fileScope)
-      setFileReference(undefined);
-  }, [canOpenFile, filesOpen, fileScope, fileReference?.scope]);
   const selectedLive = live?.sessionId === selected ? live : undefined;
   const selectedSettings =
     selectedLive?.settings?.sessionId === selected ? selectedLive.settings : undefined;
@@ -501,13 +496,17 @@ export function SessionReader({
   return (
     <ArtifactWorkspace
       onOpenFile={fileLinks}
+      onOpenWeb={openWeb}
+      canPreviewWeb={canPreviewWeb}
+      webPreviewOpen={Boolean(linkRequest)}
       browser={
         <SessionArtifactBrowser
           session={session}
           key={selected}
           open={filesOpen}
           onOpenChange={setFilesOpen}
-          reference={filesOpen && fileReference?.scope === fileScope ? fileReference : undefined}
+          reference={fileReference}
+          linkRequest={linkRequest}
           showTrigger={false}
         />
       }

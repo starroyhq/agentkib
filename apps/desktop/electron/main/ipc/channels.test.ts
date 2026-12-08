@@ -15,6 +15,8 @@ const main = [
   "main/index.ts",
   "main/app-updates.ts",
   "main/quit-work-preview.ts",
+  "main/web-link-preview.ts",
+  "main/desktop-live-preview.ts",
   "main/startup-benchmark.ts",
   "main/ipc/runtime.ts",
   "main/ipc/conversation.ts",

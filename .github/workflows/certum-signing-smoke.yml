@@ -7,6 +7,9 @@ on:
         description: Build signed x64 and ARM64 installers from the latest GitHub release
         type: boolean
         default: false
+      differential_from:
+        description: Published unsigned baseline for the differential upgrade test (e.g. 0.37.10)
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +27,8 @@ jobs:
       group: certum-signing-session
       queue: max
     timeout-minutes: 45
+    outputs:
+      candidate_version: ${{ steps.candidate.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,9 +51,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          DIFFERENTIAL_FROM: ${{ inputs.differential_from }}
         run: |
           set -euo pipefail
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          release=latest
+          if [[ -n "$DIFFERENTIAL_FROM" ]]; then
+            [[ "$DIFFERENTIAL_FROM" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            release="tags/v$DIFFERENTIAL_FROM"
+          fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
@@ -132,6 +143,26 @@ jobs:
         shell: pwsh
         run: pnpm quota:prepare
 
+      - name: Set the artifact-only candidate version
+        if: inputs.build_candidate
+        id: candidate
+        working-directory: published-source/apps/desktop
+        shell: bash
+        env:
+          DIFFERENTIAL_FROM: ${{ inputs.differential_from }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          if (process.env.DIFFERENTIAL_FROM) {
+            const [major, minor, patch] = pkg.version.split(".").map(Number);
+            pkg.version = [major, minor, patch + 1].join(".");
+            writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\n`);
+          NODE
+
       - name: Build the Electron application
         if: inputs.build_candidate
         working-directory: published-source/apps/desktop
@@ -202,10 +233,10 @@ jobs:
         env:
           CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
           CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          CANDIDATE_VERSION: ${{ steps.candidate.outputs.version }}
           WINDOWS_ARCH: ${{ matrix.arch }}
         run: |
-          $version = $env:RELEASE_TAG.Substring(1)
+          $version = $env:CANDIDATE_VERSION
           $artifactDirectory = 'published-source/apps/desktop/release-electron'
           ./.signing-helpers/.github/scripts/verify-windows-certum.ps1 `
             -ArtifactDirectory $artifactDirectory -Version $version -Architecture $env:WINDOWS_ARCH
@@ -215,7 +246,7 @@ jobs:
           "$checksum  $installer" | Set-Content -Encoding ascii "$installer.sha256"
 
       - name: Smoke-test the signed installer
-        if: inputs.build_candidate && matrix.arch == 'x64'
+        if: inputs.build_candidate && matrix.arch == 'x64' && inputs.differential_from == ''
         working-directory: published-source
         shell: pwsh
         run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron
@@ -224,7 +255,7 @@ jobs:
         if: inputs.build_candidate
         uses: actions/upload-artifact@v7
         with:
-          name: agentkib-${{ steps.release.outputs.tag }}-certum-win-${{ matrix.arch }}
+          name: agentkib-v${{ steps.candidate.outputs.version }}-certum-win-${{ matrix.arch }}
           path: |
             published-source/apps/desktop/release-electron/*.exe
             published-source/apps/desktop/release-electron/*.exe.sha256
@@ -234,7 +265,7 @@ jobs:
           retention-days: 7
 
   native-arm64-smoke:
-    if: inputs.build_candidate
+    if: inputs.build_candidate && inputs.differential_from == ''
     needs: sign-test-exe
     runs-on: windows-11-arm
     timeout-minutes: 15
@@ -257,3 +288,59 @@ jobs:
       - name: Smoke-test the signed installer on native ARM64
         shell: pwsh
         run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot signed-candidate -SkipQuota
+
+  native-differential-upgrade:
+    if: inputs.build_candidate && inputs.differential_from != ''
+    needs: sign-test-exe
+    name: Differential upgrade on Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          architecture: ${{ matrix.arch }}
+
+      - name: Install desktop automation client
+        shell: pwsh
+        run: |
+          $version = node -p 'require("./package.json").devDependencies["playwright-core"]'
+          npm install --prefix "$env:RUNNER_TEMP/upgrade-tools" --ignore-scripts --no-audit --no-fund "playwright-core@$version"
+
+      - name: Download the verified signed candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: agentkib-v${{ needs.sign-test-exe.outputs.candidate_version }}-certum-win-${{ matrix.arch }}
+          path: signed-candidate
+          digest-mismatch: error
+
+      - name: Upgrade the published unsigned package through the in-app updater
+        timeout-minutes: 18
+        env:
+          UPGRADE_ROOT: ${{ runner.temp }}/desktop-upgrade
+          UPGRADE_PLAYWRIGHT_MODULE: ${{ runner.temp }}/upgrade-tools/node_modules/playwright-core
+          UPGRADE_PREVIOUS_VERSION: ${{ inputs.differential_from }}
+          UPGRADE_EXPECTED_LATEST: ${{ needs.sign-test-exe.outputs.candidate_version }}
+          UPGRADE_CANDIDATE_DIRECTORY: signed-candidate
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/run-desktop-upgrade-acceptance.mjs
+
+      - name: Upload upgrade evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: certum-differential-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/desktop-upgrade/results/
+          if-no-files-found: warn
+          retention-days: 7

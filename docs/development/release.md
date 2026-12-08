@@ -393,6 +393,15 @@ same signing, verification, and native Windows smoke tests against the latest
 published source. The signed EXEs are workflow artifacts. Regular artifact-only
 builds do not use the Certum credentials.
 
+To test a published unsigned Windows version, run **Certum Signing Smoke**
+with **build_candidate** and set **differential_from** to that version without
+the `v` prefix. The next patch number is assigned only in the build checkout.
+Native x64 and ARM64 runners install the published baseline and update through
+a loopback GitHub feed. The feed serves the verified baseline blockmap under
+the original tag and the signed candidate under the test version. The evidence
+records installer HTTP ranges, downloaded bytes, Authenticode status, and the
+relaunched application. A full installer request fails this check.
+
 ## macOS signing and notarization
 
 Published tags also require these GitHub Actions Secrets:

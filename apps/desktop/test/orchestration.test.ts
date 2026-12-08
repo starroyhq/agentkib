@@ -324,6 +324,61 @@ it("keeps a dispatch status beyond the Lead log and advances it when its Worker 
   expect(dispatch()).toMatchObject({ status: "sent" });
 });
 
+it("keeps the most recent 2,000 dispatches for each Lead", async () => {
+  const { lanes } = host();
+  const dataDir = directory();
+  const orchestration = service(lanes, dataDir);
+  await assignWorker(orchestration);
+  const send = async (text: string) =>
+    parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text }));
+  const oldest = await send("Oldest recorded dispatch");
+
+  const db = openManagedLedger(dataDir)!;
+  try {
+    const seed = db.prepare(
+      `INSERT INTO worker_dispatches(request_id, lead_id, worker_id, workspace_id, device_id,
+        operation, source, label, body_start, body_fingerprint, status)
+       VALUES (?, ?, ?, 'w1', ?, 'send', 'worker-send', 'worker-1', 0, 'fixture', 'sent')`,
+    );
+    beginManagedLedgerWrite(db);
+    for (let index = 0; index < 1_998; index++) seed.run(`dispatch-${index}`, LEAD, WORKER, DEVICE);
+    seed.run("other-lead-dispatch", "other-lead", WORKER, DEVICE);
+    db.exec("COMMIT");
+
+    const atLimit = await send("Dispatch number 2,000");
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+
+    db.exec(`
+      CREATE TRIGGER refuse_dispatch_prune BEFORE DELETE ON worker_dispatches
+      BEGIN SELECT RAISE(ABORT, 'fixture prune failure'); END
+    `);
+    const unrecorded = await send("Dispatch while pruning is unavailable");
+    expect(unrecorded).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, unrecorded.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+    db.exec("DROP TRIGGER refuse_dispatch_prune");
+
+    const latest = await send("Dispatch number 2,001");
+    expect(latest).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, "dispatch-0")).toBeDefined();
+    expect(dispatchRow(dataDir, atLimit.requestId)).toBeDefined();
+    expect(dispatchRow(dataDir, latest.requestId)).toMatchObject({ status: "sent" });
+    expect(
+      db
+        .prepare(
+          "SELECT lead_id, count(*) AS count FROM worker_dispatches GROUP BY lead_id ORDER BY lead_id",
+        )
+        .all(),
+    ).toEqual([
+      { lead_id: LEAD, count: 2_000 },
+      { lead_id: "other-lead", count: 1 },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 function dispatchReceiptObserved(dataDir: string, requestId: string) {
   const observed = Promise.withResolvers<void>();
   const stop = observeManagedCommandResolutions(dataDir, (id) => {

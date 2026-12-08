@@ -331,8 +331,8 @@ export class WebReadRequests {
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
       taskStarted: (sessionId, requestId, turnId, continuation) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId, continuation),
-      turnEnded: (...args) =>
-        this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
+      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args, true)),
+      limitEnded: (id) => this.#observeLane((observer) => observer.limitEnded?.(id)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),

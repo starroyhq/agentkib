@@ -234,7 +234,6 @@ import {
 } from "./catalog-read-trace";
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
-import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import {
   MessageLeadReports,
   leadReportReceiptReader,
@@ -2683,11 +2682,12 @@ export class TypeScriptBackend {
           return this.#withWebRead((owner) =>
             (owner.codexSessionProvider() as CodexSessionProvider).workerLive(sessionId, false),
           );
-        if (agent === "devin") {
-          if (indexed?.availability !== "readable")
-            return { status: "unavailable", reason: "session-unavailable" };
-          return observeDevinWorkerUsage(dataDir, sessionId, startedAt);
-        }
+        if (agent === "devin")
+          return indexed?.availability !== "readable"
+            ? { status: "unavailable", reason: "session-unavailable" }
+            : this.#withWebRead((owner) =>
+                owner.devinSessionProvider().observeWorkerUsage(sessionId, startedAt),
+              );
         if (agent === "antigravity")
           return this.#withWebRead((owner) =>
             (owner.antigravitySessionProvider() as AntigravitySessionProvider).workerLive(

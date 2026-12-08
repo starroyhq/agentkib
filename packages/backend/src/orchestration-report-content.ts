@@ -37,6 +37,8 @@ export type LaneReport = {
   reply: string | null;
   reviewReply?: WorkerReviewReply;
   reviewLimit?: true;
+  quotaEnd?: true;
+  quotaKey?: string;
   meta?: WorkerReportPart;
   residentTerminal?: true;
 };

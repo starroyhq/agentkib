@@ -30,6 +30,7 @@ import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity
 import { devinAcpProcess } from "../../../packages/backend/src/agents/devin/devin-acp-processes";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
+import { DEVIN_USAGE_TIMEOUT_MS } from "../../../packages/backend/src/agents/devin/devin-usage";
 import { DevinWorkspaceTrust } from "../../../packages/backend/src/agents/devin/devin-workspace-trust";
 import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -58,6 +59,7 @@ import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
+  type LaneHost,
   type WorkerRestartRequest,
 } from "../../../packages/backend/src/orchestration-service";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -106,10 +108,12 @@ function fixture(
   {
     sessionGone,
     catalogChanged,
+    observeEvent,
     serialLeadReports,
   }: {
     sessionGone?: (sessionId: string) => Promise<void>;
     catalogChanged?: () => void;
+    observeEvent?: (event: Event) => void;
     serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
   } = {},
 ) {
@@ -283,14 +287,22 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   );
   writeFileSync(
     path.join(bin, "repl.mjs"),
-    `import { existsSync, readFileSync } from "node:fs";
+    `import { existsSync, readFileSync, watchFile, unwatchFile } from "node:fs";
 import { createInterface } from "node:readline";
 const panel = ${JSON.stringify(path.join(bin, "usage-panel"))};
+const hold = ${JSON.stringify(path.join(bin, "hold-usage"))};
+const answer = () =>
+  process.stdout.write(existsSync(panel) ? readFileSync(panel, "utf8") : " No quota data available.\\n");
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 process.stdout.write("\\u001b]7501;state=idle:app=devin\\u001b\\\\");
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (command) => {
-  if (command === "/usage")
-    process.stdout.write(existsSync(panel) ? readFileSync(panel, "utf8") : " No quota data available.\\n");
+  if (command !== "/usage") return;
+  if (!existsSync(hold)) return answer();
+  watchFile(hold, { interval: 25 }, (stat) => {
+    if (stat.nlink) return;
+    unwatchFile(hold);
+    answer();
+  });
 });
 process.on("SIGHUP", () => process.exit(0));
 `,
@@ -383,7 +395,11 @@ process.on("SIGHUP", () => process.exit(0));
       root,
       () => 0n,
       environment,
-      (sessionId, type, payload) => events.push({ sessionId, type, payload }),
+      (sessionId, type, payload) => {
+        const event = { sessionId, type, payload };
+        events.push(event);
+        observeEvent?.(event);
+      },
       undefined,
       undefined,
       catalogChanged,
@@ -421,6 +437,8 @@ process.on("SIGHUP", () => process.exit(0));
       chmodSync(executable, 0o711);
     },
     requireApproval: () => writeFileSync(path.join(bin, "turn-approval"), "1"),
+    holdUsage: () => writeFileSync(path.join(bin, "hold-usage"), ""),
+    releaseUsage: () => rmSync(path.join(bin, "hold-usage"), { force: true }),
     usage,
     models,
     log,
@@ -2008,13 +2026,26 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         let paused = pauseDelegation;
         const f = fixture(() => paused);
         const taskStarted = vi.fn();
-        f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
+        const turnEnded = vi.fn();
+        const limitEnded = vi.fn();
+        f.web.observeLanes({ taskStarted, turnEnded, limitEnded, waiting: vi.fn() });
         const resetsAt = minuteAfter(60 * 60_000);
         f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
         f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
         expect(await f.send("Hello")).toMatchObject({ accepted: true });
         const { completedTurnId } = await f.ended();
         expect(completedTurnId).toEqual(expect.any(String));
+        expect(limitEnded).not.toHaveBeenCalled();
+        expect(turnEnded).toHaveBeenCalledExactlyOnceWith(
+          f.id,
+          completedTurnId,
+          "usage-limit",
+          expect.any(Number),
+          undefined,
+          null,
+          expect.any(Number),
+          true,
+        );
         // Read the first completed state for this turn even if /usage has already updated the live view.
         const firstCompleted = f.events.find(
           ({ sessionId, type, payload }) =>
@@ -2060,6 +2091,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           [f.id, expect.any(String), continuation.completedTurnId, undefined, true],
         ]);
         expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
+        expect(limitEnded).toHaveBeenCalledExactlyOnceWith(f.id);
       },
     );
 
@@ -2472,7 +2504,11 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
 });
 
 describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
-  function project(f: ReturnType<typeof fixture>, providerEligibility = false) {
+  function project(
+    f: ReturnType<typeof fixture>,
+    providerEligibility = false,
+    observe?: LaneHost["observe"],
+  ) {
     const lead = "fixture-lead";
     const reports: string[] = [];
     const session = (id: string) =>
@@ -2488,6 +2524,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       {
         control: (value) => f.web.managedControl(value),
         live: () => f.live(),
+        observe,
         events: async (_sessionId, limit) => f.history.slice(-limit),
         endedTurns: (id) => f.web.devinEndedTurns(id),
         session,
@@ -2825,6 +2862,63 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     expect(reports[0]).toContain("I started the checks.");
     expect(reports[0]).not.toContain("(no reply was recorded)");
   }, 15_000);
+
+  it.each([true, false])(
+    "waits for the quota probe before reporting a quota-ending turn (reset found: %s)",
+    async (knownReset) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const startedAt = Date.now();
+      const resetsAt = knownReset ? minuteAfter(60 * 60_000) : null;
+      const quotaRead = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        observeEvent: ({ type, payload }) => {
+          const limit = payload.usageLimit as { resetsAt?: number } | undefined;
+          if (knownReset && type === "state" && limit?.resetsAt === resetsAt) quotaRead.resolve();
+        },
+      });
+      vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace").mockImplementation((event) => {
+        if (!knownReset && event.kind === "devin-usage-probe" && event.stage === "no-quota-data")
+          quotaRead.resolve();
+      });
+      const { orchestration, reports, assign, call } = project(f, false, async (id) =>
+        f.web.devinSessionProvider().observeWorkerUsage(id, startedAt),
+      );
+      const ended = Promise.withResolvers<void>();
+      f.web.observeLanes({
+        turnEnded: (...args) =>
+          void orchestration.laneTurnEnded(...args).then(ended.resolve, ended.reject),
+      });
+      await assign();
+      if (resetsAt !== null) f.usage(usageLine("Weekly", 100, resetsAt));
+      f.holdUsage();
+      f.turn({ stderr: `Error: ${WEEKLY_QUOTA}\n`, code: 1 });
+      await expect(
+        call("worker_send", { worker: "worker-1", text: "Check usage" }),
+      ).resolves.toMatchObject({ accepted: true });
+      await ended.promise;
+
+      const live = await f.live();
+      expect(live.usageLimit).toMatchObject({ manual: "reset-unknown" });
+      expect(live).not.toHaveProperty("usageLimitPending");
+      expect(readManagedUsageLimit(f.root, f.id)?.limit).toMatchObject({ manual: "reset-unknown" });
+      if (knownReset) {
+        // Advancing the wall clock does not finish the native read or its timeout.
+        vi.setSystemTime(startedAt + DEVIN_USAGE_TIMEOUT_MS + 1000);
+      }
+      await orchestration.catchUp();
+      expect(reports).toEqual([]);
+
+      f.releaseUsage();
+      await quotaRead.promise;
+      await orchestration.catchUp();
+      await orchestration.catchUp();
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toContain(
+        `Resets at ${resetsAt === null ? "unknown" : new Date(resetsAt).toISOString()}.`,
+      );
+    },
+    15_000,
+  );
 
   it("recovers only stored post-assignment terminal results, once after restart", async () => {
     const f = fixture();

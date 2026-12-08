@@ -6,6 +6,7 @@ export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
 import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
+import { queuedLeadReportAuthority } from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -75,6 +76,7 @@ import {
   appendReportPart,
   canAppendReportPart,
   leadStatusReportTexts,
+  leadReportPauseAllows,
   openReportBatch,
   orderUsageBacklog,
   selectLeadReportForDispatch,
@@ -84,6 +86,7 @@ import {
   reportFailure,
   sealReportBatch,
   traceReportDelivery,
+  type QueuedReportRouting,
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
@@ -1750,7 +1753,9 @@ export class OrchestrationService {
     );
   }
 
-  #assignedReport(lead: Lead, { sourceLaneIds }: ReportDelivery): boolean {
+  #assignedReport(lead: Lead, { quitLaneId, sourceLaneIds }: QueuedReportRouting): boolean {
+    if (quitLaneId)
+      return lead.lanes.some((lane) => lane.id === quitLaneId && this.#inAssignedWorkspace(lane));
     return (
       sourceLaneIds?.every((id) =>
         lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
@@ -1783,6 +1788,14 @@ export class OrchestrationService {
       reportAllowedWithoutProviderControl(lead, report, "antigravity")
     );
   }
+
+  serialLeadReports = queuedLeadReportAuthority({
+    registry: (id) => (!this.#closed && this.#enabledLead(id) ? this.registry : undefined),
+    enabled: (lead, report) =>
+      this.#enabledReport(lead, report) && this.#assignedReport(lead, report),
+    ready: (id) => this.#readyUsageHolds.has(id),
+    wake: (id) => this.#kickReports(id),
+  });
 
   #kickReports(
     leadId: string,
@@ -1821,13 +1834,10 @@ export class OrchestrationService {
           continue;
         }
         this.#reportWake.schedule(leadId, open?.notBefore);
-        const canUseHeldReport = (current: Lead) =>
-          !current.paused ||
-          (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),
-          regular: canUseHeldReport(lead),
+          regular: leadReportPauseAllows(lead, {}, this.#readyUsageHolds.has(leadId)),
           enabled: (entry) => this.#enabledReport(lead, entry),
           upgrading: (lane) =>
             this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
@@ -1836,13 +1846,8 @@ export class OrchestrationService {
         const started = performance.now();
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          briefing ||
-          (report.quitLaneId
-            ? current.reason !== "user-paused" &&
-              current.lanes.some(
-                (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
-              )
-            : canUseHeldReport(current) && this.#assignedReport(current, report));
+          leadReportPauseAllows(current, report, this.#readyUsageHolds.has(leadId)) &&
+          (briefing || this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             if (this.registry.pruneDepartedReportSources(lead, report)) {

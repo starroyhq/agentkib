@@ -161,6 +161,33 @@ export function anchorWorkerReportMessage(
   );
 }
 
+/** Authorization follows the hosted queue item even when an edit replaces the request or text. */
+export function hasWorkerReportRequest(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  editedQueueItemId?: string,
+) {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'").get())
+    return false;
+  const request = database
+    .prepare(
+      "SELECT 1 FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? LIMIT 1",
+    )
+    .get(sessionId, requestId);
+  if (request || !editedQueueItemId) return !!request;
+  return !!database
+    .prepare(
+      `SELECT 1 FROM worker_report_messages AS proof
+       JOIN managed_commands AS command ON command.request_id=proof.proof_id
+         AND command.session_id=proof.session_id
+       WHERE proof.session_id=? AND proof.proof_type='request'
+         AND json_extract(command.result,'$.queuedSubmission.id')=?
+       LIMIT 1`,
+    )
+    .get(sessionId, editedQueueItemId);
+}
+
 export function readWorkerReportMessageIds(
   dataDir: string,
   sessionId: string,

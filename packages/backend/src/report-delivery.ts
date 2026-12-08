@@ -95,6 +95,13 @@ export type ReportPart = {
   meta?: WorkerReportPart;
 };
 
+export type QueuedReportRouting = Pick<
+  ReportDelivery,
+  "kind" | "quitLaneId" | "sourceLaneIds" | "occurredAt" | "batchDeadline"
+>;
+
+export type LeadReportCanSend = (() => boolean) & { queueRouting?: QueuedReportRouting };
+
 export type LeadReportOptions = {
   independent?: true;
   requestId?: string;
@@ -521,6 +528,16 @@ export function nextLeadReport(
   );
 }
 
+export function leadReportPauseAllows(
+  lead: Lead,
+  report: QueuedReportRouting,
+  usageReady: boolean,
+): boolean {
+  if (report.kind === "lead-briefing") return true;
+  if (lead.reason === "user-paused") return false;
+  return !!report.quitLaneId || !lead.paused || (lead.reason === "usage-limit" && usageReady);
+}
+
 export function selectLeadReportForDispatch(
   lead: Lead,
   options: {
@@ -532,7 +549,7 @@ export function selectLeadReportForDispatch(
   },
 ) {
   const due = (entry: ReportDelivery) =>
-    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    leadReportPauseAllows(lead, entry, options.regular) &&
     options.enabled(entry) &&
     // Let a Worker report its upgrade exit before any later ordinary completion.
     (entry.quitLaneId ||

@@ -166,7 +166,7 @@ export class CodexHostQueue {
           };
     const { resourceRefs: _resourceRefs, turnId: _turnId, ...request } = input;
     assertEnqueue();
-    return this.serial.control(request, delegated, assertEnqueue);
+    return this.serial.control(request, delegated, undefined, assertEnqueue);
   }
 
   generation(id: string) {

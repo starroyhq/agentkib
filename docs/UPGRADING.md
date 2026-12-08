@@ -66,7 +66,7 @@ Let active turns and pending Worker reports finish, then quit AgentKib and back 
 #### Known limitations
 
 - **Existing Codex Project Agents.** If a Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating. Delivery resumes and any waiting reports are delivered once.
-- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.38.0. To stop receiving reports, pause or cancel the Project Agent.
+- **Handing back an idle Codex Project Agent.** In 0.37.10, AgentKib rejects handback after retiring the idle process. From 0.38.0, you can hand back the conversation after retirement finishes. Pending reports stay queued and delivery resumes when you take over that conversation again.
 
 <a id="updating-to-0379"></a>
 

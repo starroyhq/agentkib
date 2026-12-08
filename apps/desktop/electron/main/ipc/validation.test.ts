@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  initialMainWindowHash,
   optionalBoolean,
   requireAccentThemePreference,
   requireAgentKind,
@@ -119,5 +120,30 @@ describe("main window requests from the menu bar popover", () => {
     ["sessions"],
   ])("refuses %j", (request) => {
     expect(() => requireMainWindowRequest(request)).toThrow();
+  });
+
+  it("preserves session_id and turn_id when building the initial hash for a recreated main window", () => {
+    expect(
+      initialMainWindowHash({
+        page: "sessions",
+        session_id: "s1",
+        turn_id: "turn-9",
+        configure_popover: false,
+      }),
+    ).toBe("/sessions?sessionId=s1&turnId=turn-9");
+    expect(
+      initialMainWindowHash({
+        page: "sessions",
+        session_id: "s1",
+        configure_popover: false,
+      }),
+    ).toBe("/sessions?sessionId=s1");
+    expect(
+      initialMainWindowHash({
+        page: "home",
+        configure_popover: false,
+      }),
+    ).toBeUndefined();
+    expect(initialMainWindowHash(undefined)).toBeUndefined();
   });
 });

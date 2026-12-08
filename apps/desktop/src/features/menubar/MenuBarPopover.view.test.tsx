@@ -1013,8 +1013,19 @@ describe("menu bar popover P13 user todos", () => {
     await renderPopoverWithTodos([todoEntry()], { access: todoAccess(false) });
 
     fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
-    expect(screen.getByRole("button", { name: /Merge changes/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: todoCopy.submit })).toBeDisabled();
+    const optionButton = screen.getByRole("button", { name: /Merge changes/ });
+    const submitButton = screen.getByRole("button", { name: todoCopy.submit });
+    expect(optionButton).toBeDisabled();
+    expect(submitButton).toBeDisabled();
+    // U273 / D26 §2.1: never dim entire disabled rows or buttons with opacity; use solid disabled colors.
+    expect(optionButton.className).not.toMatch(/\bdisabled:opacity-50\b/);
+    expect(optionButton.className).toMatch(/\bdisabled:opacity-100\b/);
+    expect(submitButton.className).not.toMatch(/\bhover:opacity-90\b/);
+    expect(submitButton.className).not.toMatch(/\bdisabled:opacity-50\b/);
+    expect(submitButton.className).toMatch(/\bdisabled:opacity-100\b/);
+    expect(submitButton.className).toContain("enabled:hover:bg-[var(--mb-primary-hover)]");
+    expect(submitButton.className).toContain("disabled:bg-[var(--mb-disabled-bg)]");
+    expect(submitButton.className).toContain("disabled:text-[var(--mb-disabled-fg)]");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
 
     cleanup();

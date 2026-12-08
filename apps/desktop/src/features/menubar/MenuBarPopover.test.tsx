@@ -801,6 +801,10 @@ describe("popover material hook", () => {
       expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
       expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
+    expect(contrastLight).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
+    expect(contrastDark).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
+    expect(contrastLight).toMatch(/--mb-disabled-fg:\s*#334155;/);
+    expect(contrastDark).toMatch(/--mb-disabled-fg:\s*#cbd5e1;/);
 
     // MB-2 / MB-3 / MB-4: near-solid content cards (88% light / 86% dark), lightly translucent
     // header pills, and 100% solid overflow menu in glass mode.
@@ -817,18 +821,25 @@ describe("popover material hook", () => {
     expect(glassDark).toMatch(/--mb-pill-bg:\s*rgba\(38,\s*41,\s*50,\s*0\.28\);/);
     expect(glassDark).toMatch(/--mb-menu-bg:\s*#1e2128;/);
 
-    // MB-5: solid and reduced-transparency/high-contrast modes disable mask-image and separate the footer with a 1px solid line.
+    // U273 / D26 §2.1: solid primary hover & solid disabled tokens (no whole-control opacity).
+    expect(css).toMatch(/--mb-primary-hover:\s*color-mix\(/);
+    expect(css).toMatch(/--mb-disabled-bg:\s*#[0-9a-fA-F]{6};/);
+    expect(css).toMatch(/--mb-disabled-row-bg:\s*#[0-9a-fA-F]{6};/);
+    expect(css).toMatch(/--mb-disabled-fg:\s*#[0-9a-fA-F]{6};/);
+
+    // MB-5: solid and reduced-transparency/high-contrast modes disable mask-image and separate the footer with a 1px solid line
+    // that switches to the strengthened outer frame border color under prefers-contrast: more.
     expect(css).toMatch(
       /\.menubar-popover\[data-material="solid"\]\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
     );
     expect(css).toMatch(
-      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-divider\);/,
+      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-footer-border,\s*var\(--mb-divider\)\);/,
     );
     expect(css).toMatch(
       /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
     );
     expect(css).toMatch(
-      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-divider\);/,
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-footer-border,\s*var\(--mb-divider\)\);/,
     );
   });
 });

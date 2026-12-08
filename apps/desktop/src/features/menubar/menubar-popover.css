@@ -66,6 +66,12 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-danger-bg: rgba(254, 226, 226, 0.94);
   --mb-danger-fg: #b91c1c;
   --mb-danger-border: rgba(220, 38, 38, 0.26);
+  --mb-primary-hover: color-mix(in srgb, var(--primary) 86%, #000000);
+  --mb-disabled-bg: #e2e8f0;
+  --mb-disabled-row-bg: #f1f5f9;
+  --mb-disabled-selected-bg: #e6ecf5;
+  --mb-disabled-fg: #526071;
+  --mb-disabled-border: #cbd5e1;
 
   /* Keep surfaces pure neutral inside the popover regardless of D22 accent theme;
    * D22 accent (--primary / --primary-foreground / --primary-text / --ring) stays inherited. */
@@ -121,7 +127,19 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-danger-bg: rgba(127, 29, 29, 0.72);
   --mb-danger-fg: #fecaca;
   --mb-danger-border: rgba(248, 113, 113, 0.34);
+  --mb-disabled-bg: #272c36;
+  --mb-disabled-row-bg: #232831;
+  --mb-disabled-selected-bg: #2b3240;
+  --mb-disabled-fg: #94a3b8;
+  --mb-disabled-border: #3f4756;
   --input: rgba(255, 255, 255, 0.24);
+}
+
+:root[data-accent-theme="claude"] .menubar-popover,
+:root[data-accent-theme="sakura"] .menubar-popover,
+:root[data-accent-theme="ocean-breeze"] .menubar-popover,
+:root[data-theme="dark"][data-accent-theme="minimal-neutral"] .menubar-popover {
+  --mb-primary-hover: color-mix(in srgb, var(--primary) 86%, #ffffff);
 }
 
 /* Tier 1 macOS 26 native Liquid Glass: clear outer tint + elevated floating sub-tiles (U48 / U99). */
@@ -305,6 +323,9 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
     --mb-tile-border: #475569;
     --mb-pill-border: #475569;
     --mb-menu-border: #475569;
+    --mb-footer-border: var(--mb-shell-border);
+    --mb-disabled-fg: #334155;
+    --mb-disabled-border: #475569;
     --input: #475569;
   }
 
@@ -314,6 +335,9 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
     --mb-tile-border: #94a3b8;
     --mb-pill-border: #94a3b8;
     --mb-menu-border: #94a3b8;
+    --mb-footer-border: var(--mb-shell-border);
+    --mb-disabled-fg: #cbd5e1;
+    --mb-disabled-border: #94a3b8;
     --input: #94a3b8;
   }
 }
@@ -434,7 +458,7 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
 }
 
 .menubar-popover[data-material="solid"] .menubar-footer {
-  border-top: 1px solid var(--mb-divider);
+  border-top: 1px solid var(--mb-footer-border, var(--mb-divider));
   padding-top: 8px;
 }
 
@@ -445,7 +469,7 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
   }
 
   .menubar-popover .menubar-footer {
-    border-top: 1px solid var(--mb-divider);
+    border-top: 1px solid var(--mb-footer-border, var(--mb-divider));
     padding-top: 8px;
   }
 }

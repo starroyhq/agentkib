@@ -110,6 +110,7 @@ import {
   requireAccentThemePreference,
   requireAppIconPreference,
   requireBoolean,
+  initialMainWindowHash,
   requireMainWindowRequest,
   requireObject,
   requirePositiveInteger,
@@ -789,10 +790,8 @@ async function initializeRuntimeServices(): Promise<void> {
 
 function openMainWindowAt(navigation?: ReturnType<typeof requireMainWindowRequest>): void {
   if (shutdownStarted) return;
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    void createMainWindow(navigation?.session_id).catch(() => undefined);
-    return;
-  }
+  if (!mainWindow || mainWindow.isDestroyed())
+    return void createMainWindow(navigation).catch(() => undefined);
   if (nativeShell) nativeShell.openMainWindow(navigation);
   else {
     showMainWindow();
@@ -1403,7 +1402,7 @@ function mainWindowTitleBarOverlay() {
   };
 }
 
-async function createMainWindow(initialSessionId?: string): Promise<void> {
+async function createMainWindow(initialNavigation?: Parameters<typeof initialMainWindowHash>[0]) {
   const window = new BrowserWindow({
     title: "AgentKib",
     width: 1360,
@@ -1528,8 +1527,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   });
 
   const location = new URL(rendererUrl());
-  if (initialSessionId)
-    location.hash = "/sessions?" + new URLSearchParams({ sessionId: initialSessionId });
+  location.hash = initialMainWindowHash(initialNavigation) ?? "";
   await window.loadURL(location.href);
 }
 

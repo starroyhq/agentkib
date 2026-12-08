@@ -618,6 +618,135 @@ describe("useAppNavigation guards", () => {
     );
   });
 
+  it("retains cross-window turn_id when UserTodoProvider becomes ready later and hands off recreated main-window turnId search params", async () => {
+    const empty = { entries: [], count: 0 };
+    const summary: ConversationTaskSummary = {
+      version: "v0",
+      coverage: { complete: true, sources: [] },
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      userTodos: { entries: [], count: 0 },
+    };
+    const transport = vi.fn(async (url: string | URL | Request) => {
+      const pathname = new URL(
+        typeof url === "string" ? url : url.toString(),
+        "https://fixture.test",
+      ).pathname;
+      if (pathname.endsWith("/catalog")) return Response.json({ taskSummary: summary });
+      throw new Error(`Unexpected route: ${pathname}`);
+    });
+    const client = new WebClient(transport);
+    const approved = {
+      status: "approved",
+      taskSummaryVersion: 1,
+      protocolVersion: 2,
+      device: { id: "desktop", send: true },
+    } as Access;
+
+    let latestTodos: ReturnType<typeof useUserTodos>;
+    let onArmed:
+      | ((jump: NonNullable<ReturnType<typeof useUserTodos>>["sourceJump"]) => void)
+      | undefined;
+    function Probe() {
+      const todos = useUserTodos();
+      latestTodos = todos;
+      if (todos?.sourceJump && onArmed) {
+        const notify = onArmed;
+        onArmed = undefined;
+        notify(todos.sourceJump);
+      }
+      return null;
+    }
+
+    function Shell({ access }: { access?: Access }) {
+      useAppNavigation();
+      return (
+        <UserTodoProvider client={client} access={access}>
+          <UserTodoNavigationBridge />
+          <Probe />
+        </UserTodoProvider>
+      );
+    }
+
+    // 1. Cross-window IPC arrives while UserTodoProvider is still unready (access=undefined).
+    const armedDelayed = new Promise<NonNullable<ReturnType<typeof useUserTodos>>["sourceJump"]>(
+      (resolve) => {
+        onArmed = resolve;
+      },
+    );
+    const { rerender } = render(<Shell access={undefined} />);
+    act(() => {
+      useAppStore.getState().setNavigationRequest({
+        page: "sessions",
+        session_id: "s-todo",
+        turn_id: "turn-delayed",
+        configure_popover: false,
+      });
+    });
+    expect(useAppStore.getState().todoSourceJumpRequest).toMatchObject({
+      sessionId: "s-todo",
+      turnId: "turn-delayed",
+    });
+    expect(latestTodos).toBeUndefined();
+
+    rerender(<Shell access={approved} />);
+    expect(await armedDelayed).toMatchObject({ sessionId: "s-todo", turnId: "turn-delayed" });
+    expect(useAppStore.getState().todoSourceJumpRequest).toBeUndefined();
+
+    // 2. Recreated main window boots directly on /sessions?sessionId=...&turnId=...
+    //    before UserTodoProvider is ready: useAppNavigation bridges turnId into
+    //    todoSourceJumpRequest, strips turnId from the URL, and arms source-jump once ready.
+    cleanup();
+    testDoubles.navigate.mockClear();
+    testDoubles.location.pathname = "/sessions";
+    testDoubles.search = { sessionId: "s-rebuilt", turnId: "turn-rebuilt" };
+
+    const armedRebuilt = new Promise<NonNullable<ReturnType<typeof useUserTodos>>["sourceJump"]>(
+      (resolve) => {
+        onArmed = resolve;
+      },
+    );
+    const rebuilt = render(<Shell access={undefined} />);
+    expect(useAppStore.getState().todoSourceJumpRequest).toMatchObject({
+      sessionId: "s-rebuilt",
+      turnId: "turn-rebuilt",
+    });
+    expect(testDoubles.navigate).toHaveBeenCalledWith(
+      expect.objectContaining({ to: "/sessions", replace: true }),
+    );
+    const searchUpdater = testDoubles.navigate.mock.calls.at(-1)?.[0]?.search;
+    expect(typeof searchUpdater).toBe("function");
+    expect(searchUpdater({ sessionId: "s-rebuilt", turnId: "turn-rebuilt" })).toEqual({
+      sessionId: "s-rebuilt",
+      turnId: undefined,
+    });
+
+    testDoubles.search = { sessionId: "s-rebuilt" };
+    rebuilt.rerender(<Shell access={approved} />);
+    expect(await armedRebuilt).toMatchObject({ sessionId: "s-rebuilt", turnId: "turn-rebuilt" });
+    expect(useAppStore.getState().todoSourceJumpRequest).toBeUndefined();
+
+    // 3. Explicit invalidation: navigating to another page clears any unconsumed turn request.
+    rebuilt.rerender(<Shell access={undefined} />);
+    act(() => {
+      useAppStore.getState().setTodoSourceJumpRequest({
+        sessionId: "s-todo",
+        turnId: "turn-cancelled",
+      });
+      useAppStore.getState().setNavigationRequest({
+        page: "home",
+        configure_popover: false,
+      });
+    });
+    expect(useAppStore.getState().todoSourceJumpRequest).toBeUndefined();
+  });
+
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(
     "blocks settings navigation with an operation warning in %s",
     async (locale) => {

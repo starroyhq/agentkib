@@ -181,10 +181,14 @@ export function MenuBarTodoItem({
                     aria-pressed={checked}
                     disabled={disabled}
                     className={cn(
-                      "flex w-full items-start justify-start gap-2 px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50",
-                      checked
-                        ? "bg-primary/[0.08] hover:bg-primary/[0.08] dark:bg-primary/[0.16] dark:hover:bg-primary/[0.16]"
-                        : "enabled:hover:bg-[var(--mb-tile-hover)]",
+                      "flex w-full items-start justify-start gap-2 px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-100",
+                      disabled
+                        ? checked
+                          ? "bg-[var(--mb-disabled-selected-bg)] hover:bg-[var(--mb-disabled-selected-bg)]"
+                          : "bg-[var(--mb-disabled-row-bg)] hover:bg-[var(--mb-disabled-row-bg)]"
+                        : checked
+                          ? "bg-primary/[0.08] hover:bg-primary/[0.08] dark:bg-primary/[0.16] dark:hover:bg-primary/[0.16]"
+                          : "enabled:hover:bg-[var(--mb-tile-hover)]",
                     )}
                     onClick={() => setDraft({ optionId: option.id })}
                   >
@@ -192,24 +196,48 @@ export function MenuBarTodoItem({
                       aria-hidden="true"
                       className={cn(
                         "mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded border text-[10px] font-medium leading-none tabular-nums",
-                        checked
-                          ? "border-primary bg-primary font-semibold text-primary-foreground"
-                          : "border-[var(--mb-tile-border)] bg-[var(--mb-tile-bg)] text-[var(--mb-ink-muted)]",
+                        disabled
+                          ? cn(
+                              "border-[var(--mb-disabled-border)] bg-[var(--mb-disabled-bg)] text-[var(--mb-disabled-fg)]",
+                              checked && "font-semibold",
+                            )
+                          : checked
+                            ? "border-primary bg-primary font-semibold text-primary-foreground"
+                            : "border-[var(--mb-tile-border)] bg-[var(--mb-tile-bg)] text-[var(--mb-ink-muted)]",
                       )}
                     >
                       {index + 1}
                     </span>
                     <span className="min-w-0 flex-1 break-words">
-                      <span className="text-xs font-medium leading-4.5 text-[var(--mb-ink)]">
+                      <span
+                        className={cn(
+                          "text-xs font-medium leading-4.5",
+                          disabled ? "text-[var(--mb-disabled-fg)]" : "text-[var(--mb-ink)]",
+                        )}
+                      >
                         {option.label}
                       </span>
                       {recommendation && (
-                        <span className="ml-1.5 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary-text">
+                        <span
+                          className={cn(
+                            "ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                            disabled
+                              ? "bg-[var(--mb-disabled-bg)] text-[var(--mb-disabled-fg)]"
+                              : "bg-primary/10 text-primary-text",
+                          )}
+                        >
                           {copy.recommended}
                         </span>
                       )}
                       {option.detail && (
-                        <span className="line-clamp-1 block text-[11px] leading-4 text-[var(--mb-ink-muted)]">
+                        <span
+                          className={cn(
+                            "line-clamp-1 block text-[11px] leading-4",
+                            disabled
+                              ? "text-[var(--mb-disabled-fg)]"
+                              : "text-[var(--mb-ink-muted)]",
+                          )}
+                        >
                           {option.detail}
                         </span>
                       )}
@@ -251,7 +279,7 @@ export function MenuBarTodoItem({
                   size="content"
                   disabled={disabled || !canChoose}
                   className={cn(
-                    "inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-opacity hover:bg-primary hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground",
+                    "inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-colors hover:bg-primary enabled:hover:bg-[var(--mb-primary-hover)] disabled:opacity-100 disabled:bg-[var(--mb-disabled-bg)] disabled:text-[var(--mb-disabled-fg)]",
                     focusRing,
                   )}
                   onClick={() => {

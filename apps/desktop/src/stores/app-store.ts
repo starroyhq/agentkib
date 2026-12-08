@@ -6,6 +6,7 @@ type Updater<T> = T | ((current: T) => T);
 export interface TodoSourceJumpRequest {
   sessionId: string;
   turnId?: string;
+  scopeKey?: string;
 }
 
 interface AppState {

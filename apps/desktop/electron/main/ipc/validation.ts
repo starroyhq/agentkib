@@ -156,3 +156,11 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
       : { settings_section: section as AppNavigationRequest["settings_section"] }),
   };
 }
+
+/** Builds the initial renderer hash when recreating a destroyed main window for a session request. */
+export function initialMainWindowHash(navigation?: AppNavigationRequest): string | undefined {
+  if (!navigation?.session_id) return undefined;
+  const params = new URLSearchParams({ sessionId: navigation.session_id });
+  if (navigation.turn_id) params.set("turnId", navigation.turn_id);
+  return `/sessions?${params}`;
+}

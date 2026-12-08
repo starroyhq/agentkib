@@ -16,6 +16,7 @@ import {
   SessionComposerInput,
   SessionComposerToolbar,
   SessionDetail,
+  SessionActivitiesProvider,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import {
@@ -120,7 +121,14 @@ function EmbeddedRoot() {
 function EmbeddedShell() {
   const props = useEmbedded();
   const session = useSession();
+  const windowConversation = useDesktopConversationWindow();
   const { refresh: refreshSession, setHistorySearchOpen } = session;
+  useEffect(() => {
+    const current =
+      session.capabilities?.sessionId === session.selected ? session.capabilities : undefined;
+    windowConversation?.publishCapabilities(current);
+    return () => windowConversation?.publishCapabilities(undefined);
+  }, [windowConversation, session.capabilities, session.selected]);
   const platform = useSessionPlatform();
   const provider = resolveSessionProvider(
     session.current?.id === session.selected ? session.current : undefined,
@@ -258,9 +266,14 @@ function EmbeddedShell() {
   ]);
   const showFloatingError =
     session.error && (!statusInToolbar || session.online || session.incompatible);
-  return (
+  const content = (
     <EmbeddedSessionShell
-      panels={{ ...panels, terminalOpen, setTerminalOpen, statusOutsideComposer: statusInToolbar }}
+      panels={{
+        ...panels,
+        terminalOpen,
+        setTerminalOpen,
+        statusOutsideComposer: statusInToolbar,
+      }}
     >
       <ConversationWindowTools
         filesOpen={filesOpen}
@@ -337,6 +350,7 @@ function EmbeddedShell() {
       <SessionDialogs />
     </EmbeddedSessionShell>
   );
+  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
 }
 const noParkedSubscription = () => () => {};
 

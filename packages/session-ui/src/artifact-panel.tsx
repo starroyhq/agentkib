@@ -30,6 +30,7 @@ export interface ArtifactPanelsUI {
 
 export interface ArtifactPanelProps {
   children: ReactNode;
+  alternate?: ReactNode;
   labelledBy: string;
   onClose: () => void;
 }
@@ -101,7 +102,7 @@ export function ArtifactWorkspace({
 }
 
 /** A stable portal host keeps media mounted when switching between docked and sheet layouts. */
-export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelProps) {
+export function ArtifactPanel({ children, alternate, labelledBy, onClose }: ArtifactPanelProps) {
   const { ResizableHandle, ResizablePanel, Sheet, SheetContent } = useSessionPlatform().components;
   const geometry = useContext(ArtifactWidthContext);
   const width = geometry?.width;
@@ -157,7 +158,8 @@ export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelPr
               return true;
             }}
           >
-            {children}
+            {alternate}
+            <div className={alternate ? "hidden" : "contents"}>{children}</div>
           </SheetContent>
         </Sheet>
       )}

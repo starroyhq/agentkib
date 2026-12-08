@@ -242,6 +242,58 @@ function savedBytesStillMatch(target: string, current: BigIntStats, saved: Saved
   }
 }
 
+const persistedCommandNames = new Set([
+  "bash",
+  "bun",
+  "cargo",
+  "cat",
+  "curl",
+  "docker",
+  "find",
+  "git",
+  "go",
+  "make",
+  "node",
+  "npm",
+  "npx",
+  "pnpm",
+  "printf",
+  "python",
+  "python3",
+  "rg",
+  "sh",
+  "sleep",
+  "ssh",
+  "tail",
+  "uv",
+  "wget",
+  "yarn",
+  "zsh",
+]);
+
+function sanitizeBackgroundCommandTitles(record: ClaudeRecord): ClaudeRecord {
+  const tasks = record.snapshot.backgroundTasks;
+  if (!Array.isArray(tasks)) return record;
+  let changed = false;
+  const backgroundTasks = (tasks as unknown[]).map((task) => {
+    if (!task || typeof task !== "object" || !("commandTitle" in task)) return task;
+    const { commandTitle, ...rest } = task as Record<string, unknown>;
+    const clause = typeof commandTitle === "string" ? commandTitle.trim() : "";
+    const name = /^([a-z0-9-]+)(?=$|[\s;|&<>])/u.exec(clause)?.[1];
+    // Shell arguments can contain arbitrary paths or credentials, even without a flag.
+    const title =
+      rest.kind === "command" && name && persistedCommandNames.has(name)
+        ? clause === name
+          ? name
+          : `${name} …`
+        : undefined;
+    if (title !== undefined && title === commandTitle) return task;
+    changed = true;
+    return title === undefined ? rest : { ...rest, commandTitle: title };
+  });
+  return changed ? { ...record, snapshot: { ...record.snapshot, backgroundTasks } } : record;
+}
+
 /** Write the host snapshot atomically after the caller verifies the private directory. */
 export function writeClaudeRecord(
   target: string,
@@ -255,7 +307,7 @@ export function writeClaudeRecord(
     if (!current.isFile() || current.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
   }
   const directory = path.dirname(target);
-  const bytes = Buffer.from(JSON.stringify(record));
+  const bytes = Buffer.from(JSON.stringify(sanitizeBackgroundCommandTitles(record)));
   if (
     saved &&
     current &&
@@ -383,7 +435,7 @@ export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
     (row.reconcileFailure !== undefined && !validClaudeReconcileFailure(row.reconcileFailure))
   )
     throw new Error("invalid-Claude-metadata");
-  return value as ClaudeRecord;
+  return sanitizeBackgroundCommandTitles(value as ClaudeRecord);
 }
 
 const FILE_LIMIT = 2 * 1024 * 1024;

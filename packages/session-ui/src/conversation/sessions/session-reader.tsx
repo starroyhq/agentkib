@@ -3,13 +3,13 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   sessionProviderCapabilities,
-  sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -18,11 +18,12 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
+import type { SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { artifactCopy } from "../../artifact-copy";
 import { loadInlineFileImage } from "../../inline-file-image";
-import { SessionActivities } from "../../session-activities";
+import { useSessionActivitySelection } from "../../session-activities";
+import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
@@ -202,6 +203,8 @@ export function SessionReader({
   } = session;
   const filesOpen = panels?.filesOpen ?? false;
   const setFilesOpen = panels?.setFilesOpen;
+  const { selected: selectedActivity, select: selectActivity } =
+    useSessionActivitySelection() ?? {};
   const fileScope = JSON.stringify([
     session.origin,
     access?.bootId,
@@ -216,6 +219,13 @@ export function SessionReader({
     online &&
     current?.id === selected &&
     !!current.workspace_id;
+  const setTranscriptPanelOpen = useCallback(
+    (open: boolean) => {
+      if (open) selectActivity?.(undefined);
+      setFilesOpen?.(open);
+    },
+    [selectActivity, setFilesOpen],
+  );
   const { openFile, openWeb, fileReference, linkRequest, canPreviewWeb } = useTranscriptPanelLinks({
     platform,
     access,
@@ -224,7 +234,7 @@ export function SessionReader({
     online,
     canOpenFile,
     filesOpen,
-    setFilesOpen,
+    setFilesOpen: setFilesOpen ? setTranscriptPanelOpen : undefined,
   });
   const inlineArtifactScope = imageLoader?.inlineArtifactScope;
   const fileLinks = useMemo(() => {
@@ -498,16 +508,15 @@ export function SessionReader({
       onOpenFile={fileLinks}
       onOpenWeb={openWeb}
       canPreviewWeb={canPreviewWeb}
-      webPreviewOpen={Boolean(linkRequest)}
+      webPreviewOpen={Boolean(linkRequest && !selectedActivity)}
       browser={
-        <SessionArtifactBrowser
+        <SessionActivitySidebar
           session={session}
           key={selected}
           open={filesOpen}
           onOpenChange={setFilesOpen}
           reference={fileReference}
           linkRequest={linkRequest}
-          showTrigger={false}
         />
       }
     >
@@ -552,18 +561,6 @@ export function SessionReader({
             key={`operations-${selected}`}
             open={panels?.actionsOpen ?? false}
             onOpenChange={(open) => panels?.setActionsOpen(open)}
-          />
-        }
-        activityPanel={
-          <SessionActivities
-            sessionId={selected}
-            locale={locale}
-            capabilities={
-              sessionProviderDeclaration(current?.id === selected ? current.agent : undefined)
-                ?.activities
-            }
-            live={selectedLive}
-            client={client}
           />
         }
         statusBar={

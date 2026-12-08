@@ -1,0 +1,69 @@
+{
+  "description": "Sanitized Claude JSONL shapes: background Agent dispatch receipts, sidechain files, and CLI-generated task-notification user rows.",
+  "parent": [
+    {
+      "type": "assistant",
+      "timestamp": "2026-11-30T12:00:00Z",
+      "message": {
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_agent_known",
+            "name": "Agent",
+            "input": {
+              "description": "Review synthetic evidence",
+              "subagent_type": "Explore",
+              "run_in_background": true
+            }
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_agent_failed",
+            "name": "Agent",
+            "input": { "description": "", "subagent_type": "Explore" }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "timestamp": "2026-11-30T12:00:01Z",
+      "message": {
+        "content": [
+          { "type": "tool_result", "tool_use_id": "toolu_agent_known", "content": "Agent started" }
+        ]
+      },
+      "toolUseResult": { "agentId": "agent-known", "status": "async_launched" }
+    },
+    {
+      "type": "user",
+      "timestamp": "2026-11-30T12:00:04Z",
+      "message": {
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_agent_failed",
+            "is_error": true,
+            "content": "Failed"
+          }
+        ]
+      },
+      "toolUseResult": { "agentId": "agent-failed" }
+    },
+    {
+      "type": "user",
+      "timestamp": "2026-11-30T12:01:00Z",
+      "origin": { "kind": "task-notification", "producer": "session-task", "runId": "run-fixture" },
+      "message": {
+        "content": "<task-notification>\n<task-id>agent-known</task-id>\n<tool-use-id>toolu_agent_known</tool-use-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>"
+      }
+    },
+    {
+      "type": "user",
+      "timestamp": "2026-11-30T12:02:00Z",
+      "message": {
+        "content": "<task-notification><tool-use-id>toolu_agent_running</tool-use-id><status>completed</status></task-notification>"
+      }
+    }
+  ]
+}

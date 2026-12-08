@@ -328,6 +328,8 @@ export class SerialSessionQueue {
     report?: LeadReportDispatch,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
+    if (request.operation !== "queue-add" && request.operation !== "queue-update")
+      report = undefined;
     const scope = this.#requireScope(request.sessionId);
     if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
       throw new Error("stale-or-disabled-control");

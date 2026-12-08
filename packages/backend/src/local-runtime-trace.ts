@@ -1,3 +1,11 @@
+import {
+  isTraceFingerprint,
+  lockDecisionStage,
+  projectScheduleResultTrace,
+  projectSessionLockFacts,
+  type ScheduleResultTrace,
+} from "./schedule-decision-trace";
+import type { SessionLockEvidence, SessionLockFacts } from "./session-lock-evidence";
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -105,6 +113,11 @@ export interface LocalRuntimeTraceLockHolder {
   startedAt: number;
 }
 
+type LocalRuntimeDecisionEvidence = {
+  decisionStage?: SessionLockEvidence["stage"];
+  requestFingerprint?: string;
+  lock?: SessionLockFacts;
+};
 export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
   | { outcome: "completed" | "accepted"; reason?: never }
   | {
@@ -335,6 +348,7 @@ export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
 
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
+      LocalRuntimeDecisionEvidence &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
   | {
       kind: "stall";
@@ -356,6 +370,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | AntigravityAdmissionTrace
+  | ScheduleResultTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
@@ -540,6 +555,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "schedule-result":
+      return projectScheduleResultTrace(value);
     case "control-delivery":
       return projectControlDeliveryTrace(value);
     case "devin-usage-probe": {
@@ -703,7 +720,26 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           holder.startedAt <= MAX_TIME_MS
             ? { operation: holder.operation, startedAt: holder.startedAt }
             : undefined;
-        return { ...base, ...result, ...(lockHolder && { lockHolder }) };
+        const workerControl =
+          base.method === LOCAL_RUNTIME_TRACE_WORKER_METHOD && result.stage === "worker-control";
+        const leadReport =
+          base.method === LOCAL_RUNTIME_TRACE_REPORT_METHOD && result.stage === "report-delivery";
+        const decisionStage = workerControl ? lockDecisionStage(value.decisionStage) : undefined;
+        const lock =
+          decisionStage && decisionStage !== "native"
+            ? projectSessionLockFacts(value.lock)
+            : undefined;
+        return {
+          ...base,
+          ...result,
+          ...(lockHolder && { lockHolder }),
+          ...(decisionStage && { decisionStage }),
+          ...(lock && { lock }),
+          ...((workerControl || leadReport) &&
+            isTraceFingerprint(value.requestFingerprint) && {
+              requestFingerprint: value.requestFingerprint,
+            }),
+        };
       }
       if (value.stage !== undefined || value.outcome !== undefined || value.reason !== undefined)
         break;

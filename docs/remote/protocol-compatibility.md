@@ -14,6 +14,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 - **最低版本**记录各协议仍支持的下界。当前本机运行时握手和会话控制都要求双方的版本一致。主机探测分开处理，旧托管 Web 可以从 `GET /info` 读到 `protocolVersion: 1`，会话协商读取 `conversationProtocolVersion`。
 - **能力标志**用来启用单项功能。客户端应先确认主版本，再读取 `/access` 的能力及版本，例如 `readStateVersion`、`pendingInteractions.version` 和 `taskSummaryVersion`。字段缺失时按该能力不可用处理。设备权限仍由主机检查。
 
+会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
 D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
@@ -44,6 +46,8 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 「核对中」「结果未确认」属于发送端的本地回执状态。只有发出原请求的客户端可以显示，且只显示在能用该请求 ID 识别的用户消息旁。历史记录、其他设备、委派和 Worker 汇报不共享这个状态。旧宿主无法提供消息归属证据时，客户端继续核对原回执，不给历史消息添加状态。旧宿主仍可能以整份实时状态发布核对变化，连接此类主机时仍可能短暂看见过期的运行控制。
 
 失败响应可以附带登记过的 `reason`。契约里的 `http.reasonFor` 指明这个原因所配对的旧 `error`；桌面桥和 Web API 通过 `ApiError.reason` 读取。主机运行时读取到达时限时，响应为 504、`error=outcome_unknown`、`reason=runtime_read_timeout`。历史索引到达时限时，响应为 408、`error=history_request_cancelled`、`reason=history_read_timeout`。切换界面中止历史读取时，响应只有 `history_request_cancelled`。新的客户端先判断 `controlOutcome`，再按 `reason` 或 `error` 选择恢复条件。
+
+审批或回答已失效时，宿主继续返回 HTTP 409 和 `interaction_expired`。只有 Provider 明确报告这项已在别处处理，或宿主已接受同会话、同轮次、同等待项的另一份决定，才附带 `interaction-handled-elsewhere`。通用失效仍沿用现有原因。客户端可刷新等待项状态，原决定不自动重发。旧客户端沿用 `interaction_expired` 的处理，旧宿主省略新原因。共享样例见 [interaction-refusals.json](../../packages/runtime-protocol/test/fixtures/interaction-refusals.json)。
 
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。分页游标陈旧仍返回 409 `stale_cursor`。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
 

@@ -156,6 +156,7 @@ export function createBridge(ctx, options = {}) {
   let commandsVersion = 0;
   const agentCommands = new Map();
   const interactions = new Map();
+  const confirmedNativeAnswers = new Map();
   const derived = new WeakSet();
   /** DSH's archive set, from its workspace controller. */
   let archived = new Set();
@@ -867,7 +868,20 @@ export function createBridge(ctx, options = {}) {
             if (!settled) return ctx.waterfall(scope, event, copy, fallback);
           })
           .then(
-            (value) => finish(() => resolve(value)),
+            (value) =>
+              finish(() => {
+                try {
+                  const answer = validAnswer(wire, approval ? { outcome: value } : value);
+                  if (approval || answer.answers.length > 0) {
+                    confirmedNativeAnswers.set(id, Date.now() + 10 * 60_000);
+                    if (confirmedNativeAnswers.size > 256)
+                      confirmedNativeAnswers.delete(confirmedNativeAnswers.keys().next().value);
+                  }
+                } catch {
+                  // Cancellation and unrecognized replies settle the wait without proving an answer.
+                }
+                resolve(value);
+              }),
             (error) => finish(() => reject(error)),
           );
         const wire = {
@@ -1705,7 +1719,10 @@ export function createBridge(ctx, options = {}) {
         };
       }
       case "answer": {
-        const interaction = interactions.get(String(command.interactionId));
+        const id = String(command.interactionId);
+        const interaction = interactions.get(id);
+        if (!interaction && (confirmedNativeAnswers.get(id) ?? 0) > Date.now())
+          throw new Error("interaction-answered-elsewhere");
         if (!interaction) return { found: false };
         const value = validAnswer(interaction, command.value);
         return { found: true, settled: interaction.settle(value) };

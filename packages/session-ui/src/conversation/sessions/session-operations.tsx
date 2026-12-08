@@ -65,7 +65,8 @@ export function SessionOperations({
     capabilities,
   );
   const existingLead = current?.id === selected && current.orchestration?.role === "lead";
-  const releaseOnlyLead = existingLead && provider?.projectAgent?.lead !== true;
+  // Desktop exposes the single release-only entry in the sidebar row menu; paired Web keeps it here.
+  const releaseOnlyLead = kind === "web" && existingLead && provider?.projectAgent?.lead !== true;
   const hasExecutionControls = provider?.operations.execution === true;
   const providerDisabled = sessionProviderControlsDisabled(
     access,

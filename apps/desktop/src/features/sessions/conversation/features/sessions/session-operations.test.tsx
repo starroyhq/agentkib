@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState, type ReactNode } from "react";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "../../desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopSessionOperations } from "./desktop-session-operations";
@@ -267,7 +267,7 @@ describe("registered host settings", () => {
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
   });
 
-  it("hides Project Agent panel when host projectAgent.lead is false, but keeps a release-only entry for an existing Lead", async () => {
+  it("omits Project Agent panel in Desktop session operations when host projectAgent.lead is false, including existing Leads (sidebar keeps the sole release entry)", async () => {
     session.locale = "en-US";
     session.t = conversationWords("en-US");
     session.current = {
@@ -283,19 +283,6 @@ describe("registered host settings", () => {
         projectAgent: { lead: false, worker: false },
       },
     } as SessionController["capabilities"];
-
-    const regularView = render(<View />);
-    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
-    expect(requestBridge).not.toHaveBeenCalledWith(
-      expect.objectContaining({ operation: "lead-status" }),
-    );
-    regularView.unmount();
-
-    // Existing Lead on unsupported platform: release-only panel, hiding all other Project Agent controls.
-    session.current = {
-      ...session.current!,
-      orchestration: { role: "lead", workers: 1, paused: true },
-    };
     requestBridge.mockImplementation(async ({ operation }: { operation: string }) => {
       if (operation === "lead-status") {
         return {
@@ -304,42 +291,45 @@ describe("registered host settings", () => {
             paused: true,
             reason: "platform-unsupported",
             scope: { approvals: [], answers: false, maxAutoTurns: 25 },
-            workers: [
-              {
-                name: "w1",
-                sessionId: "worker-1",
-                status: "unavailable",
-                title: "Worker One",
-                lastReportAt: null,
-              },
-            ],
-            pendingReports: 1,
+            workers: [],
+            pendingReports: 0,
           },
         };
       }
-      if (operation === "lead-release") return { lead: null };
       return {};
     });
 
-    render(<View />);
-    const releaseBtn = await screen.findByRole("button", { name: "Stop being a Project Agent" });
-    expect(releaseBtn).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Pause delegation" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Change settings…" })).not.toBeInTheDocument();
-    expect(screen.queryByText("Worker One")).not.toBeInTheDocument();
+    const regularView = render(<View />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
+    );
+    regularView.unmount();
 
-    fireEvent.click(releaseBtn);
-    fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
-    await waitFor(() =>
-      expect(requestBridge).toHaveBeenCalledWith({
-        operation: "lead-release",
-        sessionId: session.selected,
-      }),
+    // Existing Lead on unsupported platform: Desktop keeps the sole release entry in the sidebar menu,
+    // so Session Operations must not render a duplicate release-only panel.
+    session.current = {
+      ...session.current!,
+      orchestration: { role: "lead", workers: 1, paused: true },
+    };
+    render(<View />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
     );
-    await waitFor(() =>
-      expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument(),
-    );
-    expect(screen.queryByRole("button", { name: "Make Project Agent" })).not.toBeInTheDocument();
   });
 });

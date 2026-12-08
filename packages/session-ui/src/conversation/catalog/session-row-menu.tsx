@@ -155,9 +155,10 @@ function managementFeaturesFromCapabilities(
     return undefined;
   const agent = managedAgentOf(session.agent);
   if (!agent) return undefined;
-  const features: SessionManagementFeatures = capabilities.reason
-    ? { sessionReason: capabilities.reason }
-    : {};
+  const features: SessionManagementFeatures = {};
+  if (capabilities.reason) features.sessionReason = capabilities.reason;
+  if (capabilities.provider?.projectAgent)
+    features.projectAgent = capabilities.provider.projectAgent;
   for (const action of sessionManagementCapabilities(agent, capabilities)) {
     const feature = capabilities.features[action];
     if (feature) features[action] = feature;

@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { StrictMode } from "react";
+import { StrictMode, useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@agentkib/web-client";
+import { ApiError, sessionProviderDeclaration } from "@agentkib/web-client";
 import { initializeI18n } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { ConversationSessionSummary } from "@/core/types";
@@ -735,6 +735,68 @@ describe("a session row's menu on the desktop", () => {
     );
     expect(screen.queryByRole("button", { name: "Antigravity Worker" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Devin Worker" })).toBeVisible();
+  });
+
+  it("omits an empty leading separator on ordinary sidebar rows when extraMenuItems returns null", () => {
+    features({});
+    open(
+      {
+        ...summary("antigravity"),
+        id: "agy-ordinary",
+        projectAgent: { lead: false, worker: false },
+      },
+      { canPin: false, sidebar: {} },
+    );
+    const menu = screen.getByRole("menu");
+    expect(within(menu).queryByRole("menuitem", { name: "Assign Workers" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "Stop being a Project Agent" })).toBeNull();
+    expect(within(menu).queryByRole("separator")).toBeNull();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Copy AgentKib session ID" }),
+    ).toBeInTheDocument();
+  });
+
+  it("carries host provider.projectAgent when reusing active Desktop capabilities without refetching", () => {
+    const capture: { current: ReturnType<typeof useDesktopConversationWindow> } = { current: null };
+    function CaptureWindow() {
+      const value = useDesktopConversationWindow();
+      useEffect(() => {
+        capture.current = value;
+      }, [value]);
+      return null;
+    }
+    render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <CaptureWindow />
+          <SessionRowMenu
+            session={{
+              ...summary("antigravity"),
+              id: "agy-active-lead",
+              orchestration: { role: "lead", workers: 1, paused: true },
+            }}
+          />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    act(() => {
+      capture.current!.publishCapabilities({
+        sessionId: "agy-active-lead",
+        executionMode: "antigravity-managed",
+        status: "idle",
+        features: {},
+        provider: {
+          ...sessionProviderDeclaration("antigravity")!,
+          projectAgent: { lead: false, worker: false },
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    expect(client.sessionCapabilities).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).toBeInTheDocument();
   });
 
   it("names an untitled session as its row does", () => {

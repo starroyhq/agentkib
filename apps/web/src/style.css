@@ -43,6 +43,9 @@
   --color-input: var(--border);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
+  --color-sidebar-accent: var(--accent);
+  --color-sidebar-accent-foreground: var(--accent-foreground);
+  --color-sidebar-ring: var(--ring);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);

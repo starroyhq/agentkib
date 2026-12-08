@@ -6,6 +6,8 @@ import {
   createConversationState,
   createConversationStore,
   createHistoryPagination,
+  fileReferenceLines,
+  fileReferencePath,
   mergeConversationItems,
   mergeLatestPage,
   mergeNativeCoverage,
@@ -19,6 +21,26 @@ import {
   duplicateConversationBlocks,
   type ConversationBlockIdentity,
 } from "@agentkib/runtime-protocol";
+
+describe("file location references", () => {
+  it.each([
+    ["a.ts#L190-L192", "a.ts", { start: 190, end: 192 }],
+    ["a.ts:190-192", "a.ts", { start: 190, end: 192 }],
+    ["a.ts:12:3", "a.ts", { start: 12, end: 12 }],
+    ["<file:///p/a.ts#L190C2-L192C4>", "file:///p/a.ts", { start: 190, end: 192 }],
+    ["a.ts#L0", "a.ts", undefined],
+    ["a.ts:0", "a.ts", undefined],
+    ["a.ts#L5-L3", "a.ts", undefined],
+    ["a.ts:5-3", "a.ts", undefined],
+    ["a.ts#L99999999999999999999", "a.ts", undefined],
+  ] as const)(
+    "parses the location in %s separately from the file path",
+    (reference, path, lines) => {
+      expect(fileReferencePath(reference)).toBe(path);
+      expect(fileReferenceLines(reference)).toEqual(lines);
+    },
+  );
+});
 
 type Live = {
   sessionId: string;

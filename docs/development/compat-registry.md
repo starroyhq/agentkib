@@ -52,6 +52,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/user-todo-routes.test.ts` | `legacyOperation` | 待办 LAN 写路由夹具按通用入口构造 POST 上下文。 | 仍包含旧 Codex 操作标记的 POST 上下文。 | 移除路由字段时同步删除夹具字段。 |
 | `apps/desktop/test/antigravity-permission-catalog.test.ts` | `legacyCodex` | 按宿主现行的 Provider 设置入口核对原生档位校验和完全访问门槛。 | 共存的旧 Codex 路由与 Provider 路由 | 删除旧路由标记时更新夹具。 |
 | `packages/backend/src/agents/claude/claude-host-state.ts` | `Legacy queue readers accept this optional field on version 1 records.` | `editedByDeviceId` 仅在编辑后写入，v1 旧行照常读取；旧版忽略该字段。原排队方继续用于撤回、汇报和原凭据核对。 | 桌面旧数据读写至 0.38.0（含） | 受支持的回退目标均识别该字段，且用含缺字段旧行的往返夹具验证后，移除旧读端兼容登记。 |
+| `packages/session-ui/src/session-activities.tsx` | `legacy` | 同一父会话完整快照省略 activities 时，展示旧子代理目录；显式空数组清空。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyField` | 旧宿主快照仅给子代理目录时，同一父会话仍可读取。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/test/remote-contract.test.ts` | `legacyField` | 锁定旧字段的契约名称。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/test/remote-contract.test.ts` | `legacyWithActivities` | 已有活动数组的旧宿主优先使用该数组。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |

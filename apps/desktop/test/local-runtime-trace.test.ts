@@ -85,6 +85,29 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("keeps only allowlisted Claude host queue refusal dimensions", () => {
+  const event = {
+    v: 1,
+    at: 1,
+    kind: "control-delivery",
+    stage: "host-queue-admission",
+    operation: "queue-add",
+    requestFingerprint: "a".repeat(16),
+    check: "scope-unavailable",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...event,
+      sessionId: "private-session",
+      expectedRevision: 12,
+      expectedQueueAppendScope: "b".repeat(64),
+      text: "private-input",
+    }),
+  ).toEqual(event);
+  expect(parseLocalRuntimeTraceRow({ ...event, check: "private-input" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...event, operation: "send" })).toBeUndefined();
+});
+
 it("projects only approved fields and Boolean facts from a schedule or worker decision", () => {
   const lock = {
     currentWriter: false,

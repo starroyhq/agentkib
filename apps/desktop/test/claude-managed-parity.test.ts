@@ -5387,6 +5387,72 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ]);
     });
 
+    it("pauses queued input before native dispatch if the pairing was revoked during admission", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const before = await f.owner.live(sessionId, true);
+      const deviceId = "browser-device-a";
+      let currentPairing = true;
+      const invoke = vi.fn((request: Record<string, unknown>) => f.owner.request(request));
+      const scheduler = new ClaudeHostScheduler(invoke);
+      const unregister = scheduler.register({
+        owns: (id) => currentPairing && id === deviceId,
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => {},
+      });
+      const checking = deferred<void>();
+      const resume = deferred<void>();
+      const check = ClaudeSessionOwnerProbe.prototype.check;
+      vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementationOnce(async function (
+        this: ClaudeSessionOwnerProbe,
+        ...args
+      ) {
+        checking.resolve();
+        await resume.promise;
+        return check.apply(this, args);
+      });
+      const pending = f.owner.request({
+        operation: "queue-add",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: before.revision,
+        expectedQueueAppendScope: before.queueAppendScope,
+        experimentalEnabled: true,
+        text: "Keep a revoked pairing out of the CLI",
+      });
+      try {
+        await Promise.race([
+          checking.promise,
+          pending.then(() => {
+            throw new Error("Queue mutation did not wait for ownership");
+          }),
+        ]);
+        currentPairing = false;
+        await scheduler.invalidate(deviceId, "device-revoked");
+        resume.resolve();
+        await expect(pending).resolves.toMatchObject({ accepted: true, completed: false });
+        await scheduler.tick();
+        expect(invoke.mock.calls.map(([request]) => request.operation)).toContain("schedule-pause");
+        expect(invoke.mock.calls.map(([request]) => request.operation)).not.toContain(
+          "schedule-dispatch",
+        );
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId)).toMatchObject({
+          paused: true,
+          reason: "authorization-revoked",
+          work: [{ originDeviceId: deviceId, status: "pending" }],
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+      } finally {
+        resume.resolve();
+        unregister();
+        await pending.catch(() => undefined);
+      }
+    });
+
     it("rejects an original managed queue append after a native owner takes over in the same workspace", async () => {
       const firstTurnId = randomUUID();
       const finished = deferred<void>();

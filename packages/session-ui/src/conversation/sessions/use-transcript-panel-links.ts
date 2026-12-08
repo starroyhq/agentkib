@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FileReferenceLines } from "@agentkib/conversation-state";
 import type { Access } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
-import { isTranscriptLoopback, type TranscriptLinkActivation } from "../../transcript-file-links";
+import {
+  isTranscriptLoopback,
+  type OpenTranscriptFile,
+  type TranscriptLinkActivation,
+} from "../../transcript-file-links";
 import { livePreviewCopy } from "./live-preview-copy";
 
-type PanelTarget = { scope: string; sequence: number } & ({ path: string } | { url: string });
+type PanelTarget = { scope: string; sequence: number } & (
+  | { path: string; lines?: FileReferenceLines }
+  | { url: string }
+);
 
 export function useTranscriptPanelLinks({
   platform,
@@ -35,10 +43,14 @@ export function useTranscriptPanelLinks({
     (platform.kind === "desktop" || online),
   );
   const current = filesOpen && target?.scope === scope ? target : undefined;
-  const fileReference =
-    current && "path" in current && canOpenFile
-      ? { path: current.path, serial: current.sequence }
-      : undefined;
+  // The file panel stays mounted under an activity preview and consumes each reference once.
+  const fileReference = useMemo(
+    () =>
+      current && "path" in current && canOpenFile
+        ? { path: current.path, serial: current.sequence, lines: current.lines }
+        : undefined,
+    [current, canOpenFile],
+  );
   const linkRequest = current && "url" in current && canPreview ? current : undefined;
 
   useEffect(() => {
@@ -75,9 +87,9 @@ export function useTranscriptPanelLinks({
     setFilesOpen(true);
     return true;
   }
-  const openFile = useCallback(
-    (path: string) => {
-      setTarget({ scope, path, sequence: ++sequence.current });
+  const openFile = useCallback<OpenTranscriptFile>(
+    (path, lines) => {
+      setTarget({ scope, path, lines, sequence: ++sequence.current });
       setFilesOpen?.(true);
     },
     [scope, setFilesOpen],

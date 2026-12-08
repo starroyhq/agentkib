@@ -5467,6 +5467,50 @@ describe("WebAccessService loopback security boundary", () => {
     ).toHaveLength(1);
   });
 
+  it.each(["approve", "answer"])(
+    "matches the shared unknown receipt example for %s",
+    async (operation) => {
+      await pendingInteractionSnapshot();
+      await pair(true, true);
+      const requestId = randomUUID();
+      receiptQuery.mockResolvedValueOnce({
+        found: true,
+        requestId,
+        sessionId: "s",
+        operation,
+        status: "unknown",
+        runtimeBootId: "runtime-one",
+      });
+      const { scenarios } = JSON.parse(
+        await readFile(
+          new URL(
+            "../../../../../packages/runtime-protocol/test/fixtures/interaction-refusals.json",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+      const example = scenarios.find(({ id }: { id: string }) => id === "outcome-unknown");
+      const { httpStatus, reason, ...body } = example.response;
+      const response = await http(`/api/web/v1/${operation}`, {
+        method: "POST",
+        body: {
+          bootId,
+          sessionId: "s",
+          turnId: "turn",
+          requestId,
+          expectedRevision: 4,
+          interactionDecisionId: operation === "approve" ? "choice:accept" : "answer",
+          interactionRuntimeBootId: "runtime-one",
+          ...(operation === "approve" ? { approvalId: 7 } : { questionId: "q", answers: {} }),
+        },
+      });
+      expect(response.status).toBe(httpStatus);
+      expect(response.json()).toEqual(reason === null ? body : { ...body, reason });
+      expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+    },
+  );
+
   it("preserves a correlated provider's explicit reason on receipt replay", async () => {
     await pendingInteractionSnapshot({
       executionMode: "dsh-follower",

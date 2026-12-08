@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import type { FileReferenceLines } from "@agentkib/conversation-state";
 import type { InlineArtifactImage } from "./inline-artifact-image-cache";
 
 export type InlineFileImage = {
@@ -6,12 +7,14 @@ export type InlineFileImage = {
   load(path: string, signal: AbortSignal): Promise<InlineArtifactImage | undefined>;
 };
 
+export type OpenTranscriptFile = (path: string, lines?: FileReferenceLines) => void;
+
 export type TranscriptLinkActivation = "default" | "alternate" | "external" | "panel";
 export type TranscriptPreviewRequest = { url: string; sequence: number };
 
 export const TranscriptFileLinks = createContext<
   | {
-      open?: (path: string) => void;
+      open?: OpenTranscriptFile;
       reveal?(path: string): void;
       inlineImage?: InlineFileImage;
       openWeb?: (url: URL, activation: TranscriptLinkActivation) => boolean;

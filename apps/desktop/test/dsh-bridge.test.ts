@@ -26,6 +26,7 @@ import {
   SESSION_EVENT_NOTIFICATION,
   sessionProviderCapabilities,
   type DshBridgeHistoryRecord,
+  type SessionActivity,
   type SessionSubscription,
   type DshBridgeSessionState,
   type SubagentCatalog,
@@ -83,6 +84,7 @@ import {
   startIdlePrompt,
 } from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
+import activityProjections from "./fixtures/session-activities/dsh-projections.json";
 import {
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
@@ -5143,6 +5145,7 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
         kind: "subagent",
         title: "Check the build",
         status: "completed",
+        startedAt: "2023-11-14T22:13:20.000Z",
       },
     ]);
     expect((await legacy()).agents).toEqual([]);
@@ -5170,6 +5173,49 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
       return result;
     });
     expect((await read())?.agents[0]?.status).toBe("completed");
+  });
+
+  it("projects DSH activity labels without using the provider name or guessing an ending", async () => {
+    const { bridge, dsh } = await fixture();
+    const sessionId = "ak-session-a";
+    for (const child of activityProjections.subagentCatalog) {
+      dsh.spawnChild("session-a", child.id, child.label ?? "");
+    }
+    type FixtureTimings = typeof activityProjections.subagentTiming;
+    const timings: Record<string, FixtureTimings[keyof FixtureTimings]> =
+      activityProjections.subagentTiming;
+    const projections = dsh.ctx.sessionController.projections;
+    vi.spyOn(dsh.ctx.sessionController, "projections").mockImplementation(async (request) => {
+      const result = await projections(request);
+      if (result && request.sessionId === "session-a") {
+        result.values.subagentCatalog = activityProjections.subagentCatalog;
+      }
+      const timing = timings[request.sessionId];
+      if (result && timing) result.values.subagentTiming = timing;
+      return result;
+    });
+
+    const catalog = await bridge.activitySubagents(
+      sessionId,
+      bridge.activitySubagentScope(sessionId),
+    );
+    const activities = withSessionActivities(bridge.live(sessionId, true), catalog)
+      .activities as SessionActivity[];
+    expect(activities.map(({ title, status, startedAt }) => [title, status, startedAt])).toEqual([
+      ["Review permissions", "running", "2026-12-02T00:05:00.000Z"],
+      ["Review the index", "completed", "2026-12-02T00:07:00.000Z"],
+      ["Check the preview", "completed", "2026-12-02T00:06:00.000Z"],
+      ["", "unknown", "2026-12-02T00:04:00.000Z"],
+      ["Compare reference notes", "stopped", "2026-12-02T00:03:00.000Z"],
+      ["Check build output", "completed", "2026-12-02T00:02:00.000Z"],
+      ["Check build output", "completed", "2026-12-02T00:01:00.000Z"],
+      ["Review the migrations", "completed", "2026-12-02T00:00:00.000Z"],
+      ["", "unknown", undefined],
+    ]);
+    expect(new Set(activities.map(({ id }) => id)).size).toBe(activities.length);
+    expect(activities.every((activity) => !Object.hasOwn(activity, "endedAt"))).toBe(true);
+    const names = (await bridge.request({ operation: "subagents", sessionId })) as SubagentCatalog;
+    expect(names.agents.filter(({ name }) => name === "DeepSeek Harness")).toHaveLength(2);
   });
 
   it("remembers the commands it ran, so a lost reply can be settled", async () => {

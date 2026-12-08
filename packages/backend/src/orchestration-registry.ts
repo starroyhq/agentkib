@@ -518,18 +518,32 @@ export class LeadRegistry {
     })?.reason;
   }
 
-  /** Every lead, with any restart migration projected without writing it back. */
-  list(): Lead[] {
+  #listRecords() {
     const database = this.#open();
     try {
       return (
         database.prepare("SELECT record FROM orchestration_leads").all() as Array<{
           record: string;
         }>
-      ).map((row) => this.#readRecord(row.record).lead);
+      ).map((row) => this.#readRecord(row.record));
     } finally {
       database.close();
     }
+  }
+
+  /** Every lead, with any restart migration projected without writing it back. */
+  list(): Lead[] {
+    return this.#listRecords().map(({ lead }) => lead);
+  }
+
+  /** Workers hidden from the projection still occupy slots in the assignment ledger. */
+  assignmentSnapshot(sessionId: string): { leads: Lead[]; assignedWorkers: number } {
+    const records = this.#listRecords();
+    const target = records.find(({ lead }) => lead.sessionId === sessionId);
+    return {
+      leads: records.map(({ lead }) => lead),
+      assignedWorkers: target ? target.lead.lanes.length + target.unsupportedLanes.length : 0,
+    };
   }
 
   /** The lead a session is a lane of, if any. */

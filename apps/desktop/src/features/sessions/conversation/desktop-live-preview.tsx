@@ -3,6 +3,7 @@ import { ArrowLeft, ExternalLink } from "lucide-react";
 import { localPreviewLabel, type LocalPreviewTarget } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
 import { api } from "@/core/api";
+import { DesktopWebLinkPreview } from "./desktop-web-link-preview";
 import {
   LivePreviewFrame,
   LivePreviewPicker,
@@ -11,7 +12,19 @@ import {
 } from "@agentkib/session-ui";
 
 /** Pages served on this computer, shown directly: the desktop app runs where the server runs. */
-export function LivePreview({ page, live, locale }: LivePreviewProps) {
+export function LivePreview(props: LivePreviewProps) {
+  if (props.linkRequest)
+    return (
+      <DesktopWebLinkPreview
+        locale={props.locale}
+        linkRequest={props.linkRequest}
+        onClose={props.onClose}
+      />
+    );
+  return <LocalLivePreview {...props} />;
+}
+
+function LocalLivePreview({ page, live, locale }: LivePreviewProps) {
   const copy = livePreviewCopy(locale);
   const [selected, setSelected] = useState<{ target: LocalPreviewTarget; frameUrl: string }>();
   const [address, setAddress] = useState("");

@@ -638,7 +638,7 @@ export async function readFiles(
  * 会话的工作目录，只用来摆放回复里的相对路径，不扩大文件授权。
  * 读不到时返回 undefined，相对路径按工作区根目录解析，与以前一致。
  */
-async function sessionDirectory(
+export async function sessionDirectory(
   svc: WebAccessService,
   sessionId: string,
 ): Promise<string | undefined> {

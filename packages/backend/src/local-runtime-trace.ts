@@ -282,6 +282,15 @@ const claudeOwnerProbeFailures = [
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
+export type SessionSnapshotReadTrace = {
+  kind: "session-snapshot-read";
+  session: string;
+  phase: "slow" | "failed" | "recovered";
+  durationMs: number;
+  consecutiveFailures: number;
+  reason?: RemoteErrorCode;
+};
+
 const devinUsageProbeFailures = [
   "platform-unsupported",
   "pty-unavailable",
@@ -368,6 +377,7 @@ export type LocalRuntimeTraceEvent =
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | SessionSnapshotReadTrace
   | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
   | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
@@ -665,6 +675,28 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
         duration(durationMs)
       )
         return { kind: "read-deadline", method, phase, durationMs };
+      break;
+    }
+    case "session-snapshot-read": {
+      const { session, phase, durationMs, consecutiveFailures } = value;
+      if (
+        typeof session !== "string" ||
+        !/^[0-9a-f]{16}$/.test(session) ||
+        !duration(durationMs) ||
+        !counter(consecutiveFailures)
+      )
+        break;
+      if (phase === "slow" || phase === "recovered")
+        return { kind: "session-snapshot-read", session, phase, durationMs, consecutiveFailures };
+      if (phase === "failed")
+        return {
+          kind: "session-snapshot-read",
+          session,
+          phase,
+          durationMs,
+          consecutiveFailures,
+          reason: localRuntimeTraceReason(value.reason) ?? REMOTE_ERROR_CODES.requestFailed,
+        };
       break;
     }
     case "request": {

@@ -144,10 +144,10 @@ export function workerToolTransportFailure(
   return result;
 }
 
-export function preserveWorkerOutcome(record: () => void): void {
+export function preserveWorkerOutcome<T>(record: () => T): T | undefined {
   const started = performance.now();
   try {
-    record();
+    return record();
   } catch {
     traceWorkerFailure("worker-bookkeeping", started, codes.workerControlRecordFailed);
   }
@@ -355,8 +355,8 @@ export function recordWorkerControl(
   operation: Parameters<typeof addLeadRecord>[1],
   requestId: string,
   outcome: WorkerControlOutcome | string,
-) {
-  preserveWorkerOutcome(() => {
+): boolean {
+  const recorded = preserveWorkerOutcome(() => {
     registry.update(leadId, (current) => {
       if (
         (operation === "send" && outcome === "not-dispatched") ||
@@ -371,5 +371,7 @@ export function recordWorkerControl(
         outcome === "not-dispatched" ? "refused" : outcome,
       );
     });
+    return true;
   });
+  return recorded ?? false;
 }

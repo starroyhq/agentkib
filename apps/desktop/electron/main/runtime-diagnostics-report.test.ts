@@ -151,6 +151,47 @@ describe("local runtime diagnostics report", () => {
     expect(result.trace.ignoredLines).toBe(1);
   });
 
+  it("exports bounded slow, failed and recovered snapshot diagnostics with fixed fields", async () => {
+    const [current] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const slow = row("session-snapshot-read", {
+      session: SESSION,
+      phase: "slow",
+      durationMs: 2_000,
+      consecutiveFailures: 0,
+    });
+    const failed = {
+      ...slow,
+      at: AT + 1,
+      phase: "failed",
+      durationMs: 10_000,
+      consecutiveFailures: 1,
+      reason: REMOTE_ERROR_CODES.deadlineExceeded,
+    };
+    const recovered = {
+      ...slow,
+      at: AT + 2,
+      phase: "recovered",
+      durationMs: 20,
+      consecutiveFailures: 1,
+    };
+    await writeFile(
+      current!,
+      ndjson(
+        ...Array.from({ length: 51 }, (_, i) => ({ ...slow, at: AT - i })),
+        { ...failed, sessionId: "private-session", path: "/private/path" },
+        recovered,
+        { ...failed, session: "private-session" },
+      ),
+    );
+    const result = await readRuntimeDiagnostics(directory);
+    expect(result.trace.counts["session-snapshot-read"]).toBe(53);
+    expect(result.trace.ignoredLines).toBe(1);
+    expect(result.recentSnapshotReads).toHaveLength(50);
+    expect(result.recentSnapshotReads.slice(0, 3)).toEqual([recovered, failed, slow]);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   it("exports the latest Devin usage failures with only fixed stages and verified versions", async () => {
     const [current] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });

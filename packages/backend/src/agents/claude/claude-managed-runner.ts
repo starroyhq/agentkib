@@ -48,7 +48,7 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
-import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
+import { claudeUsageLimitHit, isAutoContinueText, type UsageLimitHit } from "../../usage-limit";
 import {
   claudeResultDetails,
   claudeResultError,
@@ -88,6 +88,7 @@ import {
   MAX_LINE,
   MAX_TEXT,
   claudeAssistantSnapshot,
+  claudeSubmittedUserItem,
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
@@ -1952,6 +1953,7 @@ export class ClaudeManagedRunnerProcess {
   #firstTurnId?: string;
   #firstUserItem?: Record<string, unknown>;
   #firstReplyItem?: Record<string, unknown>;
+  #publishedUserInput?: ConversationEvent & Record<string, unknown>;
   #subagentEpoch = randomUUID();
   readonly #blockEvidence = new ClaudeStreamBlocks();
 
@@ -2283,6 +2285,12 @@ export class ClaudeManagedRunnerProcess {
   /** What was ignored or refused so far, by category. Counts only; for diagnostics and tests. */
   get protocolDiagnostics() {
     return this.state.diagnostics.snapshot();
+  }
+
+  get publishedUserInput() {
+    return this.#publishedUserInput?.id === this.state.turnId
+      ? this.#publishedUserInput
+      : undefined;
   }
 
   /** The first prompt and latest reply, available only while this worker is retained. */
@@ -3277,23 +3285,15 @@ export class ClaudeManagedRunnerProcess {
       // The turn already ended; its duration is presentation only.
     }
   }
-
   #conversationItems(frame: JsonObject): Array<{ index: number; item: Record<string, unknown> }> {
     const items: Array<{ index: number; item: Record<string, unknown> }> = [];
-    const origin = frameOrigin(frame);
-    // State ignores these frames; projecting their tools would still mutate the conversation.
-    if (origin.kind === "unattributed") return items;
+    // The activity projection already processes child frames before this parent-only view.
+    if (frameOrigin(frame).kind !== "main") return items;
     const blocks = Array.isArray(frame.message?.content) ? frame.message.content : [];
     if (frame.type === "user") {
-      // A sub-agent's first user frame is the prompt that drives it; it is not the user's message.
-      const mainThread = origin.kind === "main";
       const id =
-        (mainThread &&
-          typeof frame.uuid === "string" &&
-          uuidPattern.test(frame.uuid) &&
-          frame.uuid) ||
-        (mainThread &&
-          typeof frame.message?.id === "string" &&
+        (typeof frame.uuid === "string" && uuidPattern.test(frame.uuid) && frame.uuid) ||
+        (typeof frame.message?.id === "string" &&
           uuidPattern.test(frame.message.id) &&
           frame.message.id) ||
         "";
@@ -3357,10 +3357,9 @@ export class ClaudeManagedRunnerProcess {
           item.tool_status = block.is_error === true ? "failed" : "completed";
           const toolInput = this.#toolInputs.get(toolId);
           const plan = toolInput?.plan;
-          // A failed, sub-agent or late result cannot replace this turn's progress.
+          // A failed or late result cannot replace this turn's progress.
           if (
             plan &&
-            mainThread &&
             this.state.status !== "idle" &&
             plan.turnId === this.state.turnId &&
             block.is_error !== true &&
@@ -3422,7 +3421,6 @@ export class ClaudeManagedRunnerProcess {
             this.#toolInputs.delete(oldest);
           }
         const plan =
-          origin.kind === "main" &&
           block.name === "TodoWrite" &&
           this.state.status !== "idle" &&
           Array.isArray(block.input?.todos)
@@ -3434,7 +3432,6 @@ export class ClaudeManagedRunnerProcess {
     }
     return items;
   }
-
   async #write(input: JsonObject | (() => JsonObject), beforeWrite?: () => void): Promise<void> {
     const child = this.#child;
     if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
@@ -3484,6 +3481,7 @@ export class ClaudeManagedRunnerProcess {
               : "create-permission-unconfirmed",
         );
       beforeWrite?.();
+      const opensTurn = submitsUserMessage && this.#pendingDispatch !== undefined;
       if (submitsUserMessage) {
         this.#pendingDispatch?.();
         this.#pendingDispatch = undefined;
@@ -3491,7 +3489,7 @@ export class ClaudeManagedRunnerProcess {
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
       await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
       if (submitsUserMessage) this.#wroteUserMessage = true;
-      if (firstTurn) {
+      if (opensTurn) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
         // replaces this event instead of showing a second bubble.
         try {
@@ -3501,14 +3499,20 @@ export class ClaudeManagedRunnerProcess {
           const content = item?.item.content;
           // Claude supplies the authoritative invocation for slash commands, which can use
           // a different UUID from the submitted frame.
-          if (item && typeof content === "string" && !parseClaudeSlashCommand(content)) {
-            const clipped = truncateUtf8(content);
-            this.#firstUserItem = {
-              ...item.item,
-              content: clipped.content,
-              truncated: clipped.truncated,
-            };
-            this.#emit("item-upsert", this.#firstUserItem, this.state.snapshot());
+          if (
+            item &&
+            typeof content === "string" &&
+            !parseClaudeSlashCommand(content) &&
+            !isAutoContinueText(content)
+          ) {
+            const userItem = claudeSubmittedUserItem(
+              String(frame.uuid),
+              content,
+              Number(item.item.attachment_count),
+            );
+            if (firstTurn) this.#firstUserItem = userItem;
+            this.#emit("item-upsert", userItem, this.state.snapshot());
+            this.#publishedUserInput = userItem;
           }
         } catch {
           // Presentation cannot fail a write that has already reached stdin.
@@ -3519,7 +3523,6 @@ export class ClaudeManagedRunnerProcess {
       release();
     }
   }
-
   async #writeInteraction(
     prepare: (deferCommit: (commit: () => void) => void) => JsonObject,
     beforeDispatch?: () => void,
@@ -3540,7 +3543,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   /**
    * Record the mode the CLI runs in. A mode that cannot be selected clears the effective
    * selection, so `settings.current` never shows a stale plan or default beside an observed
@@ -3550,7 +3552,6 @@ export class ClaudeManagedRunnerProcess {
     this.#observedPermissionMode = mode;
     this.#effectiveSettings.permissionMode = isClaudePermissionMode(mode) ? mode : null;
   }
-
   /**
    * Sends a control request and waits for its acknowledgement. Without its own `timeoutMs` a
    * request that goes unanswered ends the worker; with one, the caller decides what follows.
@@ -3590,7 +3591,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   #controlResponse(frame: JsonObject): void {
     const response = frame.response;
     const requestId = response?.request_id;
@@ -3608,7 +3608,6 @@ export class ClaudeManagedRunnerProcess {
     }
     pending.resolve(response.response ?? {});
   }
-
   #rejectControls(error: Error): void {
     for (const pending of this.#controls.values()) {
       clearTimeout(pending.timer);
@@ -3616,7 +3615,6 @@ export class ClaudeManagedRunnerProcess {
     }
     this.#controls.clear();
   }
-
   #notify(deferPublish?: boolean): void {
     this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
       this.#fail("claude-steering-start-unconfirmed"),
@@ -3631,7 +3629,6 @@ export class ClaudeManagedRunnerProcess {
       }
     }
   }
-
   /**
    * `code` marks a reason AgentKib can explain to the user; the stored reason is then
    * `<code>: <detail>` and the UI shows the explanation. Other failures keep their plain text.
@@ -3668,7 +3665,6 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error(reason));
     void this.#killOnFailure();
   }
-
   async #killOnFailure(): Promise<void> {
     if (!this.#child || this.#stopping || this.#cleanupError) return;
     try {
@@ -3680,7 +3676,6 @@ export class ClaudeManagedRunnerProcess {
       this.#notify();
     }
   }
-
   async #terminate(): Promise<void> {
     // Failure cleanup and host shutdown can arrive together for the same owned process tree.
     if (this.#terminating) return this.#terminating;
@@ -3692,7 +3687,6 @@ export class ClaudeManagedRunnerProcess {
       if (this.#terminating === terminating) this.#terminating = undefined;
     }
   }
-
   /** Call only after the owned tree has been proved exited. */
   dropExitedWorker(): void {
     this.#child = undefined;
@@ -3705,7 +3699,6 @@ export class ClaudeManagedRunnerProcess {
     this.#initializing = undefined;
     this.#cleanupError = null;
   }
-
   async #terminateWorker(): Promise<void> {
     this.#steeringDeadline.clear();
     const child = this.#child;

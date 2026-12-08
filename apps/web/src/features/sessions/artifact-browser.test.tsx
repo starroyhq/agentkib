@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactElement, ReactNode } from "react";
+import { useState, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import type { ArtifactEntry, ArtifactTicket } from "@agentkib/web-client";
@@ -15,6 +15,7 @@ import {
   ArtifactPanel,
   ArtifactWorkspace,
   SessionArtifactBrowser,
+  SafeMarkdown,
   SessionPlatformProvider,
   type ArtifactBrowserControls,
   type SessionArtifactBrowserProps,
@@ -112,6 +113,96 @@ describe("ArtifactBrowser", () => {
     await screen.findByRole("button", { name: "report.txt" });
     return view;
   }
+  it("opens the authorized file from a transcript path and resolves it only on click", async () => {
+    session.client.request
+      .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })
+      .mockResolvedValueOnce({ artifact: report });
+    function Transcript() {
+      const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
+      return (
+        <ArtifactWorkspace
+          onOpenFile={{ open: (path) => setReference({ path, serial: 1 }) }}
+          browser={<ArtifactBrowser open={!!reference} reference={reference} showTrigger={false} />}
+        >
+          <SafeMarkdown
+            text={"File: `src/report.txt:12`. \n[Another label](file:///project/other.txt)"}
+          />
+        </ArtifactWorkspace>
+      );
+    }
+    render(<Transcript />);
+    expect(session.client.request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "src/report.txt:12" }));
+    expect(await screen.findByText("Text from the authorized file")).toBeVisible();
+    expect(session.client.request.mock.calls.map(([path]) => path)).toEqual([
+      "files/workspaces",
+      "artifacts/resolve?workspaceId=workspace&sessionId=session-one&reference=src%2Freport.txt",
+      "files/text?workspaceId=workspace&artifactId=report&revision=revision-report",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Back to list" }));
+    expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
+  });
+
+  it("loads only visible Markdown thumbnails and uses the small file chip after the sixth", async () => {
+    const observed = new Map<Element, () => void>();
+    class Observer {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        observed.set(target, () =>
+          this.callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          ),
+        );
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    const load = vi.fn(async () => ({
+      snapshot: () => "blob:fixture",
+      subscribe: () => () => undefined,
+      release: vi.fn(),
+      discard: vi.fn(),
+    }));
+    const open = vi.fn();
+    const pictures = Array.from(
+      { length: 7 },
+      (_, i) => `![Picture ${i}](images/image-${i}.png)`,
+    ).join("\n\n");
+    render(
+      <ArtifactWorkspace
+        onOpenFile={{ open, inlineImage: { scope: "fixture", load } }}
+        browser={null}
+      >
+        <SafeMarkdown
+          text={
+            pictures + "\n\n`images/inline.png`\n\n![External](https://example.test/remote.png)"
+          }
+        />
+      </ArtifactWorkspace>,
+    );
+    expect(load).not.toHaveBeenCalled();
+    expect(observed.size).toBe(6);
+    const showFirst = observed.get(
+      screen.getByRole("button", { name: "Picture 0" }).parentElement!.parentElement!,
+    )!;
+    await act(async () => showFirst());
+    expect(load.mock.calls).toHaveLength(1);
+    expect(screen.getByRole("img", { name: "Picture 0" })).toHaveAttribute("src", "blob:fixture");
+    fireEvent.click(screen.getByRole("button", { name: "Picture 6" }));
+    expect(open).toHaveBeenCalledExactlyOnceWith("images/image-6.png");
+  });
+
+  it("shows the same unavailable state when a reference does not resolve", async () => {
+    session.client.request
+      .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })
+      .mockResolvedValueOnce({ artifact: null });
+    render(<ArtifactBrowser open reference={{ path: "missing.md", serial: 1 }} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Content unavailable");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(session.client.request).toHaveBeenCalledTimes(2);
+  });
+
   it("retries the failed artifact listing and removes the retry when it succeeds", async () => {
     session.client.request
       .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })

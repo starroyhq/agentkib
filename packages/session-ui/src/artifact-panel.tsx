@@ -2,8 +2,10 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type ComponentType,
   type ReactNode,
   type RefObject,
@@ -11,6 +13,7 @@ import {
 import type { Dialog } from "@base-ui/react/dialog";
 import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
+import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 
 export interface ArtifactPanelsUI {
   ResizablePanelGroup: ComponentType<GroupProps>;
@@ -27,43 +30,86 @@ export interface ArtifactPanelsUI {
 
 export interface ArtifactPanelProps {
   children: ReactNode;
+  alternate?: ReactNode;
   labelledBy: string;
   onClose: () => void;
 }
 
-const ArtifactWidthContext = createContext<RefObject<number> | null>(null);
+type PreviewPlacement = "overlay" | "center" | "pinned";
+const previewWidth = 360;
+const ArtifactWidthContext = createContext<{
+  width: RefObject<number>;
+  previewPlacement?: PreviewPlacement;
+} | null>(null);
+
+function placementForPreview(stage: number): PreviewPlacement {
+  if (stage < 720 + previewWidth) return "overlay";
+  if (stage < 768 + 2 * (previewWidth + 40)) return "center";
+  return "pinned";
+}
 
 export function ArtifactWorkspace({
   children,
   browser,
+  onOpenFile,
+  onOpenWeb,
+  canPreviewWeb,
+  webPreviewOpen = false,
 }: {
   children: ReactNode;
   browser: ReactNode;
+  onOpenFile?: ComponentProps<typeof TranscriptFileLinks>["value"];
+  onOpenWeb?: (url: URL, activation: TranscriptLinkActivation) => boolean;
+  canPreviewWeb?: boolean;
+  webPreviewOpen?: boolean;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   const width = useRef(360);
+  const stage = useRef<HTMLDivElement>(null);
+  const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
+  useLayoutEffect(() => {
+    if (!webPreviewOpen || !stage.current) return;
+    const node = stage.current;
+    const read = () => setPlacement(placementForPreview(node.clientWidth));
+    read();
+    const observer = new ResizeObserver(read);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [webPreviewOpen]);
+  const previewPlacement = webPreviewOpen ? placement : undefined;
   return (
-    <ArtifactWidthContext value={width}>
-      <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1">
-        <ResizablePanel
-          id="conversation"
-          minSize="35%"
-          className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
+    <ArtifactWidthContext value={{ width, previewPlacement }}>
+      <div ref={stage} className="relative flex min-h-0 min-w-0 flex-1">
+        <ResizablePanelGroup
+          orientation="horizontal"
+          className="mx-auto min-h-0 min-w-0 flex-1"
+          style={previewPlacement === "center" ? { maxWidth: 768 + previewWidth + 24 } : undefined}
         >
-          {children}
-        </ResizablePanel>
-        {browser}
-      </ResizablePanelGroup>
+          <ResizablePanel
+            id="conversation"
+            minSize="35%"
+            className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
+          >
+            <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
+              {children}
+            </TranscriptFileLinks>
+          </ResizablePanel>
+          {browser}
+        </ResizablePanelGroup>
+      </div>
     </ArtifactWidthContext>
   );
 }
 
 /** A stable portal host keeps media mounted when switching between docked and sheet layouts. */
-export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelProps) {
+export function ArtifactPanel({ children, alternate, labelledBy, onClose }: ArtifactPanelProps) {
   const { ResizableHandle, ResizablePanel, Sheet, SheetContent } = useSessionPlatform().components;
-  const width = useContext(ArtifactWidthContext);
+  const geometry = useContext(ArtifactWidthContext);
+  const width = geometry?.width;
+  const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
+  const docked = placement ? placement !== "overlay" : wide;
   useEffect(() => {
     const query = window.matchMedia("(min-width: 1280px)");
     const update = () => setWide(query.matches);
@@ -71,25 +117,40 @@ export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelPr
     return () => query.removeEventListener("change", update);
   }, []);
   useEffect(() => {
-    if (wide || !host) return;
+    if (docked || !host) return;
     const popup = host.querySelector<HTMLElement>('[data-slot="sheet-content"]');
     if (popup && !popup.contains(document.activeElement)) popup.focus();
-  }, [wide, host]);
+  }, [docked, host]);
+  const reservesWidth = placement ? placement === "center" : wide;
   const content = (
     <>
-      <div ref={setHost} className="h-full min-h-0 min-w-0" />
+      <div
+        ref={setHost}
+        className={
+          placement === "pinned"
+            ? "absolute inset-y-2.5 right-[18px] w-[360px]"
+            : "h-full min-h-0 min-w-0"
+        }
+      />
       {host && (
         <Sheet
           open
-          modal={!wide}
-          disablePointerDismissal={wide}
+          modal={!docked}
+          disablePointerDismissal={docked}
           onOpenChange={(open) => !open && onClose()}
         >
           <SheetContent
             container={host}
-            docked={wide}
-            role={wide ? "complementary" : "dialog"}
-            aria-modal={wide ? undefined : true}
+            docked={docked}
+            className={
+              placement === "overlay"
+                ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),360px)] rounded-xl border"
+                : placement
+                  ? "rounded-xl border"
+                  : undefined
+            }
+            role={docked ? "complementary" : "dialog"}
+            aria-modal={docked ? undefined : true}
             aria-labelledby={labelledBy}
             finalFocus={() => {
               const active = document.activeElement;
@@ -97,7 +158,8 @@ export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelPr
               return true;
             }}
           >
-            {children}
+            {alternate}
+            <div className={alternate ? "hidden" : "contents"}>{children}</div>
           </SheetContent>
         </Sheet>
       )}
@@ -108,18 +170,24 @@ export function ArtifactPanel({ children, labelledBy, onClose }: ArtifactPanelPr
     <>
       <ResizableHandle
         aria-labelledby={labelledBy}
-        className={wide ? "transition-colors hover:bg-ring/40" : "hidden"}
+        className={
+          placement === "center"
+            ? "w-6 pointer-events-none"
+            : reservesWidth
+              ? "transition-colors hover:bg-ring/40"
+              : "hidden"
+        }
       />
       <ResizablePanel
         id="conversation-files"
-        defaultSize={wide ? width.current : 0}
-        minSize={wide ? 320 : 0}
-        maxSize={wide ? "55%" : 0}
+        defaultSize={reservesWidth ? (placement ? previewWidth : width.current) : 0}
+        minSize={reservesWidth ? (placement ? previewWidth : 320) : 0}
+        maxSize={reservesWidth ? (placement ? previewWidth : "55%") : 0}
         groupResizeBehavior="preserve-pixel-size"
         style={{ overflow: "visible" }}
         className="h-full min-h-0 min-w-0"
         onResize={(size) => {
-          if (wide && size.inPixels >= 320) width.current = size.inPixels;
+          if (!placement && wide && size.inPixels >= 320) width.current = size.inPixels;
         }}
       >
         {content}

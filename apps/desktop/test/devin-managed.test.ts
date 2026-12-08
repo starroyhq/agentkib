@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   copyFileSync,
@@ -14,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Commands } from "../../../packages/backend/src/commands";
 import {
   devinDesktopExecutables,
@@ -29,11 +30,13 @@ import {
   resolveDevinModel,
   type DevinRunnerHost,
 } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinRoleReadiness } from "../../../packages/backend/src/agents/devin/devin-role-readiness";
 import { devinSessionLock } from "../../../packages/backend/src/agents/devin/devin-session-lock";
 import { DevinSessionSettings } from "../../../packages/backend/src/agents/devin/devin-session-settings";
 import { fakeDevinAcp } from "./fixtures/fake-devin-acp";
 import { devinUsageLimitHit, holdUsageLimit } from "../../../packages/backend/src/usage-limit";
 import { collectUsage } from "../../../packages/backend/src/usage-providers";
+import { withSessionLockEvidence } from "../../../packages/backend/src/session-lock-evidence";
 
 const posix = process.platform !== "win32";
 const roots: string[] = [];
@@ -98,7 +101,217 @@ async function settled(runner: DevinManagedRunner) {
   throw new Error("runner did not settle");
 }
 
+function holdFirstDevinExit() {
+  const killProcess = process.kill.bind(process);
+  const stopped = Promise.withResolvers<void>();
+  let checked = Promise.withResolvers<void>();
+  let retiringPid: number | undefined;
+  let released = false;
+  const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid < 0 && signal === "SIGKILL" && retiringPid === undefined) {
+      retiringPid = -pid;
+      stopped.resolve();
+      return true;
+    }
+    if (pid === retiringPid && signal === 0) checked.resolve();
+    return killProcess(pid, signal);
+  });
+  const release = () => {
+    if (retiringPid === undefined || released) return;
+    released = true;
+    try {
+      killProcess(-retiringPid, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  };
+  return {
+    stopped: stopped.promise,
+    lockChecked: () => checked.promise,
+    nextCheck: () => {
+      checked = Promise.withResolvers<void>();
+    },
+    release,
+    restore() {
+      kill.mockRestore();
+      release();
+    },
+  };
+}
+
 describe.runIf(posix)("Devin managed runner", () => {
+  it("recognizes its live registered ACP writer on a stable lock", async () => {
+    const root = temp();
+    const nativeId = "known-session";
+    const devin = fakeDevinAcp(root, { holdSessionLock: true });
+    const finished = Promise.withResolvers<void>();
+    const runner = new DevinManagedRunner(root, nativeId, {
+      ...host(devin.file, () => [], []),
+      turnEnded: () => finished.resolve(),
+    });
+    devin.turn({ sleep: 30 });
+    let started = false;
+    try {
+      await runner.send("First message", 0, () => {});
+      started = true;
+      expect(await devinSessionLock(runner.host.environment, nativeId, runner.writerPid)).toBe(
+        "owned",
+      );
+      const lock = path.join(root, "cli", "session_locks", `${nativeId}.lock`);
+      utimesSync(lock, 1, 1);
+      expect(await devinSessionLock(runner.host.environment, nativeId, runner.writerPid)).toBe(
+        "unverified",
+      );
+    } finally {
+      runner.close();
+      if (started) await finished.promise;
+    }
+  });
+
+  it("waits for its ACP writer to exit before publishing idle and dispatching another turn", async () => {
+    const root = temp();
+    const nativeId = "known-session";
+    const devin = fakeDevinAcp(root, { holdSessionLock: true });
+    let finished = Promise.withResolvers<void>();
+    const runner = new DevinManagedRunner(root, nativeId, {
+      ...host(devin.file, () => [], []),
+      turnEnded: () => finished.resolve(),
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const held = holdFirstDevinExit();
+    try {
+      await runner.send("First message", 0, () => {});
+      await held.stopped;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runner.snapshot().sendEnabled).toBe(false);
+      held.release();
+      await finished.promise;
+      expect(runner.snapshot().sendEnabled).toBe(true);
+
+      finished = Promise.withResolvers<void>();
+      const beforeDispatch = vi.fn();
+      await runner.send("Second message", Number(runner.snapshot().revision), beforeDispatch);
+      await finished.promise;
+      expect(beforeDispatch).toHaveBeenCalledOnce();
+      expect(readFileSync(devin.log, "utf8").match(/^prompt /gm)).toHaveLength(2);
+    } finally {
+      held.restore();
+      vi.useRealTimers();
+      runner.close();
+    }
+  });
+
+  it.each([false, true])(
+    "limits waits after its own setup failure and rechecks the lock (new external writer: %s)",
+    async (external) => {
+      const root = temp();
+      const nativeId = "known-session";
+      const devin = fakeDevinAcp(root, { strictConfig: true, holdSessionLock: true });
+      const finished = Promise.withResolvers<void>();
+      const runner = new DevinManagedRunner(root, nativeId, {
+        ...host(devin.file, () => [], []),
+        turnEnded: () => finished.resolve(),
+      });
+      const beforeDispatch = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const held = holdFirstDevinExit();
+      try {
+        const rejected = expect(
+          runner.send("Wrong model", 0, beforeDispatch, { model: "not-offered" }),
+        ).rejects.toThrow("unsupported-model");
+        await held.stopped;
+        await vi.advanceTimersByTimeAsync(2_000);
+        await rejected;
+        expect(beforeDispatch).not.toHaveBeenCalled();
+
+        await withSessionLockEvidence(async (read) => {
+          let settled = false;
+          const pending = devinSessionLock(
+            runner.host.environment,
+            nativeId,
+            undefined,
+            "eligibility",
+          ).finally(() => {
+            settled = true;
+          });
+          await held.lockChecked();
+          await vi.advanceTimersByTimeAsync(1_999);
+          expect(settled).toBe(false);
+          await vi.advanceTimersByTimeAsync(1);
+          await expect(pending).resolves.toBe("unverified");
+          expect(read()).toEqual({
+            stage: "eligibility",
+            facts: {
+              currentWriter: false,
+              localExiting: true,
+              processAlive: true,
+              devinProcess: true,
+              processStartedBeforeLock: true,
+            },
+          });
+        });
+
+        held.nextCheck();
+        const next = runner.send("Retry after writer exit", 0, beforeDispatch);
+        await held.lockChecked();
+        expect(beforeDispatch).not.toHaveBeenCalled();
+        if (external) {
+          const externalDir = path.join(root, "external");
+          const executable = path.join(externalDir, "devin");
+          mkdirSync(externalDir);
+          copyFileSync("/bin/sleep", executable);
+          const replacement = spawn(executable, ["30"], { stdio: "ignore" });
+          const exited = once(replacement, "exit");
+          try {
+            await once(replacement, "spawn");
+            const lock = path.join(root, "cli", "session_locks", `${nativeId}.lock`);
+            writeFileSync(lock, String(replacement.pid));
+            const blocked = expect(next).rejects.toThrow("session-open-elsewhere");
+            held.release();
+            await blocked;
+            expect(beforeDispatch).not.toHaveBeenCalled();
+          } finally {
+            replacement.kill();
+            await exited;
+          }
+          await runner.send("Retry after external writer exit", 0, beforeDispatch);
+        } else {
+          held.release();
+          await next;
+        }
+        await finished.promise;
+        expect(beforeDispatch).toHaveBeenCalledOnce();
+        expect(readFileSync(devin.log, "utf8").match(/^prompt /gm)).toHaveLength(1);
+      } finally {
+        held.restore();
+        vi.useRealTimers();
+        runner.close();
+      }
+    },
+  );
+
+  it("keeps native lock refusals distinct from host lock evidence", async () => {
+    const root = temp();
+    const devin = fakeDevinAcp(root, { authError: "Session private-session-id is locked" });
+    const runner = new DevinManagedRunner(
+      root,
+      "known-session",
+      host(devin.file, () => [], []),
+    );
+    const beforeDispatch = vi.fn();
+    try {
+      await withSessionLockEvidence(async (read) => {
+        await expect(runner.send("Try to send", 0, beforeDispatch)).rejects.toThrow(
+          "session-open-elsewhere",
+        );
+        expect(read()).toEqual({ stage: "native" });
+      });
+      expect(beforeDispatch).not.toHaveBeenCalled();
+    } finally {
+      runner.close();
+    }
+  });
+
   it("anchors an exact ACP user message echo and skips ambiguous native identities", async () => {
     const root = temp();
     const devin = fakeDevinAcp(root);
@@ -635,6 +848,71 @@ describe("Devin run failures", () => {
   });
 });
 
+async function withHostPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  try {
+    return await run();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+it("refuses Devin eligibility and send when Windows cannot verify a live lock owner", async () => {
+  const root = temp();
+  const nativeId = "known-session";
+  const locks = path.join(root, "cli", "session_locks");
+  mkdirSync(locks, { recursive: true });
+  writeFileSync(path.join(locks, `${nativeId}.lock`), String(process.pid));
+  const environment = {
+    DEVIN_SESSIONS_DIR: root,
+    HOME: root,
+    USERPROFILE: root,
+    APPDATA: root,
+    LOCALAPPDATA: root,
+    PATH: root,
+  };
+  const store = {
+    workspacePath: () => root,
+    sessions: {
+      get: vi
+        .fn()
+        .mockReturnValue({ agent: "devin", workspace_id: "workspace", availability: "readable" }),
+      id: vi.fn(),
+      nativeRefHint: () => nativeId,
+    },
+  };
+  const executable = vi.fn(() => null);
+  const runner = new DevinManagedRunner(root, nativeId, {
+    ...host(path.join(root, "devin"), () => [], []),
+    environment,
+    executable,
+  });
+  const beforeDispatch = vi.fn();
+  const facts = { processAlive: true, devinProcess: false };
+  try {
+    await withHostPlatform("win32", async () => {
+      await withSessionLockEvidence(async (read) => {
+        const readiness = new DevinRoleReadiness();
+        expect
+          .soft(await readiness.refusal({ environment, store }, "session", "dispatch"))
+          .toBe("session-unavailable");
+        expect(read()).toMatchObject({ stage: "eligibility", facts });
+      });
+      await withSessionLockEvidence(async (read) => {
+        await expect
+          .soft(runner.send("Try to send", 0, beforeDispatch))
+          .rejects.toThrow(/^session-unavailable$/);
+        expect(read()).toMatchObject({ stage: "pre-send", facts });
+      });
+    });
+    expect(executable).not.toHaveBeenCalled();
+    expect(beforeDispatch).not.toHaveBeenCalled();
+  } finally {
+    runner.close();
+  }
+});
+
 describe.runIf(posix)("Devin session locks", () => {
   it("counts only a lock held by a running Devin process", async () => {
     const root = temp();
@@ -654,8 +932,22 @@ describe.runIf(posix)("Devin session locks", () => {
     const holder = spawn(fake, ["30"], { stdio: "ignore" });
     try {
       writeFileSync(path.join(locks, "held-session.lock"), `${holder.pid}\n`);
-      expect(await devinSessionLock(environment, "held-session")).toBe("external");
-      expect(await devinSessionLock(environment, "held-session", holder.pid)).toBe("owned");
+      await withSessionLockEvidence(async (read) => {
+        expect(await devinSessionLock(environment, "held-session", undefined, "pre-send")).toBe(
+          "external",
+        );
+        expect(read()).toEqual({
+          stage: "pre-send",
+          facts: {
+            currentWriter: false,
+            localExiting: false,
+            processAlive: true,
+            devinProcess: true,
+            processStartedBeforeLock: true,
+          },
+        });
+      });
+      expect(await devinSessionLock(environment, "held-session", holder.pid)).toBe("external");
       utimesSync(path.join(locks, "held-session.lock"), 1, 1);
       expect(await devinSessionLock(environment, "held-session")).toBe("free");
       writeFileSync(path.join(locks, "malformed.lock"), "unverified");

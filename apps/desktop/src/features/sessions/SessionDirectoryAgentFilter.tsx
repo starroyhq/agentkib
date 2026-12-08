@@ -99,6 +99,7 @@ export function SessionDirectoryAgentFilter({
     const Icon = left ? ChevronLeft : ChevronRight;
     return (
       <div
+        data-agent-filter-edge={left ? "left" : "right"}
         className={cn(
           "pointer-events-none absolute inset-y-0 z-10 flex w-7 items-center before:absolute before:inset-0",
           "before:[background:linear-gradient(var(--agent-filter-fade-direction),var(--agent-filter-fade-surface)_0_4px,transparent)]",

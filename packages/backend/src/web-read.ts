@@ -274,6 +274,7 @@ export class WebReadRequests {
       compactingRejection,
     });
     this.#antigravity = new AntigravitySessionProvider({
+      projectAgentPlatform: providerPolicy.projectAgentPlatform,
       store,
       sessions,
       dataDir,

@@ -1,7 +1,9 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
+import { reportSessionLockEvidence, type SessionLockFacts } from "../../session-lock-evidence";
 import { readAcpProcessStart } from "../acp/native-launch";
+import { acpStartTime, devinAcpProcess, DEVIN_EXIT_WAIT_MS } from "./devin-acp-processes";
 import { devinSessionHome } from "./devin-sessions";
 
 export const DEVIN_NATIVE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -77,40 +79,89 @@ function processExists(pid: number): boolean | null {
   }
 }
 
-async function externalOwner(lock: Lock): Promise<DevinLockState> {
-  const alive = processExists(lock.pid);
-  if (alive === false) return "free";
-  if (alive === null) return "unverified";
-  // Without an exact process identity, a live PID remains a possible owner on Windows.
-  if (process.platform === "win32") return "external";
+async function externalOwner(lock: Lock, facts: SessionLockFacts): Promise<DevinLockState> {
+  if (process.platform === "win32") return "unverified";
   const observation = await readAcpProcessStart(lock.pid);
-  if (!observation) return processExists(lock.pid) === false ? "free" : "unverified";
-  const start = Date.parse(observation.slice(0, 24));
-  if (!Number.isFinite(start)) return "unverified";
+  const alive = processExists(lock.pid);
+  facts.processAlive = alive === true;
+  if (alive === false) return "free";
+  if (alive !== true || !observation) return "unverified";
+  const start = acpStartTime(observation);
+  if (start === undefined) return "unverified";
   // ps reports whole seconds. A process that started after the lock was written reused its PID.
-  if (start > lock.modifiedAt) return "free";
-  return /^devin(?:\.exe)?$/i.test(path.basename(observation.slice(24).trim()))
-    ? "external"
-    : "unverified";
+  facts.processStartedBeforeLock = start <= lock.modifiedAt;
+  facts.devinProcess = /^devin(?:\.exe)?$/i.test(path.basename(observation.slice(24).trim()));
+  if (!facts.processStartedBeforeLock) return "free";
+  return facts.devinProcess ? "external" : "unverified";
 }
 
 export async function devinSessionLock(
   environment: NodeJS.ProcessEnv,
   nativeId: string,
   ownPid?: number,
+  stage?: "eligibility" | "pre-send",
 ): Promise<DevinLockState> {
   if (!DEVIN_NATIVE_ID.test(nativeId)) return "unverified";
   const root = directory(environment);
   const file = path.join(root, `${nativeId}.lock`);
-  try {
+  const deadline = performance.now() + DEVIN_EXIT_WAIT_MS;
+  const facts: SessionLockFacts = {
+    currentWriter: false,
+    localExiting: false,
+    processAlive: false,
+    devinProcess: false,
+    processStartedBeforeLock: false,
+  };
+  const inspect = async (mayWait: boolean): Promise<DevinLockState> => {
     if (!(await lockDirectory(root))) return "free";
     const lock = await lockAt(file);
     if (!lock) return "free";
-    if (lock.pid === ownPid && processExists(lock.pid) === true) return "owned";
-    const state = await externalOwner(lock);
+    const alive = processExists(lock.pid);
+    const local = devinAcpProcess(lock.pid);
+    facts.currentWriter = local !== undefined && local.isAlive() && lock.pid === ownPid;
+    facts.localExiting = local !== undefined && !local.client.transportOpen;
+    facts.processAlive = alive === true;
+    facts.devinProcess = local !== undefined;
+    facts.processStartedBeforeLock =
+      local?.startedAt !== undefined && local.startedAt <= lock.modifiedAt;
+    let state: DevinLockState;
+    if (alive === false) {
+      state = "free";
+    } else if (
+      alive === true &&
+      facts.currentWriter &&
+      !facts.localExiting &&
+      facts.processStartedBeforeLock
+    ) {
+      state = "owned";
+    } else if (local) {
+      const exited = mayWait && (await local.waitForExit(deadline - performance.now()));
+      return exited ? inspect(false) : "unverified";
+    } else {
+      state = alive === true ? await externalOwner(lock, facts) : "unverified";
+    }
     const current = await lockAt(file);
-    return current?.identity === lock.identity && current.pid === lock.pid ? state : "unverified";
-  } catch {
-    return "unverified";
+    if (current?.identity !== lock.identity || current.pid !== lock.pid) return "unverified";
+    if (
+      state === "owned" &&
+      (!local?.isAlive() || !local.client.transportOpen || devinAcpProcess(lock.pid) !== local)
+    )
+      return "unverified";
+    return state;
+  };
+  let timer: NodeJS.Timeout | undefined;
+  let state: DevinLockState;
+  try {
+    state = await Promise.race([
+      inspect(true).catch(() => "unverified" as const),
+      new Promise<DevinLockState>((resolve) => {
+        timer = setTimeout(() => resolve("unverified"), DEVIN_EXIT_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
+  if (stage && (state === "external" || state === "unverified"))
+    reportSessionLockEvidence({ stage, facts: { ...facts } });
+  return state;
 }

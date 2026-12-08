@@ -11,6 +11,7 @@ import {
   type DelegationAuthorizationSource,
   type LocalRuntimeTraceContext,
   type LocalRuntimeTraceEvent,
+  type SessionSnapshotReadTrace,
 } from "./local-runtime-trace";
 import { BACKEND_INITIALIZE } from "./migration";
 import { hrtimeMs, LOCAL_RUNTIME_POWER, LOCAL_RUNTIME_SCOPE_SHADOW } from "./local-runtime-ipc";
@@ -315,10 +316,7 @@ export class LocalRuntimeActivity {
       sessionId.length > 0 &&
       sessionId.length <= 256
     )
-      context.session = createHmac("sha256", this.#sessionKey)
-        .update(sessionId)
-        .digest("hex")
-        .slice(0, 16);
+      context.session = this.#sessionTraceId(sessionId);
     if (this.#active.size < MAX_TRACKED_REQUESTS) this.#active.add(context);
     this.#activeCount++;
     const controlRequestId =
@@ -353,6 +351,14 @@ export class LocalRuntimeActivity {
 
   record(event: LocalRuntimeTraceEvent) {
     if (!this.#closed) this.trace.record(event);
+  }
+
+  #sessionTraceId(id: string) {
+    return createHmac("sha256", this.#sessionKey).update(id).digest("hex").slice(0, 16);
+  }
+
+  recordSessionSnapshotRead(id: string, event: Omit<SessionSnapshotReadTrace, "session">) {
+    if (id && id.length <= 256) this.record({ ...event, session: this.#sessionTraceId(id) });
   }
 
   recordDelegationAuthorizationPause(
@@ -438,6 +444,13 @@ export function localRuntimeTraceActive(): boolean {
 
 export function recordLocalRuntimeTrace(event: LocalRuntimeTraceEvent) {
   runtimeActivity?.record(event);
+}
+
+export function recordSessionSnapshotRead(
+  id: string,
+  event: Omit<SessionSnapshotReadTrace, "session">,
+) {
+  runtimeActivity?.recordSessionSnapshotRead(id, event);
 }
 
 export function recordDelegationAuthorizationPause(

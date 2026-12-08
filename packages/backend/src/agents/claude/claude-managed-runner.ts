@@ -7,6 +7,13 @@ import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
+import {
+  ClaudeManagedContextUsage,
+  claudePostCompactionUsage,
+  countClaudeInputUsage,
+  ordinaryClaudeInputUsage,
+  reportClaudeContextWindow,
+} from "./claude-managed-context-usage";
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { rememberClaudeTaskTitle, trackedClaudeTask } from "./claude-activity-history";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
@@ -163,6 +170,7 @@ export type ClaudeRunnerTerminalResult = {
   costUsd: number | null;
 };
 export type ClaudeRunnerOptions = {
+  usageSnapshot?: Record<string, unknown>;
   /** Disposable CLI initialization. The auto probe uses the same feature settings as a session. */
   catalogOnly?: true | "auto-permission";
   model?: string;
@@ -319,7 +327,6 @@ export class ClaudeRunnerState {
   usageModel: string | null = null;
   usageReportId = 0;
   readonly #usageGeneration = createContextUsageGeneration();
-  modelWindows = new Map<string, number>();
   lastOutcome: string | null = null;
   exitedForegroundTurnId?: string;
   foregroundBashContract = false;
@@ -388,6 +395,7 @@ export class ClaudeRunnerState {
   // What was ignored or refused, by category. Not part of any snapshot or checkpoint.
   readonly diagnostics = new ClaudeProtocolDiagnostics();
 
+  contextReading?: ClaudeManagedContextUsage;
   constructor(readonly sessionId: string) {}
 
   checkpoint() {
@@ -419,7 +427,6 @@ export class ClaudeRunnerState {
       activity: this.activity,
       usageModel: this.usageModel,
       usageReportId: this.usageReportId,
-      modelWindows: new Map(this.modelWindows),
       lastOutcome: this.lastOutcome,
       exitedForegroundTurnId: this.exitedForegroundTurnId,
       foregroundBashContract: this.foregroundBashContract,
@@ -460,7 +467,6 @@ export class ClaudeRunnerState {
       usageModel: this.usageModel,
       usageReportId: this.usageReportId,
       model: this.model,
-      modelWindows: this.modelWindows,
       initialized: this.initialized,
       initId: this.initId,
       rateLimitInfo: this.rateLimitInfo,
@@ -485,6 +491,8 @@ export class ClaudeRunnerState {
 
   snapshot(): ClaudeRunnerSnapshot {
     const max = Math.floor((512 * 1024 - 2) / 6);
+    const usage =
+      this.contextReading?.project(this.contextUsage, this.usageModel) ?? this.contextUsage;
     let end = 0;
     for (const character of this.streamText) {
       const next = end + character.length;
@@ -502,7 +510,7 @@ export class ClaudeRunnerState {
       model: this.model,
       tokenUsage: this.usage,
       usage: projectContextUsage(
-        { ...this.contextUsage, reportGeneration: this.#usageGeneration },
+        { ...usage, reportGeneration: this.#usageGeneration },
         this.revision,
       )!,
       activity: this.activity,
@@ -936,8 +944,7 @@ export class ClaudeRunnerState {
         const event = frame.event;
         if (event?.type === "message_start") {
           if (object(event.message)) this.workerProgress++;
-          if (this.activity !== "compacting") this.#pendingUsage();
-          this.#observeUsage(event.message);
+          this.#observeUsage(event.message, true);
           this.streamItemId = "";
           this.streamItemText = "";
           this.streamMessageId =
@@ -1052,23 +1059,11 @@ export class ClaudeRunnerState {
         const failed = unsuccessfulClaudeResult(frame, hostInput || undefined);
         if (this.foregroundTasks.size && !failed)
           throw new Error("Claude result with unresolved foreground tasks");
-        // result usage is a per-turn aggregate; only the latest main-loop API input
-        // report measures context occupancy. modelUsage supplies the native limit.
-        if (object(frame.modelUsage) && this.usageModel) {
-          const window = frame.modelUsage[this.usageModel]?.contextWindow;
-          if (Number.isSafeInteger(window) && window > 0) {
-            this.modelWindows.set(this.usageModel, window);
-            const waitingForWindow =
-              this.contextUsage.state === "pending" &&
-              this.contextUsage.reason === "model-context-window-unavailable";
-            this.contextUsage = {
-              ...this.contextUsage,
-              contextWindow: window,
-              state: waitingForWindow ? "ready" : this.contextUsage.state,
-              reason: waitingForWindow ? undefined : this.contextUsage.reason,
-            };
-          }
-        }
+        this.contextUsage = reportClaudeContextWindow(
+          this.contextUsage,
+          this.usageModel,
+          frame.modelUsage,
+        );
         if (!this.initialized) throw new Error("Claude resume failed before initialization");
         if (!this.turnId || this.status === "idle")
           throw new ClaudeProtocolError(
@@ -1137,7 +1132,10 @@ export class ClaudeRunnerState {
         this.#turnEnded(this.terminalResult.success ? "succeeded" : "cancelled");
         break;
       case "system":
-        if (frame.subtype === "init" && typeof frame.model === "string") this.model = frame.model;
+        if (frame.subtype === "init" && typeof frame.model === "string") {
+          this.model = frame.model;
+          this.contextReading?.observeModel(frame.model);
+        }
         if (frame.subtype === "init")
           this.apiKeySource =
             typeof frame.apiKeySource === "string" &&
@@ -1174,9 +1172,15 @@ export class ClaudeRunnerState {
             this.activity = null;
           }
         }
-        if (frame.subtype === "compact_boundary") {
+        if (frame.subtype === "compact_boundary" && frameOrigin(frame).kind === "main") {
           this.activity = null;
-          this.#staleUsage();
+          const post = claudePostCompactionUsage(frame.compact_metadata, this.usageReportId + 1);
+          if (post) {
+            this.contextUsage = post;
+            this.usageModel = null;
+            this.usageReportId++;
+            this.contextReading?.observeCompaction(post);
+          } else this.#staleUsage();
         }
         if (
           [
@@ -1249,54 +1253,33 @@ export class ClaudeRunnerState {
     };
   }
 
-  #observeUsage(message: unknown): void {
-    if (!object(message)) return;
-    if (!object(message.usage) || message.model === "<synthetic>") return;
-    if (typeof message.model !== "string" || !message.model) {
+  #observeUsage(message: unknown, requestStarted = false): void {
+    if (this.activity === "compacting") return;
+    const model = object(message) ? message.model : undefined;
+    if (model === "<synthetic>") return;
+    const usage = ordinaryClaudeInputUsage(object(message) ? message.usage : undefined);
+    if (usage === null) return;
+    if (requestStarted || (typeof model === "string" && model && model !== this.usageModel))
+      this.#pendingUsage();
+    this.contextReading?.observeModel(model);
+    if (!usage) return;
+    if (typeof model !== "string" || !model) {
       this.#staleUsage("model-context-window-unavailable");
       return;
     }
-    let usage = message.usage;
-    if (Array.isArray(usage.iterations)) {
-      const iteration = [...usage.iterations]
-        .reverse()
-        .find((item) => object(item) && !["advisor_message", "compaction"].includes(item.type));
-      if (object(iteration) && ["message", "fallback_message"].includes(iteration.type))
-        usage = iteration;
-      else if (usage.iterations.length) return;
-    }
-    const input = usage.input_tokens;
-    const cacheRead = usage.cache_read_input_tokens ?? 0;
-    const cacheCreation = usage.cache_creation_input_tokens ?? 0;
-    if (
-      ![input, cacheRead, cacheCreation].every((value) => Number.isSafeInteger(value) && value >= 0)
-    ) {
-      this.#staleUsage("invalid-context-report");
-      return;
-    }
-    const usedTokens = input + cacheRead + cacheCreation;
-    if (!Number.isSafeInteger(usedTokens)) {
+    const usedTokens = countClaudeInputUsage(usage);
+    if (usedTokens === undefined) {
       this.#staleUsage("invalid-context-report");
       return;
     }
     this.usage = structuredClone(usage);
-    this.usageModel = message.model;
-    this.model = message.model;
-    const contextWindow = this.modelWindows.get(message.model);
-    // A report received during compaction is a candidate, not proof that the
-    // ordinary request now uses the compacted context. A later normal report
-    // must restore its current qualification, even if the native limit is known.
-    const compacting = this.activity === "compacting";
+    this.usageModel = model;
+    this.model = model;
     this.contextUsage = {
       available: true,
-      state: compacting || contextWindow === undefined ? "pending" : "ready",
-      ...(compacting
-        ? { reason: "context-report-pending" }
-        : contextWindow === undefined
-          ? { reason: "model-context-window-unavailable" }
-          : {}),
+      state: "pending",
+      reason: "model-context-window-unavailable",
       usedTokens,
-      ...(contextWindow !== undefined ? { contextWindow } : {}),
       reportId: ++this.usageReportId,
       updatedAt: new Date().toISOString(),
     };
@@ -1975,6 +1958,7 @@ export class ClaudeManagedRunnerProcess {
     if (!["darwin", "linux", "win32"].includes(process.platform))
       throw new Error("managed Claude process supervision is unavailable");
     this.state = new ClaudeRunnerState(sessionId);
+    this.state.contextReading = new ClaudeManagedContextUsage(options.usageSnapshot);
     this.state.revision = revision;
     this.state.foregroundBashContract = foregroundBashContract;
     // Keep background work on the platform where those native frames and cleanup
@@ -2207,9 +2191,12 @@ export class ClaudeManagedRunnerProcess {
         if (next.permissionMode === "auto" && ack.mode !== "auto")
           throw new Error("unsupported-permission-mode");
       }
+      const modelChanged = next.model !== this.#settings.model;
       this.#settings = next;
       this.#effectiveSettings = { ...this.#effectiveSettings, ...settings };
       // The CLI acknowledged the change, so this is the mode it now runs in.
+      if (modelChanged)
+        this.state.contextReading?.observeSelection(next.model ?? "default", this.#models);
       if (settings.permissionMode !== undefined) this.#observePermission(settings.permissionMode);
       this.#settingsAcknowledged = true;
       this.state.revision++;
@@ -3078,6 +3065,11 @@ export class ClaudeManagedRunnerProcess {
           )
             this.#effectiveSettings.permissionMode ??= this.#settings.permissionMode;
           this.#effectiveSettings.model ??= this.#settings.model;
+          if (this.#effectiveSettings.model)
+            this.state.contextReading?.observeSelection(
+              this.#effectiveSettings.model,
+              this.#models,
+            );
           this.#effectiveSettings.effort ??= this.#settings.effort;
           this.#settingsAcknowledged = true;
         }

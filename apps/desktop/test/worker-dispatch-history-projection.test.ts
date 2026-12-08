@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
-import type { Lane } from "../../../packages/backend/src/orchestration-registry";
+import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 
-const lead = { sessionId: "lead", deviceId: "desktop" };
+const leadId = "lead";
 const lane: Lane = {
   id: "lane",
   name: "Worker 1",
@@ -19,6 +19,24 @@ const lane: Lane = {
   reportedTurns: [],
   lastReport: null,
 };
+function dispatchFixture(dataDir: string) {
+  const registry = new LeadRegistry(dataDir, "fixture-boot");
+  registry.registerWorkers(
+    leadId,
+    () => [lane],
+    null,
+    () => ({
+      sessionId: leadId,
+      deviceId: "desktop",
+      createdAt: lane.createdAt,
+      paused: false,
+      reason: null,
+      scope: { workspaceIds: [lane.workspaceId], policies: [], maxLanes: 1, maxAutoTurns: 1 },
+    }),
+  );
+  return { lead: registry.get(leadId)!, ledger: new WorkerDispatchLedger(registry) };
+}
+
 const requestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
 const forwardedId = "c08064e7-66e8-4303-bb7f-4d23910f821e";
 function result(
@@ -39,19 +57,20 @@ function result(
 
 it("reads the durable status from the sending lead and strips unverified cards", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-"));
-  const ledger = new WorkerDispatchLedger(dataDir);
+  const { lead, ledger } = dispatchFixture(dataDir);
   try {
     const request = { requestId, operation: "queue-add" as const, text: "Prepare the fix" };
-    ledger.remember(lead, lane, request, "Regression", request.text.length, false);
+    ledger.registerTask(lead, lane, request, "Regression", request.text.length, undefined)!();
     ledger.initial(request, { controlOutcome: "accepted" }, "queued");
-    ledger.remember(
+    ledger.registerTask(
       lead,
       lane,
       { ...request, requestId: forwardedId },
       undefined,
       request.text.length,
-      true,
-    );
+      undefined,
+      () => undefined,
+    )!();
     const event = result(requestId);
     const forward = result(forwardedId);
     const wrongTool = {
@@ -105,10 +124,10 @@ it("reads the durable status from the sending lead and strips unverified cards",
 
 it("keeps the original send card off subsequent refusals in history and live updates", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-"));
-  const ledger = new WorkerDispatchLedger(dataDir);
+  const { lead, ledger } = dispatchFixture(dataDir);
   try {
     const request = { requestId, operation: "queue-add" as const, text: "Original work" };
-    ledger.remember(lead, lane, request, undefined, request.text.length, false);
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
     ledger.initial(request, { controlOutcome: "accepted" }, "queued");
     const original = result(requestId);
     const refusal = {

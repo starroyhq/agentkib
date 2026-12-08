@@ -303,7 +303,7 @@ async function settledWithin(promise: Promise<void>, ms: number): Promise<boolea
   }
 }
 
-/** Short-lived, bounded Codex app-server reader for metadata-only thread requests. */
+/** Short-lived, bounded Codex app-server connection for thread metadata. */
 export class CodexAppServerReader {
   #sessions = new Map<CodexAppServerSession, string>();
   #active = 0;
@@ -383,8 +383,11 @@ export class CodexAppServerReader {
     executable: string,
     workspace: string,
     home: string,
-    calls: Array<[method: string, params: unknown]>,
+    calls: Array<
+      [method: string, params: unknown, onDispatch?: (session: CodexAppServerSession) => void]
+    >,
     validateResult?: (index: number, result: unknown) => void,
+    onCloseConfirmed?: () => void,
   ): Promise<unknown[]> {
     if (this.#closed) throw new Error("Codex app-server reader is closed");
     if (calls.length === 0 || calls.length > 16) throw new Error("invalid-app-server-call-count");
@@ -418,8 +421,10 @@ export class CodexAppServerReader {
       );
       if (this.#closed) throw new Error("Codex app-server reader is closed");
       const results: unknown[] = [];
-      for (const [index, [method, params]] of calls.entries()) {
-        const result = await opened.request(method, params);
+      for (const [index, [method, params, onDispatch]] of calls.entries()) {
+        const result = onDispatch
+          ? await opened.request(method, params, () => onDispatch(opened))
+          : await opened.request(method, params);
         validateResult?.(index, result);
         results.push(result);
       }
@@ -428,6 +433,7 @@ export class CodexAppServerReader {
       // A timed-out termination still occupies a slot until the child and its stdio close.
       await session?.close();
       release();
+      if (session) onCloseConfirmed?.();
     }
   }
 }

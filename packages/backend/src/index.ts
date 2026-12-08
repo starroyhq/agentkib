@@ -1026,7 +1026,6 @@ export class TypeScriptBackend {
         // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
         // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        // A Codex session AgentKib runs, once its web services are loaded (#requestLead loads them).
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
@@ -3470,6 +3469,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>

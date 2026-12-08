@@ -503,6 +503,14 @@ export class LeadRegistry {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
   }
 
+  /** Read the lead at the serial queue's existing write boundary without opening another writer. */
+  readReportLead(database: DatabaseSync, sessionId: string): Lead | null {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
+    return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
+  }
+
   userDelegationPaused(sessionId: string): boolean {
     return this.pauseReason(sessionId) === "user-paused";
   }

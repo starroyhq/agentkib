@@ -48,6 +48,7 @@ import {
   LeadReportNotDispatched,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
+import { defaultLeadScope } from "../../../packages/backend/src/orchestration-registry";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
@@ -98,7 +99,13 @@ function usageLine(label: string, used: number, resetsAt: number) {
  */
 function fixture(
   userDelegationPaused?: (sessionId: string) => boolean,
-  observeEvent?: (event: Event) => void,
+  {
+    observeEvent,
+    serialLeadReports,
+  }: {
+    observeEvent?: (event: Event) => void;
+    serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+  } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -367,6 +374,7 @@ process.on("SIGHUP", () => process.exit(0));
         checkDeferredCodexSend: () => "revoked",
         deferredCodexSendResult: () => undefined,
         userDelegationPaused,
+        serialLeadReports,
       },
     );
     cleanups.push(() => web.closeAsync());
@@ -569,6 +577,122 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       } finally {
         await releaseWriter?.();
       }
+    },
+  );
+
+  it.each(["same owner", "released", "paused", "different device"] as const)(
+    "checks the Lead again at the Devin prompt boundary after queue acceptance (%s)",
+    async (scenario) => {
+      let orchestration: OrchestrationService | undefined;
+      const f = fixture(undefined, { serialLeadReports: () => orchestration?.serialLeadReports });
+      const deviceId = "lead-device";
+      const returned = Promise.withResolvers<string>();
+      const reports = new MessageLeadReports({
+        dataDir: () => f.root,
+        live: f.live,
+        queue: async () => null,
+        receipt: leadReportReceiptReader(() => f.root),
+        control: (value, report) =>
+          f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      const service = new OrchestrationService(
+        f.root,
+        "boot",
+        {
+          control: (value) => f.web.managedControl(value),
+          live: f.live,
+          events: async () => [],
+          session: () => ({ agent: "devin", workspaceId: "workspace" }),
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === f.id,
+        async (id, device, text, guard, reportId, _timing, options) => {
+          const merged = await reports.send(id, device, text, guard, reportId, options);
+          returned.resolve(device);
+          return merged;
+        },
+      );
+      orchestration = service;
+      cleanups.push(() => service.close());
+      const registry = service.registry;
+      registry.create({
+        sessionId: f.id,
+        deviceId,
+        createdAt: "2026-12-07T00:00:00.000Z",
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      const initialEnded = Promise.withResolvers<string>();
+      const reportEnded = Promise.withResolvers<string>();
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId) initialEnded.resolve(turnId);
+        },
+      });
+      f.turn({ hold: true });
+      await expect(f.send("Already running")).resolves.toMatchObject({ accepted: true });
+      const reportId = randomUUID();
+      await expect(
+        reports.send(f.id, deviceId, "Queued report", () => true, reportId),
+      ).resolves.toBe(false);
+      expect(readControlReceipt(f.root, { requestId: reportId, deviceId })).toMatchObject({
+        status: "accepted",
+        operation: "queue-add",
+      });
+      f.turn();
+      const initialTurnId = await initialEnded.promise;
+      const [session] = await f.web.serialScheduleList();
+      const next = session!.next!;
+      const attempt = {
+        sessionId: f.id,
+        runtimeBootId: session!.runtimeBootId,
+        expectedRevision: session!.revision,
+        itemId: next.itemId,
+        requestId: next.requestId,
+        deviceId,
+      };
+      const prepared = await f.web.serialSchedule({ operation: "schedule-prepare", ...attempt });
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId && turnId !== initialTurnId) reportEnded.resolve(turnId);
+        },
+      });
+      if (scenario === "released") registry.remove(f.id);
+      if (scenario === "paused") service.pause(f.id, "user-paused");
+      if (scenario === "different device") service.resume(f.id, "new-device");
+      const result = await f.web.serialSchedule({
+        ...attempt,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      });
+      if (scenario !== "same owner") {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "access_changed",
+        });
+        expect(readControlReceipt(f.root, { requestId: next.requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+        });
+        if (scenario === "released") {
+          expect(f.log("prompts.log")).toBe("Already running\n");
+          return;
+        }
+        if (scenario === "paused") {
+          expect(f.log("prompts.log")).toBe("Already running\n");
+          expect(registry.get(f.id)?.reportDeliveries).toMatchObject([{ text: "Queued report" }]);
+          service.resume(f.id, deviceId);
+        }
+        expect(await returned.promise).toBe(scenario === "paused" ? deviceId : "new-device");
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+      }
+      await reportEnded.promise;
+      expect(f.log("prompts.log")).toBe("Already running\nQueued report\n");
     },
   );
 
@@ -872,6 +996,61 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("models.log")).toBe("");
     expect(f.log("efforts.log")).toBe("max\n");
   });
+
+  it.each(["usage display", "staged setting", "completed turn", "workspace replacement"] as const)(
+    "validates Devin settings observed before a %s",
+    async (change) => {
+      const f = fixture();
+      const nativeModel = "swe-2-high";
+      f.models([
+        { slug: "swe-2", variants: [{ model_uid: nativeModel, max_context_tokens: 10_000 }] },
+      ]);
+      vi.spyOn(f.readers, "devinSessionModel").mockReturnValue(nativeModel);
+      const usage = vi.spyOn(f.readers, "devinLastContextInput").mockReturnValue({
+        usedTokens: 100,
+        updatedAt: "2026-11-16T00:00:00Z",
+      });
+      const read = () =>
+        f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id });
+      const observed = (await read()) as { revision: number };
+      const submit = () =>
+        f.control("settings", {
+          permissionMode: "smart",
+          expectedRevision: observed.revision,
+        });
+      if (change === "usage display") {
+        usage.mockReturnValue({ usedTokens: 200, updatedAt: "2026-11-16T00:01:00Z" });
+        expect(await read()).toMatchObject({ historicalUsage: { usedTokens: 200 } });
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(await read()).toMatchObject({ selected: { permissionMode: "smart" } });
+        return;
+      }
+      if (change === "staged setting") {
+        expect(await f.control("settings", { permissionMode: "auto" })).toMatchObject({
+          accepted: true,
+        });
+      } else if (change === "completed turn") {
+        expect(await f.send("A newer fixture turn")).toMatchObject({ accepted: true });
+        await f.ended();
+      } else {
+        const replacement = path.join(f.root, "replacement-workspace");
+        mkdirSync(replacement);
+        f.store.sql.run(
+          "UPDATE workspaces SET canonical_path=? WHERE id=?",
+          replacement,
+          "workspace",
+        );
+      }
+      if (change === "workspace replacement")
+        await expect(submit()).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "stale-or-disabled-control",
+        });
+      else await expect(submit()).rejects.toThrow("stale-or-disabled-control");
+      expect(await read()).not.toMatchObject({ selected: { permissionMode: "smart" } });
+    },
+  );
 
   it.each(["new settings", "legacy file"])(
     "uses the separate ACP thought level from %s",
@@ -2227,9 +2406,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       const startedAt = Date.now();
       const resetsAt = knownReset ? minuteAfter(60 * 60_000) : null;
       const quotaRead = Promise.withResolvers<void>();
-      const f = fixture(undefined, ({ type, payload }) => {
-        const limit = payload.usageLimit as { resetsAt?: number } | undefined;
-        if (knownReset && type === "state" && limit?.resetsAt === resetsAt) quotaRead.resolve();
+      const f = fixture(undefined, {
+        observeEvent: ({ type, payload }) => {
+          const limit = payload.usageLimit as { resetsAt?: number } | undefined;
+          if (knownReset && type === "state" && limit?.resetsAt === resetsAt) quotaRead.resolve();
+        },
       });
       vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace").mockImplementation((event) => {
         if (!knownReset && event.kind === "devin-usage-probe" && event.stage === "no-quota-data")

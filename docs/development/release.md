@@ -379,15 +379,18 @@ The GitHub `certum-signing` environment contains `CERTUM_USERNAME` and
 the release tag pattern for tagged builds.
 
 Electron-builder signs the application, uninstaller, and installer during NSIS
-packaging. Both Windows release jobs verify the certificate and timestamp and
+packaging on Windows x64 runners. ARM64 packaging uses the ARM64 Electron, Koffi,
+and relay binaries. Publication waits for the signed ARM64 installer to pass
+the installation smoke test on a native Windows ARM64 runner. Both Windows
+release jobs verify the certificate and timestamp and
 check the final EXE against the SHA-512 and size recorded in the update manifest.
 The publisher name in the packaged updater comes from the signing certificate.
 Keep the versioned EXE, blockmap, and architecture-specific update manifest
 together through publication and mirroring.
 
 Use the **Certum Signing Smoke** workflow with **build_candidate** to run the
-same signing and verification against the latest published source on both
-Windows runners. The signed EXEs are workflow artifacts. Regular artifact-only
+same signing, verification, and native Windows smoke tests against the latest
+published source. The signed EXEs are workflow artifacts. Regular artifact-only
 builds do not use the Certum credentials.
 
 ## macOS signing and notarization

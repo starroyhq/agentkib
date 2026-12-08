@@ -18,8 +18,11 @@ concurrency:
 
 jobs:
   sign-test-exe:
-    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    runs-on: windows-2025
     environment: certum-signing
+    concurrency:
+      group: certum-signing-session
+      queue: max
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -32,7 +35,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .signing-helpers
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            apps/desktop/scripts
           persist-credentials: false
 
       - name: Resolve the latest published AgentKib version
@@ -64,12 +69,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          WINDOWS_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           version=$(node -p "JSON.parse(require('fs').readFileSync('apps/desktop/package.json')).version")
           [[ "$RELEASE_TAG" == "v$version" ]]
-          if [[ "$RUNNER_ARCH" == X64 ]]; then
+          if [[ "$WINDOWS_ARCH" == x64 ]]; then
             RELEASE_SHA=$(git rev-parse HEAD) node .github/scripts/select-release-collectors.mjs
           fi
 
@@ -102,14 +108,36 @@ jobs:
         with:
           node-version: 22
 
-      - name: Prepare the Electron application
+      - name: Install desktop dependencies
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: bash
+        env:
+          WINDOWS_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "$WINDOWS_ARCH" == arm64 ]]; then
+            pnpm install --frozen-lockfile --cpu x64,arm64
+            # The released source predates cross-architecture Koffi staging.
+            cp "$GITHUB_WORKSPACE/.signing-helpers/apps/desktop/scripts/stage-backend-native.mjs" scripts/
+            echo "AGENTKIB_PACKAGE_ARCH=arm64" >> "$GITHUB_ENV"
+            echo "AGENTKIB_QUOTA_TARGET=aarch64-pc-windows-msvc" >> "$GITHUB_ENV"
+          else
+            pnpm install --frozen-lockfile
+          fi
+
+      - name: Prepare the Windows quota collector
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: pwsh
+        run: pnpm quota:prepare
+
+      - name: Build the Electron application
         if: inputs.build_candidate
         working-directory: published-source/apps/desktop
         shell: bash
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm quota:prepare
           pnpm quota:stage
           pnpm build:electron
 
@@ -187,14 +215,10 @@ jobs:
           "$checksum  $installer" | Set-Content -Encoding ascii "$installer.sha256"
 
       - name: Smoke-test the signed installer
-        if: inputs.build_candidate
+        if: inputs.build_candidate && matrix.arch == 'x64'
         working-directory: published-source
         shell: pwsh
-        env:
-          WINDOWS_ARCH: ${{ matrix.arch }}
-        run: |
-          ./.github/scripts/smoke-test-windows-installer.ps1 `
-            -SearchRoot apps/desktop/release-electron -SkipQuota:($env:WINDOWS_ARCH -eq 'arm64')
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron
 
       - name: Upload the signed candidate
         if: inputs.build_candidate
@@ -208,3 +232,26 @@ jobs:
             published-source/apps/desktop/release-electron/latest.yml
           if-no-files-found: error
           retention-days: 7
+
+  native-arm64-smoke:
+    if: inputs.build_candidate
+    needs: sign-test-exe
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Check out the installer smoke test
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Download signed ARM64 candidate
+        uses: actions/download-artifact@v8
+        with:
+          pattern: agentkib-*-certum-win-arm64
+          merge-multiple: true
+          path: signed-candidate
+          digest-mismatch: error
+      - name: Smoke-test the signed installer on native ARM64
+        shell: pwsh
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot signed-candidate -SkipQuota

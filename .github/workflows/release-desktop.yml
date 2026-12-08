@@ -841,7 +841,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            apps/desktop/scripts
       - name: Download signed ARM64 installer
         uses: actions/download-artifact@v8
         with:

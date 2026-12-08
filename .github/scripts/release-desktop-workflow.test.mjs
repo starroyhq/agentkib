@@ -222,6 +222,10 @@ test("Windows releases sign both NSIS architectures before staging update metada
   assert.equal(nativeSmoke["runs-on"], "windows-11-arm");
   assert.deepEqual(nativeSmoke.needs, ["preflight", "desktop"]);
   assert.equal(expression(nativeSmoke.if), shouldPublish);
+  assert.deepEqual(checkout(nativeSmoke).with["sparse-checkout"].trim().split("\n"), [
+    ".github/scripts",
+    "apps/desktop/scripts",
+  ]);
   assert.equal(
     named(nativeSmoke, "Download signed ARM64 installer").with.name,
     "agentkib-desktop-windows-arm64-preview",
@@ -231,6 +235,18 @@ test("Windows releases sign both NSIS architectures before staging update metada
     assert.ok(assets.includes(`_windows-${arch}.exe.blockmap\n`));
     assert.ok(assets.includes(`_windows-${arch}.exe.blockmap.sha256\n`));
   }
+});
+
+test("the ARM64 candidate smoke test checks out the startup probe dependencies", async () => {
+  const candidate = parseDocument(
+    await readFile(new URL("../workflows/certum-signing-smoke.yml", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(candidate.errors, []);
+  const nativeSmoke = candidate.toJS().jobs["native-arm64-smoke"];
+  assert.deepEqual(checkout(nativeSmoke).with["sparse-checkout"].trim().split("\n"), [
+    ".github/scripts",
+    "apps/desktop/scripts",
+  ]);
 });
 
 test("publishing requires successful tests, verified platform packages and an unchanged tag", () => {

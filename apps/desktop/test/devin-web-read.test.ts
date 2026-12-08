@@ -47,6 +47,7 @@ import {
   LeadReportNotDispatched,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
+import { defaultLeadScope } from "../../../packages/backend/src/orchestration-registry";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
@@ -94,7 +95,10 @@ function usageLine(label: string, used: number, resetsAt: number) {
  * and the model and permission mode set on it (as AgentKib names the mode); its interactive REPL
  * answers `/usage` with the panel in `usage-panel`, or says it has no data.
  */
-function fixture(userDelegationPaused?: (sessionId: string) => boolean) {
+function fixture(
+  userDelegationPaused?: (sessionId: string) => boolean,
+  serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, "workspace"),
@@ -350,6 +354,7 @@ process.on("SIGHUP", () => process.exit(0));
         checkDeferredCodexSend: () => "revoked",
         deferredCodexSendResult: () => undefined,
         userDelegationPaused,
+        serialLeadReports,
       },
     );
     cleanups.push(() => web.closeAsync());
@@ -550,6 +555,122 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       } finally {
         await releaseWriter?.();
       }
+    },
+  );
+
+  it.each(["same owner", "released", "paused", "different device"] as const)(
+    "checks the Lead again at the Devin prompt boundary after queue acceptance (%s)",
+    async (scenario) => {
+      let orchestration: OrchestrationService | undefined;
+      const f = fixture(undefined, () => orchestration?.serialLeadReports);
+      const deviceId = "lead-device";
+      const returned = Promise.withResolvers<string>();
+      const reports = new MessageLeadReports({
+        dataDir: () => f.root,
+        live: f.live,
+        queue: async () => null,
+        receipt: leadReportReceiptReader(() => f.root),
+        control: (value, report) =>
+          f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      const service = new OrchestrationService(
+        f.root,
+        "boot",
+        {
+          control: (value) => f.web.managedControl(value),
+          live: f.live,
+          events: async () => [],
+          session: () => ({ agent: "devin", workspaceId: "workspace" }),
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === f.id,
+        async (id, device, text, guard, reportId, _timing, options) => {
+          const merged = await reports.send(id, device, text, guard, reportId, options);
+          returned.resolve(device);
+          return merged;
+        },
+      );
+      orchestration = service;
+      cleanups.push(() => service.close());
+      const registry = service.registry;
+      registry.create({
+        sessionId: f.id,
+        deviceId,
+        createdAt: "2026-12-07T00:00:00.000Z",
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      const initialEnded = Promise.withResolvers<string>();
+      const reportEnded = Promise.withResolvers<string>();
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId) initialEnded.resolve(turnId);
+        },
+      });
+      f.turn({ hold: true });
+      await expect(f.send("Already running")).resolves.toMatchObject({ accepted: true });
+      const reportId = randomUUID();
+      await expect(
+        reports.send(f.id, deviceId, "Queued report", () => true, reportId),
+      ).resolves.toBe(false);
+      expect(readControlReceipt(f.root, { requestId: reportId, deviceId })).toMatchObject({
+        status: "accepted",
+        operation: "queue-add",
+      });
+      f.turn();
+      const initialTurnId = await initialEnded.promise;
+      const [session] = await f.web.serialScheduleList();
+      const next = session!.next!;
+      const attempt = {
+        sessionId: f.id,
+        runtimeBootId: session!.runtimeBootId,
+        expectedRevision: session!.revision,
+        itemId: next.itemId,
+        requestId: next.requestId,
+        deviceId,
+      };
+      const prepared = await f.web.serialSchedule({ operation: "schedule-prepare", ...attempt });
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId && turnId !== initialTurnId) reportEnded.resolve(turnId);
+        },
+      });
+      if (scenario === "released") registry.remove(f.id);
+      if (scenario === "paused") service.pause(f.id, "user-paused");
+      if (scenario === "different device") service.resume(f.id, "new-device");
+      const result = await f.web.serialSchedule({
+        ...attempt,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      });
+      if (scenario !== "same owner") {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "access_changed",
+        });
+        expect(readControlReceipt(f.root, { requestId: next.requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+        });
+        if (scenario === "released") {
+          expect(f.log("prompts.log")).toBe("Already running\n");
+          return;
+        }
+        if (scenario === "paused") {
+          expect(f.log("prompts.log")).toBe("Already running\n");
+          expect(registry.get(f.id)?.reportDeliveries).toMatchObject([{ text: "Queued report" }]);
+          service.resume(f.id, deviceId);
+        }
+        expect(await returned.promise).toBe(scenario === "paused" ? deviceId : "new-device");
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+      }
+      await reportEnded.promise;
+      expect(f.log("prompts.log")).toBe("Already running\nQueued report\n");
     },
   );
 

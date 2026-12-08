@@ -1,3 +1,9 @@
+import {
+  appendClaudeQueuedInput,
+  claudeWorkerControlInput,
+} from "../../../packages/backend/src/agents/claude/claude-host-control-input";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,11 +25,11 @@ const lane: Lane = {
   reportedTurns: [],
   lastReport: null,
 };
-function dispatchFixture(dataDir: string) {
+function dispatchFixture(dataDir: string, worker = lane) {
   const registry = new LeadRegistry(dataDir, "fixture-boot");
   registry.registerWorkers(
     leadId,
-    () => [lane],
+    () => [worker],
     null,
     () => ({
       sessionId: leadId,
@@ -160,6 +166,82 @@ it("keeps the original send card off subsequent refusals in history and live upd
     expect(projection.projectConversation(lead.sessionId, original)).toEqual(projectedOriginal);
     for (const event of rejected) {
       expect(projection.projectConversation(lead.sessionId, event)).toEqual(event);
+    }
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("evicts a dispatch card and its mapping without removing the queued work", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-retention-"));
+  const worker = { ...lane, agent: "claude-code" as const };
+  const { lead, ledger } = dispatchFixture(dataDir, worker);
+  const store = new ClaudeHostStateStore(dataDir, lead.bootId);
+  const enqueue = (id: string) => {
+    const request = { requestId: id, operation: "queue-add" as const, text: "Synthetic work" };
+    ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+    const control = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+    expect(
+      store.command(worker.sessionId, control, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(control, state, database, worker.sessionId, [], () => request.text),
+      ),
+    ).toMatchObject({ accepted: true });
+    ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+  };
+  try {
+    const next = "5fadc964-81b7-43b6-aa4f-b1075a935984";
+    const oldest = result(requestId);
+    const retained = result(forwardedId);
+    const projection = new SessionSentAttachments(dataDir, {});
+    enqueue(requestId);
+    enqueue(forwardedId);
+    const projectedOld = projection.projectConversation(leadId, oldest);
+    expect(projectedOld).toHaveProperty("worker_dispatch.dispatchId", requestId);
+
+    const db = openManagedLedger(dataDir)!;
+    try {
+      db.prepare(
+        `WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n<1998)
+         INSERT INTO worker_dispatches (
+           request_id, lead_id, worker_id, workspace_id, device_id,
+           operation, source, label, body_start, body_fingerprint, status
+         ) SELECT 'retained-fixture-' || n, ?, ?, ?, ?, 'send',
+           'worker-send', 'Worker 1', 0, 'fixture', 'sent' FROM fill`,
+      ).run(leadId, worker.sessionId, worker.workspaceId, lead.deviceId);
+      enqueue(next);
+
+      expect(
+        db
+          .prepare("SELECT dispatch_id FROM worker_dispatch_queue_items ORDER BY dispatch_id")
+          .all(),
+      ).toEqual([{ dispatch_id: next }, { dispatch_id: forwardedId }]);
+      expect(
+        store.peek(worker.sessionId)?.work.map(({ originRequestId, status }) => ({
+          originRequestId,
+          status,
+        })),
+      ).toEqual(
+        [requestId, forwardedId, next].map((id) => ({
+          originRequestId: id,
+          status: "pending",
+        })),
+      );
+      expect(projection.projectConversation(leadId, projectedOld)).toEqual(oldest);
+      expect(
+        snapshotHistoryFromPage(
+          { events: [projectedOld, retained], next_cursor: null },
+          dataDir,
+          leadId,
+        ).items,
+      ).toEqual([
+        oldest,
+        expect.objectContaining({
+          worker_dispatch: expect.objectContaining({ dispatchId: forwardedId, status: "queued" }),
+        }),
+      ]);
+    } finally {
+      db.close();
     }
   } finally {
     ledger.close();

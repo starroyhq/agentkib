@@ -227,7 +227,11 @@ export function AppSidebar(props: {
   ]);
 
   useEffect(() => {
-    if (!pendingDrawerFocusRef.current || active !== "sessions") return;
+    if (!pendingDrawerFocusRef.current) return;
+    if (active !== "sessions") {
+      pendingDrawerFocusRef.current = false;
+      return;
+    }
     const isDesktop =
       typeof window.matchMedia === "function"
         ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
@@ -242,10 +246,13 @@ export function AppSidebar(props: {
       target.focus();
       return true;
     };
-    const focusedNow = focusDrawerToggle();
-    if (focusedNow) pendingDrawerFocusRef.current = false;
+    if (focusDrawerToggle()) {
+      pendingDrawerFocusRef.current = false;
+      return;
+    }
     const raf = requestAnimationFrame(() => {
-      if (focusDrawerToggle()) pendingDrawerFocusRef.current = false;
+      focusDrawerToggle();
+      pendingDrawerFocusRef.current = false;
     });
     return () => cancelAnimationFrame(raf);
   }, [workerDrawerFocusTick, collapsed, mobileOpen, active]);

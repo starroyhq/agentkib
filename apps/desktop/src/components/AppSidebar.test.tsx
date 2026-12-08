@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useSyncExternalStore } from "react";
 import { UserTodoProvider } from "@agentkib/session-ui";
 import { WebClient } from "@agentkib/web-client";
 import userEvent from "@testing-library/user-event";
@@ -15,19 +16,41 @@ import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
 
+let mockDrawerState: "enabled" | "disabled" | "hidden" = "enabled";
+const mockDrawerListeners = new Set<() => void>();
+function setMockDrawerState(next: "enabled" | "disabled" | "hidden") {
+  mockDrawerState = next;
+  for (const listener of mockDrawerListeners) listener();
+}
+function subscribeMockDrawerState(listener: () => void) {
+  mockDrawerListeners.add(listener);
+  return () => {
+    mockDrawerListeners.delete(listener);
+  };
+}
+
 vi.mock("@/features/sessions/SessionDirectory", () => ({
-  SessionDirectory: () => (
-    <div>
-      <button type="button" data-session-entry="">
-        Example session
-      </button>
-      <section data-worker-drawer="">
-        <button type="button" className="worker-drawer-header-btn">
-          Worker (2)
+  SessionDirectory: () => {
+    const drawerState = useSyncExternalStore(subscribeMockDrawerState, () => mockDrawerState);
+    return (
+      <div>
+        <button type="button" data-session-entry="">
+          Example session
         </button>
-      </section>
-    </div>
-  ),
+        {drawerState !== "hidden" && (
+          <section data-worker-drawer="">
+            <button
+              type="button"
+              className="worker-drawer-header-btn"
+              disabled={drawerState === "disabled"}
+            >
+              Worker (2)
+            </button>
+          </section>
+        )}
+      </div>
+    );
+  },
 }));
 
 function mockDesktopLayout(desktop: boolean) {
@@ -46,7 +69,10 @@ function mockDesktopLayout(desktop: boolean) {
 
 describe("AppSidebar v8 navigation", () => {
   beforeAll(() => initializeI18n("en-US"));
-  beforeEach(() => useAppStore.getState().reset());
+  beforeEach(() => {
+    setMockDrawerState("enabled");
+    useAppStore.getState().reset();
+  });
   afterEach(cleanup);
 
   it.each([0, 2])(
@@ -655,4 +681,64 @@ describe("AppSidebar v8 navigation", () => {
       restore();
     }
   });
+
+  it.each(["hidden", "disabled"] as const)(
+    "clears pending Worker drawer focus when the drawer button is %s so later sidebar expand does not hijack focus",
+    async (initialState) => {
+      const restore = mockDesktopLayout(true);
+      try {
+        setMockDrawerState(initialState);
+        useAppStore.getState().setSidebarCollapsed(true);
+        function ShellHarness() {
+          const collapsed = useAppStore((state) => state.sidebarCollapsed);
+          return (
+            <div>
+              <button type="button">Outside control</button>
+              <AppSidebar
+                active="sessions"
+                entries={createGlobalNavigation(0)}
+                onNavigate={() => undefined}
+                onSettings={() => undefined}
+                collapsed={collapsed}
+                context={{ kind: "sessions" }}
+              />
+            </div>
+          );
+        }
+
+        render(<ShellHarness />);
+        act(() => {
+          useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+        });
+        await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
+        // Flush requestAnimationFrame so the failed drawer-focus attempt finishes.
+        await act(async () => {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        });
+
+        // Later an enabled drawer appears and the user manually collapses and re-expands the sidebar.
+        act(() => {
+          setMockDrawerState("enabled");
+        });
+        const drawerButton = screen.getByRole("button", { name: "Worker (2)" });
+        expect((drawerButton as HTMLButtonElement).disabled).toBe(false);
+        const outside = screen.getByRole("button", { name: "Outside control" });
+        outside.focus();
+        expect(document.activeElement).toBe(outside);
+
+        act(() => {
+          useAppStore.getState().setSidebarCollapsed(true);
+        });
+        act(() => {
+          useAppStore.getState().setSidebarCollapsed(false);
+        });
+        await act(async () => {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        });
+        expect(document.activeElement).not.toBe(drawerButton);
+      } finally {
+        restore();
+      }
+    },
+  );
 });

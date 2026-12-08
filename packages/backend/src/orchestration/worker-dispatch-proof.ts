@@ -24,7 +24,7 @@ function parseOutput(value: unknown): Record<string, unknown> | undefined {
   }
 }
 
-function requestIdFromOutput(output: unknown): string | undefined {
+export function workerDispatchRequestIdFromOutput(output: unknown): string | undefined {
   const value = typeof output === "string" ? parseOutput(output) : output;
   if (!isObject(value) || !Object.hasOwn(value, "requestId")) return undefined;
   const result = uuid.safeParse(value.requestId);
@@ -40,12 +40,12 @@ function antigravityRequestId(output: unknown): string | undefined {
     Object.hasOwn(result, "rawOutput") &&
     typeof result.contentText === "string"
   ) {
-    const raw = requestIdFromOutput(result.rawOutput);
-    const text = requestIdFromOutput(result.contentText);
+    const raw = workerDispatchRequestIdFromOutput(result.rawOutput);
+    const text = workerDispatchRequestIdFromOutput(result.contentText);
     if (raw && text && raw !== text) return undefined;
     return raw ?? text;
   }
-  return requestIdFromOutput(result);
+  return workerDispatchRequestIdFromOutput(result);
 }
 
 export function workerDispatchRequestId(event: Record<string, unknown>): string | undefined {
@@ -77,11 +77,11 @@ export function workerDispatchRequestId(event: Record<string, unknown>): string 
     const [output] = outputs;
     if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
       return undefined;
-    return requestIdFromOutput(output.text);
+    return workerDispatchRequestIdFromOutput(output.text);
   }
 
   if (id.startsWith("dsh-tool:") && name === "worker_send" && typeof event.content === "string")
-    return requestIdFromOutput(event.content);
+    return workerDispatchRequestIdFromOutput(event.content);
 
   // ACP can mark a tool call completed even on the input row.
   if (/^antigravity-update-\d+-result$/.test(id) && antigravityNames.has(name))

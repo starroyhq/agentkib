@@ -47,6 +47,10 @@ import {
   type CodexQuestionnaireOutput,
 } from "./agents/codex/codex-question-history";
 import {
+  codexWorkerDispatchOutput,
+  codexWorkerDispatchTool,
+} from "./agents/codex/codex-worker-dispatch-history";
+import {
   compatibleEvents,
   hasText,
   messageText,
@@ -76,12 +80,13 @@ interface ToolResult {
   status: string | null;
   duration: number | null;
   turn: string | null;
-  /** A Codex item with the same identity as the call (MCP, sub-agents, waits). */
+  /** Normalized Codex details tied to the same call (MCP, sub-agents, waits). */
   detail?: NormalizedToolCall;
   /** Claude Code's structured result, bounded and redacted. */
   claude?: ClaudeToolResult;
   questionnaire?: ReturnType<typeof claudeQuestionHistoryResult>;
   codexAnswers?: CodexQuestionnaireOutput;
+  codexDispatch?: string | null;
   /** Codex items recorded inside this call, such as code-mode `exec`. */
   children?: number;
   bytes?: number;
@@ -1308,22 +1313,28 @@ function parseRecord(
     row?.type === "response_item" &&
     ["function_call", "custom_tool_call"].includes(payload?.type)
   ) {
+    const name = stringValue(payload.name) ?? "tool";
+    const functionCall = payload.type === "function_call";
+    const matched = functionCall && id ? state.tools.get(hash(id)) : undefined;
+    if (
+      matched?.codexDispatch &&
+      !matched.detail &&
+      (turn === null || matched.turn === null || turn === matched.turn)
+    ) {
+      matched.detail = codexWorkerDispatchTool(name, payload.namespace, matched.codexDispatch);
+    }
     tool(
       state,
       offset,
       0,
       id,
-      stringValue(payload.name) ?? "tool",
+      name,
       timestamp,
       stringValue(payload.status),
       turn,
       undefined,
-      payload.type === "function_call"
-        ? codexQuestionnaireInput(
-            stringValue(payload.name) ?? "",
-            payload.arguments,
-            payload.namespace,
-          )
+      functionCall
+        ? codexQuestionnaireInput(name, payload.arguments, payload.namespace)
         : undefined,
     );
   } else if (
@@ -1331,11 +1342,18 @@ function parseRecord(
     ["function_call_output", "custom_tool_call_output"].includes(payload?.type)
   ) {
     const entry = result(state, id, "completed", null, turn);
-    if (entry && !entry.codexAnswers && payload.type === "function_call_output") {
-      const answers = codexQuestionnaireOutput(payload.output);
+    if (entry && payload.type === "function_call_output") {
+      const answers = !entry.codexAnswers && codexQuestionnaireOutput(payload.output);
       if (answers) {
         entry.codexAnswers = answers;
         entry.bytes = (entry.bytes ?? 0) + jsonBytes(answers);
+      }
+      const dispatch = codexWorkerDispatchOutput(payload.output);
+      if (dispatch && entry.codexDispatch === undefined) {
+        entry.codexDispatch = dispatch;
+        entry.bytes = (entry.bytes ?? 0) + Buffer.byteLength(dispatch);
+      } else if (dispatch && entry.codexDispatch !== dispatch) {
+        entry.codexDispatch = null;
       }
     }
     if (id) openCall(state, hash(id), turn);

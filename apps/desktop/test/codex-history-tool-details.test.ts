@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { workerDispatchRequestId } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
 import { MAX_PAGE_BYTES } from "../../../packages/backend/src/session-events";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 
@@ -143,7 +144,149 @@ function turnRows(turn: string, duration = 127_000) {
   ];
 }
 
+const dispatchRequestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
+const dispatchReply = JSON.stringify({
+  requestId: dispatchRequestId,
+  accepted: true,
+  operation: "queue-add",
+  text: "private receipt detail",
+});
+const dispatchText = { type: "input_text", text: dispatchReply };
+const dispatchCall = { name: "worker_send", namespace: "mcp__agentkib_workers" };
+function workerCall(fields: Record<string, unknown> = {}, turn = "dispatch") {
+  return row("response_item", {
+    type: "function_call",
+    call_id: "dispatch-call",
+    ...dispatchCall,
+    arguments: JSON.stringify({ requestId: dispatchRequestId, text: "private tool input" }),
+    ...pass(turn),
+    ...fields,
+  });
+}
+function workerOutput(value: unknown, fields: Record<string, unknown> = {}) {
+  return row("response_item", {
+    type: "function_call_output",
+    call_id: "dispatch-call",
+    output: value,
+    ...pass("dispatch"),
+    ...fields,
+  });
+}
+
 describe("Codex history tool details", () => {
+  it.each([
+    ["namespaced", dispatchCall, [dispatchText]],
+    [
+      "unprefixed namespace",
+      { name: "worker_send", namespace: "agentkib_workers" },
+      [dispatchText],
+    ],
+    ["flattened", { name: "mcp__agentkib_workers__worker_send", namespace: null }, dispatchReply],
+  ])(
+    "projects the %s worker receipt through the standard tool output across pages",
+    (_format, identity, nativeOutput) => {
+      const file = rollout([
+        workerCall(identity),
+        agent("dispatch", "Waiting for the tool.", "commentary"),
+        workerOutput(nativeOutput),
+        agent("dispatch", "Sent.", "final_answer"),
+      ]);
+      const paging = new SessionPaging();
+      const first = read(file, 1, null, paging);
+      expect(first.events[0]?.content).toBe("Sent.");
+      expect(first.next_cursor).toBeTruthy();
+      const second = read(file, 1, first.next_cursor, paging);
+      expect(second.events[0]?.content).toBe("Waiting for the tool.");
+      expect(second.next_cursor).toBeTruthy();
+      const third = read(file, 1, second.next_cursor, paging);
+      expect(third.events).toHaveLength(1);
+      const tool = third.events[0]!;
+      expect(tool).toMatchObject({
+        kind: "tool-summary",
+        tool_status: "completed",
+        tool: {
+          mcp: { server: "agentkib_workers", tool: "worker_send" },
+          content: [{ type: "text", label: "output", text: expect.any(String) }],
+        },
+      });
+      const [block] = tool.tool?.content ?? [];
+      expect(block?.type === "text" && JSON.parse(block.text)).toEqual({
+        requestId: dispatchRequestId,
+      });
+      expect(workerDispatchRequestId({ ...tool })).toBe(dispatchRequestId);
+      expect(JSON.stringify(tool)).not.toContain("private");
+    },
+  );
+
+  it.each([
+    [
+      "another MCP server",
+      workerCall({ namespace: "mcp__agentkib_workers_extra" }),
+      workerOutput([dispatchText]),
+    ],
+    ["the review tool", workerCall({ name: "worker_review" }), workerOutput([dispatchText])],
+    ["a bare tool name", workerCall({ namespace: null }), workerOutput([dispatchText])],
+    ["another call", workerCall(), workerOutput([dispatchText], { call_id: "different" })],
+    ["another turn", workerCall({}, "old-turn"), workerOutput([dispatchText])],
+    [
+      "a custom-tool response",
+      workerCall(),
+      workerOutput([dispatchText], { type: "custom_tool_call_output" }),
+    ],
+    [
+      "a preflight refusal",
+      workerCall(),
+      workerOutput([{ type: "input_text", text: '{"accepted":false}' }]),
+    ],
+    ["two output blocks", workerCall(), workerOutput([dispatchText, dispatchText])],
+    [
+      "oversized output",
+      workerCall(),
+      workerOutput([{ ...dispatchText, text: dispatchReply + " ".repeat(16 * 1024) }]),
+    ],
+    ["the call input by itself", workerCall(), null],
+  ])("keeps a plain tool row for %s", (_reason, start, finish) => {
+    const page = read(rollout(finish ? [start, finish] : [start]));
+    expect(page.events).toHaveLength(1);
+    const tool = page.events[0]!;
+    expect(tool.kind).toBe("tool-summary");
+    expect(tool.tool).toBeUndefined();
+    expect(workerDispatchRequestId({ ...tool })).toBeUndefined();
+  });
+
+  it("rejects conflicting results for the same call", () => {
+    const page = read(
+      rollout([
+        workerCall(),
+        workerOutput([dispatchText]),
+        workerOutput(JSON.stringify({ requestId: "c08064e7-66e8-4303-bb7f-4d23910f821e" })),
+      ]),
+    );
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.tool).toBeUndefined();
+  });
+
+  it("preserves a matching structured MCP item when a rollout output is also present", () => {
+    const page = read(
+      rollout([
+        workerCall(),
+        item("dispatch", {
+          type: "McpToolCall",
+          id: "dispatch-call",
+          server: "agentkib_workers",
+          tool: "worker_send",
+          status: "completed",
+          result: { content: [{ type: "text", text: "Native receipt detail" }] },
+        }),
+        workerOutput([dispatchText]),
+      ]),
+    );
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.tool?.content).toEqual([
+      { type: "text", label: "output", text: "Native receipt detail" },
+    ]);
+  });
+
   it("shows code-mode work as items under their wrapper and keeps the turn duration", () => {
     const page = read(rollout(turnRows("t1")));
     expect(page.warnings).toEqual([]);

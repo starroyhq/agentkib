@@ -1,3 +1,5 @@
+import { controlRequestFingerprint } from "./control-delivery-trace";
+import { withSessionLockEvidence, type SessionLockEvidence } from "./session-lock-evidence";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES as codes,
@@ -56,6 +58,8 @@ function traceWorkerControl(
   stage: "worker-control" | "worker-transport",
   started: number,
   result: EndpointResult,
+  evidence?: SessionLockEvidence,
+  requestId?: unknown,
 ): void {
   let body: unknown;
   try {
@@ -64,14 +68,26 @@ function traceWorkerControl(
     // An unexpected reply cannot establish whether a write took effect.
   }
   const ack = isObject(body) ? body : {};
+  const reason = workerToolReason(ack.reasonDetail) ?? workerToolReason(ack.reason);
+  const lockDecision =
+    reason === codes.sessionOpenElsewhere ||
+    reason === codes.sessionUnavailable ||
+    (reason === codes.workerNotControllable && evidence !== undefined)
+      ? evidence
+      : undefined;
+  const requestFingerprint = lockDecision
+    ? (controlRequestFingerprint(ack.requestId) ?? controlRequestFingerprint(requestId))
+    : undefined;
   const trace = {
     kind: "request" as const,
     method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
     operation,
     durationMs: performance.now() - started,
     stage,
+    ...(lockDecision && { decisionStage: lockDecision.stage }),
+    ...(lockDecision && "facts" in lockDecision && { lock: lockDecision.facts }),
+    ...(requestFingerprint && { requestFingerprint }),
   };
-  const reason = workerToolReason(ack.reasonDetail) ?? workerToolReason(ack.reason);
   if (ack.controlOutcome === "unknown" || ack.outcome === "unknown") {
     recordLocalRuntimeTrace({
       ...trace,
@@ -102,9 +118,11 @@ export async function observeWorkerTool(
 ): Promise<EndpointResult> {
   if (!isTraceWorkerWrite(name) || workerToolReadOnly(name, input)) return call();
   const started = performance.now();
-  const result = await call();
-  traceWorkerControl(name, "worker-control", started, result);
-  return result;
+  return withSessionLockEvidence(async (read) => {
+    const result = await call();
+    traceWorkerControl(name, "worker-control", started, result, read(), input.requestId);
+    return result;
+  });
 }
 
 export function workerToolTransportFailure(

@@ -1,4 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rememberWorkerReport } from "../../../packages/backend/src/worker-report-ledger";
@@ -165,6 +168,54 @@ describe("a Codex Project Agent's reports", () => {
     });
     await expect(reports.send("lead", "phone", "report")).rejects.toThrow("codex-owner-busy");
   });
+
+  it.each(["codex-owner-busy", "codex-waiting-for-owner"])(
+    "keeps the original %s refusal in the report delivery trace",
+    async (reason) => {
+      const dataDir = mkdtempSync(join(tmpdir(), "agentkib-report-delivery-trace-"));
+      const diagnostics = startLocalRuntimeDiagnostics(dataDir);
+      const control = vi.fn(async (_value: Record<string, unknown>) => ({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      }));
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 1 }),
+        control,
+        queue: async () => null,
+      });
+      try {
+        await expect(reports.send("lead", "phone", "private report")).rejects.toMatchObject({
+          message: "session-open-elsewhere",
+        });
+        await diagnostics.close();
+        const [file] = localRuntimeTracePaths(dataDir);
+        const contents = readFileSync(file!, "utf8");
+        const rows = contents
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(rows.filter((row) => row.stage === "report-delivery")).toEqual([
+          {
+            v: 1,
+            at: expect.any(Number),
+            kind: "request",
+            method: "orchestration.report",
+            operation: "send",
+            stage: "report-delivery",
+            durationMs: expect.any(Number),
+            outcome: "refused",
+            reason,
+            requestFingerprint: controlRequestFingerprint(control.mock.calls[0]?.[0].requestId),
+          },
+        ]);
+        expect(contents).not.toContain("private report");
+      } finally {
+        await diagnostics.close();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("reads a fresh control revision for concurrent reports to the same lead", async () => {
     let revision = 1;

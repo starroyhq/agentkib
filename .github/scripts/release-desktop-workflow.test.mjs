@@ -185,6 +185,39 @@ test("artifact-only jobs do not receive Apple signing credentials", () => {
   assert.equal(retained.with.path, "apps/desktop/resources/quota/");
 });
 
+test("Windows releases sign both NSIS architectures before staging update metadata", () => {
+  const desktop = jobs.desktop;
+  const signOnWindows = "runner.os == 'Windows' && env.SHOULD_PUBLISH == 'true'";
+  assert.equal(
+    expression(desktop.environment),
+    `matrix.name == 'Windows' && ${shouldPublish} && 'certum-signing' || ''`,
+  );
+  for (const name of [
+    "Connect to Certum SimplySign",
+    "Configure Certum signatures for the NSIS build",
+    "Verify signed Windows installation and update assets",
+  ]) {
+    assert.equal(expression(named(desktop, name).if), signOnWindows);
+  }
+  const orderedSteps = [
+    "Configure Certum signatures for the NSIS build",
+    "Build Electron bundles",
+    "Verify signed Windows installation and update assets",
+    "Stage release artifacts",
+  ].map((name) => desktop.steps.findIndex((step) => step.name === name));
+  assert.deepEqual(
+    orderedSteps,
+    [...orderedSteps].sort((a, b) => a - b),
+  );
+  const build = named(desktop, "Build Electron bundles");
+  assert.match(build.run, /args\+=\(--config electron-builder\.certum\.json\)/);
+  const assets = named(jobs["publish-release"], "Validate release assets and checksums").run;
+  for (const arch of ["x64", "arm64"]) {
+    assert.ok(assets.includes(`_windows-${arch}.exe.blockmap\n`));
+    assert.ok(assets.includes(`_windows-${arch}.exe.blockmap.sha256\n`));
+  }
+});
+
 test("publishing requires successful tests, verified platform packages and an unchanged tag", () => {
   assert.deepEqual(workflow.permissions, { contents: "read" });
   for (const [id, job] of Object.entries(jobs)) {

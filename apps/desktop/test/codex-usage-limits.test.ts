@@ -63,12 +63,12 @@ async function fixture(
     limits.stopTimers();
     await rm(dataDir, { recursive: true, force: true });
   });
-  const hit = (turnId: string) => {
+  const hit = (turnId: string, owner = limits) => {
     const quota = Promise.withResolvers<unknown>();
     const request = vi.fn((method: string) =>
       method === CODEX_ACCOUNT_SESSIONS_METHOD ? readAccount() : quota.promise,
     );
-    limits.onTurnCompleted(
+    owner.onTurnCompleted(
       "session",
       { request },
       { turnId, message: turnId },
@@ -110,6 +110,10 @@ async function fixture(
     userSend,
     live,
     controlSession,
+    nextPublication: () =>
+      new Promise<void>((resolve) => {
+        publishLimit.mockImplementationOnce(() => resolve());
+      }),
     readAccountLimit,
     readAccount,
   };
@@ -460,13 +464,14 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
   it.each(["manual cancellation", "authorization revoked during the read"] as const)(
     "keeps a Codex quota hold cancelled when another native turn reaches the limit (%s)",
     async (cause) => {
-      const { dataDir, limits, open, hit, userSend } = await fixture();
+      const { dataDir, limits, open, hit, userSend, nextPublication } = await fixture();
       userSend("paired-device");
       const reset = Math.ceil(Date.now() / 1000) + 600;
       const first = hit("first");
       if (cause === "manual cancellation") {
+        const published = nextPublication();
         first(reset);
-        await setImmediate();
+        await published;
         const requestId = randomUUID();
         expect(
           limits.cancel(
@@ -495,14 +500,16 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
       } finally {
         restarted.stopTimers();
       }
+      const published = nextPublication();
       second(reset + 60);
       first(reset);
-      await setImmediate();
+      await published;
       expect(limits.view("session")).toMatchObject({ ...paused, resetsAt: (reset + 60) * 1_000 });
 
       userSend("desktop-local");
+      const next = nextPublication();
       hit("user-started")(reset + 120);
-      await setImmediate();
+      await next;
       expect(limits.view("session")).toMatchObject({
         manual: null,
         resetsAt: (reset + 120) * 1_000,
@@ -510,6 +517,32 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
       expect(limits.view("session")?.continueAt).toBeGreaterThan((reset + 120) * 1_000);
     },
   );
+
+  it("persists a device revocation during a quota read before the next boot sees any turns", async () => {
+    const { dataDir, limits, open, hit, userSend, nextPublication, publishLimit, controlSession } =
+      await fixture();
+    userSend("paired-device");
+    hit("first");
+    limits.invalidateDevice("paired-device");
+    limits.stopTimers();
+    expect(publishLimit).not.toHaveBeenCalled();
+    const cancelled = { continueAt: null, manual: "cancelled" };
+    expect(readManagedUsageLimit(dataDir, "session")?.limit).toMatchObject(cancelled);
+
+    const restarted = open("next-boot");
+    try {
+      expect(restarted.view("session")).toMatchObject(cancelled);
+      const published = nextPublication();
+      const reset = Math.ceil(Date.now() / 1000) + 600;
+      hit("native-successor", restarted)(reset);
+      await published;
+      expect(restarted.view("session")).toMatchObject({ ...cancelled, resetsAt: reset * 1000 });
+      expect(readManagedUsageLimit(dataDir, "session")?.limit).toMatchObject(cancelled);
+      expect(controlSession).not.toHaveBeenCalled();
+    } finally {
+      restarted.stopTimers();
+    }
+  });
 
   it("keeps the newest hold when an earlier quota read resolves later", async () => {
     const { limits, hit, publishLimit } = await fixture();

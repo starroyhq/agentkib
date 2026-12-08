@@ -827,9 +827,14 @@ export class CodexUsageLimits {
     this.#restore();
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
-      if (held.pendingRead) held.pendingRead.cancelled = true;
-      else if (held.limit.continueAt !== null || held.continuing)
-        this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
+      const pendingRead = held.pendingRead;
+      if (pendingRead) pendingRead.cancelled = true;
+      if (!pendingRead && held.limit.continueAt === null && !held.continuing) continue;
+      this.#arm(
+        sessionId,
+        { ...held.limit, continueAt: null, manual: "cancelled" },
+        pendingRead && { pendingRead, publish: false },
+      );
     }
   }
 }

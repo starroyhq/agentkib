@@ -513,6 +513,7 @@ export {
   type SessionArtifactBrowserProps,
 } from "./artifact-browser";
 export { ArtifactPanel, ArtifactWorkspace, type ArtifactPanelsUI } from "./artifact-panel";
+export { isTranscriptLoopback, transcriptWebUrl } from "./transcript-file-links";
 export {
   LivePreviewPicker,
   LivePreviewFrame,

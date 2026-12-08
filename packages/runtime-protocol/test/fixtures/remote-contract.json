@@ -3248,6 +3248,15 @@
         }
       }
     },
+    "interactionHandledElsewhere": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "interaction_expired",
+          "reason": "interaction-handled-elsewhere"
+        }
+      }
+    },
     "interactionNoLongerPending": {
       "additionalHttp": {
         "approvalPreflight": {

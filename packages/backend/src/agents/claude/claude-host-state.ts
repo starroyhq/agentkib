@@ -524,14 +524,16 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
-    if (scheduleChanged) {
-      try {
-        this.scheduling.scheduleChanged!(sessionId);
-      } catch {
-        // The commit has succeeded. The scheduler also scans without notifications.
-      }
-    }
+    if (scheduleChanged) this.publishQueueChange(sessionId);
     return result;
+  }
+
+  publishQueueChange(sessionId: string): void {
+    try {
+      this.scheduling.scheduleChanged?.(sessionId);
+    } catch {
+      // A notification cannot change committed work. The scheduler also scans without it.
+    }
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -1070,6 +1072,45 @@ export class ClaudeHostStateStore {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.status === "claimed") item.status = "pending";
     });
+  }
+
+  pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
+    const { itemId, requestId, deviceId, reason } = value;
+    return (
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
+      typeof itemId === "string" &&
+      typeof requestId === "string" &&
+      typeof deviceId === "string" &&
+      this.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason)
+    );
+  }
+
+  pauseAfterScheduleRefusal(
+    sessionId: string,
+    identity: ScheduleIdentity,
+    reason: string,
+  ): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
+        if (state.paused && state.reason !== "cancelled") return false;
+        if (
+          !state.work.some(
+            (item) =>
+              item.status === "pending" &&
+              item.id === identity.itemId &&
+              item.requestId === identity.requestId &&
+              item.deviceId === identity.deviceId,
+          )
+        )
+          return false;
+        setClaudeSchedulePause(state, reason);
+        state.revision++;
+        return true;
+      },
+      (changed) => changed,
+    );
   }
 
   pause(sessionId: string, reason: string): void {

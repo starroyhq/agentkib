@@ -121,7 +121,7 @@ describe("ArtifactBrowser", () => {
       const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
       return (
         <ArtifactWorkspace
-          onOpenFile={(path) => setReference({ path, serial: 1 })}
+          onOpenFile={{ open: (path) => setReference({ path, serial: 1 }) }}
           browser={<ArtifactBrowser open={!!reference} reference={reference} showTrigger={false} />}
         >
           <SafeMarkdown
@@ -143,8 +143,60 @@ describe("ArtifactBrowser", () => {
     expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
   });
 
+  it("loads only visible Markdown thumbnails and uses the small file chip after the sixth", async () => {
+    const observed = new Map<Element, () => void>();
+    class Observer {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        observed.set(target, () =>
+          this.callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          ),
+        );
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    const load = vi.fn(async () => ({
+      snapshot: () => "blob:fixture",
+      subscribe: () => () => undefined,
+      release: vi.fn(),
+      discard: vi.fn(),
+    }));
+    const open = vi.fn();
+    const pictures = Array.from(
+      { length: 7 },
+      (_, i) => `![Picture ${i}](images/image-${i}.png${i === 6 ? "#L12" : ""})`,
+    ).join("\n\n");
+    render(
+      <ArtifactWorkspace
+        onOpenFile={{ open, inlineImage: { scope: "fixture", load } }}
+        browser={null}
+      >
+        <SafeMarkdown
+          text={
+            pictures + "\n\n`images/inline.png`\n\n![External](https://example.test/remote.png)"
+          }
+        />
+      </ArtifactWorkspace>,
+    );
+    expect(load).not.toHaveBeenCalled();
+    expect(observed.size).toBe(6);
+    const showFirst = observed.get(
+      screen.getByRole("button", { name: "Picture 0" }).parentElement!.parentElement!,
+    )!;
+    await act(async () => showFirst());
+    expect(load.mock.calls).toHaveLength(1);
+    expect(screen.getByRole("img", { name: "Picture 0" })).toHaveAttribute("src", "blob:fixture");
+    fireEvent.click(screen.getByRole("button", { name: "Picture 0" }));
+    fireEvent.click(screen.getByRole("button", { name: "Picture 6" }));
+    expect(open.mock.calls).toEqual([["images/image-0.png"], ["images/image-6.png"]]);
+  });
+
   it("jumps to the referenced source lines of an authorized Markdown file", async () => {
     const readme = file("readme", "text", "README.md");
+    const code = file("code", "text", "a.ts");
     const source = Array.from({ length: 230 }, (_, index) => `- Line ${index + 1}`).join("\n");
     vi.stubGlobal("matchMedia", () => ({
       matches: true,
@@ -154,7 +206,8 @@ describe("ArtifactBrowser", () => {
     session.client.request.mockImplementation(async (path: string) => {
       if (path === "files/workspaces")
         return { workspaces: [{ id: "workspace", name: "Project" }] };
-      if (path.startsWith("artifacts/resolve?")) return { artifact: readme };
+      if (path.startsWith("artifacts/resolve?"))
+        return { artifact: path.endsWith("reference=a.ts") ? code : readme };
       if (path.startsWith("files/text?")) return { text: source };
       throw new Error(`unexpected path ${path}`);
     });
@@ -167,15 +220,21 @@ describe("ArtifactBrowser", () => {
       const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
       return (
         <ArtifactWorkspace
-          onOpenFile={(path, lines) =>
-            setReference((previous) => ({ path, lines, serial: (previous?.serial ?? 0) + 1 }))
-          }
+          onOpenFile={{
+            open: (path, lines) =>
+              setReference((previous) => ({ path, lines, serial: (previous?.serial ?? 0) + 1 })),
+          }}
           browser={<ArtifactBrowser open={!!reference} reference={reference} showTrigger={false} />}
         >
           <SafeMarkdown
-            text={
-              "[Range](file:///project/README.md#L190-L192) · [Line](file:///project/README.md#L3)"
-            }
+            text={[
+              "[Range](file:///project/README.md#L190-L192)",
+              "[Line](file:///project/README.md#L3)",
+              "`a.ts:190-192`",
+              "[Zero hash](file:///project/README.md#L0)",
+              "`README.md:0`",
+              "[Reverse](file:///project/README.md#L5-L3)",
+            ].join(" · ")}
           />
         </ArtifactWorkspace>
       );
@@ -196,6 +255,23 @@ describe("ArtifactBrowser", () => {
       const line = await screen.findByText("- Line 3", { selector: "mark" });
       expect(line.closest("pre")).toHaveProperty("scrollTop", 316);
       expect(range).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "a.ts:190-192" }));
+      const colonRange = await screen.findByText("- Line 190 - Line 191 - Line 192", {
+        selector: "mark",
+      });
+      expect(colonRange.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(session.client.request).toHaveBeenCalledWith(
+        "artifacts/resolve?workspaceId=workspace&sessionId=session-one&reference=a.ts",
+        undefined,
+        expect.any(AbortSignal),
+      );
+
+      for (const name of ["Zero hash", "README.md:0", "Reverse"]) {
+        fireEvent.click(screen.getByRole("button", { name }));
+        expect(await screen.findByText("Line 190", { selector: "li" })).toBeVisible();
+        expect(document.querySelector("pre mark")).toBeNull();
+      }
     } finally {
       rect.mockRestore();
     }

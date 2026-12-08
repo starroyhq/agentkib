@@ -158,9 +158,11 @@ async function startFakePlugin(agentkibHome: string, workspace: string, pid = pr
         return { sessionId: command.sessionId, turn: command.turn, accepted: true };
       }
       case "answer":
+        if (!interactions.some((item) => item.id === command.interactionId))
+          return { found: false };
         interactions = interactions.filter((item) => item.id !== command.interactionId);
         await report({ interactions });
-        return { found: true };
+        return { found: true, settled: true };
       case "history":
         return {
           sessionId: command.sessionId,

@@ -44,6 +44,25 @@ describe("remote payload validation", () => {
     expect(parseRemoteCatalogResponse(response)).toEqual(response);
   });
 
+  it("drops pinning fields supplied by a paired host", () => {
+    const directory = {
+      workspaces: [workspace],
+      sessions: [
+        session,
+        { ...session, id: "pinned-only", pinned: true },
+        { ...session, id: "unavailable", pinningAvailable: false },
+        { ...session, id: "available", pinned: false, pinningAvailable: true },
+        { ...session, id: "malformed", pinned: "yes", pinningAvailable: 1 },
+      ],
+    };
+    const parsed = parseRemoteCatalog(directory).sessions;
+    expect(parsed.map(({ id }) => id)).toEqual(directory.sessions.map(({ id }) => id));
+    for (const row of parsed) {
+      expect(row).not.toHaveProperty("pinned");
+      expect(row).not.toHaveProperty("pinningAvailable");
+    }
+  });
+
   it.each([
     { notModified: true },
     { notModified: true, catalogVersion: "wrong" },

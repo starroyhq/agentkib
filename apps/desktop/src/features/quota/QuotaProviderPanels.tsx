@@ -8,6 +8,8 @@ import {
   lowestRemaining,
   providerHasPartialData,
   providerIsUnavailable,
+  quotaFreshness,
+  quotaSample,
   quotaSeverity,
   quotaWindowKey,
 } from "@/features/quota/quota";
@@ -65,10 +67,11 @@ export function ProviderTabs({
                     <em
                       className={cn(
                         "text-[13px] font-bold not-italic",
-                        isActive && "text-primary-text",
+                        isActive && remaining !== 0 && "text-primary-text",
                         !isActive && severity === "healthy" && "text-green-600",
                         !isActive && severity === "warning" && "text-amber-600",
-                        !isActive && severity === "danger" && "text-destructive-text",
+                        (remaining === 0 || (!isActive && severity === "danger")) &&
+                          "text-destructive-text",
                       )}
                     >
                       {Math.round(remaining)}%
@@ -121,16 +124,10 @@ export function QuotaProviderDetail({
   }));
   const targetKey = targetWindow ? quotaWindowKey(targetWindow) : undefined;
   const unavailable = providerIsUnavailable(provider);
-  const measuredAt = provider.updated_at ?? provider.fetched_at ?? snapshot.generated_at;
-  const freshUntil = Date.parse(measuredAt) + snapshot.stale_after_seconds * 1000;
-  const now = useQuotaClock(NaN, freshUntil);
-  const freshness =
-    provider.updated_at || provider.fetched_at
-      ? provider.refresh_state === "failed" || freshUntil <= now
-        ? "stale"
-        : "fresh"
-      : snapshot.freshness;
-  const providerSnapshot: QuotaSnapshot = { ...snapshot, generated_at: measuredAt, freshness };
+  const sample = quotaSample(snapshot, provider);
+  const now = useQuotaClock(NaN, sample.staleAt);
+  const freshness = quotaFreshness(sample, now);
+  const measuredAt = sample.measuredAt ?? snapshot.generated_at;
   return (
     <section className="w-full max-w-none overflow-hidden rounded-2xl border border-border bg-card px-5 pb-5 shadow-sm max-[900px]:px-4">
       <header className="-mx-5 grid min-h-[82px] grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-3 border-b border-border px-5 max-[900px]:mx-[-16px] max-[900px]:grid-cols-[auto_minmax(0,1fr)_auto] max-[900px]:px-4">
@@ -167,7 +164,8 @@ export function QuotaProviderDetail({
             <QuotaWindowRow
               key={item.key}
               item={item}
-              snapshot={providerSnapshot}
+              snapshot={snapshot}
+              provider={provider}
               target={item.key === targetKey}
             />
           ))}
@@ -202,11 +200,8 @@ export function QuotaProviderDetail({
                   <QuotaWindowRow
                     key={item.key}
                     item={item}
-                    snapshot={
-                      account.updated_at
-                        ? { ...providerSnapshot, generated_at: account.updated_at }
-                        : providerSnapshot
-                    }
+                    snapshot={snapshot}
+                    provider={provider}
                     target={item.key === targetKey}
                   />
                 ))}

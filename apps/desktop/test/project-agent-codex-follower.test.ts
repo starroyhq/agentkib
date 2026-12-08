@@ -29,6 +29,8 @@ import { CodexFollowerState } from "../../../packages/backend/src/agents/codex/c
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { withCodexWorkspaceResume } from "../../../packages/backend/src/agents/codex/workspace-resume";
+import { confirmCodexWorkspaceRoles } from "../../../packages/backend/src/agents/codex/workspace-role-resume";
 import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
@@ -714,6 +716,39 @@ function autoWorkspacePolicy(cwd: string) {
   };
 }
 const workspaceResumeIntent = "a".repeat(64);
+
+it("confirms Codex workspace takeover for a ten-Worker assignment only", async () => {
+  const workers = Array.from({ length: 11 }, (_, index) => `worker-${index + 1}`);
+  const confirmedWorker = workers[9]!;
+  const adopt = vi.fn(
+    async (_id: string, _workspace: undefined, _remote: false, register: () => Promise<unknown>) =>
+      register(),
+  );
+  const provider = { adoptCodexLead: adopt } as unknown as CodexSessionProvider;
+  const register = vi.fn(async () => ({ designated: false }));
+  const confirm = (selected: string[]) =>
+    withCodexWorkspaceResume(
+      { intent: workspaceResumeIntent, tickets: { [confirmedWorker]: randomUUID() } },
+      () =>
+        confirmCodexWorkspaceRoles(
+          provider,
+          { operation: "lead-assign-workers", sessionId: leadId, workers: selected },
+          register,
+        ),
+    );
+
+  expect(() => confirm(workers)).toThrow(/array to have <=10 items/);
+  expect(adopt).not.toHaveBeenCalled();
+  expect(register).not.toHaveBeenCalled();
+  await expect(confirm(workers.slice(0, 10))).resolves.toEqual({ designated: false });
+  expect(adopt).toHaveBeenCalledExactlyOnceWith(
+    confirmedWorker,
+    undefined,
+    false,
+    expect.any(Function),
+  );
+  expect(register).toHaveBeenCalledOnce();
+});
 
 async function previewWorkspaceResume(f: Awaited<ReturnType<typeof fixture>>) {
   return (await f.request(

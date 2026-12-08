@@ -303,6 +303,22 @@
         }
       ]
     },
+    "optionsWithBatchRoom": {
+      "capable": true,
+      "remaining": 10,
+      "eligibility": {
+        "executionSide": "agentkib",
+        "availability": { "available": true },
+        "toolsReady": null
+      },
+      "candidates": [
+        {
+          "sessionId": "example-new-worker",
+          "agent": "codex",
+          "reason": null
+        }
+      ]
+    },
     "assignQuery": {
       "operation": "lead-assign-workers"
     },
@@ -326,7 +342,7 @@
         "scope": {
           "workspaceIds": ["example-workspace"],
           "policies": [],
-          "maxLanes": 10,
+          "maxLanes": 32,
           "maxAutoTurns": 3
         },
         "pendingReports": 0,
@@ -3229,6 +3245,15 @@
         "status": 409,
         "body": {
           "error": "interaction_expired"
+        }
+      }
+    },
+    "interactionHandledElsewhere": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "interaction_expired",
+          "reason": "interaction-handled-elsewhere"
         }
       }
     },

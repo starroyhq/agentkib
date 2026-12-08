@@ -42,6 +42,11 @@ it("carries each indexed Agent through TLS to the catalog parser", async () => {
   }
 
   const catalog = await f.exchange({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  const rows = (catalog as { sessions: unknown[] }).sessions;
+  for (const row of rows) {
+    expect(row).not.toHaveProperty("pinned");
+    expect(row).not.toHaveProperty("pinningAvailable");
+  }
   const parsed = parseRemoteCatalog(catalog);
   expect(
     parsed.sessions

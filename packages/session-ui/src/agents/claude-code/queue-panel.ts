@@ -8,6 +8,7 @@ export const claudeCodeQueuePanel = {
   serial: false,
   pendingWithoutStatus: false,
   strictItemActions: true,
+  hideDispatchedInline: true,
   legacyRead: "features",
   runningSteer: true,
   title: (locale) => sessionAgentCopy[locale].queue,

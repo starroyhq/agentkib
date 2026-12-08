@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import type {
-  NotificationActivityCategory,
-  NotificationActivitySnapshot,
+import {
+  NOTIFICATION_ACTIVITY_LIMITS,
+  type NotificationActivityCategory,
+  type NotificationActivityRunningItem,
+  type NotificationActivitySnapshot,
 } from "@agentkib/runtime-protocol";
 import {
   homeSessionGroups,
@@ -16,6 +18,7 @@ export type NotificationActivityObservation = {
   snapshot: NotificationActivitySnapshot;
   /** This work map stays on the host and never enters a push or HTTP response. */
   work: ReadonlyMap<string, "running" | "waiting">;
+  isCurrent?: () => boolean;
 };
 
 /**
@@ -45,7 +48,9 @@ export function notificationActivityGroups<T extends NotificationActivitySession
 const MAX_MISSING_WORK = 4096;
 
 type WorkStart = { sequence: number; at: number };
-type ObservedWork = { idle: true } | { idle: false; turnId?: string; start?: WorkStart };
+type ObservedWork =
+  | { idle: true }
+  | { idle: false; turnId?: string; start?: WorkStart; firstSeenAt: number };
 
 /** Tracks observed turns once, independently of any phone's active request or authorization. */
 export class NotificationActivityWork {
@@ -74,7 +79,12 @@ export class NotificationActivityWork {
         newTurn || (inTurn && previous?.idle)
           ? { sequence: ++this.#sequence, at }
           : lastActive?.start;
-      observed.set(session.id, { idle: false, turnId: turnId ?? lastActive?.turnId, start });
+      observed.set(session.id, {
+        idle: false,
+        turnId: turnId ?? lastActive?.turnId,
+        start,
+        firstSeenAt: newTurn ? at : (lastActive?.firstSeenAt ?? at),
+      });
     };
     for (const { session } of groups.running) active(session, true);
     for (const { session, need } of groups.needsYou)
@@ -142,6 +152,11 @@ export class NotificationActivityWork {
     this.#segments = segments;
   }
 
+  observedStart(id: string): number | undefined {
+    const work = this.#observed.get(id);
+    return work?.idle === false ? work.firstSeenAt : undefined;
+  }
+
   startAfter(
     work: NotificationActivityObservation["work"],
     boundary: number,
@@ -201,6 +216,48 @@ function selectPriority(
   }
 }
 
+function runningDetails(
+  groups: HomeSessionGroups<NotificationActivitySession>,
+  visible: readonly NotificationActivitySession[],
+  startedAt: (id: string) => number | undefined,
+  now: number,
+) {
+  const leads = new Map(
+    visible
+      .filter(
+        (session) =>
+          session.orchestration?.role === "lead" &&
+          session.availability === "readable" &&
+          !session.archived &&
+          !session.remote &&
+          isSessionVisible(session),
+      )
+      .map((session) => [session.id, session]),
+  );
+  const rows = new Map<string, NotificationActivityRunningItem>();
+  for (const { session } of groups.running) {
+    const worker = session.orchestration?.role === "worker";
+    const owner = worker ? leads.get(session.orchestration?.leadId ?? "") : session;
+    if (!owner) continue;
+    const at = startedAt(session.id) ?? now;
+    const row = rows.get(owner.id);
+    if (row) {
+      row.startedAt = Math.min(row.startedAt, at);
+      if (worker) row.activeWorkers = (row.activeWorkers ?? 0) + 1;
+    } else {
+      rows.set(owner.id, {
+        sessionId: owner.id,
+        agent: owner.agent,
+        title: notificationTitle(owner),
+        startedAt: at,
+        ...(worker ? { activeWorkers: 1 } : {}),
+      });
+    }
+  }
+  const runningItems = [...rows.values()].slice(0, NOTIFICATION_ACTIVITY_LIMITS.runningItems);
+  return { runningItems, runningMore: rows.size - runningItems.length };
+}
+
 /** Uses the host's current authorized workspace scope before counting or choosing a session. */
 export function projectNotificationActivity(
   sessions: readonly NotificationActivitySession[],
@@ -208,6 +265,7 @@ export function projectNotificationActivity(
     workspaceIds: readonly string[];
     versionScope: string;
     unconfirmed?: ReadonlySet<string>;
+    observedStart?: (id: string) => number | undefined;
   },
   now = Date.now(),
 ): NotificationActivityObservation {
@@ -231,16 +289,33 @@ export function projectNotificationActivity(
   const waiting = groups.needsYou.length;
   const running = groups.running.length;
   const priority = selectPriority(groups.needsYou);
+  const details = scope.observedStart
+    ? runningDetails(groups, visible, scope.observedStart, now)
+    : undefined;
   const work = new Map<string, "running" | "waiting">();
   for (const { session } of groups.needsYou) work.set(session.id, "waiting");
   for (const { session } of groups.running) work.set(session.id, "running");
   const version = createHash("sha256")
     .update(
-      JSON.stringify([scope.versionScope, [...workspaceIds].sort(), waiting, running, priority]),
+      JSON.stringify([
+        scope.versionScope,
+        [...workspaceIds].sort(),
+        waiting,
+        running,
+        priority,
+        ...(details ? [details] : []),
+      ]),
     )
     .digest("base64url");
   return {
     work,
-    snapshot: { version, observedAt: now, waiting, running, ...(priority ? { priority } : {}) },
+    snapshot: {
+      version,
+      observedAt: now,
+      waiting,
+      running,
+      ...details,
+      ...(priority ? { priority } : {}),
+    },
   };
 }

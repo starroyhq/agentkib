@@ -318,6 +318,10 @@ export function expiredInteractionRefusal(result: unknown): boolean {
       "approval-unavailable",
       "question-unavailable",
       "interaction-answered-elsewhere",
+      REMOTE_ERROR_CODES.interactionHandledElsewhere,
+      REMOTE_ERROR_CODES.interactionStateChanged,
+      REMOTE_ERROR_CODES.interactionNotActionable,
+      REMOTE_ERROR_CODES.interactionNoLongerPending,
     ]).has(reason)
   );
 }

@@ -518,7 +518,10 @@ export function AttachmentTypeIcon({
 function AttachmentUploadOverlay({ label, percent }: { label: string; percent: number }) {
   if (!useDelayedBusy(true)) return null;
   return (
-    <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[11px] bg-background/65 backdrop-blur-[1px]">
+    <div
+      data-slot="attachment-upload-overlay"
+      className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[11px] bg-background/72"
+    >
       <span
         role="progressbar"
         aria-label={label}
@@ -691,7 +694,10 @@ function ComposerAttachmentCard({
                       ))}
                     </tbody>
                   </table>
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent" />
+                  <div
+                    data-content-fade=""
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent"
+                  />
                 </div>
               ) : contentPreview?.kind === "text" ? (
                 <div
@@ -708,7 +714,10 @@ function ComposerAttachmentCard({
                       </div>
                     ))}
                   </div>
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent" />
+                  <div
+                    data-content-fade=""
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-background to-transparent"
+                  />
                 </div>
               ) : (
                 <div

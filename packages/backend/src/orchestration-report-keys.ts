@@ -59,8 +59,11 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
     has,
     remember,
     rememberDurable,
-    forgetQuotaTurn: (lane: Lane, turnId: string) =>
-      remove.run(leadId, lane.id, workerQuotaTurnKey(turnId)),
+    hasQuotaTurn: (lane: Lane, turnIds: readonly string[] | undefined) =>
+      turnIds?.some((id) => has(lane, workerQuotaTurnKey(id))) ?? false,
+    forgetQuotaTurns(lane: Lane, turnIds: readonly string[] | undefined) {
+      for (const id of turnIds ?? []) remove.run(leadId, lane.id, workerQuotaTurnKey(id));
+    },
     turnKeys(
       lane: Lane,
       key: string,

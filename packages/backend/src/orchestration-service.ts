@@ -97,11 +97,7 @@ import {
   type WorkerSample,
 } from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
-import {
-  readyReportKeysByLane,
-  workerQuotaTurnKey,
-  type reportKeyWriter,
-} from "./orchestration-report-keys";
+import { readyReportKeysByLane, type reportKeyWriter } from "./orchestration-report-keys";
 import { observeWorkerQuota, WorkerQuotaReports } from "./orchestration/worker-quota-reports";
 import {
   attributeTurnReport,
@@ -1599,13 +1595,10 @@ export class OrchestrationService {
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
-            for (const id of turnKeys) keys.forgetQuotaTurn(lane, id);
+            keys.forgetQuotaTurns(lane, turnKeys);
             continue;
           }
-          if (
-            keys.has(lane, report.key) ||
-            (!report.quotaEnd && turnKeys?.some((id) => keys.has(lane, workerQuotaTurnKey(id))))
-          )
+          if (keys.has(lane, report.key) || (!report.quotaEnd && keys.hasQuotaTurn(lane, turnKeys)))
             continue;
           ready.push({ ...report, turnKeys });
         }
@@ -1647,8 +1640,7 @@ export class OrchestrationService {
               : key !== null && !keys.remember(lane, key)
           )
             continue;
-          if (report.quotaEnd && turnKeys)
-            for (const id of turnKeys) keys.forgetQuotaTurn(lane, id);
+          if (report.quotaEnd) keys.forgetQuotaTurns(lane, turnKeys);
           const review =
             turnId && (meta?.kind === "turn-ended" || report.quotaEnd)
               ? this.#reviews.observeEnd(

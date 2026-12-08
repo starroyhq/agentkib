@@ -554,6 +554,8 @@
   "shortcuts.back": "戻る",
   "shortcuts.forward": "進む",
   "shortcuts.openHelp": "キーボードショートカット",
+  "shortcuts.alternateWebLinkOpen": "別の方法でリンクを開く",
+  "shortcuts.clickLink": "リンクをクリック",
   "workspace.copyPath": "ワークスペースのパスをコピー",
   "assets.instructions": "指示",
   "assets.skills": "スキル",

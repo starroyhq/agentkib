@@ -199,6 +199,31 @@ it.each(["devin", "antigravity"] as const)(
   },
 );
 
+it("removes a dispatched Claude attachment from the inline queue during its turn", async () => {
+  const item = {
+    id: "attached",
+    status: "pending",
+    text: "With two images",
+    hasAttachments: true,
+  } as const;
+  state = session({ "queue-list": available, "queue-pause": available }, [item]);
+  state.live = { ...state.live!, executionMode: "claude-managed", status: "running" };
+  const read = vi.mocked(state.client.sessionQueue);
+  render(<SessionSendQueue session={state} agent="claude-code" />);
+  expect(await screen.findByText(item.text)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+
+  read.mockResolvedValue({ sessionId: "session", data: [{ ...item, status: "dispatched" }] });
+  act(() => publishSessionInvalidation(state.client, "session", ["queue"]));
+  await waitFor(() => expect(screen.queryByRole("list")).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+
+  read.mockResolvedValue({ sessionId: "session", data: [{ ...item, status: "unknown" }] });
+  act(() => publishSessionInvalidation(state.client, "session", ["queue"]));
+  expect(await screen.findByText(item.text)).toBeVisible();
+  expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+});
+
 it("keeps a single item visible through an automatic reread and retries a failed read from the whole queue control", async () => {
   state = session({ ...state.capabilities!.features, "queue-pause": available });
   const read = vi.mocked(state.client.sessionQueue);
@@ -213,7 +238,9 @@ it("keeps a single item visible through an automatic reread and retries a failed
   act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
   await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
   expect(list).toHaveTextContent("run the tests next");
-  expect(screen.getByRole("button", { name: "Pause queue" })).toBeDisabled();
+  const pause = screen.getByRole("button", { name: "Pause queue" });
+  expect(pause).toBeDisabled();
+  expect(pause).not.toHaveAttribute("title");
   expect(screen.queryByRole("button", { name: /refresh|retry/i })).not.toBeInTheDocument();
 
   await act(async () => rejectRead(new Error("queue read failed")));

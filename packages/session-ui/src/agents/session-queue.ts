@@ -27,6 +27,7 @@ export type QueuePanelDescriptor = {
   automatic?: boolean;
   /** Apply the same item-level action gates as the operations queue. */
   strictItemActions?: true;
+  hideDispatchedInline?: true;
   runningSteer?: boolean;
   title?(locale: InteractionLocale): string;
 };

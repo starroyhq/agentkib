@@ -766,15 +766,16 @@ export function SessionContinuationDot({
 }
 
 /** How many sessions of a group run now and how many wait for the person. */
-export function sessionGroupActivity(
-  sessions: readonly SessionListSession[],
+export function sessionGroupActivity<S extends SessionListSession>(
+  sessions: readonly S[],
   locale: string,
+  pending?: (session: S) => boolean,
 ): { running: number; waiting: number; label: string } {
   let running = 0,
     waiting = 0;
   for (const session of sessions) {
     const state = sessionContinuationListState(session, locale);
-    if (state?.waiting) waiting += 1;
+    if (state?.waiting || pending?.(session)) waiting += 1;
     else if (state?.active) running += 1;
   }
   const copy = sessionContinuationCopy(locale);

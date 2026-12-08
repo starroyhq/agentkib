@@ -12,6 +12,7 @@ import {
   settingsRevisionMatches,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
+import type { HostQueueAdmissionTraceCheck } from "@agentkib/backend/control-delivery-trace";
 import { correlatedControlOutcome } from "./conversation-transport";
 import { snapshotField } from "./catalog-stream";
 import { HttpError } from "./http-error";
@@ -142,26 +143,39 @@ export function validateSessionActionSnapshot(
     body: Record<string, unknown>;
     workspaceId: string;
     sessionId?: string;
+    hash?: string;
   },
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
   executionMode?: string,
+  onQueueRefusal?: (check: HostQueueAdmissionTraceCheck) => void,
 ): string | undefined {
   const { operation, body, workspaceId, sessionId } = action;
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  // This proof is carried only by the bundled desktop renderer, through trusted local IPC.
+  const desktopQueueBoot =
+    operation === "queue-add" && action.hash === "desktop-local"
+      ? body.desktopQueueRuntimeBootId
+      : undefined;
+  if (desktopQueueBoot !== undefined && desktopQueueBoot !== snapshot.runtimeBootId) {
+    onQueueRefusal?.("boot-mismatch");
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  }
   const suppliedScope = operation === "queue-add" ? body.expectedQueueAppendScope : undefined;
+  const queueBindingMatches =
+    snapshot.workspaceId === workspaceId &&
+    snapshot.executionMode === executionMode &&
+    (snapshot.executionLocation === "agentkib" || snapshot.executionLocation === null) &&
+    snapshot.ownershipReason === null;
   const queueAppendScope =
     suppliedScope !== undefined &&
     append &&
     typeof suppliedScope === "string" &&
     /^[0-9a-f]{64}$/.test(suppliedScope) &&
     suppliedScope === snapshot.queueAppendScope &&
-    snapshot.workspaceId === workspaceId &&
-    snapshot.executionMode === executionMode &&
-    (snapshot.executionLocation === "agentkib" || snapshot.executionLocation === null) &&
-    snapshot.ownershipReason === null
+    queueBindingMatches
       ? suppliedScope
       : undefined;
   const earlierQueueRevision =
@@ -179,10 +193,12 @@ export function validateSessionActionSnapshot(
     body.turnId === snapshot.turnId;
   const settingsRevision =
     operation === "settings" &&
-    executionMode === "acp-managed" &&
+    (executionMode === "codex-managed" ||
+      (executionMode === "acp-managed" &&
+        typeof snapshot.settingsScope === "string" &&
+        !!snapshot.settingsScope)) &&
     snapshot.executionMode === executionMode &&
-    typeof snapshot.settingsScope === "string" &&
-    !!snapshot.settingsScope &&
+    snapshot.settingsRevisionFloor !== undefined &&
     snapshot.sessionId === sessionId &&
     snapshot.workspaceId === workspaceId &&
     settingsRevisionMatches(
@@ -205,8 +221,19 @@ export function validateSessionActionSnapshot(
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&
       (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))
-  )
+  ) {
+    if (operation === "queue-add" && executionMode === "claude-managed" && onQueueRefusal) {
+      if (!snapshot.runtimeBootId) onQueueRefusal("runtime-unavailable");
+      else if (!queueBindingMatches) onQueueRefusal("binding-unavailable");
+      else if (suppliedScope === undefined && Number(body.expectedRevision) < snapshot.revision)
+        onQueueRefusal("scope-missing");
+      else if (suppliedScope !== undefined && !queueAppendScope)
+        onQueueRefusal(snapshot.queueAppendScope ? "scope-mismatch" : "scope-unavailable");
+      else if (Number(body.expectedRevision) > snapshot.revision) onQueueRefusal("revision-ahead");
+      else onQueueRefusal("revision-mismatch");
+    }
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  }
   return queueAppendScope;
 }
 
@@ -293,6 +320,10 @@ export function expiredInteractionRefusal(result: unknown): boolean {
       "approval-unavailable",
       "question-unavailable",
       "interaction-answered-elsewhere",
+      REMOTE_ERROR_CODES.interactionHandledElsewhere,
+      REMOTE_ERROR_CODES.interactionStateChanged,
+      REMOTE_ERROR_CODES.interactionNotActionable,
+      REMOTE_ERROR_CODES.interactionNoLongerPending,
     ]).has(reason)
   );
 }

@@ -16,6 +16,7 @@ import {
   SessionComposerInput,
   SessionComposerToolbar,
   SessionDetail,
+  SessionActivitiesProvider,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import {
@@ -118,7 +119,14 @@ function EmbeddedRoot() {
 function EmbeddedShell() {
   const props = useEmbedded();
   const session = useSession();
+  const windowConversation = useDesktopConversationWindow();
   const { refresh: refreshSession, setHistorySearchOpen } = session;
+  useEffect(() => {
+    const current =
+      session.capabilities?.sessionId === session.selected ? session.capabilities : undefined;
+    windowConversation?.publishCapabilities(current);
+    return () => windowConversation?.publishCapabilities(undefined);
+  }, [windowConversation, session.capabilities, session.selected]);
   const platform = useSessionPlatform();
   const provider = resolveSessionProvider(
     session.current?.id === session.selected ? session.current : undefined,
@@ -235,9 +243,16 @@ function EmbeddedShell() {
     setFilesOpen,
     session.setHistorySearchOpen,
   ]);
-  return (
+  const showFloatingError =
+    session.error && (!statusInToolbar || session.online || session.incompatible);
+  const content = (
     <EmbeddedSessionShell
-      panels={{ ...panels, terminalOpen, setTerminalOpen, statusOutsideComposer: statusInToolbar }}
+      panels={{
+        ...panels,
+        terminalOpen,
+        setTerminalOpen,
+        statusOutsideComposer: statusInToolbar,
+      }}
     >
       <ConversationWindowTools
         filesOpen={filesOpen}
@@ -264,50 +279,49 @@ function EmbeddedShell() {
         }}
       />
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {session.error &&
-          (!statusInToolbar || session.online || session.incompatible) &&
-          (() => {
-            const protocolMismatch = session.incompatible;
-            const failure = protocolMismatch
-              ? undefined
-              : presentHistoryFailure(session.historyFailure, session.locale);
-            const phrase = protocolMismatch
-              ? session.t.lanIncompatible
-              : (failure?.phrase ?? session.t.error);
-            const showAction = !failure || failure.action !== "none";
-            const actionLabel = failure?.actionLabel ?? session.t.retry;
-            return (
-              <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-4">
-                <p
-                  role="alert"
-                  data-floating-session-error="true"
-                  className="pointer-events-auto flex max-w-3xl flex-wrap items-center gap-3 rounded-xl border border-destructive/30 bg-popover/95 px-4 py-2 text-sm text-destructive-text shadow-md backdrop-blur-sm"
-                >
-                  <span>{phrase}</span>
-                  {showAction && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        requestReadStateRefresh("desktop-local", session.selected);
-                        void session.refresh(true);
-                      }}
-                    >
-                      {actionLabel}
-                    </Button>
-                  )}
-                </p>
-              </div>
-            );
-          })()}
-        {session.catalogNotice && (
-          <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4">
-            <p
-              role="status"
-              className="pointer-events-auto rounded-xl border border-border/80 bg-popover/95 px-4 py-2 text-sm text-muted-foreground shadow-sm backdrop-blur-sm"
-            >
-              {session.c.excludedSession}
-            </p>
+        {(showFloatingError || session.catalogNotice) && (
+          <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex flex-col items-center gap-2 px-4">
+            {showFloatingError &&
+              (() => {
+                const protocolMismatch = session.incompatible;
+                const failure = protocolMismatch
+                  ? undefined
+                  : presentHistoryFailure(session.historyFailure, session.locale);
+                const phrase = protocolMismatch
+                  ? session.t.lanIncompatible
+                  : (failure?.phrase ?? session.t.error);
+                const showAction = !failure || failure.action !== "none";
+                const actionLabel = failure?.actionLabel ?? session.t.retry;
+                return (
+                  <p
+                    role="alert"
+                    data-floating-session-error="true"
+                    className="pointer-events-auto flex max-w-3xl flex-wrap items-center gap-3 rounded-xl border border-destructive bg-popover px-4 py-2 text-sm text-destructive-text shadow-md"
+                  >
+                    <span>{phrase}</span>
+                    {showAction && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          requestReadStateRefresh("desktop-local", session.selected);
+                          void session.refresh(true);
+                        }}
+                      >
+                        {actionLabel}
+                      </Button>
+                    )}
+                  </p>
+                );
+              })()}
+            {session.catalogNotice && (
+              <p
+                role="status"
+                className="pointer-events-auto rounded-xl border border-border bg-popover px-4 py-2 text-sm text-muted-foreground shadow-sm"
+              >
+                {session.c.excludedSession}
+              </p>
+            )}
           </div>
         )}
         <Outlet />
@@ -315,6 +329,7 @@ function EmbeddedShell() {
       <SessionDialogs />
     </EmbeddedSessionShell>
   );
+  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
 }
 const noParkedSubscription = () => () => {};
 

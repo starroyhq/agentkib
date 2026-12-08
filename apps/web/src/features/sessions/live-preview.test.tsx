@@ -7,9 +7,9 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactElement, ReactNode } from "react";
+import { StrictMode, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@agentkib/web-client";
+import { ApiError, type LivePreviewTicket } from "@agentkib/web-client";
 import {
   artifactCopy,
   LivePreviewFrame,
@@ -42,8 +42,13 @@ function ArtifactBrowser(controls: ArtifactBrowserControls) {
     />
   );
 }
-function LivePreview() {
-  return <WebLivePreview {...(session as unknown as SessionArtifactBrowserProps["session"])} />;
+function LivePreview(props: Pick<ComponentProps<typeof WebLivePreview>, "linkRequest">) {
+  return (
+    <WebLivePreview
+      {...(session as unknown as SessionArtifactBrowserProps["session"])}
+      {...props}
+    />
+  );
 }
 function Platform({ children }: { children: ReactNode }) {
   return (
@@ -149,6 +154,73 @@ describe("the web preview in a browser", () => {
     fireEvent.load(screen.getByTitle(copy.frame));
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.queryByText(copy.blank)).not.toBeInTheDocument();
+  });
+  it("uses the host ticket for transcript loopback links and ignores an abandoned ticket", async () => {
+    const answers: ((value: LivePreviewTicket) => void)[] = [];
+    session.client.request.mockImplementation(
+      () => new Promise((resolve) => answers.push(resolve)),
+    );
+    function ui(url: string, sequence: number) {
+      return (
+        <StrictMode>
+          <Platform>
+            <LivePreview linkRequest={{ url, sequence }} />
+          </Platform>
+        </StrictMode>
+      );
+    }
+    const { rerender } = renderUi(ui("http://localhost:5173/app", 1));
+    await waitFor(() =>
+      expect(session.client.request).toHaveBeenCalledExactlyOnceWith(
+        "live-preview-tickets",
+        { port: 5173, path: "/app", secure: false },
+        expect.any(AbortSignal),
+      ),
+    );
+    const firstSignal = session.client.request.mock.calls[0]![2] as AbortSignal;
+    const secondUrl = "https://127.0.0.1:8443/docs?view=full#section";
+    rerender(ui(secondUrl, 2));
+    await waitFor(() => expect(session.client.request).toHaveBeenCalledTimes(2));
+    expect(session.client.request).toHaveBeenLastCalledWith(
+      "live-preview-tickets",
+      { port: 8443, path: "/docs?view=full#section", secure: true },
+      expect.any(AbortSignal),
+    );
+    expect(firstSignal.aborted).toBe(true);
+    const url = "https://device.preview.example.net/live/new/docs?view=full#section";
+    answers[1]!({ url, expiresAt: 0 });
+    expect(await screen.findByTitle(copy.frame)).toHaveAttribute("src", url);
+    await act(async () => {
+      answers[0]!({ url: "https://device.preview.example.net/live/old/app", expiresAt: 0 });
+    });
+    expect(screen.getByTitle(copy.frame)).toHaveAttribute("src", url);
+    rerender(ui(secondUrl, 3));
+    await waitFor(() => expect(session.client.request).toHaveBeenCalledTimes(3));
+    expect(screen.queryByTitle(copy.frame)).not.toBeInTheDocument();
+  });
+  it("does not request a host ticket for a non-loopback URL", async () => {
+    await act(async () => {
+      render(<LivePreview linkRequest={{ url: "https://example.test:5173/app", sequence: 1 }} />);
+    });
+    expect(session.client.request).not.toHaveBeenCalled();
+    expect(screen.queryByTitle(copy.frame)).not.toBeInTheDocument();
+  });
+  it("leaves the exact refused transcript address available for copying", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "navigator",
+      Object.assign(Object.create(navigator), { clipboard: { writeText } }),
+    );
+    session.client.request.mockRejectedValueOnce(new ApiError(403, "live_preview_port_reserved"));
+    const address = "https://127.0.0.1:8443/app";
+    render(<LivePreview linkRequest={{ url: address, sequence: 1 }} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(copy.reserved);
+    expect(screen.getByRole("textbox", { name: copy.address })).toHaveValue(address);
+    expect(screen.queryByRole("button", { name: copy.reload })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: copy.newTab })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: copy.copyAddress }));
+    expect(await screen.findByRole("button", { name: copy.addressCopied })).toBeVisible();
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(address);
   });
   it.each([
     [

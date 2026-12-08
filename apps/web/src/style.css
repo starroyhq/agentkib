@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "../../../packages/ui/src/material-accessibility.css";
 @source "./features/conversation";
 @source "../../../packages/session-ui/src";
 @source "../../../packages/ui/src";
@@ -54,6 +55,9 @@
   --color-input: var(--border);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
+  --color-sidebar-accent: var(--accent);
+  --color-sidebar-accent-foreground: var(--accent-foreground);
+  --color-sidebar-ring: var(--ring);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -95,6 +99,8 @@
   --destructive-icon: #dc2626;
   --destructive-foreground: #ffffff;
   --destructive-hover: #b91c1c;
+  --destructive-soft: color-mix(in srgb, var(--destructive) 10%, transparent);
+  --destructive-soft-hover: color-mix(in srgb, var(--destructive) 16%, transparent);
   --destructive-badge-bg: #dc2626;
   --destructive-badge-foreground: #ffffff;
   --destructive-control-bg: #dc2626;
@@ -107,6 +113,7 @@
   --primary-hover: #2b2f38;
   --primary-hover-strong: #23262e;
   --accent: #e9ecf1;
+  --primary-selected-bg: var(--accent);
   --accent-foreground: var(--primary-text);
   --ring: #4b5563;
   --composer-action-color: var(--primary-text);
@@ -148,6 +155,8 @@
   --destructive-icon: #f87171;
   --destructive-foreground: #ffffff;
   --destructive-hover: #b91c1c;
+  --destructive-soft: color-mix(in srgb, #f87171 16%, transparent);
+  --destructive-soft-hover: color-mix(in srgb, #f87171 24%, transparent);
   --destructive-badge-bg: #dc2626;
   --destructive-badge-foreground: #ffffff;
   --destructive-control-bg: #dc2626;
@@ -160,6 +169,7 @@
   --primary-hover: #e5e7eb;
   --primary-hover-strong: #dcdfe5;
   --accent: #2a2d35;
+  --primary-selected-bg: var(--accent);
   --accent-foreground: var(--primary-text);
   --ring: #9ca3af;
   --composer-action-color: var(--primary-text);
@@ -291,6 +301,8 @@
 @media (prefers-reduced-transparency: reduce) {
   :root {
     --border: #64748b;
+    --destructive-soft: #fee2e2;
+    --destructive-soft-hover: #fddada;
     --status-running-soft: #eef4ff;
     --status-waiting-soft: #fef3c7;
     --status-failed-soft: #fee2e2;
@@ -298,6 +310,8 @@
   }
   .dark {
     --border: #64748b;
+    --destructive-soft: #371e22;
+    --destructive-soft-hover: #462328;
     --status-running-soft: #1b2840;
     --status-waiting-soft: #332917;
     --status-failed-soft: #371e22;
@@ -310,6 +324,8 @@
     --border: #475569;
     --muted-foreground: #3f4654;
     --tab-inactive-foreground: #3f4654;
+    --destructive-soft: #fee2e2;
+    --destructive-soft-hover: #fddada;
     --status-running-soft: #eef4ff;
     --status-waiting-soft: #fef3c7;
     --status-failed-soft: #fee2e2;
@@ -319,6 +335,8 @@
     --border: #94a3b8;
     --muted-foreground: #c5cbd6;
     --tab-inactive-foreground: #c5cbd6;
+    --destructive-soft: #371e22;
+    --destructive-soft-hover: #462328;
     --status-running-soft: #1b2840;
     --status-waiting-soft: #332917;
     --status-failed-soft: #371e22;

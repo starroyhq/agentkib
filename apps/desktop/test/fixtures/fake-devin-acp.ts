@@ -16,6 +16,7 @@ export function fakeDevinAcp(
     sessionId = "fresh-otter",
     authError = null as string | null,
     strictConfig = false,
+    holdSessionLock = false,
   } = {},
 ) {
   const file = path.join(root, "devin");
@@ -34,6 +35,7 @@ if (args[0] === "--version") { console.log("devin 3000.14.30833 (a165b2eb0a68)")
 if (args[0] === "auth") { console.log(${JSON.stringify(loggedIn ? "Logged in as tester" : "Not logged in.")}); process.exit(0); }
 if (args[0] === "models") { const value = ${JSON.stringify(JSON.stringify(models))}; if (value === "null") process.exit(1); console.log(value); process.exit(0); }
 if (args[0] !== "acp") process.exit(2);
+if (${holdSessionLock}) setInterval(() => {}, 60000);
 const config = { mode: "accept-edits", model: "swe-2-high", thought_level: "high", speed: "standard" };
 const allowed = ${strictConfig} ? {
   mode: ["ask", "accept-edits", "smart", "dangerous"],
@@ -72,6 +74,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     if (auth) return send({ jsonrpc: "2.0", id, error: { code: -32000, message: auth } });
     for (const server of params.mcpServers ?? []) log("mcp " + server.name + " " + server.url);
     const session = method === "session/new" ? ${JSON.stringify(sessionId)} : params.sessionId;
+    if (${holdSessionLock}) {
+      const locks = path.join(dir, "cli", "session_locks");
+      fs.mkdirSync(locks, { recursive: true });
+      fs.writeFileSync(path.join(locks, session + ".lock"), String(process.pid));
+    }
     log((method === "session/new" ? "new " : "load ") + session);
     return send({ jsonrpc: "2.0", id, result: { ...(method === "session/new" ? { sessionId: session } : {}), configOptions: options() } });
   }

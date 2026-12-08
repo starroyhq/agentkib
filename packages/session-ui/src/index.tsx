@@ -142,6 +142,16 @@ export {
   type SessionManagementRowMenuProps,
 } from "./conversation/catalog/session-row-menu";
 export {
+  CAPABILITY_READ_TIMEOUT_MS,
+  MenuCapabilitySkeleton,
+  SessionMenuCapabilitiesCacheProvider,
+  createSessionMenuCapabilitiesCache,
+  useSessionMenuCapabilitiesCache,
+  type SessionMenuCapabilitiesCache,
+  type SessionMenuCapabilityView,
+} from "./conversation/catalog/session-menu-capabilities";
+export { sessionDeleteDetail } from "./agents/session-delete-copy";
+export {
   SessionReader,
   type ReaderContextUsageProps,
 } from "./conversation/sessions/session-reader";
@@ -507,6 +517,7 @@ export {
 } from "./session-controller-history";
 export { SessionInteractionDock } from "./session-interaction-dock";
 export { catalogCopy, catalogCopyForSurface } from "./catalog-copy";
+export { ProjectSessionOverflow, useDirectoryFocusedSession } from "./project-session-overflow";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";
 export {
   OrchestrationIcon,
@@ -522,6 +533,7 @@ export {
   type SessionArtifactBrowserProps,
 } from "./artifact-browser";
 export { ArtifactPanel, ArtifactWorkspace, type ArtifactPanelsUI } from "./artifact-panel";
+export { isTranscriptLoopback, transcriptWebUrl } from "./transcript-file-links";
 export {
   LivePreviewPicker,
   LivePreviewFrame,
@@ -541,7 +553,8 @@ export {
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
 } from "./session-detail-composer";
-export { SessionActivities, SessionActivityButton } from "./session-activities";
+export { SessionActivitiesProvider, SessionActivityButton } from "./session-activities";
+export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
 export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";

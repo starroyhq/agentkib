@@ -5,6 +5,12 @@
 }
 
 :root {
+  --composer-action-color: var(--primary);
+  --destructive-badge-bg: var(--destructive);
+  --destructive-badge-foreground: var(--destructive-foreground);
+  --destructive-control-bg: var(--destructive);
+  --destructive-control-foreground: var(--destructive-foreground);
+  --destructive-control-hover: var(--destructive-hover);
   --surface-subtle: color-mix(in srgb, var(--foreground) 3%, var(--background));
   --selection-bg: var(--primary-selected-bg);
   --selection-fg: var(--primary-text);

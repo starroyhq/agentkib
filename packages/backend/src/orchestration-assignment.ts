@@ -1,4 +1,5 @@
 import {
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES as codes,
   projectAgentRoleReason,
@@ -81,14 +82,14 @@ export async function projectAssignmentOptions(input: {
   candidateIds: string[];
   authorizedWorkspaceIds?: readonly string[];
   workspaceOf: WorkspaceOf;
-  leads: () => Lead[];
+  snapshot: () => { leads: Lead[]; assignedWorkers: number };
   leadEligibility: () => Promise<ProjectAgentLeadEligibility>;
   workerEligibility: (id: string) => Promise<ProjectAgentWorkerEligibility>;
 }): Promise<ProjectAgentAssignmentOptions> {
   const { sessionId, workspaceId, authorizedWorkspaceIds } = input;
   const access = assignmentWorkspaceAccess(authorizedWorkspaceIds, input.workspaceOf);
   access.require(sessionId, workspaceId);
-  const leads = input.leads();
+  const { leads, assignedWorkers } = input.snapshot();
   const lead = leads.find((item) => item.sessionId === sessionId);
   const leadIds = new Set(leads.map((item) => item.sessionId));
   const workerOwners = new Map(
@@ -148,7 +149,10 @@ export async function projectAssignmentOptions(input: {
     eligibility,
     remaining:
       capable && !lead?.paused && !scopeDenied
-        ? Math.max(0, PROJECT_AGENT_MAX_WORKERS - (lead?.lanes.length ?? 0))
+        ? Math.max(
+            0,
+            Math.min(PROJECT_AGENT_ASSIGN_BATCH_MAX, PROJECT_AGENT_MAX_WORKERS - assignedWorkers),
+          )
         : 0,
     ...(reason ? { reason } : {}),
     candidates: candidates.filter(({ sessionId }) => access.permits(sessionId)),

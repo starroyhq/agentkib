@@ -1,5 +1,5 @@
 import type { WorkerModelSettings } from "@agentkib/web-client";
-import { composerModelCopy } from "./composer-model-copy";
+import { composerEffortText, composerModelCopy } from "./composer-model-copy";
 
 /**
  * The Project Agent panel's words (docs/agents/project-agent.md), shared by the desktop and Web
@@ -455,11 +455,9 @@ export function projectAgentCopy(locale: string): ProjectAgentCopy {
 
 export function workerModelSummary(locale: string, settings: WorkerModelSettings) {
   const { model, reasoningEffort, speed } = settings;
-  const { efforts, speeds } = composerModelCopy[projectAgentLocale(locale)];
-  const effort =
-    reasoningEffort && Object.hasOwn(efforts, reasoningEffort)
-      ? efforts[reasoningEffort as keyof typeof efforts]
-      : reasoningEffort;
+  const language = projectAgentLocale(locale);
+  const { speeds } = composerModelCopy[language];
+  const effort = reasoningEffort && composerEffortText(language, reasoningEffort);
   let speedLabel: string | undefined;
   if (speed) {
     const id = speed.id;

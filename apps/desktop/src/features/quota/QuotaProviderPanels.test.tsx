@@ -35,6 +35,17 @@ describe("quota provider selection", () => {
   beforeEach(() => initializeI18n("en-US"));
   afterEach(cleanup);
 
+  it("keeps the selected provider's exhausted reading red", () => {
+    const exhausted: QuotaProvider = {
+      ...providers[0]!,
+      windows: [{ kind: "weekly", label: "Weekly", used_percent: 104, remaining_percent: 0 }],
+    };
+    render(<ProviderTabs providers={[exhausted]} selectedId="codex" onSelect={() => undefined} />);
+    const remaining = screen.getByText("0%");
+    expect(remaining.classList.contains("text-destructive-text")).toBe(true);
+    expect(remaining.classList.contains("text-primary-text")).toBe(false);
+  });
+
   it("keeps identity metadata readable and selectable when remaining quota is unavailable", async () => {
     render(<ProviderSelection />);
     const user = userEvent.setup();

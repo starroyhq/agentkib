@@ -31,7 +31,7 @@ describe("ConversationTranscript", () => {
     vi.unstubAllGlobals();
   });
 
-  it("keeps a Claude summary between its tools and before the final answer", () => {
+  it("renders a Claude visible update as an ordinary reply between its tools and before the final answer", () => {
     const turn = { turn_id: "claude-turn" };
     const rows = [
       event("prompt", "user-message", turn),
@@ -57,10 +57,16 @@ describe("ConversationTranscript", () => {
     const { container, rerender } = render(
       <ConversationTranscript events={rows} sessionKey="claude-summary" />,
     );
-    const summary = container.querySelector("[data-claude-update-summary]")!;
-    expect(summary).toHaveTextContent("visible update");
-    expect(within(summary as HTMLElement).getByText("· Summary")).toBeVisible();
-    expect(within(summary as HTMLElement).queryByRole("button")).not.toBeInTheDocument();
+    const update = container.querySelector<HTMLElement>('[data-event-id="visible update"]')!;
+    const answer = container.querySelector<HTMLElement>('[data-event-id="answer"]')!;
+    expect(update).toHaveTextContent("visible update");
+    expect(container.querySelector("[data-claude-update-summary]")).toBeNull();
+    expect(update.className).toBe(answer.className);
+    expect(update.className).not.toContain("text-muted-foreground");
+    expect(screen.queryByText(/·\s*(Summary|摘要|要約)/)).not.toBeInTheDocument();
+    expect(
+      within(update.parentElement!).getByRole("button", { name: "Copy message" }),
+    ).toBeInTheDocument();
     const order = Array.from(container.querySelectorAll("[data-process-tools], [data-event-id]"));
     expect(
       order.map(
@@ -74,7 +80,7 @@ describe("ConversationTranscript", () => {
         sessionKey="claude-summary"
       />,
     );
-    expect(container.querySelector("[data-claude-update-summary]")).toBeNull();
+    expect(container.querySelector('[data-event-id="visible update"]')).toBeNull();
     expect(screen.getByText("answer")).toBeVisible();
   });
 

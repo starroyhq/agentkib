@@ -67,11 +67,7 @@ export function dispose(svc: WebAccessService): Promise<void> {
   return result;
 }
 
-export async function start(
-  svc: WebAccessService,
-  connectRelay = true,
-  wakeScheduledDevices = true,
-) {
+export async function start(svc: WebAccessService, connectRelay = true, wakeSchedules = true) {
   if (svc.disposed) return;
   svc.error = undefined;
   if (
@@ -160,8 +156,7 @@ export async function start(
     server.on("error", () => {
       svc.error = REMOTE_ERROR_CODES.webServerError;
     });
-    if (wakeScheduledDevices && svc.options.mode !== "lan")
-      for (const { device } of svc.credentials) svc.scheduler?.authorizationChanged(device.id);
+    if (wakeSchedules && svc.options.mode !== "lan") svc.scheduler?.authorizationChanged();
   } catch (error) {
     // A preview/relay initialization failure must not leave a half-started listener.
     if (svc.server === server) await svc.shutdown();
@@ -643,7 +638,7 @@ export async function readFiles(
  * 会话的工作目录，只用来摆放回复里的相对路径，不扩大文件授权。
  * 读不到时返回 undefined，相对路径按工作区根目录解析，与以前一致。
  */
-async function sessionDirectory(
+export async function sessionDirectory(
   svc: WebAccessService,
   sessionId: string,
 ): Promise<string | undefined> {

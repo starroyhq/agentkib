@@ -46,6 +46,7 @@ import {
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
+  queueAppendEvidence,
   receiptRefusalReason,
   reconcileControlReceipt,
   reconciledSettingsFeedback,
@@ -2523,9 +2524,7 @@ export function useSessionController<Words extends ControllerWords>(
         sessionId: id,
         bootId: access.bootId,
         expectedRevision: refreshedRevision ?? live.revision ?? 0,
-        ...(queueAppend && live.queueAppendScope
-          ? { expectedQueueAppendScope: live.queueAppendScope }
-          : {}),
+        ...(queueAppend && queueAppendEvidence(live, desktop)),
         requestId,
       });
     };

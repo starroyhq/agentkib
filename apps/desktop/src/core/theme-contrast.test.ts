@@ -1,5 +1,9 @@
 // @vitest-environment node
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compile } from "tailwindcss";
 import { describe, expect, it } from "vitest";
 
 type Color = [number, number, number, number];
@@ -89,6 +93,13 @@ function rule(css: string, selector: string): Record<string, string> {
     }
   }
   throw new Error(`Missing rule ${selector}`);
+}
+
+function blocks(css: string) {
+  return [...stripComments(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selector: match[1].trim(),
+    values: declarations(match[2]),
+  }));
 }
 
 const desktopBlocks = [
@@ -227,6 +238,210 @@ const webPalettes: NamedPalette[] = WEB_ACCENTS.flatMap((accent) =>
     palette: resolveWebPalette(accent, mode),
   })),
 );
+
+function rendererSources(relativeRoot: string) {
+  const root = fileURLToPath(new URL(relativeRoot, import.meta.url));
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() && /\.(css|tsx?)$/.test(entry.name) && !/\.(test|spec)\./.test(entry.name),
+    )
+    .map((entry) => {
+      const path = join(entry.parentPath, entry.name);
+      return { path, source: readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "") };
+    });
+}
+
+const utilityPrefixes =
+  "bg|text|border(?:-[trblsexy]|-bs|-be)?|ring(?:-offset)?|outline|fill|stroke|decoration|shadow|accent|caret|divide|from|via|to|placeholder";
+const namedColorUtilities = new RegExp(
+  String.raw`(?:^|[\s"'\x60:\[\]!])((?:${utilityPrefixes})-([a-z][a-z0-9]*(?:-[a-z0-9]+)*))(?=[\s"'\x60/!},);.\]]|$)`,
+  "g",
+);
+const arbitraryColorUtilities = new RegExp(
+  String.raw`\b(?:${utilityPrefixes})-\[([^\s\]]+)\]`,
+  "g",
+);
+const shorthandColorUtilities = new RegExp(
+  String.raw`\b(?:${utilityPrefixes})-\((?:color:)?(--[\w-]+)\)`,
+  "g",
+);
+const variable = /var\(\s*(--[\w-]+)/g;
+const resolve = createRequire(import.meta.url).resolve;
+const tailwindDefaults = readFileSync(resolve("tailwindcss/theme.css"), "utf8");
+const builtinColors = declarations(tailwindDefaults);
+
+function colorTheme(css: string) {
+  return Object.assign(
+    {},
+    ...blocks(css)
+      .filter(({ selector }) => /(?:^|\n)\s*@theme\b/.test(selector))
+      .map(({ values }) => values),
+  ) as Palette;
+}
+
+type ColorSurface = {
+  name: string;
+  theme: Palette;
+  palettes: { name: string; palette: Palette }[];
+};
+
+async function missingSharedColors(
+  sources: { path: string; source: string }[],
+  surfaces: ColorSurface[],
+) {
+  const localTokens = new Set<string>();
+  const named = new Map<string, { token: string; path: string }>();
+  const variables = new Map<string, string>();
+  const paletteTokens = new Set(
+    surfaces.flatMap(({ palettes }) => palettes.flatMap(({ palette }) => Object.keys(palette))),
+  );
+
+  for (const { path, source } of sources) {
+    for (const [, token] of source.matchAll(/(--[\w-]+)["']?\s*:/g)) localTokens.add(token);
+    for (const [, utility, name] of source.matchAll(namedColorUtilities)) {
+      // These literals are a live event type and the empty-state copy, respectively.
+      if (
+        (utility === "text-delta" && path.endsWith("use-session-live.ts")) ||
+        (utility === "to-dos" && path.endsWith("user-todo-copy.ts"))
+      )
+        continue;
+      named.set(utility, { token: `--color-${name}`, path });
+    }
+    for (const [, token] of source.matchAll(variable)) {
+      if (token.startsWith("--color-") || paletteTokens.has(token)) variables.set(token, path);
+    }
+    for (const [, token] of source.matchAll(shorthandColorUtilities)) variables.set(token, path);
+    const colorValues = [
+      ...source.matchAll(arbitraryColorUtilities),
+      ...source.matchAll(
+        /(?:^|[;{}\n])\s*(?:color|background(?:-color)?|border-color|outline-color|fill|stroke|box-shadow)\s*:\s*((?:var|color-mix)\([^;{}]+)/g,
+      ),
+    ];
+    for (const [, value] of colorValues) {
+      // A font size can also be written as text-[var(...)]. The color forms below
+      // are the ones used by the shared components.
+      if (!/^(?:color:)?(?:var|color-mix)\(/.test(value)) continue;
+      for (const [, token] of value.matchAll(variable)) {
+        // The desktop agent-filter element supplies this value only on its own edge.
+        if (token === "--agent-filter-fade-surface" && path.endsWith("material-accessibility.css"))
+          continue;
+        variables.set(token, path);
+      }
+    }
+  }
+
+  // Let Tailwind exempt built-in utilities such as text-sm and border-dashed.
+  // Candidates here are bare utility names, so their generated selectors need no escaping.
+  const defaults = await compile(`${tailwindDefaults}\n@tailwind utilities;`);
+  const defaultsCss = defaults.build([...named.keys()]);
+  const builtinUtilities = new Set(
+    [...defaultsCss.matchAll(/(?:^|\n)\s*(?::where\()?\.([a-z][a-z0-9-]*)\b/g)].map(
+      (match) => match[1],
+    ),
+  );
+  const issues = new Set<string>();
+  for (const { name, theme, palettes } of surfaces) {
+    const checkPalette = (token: string, path: string) => {
+      for (const { name, palette } of palettes) {
+        if (!Object.hasOwn(palette, token))
+          issues.add(`${name} is missing ${token} used in ${path}`);
+      }
+    };
+    const check = (token: string, path: string) => {
+      if (token.startsWith("--color-")) {
+        const mapping = theme[token];
+        if (mapping) {
+          for (const [, backing] of mapping.matchAll(variable)) checkPalette(backing, path);
+        } else if (!Object.hasOwn(builtinColors, token)) {
+          issues.add(`${name} @theme is missing ${token} used in ${path}`);
+        }
+      } else if (paletteTokens.has(token) || !localTokens.has(token)) {
+        checkPalette(token, path);
+      }
+    };
+
+    for (const [utility, { token, path }] of named) {
+      if (!builtinUtilities.has(utility) || Object.hasOwn(theme, token)) check(token, path);
+    }
+    for (const [token, path] of variables) check(token, path);
+  }
+  return [...issues];
+}
+
+it("defines shared component color tokens in every desktop and Web palette", async () => {
+  const sources = [
+    ...rendererSources("../../../../packages/session-ui/src/"),
+    ...rendererSources("../../../../packages/ui/src/"),
+  ];
+  expect(
+    await missingSharedColors(sources, [
+      {
+        name: "desktop",
+        theme: colorTheme(`${desktopTokensCss}\n${desktopCss}`),
+        palettes: desktopPalettes,
+      },
+      { name: "web", theme: colorTheme(webCss), palettes: webPalettes },
+    ]),
+  ).toEqual([]);
+});
+
+it("requires a separate Tailwind color mapping on each surface", async () => {
+  const css = "@theme inline { --color-destructive-text: var(--destructive-text); }";
+  const palette = { "--destructive-text": "#aa0000" };
+  const sources = [
+    {
+      path: "button.tsx",
+      source:
+        'className="hover:!text-destructive-text/80 border-dashed divide-y text-sm bg-zinc-900 bg-transparent"',
+    },
+  ];
+  const desktop = {
+    name: "desktop",
+    theme: colorTheme(css),
+    palettes: [{ name: "desktop/light", palette }],
+  };
+  const web = { name: "web", theme: colorTheme(css), palettes: [{ name: "web/light", palette }] };
+  expect(await missingSharedColors(sources, [desktop, web])).toEqual([]);
+  expect(await missingSharedColors(sources, [desktop, { ...web, theme: colorTheme("") }])).toEqual([
+    "web @theme is missing --color-destructive-text used in button.tsx",
+  ]);
+  expect(
+    await missingSharedColors(
+      [{ path: "panel.tsx", source: 'className="md:border-l-popover/80"' }],
+      [desktop, web],
+    ),
+  ).toEqual([
+    "desktop @theme is missing --color-popover used in panel.tsx",
+    "web @theme is missing --color-popover used in panel.tsx",
+  ]);
+});
+
+it("checks parentheses shorthand and direct references to Tailwind color variables", async () => {
+  const sources = [
+    {
+      path: "panel.tsx",
+      source:
+        'className="dark:bg-(--sidebar-accent)/80 text-(color:--custom-color) bg-[var(--color-sidebar-accent)] w-(--anchor-width)"',
+    },
+  ];
+  const desktop = {
+    name: "desktop",
+    theme: { "--color-sidebar-accent": "var(--sidebar-accent)" },
+    palettes: [{ name: "desktop/light", palette: { "--sidebar-accent": "#101010" } }],
+  };
+  expect(
+    await missingSharedColors(sources, [
+      desktop,
+      { name: "web", theme: {}, palettes: [{ name: "web/light", palette: {} }] },
+    ]),
+  ).toEqual([
+    "desktop/light is missing --custom-color used in panel.tsx",
+    "web @theme is missing --color-sidebar-accent used in panel.tsx",
+    "web/light is missing --sidebar-accent used in panel.tsx",
+    "web/light is missing --custom-color used in panel.tsx",
+  ]);
+});
 
 function mix(first: Color, second: Color, amount: number): Color {
   const alpha = first[3] * amount + second[3] * (1 - amount);
@@ -506,14 +721,7 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
         check("--tab-inactive-foreground", background);
         check("--destructive-text", background);
         check("--destructive-text", over(mix(get("--destructive"), [0, 0, 0, 0], 0.1), background));
-        if (palette["--destructive-soft-hover"]) {
-          check("--destructive-text", over(get("--destructive-soft-hover"), background));
-        } else {
-          check(
-            "--destructive-text",
-            over(mix(get("--destructive"), [0, 0, 0, 0], 0.2), background),
-          );
-        }
+        check("--destructive-text", over(get("--destructive-soft-hover"), background));
         check("--primary-foreground", get("--primary"));
         check("--primary-foreground", over(get("--primary-hover"), background));
         check("--primary-foreground", over(get("--primary-hover-strong"), background));
@@ -560,14 +768,10 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
     });
 
     it("keeps selected text readable", () => {
-      const background = get(
-        palette["--primary-selected-bg"] ? "--primary-selected-bg" : "--accent",
-      );
+      const desktopSelection = name.startsWith("desktop/");
+      const background = get(desktopSelection ? "--primary-selected-bg" : "--accent");
       expect(
-        contrast(
-          get(palette["--primary-selected-bg"] ? "--primary-text" : "--accent-foreground"),
-          background,
-        ),
+        contrast(get(desktopSelection ? "--primary-text" : "--accent-foreground"), background),
       ).toBeGreaterThanOrEqual(4.5);
       expect(contrast(get("--accent-foreground"), get("--accent"))).toBeGreaterThanOrEqual(4.5);
       if (palette["--sidebar-accent"]) {
@@ -856,4 +1060,71 @@ describe.each([
       ).toBeGreaterThanOrEqual(4.5);
     }
   });
+});
+
+const materialAccessibilityCss = readFileSync(
+  new URL("../../../../packages/ui/src/material-accessibility.css", import.meta.url),
+  "utf8",
+);
+const contrastMediaCss = materialAccessibilityCss.split(
+  "@media (prefers-contrast: more), (forced-colors: active) {",
+)[1];
+const contrastColors = blocks(contrastMediaCss).find(
+  ({ values }) => values["--border"] && values["--muted-foreground"],
+)!;
+
+// Theme rules use a single :root compound with optional attributes and an html type.
+function rootSpecificity(selector: string) {
+  const rootAndAttributes = selector.match(/:root|\[[^\]]+\]/g)?.length ?? 0;
+  return 10 * rootAndAttributes + Number(selector.startsWith("html"));
+}
+
+it.each(desktopPalettes)(
+  "$name strengthens edges and secondary text in high contrast",
+  ({ name, palette }) => {
+    const [, accent, mode] = name.split("/");
+    const overridden = [
+      "--border",
+      "--border-subtle",
+      "--input",
+      "--sidebar-border",
+      "--muted-foreground",
+    ];
+    const competingSelectors = desktopBlocks
+      .filter(({ values }) => overridden.some((token) => values[token]))
+      .flatMap(({ selector }) => selector.replace(/\/\*[\s\S]*?\*\//g, "").split(","))
+      .map((selector) => selector.trim())
+      .filter((selector) => {
+        if (selector === ":root") return true;
+        const match = /^:root\[data-theme="([^"]+)"\](?:\[data-accent-theme="([^"]+)"\])?$/.exec(
+          selector,
+        );
+        return match?.[1] === mode && (!match[2] || match[2] === accent);
+      });
+    expect(competingSelectors).toContain(`:root[data-theme="${mode}"]`);
+    const selector = contrastColors.selector.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+    expect(selector).toContain(':not([data-surface="menubar"])');
+    for (const competitor of competingSelectors) {
+      expect(rootSpecificity(selector), competitor).toBeGreaterThan(rootSpecificity(competitor));
+    }
+
+    const highContrast = { ...palette, ...contrastColors.values };
+    const get = (token: string) => color(highContrast[token], highContrast);
+    const background = get("--background");
+    for (const token of overridden.slice(0, -1)) {
+      expect(contrast(get(token), background), token).toBeGreaterThanOrEqual(3);
+    }
+    expect(get("--muted-foreground")).toEqual(get("--foreground"));
+    expect(contrast(get("--muted-foreground"), background)).toBeGreaterThanOrEqual(7);
+  },
+);
+
+it("draws composer and index separators with borders in forced colors", () => {
+  const sharedMedia = materialAccessibilityCss.split("@media")[1];
+  expect(sharedMedia).toContain("(forced-colors: active)");
+  expect(rule(sharedMedia, "& .reader-composer")["border-top"]).toBe("1px solid var(--border)");
+  const rail = rule(sharedMedia, "& .session-index-list");
+  expect(rail["border-block"]).toBe("solid var(--border)");
+  expect(rail["border-block-width"]).toContain("var(--session-index-top, 0px)");
+  expect(rail["border-block-width"]).toContain("var(--session-index-bottom, 0px)");
 });

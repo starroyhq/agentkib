@@ -21,7 +21,7 @@ function SheetContent({
       {!docked && (
         <SheetPrimitive.Backdrop
           data-slot="sheet-overlay"
-          className="fixed inset-0 z-50 bg-black/20 transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-none"
+          className="fixed inset-0 z-50 bg-black/30 transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-none dark:bg-black/50"
         />
       )}
       <SheetPrimitive.Popup

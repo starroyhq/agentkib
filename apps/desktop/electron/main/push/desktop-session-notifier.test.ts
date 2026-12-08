@@ -376,7 +376,7 @@ it("uses the Agent and workspace for a title derived from the first message", as
 it("keeps Lead fault and urgent todo notices independent and dismisses a recovered Lead", async () => {
   const f = fixture();
   const dueFrom = 100_000;
-  let now = dueFrom + LEAD_REPORT_TIMEOUT_MS - 1;
+  let now = dueFrom;
   const notices = new DesktopProjectAgentNotices({
     platform: f.platform,
     canDeliver: () => f.state.deliver,
@@ -391,6 +391,7 @@ it("keeps Lead fault and urgent todo notices independent and dismisses a recover
       orchestration: { role: "lead", ...(count && { reportWait: { since: dueFrom, count } }) },
     });
   try {
+    now = dueFrom + LEAD_REPORT_TIMEOUT_MS - 1;
     notices.update([lead(2)]);
     expect(f.platform.show).not.toHaveBeenCalled();
     now++;
@@ -416,6 +417,40 @@ it("keeps Lead fault and urgent todo notices independent and dismisses a recover
     expect(f.platform.dismiss.mock.calls).toEqual([["lead-unreachable:session"]]);
   } finally {
     notices.stop();
+  }
+});
+
+it("waits a full interval before reminding again after a desktop restart", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const restartedAt = 1_900_000;
+  vi.setSystemTime(restartedAt);
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => true,
+    openBlockingTodos: async (_lead, _workspace, ids) => new Set(ids),
+    isViewing: () => false,
+    silent: () => false,
+    locale: () => "en-US",
+  });
+  const lead = session("idle", {
+    orchestration: { role: "lead", reportWait: { count: 2, since: restartedAt - 1_200_000 } },
+  });
+  try {
+    notices.update([lead]);
+    await vi.advanceTimersByTimeAsync(LEAD_REPORT_TIMEOUT_MS - 1);
+    expect(f.platform.show).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.platform.show).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ notificationKey: "lead-unreachable:session" }),
+      expect.any(Function),
+    );
+    notices.update([lead]);
+    await vi.advanceTimersByTimeAsync(LEAD_REPORT_TIMEOUT_MS);
+    expect(f.platform.show).toHaveBeenCalledOnce();
+  } finally {
+    notices.stop();
+    vi.useRealTimers();
   }
 });
 

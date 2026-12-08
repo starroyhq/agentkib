@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### English
+
+- You can assign up to 32 Workers to a Project Agent, up to 10 at a time.
+
+### 简体中文
+
+- 每个项目 Agent 最多可指派 32 个 Worker，每次最多指派 10 个。
+
+### 繁體中文
+
+- 每個專案 Agent 最多可指派 32 個 Worker，每次最多指派 10 個。
+
+### 日本語
+
+- 1 つのプロジェクト Agent に最大 32 件の Worker を割り当てられます。一度に割り当てられるのは最大 10 件です。
+
 ## 0.37.10
 
 ### English

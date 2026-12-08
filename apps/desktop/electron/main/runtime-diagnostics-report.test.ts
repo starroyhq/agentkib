@@ -24,6 +24,61 @@ afterEach(async () => {
 });
 
 describe("local runtime diagnostics report", () => {
+  it("exports bounded schedule samples and the worker refusal evidence", async () => {
+    const [file] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(file!), { recursive: true });
+    const lock = {
+      currentWriter: false,
+      localExiting: false,
+      processAlive: true,
+      devinProcess: true,
+      processStartedBeforeLock: true,
+    };
+    const requestFingerprint = "aa".repeat(8);
+    const worker = row("request", {
+      method: "orchestration.worker",
+      operation: "worker_send",
+      stage: "worker-control",
+      decisionStage: "eligibility",
+      outcome: "refused",
+      reason: "session-open-elsewhere",
+      durationMs: 10,
+      requestFingerprint,
+      lock: { ...lock, pid: 4321 },
+    });
+    const schedule = row("schedule-result", {
+      agent: "devin",
+      itemKind: "queue",
+      itemFingerprint: "bb".repeat(8),
+      requestFingerprint,
+      attempt: 1,
+      stage: "pre-send",
+      result: "transient",
+      paused: false,
+      durationMs: 10,
+      lock,
+    });
+    await writeFile(
+      file!,
+      ndjson(
+        worker,
+        ...Array.from({ length: 51 }, (_, i) => ({
+          ...schedule,
+          at: AT + i,
+          text: "private prompt",
+        })),
+      ),
+    );
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["schedule-result"]).toBe(51);
+    expect(report.recentScheduleResults).toHaveLength(50);
+    expect(report.recentScheduleResults[0]).toEqual({ ...schedule, at: AT + 50 });
+    expect(report.recentFailures).toMatchObject([
+      { decisionStage: "eligibility", requestFingerprint, lock },
+    ]);
+    expect(JSON.stringify(report)).not.toMatch(/private prompt|"pid"/);
+  });
+
   it("exports fixed catalog dimensions and per-minute delays without storing identifiers", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });
@@ -94,6 +149,47 @@ describe("local runtime diagnostics report", () => {
     expect(result.recentReadDeadlines).toEqual([late, deadline]);
     expect(result.trace.counts["read-deadline"]).toBe(2);
     expect(result.trace.ignoredLines).toBe(1);
+  });
+
+  it("exports bounded slow, failed and recovered snapshot diagnostics with fixed fields", async () => {
+    const [current] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const slow = row("session-snapshot-read", {
+      session: SESSION,
+      phase: "slow",
+      durationMs: 2_000,
+      consecutiveFailures: 0,
+    });
+    const failed = {
+      ...slow,
+      at: AT + 1,
+      phase: "failed",
+      durationMs: 10_000,
+      consecutiveFailures: 1,
+      reason: REMOTE_ERROR_CODES.deadlineExceeded,
+    };
+    const recovered = {
+      ...slow,
+      at: AT + 2,
+      phase: "recovered",
+      durationMs: 20,
+      consecutiveFailures: 1,
+    };
+    await writeFile(
+      current!,
+      ndjson(
+        ...Array.from({ length: 51 }, (_, i) => ({ ...slow, at: AT - i })),
+        { ...failed, sessionId: "private-session", path: "/private/path" },
+        recovered,
+        { ...failed, session: "private-session" },
+      ),
+    );
+    const result = await readRuntimeDiagnostics(directory);
+    expect(result.trace.counts["session-snapshot-read"]).toBe(53);
+    expect(result.trace.ignoredLines).toBe(1);
+    expect(result.recentSnapshotReads).toHaveLength(50);
+    expect(result.recentSnapshotReads.slice(0, 3)).toEqual([recovered, failed, slow]);
+    expect(JSON.stringify(result)).not.toContain("private");
   });
 
   it("exports the latest Devin usage failures with only fixed stages and verified versions", async () => {

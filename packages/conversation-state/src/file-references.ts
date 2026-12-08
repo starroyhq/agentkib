@@ -90,9 +90,28 @@ const CODE_RECEIVERS = new Set(
   ),
 );
 
-/** 去掉编辑器风格的位置后缀：`:12`、`:12:3`、`:12-20`、`#L12`、`#L12C3-L20C1`。 */
+const HASH_LOCATION = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/;
+const COLON_LOCATION = /:(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?$/;
+
+export interface FileReferenceLines {
+  start: number;
+  end: number;
+}
+
+/** Editor-style source positions are display hints, independent of file authorization. */
+export function fileReferenceLines(reference: string): FileReferenceLines | undefined {
+  const path = reference
+    .trim()
+    .replace(/^<(.*)>$/, "$1")
+    .trim();
+  const match = HASH_LOCATION.exec(path) ?? COLON_LOCATION.exec(path);
+  if (!match) return;
+  const start = Number(match[1]);
+  const end = Number(match[2] ?? match[1]);
+  if (start > 0 && Number.isSafeInteger(start) && end >= start && Number.isSafeInteger(end))
+    return { start, end };
+}
+
 function withoutLocation(path: string) {
-  return path
-    .replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/, "")
-    .replace(/:\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, "");
+  return path.replace(HASH_LOCATION, "").replace(COLON_LOCATION, "");
 }

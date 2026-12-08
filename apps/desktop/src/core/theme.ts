@@ -22,7 +22,7 @@ const BACKEND_ACCENT_THEME_IDS = [
 
 export const DEFAULT_ACCENT_THEME: AccentThemeId = "minimal-neutral";
 
-// Compatibility: Map retired Desktop accent cache keys (including legacy violet -> sakura) without losing user choices.
+// Retired Desktop accent cache keys (including pre-D22 violet -> sakura) mapped without losing user choices.
 const LEGACY_ACCENT_THEMES: Record<string, RendererAccentThemeId> = Object.assign(
   Object.create(null) as Record<string, RendererAccentThemeId>,
   {
@@ -160,9 +160,12 @@ export function clearRendererAccentTheme() {
 export function resolveRuntimeAccentTheme(
   runtimeAccent: AccentThemeId | null | undefined,
 ): RendererAccentThemeId {
+  if (runtimeAccent === undefined) {
+    return accentThemePreference();
+  }
   const local = readLocalRendererAccent();
   if (local) {
-    if (local.base === (runtimeAccent ?? null)) {
+    if (local.base === runtimeAccent) {
       return local.theme;
     }
     if (local.base === null && isBackendAccentThemeId(runtimeAccent)) {

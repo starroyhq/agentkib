@@ -5,6 +5,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { changeLocale, initializeI18n } from "@/core/i18n";
+import { resolveRuntimeAccentTheme, saveRendererAccentTheme } from "@/core/theme";
 import type { RuntimeInfo } from "@/core/types";
 import { AppearanceSettings } from "./AppearanceSettings";
 
@@ -102,6 +103,46 @@ describe("AppearanceSettings", () => {
     expect(document.documentElement.dataset.accentTheme).toBe("violet");
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("violet");
     expect(screen.getByRole("button", { name: "Iris" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("keeps explicit Iris (violet) when rendered with undefined runtime before the same host preference arrives", () => {
+    saveRendererAccentTheme("violet", "minimal-neutral");
+    const onChanged = vi.fn();
+    const { rerender } = render(<AppearanceSettings runtime={undefined} onChanged={onChanged} />);
+
+    expect(screen.getByRole("button", { name: "Iris" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Rose" }).getAttribute("aria-pressed")).toBe("false");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
+      JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
+    );
+
+    rerender(
+      <AppearanceSettings
+        runtime={{ ...runtime, accent_theme_preference: "minimal-neutral" }}
+        onChanged={onChanged}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Iris" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Graphite" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(resolveRuntimeAccentTheme("minimal-neutral")).toBe("violet");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
+      JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
+    );
+
+    rerender(
+      <AppearanceSettings
+        runtime={{ ...runtime, accent_theme_preference: "vtron" }}
+        onChanged={onChanged}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Cobalt" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
   });
 
   it("persists a selected appearance mode", async () => {

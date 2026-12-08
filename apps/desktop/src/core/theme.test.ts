@@ -101,6 +101,10 @@ describe("theme runtime", () => {
 
   it("retains local Iris (violet) choice bound to the current Runtime accent and yields when Runtime changes", () => {
     saveRendererAccentTheme("violet", "minimal-neutral");
+    expect(resolveRuntimeAccentTheme(undefined)).toBe("violet");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
+      JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
+    );
     expect(resolveRuntimeAccentTheme("minimal-neutral")).toBe("violet");
     expect(resolveRuntimeAccentTheme("vtron")).toBe("vtron");
 

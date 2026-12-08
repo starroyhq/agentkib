@@ -7,6 +7,7 @@ import { api } from "@/core/api";
 import { Button } from "@agentkib/ui/button";
 import {
   ACCENT_THEME_IDS,
+  accentThemePreference,
   applyAccentTheme,
   applyTheme,
   cacheAccentTheme,
@@ -266,7 +267,9 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
   const [error, setError] = useState("");
   const [localAccent, setLocalAccent] = useState<RendererAccentThemeId | undefined>();
   const selectedMode = runtime?.theme_preference ?? "system";
-  const resolvedAccent = resolveRuntimeAccentTheme(runtime?.accent_theme_preference);
+  const resolvedAccent = runtime
+    ? resolveRuntimeAccentTheme(runtime.accent_theme_preference)
+    : accentThemePreference();
   const selectedAccent = localAccent ?? resolvedAccent;
   const effectiveTheme = runtime?.effective_theme ?? systemTheme();
 

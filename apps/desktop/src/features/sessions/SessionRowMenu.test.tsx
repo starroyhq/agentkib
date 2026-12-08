@@ -4,6 +4,8 @@ import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { MANAGED_AGENTS, sessionResumeCommandScope } from "@agentkib/runtime-protocol";
+import { sessionContinuationRegistration } from "@agentkib/session-ui";
 import { ApiError } from "@agentkib/web-client";
 import { initializeI18n } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
@@ -24,6 +26,7 @@ import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 const { client, claudeRequest, createConversationClient, getDesktop } = vi.hoisted(() => ({
   client: {
     sessionCapabilities: vi.fn(),
+    managedResumeCommand: vi.fn(),
     access: vi.fn(),
     live: vi.fn(),
     sessionAction: vi.fn(),
@@ -2216,6 +2219,144 @@ describe("a session row's menu on the desktop", () => {
     } finally {
       useRemoteCatalogStore.setState(previousRemoteCatalog, true);
       useRemoteStore.setState(previousRemoteStore, true);
+    }
+  });
+
+  it("loads and copies a local Devin session's resume command from /managed/resume-command", async () => {
+    const writeText = vi.fn(async () => {});
+    const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const command =
+        "cd -- '/fixture/project' && DEVIN_SESSIONS_DIR='/fixture/sessions' '/fixture/bin/devin' --resume 'brisk-otter'";
+      features({ rename: { available: true }, delete: { available: true } });
+      client.managedResumeCommand.mockResolvedValueOnce({
+        available: true,
+        command,
+        shell: "posix",
+        runOn: "host",
+      });
+      open(summary("devin"), { sidebar: { local: true } });
+
+      const resumeItem = await screen.findByRole("menuitem", { name: "Copy resume command" });
+      await waitFor(() => expect(resumeItem).not.toHaveAttribute("aria-busy"));
+      expect(resumeItem).not.toHaveAttribute("aria-disabled", "true");
+      expect(client.managedResumeCommand).toHaveBeenCalledExactlyOnceWith(
+        "session",
+        expect.any(AbortSignal),
+      );
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: `${copy.fork}…` })).not.toBeInTheDocument();
+
+      fireEvent.click(resumeItem);
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(command));
+    } finally {
+      if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("retries failed Devin resume command reads and disables the item when unavailable", async () => {
+    const writeText = vi.fn(async () => {});
+    const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const powershellCommand = String.raw`try { Set-Location -LiteralPath 'C:\User''s workspace' -ErrorAction Stop; $env:DEVIN_SESSIONS_DIR = 'D:\Devin''s sessions'; & 'C:\Program Files\Editor''s Devin\devin.exe' --resume 'brisk-otter' } catch { Write-Error $_ }`;
+      features({ rename: { available: true }, delete: { available: false } });
+      client.managedResumeCommand
+        .mockRejectedValueOnce(new ApiError(503, "codex_context_unavailable", "not-dispatched"))
+        .mockResolvedValueOnce({
+          available: true,
+          command: powershellCommand,
+          shell: "powershell",
+          runOn: "host",
+        });
+
+      open(summary("devin"), { sidebar: { local: true } });
+      const retryItem = await screen.findByRole("menuitem", { name: /Retry/ });
+      expect(screen.getByRole("menuitem", { name: "Copy resume command" })).toHaveAttribute(
+        "data-capability-error",
+        "true",
+      );
+
+      fireEvent.click(retryItem);
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+      const resumeItem = screen.getByRole("menuitem", { name: "Copy resume command" });
+      expect(resumeItem).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(resumeItem);
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(powershellCommand));
+
+      cleanup();
+      client.managedResumeCommand.mockResolvedValueOnce({
+        available: false,
+        command: "",
+        shell: "posix",
+        runOn: "host",
+      });
+      open(summary("devin"), { sidebar: { local: true } });
+      const unavailableItem = await screen.findByRole("menuitem", {
+        name: "Copy resume command",
+      });
+      await waitFor(() => expect(unavailableItem).toHaveAttribute("aria-disabled", "true"));
+      fireEvent.click(unavailableItem);
+      expect(writeText).toHaveBeenCalledTimes(1);
+    } finally {
+      if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it.each([false, true] as const)(
+    "omits Copy resume command for a remote Devin session (sidebar.local=%s)",
+    (localFlag) => {
+      const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: vi.fn(async () => {}) },
+      });
+      try {
+        features({ rename: { available: true }, delete: { available: false } });
+        const remoteDevin = {
+          ...summary("devin"),
+          remote: {
+            host_id: "peer-1",
+            host_name: "Studio Mac",
+            original_id: "remote-devin-1",
+            online: true,
+            last_synced_at: "2026-12-08T00:00:00Z",
+          },
+        };
+        open(remoteDevin, { sidebar: { local: localFlag } });
+        expect(
+          screen.queryByRole("menuitem", { name: "Copy resume command" }),
+        ).not.toBeInTheDocument();
+        expect(client.managedResumeCommand).not.toHaveBeenCalled();
+      } finally {
+        if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+        else Reflect.deleteProperty(navigator, "clipboard");
+      }
+    },
+  );
+
+  it("aligns continuation resume command scopes with the host provider policy", () => {
+    for (const agent of MANAGED_AGENTS) {
+      expect(sessionContinuationRegistration(agent)?.resumeCommandScope).toBe(
+        sessionResumeCommandScope(agent),
+      );
     }
   });
 });

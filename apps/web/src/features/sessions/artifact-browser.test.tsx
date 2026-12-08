@@ -121,7 +121,7 @@ describe("ArtifactBrowser", () => {
       const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
       return (
         <ArtifactWorkspace
-          onOpenFile={(path) => setReference({ path, serial: 1 })}
+          onOpenFile={{ open: (path) => setReference({ path, serial: 1 }) }}
           browser={<ArtifactBrowser open={!!reference} reference={reference} showTrigger={false} />}
         >
           <SafeMarkdown
@@ -141,6 +141,56 @@ describe("ArtifactBrowser", () => {
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Back to list" }));
     expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
+  });
+
+  it("loads only visible Markdown thumbnails and uses the small file chip after the sixth", async () => {
+    const observed = new Map<Element, () => void>();
+    class Observer {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        observed.set(target, () =>
+          this.callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          ),
+        );
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    const load = vi.fn(async () => ({
+      snapshot: () => "blob:fixture",
+      subscribe: () => () => undefined,
+      release: vi.fn(),
+      discard: vi.fn(),
+    }));
+    const open = vi.fn();
+    const pictures = Array.from(
+      { length: 7 },
+      (_, i) => `![Picture ${i}](images/image-${i}.png)`,
+    ).join("\n\n");
+    render(
+      <ArtifactWorkspace
+        onOpenFile={{ open, inlineImage: { scope: "fixture", load } }}
+        browser={null}
+      >
+        <SafeMarkdown
+          text={
+            pictures + "\n\n`images/inline.png`\n\n![External](https://example.test/remote.png)"
+          }
+        />
+      </ArtifactWorkspace>,
+    );
+    expect(load).not.toHaveBeenCalled();
+    expect(observed.size).toBe(6);
+    const showFirst = observed.get(
+      screen.getByRole("button", { name: "Picture 0" }).parentElement!.parentElement!,
+    )!;
+    await act(async () => showFirst());
+    expect(load.mock.calls).toHaveLength(1);
+    expect(screen.getByRole("img", { name: "Picture 0" })).toHaveAttribute("src", "blob:fixture");
+    fireEvent.click(screen.getByRole("button", { name: "Picture 6" }));
+    expect(open).toHaveBeenCalledExactlyOnceWith("images/image-6.png");
   });
 
   it("shows the same unavailable state when a reference does not resolve", async () => {

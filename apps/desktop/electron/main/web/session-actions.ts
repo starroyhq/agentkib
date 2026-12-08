@@ -869,6 +869,12 @@ async function dispatchSessionAction(
         : invoke(),
     )
     .then((result) => {
+      if (
+        (operation === "settings" || operation === "queue-resume") &&
+        snapshotField(result, "accepted") === true &&
+        svc.bootId === body.bootId
+      )
+        svc.scheduler?.sessionWorkChanged(sessionId);
       if (!settingsControl) return result;
       settingsConfirmed =
         correlatedControlOutcome(result, requestId, sessionId, params.runtimeBootId) !== undefined;

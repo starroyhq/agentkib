@@ -230,6 +230,34 @@ shasum -a 256 -c AgentKib_0.1.0_macos-arm64.dmg.sha256
 On Linux, use `sha256sum -c`. On Windows, compare the value in the checksum
 file with `Get-FileHash <installer> -Algorithm SHA256`.
 
+## Verify candidate packages
+
+Before acceptance testing, put the downloaded packages, their `.sha256` files
+and the updater metadata in one directory and check them in place:
+
+```bash
+node .github/scripts/verify-desktop-candidate.mjs <directory> --version 1.0.0 --team-id <APPLE_TEAM_ID>
+```
+
+The script compares every package with its `.sha256` file and the SHA-512
+values in the updater metadata, and reads the architecture of each native
+binary inside DMG, ZIP, NSIS, MSIX, Deb, RPM and AppImage packages. For the app
+in each macOS DMG and ZIP it verifies the Developer ID signature, team, hardened
+runtime, secure timestamp, stapled notarization ticket and Gatekeeper
+assessment. Direct-download Windows installers and Linux packages are
+unsigned, so their signature state is reported without failing the run. The
+script does not install, upload or publish anything.
+
+Run it on macOS to cover every check except AppImage contents, which need
+`unsquashfs` from squashfs-tools. Windows, Deb and RPM contents need `bsdtar`,
+which macOS ships as `tar`; on Linux, install `libarchive-tools`. A signed
+Windows installer is verified on Windows with `Get-AuthenticodeSignature`.
+
+Exit status 0 means every check passed, 1 means a check failed, and 2 means
+nothing failed but some checks need another host, tool or download. `--report <file>`
+also writes the results as JSON for the acceptance record. The report path must
+be a new file.
+
 ## Microsoft Store (Windows x64)
 
 Microsoft Store signs the MSIX and delivers its updates. Direct-download

@@ -1,5 +1,6 @@
 import { AgentIntegrationsSettings } from "./AgentIntegrationsSettings";
 import { UsageLimitAutoContinueSetting } from "./UsageLimitAutoContinueSetting";
+import { WebLinkOpenSetting } from "./WebLinkOpenSetting";
 import { HistorySearchSettings } from "./HistorySearchSettings";
 import { ApprovalOversightSettings } from "./ApprovalOversightSettings";
 import { NotificationPolicySettings } from "./NotificationPolicySettings";
@@ -216,6 +217,7 @@ export function GlobalSettings({
         <SettingsPageHeader title={tr("settings.section.sessions")} />
         <SettingsSection title={tr("settings.sessionMessaging")} target="sessions-messaging">
           <SendWhileRunningSetting />
+          <WebLinkOpenSetting controlClassName={settingsControlClass} />
         </SettingsSection>
         <SettingsSection title={tr("settings.sessionContinuation")} target="sessions-continuation">
           <UsageLimitAutoContinueSetting />

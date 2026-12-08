@@ -34,7 +34,7 @@ it("serves the initial bundle with a stable artifact origin and an opaque previe
         "frame-ancestors 'none'",
         "object-src 'none'",
         "script-src 'self'",
-        "connect-src 'self'",
+        "connect-src 'self' agentkib-artifact://preview",
         "frame-src app://live-preview agentkib-artifact://preview",
         "img-src 'self' data: blob: agentkib-artifact://preview",
         "media-src blob: agentkib-artifact://preview",

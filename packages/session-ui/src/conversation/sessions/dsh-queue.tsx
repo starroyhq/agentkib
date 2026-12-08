@@ -143,6 +143,11 @@ export function SessionSendQueue({
   const readKey = JSON.stringify([reload, automaticTurn, schedule?.revision]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
+  // Dispatch is tracked by the active turn. Keep the full snapshot when verifying a locked writer.
+  const rows =
+    panel?.hideDispatchedInline && !locked
+      ? queue?.data.filter((item) => item.status !== "dispatched")
+      : queue?.data;
   const error = current?.error;
   const fresh = current?.readKey === readKey;
   // The live state changes with every streamed chunk; the queue is read again only when the
@@ -201,7 +206,7 @@ export function SessionSendQueue({
       capabilities?.sessionId === selected &&
       capabilities.features[`queue-${action}`]?.available
     );
-  const hasRows = !!queue?.data.length;
+  const hasRows = !!rows?.length;
   const retryRead = online && !locked && current?.retryable === true;
   const resumeQueue =
     (queuePaused || showsPausedSessionQueue(schedule, live)) &&
@@ -225,7 +230,7 @@ export function SessionSendQueue({
     return () => reportInlineRecovery(undefined);
   }, [inlineRecovery, reportInlineRecovery, selected]);
   if (!panel) return null;
-  const reorderable = reorderableQueueItems(queue?.data, panel);
+  const reorderable = reorderableQueueItems(rows, panel);
   const enabled = (action: QueueControl) =>
     !!(
       access?.experimentalEnabled &&
@@ -319,7 +324,7 @@ export function SessionSendQueue({
         )}
         <div className="min-w-0">
           <ul aria-label={copy.queue} className="inline-queue-items divide-y empty:hidden">
-            {queue?.data.map((item, index) => {
+            {rows?.map((item, index) => {
               const pending = queueItemPending(item, panel);
               const preview = queueItemPreview(item.text);
               const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);

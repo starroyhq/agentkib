@@ -554,6 +554,8 @@
   "shortcuts.back": "后退",
   "shortcuts.forward": "前进",
   "shortcuts.openHelp": "查看快捷键",
+  "shortcuts.alternateWebLinkOpen": "用另一方式打开链接",
+  "shortcuts.clickLink": "点击链接",
   "workspace.copyPath": "复制工作区路径",
   "assets.instructions": "指令",
   "assets.skills": "技能",

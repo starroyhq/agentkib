@@ -374,6 +374,7 @@ export class TypeScriptBackend {
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
     readonly claudeLogin?: ClaudeLoginCoordinator,
+    readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
   launchClaudeLogin(scope?: string) {
@@ -729,14 +730,15 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
-        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        const environment = { ...process.env, ...this.environment };
+        this.#providerPolicy = new ProviderPolicy(dataDir, environment, this.projectAgentPlatform);
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
-          ...process.env,
-          ...this.environment,
-        }));
+        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(
+          dataDir,
+          environment,
+        ));
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -766,10 +768,7 @@ export class TypeScriptBackend {
         this.#quota.setCostAutoRefresh(
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
-        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
         this.#insightRefresh = new InsightRefreshWorker(databasePath, {
           ...process.env,
           ...this.environment,
@@ -1028,7 +1027,6 @@ export class TypeScriptBackend {
         // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
         // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        // A Codex session AgentKib runs, once its web services are loaded (#requestLead loads them).
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
@@ -2634,6 +2632,7 @@ export class TypeScriptBackend {
       },
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
+      projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
@@ -3468,6 +3467,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>

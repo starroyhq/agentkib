@@ -27,10 +27,11 @@ test("accepts registered filenames, exact dynamic IDs, and fixed Chromium famili
   await file(roots.dataDir, `claude-managed/${"a".repeat(64)}.json`);
   await file(roots.profileDir, "web/notification-policy.json");
   await file(roots.profileDir, "Local Storage/leveldb/000003.log");
+  await file(roots.profileDir, "artifact-open/open-1234ab/preview.pdf");
   await file(roots.profileDir, "Code Cache/js/third-party-entry");
   assert.deepEqual(await verifyDesktopPersistenceInventory(roots), {
     runtime: { files: 3, opaqueDirectories: 0, engineEntries: 0 },
-    profile: { files: 1, opaqueDirectories: 1, engineEntries: 1 },
+    profile: { files: 1, opaqueDirectories: 2, engineEntries: 1 },
   });
 });
 

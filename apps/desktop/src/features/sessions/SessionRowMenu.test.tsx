@@ -9,6 +9,15 @@ import { initializeI18n } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { ConversationSessionSummary } from "@/core/types";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
+import {
+  DesktopConversationWindowProvider,
+  useDesktopConversationWindow,
+} from "./DesktopConversationWindow";
+import {
+  invalidateRemoteHost,
+  useRemoteCatalogStore,
+} from "@/features/remote/remote-catalog-store";
+import { useRemoteStore } from "@/features/remote/remote-store";
 import { SessionRowMenu } from "./SessionRowMenu";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 
@@ -83,32 +92,321 @@ function open(session: ConversationSessionSummary, handlers = {}) {
 
 describe("a session row's menu on the desktop", () => {
   it.each(["codex", "claude-code", "deepseek-harness"])(
-    "keeps registered %s actions visible while the provider capability is unresolved",
+    "keeps registered %s actions readable without graying out while capabilities load, adding a trailing skeleton after 300ms",
     async (agent) => {
-      const pending = deferred<{ features: Record<string, { available: boolean }> }>();
-      client.sessionCapabilities.mockReturnValue(pending.promise);
-      open(summary(agent), { sidebar: {} });
-      const rename = screen.getByRole("menuitem", { name: copy.rename });
-      expect(rename).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByRole("menuitem", { name: `${copy.fork}…` })).toHaveAttribute(
-        "aria-disabled",
-        "true",
-      );
-      await act(async () => pending.resolve({ features: { rename: { available: true } } }));
-      expect(rename).not.toHaveAttribute("aria-disabled");
-      fireEvent.keyDown(rename, { key: "r" });
-      expect(screen.getByRole("dialog", { name: copy.rename })).toBeVisible();
+      vi.useFakeTimers();
+      try {
+        const pending = deferred<{
+          sessionId: string;
+          features: Record<string, { available: boolean }>;
+        }>();
+        client.sessionCapabilities.mockReturnValue(pending.promise);
+        open(summary(agent), { sidebar: { onOpenFork: vi.fn() } });
+        const rename = screen.getByRole("menuitem", { name: copy.rename });
+        const fork = screen.getByRole("menuitem", { name: `${copy.fork}…` });
+        expect(rename).not.toHaveAttribute("aria-disabled", "true");
+        expect(fork).not.toHaveAttribute("aria-disabled", "true");
+        expect(rename).toHaveAttribute("aria-busy", "true");
+        expect(fork).toHaveAttribute("aria-busy", "true");
+        expect(rename.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+
+        fireEvent.click(rename);
+        fireEvent.keyDown(rename, { key: "r" });
+        expect(screen.queryByRole("dialog", { name: copy.rename })).not.toBeInTheDocument();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(299);
+        });
+        expect(rename.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1);
+        });
+        expect(rename.querySelector('[data-menu-capability-skeleton="true"]')).toBeInTheDocument();
+        expect(fork.querySelector('[data-menu-capability-skeleton="true"]')).toBeInTheDocument();
+        expect(rename).not.toHaveAttribute("aria-disabled", "true");
+
+        await act(async () =>
+          pending.resolve({
+            sessionId: "session",
+            features: { rename: { available: true }, fork: { available: false } },
+          }),
+        );
+        expect(rename).not.toHaveAttribute("aria-disabled");
+        expect(rename).not.toHaveAttribute("aria-busy");
+        expect(rename.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+        expect(fork).toHaveAttribute("aria-disabled", "true");
+        fireEvent.keyDown(rename, { key: "r" });
+        expect(screen.getByRole("dialog", { name: copy.rename })).toBeVisible();
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 
-  it("keeps registered management items disabled when the capability read fails", async () => {
-    const pending = deferred<never>();
-    client.sessionCapabilities.mockReturnValue(pending.promise);
-    open(summary("codex"), { sidebar: {} });
-    await act(async () => pending.reject(new Error("unavailable")));
-    for (const name of [copy.rename, `${copy.fork}…`, copy.archive, copy.delete]) {
-      expect(screen.getByRole("menuitem", { name })).toHaveAttribute("aria-disabled", "true");
+  it("separates capability read errors and timeouts from confirmed unavailable items and retries in place", async () => {
+    vi.useFakeTimers();
+    try {
+      const failed = deferred<never>();
+      client.sessionCapabilities.mockReturnValueOnce(failed.promise);
+      open(summary("codex"), { sidebar: { onOpenFork: vi.fn() } });
+      await act(async () => failed.reject(new Error("unavailable")));
+
+      const errorItem = screen.getByRole("menuitem", { name: /Retry/ });
+      expect(errorItem).toHaveAttribute("data-menu-capability-error", "true");
+      expect(within(errorItem).getByRole("alert")).toHaveTextContent("Failed to load");
+      for (const name of [copy.rename, `${copy.fork}…`, copy.archive, copy.delete]) {
+        const item = screen.getByRole("menuitem", { name });
+        expect(item).not.toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(item);
+      }
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(client.sessionAction).not.toHaveBeenCalled();
+
+      const hanging = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(hanging.promise);
+      fireEvent.click(screen.getByRole("menuitem", { name: /Retry/ }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      const timeoutRow = screen.getByRole("alert");
+      expect(timeoutRow).toHaveTextContent("Failed to load");
+
+      client.sessionCapabilities.mockResolvedValueOnce({
+        sessionId: "session",
+        features: { rename: { available: true }, archive: { available: false } },
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: /Retry/ }));
+      await act(async () => {
+        await client.sessionCapabilities.mock.results.at(-1)?.value;
+      });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+        "aria-disabled",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.archive })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    } finally {
+      vi.useRealTimers();
     }
+  });
+
+  it("reuses cached capabilities on reopen and refreshes silently in the background", async () => {
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, archive: { available: false } },
+    });
+    render(
+      <AppDialogProvider>
+        <SessionRowMenu session={summary("codex")} sidebar={{}} />
+      </AppDialogProvider>,
+    );
+    const trigger = screen.getByRole("button", { name: copy.rowMenu });
+    fireEvent.click(trigger);
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.archive })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    const refresh = deferred<{
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }>();
+    client.sessionCapabilities.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(trigger);
+    const rename = screen.getByRole("menuitem", { name: copy.rename });
+    expect(rename).not.toHaveAttribute("aria-disabled");
+    expect(rename).not.toHaveAttribute("aria-busy");
+    expect(screen.getByRole("menuitem", { name: copy.archive })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+
+    await act(async () =>
+      refresh.resolve({
+        sessionId: "session",
+        features: { rename: { available: false }, archive: { available: true } },
+      }),
+    );
+    expect(rename).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("menuitem", { name: copy.archive })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+  });
+
+  it("keeps cached capabilities when silent background refresh fails", async () => {
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    render(
+      <AppDialogProvider>
+        <SessionRowMenu session={summary("codex")} sidebar={{ onOpenFork: vi.fn() }} />
+      </AppDialogProvider>,
+    );
+    const trigger = screen.getByRole("button", { name: copy.rowMenu });
+    fireEvent.click(trigger);
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    client.sessionCapabilities.mockRejectedValueOnce(new Error("transient failure"));
+    fireEvent.click(trigger);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("shows a trailing skeleton on Antigravity Assign Workers after 300ms instead of graying out", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{
+        sessionId: string;
+        reason?: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(pending.promise);
+      open(summary("antigravity"));
+      const assign = screen.getByRole("menuitem", { name: "Assign Workers" });
+      expect(assign).not.toHaveAttribute("aria-disabled", "true");
+      expect(assign).toHaveAttribute("aria-busy", "true");
+      expect(assign.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(assign.querySelector('[data-menu-capability-skeleton="true"]')).toBeInTheDocument();
+      expect(assign).not.toHaveAttribute("aria-disabled", "true");
+      await act(async () =>
+        pending.resolve({
+          sessionId: "session",
+          reason: "antigravity-acp-disabled",
+          features: {},
+        }),
+      );
+      expect(assign).toHaveAttribute("aria-disabled", "true");
+      expect(assign.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses active Desktop conversation capabilities without an extra request and shares cache across row remounts", async () => {
+    let windowRef: ReturnType<typeof useDesktopConversationWindow> = null;
+    function CaptureWindow() {
+      windowRef = useDesktopConversationWindow();
+      return null;
+    }
+    const view = render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <CaptureWindow />
+          <SessionRowMenu session={summary("codex")} sidebar={{ onOpenFork: vi.fn() }} />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    act(() => {
+      windowRef!.publishCapabilities({
+        sessionId: "session",
+        executionMode: "codex-managed",
+        status: "idle",
+        features: { rename: { available: true }, delete: { available: false } },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(client.sessionCapabilities).not.toHaveBeenCalled();
+
+    // Unmount and remount the row after switching active conversation: shared directory cache still hits immediately.
+    act(() => {
+      windowRef!.publishCapabilities(undefined);
+    });
+    view.rerender(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <CaptureWindow />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    // Keep same provider instance by toggling child row inside it.
+    cleanup();
+
+    function RemountableRow({ show }: { show: boolean }) {
+      return show ? (
+        <SessionRowMenu session={summary("codex")} sidebar={{ onOpenFork: vi.fn() }} />
+      ) : null;
+    }
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, archive: { available: false } },
+    });
+    const shared = render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <RemountableRow show />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    shared.rerender(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <RemountableRow show={false} />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    const pendingRefresh = deferred<{
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }>();
+    client.sessionCapabilities.mockReturnValueOnce(pendingRefresh.promise);
+    shared.rerender(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <RemountableRow show />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+    expect(screen.getByRole("menuitem", { name: copy.archive })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   it("opens the existing session actions for a supported fork without dispatching it", async () => {
@@ -265,7 +563,10 @@ describe("a session row's menu on the desktop", () => {
     });
     open(session, { sessions });
     const assignWorkers = await screen.findByRole("menuitem", { name: "Assign Workers" });
-    await waitFor(() => expect(assignWorkers).not.toHaveAttribute("aria-disabled"));
+    await waitFor(() => {
+      expect(assignWorkers).not.toHaveAttribute("aria-disabled");
+      expect(assignWorkers).not.toHaveAttribute("aria-busy");
+    });
     fireEvent.click(assignWorkers);
     const worker = await screen.findByRole("button", { name: "ACP Worker" });
     expect(worker).toBeEnabled();
@@ -427,7 +728,7 @@ describe("a session row's menu on the desktop", () => {
     ["codex", ["rename", "archive", "delete"]],
     ["claude-code", ["rename", "delete"]],
     ["deepseek-harness", ["rename", "archive"]],
-  ] as const)("shows only disabled action labels for %s", (agent, actions) => {
+  ] as const)("shows only disabled action labels for %s", async (agent, actions) => {
     features(
       Object.fromEntries(
         actions.map((action) => [
@@ -437,6 +738,9 @@ describe("a session row's menu on the desktop", () => {
       ),
     );
     open(summary(agent));
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
     const items = actions.map((action) => screen.getByRole("menuitem", { name: copy[action] }));
     for (const item of items) {
       expect(item).toHaveAttribute("aria-disabled", "true");
@@ -1473,4 +1777,445 @@ describe("a session row's menu on the desktop", () => {
       expect(within(dialog).queryByText("Tools unconfirmed")).not.toBeInTheDocument();
     },
   );
+
+  it.each(["codex", "deepseek-harness", "claude-code"] as const)(
+    "omits the pin item on a paired host %s sidebar row without pinningAvailable",
+    (agent) => {
+      features({});
+      open(
+        {
+          ...summary(agent),
+          remote: {
+            host_id: "peer-1",
+            host_name: "Studio Mac",
+            original_id: "remote-1",
+            online: true,
+            last_synced_at: "",
+          },
+        },
+        {
+          canPin: false,
+          pinOnly: true,
+          remoteReadStateMarkSupported: false,
+          sidebar: { local: false },
+        },
+      );
+      const menu = screen.getByRole("menu");
+      expect(within(menu).queryByRole("menuitem", { name: /pin session/i })).toBeNull();
+      expect(within(menu).queryByRole("separator")).toBeNull();
+      expect(
+        within(menu).getByRole("menuitem", { name: "Copy AgentKib session ID" }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it.each(["codex", "deepseek-harness", "claude-code"] as const)(
+    "omits the pin item when a local %s sidebar row lacks pinningAvailable, even if pinned is present",
+    (agent) => {
+      features({});
+      open({ ...summary(agent), pinned: false }, { sidebar: {} });
+      expect(screen.queryByRole("menuitem", { name: /pin session/i })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["codex", false, "Pin session"],
+    ["codex", true, "Unpin session"],
+    ["deepseek-harness", false, "Pin session"],
+  ] as const)(
+    "shows a disabled pin item for %s (pinned=%s) when pinningAvailable is false",
+    (agent, pinned, label) => {
+      features({});
+      open({ ...summary(agent), pinned, pinningAvailable: false }, { sidebar: {} });
+      const item = screen.getByRole("menuitem", { name: label });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item);
+      expect(client.setSessionPinned).not.toHaveBeenCalled();
+    },
+  );
+
+  it("focuses the Retry menuitem with arrow keys and retries on Enter without closing the menu", async () => {
+    const user = userEvent.setup();
+    client.sessionCapabilities.mockRejectedValueOnce(new Error("host offline"));
+    open(summary("codex"), { sidebar: {} });
+    const retryItem = await screen.findByRole("menuitem", { name: /Retry/ });
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByRole("alert")).toHaveTextContent("Failed to load");
+
+    act(() => menu.focus());
+    await user.keyboard("{ArrowDown}");
+    expect(retryItem).toHaveFocus();
+
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    const openMenu = screen.getByRole("menu");
+    expect(openMenu).toBeInTheDocument();
+    expect(openMenu.contains(document.activeElement)).toBe(true);
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates cached capabilities after a successful rename so reopening does a first-time read", async () => {
+    const user = userEvent.setup();
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <SessionRowMenu session={summary("codex")} sidebar={{}} />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    const trigger = screen.getByRole("button", { name: copy.rowMenu });
+    await user.click(trigger);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy"),
+    );
+
+    await user.click(screen.getByRole("menuitem", { name: copy.rename }));
+    const dialog = await screen.findByRole("dialog");
+    const input = within(dialog).getByRole("textbox");
+    await user.clear(input);
+    await user.type(input, "Renamed session");
+    await user.click(within(dialog).getByRole("button", { name: copy.rename }));
+    await waitFor(() => expect(client.sessionAction).toHaveBeenCalledOnce());
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    const pending = deferred<{
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }>();
+    client.sessionCapabilities.mockReturnValueOnce(pending.promise);
+    await user.click(screen.getByRole("button", { name: copy.rowMenu }));
+    const rename = await screen.findByRole("menuitem", { name: copy.rename });
+    expect(rename).toHaveAttribute("aria-busy", "true");
+    expect(rename).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("clears Desktop capability cache when the read scope changes", async () => {
+    let statusListener: ((status: unknown) => void) | undefined;
+    getDesktop.mockReturnValue({
+      claude: { request: claudeRequest },
+      account: {
+        onStatus: vi.fn((listener: (status: unknown) => void) => {
+          statusListener = listener;
+          return () => {
+            statusListener = undefined;
+          };
+        }),
+        request: vi.fn().mockResolvedValue({
+          phase: "signed-in",
+          account: { id: "acct-1" },
+          device: { deviceId: "dev-1", ownership: "self" },
+        }),
+      },
+    });
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <SessionRowMenu session={summary("codex")} sidebar={{}} />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    await waitFor(() => expect(statusListener).toBeDefined());
+    const trigger = screen.getByRole("button", { name: copy.rowMenu });
+    fireEvent.click(trigger);
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    act(() => {
+      statusListener?.({
+        phase: "signed-in",
+        account: { id: "acct-2" },
+        device: { deviceId: "dev-2", ownership: "self" },
+      });
+    });
+
+    const pending = deferred<{
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }>();
+    client.sessionCapabilities.mockReturnValueOnce(pending.promise);
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // Switching back to the previous scope must still do a first-time read because
+    // DesktopConversationWindow.clearPresentation() cleared the shared cache on scope change.
+    act(() => {
+      statusListener?.({
+        phase: "signed-in",
+        account: { id: "acct-1" },
+        device: { deviceId: "dev-1", ownership: "self" },
+      });
+    });
+    const pendingReturn = deferred<{
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }>();
+    client.sessionCapabilities.mockReturnValueOnce(pendingReturn.promise);
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("keeps an open paired remote menu steady and reuses cache across catalog version refreshes and other-host invalidations", async () => {
+    const previousRemoteCatalog = useRemoteCatalogStore.getState();
+    const previousRemoteStore = useRemoteStore.getState();
+    try {
+      useRemoteCatalogStore.setState({
+        catalogs: {
+          "peer-1": {
+            workspaces: [],
+            sessions: [],
+            catalogVersion: "aa".repeat(32),
+            syncedAt: "2026-12-07T00:00:00Z",
+          },
+          "peer-2": {
+            workspaces: [],
+            sessions: [],
+            catalogVersion: "11".repeat(32),
+            syncedAt: "2026-12-07T00:00:00Z",
+          },
+        },
+        errors: {},
+        revision: 1,
+      });
+      const remoteSession = {
+        ...summary("codex"),
+        remote: {
+          host_id: "peer-1",
+          host_name: "Studio Mac",
+          original_id: "remote-1",
+          online: true,
+          last_synced_at: "2026-12-07T00:00:00Z",
+        },
+      };
+      client.sessionCapabilities.mockResolvedValueOnce({
+        sessionId: "session",
+        features: { rename: { available: true }, delete: { available: false } },
+      });
+      render(
+        <AppDialogProvider>
+          <DesktopConversationWindowProvider>
+            <SessionRowMenu session={remoteSession} />
+          </DesktopConversationWindowProvider>
+        </AppDialogProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: copy.rowMenu });
+      fireEvent.click(trigger);
+      await act(async () => {
+        await client.sessionCapabilities.mock.results.at(-1)?.value;
+      });
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(1);
+
+      // While the menu stays open, peer-1's catalogVersion changes on a periodic refresh
+      // and another paired host (peer-2) is invalidated, bumping global revision.
+      act(() => {
+        useRemoteCatalogStore.setState((state) => ({
+          catalogs: {
+            ...state.catalogs,
+            "peer-1": {
+              workspaces: [],
+              sessions: [],
+              catalogVersion: "bb".repeat(32),
+              syncedAt: "2026-12-07T00:00:10Z",
+            },
+          },
+        }));
+        invalidateRemoteHost("peer-2");
+      });
+
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(1);
+
+      // Reopening after catalogVersion changed still reuses the cached capabilities immediately
+      // while silently refreshing in the background.
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      const silentRefresh = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(silentRefresh.promise);
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+    } finally {
+      useRemoteCatalogStore.setState(previousRemoteCatalog, true);
+      useRemoteStore.setState(previousRemoteStore, true);
+    }
+  });
+
+  it("invalidates a paired remote host's capability cache when that host reconnects or is invalidated", async () => {
+    const previousRemoteCatalog = useRemoteCatalogStore.getState();
+    const previousRemoteStore = useRemoteStore.getState();
+    const remoteSnapshot = (status: "online" | "offline") => ({
+      local: { id: "local", name: "This Mac", enabled: false, address: null },
+      interfaces: [],
+      discovered: [],
+      pending: [],
+      authorized: [],
+      connections: [
+        {
+          id: "peer-1",
+          name: "Studio Mac",
+          address: "192.168.1.20:43100",
+          status,
+          last_seen: 1_700_000_000,
+          error: null,
+        },
+      ],
+      pairing_code: null,
+      pairing_expires_at: null,
+    });
+    try {
+      useRemoteStore.setState({ snapshot: remoteSnapshot("online") });
+      useRemoteCatalogStore.setState({
+        catalogs: {
+          "peer-1": {
+            workspaces: [],
+            sessions: [],
+            catalogVersion: "aa".repeat(32),
+            syncedAt: "2026-12-07T00:00:00Z",
+          },
+        },
+        errors: {},
+        revision: 1,
+      });
+      const remoteSession = {
+        ...summary("codex"),
+        remote: {
+          host_id: "peer-1",
+          host_name: "Studio Mac",
+          original_id: "remote-1",
+          online: true,
+          last_synced_at: "2026-12-07T00:00:00Z",
+        },
+      };
+      client.sessionCapabilities.mockResolvedValueOnce({
+        sessionId: "session",
+        features: { rename: { available: true }, delete: { available: false } },
+      });
+      render(
+        <AppDialogProvider>
+          <DesktopConversationWindowProvider>
+            <SessionRowMenu session={remoteSession} />
+          </DesktopConversationWindowProvider>
+        </AppDialogProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: copy.rowMenu });
+      fireEvent.click(trigger);
+      await act(async () => {
+        await client.sessionCapabilities.mock.results.at(-1)?.value;
+      });
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+      // Peer goes offline and reconnects (e.g. peer restarted): cached capabilities must not be reused.
+      act(() => {
+        useRemoteStore.setState({ snapshot: remoteSnapshot("offline") });
+        useRemoteStore.setState({ snapshot: remoteSnapshot("online") });
+      });
+
+      const pendingAfterReconnect = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(pendingAfterReconnect.promise);
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+        "aria-busy",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      await act(async () => {
+        pendingAfterReconnect.resolve({
+          sessionId: "session",
+          features: { rename: { available: true }, delete: { available: false } },
+        });
+        await pendingAfterReconnect.promise;
+      });
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+      // Explicit host invalidation also invalidates cached capabilities for that host.
+      act(() => {
+        invalidateRemoteHost("peer-1");
+      });
+      const pendingAfterInvalidate = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(pendingAfterInvalidate.promise);
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+        "aria-busy",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    } finally {
+      useRemoteCatalogStore.setState(previousRemoteCatalog, true);
+      useRemoteStore.setState(previousRemoteStore, true);
+    }
+  });
 });

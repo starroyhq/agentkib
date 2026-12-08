@@ -9,7 +9,7 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import type { LeadReportOptions } from "../../report-delivery";
+import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -33,6 +33,7 @@ import {
 import {
   enqueuePersonalSend,
   firstQueueBeforeAutomaticWork,
+  hasPersonalQueuedSend,
   enqueueLeadReport,
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
@@ -523,14 +524,16 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
-    if (scheduleChanged) {
-      try {
-        this.scheduling.scheduleChanged!(sessionId);
-      } catch {
-        // The commit has succeeded. The scheduler also scans without notifications.
-      }
-    }
+    if (scheduleChanged) this.publishQueueChange(sessionId);
     return result;
+  }
+
+  publishQueueChange(sessionId: string): void {
+    try {
+      this.scheduling.scheduleChanged?.(sessionId);
+    } catch {
+      // A notification cannot change committed work. The scheduler also scans without it.
+    }
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -626,6 +629,8 @@ export class ClaudeHostStateStore {
       sessionId: string;
       executionMode: string;
       runtimeBootId?: string;
+      projectAgentLeadCreatedAt?: string | null;
+      projectAgentReportRouting?: QueuedReportRouting;
     },
   ): Record<string, unknown> {
     const requestId = value.requestId;
@@ -667,6 +672,10 @@ export class ClaudeHostStateStore {
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
           runtimeBootId,
+          ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
+            projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
+            projectAgentReportRouting: receipt.projectAgentReportRouting,
+          }),
           ...(typeof value.publicInputHash === "string"
             ? { publicInputHash: value.publicInputHash }
             : {}),
@@ -1002,7 +1011,11 @@ export class ClaudeHostStateStore {
     });
   }
 
-  dispatched(sessionId: string, itemId: string): void {
+  dispatched(
+    sessionId: string,
+    itemId: string,
+    authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
+  ): void {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
@@ -1022,6 +1035,7 @@ export class ClaudeHostStateStore {
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
+      authorize?.(database, item);
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
     });
@@ -1069,6 +1083,45 @@ export class ClaudeHostStateStore {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.status === "claimed") item.status = "pending";
     });
+  }
+
+  pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
+    const { itemId, requestId, deviceId, reason } = value;
+    return (
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
+      typeof itemId === "string" &&
+      typeof requestId === "string" &&
+      typeof deviceId === "string" &&
+      this.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason)
+    );
+  }
+
+  pauseAfterScheduleRefusal(
+    sessionId: string,
+    identity: ScheduleIdentity,
+    reason: string,
+  ): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
+        if (state.paused && state.reason !== "cancelled") return false;
+        if (
+          !state.work.some(
+            (item) =>
+              item.status === "pending" &&
+              item.id === identity.itemId &&
+              item.requestId === identity.requestId &&
+              item.deviceId === identity.deviceId,
+          )
+        )
+          return false;
+        setClaudeSchedulePause(state, reason);
+        state.revision++;
+        return true;
+      },
+      (changed) => changed,
+    );
   }
 
   pause(sessionId: string, reason: string): void {
@@ -1274,8 +1327,21 @@ export class ClaudeHostStateStore {
     accountKey?: string | null,
   ): "continued" | "off" | "wait" | "never" {
     if (this.#automaticWorkPaused(sessionId, "continue")) return "wait";
-    return this.#transaction(sessionId, (state) =>
-      continueClaudeAfterLimit(state, this.dataDir, this.#resumeSpacing, text, now, accountKey),
+    return this.#transaction(sessionId, (state, database) =>
+      continueClaudeAfterLimit(
+        state,
+        this.dataDir,
+        this.#resumeSpacing,
+        text,
+        now,
+        accountKey,
+        () =>
+          hasPersonalQueuedSend(
+            database,
+            sessionId,
+            state.work.filter(({ status }) => status === "pending"),
+          ),
+      ),
     );
   }
 

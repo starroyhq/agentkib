@@ -1,3 +1,5 @@
+import { scheduleRejectionReason } from "./schedule-rejection";
+import { withSessionLockEvidence } from "./session-lock-evidence";
 import {
   prepareCodexWorkspaceResume,
   confirmCodexWorkspaceRoles,
@@ -33,7 +35,11 @@ import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
-import { catalogCheckoutFacts } from "./catalog-checkout-work";
+import {
+  catalogCheckoutFacts,
+  catalogWorkspaceRegistrations,
+  sameCatalogWorkspaceRegistrations,
+} from "./catalog-checkout-work";
 import { finishCatalogReadStage, startCatalogReadStage } from "./catalog-read-trace";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
@@ -74,7 +80,7 @@ import {
   sessionQuerySchema as managedQuerySchema,
   sessionSettingsStateSchema,
 } from "./sessions/routing";
-import type { CatalogSelection } from "./sessions/scoped-catalog";
+import { scopedCatalogWorkspaces, type CatalogSelection } from "./sessions/scoped-catalog";
 import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
 
@@ -234,7 +240,9 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">> & {
+        serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+      },
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
     sessionGone?: (sessionId: string) => Promise<void>,
@@ -272,6 +280,7 @@ export class WebReadRequests {
       compactingRejection,
     });
     this.#antigravity = new AntigravitySessionProvider({
+      projectAgentPlatform: providerPolicy.projectAgentPlatform,
       store,
       sessions,
       dataDir,
@@ -379,6 +388,7 @@ export class WebReadRequests {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
+      deferredCodex?.serialLeadReports,
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -711,7 +721,20 @@ export class WebReadRequests {
   }
 
   serialSchedule(request: Record<string, unknown>) {
-    return this.#runOperation(() => this.#serialQueue.schedule(request));
+    return this.#runOperation(() =>
+      withSessionLockEvidence(async (read) => {
+        const result = await this.#serialQueue.schedule(request).catch((error: unknown) => {
+          if (request.operation !== "schedule-prepare" || !read()) throw error;
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
+          };
+        });
+        const evidence = result.accepted === false ? read() : undefined;
+        return evidence ? { ...result, scheduleLock: evidence } : result;
+      }),
+    );
   }
 
   invalidateSerialSchedule(deviceId: string, quitting: boolean) {
@@ -824,7 +847,12 @@ export class WebReadRequests {
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      if (provider === this.dshProvider) return this.dshProvider.control(value);
+      const sessionId = value.sessionId;
+      const observeSettings = (reply: Promise<unknown>) =>
+        value.operation === "settings"
+          ? this.#serialQueue.observeSettings(sessionId, reply)
+          : reply;
+      if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [
@@ -836,22 +864,27 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value, delegated, provider.blocksQueueAdd?.bind(provider));
+        return this.#serialQueue.control(
+          value,
+          delegated,
+          report,
+          provider.blocksQueueAdd?.bind(provider),
+        );
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
         return delegated && value.operation === "send" && beforeWorkerDispatch
           ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
-          : control(report?.beforeDispatch ?? beforeWorkerDispatch);
+          : observeSettings(control(report?.beforeDispatch ?? beforeWorkerDispatch));
       }
       if (value.operation === "settings" && "updateSettings" in provider)
-        return provider.updateSettings(value);
+        return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
         return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
       const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
       if (provider === this.#devin && beforeDispatch)
-        return this.#devin.control(value, beforeDispatch);
-      return provider.control(value);
+        return observeSettings(this.#devin.control(value, beforeDispatch));
+      return observeSettings(provider.control(value));
     });
   }
 
@@ -1439,45 +1472,6 @@ function catalogScopeRow(value: unknown) {
     agent: value.agent,
     workspaceRegistered: true,
   };
-}
-
-function scopedCatalogWorkspaces(store: BackendStore, workspaces: ReadonlySet<string>) {
-  return store.sql
-    .rows(
-      `SELECT id, name, canonical_path FROM workspaces
-       WHERE id IN (SELECT value FROM json_each(?))
-       ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`,
-      JSON.stringify([...workspaces]),
-    )
-    .map(({ id, name, canonical_path }) => ({
-      id: String(id),
-      name: String(name),
-      path: String(canonical_path),
-    }));
-}
-
-/** Read only the registry facts that can influence a Git annotation. */
-function catalogWorkspaceRegistrations(store: BackendStore): CheckoutWorkspace[] {
-  return store.sessions.sql
-    .rows(`SELECT id, canonical_path, repository_group_id FROM workspaces
-           ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`)
-    .map(({ id, canonical_path, repository_group_id }) => ({
-      id: String(id),
-      path: String(canonical_path),
-      repository_group_id: typeof repository_group_id === "string" ? repository_group_id : null,
-    }));
-}
-
-function sameCatalogWorkspaceRegistrations(
-  before: readonly CheckoutWorkspace[],
-  after: readonly CheckoutWorkspace[],
-): boolean {
-  if (before.length !== after.length) return false;
-  const byId = new Map(after.map((row) => [row.id, row]));
-  return before.every(({ id, path, repository_group_id }) => {
-    const latest = byId.get(id);
-    return latest?.path === path && latest.repository_group_id === repository_group_id;
-  });
 }
 
 function isSessionSummary(value: unknown): value is { id: string; workspace_id: string } {

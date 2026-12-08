@@ -44,6 +44,7 @@ abstract final class AgentKibRemoteContract {
       "answerNotesVersion": 1,
       "push": 1,
       "approvalActionsVersion": 1,
+      "activityEnvelopeVersion": 2,
       "accountLoginProofVersion": 1,
       "directConnection": 1,
     },
@@ -66,6 +67,7 @@ abstract final class AgentKibRemoteContract {
     "answerNotesVersion": 1,
     "push": 1,
     "approvalActionsVersion": 1,
+    "activityEnvelopeVersion": 2,
     "accountLoginProofVersion": 1,
     "directConnection": 1,
   };
@@ -4231,6 +4233,7 @@ abstract final class AgentKibRemoteContract {
     "incompatibleProtocol": "incompatible_protocol",
     "interactionDecisionUnavailable": "interaction_decision_unavailable",
     "interactionExpired": "interaction_expired",
+    "interactionHandledElsewhere": "interaction-handled-elsewhere",
     "interactionNoLongerPending": "interaction-no-longer-pending",
     "interactionNotActionable": "interaction-not-actionable",
     "interactionStateChanged": "interaction-state-changed",
@@ -7132,6 +7135,17 @@ abstract final class AgentKibRemoteContract {
       "retry": "after-refresh",
       "http": {
         "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "interactionHandledElsewhere": {
+      "code": "interaction-handled-elsewhere",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "interaction_expired",
       },
       "ipc": {
         "kind": "none",

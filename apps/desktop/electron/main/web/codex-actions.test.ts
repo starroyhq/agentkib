@@ -1787,14 +1787,82 @@ it("projects follower capabilities like managed ones", async () => {
   expect(capabilities.data.executionMode).toBe("codex-follower");
   expect(capabilities.data.features.send).toEqual({ available: true });
 });
-it("allows fork for a followed Codex session but no other codex action", async () => {
+it("allows fork and verified rename for a followed Codex session while denying archive and delete", async () => {
   await pair({ manage: true, advancedControl: true, organize: true });
   executionMode = "codex-follower";
+  status = "idle";
   expect((await http("/codex/fork", action())).status).toBe(200);
-  const renamed = await http("/codex/rename", action());
-  expect(renamed.status).toBe(409);
-  expect(renamed.data.error).toBe("capability_unavailable");
-  expect(
-    runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
-  ).toBe(false);
+  expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
+    status: 200,
+    data: { features: { rename: { available: true } } },
+  });
+  for (const route of ["/managed/action", "/codex/rename"]) {
+    const command = { ...action(), operation: "rename", name: "Follower title" };
+    expect(await http(route, command)).toMatchObject({
+      status: 200,
+      data: { accepted: true, requestId: command.requestId },
+    });
+    expect(runtime).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "rename",
+        sessionId: "session",
+        name: command.name,
+        requestId: command.requestId,
+        expectedRevision: 1,
+        runtimeBootId: "runtime",
+      }),
+    );
+  }
+  const command = { ...action(), operation: "rename", name: "Desktop follower title" };
+  expect(await service.localRequest("/managed/action", command)).toMatchObject({
+    status: 200,
+    body: { accepted: true, requestId: command.requestId },
+  });
+  // The validator denies native writes even if a provider advertises these features.
+  runtime.mockImplementation(async (input) =>
+    (input as { operation: string }).operation === "capabilities"
+      ? {
+          executionMode,
+          features: {
+            archive: { available: true },
+            unarchive: { available: true },
+            delete: { available: true },
+          },
+        }
+      : runtimeHandler(input),
+  );
+  for (const operation of ["archive", "unarchive", "delete"]) {
+    expect(await http("/managed/action", { ...deletion(), operation })).toMatchObject({
+      status: 409,
+      data: { error: "capability_unavailable" },
+    });
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+  }
 });
+
+it.each([
+  { organize: false, available: true, refusal: 403 },
+  { organize: true, available: false, refusal: 409 },
+])(
+  "refuses a followed rename with organize=$organize and available=$available",
+  async (testCase) => {
+    await pair({ organize: testCase.organize });
+    executionMode = "codex-follower";
+    runtime.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "capabilities"
+        ? { executionMode, features: { rename: { available: testCase.available } } }
+        : runtimeHandler(input),
+    );
+    expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
+      status: 200,
+      data: { features: { rename: { available: false } } },
+    });
+    for (const route of ["/managed/action", "/codex/rename"])
+      expect(
+        await http(route, { ...action(), operation: "rename", name: "Follower title" }),
+      ).toMatchObject({ status: testCase.refusal });
+    expect(
+      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
+    ).toBe(false);
+  },
+);

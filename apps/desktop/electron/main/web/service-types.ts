@@ -253,6 +253,7 @@ export type HostSessionRequest = {
 export type SessionDispatch = (params: unknown) => Promise<unknown>;
 
 export interface WebAccessOptions {
+  projectAgentPlatform?: NodeJS.Platform;
   catalogRegistry?: () => ReadCatalogRegistry | undefined;
   conversationHub?: ConversationHub;
   desktopOrigin?: string;

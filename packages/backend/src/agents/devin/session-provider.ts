@@ -270,13 +270,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   leadCapable(sessionId: string): boolean {
     return this.host.store.sessions.get(sessionId)?.agent === "devin";
   }
-
   boundScope(sessionId: string) {
     const record = this.#runners.get(sessionId);
     if (!record) return null;
-    const workspace = canonicalize(this.host.store.workspacePath(record.workspaceId));
-    const sameRoot =
-      lexicalPathIdentity(workspace) === lexicalPathIdentity(record.runner.workspace);
+    const root = canonicalize(this.host.store.workspacePath(record.workspaceId));
+    const sameRoot = lexicalPathIdentity(root) === lexicalPathIdentity(record.runner.workspace);
     return { agent: this.agent, workspace_id: sameRoot ? record.workspaceId : null };
   }
   #roleReadiness = new DevinRoleReadiness();
@@ -1127,9 +1125,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
         );
       } else if (request.operation === "settings") {
-        const { runner } = record;
+        const { runner, workspaceId } = record;
         const nativeId = runner.nativeId;
-        if (!nativeId || !runner.canStageSettings) throw new Error("session-unavailable");
+        if (!nativeId) throw new Error("session-unavailable");
         let selection: DevinTurnSettings = {};
         if (
           !request.resetDefaults &&
@@ -1137,12 +1135,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         ) {
           const catalog = await this.#readCatalog();
           const nativeModel = await this.host.sessions.devinSessionModel(nativeId);
-          if (
-            this.#runners.get(request.sessionId) !== record ||
-            !runner.canStageSettings ||
-            runner.snapshot().revision !== request.expectedRevision
-          )
-            throw new Error("stale-or-disabled-control");
           selection = devinSettingsChoice(
             request,
             catalog,
@@ -1153,6 +1145,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         } else if (!request.resetDefaults) {
           selection = request.model === undefined ? record.settings : { model: request.model };
         }
+        if (
+          this.#runners.get(request.sessionId) !== record ||
+          !runner.canStageSettings ||
+          runner.snapshot().revision !== request.expectedRevision ||
+          this.boundScope(request.sessionId)?.workspace_id !== workspaceId ||
+          this.host.store.sessions.get(request.sessionId)?.workspace_id !== workspaceId
+        )
+          throw new Error("stale-or-disabled-control");
         beforeDispatch();
         this.#saved().set(
           nativeId,

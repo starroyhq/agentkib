@@ -73,10 +73,37 @@ describe("session pins", () => {
     await expect(unavailable.set(dsh, true)).rejects.toThrow("session-pin-unavailable");
     expect(pins.project([dsh])[0]).toMatchObject({ pinned: true, pinningAvailable: false });
     await expect(pins.set(dsh, false)).rejects.toThrow("session-pin-unavailable");
-    expect(pins.project([{ ...local, sidechain: true }])[0]).toMatchObject({
+  });
+
+  it("keeps pinning unavailable when reading the native Codex state fails", () => {
+    const pins = new SessionPins(store.sql, {
+      codex: {
+        states: () => {
+          throw new Error("native store unavailable");
+        },
+        set: vi.fn(),
+      },
+    });
+    expect(pins.project([codex])[0]).toMatchObject({
       pinned: false,
       pinningAvailable: false,
     });
+  });
+
+  it("omits both pinning fields when a session cannot be pinned", async () => {
+    const pins = new SessionPins(store.sql, {});
+    await pins.set(local, true);
+    const restricted = [
+      { ...local, sidechain: true },
+      { ...local, origin: "auxiliary" },
+      { ...local, origin: "execution" },
+      { ...local, archived: true },
+    ];
+    expect(pins.project(restricted)).toStrictEqual(restricted);
+    for (const row of restricted) {
+      await expect(pins.set(row, true)).rejects.toThrow("session-pin-unavailable");
+    }
+    expect(pins.project([local])[0]).toMatchObject({ pinned: true, pinningAvailable: true });
   });
 
   it("rejects an overlapping write until the native result is confirmed", async () => {

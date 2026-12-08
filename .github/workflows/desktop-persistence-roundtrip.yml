@@ -16,6 +16,7 @@ on:
       - "apps/desktop/electron/main/account/service.ts"
       - "apps/desktop/electron/main/account/state.ts"
       - "apps/desktop/electron/main/index.ts"
+      - "apps/desktop/electron/main/ipc/artifact-actions.ts"
       - "apps/desktop/electron/main/menubar-glass-platform.ts"
       - "apps/desktop/electron/main/push/desktop-notification-startup.ts"
       - "apps/desktop/electron/main/push/policy.ts"

@@ -172,7 +172,7 @@ describe("local Antigravity sessions remain browse-only", () => {
       operation: "capabilities",
       sessionId: f.id,
       experimentalEnabled: true,
-    })) as { runtimeBootId: string };
+    })) as Record<string, unknown>;
     expect(capabilities).toMatchObject({
       status: "idle",
       features: { send: { available: true }, stop: { available: false } },
@@ -180,17 +180,21 @@ describe("local Antigravity sessions remain browse-only", () => {
     await expect(f.web.request({ operation: "usage", sessionId: f.id })).resolves.toMatchObject({
       available: false,
     });
-    await expect(
-      f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
-    ).resolves.toMatchObject({ status: "idle", revision: 0, sendEnabled: true });
+    const live = (await f.web.request({
+      operation: "live",
+      sessionId: f.id,
+      experimentalEnabled: true,
+    })) as Record<string, unknown>;
+    expect(live).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(Number.isSafeInteger(live.revision)).toBe(true);
     expect(f.connect).not.toHaveBeenCalled();
     await expect(
       f.web.managedControl({
         operation: "send",
         sessionId: f.id,
         requestId: randomUUID(),
-        runtimeBootId: capabilities.runtimeBootId,
-        expectedRevision: 0,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
         experimentalEnabled: true,
         text: "Continue",
       }),

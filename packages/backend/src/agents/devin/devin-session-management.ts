@@ -1,20 +1,12 @@
-import { AntigravityAcp, initializeAcpProbe } from "../antigravity/antigravity-acp";
-import {
-  registerDevinAcpProcess,
-  shutdownDevinAcp,
-  type DevinProcess,
-} from "./devin-acp-processes";
+import type { DevinProcess } from "./devin-acp-processes";
 import { devinExecutable } from "./devin-executable";
+import { withDevinAcpProbe } from "./devin-managed-runner";
 import { devinChildEnvironment, DevinRoleLogin } from "./devin-role-login";
 import { devinSessionLock } from "./devin-session-lock";
 import { devinUsesSqliteStore } from "./devin-session-store";
 
 export type DevinManagementOperation = "rename" | "delete";
 type Target = { workspace: string; nativeId: string };
-type Launch = Extract<
-  Awaited<ReturnType<DevinRoleLogin["readiness"]>>,
-  { launch: unknown }
->["launch"];
 const operationMs = 5_000;
 const probeCacheMs = 30_000;
 
@@ -53,7 +45,7 @@ export class DevinSessionManagement {
     const { launch, canRename, environment, binding } = readiness;
     const rename = canRename && !binding.unsupported.has("rename");
     if (!binding.probe || binding.probe.expires <= Date.now()) {
-      const canDelete = this.#withClient(
+      const canDelete = this.#probe(
         launch,
         target.workspace,
         environment,
@@ -82,7 +74,7 @@ export class DevinSessionManagement {
     const { launch, canRename, environment, binding } = await this.#ready(target, true);
     if (binding.unsupported.has(operation) || (operation === "rename" && !canRename))
       throw new DevinManagementRefusal("unsupported-operation");
-    await this.#withClient(launch, target.workspace, environment, async (client, writer) => {
+    await this.#probe(launch, target.workspace, environment, async (client, writer) => {
       await this.#checkLock(target, environment);
       if (operation === "delete" && !client.compatibility?.deleteSession)
         throw new DevinManagementRefusal("unsupported-operation");
@@ -133,6 +125,26 @@ export class DevinSessionManagement {
     };
   }
 
+  #probe<T>(
+    launch: Extract<
+      Awaited<ReturnType<DevinRoleLogin["readiness"]>>,
+      { launch: unknown }
+    >["launch"],
+    workspace: string,
+    environment: NodeJS.ProcessEnv,
+    run: Parameters<typeof withDevinAcpProbe<T>>[5],
+  ) {
+    // Keep the verified selection for this child even if its config changes during startup.
+    return withDevinAcpProbe(
+      launch.binding.ticket(),
+      launch.args,
+      workspace,
+      { ...environment, DEVIN_SESSION_STORE: "sqlite" },
+      operationMs,
+      run,
+    );
+  }
+
   async #assertSqliteStore(environment: NodeJS.ProcessEnv) {
     if (!(await devinUsesSqliteStore(environment)))
       throw new DevinManagementRefusal("session-unavailable");
@@ -148,33 +160,5 @@ export class DevinSessionManagement {
           ? "session-busy"
           : "session-unavailable",
     );
-  }
-
-  async #withClient<T>(
-    launch: Launch,
-    workspace: string,
-    environment: NodeJS.ProcessEnv,
-    run: (client: AntigravityAcp, writer: DevinProcess | undefined) => Promise<T>,
-  ): Promise<T> {
-    let writer: DevinProcess | undefined;
-    const client = AntigravityAcp.spawn(
-      launch.binding.ticket(),
-      launch.args,
-      workspace,
-      // Keep the verified selection for this child even if its config changes during startup.
-      { ...environment, DEVIN_SESSION_STORE: "sqlite" },
-      {
-        timeout: operationMs,
-        onSpawn: (acp, child) => {
-          writer = registerDevinAcpProcess(acp, child);
-        },
-      },
-    );
-    try {
-      await initializeAcpProbe(client, operationMs);
-      return await run(client, writer);
-    } finally {
-      await shutdownDevinAcp(client);
-    }
   }
 }

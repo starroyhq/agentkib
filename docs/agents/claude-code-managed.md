@@ -75,7 +75,7 @@
 
 已接入适配版本的选择式 `AskUserQuestion`：问题独立展示，通过 `/answer` 回传原生答案，要求浏览器发送权限而不是审批权限。支持单选、多选和自定义回答；收起问题卡片不会拒绝或取消请求。新式 text/number/preview 等未验证契约仍保持控制禁用并报告限制；不能用“允许工具”代替回答问题。权限请求里本版本不认识的字段不再终止会话，而是有界地展示给用户（最多 32 个字段，每个最多 4 KiB），回应仍只含这一次的决定与原始输入。需要自带界面才能完成的其他工具（`requires_user_interaction`）会被拒绝并附说明，不会被放行；未知的控制请求会得到错误响应（CLI 视为被拒绝），绝不默认放行。
 从 2.1.285 起，前台 Bash task 通知仅在与当前轮次的原生 Bash 工具身份匹配时接受；后台升级、与当前 Bash 工具身份不匹配的前台任务，以及类型缺失或不属于 `local_bash`、`local_agent` 的任务启动继续拒绝，不因该兼容适配开放后台执行（允许后台任务时，转入后台的 Bash 与子代理改为记作后台任务，见下文“后台任务”）。从未在本轮开始过的任务的更新或完成通知（例如恢复会话时关闭更早进程的任务），以及轮次外到达的这两类通知，只观察、不终止会话。缺失的 `parent_tool_use_id` 按主线程处理，与 `null` 相同；既不是 `null`、也不是有界非空字符串的值既不当作主线程也不当作子代理，帧被忽略并计数，也不会创建、覆盖或完成界面中的工具条目；待审批与待回答状态保持不变。
-子代理里运行的前台 Bash（帧带非空 `parent_tool_use_id`，其任务帧带 `owned_by_subagent` 或对应的 Bash 调用已在子代理帧里出现过）只做观察：不计入当前轮次的前台任务，不会因此终止会话，也不改变停止、本轮结束核对和进程树清理的行为；子代理里的 Bash 任务一旦转入后台，仍按上面的规则停止会话。子代理自身的任务帧（`task_type` 为 `local_agent`，以及只含 `local_agent` 的 `background_tasks_changed`）现在只观察、不终止会话，也不阻塞本轮结束；不允许后台任务时，后台 Bash、`local_agent` 以外的任务类型，以及 CLI 在 AgentKib 发起的轮次结束后自行继续的轮次（例如后台子代理完成后继续工作）仍会停止会话并给出原因；允许时见下文“后台任务”。子代理的 `stream_event`、`assistant`、`user` 帧不改变主线程的流式文字、用量与对话项：子代理的提示词不会显示成用户消息，子代理的文字不进入对话，它的工具调用仍以扁平条目显示。这不是对子代理的完整支持（没有嵌套展示）。真机（2.1.299，Haiku 5.5）确认：子代理工具名是 `Agent`；设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` 后子代理前台运行（`task_started` 的 `task_type` 为 `local_agent`、`is_backgrounded` 为 `false`），会话没有被终止；带 `parent_tool_use_id` 的是子代理的 `assistant`、`user` 帧，`system` 的任务帧和 `control_request` 不带；子代理发出的 `can_use_tool` 请求带 `agent_id`；之后还有 `task_updated` 与 `task_notification`（按“未跟踪”计数，不影响会话）。这次没有出现 `background_tasks_changed`。只验证了这一种简单的单个前台子代理。
+子代理里运行的前台 Bash（帧带非空 `parent_tool_use_id`，其任务帧带 `owned_by_subagent` 或对应的 Bash 调用已在子代理帧里出现过）只做观察：不计入当前轮次的前台任务，不会因此终止会话，也不改变停止、本轮结束核对和进程树清理的行为；子代理里的 Bash 任务一旦转入后台，仍按上面的规则停止会话。子代理自身的任务帧（`task_type` 为 `local_agent`，以及只含 `local_agent` 的 `background_tasks_changed`）现在只观察、不终止会话，也不阻塞本轮结束；不允许后台任务时，后台 Bash、`local_agent` 以外的任务类型，以及 CLI 在 AgentKib 发起的轮次结束后自行继续的轮次（例如后台子代理完成后继续工作）仍会停止会话并给出原因；允许时见下文“后台任务”。子代理的 `stream_event`、`assistant`、`user` 帧不改变主线程的流式文字、用量与对话项：子代理的提示词、文字和内部工具只在会话活动面板打开的子代理记录里展示。发起子代理的主线程工具调用仍显示在主会话中。真机（2.1.299，Haiku 5.5）确认：子代理工具名是 `Agent`；设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` 后子代理前台运行（`task_started` 的 `task_type` 为 `local_agent`、`is_backgrounded` 为 `false`），会话没有被终止；带 `parent_tool_use_id` 的是子代理的 `assistant`、`user` 帧，`system` 的任务帧和 `control_request` 不带；子代理发出的 `can_use_tool` 请求带 `agent_id`；之后还有 `task_updated` 与 `task_notification`（按“未跟踪”计数，不影响会话）。这次没有出现 `background_tasks_changed`。只验证了这一种简单的单个前台子代理。
 “请求已接收”与“本轮已完成”分开记录；同一会话执行时仍拒绝第二次普通发送。用户可显式选择 `next` 插入或加入 AgentKib 队列；普通发送失败不会被改成排队。只有关联本轮身份的原生终态可以确认完成。
 
 上下文占用采用最近主会话 API 的 `input_tokens`、缓存读取和缓存写入输入之和，不包含输出，也不使用 `result.usage` 的轮次统计或 `modelUsage` 的累计计数。窗口上限必须来自同一原生模型的 `modelUsage.contextWindow`；模型未匹配或尚未报告窗口时保留已报告输入，百分比保持未知。新一轮和压缩后等待新的普通 API 报告；压缩期间的主会话报告作为候选保留，压缩结束或补齐窗口不会恢复其百分比。断线或闲置 worker 回收后，旧报告标记为过期；显式发送恢复 worker 并收到新的普通报告后恢复比例。`autocompact_state` 是配置而不是正在压缩；只有 `system/status` 的压缩阶段锁定新发送和归属释放，停止及有效原生审批仍可操作。压缩结束或 `compact_boundary` 不表示本轮完成。
@@ -93,7 +93,7 @@
 | 权限请求里不认识的字段 | 有界地展示给用户，仍由用户决定允许或拒绝 |
 | 需要自带界面的其他工具（`requires_user_interaction`） | 拒绝并附说明，让模型转告用户在 Claude Code 终端里完成这一步 |
 | 子代理（`local_agent`）的任务帧，以及只含子代理的后台任务集 | 只观察，不终止会话，不使待处理的审批或问题失效 |
-| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项 |
+| 子代理的 `stream_event`、`assistant`、`user` 帧 | 不影响主线程的流式文字、用量与对话项。找不到子代理登记时记 `unregisteredSubagentFrames`，每个托管运行器只记一行日志，日志只含固定原因和可用的 CLI 版本 |
 | 不允许后台任务时的后台 Bash；`local_bash`、`local_agent` 以外的任务类型 | 停止会话（原因码 `claude-background-task`）；允许时后台 Bash 与子代理见下文“后台任务” |
 | AgentKib 发起的轮次结束后 CLI 自行继续（空闲时的主线程内容帧、轮次外的审批请求），且不是后台任务或定时任务引起的 | 停止会话（`claude-unrequested-turn`）；后台任务结束或定时任务到点时 CLI 自己开始的轮次见下文“后台任务” |
 | 不属于任何轮次的 `result`：重启后 CLI 先发的空结果，或 CLI 开始处理这条消息之前到达的结果 | 忽略并计数（`strayResults`），不结束当前轮次 |
@@ -207,7 +207,7 @@ capabilities 附带 CLI 在 initialize 时报告的命令目录（含 `builtin`�
 - 正常释放仅在本轮已结束且自有进程停止后完成；运行中先取消并等待确认。旧审批/问题不能跨轮次或重启继续使用。最多 8 个执行进程；私有锁不能约束官方客户端，也不承诺跨客户端原子排他。
 - Linux 和 Windows 的桌面与配对 Web 都可核对已有托管会话的插话回执，仍需设备管理权限。两平台的桌面和配对 Web 保留只读历史及现有独立续接能力。Claude Desktop Chat/Cowork 不在本功能范围。
 
-桌面和配对 Web 的待发队列把暂停和恢复放在首项右侧。会话写入锁定时，仍可按权限移除未被认领的待发项。若从锁卡建立分支，等新会话确认并可打开后才转移草稿和附件。分支未确认或被拒时，原稿留在原会话。
+桌面和配对 Web 的待发队列把暂停和恢复放在首项右侧。托管会话开始派发一条消息后，正常会话的待发区会移除该项。会话写入锁定时，仍可按权限移除未被认领的待发项。若从锁卡建立分支，等新会话确认并可打开后才转移草稿和附件。分支未确认或被拒时，原稿留在原会话。
 
 诊断导出使用 16 位十六进制短指纹关联发送、宿主准入与回执。配对连接有可核验的入口记录时，导出标出直连或中继，省略消息正文和原始会话、设备及请求 ID。
 

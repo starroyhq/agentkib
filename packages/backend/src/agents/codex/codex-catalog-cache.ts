@@ -1,7 +1,8 @@
 import { statSync } from "node:fs";
+import { codexCredentialVersion } from "./codex-send-auth";
 
 /**
- * The last model catalog Codex returned, per CLI build, CODEX_HOME and directory.
+ * The last model catalog Codex returned, per CLI build, login file version and directory.
  *
  * Reading a catalog without a running session starts a whole app-server, and
  * that process may first refresh the shared `models_cache.json` from the
@@ -84,8 +85,15 @@ export class CodexCatalogCache<T> {
   }
 }
 
-/** A catalog belongs to the CLI build that listed it, its CODEX_HOME and its directory. */
+/** A catalog also belongs to the login generation under which the CLI listed it. */
 export function codexCatalogKey(executable: string, home: string, cwd: string): string {
   const info = statSync(executable);
-  return JSON.stringify([executable, info.mtimeMs, info.size, home, cwd]);
+  return JSON.stringify([
+    executable,
+    info.mtimeMs,
+    info.size,
+    home,
+    cwd,
+    codexCredentialVersion(home),
+  ]);
 }

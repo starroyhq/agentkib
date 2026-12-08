@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { UserTodoProvider } from "@agentkib/session-ui";
 import { WebClient } from "@agentkib/web-client";
 import userEvent from "@testing-library/user-event";
@@ -14,6 +14,7 @@ import { useAppStore } from "@/stores/app-store";
 import type { WorkspaceSummary } from "@/core/types";
 import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
+import { Dialog } from "@/features/sessions/conversation/components/dialog";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
 
 let mockDrawerState: "enabled" | "disabled" | "hidden" = "enabled";
@@ -741,4 +742,68 @@ describe("AppSidebar v8 navigation", () => {
       }
     },
   );
+
+  it("keeps focus on the Worker drawer after closing the real session actions Dialog (not stolen back to trigger)", async () => {
+    const restore = mockDesktopLayout(true);
+    try {
+      useAppStore.getState().setSidebarCollapsed(true);
+      function DialogJumpHarness() {
+        const collapsed = useAppStore((state) => state.sidebarCollapsed);
+        const [dialogOpen, setDialogOpen] = useState(false);
+        return (
+          <div>
+            <AppSidebar
+              active="sessions"
+              entries={createGlobalNavigation(0)}
+              onNavigate={() => undefined}
+              onSettings={() => undefined}
+              collapsed={collapsed}
+              context={{ kind: "sessions" }}
+            />
+            <button type="button" onClick={() => setDialogOpen(true)}>
+              More actions
+            </button>
+            {dialogOpen && (
+              <Dialog
+                title="Session actions"
+                closeLabel="Close"
+                onClose={() => setDialogOpen(false)}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDialogOpen(false);
+                    useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+                  }}
+                >
+                  View in left drawer
+                </button>
+              </Dialog>
+            )}
+          </div>
+        );
+      }
+
+      render(<DialogJumpHarness />);
+      const trigger = screen.getByRole("button", { name: "More actions" });
+      trigger.focus();
+      fireEvent.click(trigger);
+
+      const jumpButton = await screen.findByRole("button", { name: "View in left drawer" });
+      fireEvent.click(jumpButton);
+
+      await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
+      // Wait past Dialog unmount microtasks and post-paint rAF focus handoff.
+      await act(async () => {
+        await Promise.resolve();
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Worker (2)" }));
+      expect(document.activeElement).not.toBe(trigger);
+    } finally {
+      restore();
+    }
+  });
 });

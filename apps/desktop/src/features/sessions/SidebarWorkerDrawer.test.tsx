@@ -1351,4 +1351,59 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       "true",
     );
   });
+
+  it("does not replay stale workerDrawerFocusTick focus when SessionDirectory unmounts and remounts", () => {
+    const unsupportedLead = makeSession({
+      id: "ag-hidden-before-leave",
+      agent: "antigravity",
+      title: "隐藏抽屉会话",
+      projectAgent: { lead: false, worker: false },
+    });
+    const eligibleCandidate = makeSession({
+      id: "codex-eligible-after-return",
+      agent: "codex",
+      title: "支持抽屉会话",
+    });
+    hub.sessions = [unsupportedLead, eligibleCandidate];
+    hub.selected = unsupportedLead;
+
+    const { rerender, container } = render(
+      <AppDialogProvider>
+        <div>
+          <button type="button">Outside control</button>
+          <SessionDirectory />
+        </div>
+      </AppDialogProvider>,
+    );
+    useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+    expect(useSessionViewStore.getState().workerDrawerFocusTick).toBeGreaterThan(0);
+
+    // Leave sessions page -> SessionDirectory unmounts while outside control keeps focus.
+    rerender(
+      <AppDialogProvider>
+        <div>
+          <button type="button">Outside control</button>
+        </div>
+      </AppDialogProvider>,
+    );
+    const outside = screen.getByRole("button", { name: "Outside control" });
+    outside.focus();
+    expect(document.activeElement).toBe(outside);
+
+    // Return to sessions page with a session whose drawer is visible -> remount must not hijack focus.
+    hub.selected = eligibleCandidate;
+    rerender(
+      <AppDialogProvider>
+        <div>
+          <button type="button">Outside control</button>
+          <SessionDirectory />
+        </div>
+      </AppDialogProvider>,
+    );
+    const drawerToggle = within(
+      container.querySelector<HTMLElement>("[data-worker-drawer]")!,
+    ).getByRole("button", { name: /Worker \(0\)/ });
+    expect(document.activeElement).toBe(outside);
+    expect(document.activeElement).not.toBe(drawerToggle);
+  });
 });

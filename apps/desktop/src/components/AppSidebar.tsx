@@ -238,23 +238,43 @@ export function AppSidebar(props: {
         : window.innerWidth >= 1024;
     const sidebarVisible = isDesktop ? !collapsed : mobileOpen;
     if (!sidebarVisible) return;
-    const focusDrawerToggle = () => {
+
+    let raf = 0;
+    let cancelled = false;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 12;
+
+    const tryFocus = () => {
+      if (cancelled || !pendingDrawerFocusRef.current) return;
+      const dialogOpen = Boolean(document.querySelector('[data-slot="dialog-content"]'));
       const target = asideRef.current?.querySelector<HTMLElement>(
         "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
       );
-      if (!target || target.closest("[inert]")) return false;
-      target.focus();
-      return true;
+      if (!dialogOpen && !target) {
+        pendingDrawerFocusRef.current = false;
+        return;
+      }
+      if (!dialogOpen && target && !target.closest("[inert]")) {
+        target.focus();
+        if (document.activeElement === target) {
+          pendingDrawerFocusRef.current = false;
+          return;
+        }
+      }
+      attempts += 1;
+      if (attempts >= MAX_ATTEMPTS) {
+        pendingDrawerFocusRef.current = false;
+        return;
+      }
+      raf = requestAnimationFrame(tryFocus);
     };
-    if (focusDrawerToggle()) {
-      pendingDrawerFocusRef.current = false;
-      return;
-    }
-    const raf = requestAnimationFrame(() => {
-      focusDrawerToggle();
-      pendingDrawerFocusRef.current = false;
-    });
-    return () => cancelAnimationFrame(raf);
+
+    // Defer past the commit and closing Dialog's return-focus microtask / modal inert teardown.
+    raf = requestAnimationFrame(tryFocus);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
   }, [workerDrawerFocusTick, collapsed, mobileOpen, active]);
   const navigate = (page: GlobalPage) => {
     const needsPanel = ["workspaces", "sessions", "agents", "catalog"].includes(page);

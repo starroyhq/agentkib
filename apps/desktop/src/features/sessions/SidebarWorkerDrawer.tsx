@@ -130,12 +130,10 @@ export function SidebarWorkerDrawer({
 
   const expanded = useSessionViewStore((state) => state.workerDrawerOpen);
   const savedHeight = useSessionViewStore((state) => state.workerDrawerHeight);
-  const focusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
   const setExpanded = useSessionViewStore((state) => state.setWorkerDrawerOpen);
   const setSavedHeight = useSessionViewStore((state) => state.setWorkerDrawerHeight);
 
   const overTenHintId = useId();
-  const toggleButtonRef = useRef<HTMLButtonElement>(null);
   const pointerFocusRef = useRef(false);
   const [keyboardFocusHint, setKeyboardFocusHint] = useState(false);
   const listViewportRef = useRef<HTMLDivElement>(null);
@@ -164,12 +162,6 @@ export function SidebarWorkerDrawer({
     observer.observe(node);
     return () => observer.disconnect();
   }, [directoryRef]);
-
-  useEffect(() => {
-    if (focusTick > 0 && toggleButtonRef.current && !toggleButtonRef.current.closest("[inert]")) {
-      toggleButtonRef.current.focus();
-    }
-  }, [focusTick]);
 
   const activeLeadId =
     model.kind === "lead" || model.kind === "worker-team" ? model.ownerLead.id : undefined;
@@ -376,7 +368,6 @@ export function SidebarWorkerDrawer({
           )}
         >
           <Button
-            ref={toggleButtonRef}
             type="button"
             variant="bare"
             size="content"

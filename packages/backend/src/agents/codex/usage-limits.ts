@@ -565,8 +565,17 @@ export class CodexUsageLimits {
     };
     // The terminal event proves the limit before the account read supplies a reset time.
     // Publish after the account read so the ordered live events and Worker report agree.
-    const pendingRead = { cancelled: hosted?.revoked === true };
-    this.#arm(sessionId, holdUsageLimit("codex", codexUsageLimitHit(null, message), context), {
+    const pendingRead = {
+      // Codex can finish old native queue items after the person cancels this hold.
+      cancelled:
+        hosted?.revoked === true ||
+        held?.limit.manual === "cancelled" ||
+        held?.pendingRead?.cancelled === true,
+    };
+    const keepCancellation = (limit: UsageLimit): UsageLimit =>
+      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit;
+    const initial = holdUsageLimit("codex", codexUsageLimitHit(null, message), context);
+    this.#arm(sessionId, keepCancellation(initial), {
       publish: false,
       pendingRead,
       hostedRestricted,
@@ -590,11 +599,7 @@ export class CodexUsageLimits {
       codexUsageLimitHit(currentAccount ? read : null, message),
       { ...context, accountKey: currentAccount ? accountKey : null },
     );
-    this.#arm(
-      sessionId,
-      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit,
-      { hostedRestricted },
-    );
+    this.#arm(sessionId, keepCancellation(limit), { hostedRestricted });
     if (!currentAccount) this.observeAccount(true);
   }
 
@@ -915,9 +920,14 @@ export class CodexUsageLimits {
       if (staged.deviceId === deviceId) staged.revoked = true;
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
-      if (held.pendingRead) held.pendingRead.cancelled = true;
-      else if (held.limit.continueAt !== null || held.continuing)
-        this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
+      const pendingRead = held.pendingRead;
+      if (pendingRead) pendingRead.cancelled = true;
+      if (!pendingRead && held.limit.continueAt === null && !held.continuing) continue;
+      this.#arm(
+        sessionId,
+        { ...held.limit, continueAt: null, manual: "cancelled" },
+        pendingRead && { pendingRead, publish: false },
+      );
     }
   }
 }

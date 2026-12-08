@@ -181,7 +181,7 @@ export function SessionDirectoryControls({
             >
               <SlidersHorizontal size={15} aria-hidden="true" />
               {activeFilterCount > 0 && (
-                <span className="absolute -top-1 -right-1 grid size-5 place-items-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                <span className="absolute -top-1 -right-1 grid size-5 place-items-center rounded-full bg-status-running text-[11px] font-medium text-white dark:text-[#111215]">
                   {activeFilterCount}
                 </span>
               )}

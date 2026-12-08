@@ -193,10 +193,12 @@ export function validateSessionActionSnapshot(
     body.turnId === snapshot.turnId;
   const settingsRevision =
     operation === "settings" &&
-    executionMode === "acp-managed" &&
+    (executionMode === "codex-managed" ||
+      (executionMode === "acp-managed" &&
+        typeof snapshot.settingsScope === "string" &&
+        !!snapshot.settingsScope)) &&
     snapshot.executionMode === executionMode &&
-    typeof snapshot.settingsScope === "string" &&
-    !!snapshot.settingsScope &&
+    snapshot.settingsRevisionFloor !== undefined &&
     snapshot.sessionId === sessionId &&
     snapshot.workspaceId === workspaceId &&
     settingsRevisionMatches(

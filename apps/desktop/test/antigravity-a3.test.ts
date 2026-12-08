@@ -1715,6 +1715,41 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
   });
 
+  it("rejects a pre-restart settings revision even with the new boot and scope", async () => {
+    const f = await fixture();
+    const read = (run: ReturnType<typeof f.makeRuntime>) =>
+      run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+    const old = f.makeRuntime("settings-previous-runtime");
+    const previous = await read(old);
+    await old.close();
+
+    const next = f.makeRuntime("settings-new-runtime");
+    const current = await read(next);
+    const peer = f.peer("test-worker");
+    expect(current.runtimeBootId).not.toBe(previous.runtimeBootId);
+    expect(current.settingsScope).not.toBe(previous.settingsScope);
+    const writesAfterRead = peer.frames.length;
+    const nativeWrites = () =>
+      peer.frames
+        .slice(writesAfterRead)
+        .filter(({ method }) => method === "session/set_config_option");
+    const submit = (expectedRevision: unknown) =>
+      next.direct(f.workerId, "settings", {
+        expectedRevision,
+        expectedSettingsScope: current.settingsScope,
+        permissionMode: "plan",
+      });
+
+    expect(await submit(previous.revision)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(nativeWrites()).toEqual([]);
+    expect(await submit(current.revision)).toMatchObject({ accepted: true });
+    expect(nativeWrites()).toHaveLength(1);
+  });
+
   it("invalidates the old settings revision when assignment and release happen between reads", async () => {
     const f = await fixture(true);
     const run = f.makeRuntime("settings-role-roundtrip");
@@ -2038,6 +2073,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     "target replacement without a settings scope",
     "completed turn",
     "Worker assignment",
+    "external writer",
     "change before native write",
     "removed option before native write",
   ])("revalidates the assembled settings scope across %s", async (change) => {
@@ -2081,6 +2117,8 @@ describe("Antigravity A3 over isolated ACP", () => {
       expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
     } else if (change === "Worker assignment") {
       expect(await run.assign()).toMatchObject({ designated: true });
+    } else if (change === "external writer") {
+      f.outsideWriter.mockResolvedValue("session-open-elsewhere");
     } else if (change === "completed turn") {
       expect(await run.direct(f.workerId, "send", { text: "A newer fixture turn" })).toMatchObject({
         accepted: true,
@@ -2116,6 +2154,11 @@ describe("Antigravity A3 over isolated ACP", () => {
         }
         return null;
       });
+    } else if (change === "external writer") {
+      expect(await readSettings()).toMatchObject({
+        available: false,
+        reason: "session-open-elsewhere",
+      });
     } else {
       expect((await readSettings()).revision).toBeGreaterThan(Number(initial.revision));
     }
@@ -2139,7 +2182,9 @@ describe("Antigravity A3 over isolated ACP", () => {
         reason:
           change === "removed option before native write"
             ? "unsupported_permission_mode"
-            : "stale-or-disabled-control",
+            : change === "external writer"
+              ? "session-open-elsewhere"
+              : "stale-or-disabled-control",
       });
       expect(writes).toEqual([]);
     }

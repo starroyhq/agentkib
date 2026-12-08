@@ -5058,6 +5058,70 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
     expect(f.dsh.selections.at(-1)).toMatchObject({ provider: "mock/local", model: "m-1" });
   });
 
+  it.each(["display update", "native setting", "completed turn", "new bridge"] as const)(
+    "validates settings observed before a DSH %s",
+    async (change) => {
+      const f = await fixture();
+      const nativeId = "session-a";
+      const sessionId = "ak-session-a";
+      const read = () => f.bridge.request({ operation: "settings-state", sessionId });
+      const live = () => f.bridge.live(sessionId, true);
+      await until(() => features(f).settings.available);
+      const settings = (await read()) as { revision: number };
+      const submit = () =>
+        f.control("settings", { policyId: "read-only", expectedRevision: settings.revision });
+      if (change === "display update") {
+        f.dsh.sessions.get(nativeId)!.title = "Updated visible title";
+        f.dsh.append(nativeId, "session/title", { title: "Updated visible title" });
+        await until(() =>
+          f.bridge.list(f.workspace).sessions.some((row) => row.title === "Updated visible title"),
+        );
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(f.dsh.executed).toEqual(["/permission read-only"]);
+        return;
+      }
+      if (change === "native setting") {
+        f.publish.mockClear();
+        f.dsh.permissionOf.set(nativeId, "danger-full-access");
+        f.dsh.append(nativeId, "permission/preset", { preset: "danger-full-access" });
+        await until(() =>
+          f.publish.mock.calls.some(
+            ([id, type, payload]) =>
+              id === sessionId && type === "invalidate" && payload.domains.includes("settings"),
+          ),
+        );
+        expect(await read()).toMatchObject({ current: { policyId: "danger-full-access" } });
+      } else if (change === "completed turn") {
+        expect(await f.control("send", { text: "A newer fixture turn" })).toMatchObject({
+          accepted: true,
+        });
+        await until(() => live().status === "running");
+        f.dsh.finishTurn(nativeId, "The newer turn ended");
+        await until(() => live().status === "idle");
+      } else {
+        const previous = live().connectionGeneration;
+        f.plugin.close();
+        await until(() => live().status === "unsupported");
+        const next = createBridge(f.dsh.ctx, {
+          roots: [f.agentkibHome],
+          dshVersion: "0.2.2-rc.3",
+          discoveryMs: 50,
+          debounceMs: 10,
+        });
+        cleanups.push(() => next.close());
+        await until(() => live().status === "idle" && features(f).settings.available);
+        expect(live().connectionGeneration).not.toBe(previous);
+        await read();
+      }
+      expect(await submit()).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "stale-dsh-revision",
+      });
+      expect(f.dsh.executed).toEqual([]);
+    },
+  );
+
   it("lists a session's subagents and reads their history", async () => {
     const f = await fixture();
     f.dsh.spawnChild("session-a", "child-1", "Explore the repo", true);
@@ -6436,6 +6500,9 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
         message: "Request quota exhausted.",
       },
     });
+    expect(await f.bridge.endedTurns("ak-session-a")).toMatchObject([
+      { turnId: "dsh-turn-1", outcome: "usage-limit" },
+    ]);
     // A later turn clears it, and a turn that ends normally does not bring it back.
     f.dsh.append("session-a", "turn/start", { turn: 2 });
     agent.status = "running";

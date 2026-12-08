@@ -136,6 +136,7 @@ export class ClaudeHostScheduler {
   private recoveryChecks = new Set<string>();
   private retries = new Map<string, ScheduleRetry>();
   private changedDevices = new Set<string>();
+  private authorizationVersion = 0;
   private changedSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private flight?: Promise<void>;
@@ -170,6 +171,7 @@ export class ClaudeHostScheduler {
   }
 
   authorizationChanged(deviceId?: string): void {
+    this.authorizationVersion += 1;
     if (!this.authorities.size) return;
     if (deviceId !== undefined) this.changedDevices.add(deviceId);
     this.wake();
@@ -392,9 +394,14 @@ export class ClaudeHostScheduler {
           session.next.deviceId === request.deviceId
         ) {
           // Recovery has fenced this permit before the host rechecks the original item's identity.
-          if (workspaceRefusal?.isCurrent()) paused = await this.pauseWorkspaceRefusal(request);
+          const refusalCurrent = workspaceRefusal?.isCurrent();
+          if (refusalCurrent) paused = await this.pauseWorkspaceRefusal(request);
           if (paused) this.retries.delete(id);
-          else this.deferRetry(session);
+          else {
+            // Apply changes already observed before adding the new retry.
+            if (refusalCurrent === false) this.applyRetryChanges();
+            this.deferRetry(session);
+          }
         } else this.retries.delete(id);
         this.pendingRecoveries.delete(id);
         workspaceRefusal?.settled(paused);
@@ -529,8 +536,10 @@ export class ClaudeHostScheduler {
       let preparedCodex = false;
       let recovery: ScheduleRecovery | undefined;
       let checkingAuthorization = false;
+      let checkedAuthorizationVersion = this.authorizationVersion;
       const authorize = async () => {
         checkingAuthorization = true;
+        checkedAuthorizationVersion = this.authorizationVersion;
         const verified = await authority.authorize(session);
         checkingAuthorization = false;
         return verified;
@@ -643,6 +652,8 @@ export class ClaudeHostScheduler {
         const reason = rejectionReason(error);
         const workspaceRefusal =
           claude && checkingAuthorization && reason === REMOTE_ERROR_CODES.workspaceNotAuthorized;
+        const workspaceRefusalIsCurrent = () =>
+          checkedAuthorizationVersion === this.authorizationVersion && authorityIsCurrent();
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.
         if (recovery && (dispatched || authorityIsCurrent())) {
@@ -650,7 +661,7 @@ export class ClaudeHostScheduler {
             // This attempt's trace belongs to recovery, including a late reply.
             traced = true;
             recovery.workspaceRefusal = {
-              isCurrent: authorityIsCurrent,
+              isCurrent: workspaceRefusalIsCurrent,
               settled: (paused) =>
                 trace(
                   scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched),
@@ -673,6 +684,7 @@ export class ClaudeHostScheduler {
         if (!dispatched) {
           const workspacePaused =
             workspaceRefusal &&
+            workspaceRefusalIsCurrent() &&
             (await this.pauseWorkspaceRefusal({
               sessionId: session.sessionId,
               runtimeBootId: session.runtimeBootId,

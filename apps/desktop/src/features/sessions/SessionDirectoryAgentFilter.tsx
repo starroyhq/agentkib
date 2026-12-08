@@ -86,7 +86,7 @@ export function SessionDirectoryAgentFilter({
           <span
             aria-hidden="true"
             data-unread="true"
-            className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-primary ring-2 ring-sidebar"
+            className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-running ring-2 ring-sidebar"
           />
         )}
       </Button>

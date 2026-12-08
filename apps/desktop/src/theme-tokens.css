@@ -17,12 +17,12 @@
 }
 
 :root[data-theme="light"] {
-  --surface-subtle: #f3f4f6;
+  --surface-subtle: #f1f2f5;
 }
 
 :root:not([data-theme]),
 :root[data-theme="dark"] {
-  --surface-subtle: #181818;
+  --surface-subtle: #1d2026;
 }
 
 @layer base {

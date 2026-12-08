@@ -64,6 +64,7 @@ async function fixture({
   claudeFollowerMode = false,
   claudeLive,
   antigravitySettings,
+  codexSettings,
   onSettingsRead,
   onAcpCapabilityRead,
   onSendWait,
@@ -90,6 +91,7 @@ async function fixture({
     turnId?: string;
   };
   antigravitySettings?: Record<string, unknown>;
+  codexSettings?: Record<string, unknown>;
   onSettingsRead?: () => Promise<void>;
   onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
@@ -185,6 +187,7 @@ async function fixture({
           await onSettingsRead?.();
           return antigravitySettings;
         }
+        if (session.executionMode === "codex-managed" && codexSettings) return codexSettings;
         return { current: { model: "fixture-model" } };
       }
       if (input.operation === "usage") return {};
@@ -200,6 +203,8 @@ async function fixture({
           features: {
             "queue-add": { available: true },
             compact: { available: true },
+            ...(codexSettings &&
+              session.executionMode === "codex-managed" && { settings: { available: true } }),
             ...(antigravitySettings &&
               session.executionMode === "acp-managed" && {
                 settings: { available: true },
@@ -223,7 +228,7 @@ async function fixture({
           workspaceId: session.workspace_id,
           executionMode: session.executionMode,
           runtimeBootId: "fixture-runtime",
-          revision: 4,
+          revision: session.executionMode === "codex-managed" ? (codexSettings?.revision ?? 4) : 4,
           status: "idle",
           sendEnabled: true,
           ...(session.executionMode === "claude-managed" && {
@@ -467,6 +472,76 @@ function acpSettingsFixture() {
 }
 
 describe("host session-control admission by provider and device", () => {
+  it("accepts a Codex settings form across display revisions using the runtime watermark", async () => {
+    const settings = {
+      available: true,
+      sessionId: "codex:allowed",
+      workspaceId: "allowed",
+      executionMode: "codex-managed",
+      runtimeBootId: "fixture-runtime",
+      revision: 7,
+      settingsRevisionFloor: 4,
+      current: { model: "fixture-model" },
+      models: [{ id: "next-model" }],
+      writable: { model: true },
+    };
+    const host = await fixture({ codexSettings: settings });
+    const device = await host.device("full");
+    const submit = (expectedRevision = 4) =>
+      device.control(providers[0], "allowed", "settings", "/managed/action", {
+        model: "next-model",
+        text: undefined,
+        expectedRevision,
+      });
+
+    const publicSettings = await device.http("/managed/settings?sessionId=codex:allowed");
+    expect(publicSettings.body).not.toHaveProperty("settingsRevisionFloor");
+    expect(await submit()).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toMatchObject([
+      { expectedRevision: 4, runtimeBootId: "fixture-runtime", model: "next-model" },
+    ]);
+
+    const stale = { status: 409, body: { error: "stale_state", controlOutcome: "not-dispatched" } };
+    expect(await submit(8)).toMatchObject(stale);
+    expect(
+      await device.control(providers[0], "allowed", "compact", "/managed/action", {
+        text: undefined,
+        expectedRevision: 4,
+      }),
+    ).toMatchObject(stale);
+    settings.settingsRevisionFloor = 5;
+    expect(await submit()).toMatchObject(stale);
+    settings.workspaceId = "other";
+    expect(await submit(7)).toMatchObject(stale);
+    expect(host.dispatched).toHaveLength(1);
+  });
+
+  it("uses exact settings revisions for Codex when the runtime omits its watermark", async () => {
+    const host = await fixture({
+      codexSettings: {
+        available: true,
+        executionMode: "codex-managed",
+        revision: 7,
+        models: [{ id: "next-model" }],
+        writable: { model: true },
+      },
+    });
+    const device = await host.device("full");
+    const submit = (expectedRevision: number) =>
+      device.control(providers[0], "allowed", "settings", "/managed/action", {
+        model: "next-model",
+        text: undefined,
+        expectedRevision,
+      });
+
+    expect(await submit(4)).toMatchObject({
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    });
+    expect(await submit(7)).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toMatchObject([{ expectedRevision: 7 }]);
+  });
+
   it.each(["settings", "queue-resume"] as const)(
     "clears only the affected schedule's backoff after a desktop %s succeeds",
     async (operation) => {

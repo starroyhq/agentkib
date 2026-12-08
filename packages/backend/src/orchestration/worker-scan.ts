@@ -6,6 +6,7 @@ import {
   turnReport,
   type LaneReport,
 } from "../orchestration-report-content";
+import { workerQuotaTurnKey } from "../orchestration-report-keys";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "../orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
@@ -21,6 +22,7 @@ import {
   interruptedTaskReports,
 } from "../orchestration-worker-task-recovery";
 import { resolvedLeadDeletions } from "./deleted-leads";
+import type { WorkerQuotaReports } from "./worker-quota-reports";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -30,17 +32,19 @@ export const CATCH_UP_GRACE_MS = 15_000;
 const FRESH_END_MS = CATCH_UP_GRACE_MS + CATCH_UP_MS;
 
 type WorkerLive = Record<string, unknown> | null;
+export type WorkerSample = { current: boolean; quotaEnded?: boolean };
 export type WorkerObservation = {
   lane: Lane;
   live: WorkerLive;
   observedAt: number;
-  sample: { current: boolean };
+  sample: WorkerSample;
 };
 type WorkerScan = {
   registry: LeadRegistry;
   lanes: LaneHost;
   watch: Map<string, WorkerWatch>;
-  samples: Map<string, { current: boolean }>;
+  quota: WorkerQuotaReports;
+  samples: Map<string, WorkerSample>;
   missingTerminalSamples: Map<string, number>;
   closed(): boolean;
   restarting(id: string): boolean;
@@ -110,6 +114,7 @@ export async function scanWorkers(
       ? withManagedLedgerReader(scan.registry.dataDir, (db) => resolvedLeadDeletions(db, missing))
       : null;
     const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
+    scan.quota.prune(assigned);
     for (const id of scan.watch.keys()) if (!assigned.has(id)) scan.watch.delete(id);
     for (const lead of leads) {
       if (deleted?.has(lead.sessionId)) {
@@ -126,6 +131,7 @@ export async function scanWorkers(
       if (!scan.enabledLead(lead.sessionId)) continue;
       const reports: LaneReport[] = [];
       const observations: WorkerObservation[] = [];
+      const quotaEnds = new Map<string, LaneReport[]>();
       const recoveries: Array<{
         lane: Lane;
         reports: LaneReport[];
@@ -160,7 +166,9 @@ export async function scanWorkers(
           reported = scan.registry.reportedKeys(
             lead,
             lane,
-            turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
+            turns.flatMap(({ turnId, reportTurnIds }) =>
+              [turnId, ...(reportTurnIds ?? [])].flatMap((id) => [id, workerQuotaTurnKey(id)]),
+            ),
           );
           if (tasks.length) {
             const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
@@ -189,12 +197,15 @@ export async function scanWorkers(
           // A long DeepSeek Harness turn can begin before the history it is read from.
           const since = turn.startedAt === null ? ended : started;
           const turnKeys = [...new Set([turn.turnId, ...(turn.reportTurnIds ?? [])])];
+          const quotaEnd =
+            turn.outcome === "usage-limit" ||
+            turnKeys.some((id) => reported.has(workerQuotaTurnKey(id)));
           if (
             turnKeys.every((id) => reported.has(id)) ||
             turnKeys.some((id) => scan.isUpgradeInterruption(lane.sessionId, id)) ||
             (turn.startedAt === null && scan.requireHistoryStart(lane)) ||
             !(since >= joined) ||
-            !(now - ended >= CATCH_UP_GRACE_MS)
+            !(now - ended >= (quotaEnd ? 0 : CATCH_UP_GRACE_MS))
           )
             continue;
           const identity = {
@@ -215,6 +226,7 @@ export async function scanWorkers(
             });
             continue;
           }
+          if (quotaEnd && (live?.usageLimitPending === true || !live)) continue;
           const skipEmpty =
             (turn.outcome === "completed" || turn.outcome === "ended") &&
             now - ended > FRESH_END_MS &&
@@ -223,20 +235,26 @@ export async function scanWorkers(
             scan.lanes,
             lane,
             turn.turnId,
-            turn.outcome,
+            quotaEnd ? "failed" : turn.outcome,
             ended >= started ? ended - started : null,
             turn.historyTurnId,
             turn.replyText,
             ended,
             skipEmpty,
           );
-          if (report && !scan.isUpgradeInterruption(lane.sessionId, turn.turnId))
-            reports.push({
+          if (report && !scan.isUpgradeInterruption(lane.sessionId, turn.turnId)) {
+            const terminal = {
               ...report,
               ...identity,
               ...(turn.outcome === "failed" &&
-                isReviewTurnLimited(live, turnKeys) && { reviewLimit: true }),
-            });
+                isReviewTurnLimited(live, turnKeys) && { reviewLimit: true as const }),
+            };
+            if (quotaEnd) {
+              const ends = quotaEnds.get(lane.id) ?? [];
+              ends.push(terminal);
+              quotaEnds.set(lane.id, ends);
+            } else reports.push(terminal);
+          }
         }
       }
       if (scan.closed()) return;
@@ -245,7 +263,24 @@ export async function scanWorkers(
       );
       for (const { lane, live, observedAt, sample } of observations) {
         if (!allowed.has(lane.id)) continue;
-        let check = scan.supervise(lane, live, lead.scope.stallMinutes, observedAt, sample.current);
+        const observe = (state: WorkerLive, at: number) =>
+          scan.quota.reconcile(
+            scan.lanes,
+            lane,
+            state,
+            quotaEnds.get(lane.id) ?? [],
+            () =>
+              scan.registry
+                .unresolvedWorkerQuotaTurns(lead.sessionId, lane.id)
+                .filter((turnId) => !scan.isUpgradeInterruption(lane.sessionId, turnId)),
+            at,
+            async () => {
+              const latest = await scan.state(lane.sessionId, "supervision");
+              return scan.inAssignedWorkspace(lane, latest) ? latest : null;
+            },
+            (current) => scan.supervise(lane, current, lead.scope.stallMinutes, at, sample.current),
+          );
+        let check = await observe(live, observedAt);
         if (
           check.watch.progress?.notice ||
           check.reports.some(({ key }) => key?.startsWith("stall:"))
@@ -257,16 +292,20 @@ export async function scanWorkers(
             scan.watch.delete(lane.id);
             continue;
           }
-          check = scan.supervise(lane, latest, lead.scope.stallMinutes, Date.now(), sample.current);
+          check = await observe(latest, Date.now());
         }
         scan.watch.set(lane.id, check.watch);
         reports.push(...check.reports);
       }
-      scan.report(
-        lead.sessionId,
-        reports.filter(({ laneId }) => allowed.has(laneId)),
-        now,
+      // Recovery invalidates quota observations already in flight. Leave their terminal
+      // keys unsettled until the next scan can use a sample from after the recovery.
+      const eligible = reports.filter(
+        ({ laneId, quotaEnd, key }) =>
+          allowed.has(laneId) &&
+          !(scan.samples.get(laneId)?.quotaEnded && (quotaEnd || key?.startsWith("limit:"))),
       );
+      scan.report(lead.sessionId, eligible, now);
+      scan.quota.settled(eligible);
       for (const { lane, reports } of recoveries) {
         const latest = await scan.state(lane.sessionId);
         if (scan.closed()) return;

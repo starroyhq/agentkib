@@ -46,12 +46,15 @@ export function observeCodexStart(
   sessionId: string,
   threadId: string | null,
   value: unknown,
+  resolve = (requestId: string, notify: (origin: string) => void) => notify(requestId),
 ) {
   const task = codexStartedTask(value, threadId);
   if (!task) return;
-  host.observeLane((observer) => {
-    if (limits.isAutomaticContinue(sessionId, task.requestId))
-      observer.taskStarted?.(sessionId, task.requestId, task.turnId, undefined, true);
-    else observer.taskStarted?.(sessionId, task.requestId, task.turnId);
-  });
+  resolve(task.requestId, (origin) =>
+    host.observeLane((observer) => {
+      if (limits.isAutomaticContinue(sessionId, task.requestId))
+        observer.taskStarted?.(sessionId, origin, task.turnId, undefined, true);
+      else observer.taskStarted?.(sessionId, origin, task.turnId);
+    }),
+  );
 }

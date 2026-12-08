@@ -34,7 +34,10 @@ afterEach(async () => {
     await rm(directory, { recursive: true, force: true });
 });
 
-async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
+async function fixture(
+  agent: SerialQueueTarget["agent"] = "devin",
+  codex?: ConstructorParameters<typeof SerialSessionQueue>[7],
+) {
   const directory = await mkdtemp(path.join(tmpdir(), "agentkib-serial-queue-"));
   directories.push(directory);
   const sessionId = "indexed-session";
@@ -48,11 +51,13 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
     sendEnabled: true,
   };
   const requests: Record<string, unknown>[] = [];
-  const send = vi.fn(async (request: Record<string, unknown>, beforeNativeDispatch: () => void) => {
-    beforeNativeDispatch();
-    requests.push(request);
-    return { accepted: true };
-  });
+  const send = vi.fn<ConstructorParameters<typeof SerialSessionQueue>[4]>(
+    async (request, beforeNativeDispatch) => {
+      beforeNativeDispatch();
+      requests.push(request);
+      return { accepted: true };
+    },
+  );
   const changed = vi.fn();
   const open = (bootId: string) =>
     new SerialSessionQueue(
@@ -62,6 +67,8 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
       async () => ({ ...state, runtimeBootId: bootId }),
       send,
       changed,
+      undefined,
+      codex,
     );
   const queue = open("boot");
   const control =
@@ -111,6 +118,96 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  const unknownCodexAttempt = { reconcile: async () => ({ outcome: "unknown" as const }) };
+
+  it("retains or edits Codex attachments without projecting their paths", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    const attachment = { type: "localImage", path: path.join(f.directory, "image.png") };
+    await f.control()("queue-add", {
+      input: [{ type: "text", text: "with image" }, attachment],
+    });
+    const [item] = f.queue.list(f.sessionId).data;
+    expect(item).toMatchObject({
+      input: [{ type: "text", text: "with image" }, { type: "localImage" }],
+      hasAttachments: true,
+    });
+    expect(item?.input[1]).toEqual({ type: "localImage" });
+    await f.control()("queue-update", { queuedSubmissionId: item?.id, text: "edited" });
+    await f.queue.schedule(await f.prepare());
+    expect(f.requests).toEqual([
+      expect.objectContaining({ input: [{ type: "text", text: "edited" }, attachment] }),
+    ]);
+  });
+
+  it("withdraws a confirmed prior Codex attempt without clearing a manual pause", async () => {
+    const reconcile = vi.fn(async () => ({ outcome: "not-dispatched" as const }));
+    const f = await fixture("codex", { reconcile });
+    await f.control()("queue-add", { text: "first" });
+    await f.control()("queue-add", { text: "second" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch) => {
+      dispatch();
+      await f.control()("queue-pause");
+      throw new Error("restart");
+    });
+    await f.queue.schedule(first);
+    const reopened = f.open("new-boot");
+    await reopened.scheduleList();
+    await reopened.scheduleList();
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
+    expect(reopened.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      data: [{ id: first.itemId, text: "first" }, { text: "second" }],
+    });
+    await f.control(reopened)("queue-resume");
+    const retry = await f.prepare(reopened);
+    expect(retry).toMatchObject({ itemId: first.itemId });
+    expect(retry.requestId).not.toBe(first.requestId);
+    await reopened.schedule(retry);
+    expect(f.requests.map(({ text }) => text)).toEqual(["first"]);
+  });
+
+  it("checks a Codex permit again after fencing if the user pauses", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    await f.control()("queue-add", { text: "first" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch, _restrict, _item, assertCurrent) => {
+      dispatch();
+      await f.control()("queue-pause");
+      expect(assertCurrent).toThrow("schedule-paused");
+      return { accepted: false, controlOutcome: "not-dispatched", reason: "session-busy" };
+    });
+    await expect(f.queue.schedule(first)).resolves.toMatchObject({
+      reason: "session-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      data: [{ id: first.itemId, text: "first" }],
+    });
+  });
+
+  it("settles a Codex attempt from its native start even when the RPC reply is lost", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    const originRequestId = randomUUID();
+    await f.control()("queue-add", { text: "first", requestId: originRequestId });
+    const attempt = await f.prepare();
+    const observed = vi.fn();
+    f.send.mockImplementationOnce(async (_request, dispatch) => {
+      dispatch();
+      f.queue.observeTaskStart(f.sessionId, attempt.requestId as string, observed);
+      throw new Error("lost response");
+    });
+    await expect(f.queue.schedule(attempt)).resolves.toMatchObject({
+      accepted: true,
+      controlOutcome: "accepted",
+    });
+    expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId);
+    expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
+  });
+
   it.each([
     null,
     "scheduled-dispatch-refused",

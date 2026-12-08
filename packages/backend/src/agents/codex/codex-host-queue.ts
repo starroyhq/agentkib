@@ -1,0 +1,280 @@
+import { codexServerVersion } from "./codex-runtime-preflight";
+import { managedControlSchema } from "../../sessions/control-admission";
+import { readManagedRecord } from "../../managed-ledger";
+import { managedRecordSchema } from "./managed-session-catalog";
+import type { CodexAppServerSession } from "./codex-app-server";
+import type { ManagedRecord } from "./managed-records";
+import { managedTurnSettings } from "./managed-policy";
+import { dispatchCodexHostQueue } from "./codex-host-queue-native";
+import {
+  codexHostQueueSettingsMatch,
+  ensureCodexHostQueueSettings,
+} from "./codex-host-queue-settings";
+import { SerialSessionQueue } from "../../sessions/serial-session-queue";
+import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function readCodexHostQueueRecord(dataDir: string, id: string) {
+  const stored = readManagedRecord(dataDir, id);
+  const record = stored && managedRecordSchema.parse(stored);
+  return record?.native_id && !record.archived && !record.released ? record : undefined;
+}
+
+function codexHostQueueMode(version: string | null, queueVerified: boolean | null) {
+  if (version === "0.147.0" && queueVerified === false) return "no-native-queue";
+  const minor = /^0\.(\d+)\.0$/.exec(version ?? "")?.[1];
+  if (minor && Number(minor) >= 148 && Number(minor) <= 167 && queueVerified === true)
+    return "native-atomic";
+  return null;
+}
+
+export function hostQueueMode(runner: {
+  session: CodexAppServerSession;
+  queueVerified: boolean | null;
+}) {
+  return codexHostQueueMode(codexServerVersion(runner.session.userAgent), runner.queueVerified);
+}
+
+type Target = SerialQueueTarget & { agent: "codex"; enabled: boolean };
+type Options = NonNullable<ConstructorParameters<typeof SerialSessionQueue>[7]>;
+type QueueRequest = Record<string, unknown> & { sessionId: string };
+const writes = new Set([
+  "queue-add",
+  "queue-update",
+  "queue-delete",
+  "queue-reorder",
+  "queue-pause",
+  "queue-resume",
+]);
+
+export class CodexHostQueue {
+  readonly serial: SerialSessionQueue;
+  #waiting = new Map<string, { revision: number; waiting: boolean }>();
+
+  constructor(
+    dataDir: string,
+    bootId: string,
+    target: (id: string) => Target | undefined,
+    live: (id: string) => Promise<Record<string, unknown>>,
+    send: ConstructorParameters<typeof SerialSessionQueue>[4],
+    changed: (id: string) => void,
+    options: Options,
+  ) {
+    this.serial = new SerialSessionQueue(
+      dataDir,
+      bootId,
+      (id) => {
+        const current = target(id);
+        if (!current) return;
+        const scope = this.serial.scope(id, current);
+        if (current.enabled || (scope && this.serial.stateStore.peek(scope.key))) return current;
+      },
+      async (id) => {
+        const snapshot = await live(id);
+        if (this.#waiting.get(id)?.waiting) return { ...snapshot, sendEnabled: false };
+        return snapshot;
+      },
+      send,
+      changed,
+      undefined,
+      options,
+    );
+  }
+
+  async scheduleList<T extends { sessionId: string }>(ownerWait: () => T[]) {
+    const hosted = await this.serial.scheduleList();
+    const waiting = ownerWait();
+    const occupied = new Set(waiting.map(({ sessionId }) => sessionId));
+    return [
+      ...waiting,
+      ...hosted
+        .filter(({ sessionId }) => !occupied.has(sessionId))
+        .map((row) => ({ ...row, hostQueue: true as const })),
+    ];
+  }
+
+  async list(
+    id: string,
+    limit: number | undefined,
+    readNative: () => Promise<{ data: Record<string, unknown>[]; complete: boolean }>,
+    noNativeQueue: boolean,
+    quotaHeld: () => boolean,
+  ) {
+    const host = this.serial.list(id, limit);
+    const native = noNativeQueue
+      ? { data: [], complete: true }
+      : await readNative().catch(() => ({ data: [], complete: false }));
+    const attempts = new Set(host.data.map(({ requestId }) => requestId));
+    return {
+      ...host,
+      ...(quotaHeld() &&
+        !host.paused && { paused: true, requiresResume: false, reason: "usage-limit" }),
+      data: [
+        ...native.data.filter((item) => !attempts.has(String(item.clientUserMessageId))),
+        ...host.data,
+      ].slice(0, limit ?? 100),
+      complete: native.complete,
+      nextCursor: null,
+    };
+  }
+
+  canControl(request: QueueRequest) {
+    if (!writes.has(String(request.operation)) || !this.serial.scope(request.sessionId))
+      return false;
+    if (request.operation === "queue-update" || request.operation === "queue-delete")
+      return (
+        typeof request.queuedSubmissionId === "string" &&
+        this.serial.owns(request.sessionId, request.queuedSubmissionId)
+      );
+    if (request.operation === "queue-reorder" && Array.isArray(request.queuedSubmissionIds))
+      return request.queuedSubmissionIds.every(
+        (id) => typeof id === "string" && this.serial.owns(request.sessionId, id),
+      );
+    return true;
+  }
+
+  control(value: Record<string, unknown>, delegated: boolean, assertEnqueue: () => void) {
+    if (
+      typeof value.sessionId !== "string" ||
+      value.ownerWaitOnly ||
+      !this.canControl({ ...value, sessionId: value.sessionId })
+    )
+      return;
+    if (value.operation === "queue-add" || value.operation === "queue-update") {
+      const request = managedControlSchema.parse(value);
+      if (request.input?.some((part) => isObject(part) && part.type === "codexResourceRefs"))
+        throw new Error("invalid-queue-input");
+      if (request.input && request.text !== undefined) throw new Error("ambiguous-input");
+    }
+    const input =
+      value.resourceRefs === undefined
+        ? value
+        : {
+            ...value,
+            text: undefined,
+            input: [
+              ...(Array.isArray(value.input)
+                ? value.input
+                : value.text === undefined
+                  ? []
+                  : [{ type: "text", text: value.text }]),
+              { type: "codexResourceRefs", refs: value.resourceRefs },
+            ],
+          };
+    const { resourceRefs: _resourceRefs, turnId: _turnId, ...request } = input;
+    assertEnqueue();
+    return this.serial.control(request, delegated, assertEnqueue);
+  }
+
+  generation(id: string) {
+    let current = this.#waiting.get(id);
+    if (!current) this.#waiting.set(id, (current = { revision: 0, waiting: false }));
+    return current.revision;
+  }
+
+  waitForIdle(id: string, generation: number) {
+    const current = this.#waiting.get(id);
+    if (current?.revision === generation) current.waiting = true;
+  }
+
+  idle(id: string) {
+    const current = this.#waiting.get(id);
+    if (current) {
+      current.revision++;
+      current.waiting = false;
+    }
+  }
+
+  forget(id: string) {
+    this.#waiting.delete(id);
+  }
+  async dispatch({
+    session,
+    nativeId,
+    id,
+    record,
+    cwd,
+    requestId,
+    input,
+    hasNativeQueue,
+    guard,
+    beforeAdd,
+    flush,
+    currentRecord,
+    onTurn,
+    idle,
+  }: {
+    session: CodexAppServerSession;
+    nativeId: string;
+    id: string;
+    record: ManagedRecord;
+    cwd: string;
+    requestId: string;
+    input: unknown;
+    hasNativeQueue: boolean;
+    guard: () => void;
+    beforeAdd: () => void;
+    flush: () => Promise<void>;
+    currentRecord: () => ManagedRecord;
+    onTurn: (turn: { id: string; status: unknown }) => void;
+    idle: () => boolean;
+  }) {
+    if (!hasNativeQueue) {
+      const response = await session.request(
+        "turn/start",
+        {
+          threadId: nativeId,
+          clientUserMessageId: requestId,
+          input,
+          ...managedTurnSettings(record, cwd),
+        },
+        () => {
+          guard();
+          if (!idle()) throw new Error("session-busy");
+          beforeAdd();
+        },
+      );
+      if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
+        throw new Error("control-outcome-unconfirmed");
+      onTurn({ id: response.turn.id, status: response.turn.status });
+      return { accepted: true, controlOutcome: "accepted" };
+    }
+    await ensureCodexHostQueueSettings(session, nativeId, record, cwd, guard);
+    await flush();
+    const checkSettings = () => {
+      guard();
+      if (!codexHostQueueSettingsMatch(currentRecord(), cwd))
+        throw new Error("native-policy-unconfirmed");
+    };
+    const generation = this.generation(id);
+    const guardedSession = {
+      request: async (...args: Parameters<CodexAppServerSession["request"]>) => {
+        if (args[0] === "thread/queue/start") await flush();
+        return session.request(...args);
+      },
+    };
+    const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
+      beforeAdd: () => {
+        checkSettings();
+        beforeAdd();
+      },
+      beforeStart: checkSettings,
+    });
+    if (result.outcome === "accepted") {
+      onTurn({ id: result.turnId, status: result.turn.status });
+      return { accepted: true, controlOutcome: "accepted" };
+    }
+    if (result.outcome === "not-dispatched" && !result.reason) this.waitForIdle(id, generation);
+    return {
+      accepted: false,
+      controlOutcome: result.outcome,
+      reason:
+        result.outcome === "unknown"
+          ? "control-outcome-unconfirmed"
+          : (result.reason ?? "worker-busy"),
+    };
+  }
+}

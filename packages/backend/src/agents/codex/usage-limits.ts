@@ -268,6 +268,11 @@ export class CodexUsageLimits {
     return !!held && !held.continuing;
   }
 
+  blocksHostQueue(sessionId: string): boolean {
+    this.#restore();
+    return this.#limits.has(sessionId);
+  }
+
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
     const version = this.#credentials();
     this.#runnerCredentials.set(session, { version });

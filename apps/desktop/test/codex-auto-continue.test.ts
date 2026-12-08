@@ -3337,6 +3337,82 @@ describe("Codex indexed native execution policy", () => {
     expect(f.methods).not.toContain("turn/start");
   });
 
+  it("returns a busy item to the head and waits for a native idle event before a second add", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "Host task" })).toMatchObject({
+      accepted: true,
+    });
+    f.servers.at(-1)!.complete({ status: "completed" });
+    let busy = true;
+    f.intercept((method) => {
+      if (method === "thread/queue/start") {
+        if (busy)
+          return new CodexAppServerError({
+            code: -32600,
+            message: "thread already has an active or pending turn",
+          });
+        return { turn: { id: "host-turn", status: "inProgress" } };
+      }
+      if (method === "thread/queue/delete") return { deleted: true };
+    });
+    const dispatch = async () => {
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: expect.anything() });
+      const { itemId, deviceId, requestId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        itemId,
+        deviceId,
+        requestId,
+        expectedRevision: row!.revision,
+        runtimeBootId: row!.runtimeBootId,
+      };
+      const prepared = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(prepared).toMatchObject({ accepted: true, permitId: expect.any(String) });
+      return provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      });
+    };
+    expect(await dispatch()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(await provider.ownerWaitScheduleList()).toMatchObject([{ pending: true, next: null }]);
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+
+    busy = false;
+    const server = f.servers.at(-1)!;
+    server.emit("notification", {
+      method: "thread/status/changed",
+      params: { threadId: nativeId, status: { type: "idle" } },
+    });
+    expect(await dispatch()).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(
+      f.methods.filter((method) => /^thread\/queue\/(add|start|delete)$/.test(method)),
+    ).toEqual([
+      "thread/queue/add",
+      "thread/queue/start",
+      "thread/queue/delete",
+      "thread/queue/add",
+      "thread/queue/start",
+    ]);
+    const adds = f.requests.filter(({ method }) => method === "thread/queue/add");
+    expect(adds[0]!.params).toMatchObject({ input: [{ type: "text", text: "Host task" }] });
+    expect(adds[1]!.params).toMatchObject({ input: [{ type: "text", text: "Host task" }] });
+    expect(adds[0]!.params).not.toHaveProperty(
+      "clientUserMessageId",
+      (adds[1]!.params as Record<string, unknown>).clientUserMessageId,
+    );
+  });
+
   it("requires an explicit next-turn policy when history cannot confirm it", async () => {
     const f = fixture(true);
     writeFileSync(
@@ -8783,6 +8859,66 @@ describe("a managed Codex turn that meets the usage limit", () => {
         experimentalEnabled: true,
       })) as { features: Record<string, { available: boolean; reason?: string }> }
     ).features;
+
+  it("keeps three queued inputs in the host while waiting for the quota read", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const reading = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<ReturnType<typeof windows>>();
+    f.intercept((method) => {
+      if (method !== "account/rateLimits/read") return;
+      reading.resolve();
+      return reply.promise;
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    for (const text of ["P", "Q", "R"]) {
+      expect(await f.sendWithState(await f.live(), { operation: "queue-add", text })).toMatchObject(
+        {
+          accepted: true,
+        },
+      );
+    }
+    meetLimit(f);
+    try {
+      await reading.promise;
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimitPending: true,
+      });
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toEqual([]);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      expect(await provider.ownerWaitScheduleList()).toMatchObject([
+        { hostQueue: true, pending: true, next: null },
+      ]);
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id }),
+      ).toMatchObject({
+        data: [{ text: "P" }, { text: "Q" }, { text: "R" }],
+      });
+    } finally {
+      reply.resolve(windows(Math.floor(Date.now() / 1000) + 86_400));
+    }
+  });
+
+  it.each([
+    ["0.147.0", false, "host"],
+    ["0.148.0", true, "host"],
+    ["0.167.0", true, "host"],
+    ["0.167.0-alpha.1", true, "native"],
+    ["0.167.1", true, "native"],
+    ["0.168.0", true, "native"],
+  ])("takes queue ownership on verified Codex %s only", async (version, native, owner) => {
+    const f = fixture();
+    f.setServerUserAgent(`agentkib/${version}`);
+    if (!native) f.withoutQueue();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "host ownership" })).toMatchObject({
+      accepted: true,
+    });
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(
+      owner === "host" ? 0 : 1,
+    );
+  });
 
   it("keeps the Worker on quota hold while the native account limit is being read", async () => {
     const f = fixture();

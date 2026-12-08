@@ -3287,20 +3287,13 @@ export class ClaudeManagedRunnerProcess {
   }
   #conversationItems(frame: JsonObject): Array<{ index: number; item: Record<string, unknown> }> {
     const items: Array<{ index: number; item: Record<string, unknown> }> = [];
-    const origin = frameOrigin(frame);
-    // State ignores these frames; projecting their tools would still mutate the conversation.
-    if (origin.kind === "unattributed") return items;
+    // The activity projection already processes child frames before this parent-only view.
+    if (frameOrigin(frame).kind !== "main") return items;
     const blocks = Array.isArray(frame.message?.content) ? frame.message.content : [];
     if (frame.type === "user") {
-      // A sub-agent's first user frame is the prompt that drives it; it is not the user's message.
-      const mainThread = origin.kind === "main";
       const id =
-        (mainThread &&
-          typeof frame.uuid === "string" &&
-          uuidPattern.test(frame.uuid) &&
-          frame.uuid) ||
-        (mainThread &&
-          typeof frame.message?.id === "string" &&
+        (typeof frame.uuid === "string" && uuidPattern.test(frame.uuid) && frame.uuid) ||
+        (typeof frame.message?.id === "string" &&
           uuidPattern.test(frame.message.id) &&
           frame.message.id) ||
         "";
@@ -3364,10 +3357,9 @@ export class ClaudeManagedRunnerProcess {
           item.tool_status = block.is_error === true ? "failed" : "completed";
           const toolInput = this.#toolInputs.get(toolId);
           const plan = toolInput?.plan;
-          // A failed, sub-agent or late result cannot replace this turn's progress.
+          // A failed or late result cannot replace this turn's progress.
           if (
             plan &&
-            mainThread &&
             this.state.status !== "idle" &&
             plan.turnId === this.state.turnId &&
             block.is_error !== true &&
@@ -3429,7 +3421,6 @@ export class ClaudeManagedRunnerProcess {
             this.#toolInputs.delete(oldest);
           }
         const plan =
-          origin.kind === "main" &&
           block.name === "TodoWrite" &&
           this.state.status !== "idle" &&
           Array.isArray(block.input?.todos)

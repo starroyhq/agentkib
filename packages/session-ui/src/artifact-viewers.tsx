@@ -37,11 +37,13 @@ function TextPreview({ entry, text, lines }: ArtifactViewerProps) {
   const range = useMemo(() => {
     if (text === undefined || !lines) return;
     const rows = text.split("\n");
-    if (lines.start > rows.length) return;
+    const lineCount = !text || text.endsWith("\n") ? rows.length - 1 : rows.length;
+    if (lines.start > lineCount) return;
+    const end = Math.min(lines.end, lineCount);
     return {
       before: lines.start > 1 ? rows.slice(0, lines.start - 1).join("\n") + "\n" : "",
-      selected: rows.slice(lines.start - 1, lines.end).join("\n"),
-      after: rows.length > lines.end ? "\n" + rows.slice(lines.end).join("\n") : "",
+      selected: rows.slice(lines.start - 1, end).join("\n"),
+      after: rows.length > end ? "\n" + rows.slice(end).join("\n") : "",
     };
   }, [text, lines]);
   useLayoutEffect(() => {

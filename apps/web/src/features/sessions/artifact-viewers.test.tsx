@@ -113,6 +113,42 @@ describe("ArtifactPreview registry", () => {
     expect(view.container.querySelector("pre")).toHaveTextContent("<img src=x onerror=evil()>");
     expect(view.container.querySelector("img")).toBeNull();
   });
+  it.each([
+    ["with a trailing newline", "a\nb\n", 3],
+    ["without a trailing newline", "a\nb", 3],
+    ["for an empty file", "", 1],
+  ] as const)("uses ordinary text preview for an out-of-range start %s", (_name, text, start) => {
+    const view = render(
+      <ArtifactPreview entry={entry("text")} text={text} lines={{ start, end: start }} />,
+    );
+    expect(view.container.querySelector("pre")?.textContent).toBe(text);
+    expect(view.container.querySelector("mark")).toBeNull();
+  });
+
+  it.each([
+    ["with a trailing newline", "# Title\n", 2],
+    ["without a trailing newline", "# Title\nBody", 3],
+  ] as const)("keeps rendered Markdown for an out-of-range start %s", (_name, text, start) => {
+    const view = render(
+      <ArtifactPreview
+        entry={entry("text", "readme.md")}
+        text={text}
+        lines={{ start, end: start }}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Title" })).toBeVisible();
+    expect(view.container.querySelector("mark")).toBeNull();
+  });
+
+  it("clamps the range to real lines and preserves the trailing newline", () => {
+    const text = "a\nb\n";
+    const view = render(
+      <ArtifactPreview entry={entry("text")} text={text} lines={{ start: 2, end: 3 }} />,
+    );
+    expect(view.container.querySelector("mark")?.textContent).toBe("b");
+    expect(view.container.querySelector("pre")?.textContent).toBe(text);
+  });
+
   it.each(["pdf", "download"] as const)("keeps %s as a link fallback", (kind) => {
     const view = render(
       <ArtifactPreview entry={entry(kind)} ticket={ticket(kind)} openLabel="Open / download" />,

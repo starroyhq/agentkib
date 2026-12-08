@@ -8,8 +8,9 @@ import {
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
 import { sessionCollection } from "@agentkib/runtime-protocol";
-import { groupWorkersUnderLeads } from "@agentkib/session-catalog";
+import { groupWorkersUnderLeads, partitionProjectSessions } from "@agentkib/session-catalog";
 import {
+  ProjectSessionOverflow,
   sessionGroupActivity,
   sessionContinuationListState,
   SessionContinuationDot,
@@ -17,6 +18,7 @@ import {
   requestReadReview,
   toggleLeadWorkersLabel,
   useDelayedBusy,
+  useDirectoryFocusedSession,
 } from "@agentkib/session-ui";
 import { cn } from "cn";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef } from "react";
@@ -78,17 +80,20 @@ export function SessionDirectory({
       unreadOnly: state.unreadOnly,
       collapsed: state.collapsed,
       collapsedLeads: state.collapsedLeads,
+      expandedProjects: state.expandedProjects,
       host: state.host,
       sessionOrder: state.sessionOrder,
       scrolled: state.scrollTop > 0,
       toggleWorkspace: state.toggleWorkspace,
       toggleLead: state.toggleLead,
+      toggleProjectSessions: state.toggleProjectSessions,
       resetFilters: state.resetFilters,
       setScrollTop: state.setScrollTop,
     })),
   );
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selectedId = creating ? undefined : hub.selected?.id;
+  const { focused, ...focusEvents } = useDirectoryFocusedSession();
   const scrollRef = useRef<HTMLDivElement>(null);
   const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([view.agent, view.filter, view.host, view.unreadOnly]);
@@ -125,6 +130,34 @@ export function SessionDirectory({
     dropBefore,
     moveByKeyboard,
   } = useSessionDirectoryOrder({ ...hub, filtered: directorySessions });
+  const limitProjects = directoryReady && !view.unreadOnly;
+  const projects = orderedGroups.map((group) => {
+    const sessions = sessionOrder(group.sessions, view.sessionOrder[group.id] ?? []);
+    const observed = selectedLive
+      ? sessions.findIndex((session) => !session.remote && session.id === selectedLive.sessionId)
+      : -1;
+    if (selectedLive && observed >= 0)
+      sessions[observed] = sessionWithObservedActivity(sessions[observed], selectedLive);
+    const entries = groupWorkersUnderLeads(sessions);
+    const folded = partitionProjectSessions(entries, [selectedId, revealed], focused);
+    const showAll = !!view.expandedProjects[group.id];
+    const visible = limitProjects && !showAll ? folded.visible : entries;
+    const orderable = (
+      limitProjects && !showAll && folded.hasOverflow ? folded.regular : entries
+    ).map(({ session }) => session.id);
+    return {
+      group: {
+        ...group,
+        sessions: visible.flatMap(({ session, workers }) => [session, ...workers]),
+      },
+      sessions,
+      orderable,
+      hidden: showAll ? [] : folded.hidden,
+      toggle: limitProjects && folded.hasOverflow,
+    };
+  });
+  const visibleProjects = new Map(projects.map((project) => [project.group.id, project]));
+  const overflowKey = (id: string) => `project-more:${id}`;
   const agentMotion = useSessionDirectoryAgentMotion({
     viewport: scrollRef,
     ready: hub.enabled && directoryReady,
@@ -132,7 +165,8 @@ export function SessionDirectory({
     scope: JSON.stringify([view.filter, view.host, view.unreadOnly]),
     sessions: hub.sessions,
     workspaces: hub.workspaces,
-    groups: orderedGroups,
+    groups: projects.map(({ group }) => group),
+    extraSlots: projects.filter(({ toggle }) => toggle).map(({ group }) => overflowKey(group.id)),
     allGroups,
     orderGroups,
   });
@@ -154,6 +188,7 @@ export function SessionDirectory({
     view.sessionOrder,
     view.collapsed,
     view.collapsedLeads,
+    view.expandedProjects,
     positionScope,
     revealed,
     setScrollTop,
@@ -166,7 +201,7 @@ export function SessionDirectory({
     });
   }, [agentMotion.active, directoryReady, positionScope, revealed]);
   // A revealed session can sit in its repository's group rather than its own workspace's.
-  const windowed = directorySessions.length > 96;
+  const windowed = projects.reduce((count, { group }) => count + group.sessions.length, 0) > 96;
   const revealedGroup = revealed
     ? groups.find((group) => group.sessions.some((session) => session.id === revealed))?.id
     : undefined;
@@ -194,6 +229,7 @@ export function SessionDirectory({
         style={{ overflowAnchor: "none" }}
         data-directory-agent-motion={agentMotion.active || undefined}
         ref={scrollRef}
+        {...focusEvents}
         onScroll={(event) => {
           if (directoryReady && event.target === event.currentTarget) {
             if (!agentMotion.active)
@@ -214,6 +250,15 @@ export function SessionDirectory({
           )) && <SessionDirectoryNotices />}
         {agentMotion.displayed.map((group, index) => {
           const { workspace, sessions: workspaceSessions, label } = group;
+          const project = visibleProjects.get(group.id);
+          const overflowSlot = overflowKey(group.id);
+          const overflowStart = agentMotion.startSize(overflowSlot);
+          const overflowActivity = project?.hidden.length
+            ? sessionGroupActivity(
+                project.hidden.flatMap(({ session, workers }) => [session, ...workers]),
+                locale,
+              )
+            : undefined;
           const workspaceKey = `workspace:${group.id}`;
           const hostKey = `host:${workspace.remote?.host_id ?? ""}`;
           const groupVisible = agentMotion.isVisible(workspaceKey);
@@ -229,6 +274,8 @@ export function SessionDirectory({
               sessions[index] = sessionWithObservedActivity(sessions[index], selectedLive);
           }
           const workerGroups = groupWorkersUnderLeads(sessions);
+          const workerRetained = ({ id }: (typeof sessions)[number]) =>
+            id === hub.selected?.id || id === revealed || id === focused;
           const revealRow = revealed;
           const revealLead =
             revealRow &&
@@ -237,7 +284,7 @@ export function SessionDirectory({
                 session.id === revealRow || workers.some(({ id }) => id === revealRow),
             )?.session.id;
           const worktreeNames = group.worktrees.join("\n");
-          const activity = sessionGroupActivity(sessions, locale);
+          const activity = sessionGroupActivity(project?.sessions ?? sessions, locale);
           const groupDescription = [
             group.path ? `${group.name}\n${group.path}` : group.name,
             group.worktree ? tr("sessions.worktree.group") : "",
@@ -382,6 +429,13 @@ export function SessionDirectory({
                       ) => {
                         const sessionKey = `session:${rowSession.id}`;
                         const sessionVisible = agentMotion.isVisible(sessionKey);
+                        const orderable = project?.orderable ?? [];
+                        const canReorder = !nested && orderable.includes(rowSession.id);
+                        const orderTarget = {
+                          kind: "session" as const,
+                          workspaceId: group.id,
+                          sessionId: rowSession.id,
+                        };
                         const owner =
                           hub.workspaces.find((item) => item.id === rowSession.workspace_id) ??
                           workspace;
@@ -436,12 +490,12 @@ export function SessionDirectory({
                                   variant="bare"
                                   size="content"
                                   data-session-entry
-                                  draggable={!nested}
+                                  draggable={canReorder}
                                   className={cn(
                                     "session-directory-item flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-xl border border-transparent py-1 pr-2 text-left transition-colors [&>div]:shrink-0 [&_strong]:truncate aria-[current=page]:font-medium",
-                                    nested
-                                      ? "pl-2.5"
-                                      : "session-directory-draggable pl-5 cursor-grab active:cursor-grabbing",
+                                    nested ? "pl-2.5" : "pl-5",
+                                    canReorder &&
+                                      "session-directory-draggable cursor-grab active:cursor-grabbing",
                                     !nested &&
                                       draggingId === `session:${rowSession.id}` &&
                                       "session-directory-dragging opacity-[0.45]",
@@ -452,57 +506,33 @@ export function SessionDirectory({
                                         : "session-directory-drop-before bg-sidebar-accent shadow-[inset_0_2px_0_var(--ring)]"),
                                   )}
                                   onDragStart={
-                                    nested
-                                      ? undefined
-                                      : (event) =>
-                                          startDrag(
-                                            event,
-                                            {
-                                              kind: "session",
-                                              workspaceId: group.id,
-                                              sessionId: rowSession.id,
-                                            },
-                                            `session:${rowSession.id}`,
-                                          )
+                                    canReorder
+                                      ? (event) => startDrag(event, orderTarget, sessionKey)
+                                      : undefined
                                   }
-                                  onDragEnd={nested ? undefined : finishDrag}
+                                  onDragEnd={canReorder ? finishDrag : undefined}
                                   onDragOver={
-                                    nested
-                                      ? undefined
-                                      : (event) =>
-                                          allowDrop(event, {
-                                            kind: "session",
-                                            workspaceId: group.id,
-                                            sessionId: rowSession.id,
-                                          })
+                                    canReorder
+                                      ? (event) => allowDrop(event, orderTarget, orderable)
+                                      : undefined
                                   }
                                   onDrop={
-                                    nested
-                                      ? undefined
-                                      : (event) =>
-                                          dropBefore(event, {
-                                            kind: "session",
-                                            workspaceId: group.id,
-                                            sessionId: rowSession.id,
-                                          })
+                                    canReorder
+                                      ? (event) => dropBefore(event, orderTarget, orderable)
+                                      : undefined
                                   }
                                   onKeyDown={
-                                    nested
-                                      ? undefined
-                                      : (event) =>
-                                          moveByKeyboard(event, {
-                                            kind: "session",
-                                            workspaceId: group.id,
-                                            sessionId: rowSession.id,
-                                          })
+                                    canReorder
+                                      ? (event) => moveByKeyboard(event, orderTarget, orderable)
+                                      : undefined
                                   }
                                   aria-describedby={
-                                    nested ? undefined : "session-directory-reorder-hint"
+                                    canReorder ? "session-directory-reorder-hint" : undefined
                                   }
                                   aria-keyshortcuts={
-                                    nested
-                                      ? "Shift+F10 ContextMenu"
-                                      : "Alt+ArrowUp Alt+ArrowDown Shift+F10 ContextMenu"
+                                    canReorder
+                                      ? "Alt+ArrowUp Alt+ArrowDown Shift+F10 ContextMenu"
+                                      : "Shift+F10 ContextMenu"
                                   }
                                   aria-current={selectedId === rowSession.id ? "page" : undefined}
                                   onClick={() => {
@@ -635,11 +665,10 @@ export function SessionDirectory({
                         );
                       };
 
-                      const workerSelected = workers.some(
-                        (worker) => worker.id === hub.selected?.id,
-                      );
                       const workersExpanded =
-                        view.unreadOnly || workerSelected || !view.collapsedLeads[session.id];
+                        view.unreadOnly ||
+                        workers.some(workerRetained) ||
+                        !view.collapsedLeads[session.id];
                       const workerActivity = workers.length
                         ? sessionGroupActivity(workers, locale)
                         : undefined;
@@ -674,6 +703,20 @@ export function SessionDirectory({
                       );
                     }}
                   />
+                  {(project?.toggle || !!overflowStart) && (
+                    <DirectoryAgentFilterSlot
+                      from={overflowStart}
+                      visible={!!project?.toggle && agentMotion.isVisible(overflowSlot)}
+                    >
+                      <ProjectSessionOverflow
+                        expanded={!!view.expandedProjects[group.id]}
+                        onToggle={() => view.toggleProjectSessions(group.id)}
+                        locale={locale}
+                        activity={overflowActivity}
+                        className="min-h-8 pl-5"
+                      />
+                    </DirectoryAgentFilterSlot>
+                  )}
                 </CollapsibleContent>
                 <DirectoryAgentFilterSlot from={groupStart} visible={groupVisible}>
                   <div className="h-1" aria-hidden="true" />

@@ -554,6 +554,8 @@
   "shortcuts.back": "Back",
   "shortcuts.forward": "Forward",
   "shortcuts.openHelp": "Keyboard shortcuts",
+  "shortcuts.alternateWebLinkOpen": "Open link the other way",
+  "shortcuts.clickLink": "Click link",
   "workspace.copyPath": "Copy workspace path",
   "assets.instructions": "Instructions",
   "assets.skills": "Skills",

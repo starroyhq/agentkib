@@ -1185,10 +1185,12 @@ describe("a Codex Project Agent's thread", () => {
     },
   );
 
-  it.each(["idle retirement", "backend shutdown"] as const)(
+  it.each(["idle retirement", "backend shutdown", "account replacement"] as const)(
     "starts the first assigned Worker task after %s closes its unwritten native thread",
     async (retirement) => {
       const f = fixture(true);
+      const auth = path.join(f.home, "auth.json");
+      if (retirement === "account replacement") writeFileSync(auth, "original login");
       const emptyThreadId = "11111111-bbbb-4ccc-8ddd-eeeeeeeeeeee";
       const replacementId = "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee";
       f.setStartThreadId(emptyThreadId);
@@ -1207,6 +1209,13 @@ describe("a Codex Project Agent's thread", () => {
       if (retirement === "idle retirement") {
         f.leave();
         await vi.waitFor(() => expect(initialServer.closed).toBe(true), { timeout: 3_000 });
+      } else if (retirement === "account replacement") {
+        writeFileSync(auth, "replacement login");
+        await web.request({ operation: "live", sessionId: worker, experimentalEnabled: true });
+        expect(initialServer.closed).toBe(true);
+        expect(readManagedRecord(f.root, worker)?.snapshot).toMatchObject({
+          unwrittenNativeThread: true,
+        });
       } else {
         await f.web.closeAsync();
         expect(initialServer.closed).toBe(true);
@@ -3586,6 +3595,208 @@ describe("Codex Plan mode", () => {
     f.web.managedSettingsState({ operation: "settings-state", sessionId: f.summary.id }) as Promise<
       Record<string, any>
     >;
+
+  it("reopens an idle managed thread on the replacement login before validating the next model", async () => {
+    const f = fixture();
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic first login");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const original = f.servers.at(-1)!;
+    original.complete();
+    const old = await f.live();
+    expect(old.status).toBe("idle");
+    f.intercept((method, _params, server) =>
+      method === "model/list" && server !== original
+        ? { data: [{ model: "second-account-model", isDefault: true }] }
+        : undefined,
+    );
+    writeFileSync(auth, "synthetic replacement login");
+
+    expect(await settingsState(f)).toMatchObject({
+      models: [{ id: "second-account-model" }],
+    });
+    expect(original.closed).toBe(true);
+    expect(Number((await f.live()).revision)).toBeGreaterThan(Number(old.revision));
+    expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
+      released: false,
+      native_id: nativeId,
+    });
+    expect(
+      await control(f, "settings", { model: "second-account-model", effort: null }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    expect(f.requests.findLast(({ method }) => method === "turn/start")?.params).toMatchObject({
+      threadId: nativeId,
+      model: "second-account-model",
+    });
+  });
+
+  it.each(["running", "native queue"] as const)(
+    "keeps existing Codex work alive during a login replacement (%s)",
+    async (work) => {
+      const f = fixture();
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "synthetic first login");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const original = f.servers.at(-1)!;
+      let queued = work === "native queue";
+      f.intercept((method, _params, server) => {
+        if (server === original && method === "thread/queue/list" && queued)
+          return { data: [{ id: "old-accepted-item" }], nextCursor: null };
+        return undefined;
+      });
+      if (queued) {
+        original.complete();
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
+      writeFileSync(auth, "synthetic replacement login");
+
+      expect(await settingsState(f)).toMatchObject({
+        available: false,
+        reason: "session-retiring",
+      });
+      expect(original.connected).toBe(true);
+      await expect(control(f, "settings", { model: "model-a" })).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-retiring",
+      });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+
+      if (work === "running") {
+        original.complete();
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
+      queued = false;
+      expect(await settingsState(f)).toMatchObject({ available: true });
+      expect(original.closed).toBe(true);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it.each(["agentkib/0.167.0", null])(
+    "checks the old queue again before retiring a runner with an unreadable startup queue (%s)",
+    async (release) => {
+      const f = fixture();
+      f.setServerUserAgent(release);
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "synthetic first login");
+      let queueReads = 0;
+      let queued = true;
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        ++queueReads;
+        if (queueReads === 1) return new Error("temporary queue list failure");
+        return { data: queued ? [{ id: "original-user-item" }] : [], nextCursor: null };
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const original = f.servers.at(-1)!;
+      original.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+
+      writeFileSync(auth, "synthetic replacement login");
+      expect(await settingsState(f)).toMatchObject({
+        available: false,
+        reason: "session-retiring",
+      });
+      expect(original.connected).toBe(true);
+      expect(queueReads).toBeGreaterThan(1);
+
+      queued = false;
+      expect(await settingsState(f)).toMatchObject({ available: true });
+      expect(original.closed).toBe(true);
+    },
+  );
+
+  it("retires a verified 0.147.0 runner without a native queue", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.147.0");
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic first login");
+    let queueReads = 0;
+    f.intercept((method) => {
+      if (method !== "thread/queue/list") return;
+      ++queueReads;
+      return new Error("unsupported queue method");
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const original = f.servers.at(-1)!;
+    original.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+
+    writeFileSync(auth, "synthetic replacement login");
+    expect(await settingsState(f)).toMatchObject({ available: true });
+    expect(original.closed).toBe(true);
+    expect(queueReads).toBe(1);
+  });
+
+  it.each(["before enqueue", "before native write"] as const)(
+    "rejects the first native queue add when credentials change %s",
+    async (when) => {
+      const f = fixture();
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "synthetic first login");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const original = f.servers.at(-1)!;
+      const state = await f.live();
+      const replaceLogin = () => writeFileSync(auth, "synthetic replacement login");
+      if (when === "before enqueue") replaceLogin();
+      else
+        f.beforeNativeDispatch(async (method) => {
+          if (method === "thread/queue/add") replaceLogin();
+        });
+      const requestId = randomUUID();
+      expect(await f.sendWithState(state, { operation: "queue-add", requestId })).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: "account_unavailable",
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+      });
+      expect(f.methods).not.toContain("thread/queue/add");
+      expect(original.connected).toBe(true);
+    },
+  );
+
+  it("refuses a settings write if the login changes while the resident model list is in flight", async () => {
+    const f = fixture();
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic first login");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const entered = Promise.withResolvers<void>();
+    const models = Promise.withResolvers<unknown>();
+    f.intercept((method) => {
+      if (method !== "model/list") return;
+      entered.resolve();
+      return models.promise;
+    });
+    const pending = control(f, "settings", { model: "model-b" });
+    await entered.promise;
+    writeFileSync(auth, "synthetic replacement login");
+    models.resolve({ data: [{ model: "model-b", isDefault: true }] });
+    expect(await pending).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      error: "session-retiring",
+    });
+    expect(readManagedRecord(f.root, f.summary.id)?.model).toBe("model-a");
+  });
+
+  it("does not reuse a cached cold catalog after the login file changes", async () => {
+    const f = fixture();
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic first login");
+    expect(await settingsState(f)).toMatchObject({ models: [{ id: "model-a" }] });
+    f.setModels([{ model: "second-account-model", isDefault: true }]);
+    writeFileSync(auth, "synthetic replacement login");
+    expect(await settingsState(f)).toMatchObject({ models: [{ id: "second-account-model" }] });
+    expect(f.methods).not.toContain("thread/resume");
+    expect(f.methods).not.toContain("turn/start");
+  });
 
   it.each<[string, Record<string, unknown>]>([
     [
@@ -8897,7 +9108,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect(await enqueue()).toMatchObject({ accepted: true });
       replacement = true;
       writeFileSync(auth, "synthetic replacement login");
-      const refused = scenario === "replacement account";
+      const refused = scenario !== "same account";
       expect(await enqueue()).toMatchObject(
         refused
           ? { accepted: false, controlOutcome: "not-dispatched", error: "account_unavailable" }

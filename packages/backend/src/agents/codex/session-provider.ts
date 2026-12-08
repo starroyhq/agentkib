@@ -3887,13 +3887,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     ticket?: WorkspaceResumeTicket,
     report?: { beforeDispatch(): void },
   ) {
-    const unlock = acquireManagedSessionLease(this.host.dataDir, source.id);
-    let ownsLease = true;
-    const release = () => {
-      if (!ownsLease) return;
-      ownsLease = false;
-      unlock();
-    };
+    const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
+    const release = lease.release;
     let prior: Record<string, unknown> | null | undefined;
     const restore = (_error: unknown, ownsLease: boolean) => {
       if (prior !== undefined && ownsLease) {
@@ -3976,12 +3971,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     } catch (error) {
       if (!this.#managedRunners.has(source.id)) {
         try {
-          restore(error, ownsLease);
+          restore(error, lease.held);
         } finally {
           release();
         }
       }
       throw error;
+    } finally {
+      lease.finishHandoff();
     }
   }
 

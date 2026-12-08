@@ -35,49 +35,111 @@ type NativeQueueOptions<Runner extends NativeQueueRunner> = {
   coldReads: CodexColdQueueReads;
 };
 
-type ColdQueueConnection = {
-  session: CodexAppServerSession;
-  close(): Promise<void>;
-};
+type NativeQueuePage = Awaited<ReturnType<typeof readManagedQueue>>;
+type CloseColdReader = () => Promise<void>;
 
 type ColdQueueReader = {
-  ready: Promise<ColdQueueConnection>;
+  key: string;
+  ready: Promise<CodexAppServerSession>;
   readers: number;
+  close?: CloseColdReader;
   closing?: Promise<void>;
+  writer?: Promise<void>;
 };
 
 export class CodexColdQueueReads {
   #readers = new Map<string, ColdQueueReader>();
+  #writers = new Map<string, Promise<void>>();
+
+  async acquireWriterLease(dataDir: string, sessionId: string) {
+    if (this.#writers.has(sessionId)) throw new Error("session-managed-by-another-runtime");
+    let resumeReads!: () => void;
+    const writer = new Promise<void>((resolve) => {
+      resumeReads = resolve;
+    });
+    this.#writers.set(sessionId, writer);
+    const finishHandoff = () => {
+      this.#writers.delete(sessionId);
+      resumeReads();
+    };
+    try {
+      const reader = this.#readers.get(sessionId);
+      if (reader) {
+        // Close the temporary read-only process, including any in-flight RPC.
+        // Its normal close bound applies even if a read requests more pages.
+        reader.writer = writer;
+        await this.#close(sessionId, reader);
+      }
+      const unlock = acquireManagedSessionLease(dataDir, sessionId);
+      let held = true;
+      return {
+        get held() {
+          return held;
+        },
+        release() {
+          if (!held) return;
+          held = false;
+          unlock();
+        },
+        finishHandoff,
+      };
+    } catch (error) {
+      finishHandoff();
+      throw error;
+    }
+  }
+
+  #close(sessionId: string, reader: ColdQueueReader): Promise<void> {
+    return (reader.closing ??= Promise.resolve()
+      .then(async () => {
+        if (!reader.close) await reader.ready.catch(() => undefined);
+        await reader.close?.();
+      })
+      .finally(() => this.#readers.delete(sessionId)));
+  }
 
   async read(
+    sessionId: string,
     key: string,
-    open: () => Promise<ColdQueueConnection>,
+    open: (setClose: (close: CloseColdReader) => void) => Promise<CodexAppServerSession>,
     nativeId: string,
     limit: number,
-  ) {
-    let reader = this.#readers.get(key);
-    while (reader?.closing) {
+    refresh: () => Promise<NativeQueuePage>,
+  ): Promise<NativeQueuePage> {
+    let reader = this.#readers.get(sessionId);
+    while (reader?.closing && !this.#writers.has(sessionId)) {
       await reader.closing;
-      reader = this.#readers.get(key);
+      reader = this.#readers.get(sessionId);
     }
-    const current = reader ?? { ready: open(), readers: 0 };
-    if (!reader) this.#readers.set(key, current);
+    const writer = this.#writers.get(sessionId);
+    if (writer) {
+      await writer;
+      return refresh();
+    }
+    if (reader && reader.key !== key) throw new Error("session-managed-by-another-runtime");
+    const current: ColdQueueReader = reader ?? {
+      key,
+      readers: 0,
+      ready: Promise.resolve().then(() => {
+        if (current.writer) throw new Error("session-runner-unavailable");
+        return open((close) => {
+          current.close = close;
+        });
+      }),
+    };
+    if (!reader) this.#readers.set(sessionId, current);
     current.readers++;
     try {
-      const { session } = await current.ready;
+      const session = await current.ready;
       // Reuse the connection, but take an independent snapshot for each caller.
       return await readManagedQueue(session, nativeId, limit);
+    } catch (error) {
+      if (!current.writer) throw error;
     } finally {
-      if (--current.readers === 0) {
-        current.closing = current.ready
-          .then(
-            (connection) => connection.close(),
-            () => undefined,
-          )
-          .finally(() => this.#readers.delete(key));
-        await current.closing;
-      }
+      if (--current.readers === 0) await this.#close(sessionId, current);
     }
+    await current.writer;
+    return refresh();
   }
 }
 
@@ -86,7 +148,7 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   request: { sessionId: string; limit?: number; ownerWaitOnly?: true },
   host: NativeQueueHost,
   options: NativeQueueOptions<Runner>,
-) {
+): Promise<NativeQueuePage> {
   const waiting = options.ownerWait.read(request.sessionId);
   if (waiting && !waiting.worker) {
     const source = await options.inactiveRecord(request.sessionId);
@@ -164,17 +226,20 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
     pathIdentity(home),
   ]);
   return options.coldReads.read(
+    request.sessionId,
     key,
-    async () => {
+    async (setClose) => {
       let release: (() => void) | undefined;
       let session: CodexAppServerSession | undefined;
-      const close = async () => {
-        try {
-          await session?.close();
-        } finally {
-          if (!session || session.closed) release?.();
-        }
-      };
+      let closing: Promise<void> | undefined;
+      const close = () =>
+        (closing ??= (async () => {
+          try {
+            await session?.close();
+          } finally {
+            if (!session || session.closed) release?.();
+          }
+        })());
       try {
         release = acquireManagedSessionLease(host.dataDir, request.sessionId);
         const latest = readManagedRecords(host.dataDir, host.store).find(
@@ -204,9 +269,11 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
           (started) => {
             session = started;
             options.trackSession(started, release);
+            setClose(close);
           },
         );
         host.assertOpen();
+        if (!session.connected) throw new Error("session-runner-unavailable");
         const response = await session.request("thread/read", {
           threadId: nativeId,
           includeTurns: false,
@@ -216,7 +283,7 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
           throw new Error("thread-identity-mismatch");
         if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
           throw new Error("codex-context-outside-workspace");
-        return { session, close };
+        return session;
       } catch (error) {
         await close();
         throw error;
@@ -224,6 +291,7 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
     },
     nativeId,
     request.limit ?? 100,
+    () => listManagedCodexNativeQueue(request, host, options),
   );
 }
 

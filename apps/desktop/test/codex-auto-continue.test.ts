@@ -6667,6 +6667,212 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it.each([0, 1])(
+    "keeps the shared cold queue lease when reader %s finishes first",
+    async (firstToFinish) => {
+      const f = fixture();
+      await f.send();
+      const managed = f.servers.at(-1)!;
+      managed.complete();
+      await managed.close();
+      saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
+      const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const pages = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+      let reads = 0;
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        const index = reads++;
+        entered[index]!.resolve();
+        return pages[index]!.promise;
+      });
+      const request = { operation: "queue-list", sessionId: f.summary.id };
+      const first = f.web.managedQueueList(request);
+      await entered[0]!.promise;
+      const second = f.web.managedQueueList(request);
+      const both = Promise.allSettled([first, second]);
+      const reader = f.servers.at(-1)!;
+      try {
+        await entered[1]!.promise;
+        pages[firstToFinish]!.resolve({ data: [{ id: "first" }], nextCursor: null });
+        await expect([first, second][firstToFinish]).resolves.toMatchObject({
+          data: [{ id: "first" }],
+        });
+        expect(reader.connected).toBe(true);
+        expect(() => acquireManagedSessionLease(f.root, f.summary.id)()).toThrow(
+          "session-managed-by-another-runtime",
+        );
+      } finally {
+        for (const page of pages) page.resolve({ data: [], nextCursor: null });
+        await both;
+      }
+      await expect([first, second][1 - firstToFinish]).resolves.toMatchObject({ data: [] });
+      expect(reader.closed).toBe(true);
+      acquireManagedSessionLease(f.root, f.summary.id)();
+    },
+  );
+
+  it.each([null, "agentkib/0.167.0"])(
+    "sends once after an observed cold queue while another read is pending (%s)",
+    async (userAgent) => {
+      const f = fixture();
+      f.setServerUserAgent(userAgent);
+      await f.send();
+      const managed = f.servers.at(-1)!;
+      managed.complete();
+      await managed.close();
+      saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
+      const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const pages = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+      const closeStarted = Promise.withResolvers<void>();
+      const allowClose = Promise.withResolvers<void>();
+      let reads = 0;
+      let coldReader: (typeof f.servers)[number] | undefined;
+      f.intercept((method, _params, server) => {
+        if (method !== "thread/queue/list") return;
+        coldReader ??= server;
+        if (server !== coldReader) return { data: [{ id: "after-write" }], nextCursor: null };
+        if (reads === 0) {
+          const close = server.close.bind(server);
+          server.close = async () => {
+            closeStarted.resolve();
+            await allowClose.promise;
+            await close();
+            pages[1]!.reject(new Error("Codex app-server session closed"));
+          };
+        }
+        const index = reads++;
+        entered[index]!.resolve();
+        return pages[index]!.promise;
+      });
+      const request = { operation: "queue-list", sessionId: f.summary.id };
+      const first = f.web.managedQueueList(request);
+      await entered[0]!.promise;
+      const second = f.web.managedQueueList(request);
+      const secondSettled = Promise.allSettled([second]);
+      await Promise.race([entered[1]!.promise, secondSettled]);
+      let later: ReturnType<typeof f.web.managedQueueList> | undefined;
+      try {
+        pages[0]!.resolve({ data: [], nextCursor: null });
+        await expect(first).resolves.toMatchObject({ complete: true, data: [] });
+        const send = f.send({ text: "Synthetic send after an observed queue" });
+        const started = await Promise.race([
+          closeStarted.promise.then(() => true),
+          send.then(() => false),
+        ]);
+        if (started) {
+          expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+          later = f.web.managedQueueList(request);
+          allowClose.resolve();
+        }
+        await expect(send).resolves.toMatchObject({ accepted: true });
+        await expect(second).resolves.toMatchObject({
+          complete: true,
+          data: [{ id: "after-write" }],
+        });
+        await expect(later).resolves.toMatchObject({
+          complete: true,
+          data: [{ id: "after-write" }],
+        });
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+        expect(f.servers).toHaveLength(3);
+      } finally {
+        allowClose.resolve();
+        for (const page of pages) page.resolve({ data: [], nextCursor: null });
+        await Promise.allSettled([second, later]);
+      }
+    },
+  );
+
+  it("can open a writer while the cold reader is still verifying its native thread", async () => {
+    const f = fixture();
+    await f.send();
+    const managed = f.servers.at(-1)!;
+    managed.complete();
+    await managed.close();
+    saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
+    const verifying = Promise.withResolvers<void>();
+    const thread = Promise.withResolvers<unknown>();
+    let reader: (typeof f.servers)[number] | undefined;
+    f.intercept((method, _params, server) => {
+      if (method !== "thread/read" || reader) return;
+      reader = server;
+      const close = server.close.bind(server);
+      server.close = async () => {
+        await close();
+        thread.reject(new Error("Codex app-server session closed"));
+      };
+      verifying.resolve();
+      return thread.promise;
+    });
+    const read = f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id });
+    const settled = Promise.allSettled([read]);
+    await verifying.promise;
+    try {
+      await expect(f.send()).resolves.toMatchObject({ accepted: true });
+      await expect(read).resolves.toMatchObject({ complete: true, data: [] });
+      expect(reader?.closed).toBe(true);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+      expect(f.servers).toHaveLength(3);
+    } finally {
+      thread.resolve({ thread: { id: nativeId, cwd: f.workspace } });
+      await settled;
+    }
+  });
+
+  it.each([false, true])(
+    "does not open a writer if the cold reader lease cannot be acquired (%s)",
+    async (externalTakesLease) => {
+      const f = fixture();
+      await f.send();
+      const managed = f.servers.at(-1)!;
+      managed.complete();
+      await managed.close();
+      saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
+      const reading = Promise.withResolvers<void>();
+      const page = Promise.withResolvers<unknown>();
+      let releaseExternal: (() => void) | undefined;
+      f.intercept((method, _params, server) => {
+        if (method !== "thread/queue/list") return;
+        const close = server.close.bind(server);
+        server.close = async () => {
+          page.reject(new Error("Codex app-server session closed"));
+          if (!externalTakesLease) throw new Error("Codex app-server process did not close");
+          await close();
+          // A separate lease wins in the gap between close and the real acquisition.
+          releaseExternal = acquireManagedSessionLease(f.root, f.summary.id);
+        };
+        reading.resolve();
+        return page.promise;
+      });
+      const read = f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id });
+      const settled = Promise.allSettled([read]);
+      await reading.promise;
+      const reader = f.servers.at(-1)!;
+      try {
+        expect(await f.send()).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          ...(externalTakesLease && { reason: "session-managed-by-another-runtime" }),
+        });
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+        expect(f.servers).toHaveLength(2);
+        expect(reader.closed).toBe(externalTakesLease);
+        expect(() => acquireManagedSessionLease(f.root, f.summary.id)()).toThrow(
+          "session-managed-by-another-runtime",
+        );
+      } finally {
+        releaseExternal?.();
+        if (!reader.closed) {
+          reader.closed = true;
+          reader.connected = false;
+          reader.emit("close");
+        }
+        page.resolve({ data: [], nextCursor: null });
+        await settled;
+      }
+    },
+  );
+
   it("waits for a closing cold Codex queue reader before opening its successor", async () => {
     const f = fixture();
     await f.send();

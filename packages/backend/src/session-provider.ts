@@ -40,6 +40,10 @@ interface SessionExecutor {
   contextUsage(sessionId: string): Promise<unknown>;
   refreshWorkerUsageLimit?(sessionId: string): Promise<boolean>;
   queue?(request: Extract<SessionProviderRequest, { operation: "queue-list" }>): Promise<unknown>;
+  blocksQueueAdd?(sessionId: string): boolean;
+  resumeCommand?(sessionId: string): Promise<unknown>;
+  managedDelete?(request: unknown): Promise<unknown>;
+  receipt?(value: unknown, deviceId: string): Promise<unknown>;
   readonly validateControl?: ProviderControlValidator;
   readonly typed?: TypedSessionProvider;
 }
@@ -568,6 +572,25 @@ export class SessionProviderRegistry {
       for (const id of provider.runningSessionIds?.() ?? []) ids.add(id);
     }
     return ids;
+  }
+
+  async reconcileReceipt(value: unknown, deviceId: string): Promise<unknown> {
+    // A prior claim can still be reconciled after the Provider is disabled or the row is removed.
+    let result = value;
+    for (const provider of Object.values(this.#providers)) {
+      if (provider.receipt) result = await provider.receipt(result, deviceId);
+    }
+    return result;
+  }
+
+  resumeCommand(agent: unknown, sessionId: string): Promise<unknown> {
+    // Generating a command is local metadata work and does not require native execution enabled.
+    const provider =
+      typeof agent === "string" && Object.hasOwn(this.#providers, agent)
+        ? this.#providers[agent as LiveSessionAgent]
+        : undefined;
+    if (!provider?.resumeCommand) throw new Error("unsupported-session-provider-operation");
+    return provider.resumeCommand(sessionId);
   }
 
   get(agent: unknown) {

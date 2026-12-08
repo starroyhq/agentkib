@@ -89,6 +89,8 @@ export class ClaudeSubagentState {
   #tools = new Map<string, string>();
   #requests = new Map<string, { owner: string; status: "waiting-input" | "waiting-approval" }>();
 
+  constructor(private readonly onMissingSpawner?: () => void) {}
+
   checkpoint() {
     return structuredClone({
       agents: this.#agents,
@@ -145,7 +147,10 @@ export class ClaudeSubagentState {
     const origin = frameOrigin(frame);
     if (origin.kind === "unattributed") return;
     const owner = origin.kind === "subagent" ? this.#agents.get(origin.spawner) : undefined;
-    if (origin.kind === "subagent" && !owner) return;
+    if (origin.kind === "subagent" && !owner) {
+      this.onMissingSpawner?.();
+      return;
+    }
     if (frame.type === "assistant" || frame.type === "user") {
       const message = record(frame.message) ? frame.message : {};
       const blocks = Array.isArray(message.content) ? message.content.filter(record) : [];

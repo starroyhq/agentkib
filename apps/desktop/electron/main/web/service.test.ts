@@ -480,7 +480,7 @@ describe("WebAccessService loopback security boundary", () => {
       expect(after.slice(2)).toEqual(before.slice(2));
       expect(stream.chunks.join("")).toContain("event: unavailable");
       expect(schedule).not.toHaveBeenCalled();
-      expect(wake).toHaveBeenCalledExactlyOnceWith(device);
+      expect(wake).toHaveBeenCalledExactlyOnceWith();
       expect(
         (await http("/api/web/v1/access", { headers: { Cookie: scopedCookie } })).json(),
       ).toMatchObject({

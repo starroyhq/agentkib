@@ -95,6 +95,8 @@
 | `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
 
+`claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
+
 ## 复跑
 
 在隔离 macOS arm64 运行器准备候选包，使用仓库的桌面构建。下载器可选填正式标签以固定对照。默认下载最新的已发布正式版本，每次核验 GitHub SHA-256、包版本、arm64、Developer ID、公证及 Gatekeeper。

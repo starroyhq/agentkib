@@ -696,7 +696,7 @@ it.each([
     const requestId = randomUUID();
     const registry = new LeadRegistry(directory, store.bootId);
     const changed = vi.fn();
-    const ledger = new WorkerDispatchLedger(directory, changed);
+    const ledger = new WorkerDispatchLedger(registry, changed);
     const now = new Date().toISOString();
     const worker = {
       id: randomUUID(),
@@ -731,9 +731,8 @@ it.each([
         scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
       });
       registry.registerWorkers(leadId, () => [worker], null);
-      registry.rememberWorkerTask(leadId, worker.id, requestId);
       const request = { requestId, operation: "queue-add" as const, text: input };
-      ledger.remember(lead, worker, request, undefined, input.length, false);
+      ledger.registerTask(lead, worker, request, undefined, input.length, undefined)!();
       ledger.initial(request, { controlOutcome: "accepted" }, "queued");
       const add = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
       store.command(sessionId, add, worker.workspaceId, (state, database) =>

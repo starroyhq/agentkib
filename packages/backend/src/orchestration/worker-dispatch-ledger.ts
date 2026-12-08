@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   parseRemoteErrorCode,
+  REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type RemoteErrorCode,
   type WorkerDispatchStatus,
@@ -11,9 +12,10 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
-import type { Lane, Lead } from "../orchestration-registry";
+import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { WorkerRoleDelivery } from "./worker-role-delivery";
 
-type DispatchOperation = "send" | "steer" | "queue-add";
+export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
 type DispatchReceipt = {
   request_id: string;
@@ -182,6 +184,11 @@ export function notifyWorkerDispatchHistory(dataDir: string, leadId: string): vo
     }
   }
 }
+export const workerTaskRegistrationFailure = {
+  accepted: false,
+  controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+  reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
+} as const;
 
 /** This ledger is a history projection. Bookkeeping never changes a dispatch or its receipt. */
 export class WorkerDispatchLedger {
@@ -189,24 +196,52 @@ export class WorkerDispatchLedger {
   #cursor = "";
 
   constructor(
-    private readonly dataDir: string,
+    private readonly registry: LeadRegistry,
     private readonly changed?: (leadId: string) => void,
   ) {
+    const { dataDir } = registry;
     this.#unsubscribe = observeManagedCommandResolutions(dataDir, (id) => this.readReceipt(id));
     if (changed) {
       const listeners = changedListeners.get(dataDir) ?? new Set();
       listeners.add(changed);
       changedListeners.set(dataDir, listeners);
     }
+    this.reconcile();
   }
 
-  remember(
+  registerTask(
+    lead: Lead,
+    worker: Lane,
+    request: { requestId: string; operation: DispatchOperation; text: string },
+    title: string | undefined,
+    bodyLength: number,
+    delivery: WorkerRoleDelivery | undefined,
+    revalidateReview?: () => void,
+  ): (() => void) | undefined {
+    const source = revalidateReview ? "host-forwarded" : "worker-send";
+    try {
+      revalidateReview?.();
+      this.registry.rememberWorkerTask(
+        lead.sessionId,
+        worker.id,
+        request.requestId,
+        title,
+        source,
+        delivery,
+      );
+    } catch {
+      return undefined;
+    }
+    return () => this.#remember(lead, worker, request, title, bodyLength, source);
+  }
+
+  #remember(
     lead: Pick<Lead, "sessionId" | "deviceId">,
     worker: Lane,
     request: { requestId: string; operation: DispatchOperation; text: string },
     title: string | undefined,
     bodyLength: number,
-    forwarded: boolean,
+    source: "worker-send" | "host-forwarded",
   ): void {
     this.#write((db) => {
       db.exec(TABLE);
@@ -222,7 +257,7 @@ export class WorkerDispatchLedger {
         worker.workspaceId,
         lead.deviceId,
         request.operation,
-        forwarded ? "host-forwarded" : "worker-send",
+        source,
         worker.name,
         worker.role?.label ?? null,
         title ?? null,
@@ -305,27 +340,23 @@ export class WorkerDispatchLedger {
 
   close(): void {
     this.#unsubscribe();
-    const listeners = changedListeners.get(this.dataDir);
+    const { dataDir } = this.registry;
+    const listeners = changedListeners.get(dataDir);
     if (this.changed) listeners?.delete(this.changed);
-    if (!listeners?.size) changedListeners.delete(this.dataDir);
+    if (!listeners?.size) changedListeners.delete(dataDir);
   }
 
   #reconcile(read: (db: DatabaseSync) => unknown[]): DispatchReceipt[] | undefined {
     try {
-      const rows = withManagedLedgerReader(this.dataDir, read) as DispatchReceipt[] | null;
+      const rows = withManagedLedgerReader(this.registry.dataDir, read) as DispatchReceipt[] | null;
       if (!rows) return;
       for (const row of rows) {
         const outcome = receiptOutcome(row);
         if (!outcome) continue;
-        if (row.steer_request_id && row.work_id) {
+        const { worker_id: workerId, steer_request_id: steerRequestId, work_id: workId } = row;
+        if (steerRequestId && workId) {
           this.#write((db) =>
-            settleWorkerDispatchQueueItem(
-              db,
-              row.worker_id,
-              row.work_id!,
-              outcome,
-              row.steer_request_id,
-            ),
+            settleWorkerDispatchQueueItem(db, workerId, workId, outcome, steerRequestId),
           );
         } else this.#outcome(row.request_id, outcome, true);
       }
@@ -362,7 +393,7 @@ export class WorkerDispatchLedger {
 
   #write(action: (db: DatabaseSync) => { lead_id: string } | void, create = false): void {
     try {
-      const db = openManagedLedger(this.dataDir, create, 100);
+      const db = openManagedLedger(this.registry.dataDir, create, 100);
       if (!db) return;
       let updated: { lead_id: string } | void;
       try {

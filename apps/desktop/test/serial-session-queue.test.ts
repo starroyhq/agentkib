@@ -127,7 +127,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const f = await fixture(agent);
       const registry = new LeadRegistry(f.directory, f.queue.bootId);
       const changed = vi.fn();
-      const ledger = new WorkerDispatchLedger(f.directory, changed);
+      const ledger = new WorkerDispatchLedger(registry, changed);
       try {
         const lead = registry.create({
           sessionId: randomUUID(),
@@ -155,8 +155,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           operation: "queue-add" as const,
           text: "Assigned task",
         };
-        registry.rememberWorkerTask(lead.sessionId, worker.id, request.requestId);
-        ledger.remember(lead, worker, request, undefined, request.text.length, false);
+        ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
         const control = f.control();
         const added = await control(request.operation, request, true);
         expect(added).toMatchObject({ accepted: true });

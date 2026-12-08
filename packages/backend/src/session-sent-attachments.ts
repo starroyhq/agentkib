@@ -21,6 +21,7 @@ import {
   type SentAttachmentFile,
 } from "./session-sent-attachment-files";
 import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
+import type { WorkerDispatchAdapter } from "./orchestration/worker-dispatch-proof";
 import { projectWorkerReports } from "./worker-report-ledger";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -120,6 +121,7 @@ export class SessionSentAttachments {
   constructor(
     private readonly dataDir: string,
     environment: NodeJS.ProcessEnv,
+    readonly workerDispatchAdapter?: WorkerDispatchAdapter,
   ) {
     this.#directories = hostDirectories(dataDir, environment);
   }
@@ -283,7 +285,13 @@ export class SessionSentAttachments {
 
   projectConversation<T>(sessionId: unknown, value: T): T {
     const reports = projectWorkerReports(this.dataDir, sessionId, value);
-    return this.project(sessionId, projectWorkerDispatches(this.dataDir, sessionId, reports));
+    const dispatches = projectWorkerDispatches(
+      this.dataDir,
+      sessionId,
+      reports,
+      this.workerDispatchAdapter,
+    );
+    return this.project(sessionId, dispatches);
   }
 
   response(request: Record<string, unknown> | undefined, result: unknown) {

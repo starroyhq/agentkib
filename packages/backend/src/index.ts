@@ -240,7 +240,7 @@ import {
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
-import { SessionSentAttachments } from "./session-sent-attachments";
+import { createSentAttachments, type SessionSentAttachments } from "./sessions/sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
@@ -735,10 +735,8 @@ export class TypeScriptBackend {
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(
-          dataDir,
-          environment,
-        ));
+        const sentAttachments = createSentAttachments(dataDir, environment);
+        this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -1379,6 +1377,7 @@ export class TypeScriptBackend {
                 }),
                 dataDir,
                 sessionId,
+                sentAttachments.workerDispatchAdapter,
               );
             const claude = this.#claudeManaged;
             const index = this.#sessionIndex;
@@ -2664,13 +2663,9 @@ export class TypeScriptBackend {
       autoAdoptTerminalLead: (sessionId, canAdopt) =>
         this.#claudeSessionProvider?.autoAdoptTerminalLead(sessionId, canAdopt) ??
         Promise.resolve(false),
-      deferCodexSend: (value, binding, handoff) =>
+      deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(
-            value,
-            binding,
-            handoff,
-          ),
+          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
         this.#withWebRead((owner) =>

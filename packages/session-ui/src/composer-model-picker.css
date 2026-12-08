@@ -1,3 +1,15 @@
+.composer-model-trigger {
+  flex-shrink: 1;
+  min-inline-size: 0;
+  max-inline-size: min(16rem, max(5.5rem, calc(100cqi - 10rem)));
+}
+
+@container (width < 18rem) {
+  .composer-model-trigger-effort {
+    display: none;
+  }
+}
+
 .composer-model-popup {
   --effort-color: #2368ce;
   --effort-fill: linear-gradient(90deg, #2368ce, #3486fa 25%, #67a5ff 50%, #3486fa 75%, #2368ce);

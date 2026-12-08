@@ -148,6 +148,25 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it("negotiates v2 without changing the persisted v1 subscription flag", async () => {
+  await pairBoundPhone();
+  expect((await access()).data.push).toMatchObject({ activityEnvelopeVersion: 2 });
+  expect(
+    (await request("push/subscribe", { ...subscription, activityEnvelopeVersion: 2 })).status,
+  ).toBe(400);
+  const fields = { ...subscription, activityDetails: 1, activityEnvelopeVersion: 2 };
+  expect((await request("push/subscribe", fields)).status).toBe(200);
+  const [modern] = service.pushTargets();
+  expect(modern).toMatchObject({ activityDetails: 1, activityEnvelopeVersion: 2 });
+  expect((await request("push/subscribe", fields)).status).toBe(200);
+  expect(service.pushTargets()[0]?.updatedAt).toBe(modern?.updatedAt);
+  expect((await request("push/subscribe", { ...subscription, activityDetails: 1 })).status).toBe(
+    200,
+  );
+  expect(service.pushTargets()[0]?.activityEnvelopeVersion).toBeUndefined();
+  expect(service.pushTargets()[0]?.updatedAt).toBeGreaterThan(modern!.updatedAt);
+});
+
 it("projects only registered workspaces and primary sessions for a legacy activity subscriber", async () => {
   await pairBoundPhone();
   expect((await request("push/subscribe", subscription)).status).toBe(200);
@@ -212,6 +231,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: false,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
   });
   expect(service.pushTargets()).toEqual([]);
   const changed = vi.fn();
@@ -233,6 +253,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: true,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
     alerts: true,
     liveActivity: true,
   });
@@ -264,6 +285,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: false,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
   });
 });
 

@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { parseLocalPreviewTarget } from "@agentkib/web-client";
+import type { BrowserWindow } from "electron";
+import type { IpcRegistrar } from "./ipc/registrar";
+import { requireText } from "./ipc/validation";
 
 export const DESKTOP_LIVE_PREVIEW_ORIGIN = "app://live-preview";
 const MAX_OPEN_PREVIEWS = 32;
@@ -10,6 +13,19 @@ const STYLE_HASH = createHash("sha256").update(STYLE).digest("base64");
 /** Keeps the top-level renderer policy fixed while constraining each selected preview. */
 export class DesktopLivePreview {
   #targets = new Map<string, URL>();
+
+  register(
+    handle: IpcRegistrar["handle"],
+    getWindow: () => BrowserWindow | undefined,
+    allowed: (port: number) => boolean,
+  ): void {
+    handle("agentkib:shell:prepare-live-preview", (event, value: unknown) => {
+      const window = getWindow();
+      if (!window || event.senderFrame !== window.webContents.mainFrame)
+        throw new Error("Local preview requires the main renderer");
+      return this.open(requireText(value, "url"), allowed);
+    });
+  }
 
   open(value: string, allowed: (port: number) => boolean): string {
     const target = parseLocalPreviewTarget(value);

@@ -7,6 +7,7 @@ import {
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
+import * as activity from "../../../packages/backend/src/local-runtime-activity";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { ClaudeReconciliationState } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
@@ -60,6 +61,238 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it("bounds a hung read, traces its age, and ignores its late snapshot after recovery", async () => {
+    vi.useFakeTimers();
+    const trace = vi.spyOn(activity, "recordSessionSnapshotRead");
+    const stuck = deferred<Snapshot>();
+    const fresh = { ...snapshot(), items: [{ id: "new" }] };
+    const read = vi
+      .fn<(sessionId: string, signal: AbortSignal) => Promise<Snapshot>>()
+      .mockResolvedValueOnce(snapshot())
+      .mockReturnValueOnce(stuck.promise)
+      .mockResolvedValue(fresh);
+    const notify = vi.fn();
+    const hub = new SessionStreamHub("boot", read, notify);
+    hubs.push(hub);
+    try {
+      await hub.subscribe("session");
+      await vi.advanceTimersByTimeAsync(2_250);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(trace).toHaveBeenCalledWith(
+        "session",
+        expect.objectContaining({ phase: "slow", consecutiveFailures: 0 }),
+      );
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(read.mock.calls[1]?.[1].aborted).toBe(true);
+      expect(trace).toHaveBeenCalledWith(
+        "session",
+        expect.objectContaining({
+          phase: "failed",
+          consecutiveFailures: 1,
+          reason: REMOTE_ERROR_CODES.deadlineExceeded,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(notify).toHaveBeenCalledOnce();
+      expect(notify.mock.calls[0]?.[0].payload.items).toEqual(fresh.items);
+      expect(trace).toHaveBeenCalledWith(
+        "session",
+        expect.objectContaining({ phase: "recovered", consecutiveFailures: 1 }),
+      );
+      stuck.resolve(snapshot());
+      await vi.advanceTimersByTimeAsync(500);
+      expect(notify).toHaveBeenCalledOnce();
+    } finally {
+      trace.mockRestore();
+    }
+  });
+
+  it("publishes one unavailable snapshot after three failures and restores the next healthy one", async () => {
+    vi.useFakeTimers();
+    const before = {
+      ...snapshot(),
+      live: {
+        status: "running",
+        turnId: "old-turn",
+        sendEnabled: true,
+        stopEnabled: true,
+        streamText: "old preview",
+      },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(before)
+      .mockRejectedValue(new Error(REMOTE_ERROR_CODES.sessionUnavailable));
+    const { hub, notify } = createHub(read);
+    await hub.subscribe("session");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(notify).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(notify.mock.calls[0]?.[0]).toMatchObject({
+      type: "snapshot",
+      payload: {
+        items: before.items,
+        live: {
+          status: "outcome-unknown",
+          reason: REMOTE_ERROR_CODES.sessionUnavailable,
+          turnId: null,
+          sendEnabled: false,
+          stopEnabled: false,
+          streamText: "",
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(notify).toHaveBeenCalledOnce();
+    read.mockResolvedValue(before);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1]?.[0].payload.live).toEqual(before.live);
+  });
+
+  it("bounds abandoned reads even if the provider never honors cancellation", async () => {
+    vi.useFakeTimers();
+    const first = deferred<Snapshot>();
+    const second = deferred<Snapshot>();
+    const fresh = { ...snapshot(), items: [{ id: "fresh" }] };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue(fresh);
+    const { hub, notify } = createHub(read);
+    await hub.subscribe("session");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(notify.mock.calls[0]?.[0].payload.live.reason).toBe(
+      REMOTE_ERROR_CODES.sessionUnavailable,
+    );
+    first.resolve(snapshot());
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(read.mock.calls.length).toBeGreaterThan(3);
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1]?.[0].payload.items).toEqual(fresh.items);
+    second.resolve(snapshot());
+  });
+
+  it("shares two live read slots across independently authorized views of one session", async () => {
+    vi.useFakeTimers();
+    const first = deferred<Snapshot>();
+    const second = deferred<Snapshot>();
+    const blocked = vi
+      .fn<(signal: AbortSignal) => Promise<Snapshot>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue(snapshot("blocked"));
+    const hub = new SessionStreamHub("boot", (id, signal) =>
+      id === "blocked" ? blocked(signal) : Promise.resolve(snapshot(id)),
+    );
+    hubs.push(hub);
+    const open = () =>
+      hub.subscribe("blocked", undefined, {
+        workspaceId: "approved-workspace",
+        current: () => true,
+        check: async () => true,
+      });
+    const expired = [open(), open()].map((opening) =>
+      expect(opening).rejects.toThrow(REMOTE_ERROR_CODES.deadlineExceeded),
+    );
+    await expect(open()).rejects.toThrow(REMOTE_ERROR_CODES.queueFull);
+    expect(blocked).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await Promise.all(expired);
+    expect(blocked.mock.calls.map(([signal]) => signal.aborted)).toEqual([true, true]);
+    await expect(open()).rejects.toThrow(REMOTE_ERROR_CODES.queueFull);
+    const healthy = await hub.subscribe("healthy");
+    expect(healthy.events[0]?.payload.live).toEqual(snapshot("healthy").live);
+
+    first.resolve(snapshot("blocked"));
+    await first.promise;
+    const recovered = await open();
+    expect(recovered.events[0]?.payload.live).toEqual(snapshot("blocked").live);
+    expect(blocked).toHaveBeenCalledTimes(3);
+    second.resolve(snapshot("blocked"));
+  });
+
+  it.each([0, 2_000])(
+    "refreshes all three independent views without reporting contention as a failure (%i ms)",
+    async (delay) => {
+      vi.useFakeTimers();
+      const trace = vi.spyOn(activity, "recordSessionSnapshotRead");
+      let refreshing = false;
+      let revision = 0;
+      const { hub, notify } = createHub(async () => {
+        const next = {
+          ...snapshot(),
+          live: { ...snapshot().live, revision: ++revision, sendEnabled: true },
+        };
+        if (refreshing && delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        return next;
+      });
+      try {
+        const subscriptions = [];
+        for (let view = 0; view < 3; view++)
+          subscriptions.push(
+            await hub.subscribe("session", undefined, {
+              workspaceId: "approved-workspace",
+              current: () => true,
+              check: async () => true,
+            }),
+          );
+        refreshing = true;
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        const snapshots = notify.mock.calls
+          .map(([event]) => event)
+          .filter((event) => event.type === "snapshot");
+        expect(snapshots.every(({ payload }) => payload.live.sendEnabled === true)).toBe(true);
+        expect(trace).not.toHaveBeenCalledWith(
+          "session",
+          expect.objectContaining({ phase: "failed" }),
+        );
+        for (const { subscriptionId } of subscriptions)
+          expect(
+            snapshots.filter((event) => event.subscriptionId === subscriptionId).length,
+          ).toBeGreaterThan(1);
+      } finally {
+        trace.mockRestore();
+      }
+    },
+  );
+
+  it("backs off a healthy poll during global read exhaustion without publishing unavailability", async () => {
+    vi.useFakeTimers();
+    const stuck = deferred<Snapshot>();
+    const healthy = vi.fn().mockResolvedValue(snapshot("healthy"));
+    const { hub, notify } = createHub((id) => (id === "healthy" ? healthy() : stuck.promise));
+    const first = expect(hub.subscribe("first")).rejects.toThrow(
+      REMOTE_ERROR_CODES.deadlineExceeded,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    await hub.subscribe("healthy");
+    const stale = Array.from({ length: 127 }, (_, i) =>
+      expect(hub.subscribe(`stuck-${i}`)).rejects.toThrow(REMOTE_ERROR_CODES.deadlineExceeded),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.all(stale);
+    expect(healthy).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
+
+    healthy.mockResolvedValue({ ...snapshot("healthy"), items: [{ id: "recovered" }] });
+    stuck.resolve(snapshot());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "snapshot",
+        payload: expect.objectContaining({ items: [{ id: "recovered" }] }),
+      }),
+    );
+  });
+
   it.each(["history", "scope validation", "input in first page"])(
     "keeps a delivered queued Codex input before its tools and reply during %s",
     async (phase) => {

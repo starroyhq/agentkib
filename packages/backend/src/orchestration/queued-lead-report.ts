@@ -1,8 +1,9 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { LeadRegistry } from "../orchestration-registry";
+import type { Lead, LeadRegistry } from "../orchestration-registry";
 import { returnedLeadReportId } from "./lead-report-identities";
-import type { QueuedReportRouting } from "../report-delivery";
+import { leadReportPauseAllows, type QueuedReportRouting } from "../report-delivery";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
@@ -38,7 +39,7 @@ export type QueuedLeadReport = {
 
 export interface QueuedLeadReportAuthority {
   check(database: DatabaseSync, report: QueuedLeadReport): "send" | "return" | "drop";
-  return(report: QueuedLeadReport): void;
+  return(report: QueuedLeadReport): (() => void) | void;
 }
 
 /** Independent briefings and quit reports keep their own queue rows. */
@@ -52,14 +53,48 @@ export function mergeQueuedReportRouting(
   };
 }
 
+export function queuedLeadReportAuthority(options: {
+  registry(id: string): LeadRegistry | undefined;
+  enabled(lead: Lead, report: QueuedReportRouting & { text: string }): boolean;
+  ready(id: string): boolean;
+  wake(id: string): void;
+}): QueuedLeadReportAuthority {
+  return {
+    check(database, { sessionId, generation, deviceId, routing, text }) {
+      const registry = options.registry(sessionId);
+      if (!registry) return "return";
+      const lead = registry.readReportLead(database, sessionId);
+      if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
+        return "drop";
+      return lead.deviceId === deviceId &&
+        leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
+        options.enabled(lead, { ...routing, text })
+        ? "send"
+        : "return";
+    },
+    return(report) {
+      const registry = options.registry(report.sessionId);
+      if (!registry) throw new Error("report-pump-unavailable");
+      retainReturnedLeadReport(registry, report);
+      return () => options.wake(report.sessionId);
+    },
+  };
+}
+
 export function retainReturnedLeadReport(registry: LeadRegistry, report: QueuedLeadReport): void {
   const reportId = returnedLeadReportId(report.itemId);
-  registry.updateReports(report.sessionId, (lead) => {
-    if (lead.createdAt !== report.generation || lead.reason === "authorization-changed") return;
-    const deliveries = (lead.reportDeliveries ??= []);
-    if (!deliveries.some((entry) => entry.reportId === reportId))
-      deliveries.unshift({ ...report.routing, reportId, text: report.text });
-  });
+  try {
+    registry.updateReports(report.sessionId, (lead) => {
+      if (lead.createdAt !== report.generation || lead.reason === "authorization-changed") return;
+      const deliveries = (lead.reportDeliveries ??= []);
+      if (!deliveries.some((entry) => entry.reportId === reportId))
+        deliveries.unshift({ ...report.routing, reportId, text: report.text });
+    });
+  } catch (error) {
+    // Role release can finish while the provider settles the refusal.
+    if (error instanceof Error && error.message === REMOTE_ERROR_CODES.leadUnavailable) return;
+    throw error;
+  }
 }
 
 function parseRouting(value: unknown): QueuedReportRouting {

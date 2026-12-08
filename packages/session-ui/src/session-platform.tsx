@@ -22,6 +22,8 @@ import type { ConfirmWorkspaceResume } from "./agents/codex/workspace-resume";
 import type { ArtifactBrowser } from "./artifact-browser";
 import type { ArtifactPanelsUI } from "./artifact-panel";
 import type { InteractionLocale } from "./interaction-model";
+import type { LivePreviewProps } from "./conversation/sessions/live-preview";
+import type { TranscriptLinkActivation } from "./transcript-file-links";
 import type { createComposerAttachmentDrafts } from "./use-composer-attachments";
 import type { WarmSessionStreamPool } from "./warm-session-stream";
 
@@ -122,6 +124,12 @@ type DesktopSessionOperations = {
   confirmWorkspaceResume?: ConfirmWorkspaceResume;
   readClipboardFiles?(): Promise<File[] | undefined>;
   openExternal(url: string): Promise<void>;
+  artifactAction?(
+    request: { sessionId: string } & (
+      | ({ action: "reveal" } & ({ reference: string } | { artifactId: string }))
+      | { action: "open"; artifactId: string; revision: string }
+    ),
+  ): Promise<void>;
   components: {
     DialogDescription: ComponentType<Dialog.Description.Props>;
     Switch: ComponentType<Switch.Root.Props & { size?: "sm" | "default" }>;
@@ -152,12 +160,10 @@ type SharedSessionPlatform = {
   };
   preview: {
     canOpen(access: Access | null | undefined): boolean;
-    Panel: ComponentType<{
-      client: WebClient;
-      locale: InteractionLocale;
-      page?: ConversationEventPage;
-      live?: Live;
-    }>;
+    /** The UI and artifact host ship together with raster ticket verification. */
+    bundledArtifactHost?: boolean;
+    Panel: ComponentType<LivePreviewProps>;
+    browserLinkAction?(activation: TranscriptLinkActivation): "panel" | "external";
   };
   controls: {
     /** A presentation input. Current device and session grants still apply. */

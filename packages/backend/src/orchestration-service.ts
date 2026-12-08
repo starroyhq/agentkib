@@ -1,3 +1,4 @@
+import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import type { LaneHost } from "./orchestration/lane-host";
@@ -5,10 +6,7 @@ export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
 import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
-import {
-  retainReturnedLeadReport,
-  type QueuedLeadReportAuthority,
-} from "./orchestration/queued-lead-report";
+import { queuedLeadReportAuthority } from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -36,8 +34,10 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_CONTROL_OUTCOMES,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
+  sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type RemoteErrorCode,
@@ -108,7 +108,10 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
-import { readWorkerSendReceipt } from "./orchestration/worker-send-receipt";
+import {
+  readWorkerSendReceipt,
+  refuseWorkerQueueAppendWithoutScope,
+} from "./orchestration/worker-send-receipt";
 import {
   bounded,
   delegatedApproval,
@@ -439,6 +442,13 @@ export class OrchestrationService {
   }
 
   #providerBlock(agent: string | undefined) {
+    if (
+      !sessionProjectAgentPlatformSupported(
+        agent,
+        this.lanes.projectAgentPlatform ?? PROJECT_AGENT_HOST_PLATFORM,
+      )
+    )
+      return REMOTE_ERROR_CODES.platformUnsupported;
     if (this.lanes.providerEnabled?.(agent) === false) return REMOTE_ERROR_CODES.sessionUnavailable;
     if (agent === "antigravity" && this.lanes.antigravityAcpEnabled !== true)
       return REMOTE_ERROR_CODES.antigravityAcpDisabled;
@@ -517,7 +527,7 @@ export class OrchestrationService {
       workspaceId,
       candidateIds,
       authorizedWorkspaceIds,
-      leads: () => this.registry.list(),
+      snapshot: () => this.registry.assignmentSnapshot(sessionId),
       workspaceOf: (id) => this.lanes.session(id)?.workspaceId,
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
       workerEligibility: (id) =>
@@ -540,7 +550,7 @@ export class OrchestrationService {
   }: AssignWorkersInput): Promise<{ designated: boolean }> {
     if (!workers.length || new Set(workers).size !== workers.length)
       throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
-    if (workers.length > PROJECT_AGENT_MAX_WORKERS)
+    if (workers.length > PROJECT_AGENT_ASSIGN_BATCH_MAX)
       throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
     if (workers.includes(sessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
     const access = assignmentWorkspaceAccess(
@@ -1776,27 +1786,13 @@ export class OrchestrationService {
     );
   }
 
-  serialLeadReports: QueuedLeadReportAuthority = {
-    check: (database, report) => {
-      const { sessionId, generation, deviceId, routing } = report;
-      const lead = this.registry.readReportLead(database, sessionId);
-      if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
-        return "drop";
-      return !this.#closed &&
-        this.#enabledLead(sessionId) &&
-        lead.deviceId === deviceId &&
-        leadReportPauseAllows(lead, routing, this.#readyUsageHolds.has(sessionId)) &&
-        this.#enabledReport(lead, { ...routing, text: report.text }) &&
-        this.#assignedReport(lead, routing)
-        ? "send"
-        : "return";
-    },
-    return: (report) => {
-      if (this.#closed) throw new Error("report-pump-unavailable");
-      retainReturnedLeadReport(this.registry, report);
-      queueMicrotask(() => this.#kickReports(report.sessionId));
-    },
-  };
+  serialLeadReports = queuedLeadReportAuthority({
+    registry: (id) => (!this.#closed && this.#enabledLead(id) ? this.registry : undefined),
+    enabled: (lead, report) =>
+      this.#enabledReport(lead, report) && this.#assignedReport(lead, report),
+    ready: (id) => this.#readyUsageHolds.has(id),
+    wake: (id) => this.#kickReports(id),
+  });
 
   #kickReports(
     leadId: string,
@@ -2392,7 +2388,6 @@ export class OrchestrationService {
     this.#requireProvider(agent);
     return { agent, workspaceId: summary.workspaceId };
   }
-
   #newLane(name: string, sessionId: string, workspaceId: string, agent: LaneAgent): Lane {
     return {
       id: randomUUID(),
@@ -2516,6 +2511,16 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const requestId = review?.delivery.requestId ?? randomUUID();
+    const managedQueueAppend = operation === "queue-add" && live.executionMode === "claude-managed";
+    const queueAppendScope =
+      managedQueueAppend && typeof live.queueAppendScope === "string"
+        ? live.queueAppendScope
+        : null;
+    if (managedQueueAppend && !queueAppendScope) {
+      revalidate();
+      if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
+      return refuseWorkerQueueAppendWithoutScope(this.registry, lead, lane, requestId, live);
+    }
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation
       ? ((await this.lanes.workerEvidenceEvents?.(lane.sessionId, 50).catch(() => [])) ?? [])
@@ -2544,6 +2549,7 @@ export class OrchestrationService {
       deviceId: lead.deviceId,
       runtimeBootId: live.runtimeBootId,
       expectedRevision: live.revision,
+      ...(queueAppendScope && { expectedQueueAppendScope: queueAppendScope }),
       experimentalEnabled: true,
       ...(operation === "steer" || codexWorkerTurn ? { turnId: live.turnId } : {}),
       text: task,
@@ -2606,7 +2612,6 @@ export class OrchestrationService {
       ...(waiting && { status: "waiting-for-owner", reason: CODEX_OWNER_WAIT_REASON }),
     });
   }
-
   #deferredCodexOwner(lead: Lead, lane: Lane, deviceId = lead.deviceId): DeferredCodexSendOwner {
     return {
       leadId: lead.sessionId,
@@ -2616,7 +2621,6 @@ export class OrchestrationService {
       deviceId,
     };
   }
-
   async #read(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     if (Object.hasOwn(input, "requestId"))

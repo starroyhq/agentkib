@@ -504,9 +504,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()[0]).toMatchObject({ env: { background: "1" } });
     }, 30_000);
 
-    it.each(["toolu_agent", `${"界".repeat(85)}a`])(
-      "keeps a sub-agent's prompt out of the conversation and still shows its tool calls (%s)",
-      async (spawn) => {
+    it.each([
+      { spawn: "toolu_agent", hasActivity: true },
+      { spawn: `${"界".repeat(85)}a`, hasActivity: false },
+    ])(
+      "keeps child prompts and tools out of the conversation (child activity: $hasActivity)",
+      async ({ spawn, hasActivity }) => {
         vi.spyOn(console, "warn").mockImplementation(() => undefined);
         const promptId = randomUUID();
         const f = fake({
@@ -562,11 +565,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(items.some((item) => JSON.stringify(item).includes("sub-agent narration"))).toBe(
           false,
         );
-        expect(items.filter((item) => item.id === "toolu_sub_read").at(-1)).toMatchObject({
-          kind: "tool-summary",
-          tool_name: "Read",
-          tool_status: "completed",
-        });
+        expect(items.some((item) => item.id === "toolu_sub_read")).toBe(false);
+        const activity = runner.subagentEvents(spawn);
+        if (hasActivity) {
+          expect(activity?.findLast((item) => item.id === "toolu_sub_read")).toMatchObject({
+            kind: "tool-summary",
+            tool_name: "Read",
+            tool_status: "completed",
+          });
+        } else {
+          expect(activity).toBeNull();
+        }
         expect(items.filter((item) => item.id === spawn).at(-1)).toMatchObject({
           tool_name: "Agent",
           tool_status: "completed",

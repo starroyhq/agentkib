@@ -6,7 +6,7 @@ import {
   REMOTE_ROUTE,
   type ConversationReadStateUpdate,
 } from "@agentkib/runtime-protocol";
-import { PUSH_REF, type Credential, type PushSubscription } from "../access-state";
+import { hasPushContext, requestedPushSubscription, type Credential } from "../access-state";
 import { isReadStateUpdateBody } from "../read-state-request";
 import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { tryPairingCode } from "../pairing-code";
@@ -15,7 +15,6 @@ import { confirmedReadResultId, type ConversationResponse } from "../conversatio
 import { RuntimeRequestError } from "../../runtime-host";
 import { catalogReadRequest, snapshotField } from "../catalog-stream";
 import type { PushSendInput, PushSendResult } from "../relay/manager";
-import { pushPublicKey } from "../../push/envelope";
 import {
   LEAD_REPORT_TIMEOUT_MS,
   leadReportSummary,
@@ -87,6 +86,7 @@ function subscribedPushTargets(svc: WebAccessService, accountId?: string): PushT
         liveActivity: push.liveActivity,
         ...(push.approvalActions === 1 ? { approvalActions: 1 } : {}),
         ...(push.activityDetails === 1 ? { activityDetails: 1 } : {}),
+        ...(push.activityEnvelopeVersion === 2 ? { activityEnvelopeVersion: 2 } : {}),
         updatedAt: push.updatedAt,
       });
   }
@@ -137,9 +137,11 @@ export async function notificationAlertContext(
   target: PushTarget,
   session: NotificationActivitySession,
   kind: PushAlertKind,
+  forActivity = false,
 ): Promise<PushAlertContext | undefined> {
   const credential = notificationTarget(svc, target);
-  if (!credential?.push?.alerts || !session.workspace_id) return;
+  if (!credential?.push || !hasPushContext(credential.push, forActivity) || !session.workspace_id)
+    return;
   const workspaceId = session.workspace_id;
   const { hash, device } = credential;
   const boot = svc.bootId;
@@ -167,7 +169,7 @@ export async function notificationAlertContext(
     return { ...context, summary: leadReportSummary(wait) };
   }
   if (
-    credential.push.approvalActions !== 1 ||
+    (!forActivity && credential.push.approvalActions !== 1) ||
     (kind !== "approval" && kind !== "question") ||
     (session.agent === "claude-code" && session.continuation?.executionLocation === "terminal")
   )
@@ -191,6 +193,7 @@ export async function notificationAlertContext(
   )?.filter((interaction) => interaction.kind === kind);
   if (!(await svc.workspaceAllowed(workspaceId, svc.grant(hash))) || !isCurrent()) return;
   if (matching?.length !== 1) return context;
+  if (forActivity) return { ...context, interaction: matching[0] };
   return {
     ...svc.pushApprovalActions.project(matching[0]!, device.id, boot, undefined, target.updatedAt),
     ...context,
@@ -201,11 +204,18 @@ export async function notificationActivityForTarget(
   svc: WebAccessService,
   target: PushTarget,
   sessions: readonly NotificationActivitySession[],
+  observedStart?: (id: string) => number | undefined,
 ) {
   const credential = notificationTarget(svc, target);
   if (!credential?.push?.liveActivity) return;
-  const result = await notificationActivity(svc, credential.hash, sessions);
-  if (notificationTarget(svc, target) === credential) return result;
+  const scope = svc.readerScope();
+  const generation = svc.options.conversationHub?.scopeGeneration;
+  const isCurrent = () =>
+    svc.readerScope() === scope &&
+    svc.options.conversationHub?.scopeGeneration === generation &&
+    notificationTarget(svc, target) === credential;
+  const result = await notificationActivity(svc, credential.hash, sessions, observedStart);
+  if (isCurrent()) return { ...result, isCurrent };
 }
 
 export async function terminalInteractionPushSummary(
@@ -213,16 +223,10 @@ export async function terminalInteractionPushSummary(
   target: PushTarget,
   sessionId: string,
   kind: "approval" | "question",
+  forActivity = false,
 ): Promise<string | undefined> {
-  const credential = svc.credentials.find(
-    (entry) =>
-      entry.account?.sessionId === target.session &&
-      entry.push?.updatedAt === target.updatedAt &&
-      entry.push.publicKey === target.publicKey &&
-      entry.push.alerts &&
-      pushReady(svc, entry),
-  );
-  if (!credential) return;
+  const credential = notificationTarget(svc, target);
+  if (!credential || !hasPushContext(credential.push, forActivity)) return;
   const device = svc.grant(credential.hash);
   const scope = svc.readerScope();
   const session = await sessionScope(svc, sessionId, credential.hash, false);
@@ -280,36 +284,10 @@ export function pushReady(svc: WebAccessService, credential: Credential) {
  * the pairing. An identical subscription allows this phone to try again without changing its epoch.
  */
 async function subscribePush(svc: WebAccessService, hash: string, body: Record<string, unknown>) {
-  const fields = [
-    "publicKey",
-    "ref",
-    "alerts",
-    "liveActivity",
-    "approvalActions",
-    "activityDetails",
-  ];
-  if (
-    Object.keys(body).some((key) => !fields.includes(key)) ||
-    !pushPublicKey(body.publicKey) ||
-    typeof body.ref !== "string" ||
-    !PUSH_REF.test(body.ref) ||
-    typeof body.alerts !== "boolean" ||
-    typeof body.liveActivity !== "boolean" ||
-    (body.approvalActions !== undefined && body.approvalActions !== 1) ||
-    (body.activityDetails !== undefined && body.activityDetails !== 1)
-  )
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidPushSubscription);
+  const push = requestedPushSubscription(body);
+  if (!push) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidPushSubscription);
   svc.grant(hash);
   svc.rate(`push:${hash}`, 12);
-  const push: PushSubscription = {
-    publicKey: body.publicKey as string,
-    ref: body.ref,
-    alerts: body.alerts,
-    liveActivity: body.liveActivity,
-    ...(body.approvalActions === 1 ? { approvalActions: 1 } : {}),
-    ...(body.activityDetails === 1 ? { activityDetails: 1 } : {}),
-    updatedAt: Date.now(),
-  };
   const work = svc.adminQueue.then(async () => {
     const credential = svc.credentials.find((row) => row.hash === hash);
     if (!credential || svc.browsers.get(hash)?.ended)
@@ -323,7 +301,8 @@ async function subscribePush(svc: WebAccessService, hash: string, body: Record<s
       earlier.alerts === push.alerts &&
       earlier.liveActivity === push.liveActivity &&
       earlier.approvalActions === push.approvalActions &&
-      earlier.activityDetails === push.activityDetails
+      earlier.activityDetails === push.activityDetails &&
+      earlier.activityEnvelopeVersion === push.activityEnvelopeVersion
     )
       return { ...earlier, session: credential.account!.sessionId };
     // An unsubscribe followed by a same-clock resubscribe must not restore old action tokens.
@@ -367,6 +346,7 @@ async function notificationActivity(
   svc: WebAccessService,
   hash: string,
   sessions?: readonly NotificationActivitySession[],
+  observedStart?: (id: string) => number | undefined,
 ) {
   checkPairedHostScope(svc, hash);
   const device = svc.grant(hash);
@@ -386,6 +366,7 @@ async function notificationActivity(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.orchestrationUnavailable);
   return projectNotificationActivity(sessions ?? catalogRows ?? [], {
     workspaceIds: access.workspaces,
+    observedStart,
     versionScope: JSON.stringify([access.token, readerScope]),
   });
 }

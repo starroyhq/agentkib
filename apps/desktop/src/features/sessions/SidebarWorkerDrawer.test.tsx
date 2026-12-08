@@ -347,7 +347,8 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     });
   });
 
-  it("A8 / U290 & U294: shows amber pill above 10 workers and disables + at 32-worker cap or paused lead", () => {
+  it("A8 / U290 & U294: shows amber pill above 10 workers, exposes keyboard-focus hint, keeps + openable at 32-worker cap, and disables + when paused", async () => {
+    const user = userEvent.setup();
     const lead = makeSession({
       id: "lead-big",
       agent: "claude-code",
@@ -370,7 +371,23 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(amberBadge).not.toBeNull();
     expect(amberBadge).toHaveAttribute("title", workerDrawerCopy["zh-CN"].overTenNotice);
 
-    // 32 workers -> + button disabled with solid disabled styling (no opacity-50).
+    // Keyboard focus on drawer entry exposes the same U290 notice via accessible description & visible banner.
+    const toggleBtn = within(drawer).getByRole("button", { name: /Worker \(11\)/ });
+    fireEvent.focus(toggleBtn);
+    expect(toggleBtn).toHaveAccessibleDescription(workerDrawerCopy["zh-CN"].overTenNotice);
+    expect(drawer.querySelector("[data-worker-over-ten-notice]")).toHaveTextContent(
+      workerDrawerCopy["zh-CN"].overTenNotice,
+    );
+    fireEvent.blur(toggleBtn);
+    expect(drawer.querySelector("[data-worker-over-ten-notice]")).toBeNull();
+
+    // 32 workers -> + stays enabled and opens the existing full-capacity assignment dialog (P29 ⑧).
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-assignment-options") {
+        return { capable: true, remaining: 0, candidates: [] };
+      }
+      return { lead: null };
+    });
     const fullWorkers = Array.from({ length: PROJECT_AGENT_MAX_WORKERS }, (_, idx) =>
       makeSession({
         id: `full-${idx + 1}`,
@@ -394,6 +411,26 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const assignBtn = within(drawer).getByRole("button", {
       name: workerDrawerCopy["zh-CN"].assignLabel,
     });
+    expect(assignBtn).not.toBeDisabled();
+    await user.click(assignBtn);
+    const assignDialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(assignDialog).getByText(/名额已满/)).toBeVisible());
+    await user.keyboard("{Escape}");
+
+    // Paused lead keeps + disabled (unchanged until product decides).
+    hub.sessions = [
+      {
+        ...lead,
+        orchestration: { role: "lead", workers: 2, paused: true },
+      },
+      ...elevenWorkers.slice(0, 2),
+    ];
+    hub.selected = hub.sessions[0];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
     expect(assignBtn).toBeDisabled();
     expect(assignBtn.className).toContain("disabled:opacity-100");
   });
@@ -481,13 +518,105 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     );
   });
 
-  it("A10 / U273: enforces 100% solid surfaces with zero backdrop-filter and explicit high-contrast rules", () => {
+  it("A10 / U273: enforces 100% solid surfaces with zero backdrop-filter and compliant normal (>=4.5:1) and high-contrast (>=7:1) drag banners", () => {
     const css = readFileSync(join(here, "worker-drawer.css"), "utf8");
     expect(css).not.toMatch(/backdrop-filter/i);
     expect(css).toContain("@media (prefers-contrast: more)");
     expect(css).toContain('[data-theme="dark"]');
     expect(css).toContain("--worker-drawer-bg");
     expect(css).toContain("--worker-drawer-disabled-fg");
+
+    const hexContrast = (a: string, b: string) => {
+      const lum = (hex: string) => {
+        const clean = hex.trim().replace("#", "");
+        const [r, g, bl] = [0, 2, 4].map((i) => {
+          const v = parseInt(clean.slice(i, i + 2), 16) / 255;
+          return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      };
+      const [l1, l2] = [lum(a), lum(b)];
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const varsInBlock = (block: string) =>
+      Object.fromEntries(
+        [...block.matchAll(/(--worker-drawer-[\w-]+):\s*(#[0-9a-fA-F]{6});/g)].map((m) => [
+          m[1],
+          m[2].toLowerCase(),
+        ]),
+      );
+
+    const [normalPart, hcSection] = css.split("@media (prefers-contrast: more) {");
+    expect(hcSection).toBeDefined();
+    const hcPart = hcSection.split("\n}\n")[0]!;
+
+    const extractTheme = (part: string, theme: "light" | "dark") => {
+      const pattern =
+        theme === "light"
+          ? /:root\[data-theme="light"\]\s*\{([^}]+)\}/
+          : /:root\[data-theme="dark"\]\s*\{([^}]+)\}/;
+      return varsInBlock(part.match(pattern)?.[1] ?? "");
+    };
+
+    const light = extractTheme(normalPart, "light");
+    const dark = extractTheme(normalPart, "dark");
+    const hcLight = { ...light, ...extractTheme(hcPart, "light") };
+    const hcDark = { ...dark, ...extractTheme(hcPart, "dark") };
+
+    // Normal light & dark drag-in and drag-out banners >= 4.5:1
+    expect(
+      hexContrast(
+        light["--worker-drawer-drop-banner-fg"]!,
+        light["--worker-drawer-drop-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(
+        light["--worker-drawer-remove-banner-fg"]!,
+        light["--worker-drawer-remove-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(dark["--worker-drawer-drop-banner-fg"]!, dark["--worker-drawer-drop-banner-bg"]!),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(
+        dark["--worker-drawer-remove-banner-fg"]!,
+        dark["--worker-drawer-remove-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    // Enhanced contrast light & dark define explicit solid banner tokens and reach >= 7:1
+    const hcLightRaw = extractTheme(hcPart, "light");
+    const hcDarkRaw = extractTheme(hcPart, "dark");
+    expect(hcLightRaw["--worker-drawer-drop-banner-bg"]).toBeDefined();
+    expect(hcLightRaw["--worker-drawer-remove-banner-bg"]).toBeDefined();
+    expect(hcDarkRaw["--worker-drawer-drop-banner-bg"]).toBeDefined();
+    expect(hcDarkRaw["--worker-drawer-remove-banner-bg"]).toBeDefined();
+    expect(
+      hexContrast(
+        hcLight["--worker-drawer-drop-banner-fg"]!,
+        hcLight["--worker-drawer-drop-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(
+        hcLight["--worker-drawer-remove-banner-fg"]!,
+        hcLight["--worker-drawer-remove-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(
+        hcDark["--worker-drawer-drop-banner-fg"]!,
+        hcDark["--worker-drawer-drop-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(
+        hcDark["--worker-drawer-remove-banner-fg"]!,
+        hcDark["--worker-drawer-remove-banner-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
   });
 
   it("reads host-projected activeSessionProjectAgent without judging platform and saves worker role & drawer height", async () => {
@@ -607,4 +736,203 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       );
     },
   );
+
+  it("A1: disables drawer and blocks drop when host reports current session is not lead-capable (lead-not-controllable)", async () => {
+    const candidate = makeSession({
+      id: "claude-history",
+      agent: "claude-code",
+      title: "历史普通会话",
+    });
+    const peer = makeSession({
+      id: "peer-1",
+      agent: "codex",
+      title: "同项目会话",
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status" && params.sessionId === candidate.id) {
+        return {
+          lead: null,
+          capable: false,
+          eligibility: {
+            availability: { available: false, reason: "lead-not-controllable" },
+            actions: {},
+          },
+        };
+      }
+      return { lead: null, capable: true };
+    });
+    hub.sessions = [candidate, peer];
+    hub.selected = candidate;
+
+    const { container } = renderDirectory();
+    await waitFor(() =>
+      expect(container.querySelector("[data-worker-drawer]")).toHaveAttribute(
+        "data-worker-drawer-state",
+        "disabled",
+      ),
+    );
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const toggle = within(drawer).getByRole("button", { name: /Worker \(0\)/ });
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    // Dragging a same-project session over the disabled drawer never lights up accepted drop state.
+    const peerRow = screen.getByRole("button", { name: /同项目会话/ });
+    const dt = {
+      effectAllowed: "all",
+      dropEffect: "none",
+      setData: vi.fn(),
+      getData: vi.fn(() => ""),
+      types: [] as string[],
+    };
+    fireEvent.dragStart(peerRow, { dataTransfer: dt });
+    fireEvent.dragOver(drawer, { dataTransfer: dt });
+    expect(drawer).not.toHaveAttribute("data-drop-state", "valid");
+  });
+
+  it("refreshes worker live status and stop button while drawer stays open as worker starts and stops running", async () => {
+    const lead = makeSession({
+      id: "lead-live-status",
+      agent: "claude-code",
+      title: "主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const idleWorker = makeSession({
+      id: "w-live",
+      agent: "codex",
+      title: "动态 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+    });
+    let hostRunning = false;
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: lead.id,
+            paused: false,
+            pendingReports: 0,
+            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+            workers: [
+              {
+                sessionId: idleWorker.id,
+                name: "worker-1",
+                title: "动态 Worker",
+                status: hostRunning ? "running" : "idle",
+                stopEnabled: hostRunning,
+              },
+            ],
+            roleChanges: [],
+          },
+        };
+      }
+      return { ok: true };
+    });
+    hub.sessions = [lead, idleWorker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledWith({ operation: "lead-status", sessionId: lead.id }),
+    );
+    expect(drawer.querySelector('[data-worker-status="running"]')).toBeNull();
+    expect(within(drawer).queryByRole("button", { name: "停止" })).toBeNull();
+
+    // Same worker begins running in catalog while drawer stays open -> refetches lead-status & shows Stop.
+    hostRunning = true;
+    hub.sessions = [
+      lead,
+      {
+        ...idleWorker,
+        continuation: { status: "running", executionLocation: "agentkib" },
+      },
+    ];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    await waitFor(() =>
+      expect(drawer.querySelector('[data-worker-status="running"]')).not.toBeNull(),
+    );
+    expect(within(drawer).getByRole("button", { name: "停止" })).toBeVisible();
+
+    // Same worker finishes running in catalog -> refetches lead-status & hides Stop.
+    hostRunning = false;
+    hub.sessions = [lead, { ...idleWorker, continuation: undefined }];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    await waitFor(() => expect(within(drawer).queryByRole("button", { name: "停止" })).toBeNull());
+    expect(drawer.querySelector('[data-worker-status="running"]')).toBeNull();
+  });
+
+  it("disables Set role and Stop in drawer row when the lead's Agent provider is disabled on host", async () => {
+    const user = userEvent.setup();
+    const lead = makeSession({
+      id: "lead-disabled-provider",
+      agent: "claude-code",
+      title: "停用主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "w-provider-off",
+      agent: "codex",
+      title: "受限 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: lead.id,
+            paused: false,
+            pendingReports: 0,
+            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+            workers: [
+              {
+                sessionId: worker.id,
+                name: "worker-1",
+                title: "受限 Worker",
+                status: "running",
+                stopEnabled: true,
+              },
+            ],
+            roleChanges: [],
+          },
+        };
+      }
+      return { ok: true };
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({
+      workerDrawerOpen: true,
+      activeSessionProjectAgent: {
+        sessionId: lead.id,
+        lead: true,
+        worker: true,
+        providerDisabled: true,
+      },
+    });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const inlineStop = await within(drawer).findByRole("button", { name: "停止" });
+    expect(inlineStop).toBeDisabled();
+
+    const moreBtn = within(drawer).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].workerMenuLabel("受限 Worker"),
+    });
+    await user.click(moreBtn);
+    const setRoleItem = await screen.findByRole("menuitem", { name: "设置职责…" });
+    const stopItem = await screen.findByRole("menuitem", { name: "停止" });
+    expect(setRoleItem).toHaveAttribute("aria-disabled", "true");
+    expect(stopItem).toHaveAttribute("aria-disabled", "true");
+  });
 });

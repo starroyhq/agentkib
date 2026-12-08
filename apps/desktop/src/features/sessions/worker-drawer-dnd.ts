@@ -3,6 +3,7 @@ import {
   PROJECT_AGENT_MAX_WORKERS,
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
+import { isWorkspaceResumeRefusal } from "@agentkib/session-ui";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 
 /** Distinct MIME types isolate Worker Drawer drag-and-drop from sidebar reordering. */
@@ -15,10 +16,46 @@ export type WorkerDrawerDragPayload =
 
 export type HostSessionProjectAgent = {
   sessionId: string;
-  lead: boolean;
-  worker: boolean;
+  lead?: boolean;
+  worker?: boolean;
   providerDisabled?: boolean;
+  leadCapable?: boolean;
+  leadUnavailableReason?: string | null;
 };
+
+export function extractHostLeadEligibility(value: unknown): {
+  leadCapable?: boolean;
+  leadUnavailableReason?: string | null;
+} {
+  if (!value || typeof value !== "object") return {};
+  const record = value as {
+    capable?: unknown;
+    reason?: unknown;
+    eligibility?: { availability?: { available?: unknown; reason?: unknown } };
+  };
+  const availability = record.eligibility?.availability;
+  if (availability && typeof availability.available === "boolean") {
+    return {
+      leadCapable: availability.available,
+      leadUnavailableReason: availability.available
+        ? null
+        : typeof availability.reason === "string"
+          ? availability.reason
+          : "lead-not-controllable",
+    };
+  }
+  if (typeof record.capable === "boolean") {
+    return {
+      leadCapable: record.capable,
+      leadUnavailableReason: record.capable
+        ? null
+        : typeof record.reason === "string"
+          ? record.reason
+          : "lead-not-controllable",
+    };
+  }
+  return {};
+}
 
 export type WorkerDrawerModel =
   | { kind: "hidden" }
@@ -29,7 +66,9 @@ export type WorkerDrawerModel =
       selectedWorker?: ConversationSessionSummary;
       workers: ConversationSessionSummary[];
       readOnly: boolean;
+      providerDisabled: boolean;
       canAssign: boolean;
+      canOpenAssign: boolean;
       canOpenSettings: boolean;
       isAtCap: boolean;
       isPaused: boolean;
@@ -62,7 +101,9 @@ export function resolveHostProjectAgentLead(
   activeCapabilities?: HostSessionProjectAgent,
 ): boolean {
   if (session.projectAgent !== undefined) return session.projectAgent.lead === true;
-  if (activeCapabilities?.sessionId === session.id) return activeCapabilities.lead === true;
+  if (activeCapabilities?.sessionId === session.id && activeCapabilities.lead !== undefined) {
+    return activeCapabilities.lead === true;
+  }
   return sessionProviderDeclaration(session.agent)?.projectAgent?.lead === true;
 }
 
@@ -107,20 +148,22 @@ export function resolveWorkerDrawerModel({
       disabledProviders.has(ownerLead.agent) ||
       (activeCapabilities?.sessionId === ownerLead.id &&
         activeCapabilities.providerDisabled === true);
-    const canAssign =
+    const canOpenAssign =
       !readOnly &&
       !isPaused &&
-      !isAtCap &&
       !providerDisabled &&
       !ownerLead.archived &&
       ownerLead.availability === "readable";
+    const canAssign = canOpenAssign && !isAtCap;
     return {
       kind: "worker-team",
       ownerLead,
       selectedWorker: selected,
       workers,
       readOnly,
+      providerDisabled,
       canAssign,
+      canOpenAssign,
       canOpenSettings: !readOnly,
       isAtCap,
       isPaused,
@@ -141,19 +184,21 @@ export function resolveWorkerDrawerModel({
       disabledProviders.has(selected.agent) ||
       (activeCapabilities?.sessionId === selected.id &&
         activeCapabilities.providerDisabled === true);
-    const canAssign =
+    const canOpenAssign =
       !readOnly &&
       !isPaused &&
-      !isAtCap &&
       !providerDisabled &&
       !selected.archived &&
       selected.availability === "readable";
+    const canAssign = canOpenAssign && !isAtCap;
     return {
       kind: "lead",
       ownerLead: selected,
       workers,
       readOnly,
+      providerDisabled,
       canAssign,
+      canOpenAssign,
       canOpenSettings: !readOnly,
       isAtCap,
       isPaused,
@@ -164,6 +209,10 @@ export function resolveWorkerDrawerModel({
   const providerDisabled =
     disabledProviders.has(selected.agent) ||
     (activeCapabilities?.sessionId === selected.id && activeCapabilities.providerDisabled === true);
+  const hostLeadRejected =
+    activeCapabilities?.sessionId === selected.id &&
+    activeCapabilities.leadCapable === false &&
+    !isWorkspaceResumeRefusal(activeCapabilities.leadUnavailableReason);
   const temporarilyIneligible =
     Boolean(selected.remote) ||
     selected.archived ||
@@ -172,6 +221,7 @@ export function resolveWorkerDrawerModel({
     selected.origin === "execution" ||
     selected.origin === "auxiliary" ||
     providerDisabled ||
+    hostLeadRejected ||
     selected.continuation?.status === "unsupported";
   if (temporarilyIneligible) {
     return { kind: "disabled", session: selected };
@@ -183,7 +233,9 @@ export function resolveWorkerDrawerModel({
     ownerLead: selected,
     workers: [],
     readOnly: false,
+    providerDisabled: false,
     canAssign: true,
+    canOpenAssign: true,
     canOpenSettings: false,
     isAtCap: false,
     isPaused: false,

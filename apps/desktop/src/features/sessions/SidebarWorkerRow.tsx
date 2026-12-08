@@ -51,6 +51,7 @@ export function SidebarWorkerRow({
   detail,
   selected,
   readOnly,
+  providerDisabled = false,
   busy,
   onSelect,
   onStop,
@@ -63,6 +64,7 @@ export function SidebarWorkerRow({
   detail?: WorkerStatusDetail;
   selected: boolean;
   readOnly: boolean;
+  providerDisabled?: boolean;
   busy: boolean;
   onSelect: () => void;
   onStop: () => void;
@@ -88,7 +90,9 @@ export function SidebarWorkerRow({
     !readOnly &&
     statusKind === "running" &&
     (detail?.stopEnabled === true || (detail?.stopEnabled === undefined && stopAction !== false));
-  const stopDisabled = busy || (stopAction !== undefined && stopAction !== true);
+  const stopDisabled =
+    busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
+  const roleEditDisabled = busy || providerDisabled;
 
   const unavailableReason =
     detail?.eligibility && !detail.eligibility.availability.available
@@ -243,7 +247,7 @@ export function SidebarWorkerRow({
             className="z-80 min-w-36 bg-popover"
           >
             <DropdownMenuItem
-              disabled={busy}
+              disabled={roleEditDisabled}
               onClick={() => {
                 setMenuOpen(false);
                 onEditRole();

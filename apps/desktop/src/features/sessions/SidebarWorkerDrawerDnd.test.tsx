@@ -694,4 +694,148 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
       expect.objectContaining({ operation: "lead-assign-workers" }),
     );
   });
+
+  it("drops Worker onto an upper session row or workspace group header to open remove confirmation (not blocked by reorder)", async () => {
+    const user = userEvent.setup();
+    const lead = makeSession({
+      id: "lead-drop-targets",
+      title: "主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "w-drop-targets",
+      title: "待移出 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+    });
+    const upperPeer = makeSession({
+      id: "upper-peer",
+      title: "上方普通会话",
+    });
+    hub.sessions = [lead, worker, upperPeer];
+    hub.selected = lead;
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const workerRow = within(drawer).getByRole("button", { name: /^待移出 Worker$/ });
+    const peerRow = screen.getByRole("button", { name: /上方普通会话/ });
+    const groupHeading = container.querySelector<HTMLElement>(".session-workspace-heading")!;
+
+    // 1) Drop directly onto an upper session row button -> remove confirmation opens.
+    const dtOnRow = createDataTransfer();
+    fireEvent.dragStart(workerRow, { dataTransfer: dtOnRow });
+    fireEvent.dragOver(peerRow, { dataTransfer: dtOnRow });
+    fireEvent.drop(peerRow, { dataTransfer: dtOnRow });
+    const dialogFromRow = await screen.findByRole("alertdialog");
+    expect(within(dialogFromRow).getByText(/未派发的任务将被撤回/)).toBeVisible();
+    await user.click(within(dialogFromRow).getByRole("button", { name: "取消" }));
+
+    // 2) Drop directly onto a workspace group header -> remove confirmation opens.
+    const dtOnHeading = createDataTransfer();
+    fireEvent.dragStart(workerRow, { dataTransfer: dtOnHeading });
+    fireEvent.dragOver(groupHeading, { dataTransfer: dtOnHeading });
+    fireEvent.drop(groupHeading, { dataTransfer: dtOnHeading });
+    const dialogFromHeading = await screen.findByRole("alertdialog");
+    expect(within(dialogFromHeading).getByText(/未派发的任务将被撤回/)).toBeVisible();
+    await user.click(within(dialogFromHeading).getByRole("button", { name: "取消" }));
+  });
+
+  it("shows live running and pending-task consequences on drag-out even when catalog summary is idle", async () => {
+    const user = userEvent.setup();
+    const lead = makeSession({
+      id: "lead-detail-remove",
+      title: "主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    // Catalog summary looks idle, but host lead-status reports the worker is running & stoppable.
+    const worker = makeSession({
+      id: "w-live-running",
+      title: "后台运行中 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: lead.id,
+            paused: false,
+            pendingReports: 0,
+            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+            workers: [
+              {
+                sessionId: worker.id,
+                name: "worker-1",
+                title: "后台运行中 Worker",
+                status: "running",
+                stopEnabled: true,
+              },
+            ],
+            roleChanges: [],
+          },
+        };
+      }
+      return { ok: true };
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    // Wait for lead-status detail to populate.
+    await within(drawer).findByRole("button", { name: "停止" });
+
+    const workerRow = within(drawer).getByRole("button", { name: /^后台运行中 Worker$/ });
+    const dt = createDataTransfer();
+    fireEvent.dragStart(workerRow, { dataTransfer: dt });
+    fireEvent.dragOver(upperTree, { dataTransfer: dt });
+    fireEvent.drop(upperTree, { dataTransfer: dt });
+
+    const confirm = await screen.findByRole("alertdialog");
+    expect(within(confirm).getByText(/当前正在运行的一轮会继续跑完/)).toBeVisible();
+    expect(within(confirm).getByText(/未派发的任务将被撤回/)).toBeVisible();
+    await user.click(within(confirm).getByRole("button", { name: "取消" }));
+  });
+
+  it("U290: shows transient over-10 notice even when quickly dropping the 11th worker onto a collapsed drawer", async () => {
+    const lead = makeSession({
+      id: "lead-10",
+      title: "十人主控",
+      orchestration: { role: "lead", workers: 10, paused: false },
+    });
+    const tenWorkers = Array.from({ length: 10 }, (_, idx) =>
+      makeSession({
+        id: `w10-${idx + 1}`,
+        title: `Worker ${idx + 1}`,
+        orchestration: { role: "worker", leadId: lead.id, name: `w${idx + 1}` },
+      }),
+    );
+    const eleventh = makeSession({ id: "cand-11", agent: "codex", title: "第 11 个会话" });
+    hub.sessions = [lead, ...tenWorkers, eleventh];
+    hub.selected = lead;
+    // Drawer starts collapsed and user drops immediately (before 350ms hover-expand timer).
+    useSessionViewStore.setState({ workerDrawerOpen: false });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const candRow = screen.getByRole("button", { name: /第 11 个会话/ });
+
+    const dt = createDataTransfer();
+    fireEvent.dragStart(candRow, { dataTransfer: dt });
+    fireEvent.dragOver(drawer, { dataTransfer: dt });
+    fireEvent.drop(drawer, { dataTransfer: dt });
+
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledWith({
+        operation: "lead-assign-workers",
+        sessionId: lead.id,
+        workers: [eleventh.id],
+      }),
+    );
+    // Transient U290 notice must appear even while drawer stays collapsed.
+    await waitFor(() =>
+      expect(drawer.querySelector("[data-worker-over-ten-notice]")).toHaveTextContent(
+        workerDrawerCopy["zh-CN"].overTenNotice,
+      ),
+    );
+  });
 });

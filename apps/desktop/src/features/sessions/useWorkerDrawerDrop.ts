@@ -7,6 +7,7 @@ import {
 } from "@agentkib/session-ui";
 import type {
   ProjectAgentLeadEligibility,
+  ProjectAgentState,
   ProjectAgentWorkerEligibility,
 } from "@agentkib/web-client";
 import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
@@ -117,6 +118,7 @@ export function useWorkerDrawerDrop({
   targetGroupId,
   drawerOpen,
   setDrawerOpen,
+  getWorkerDetail,
   onChanged,
   onStatusChanged,
 }: {
@@ -127,6 +129,10 @@ export function useWorkerDrawerDrop({
   targetGroupId?: string;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
+  getWorkerDetail?: (
+    leadId: string,
+    workerId: string,
+  ) => ProjectAgentState["workers"][number] | undefined;
   onChanged: () => void | Promise<void>;
   onStatusChanged?: () => void;
 }) {
@@ -494,7 +500,7 @@ export function useWorkerDrawerDrop({
     async (
       leadId: string,
       worker: ConversationSessionSummary,
-      liveStatus?: string,
+      detail?: ProjectAgentState["workers"][number],
     ): Promise<void> => {
       if (lockRef.current || !dialogs) return;
       if (!hasProjectAgentControl()) return;
@@ -504,17 +510,23 @@ export function useWorkerDrawerDrop({
       setInFlightWorkerId(worker.id);
       try {
         const title = displaySessionTitle(worker.title, tr);
-        const status = liveStatus ?? worker.continuation?.status;
-        const activeTurnOrQueue =
-          status === "running" ||
-          status === "starting" ||
-          status === "awaiting-approval" ||
-          status === "waiting-input" ||
+        const liveDetail = detail ?? getWorkerDetail?.(leadId, worker.id);
+        const liveStatus = liveDetail?.status;
+        const catalogStatus = worker.continuation?.status;
+        const isActiveStatus = (value: string | undefined) =>
+          value === "running" ||
+          value === "starting" ||
+          value === "awaiting-approval" ||
+          value === "waiting-input";
+        const hasRunningTurn =
+          liveDetail?.stopEnabled === true ||
+          isActiveStatus(liveStatus) ||
+          isActiveStatus(catalogStatus) ||
           worker.externalTurn?.status === "running";
         const baseDescription = management.removeConfirm(title);
-        const description = activeTurnOrQueue
-          ? `${baseDescription} ${copy.removeRunningNote}`
-          : baseDescription;
+        const description = `${baseDescription} ${
+          hasRunningTurn ? copy.removeRunningNote : copy.removePendingNote
+        }`;
         const accepted = await dialogs.confirm({
           title: management.removeWorker,
           description,
@@ -544,7 +556,17 @@ export function useWorkerDrawerDrop({
         }
       }
     },
-    [copy.removeRunningNote, dialogs, locale, management, onChanged, onStatusChanged, tr],
+    [
+      copy.removePendingNote,
+      copy.removeRunningNote,
+      dialogs,
+      getWorkerDetail,
+      locale,
+      management,
+      onChanged,
+      onStatusChanged,
+      tr,
+    ],
   );
 
   const handleUpperDragOver = useCallback((event: DragEvent) => {

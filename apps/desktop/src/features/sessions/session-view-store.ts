@@ -142,6 +142,7 @@ function persistWorkerDrawerHeight(height: number) {
   storeDirectoryPreference(WORKER_DRAWER_HEIGHT_STORAGE_KEY, clamped);
 }
 
+// Compatibility: Remove legacy collapsed-leads preference key after P29 retired sidebar subtrees.
 function removeRetiredCollapsedLeads() {
   try {
     localStorage?.removeItem(RETIRED_COLLAPSED_LEADS_STORAGE_KEY);
@@ -194,6 +195,10 @@ export const useSessionViewStore = create<{
   openWorkerDrawer: (options?: { focus?: boolean }) => void;
   setWorkerDrawerHeight: (height: number) => void;
   setActiveSessionProjectAgent: (info: HostSessionProjectAgent | undefined) => void;
+  updateActiveSessionLeadStatus: (
+    sessionId: string,
+    status: { leadCapable?: boolean; leadUnavailableReason?: string | null },
+  ) => void;
   revealSession: (session: ConversationSessionSummary) => void;
   setAgent: (agent: AgentKind | "all") => void;
   setHost: (host: string) => void;
@@ -256,7 +261,46 @@ export const useSessionViewStore = create<{
     persistWorkerDrawerHeight(clamped);
     set({ workerDrawerHeight: clamped });
   },
-  setActiveSessionProjectAgent: (activeSessionProjectAgent) => set({ activeSessionProjectAgent }),
+  setActiveSessionProjectAgent: (next) =>
+    set((state) => {
+      if (!next) return { activeSessionProjectAgent: undefined };
+      const current = state.activeSessionProjectAgent;
+      if (current?.sessionId === next.sessionId) {
+        return {
+          activeSessionProjectAgent: {
+            ...current,
+            ...next,
+          },
+        };
+      }
+      return { activeSessionProjectAgent: next };
+    }),
+  updateActiveSessionLeadStatus: (sessionId, status) =>
+    set((state) => {
+      const current = state.activeSessionProjectAgent;
+      if (current?.sessionId === sessionId) {
+        if (
+          current.leadCapable === status.leadCapable &&
+          current.leadUnavailableReason === status.leadUnavailableReason
+        ) {
+          return state;
+        }
+        return {
+          activeSessionProjectAgent: {
+            ...current,
+            leadCapable: status.leadCapable,
+            leadUnavailableReason: status.leadUnavailableReason,
+          },
+        };
+      }
+      return {
+        activeSessionProjectAgent: {
+          sessionId,
+          leadCapable: status.leadCapable,
+          leadUnavailableReason: status.leadUnavailableReason,
+        },
+      };
+    }),
   revealSession: (session) => {
     if (!isSessionListed(session, { execution: get().execution })) return;
     if (!get().collections && sessionCollection(session.workspace_id)) return;

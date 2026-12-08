@@ -132,10 +132,10 @@ export function useSessionDirectoryOrder(hub: {
     );
   };
   const dropBefore = (event: DragEvent, target: DirectoryDragEntry, visibleIds?: string[]) => {
-    event.preventDefault();
-    event.stopPropagation();
     const source = draggedEntry.current;
     if (!source || source.kind !== target.kind) return;
+    event.preventDefault();
+    event.stopPropagation();
     if (source.kind === "workspace" && target.kind === "workspace") {
       if (groupHost(source.workspaceId) !== groupHost(target.workspaceId)) {
         finishDrag();

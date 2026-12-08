@@ -16,6 +16,7 @@ export interface WorkerDrawerCopy {
   setRoleMenu: string;
   backToLeadLabel: (title: string) => string;
   removeRunningNote: string;
+  removePendingNote: string;
   firstAssignTitle: string;
   leadWorkersCountLabel: (count: number) => string;
   workerUnavailable: string;
@@ -39,6 +40,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     setRoleMenu: "设置职责…",
     backToLeadLabel: (title) => `返回主控 ${title}`,
     removeRunningNote: "当前正在运行的一轮会继续跑完但不再汇报，宿主队列里未派发的任务将被撤回。",
+    removePendingNote: "宿主队列里如有未派发的任务将被撤回。",
     firstAssignTitle: "设为项目 Agent",
     leadWorkersCountLabel: (count) => `${count} 个 Worker`,
     workerUnavailable: "状态未知",
@@ -60,6 +62,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     setRoleMenu: "設定職責…",
     backToLeadLabel: (title) => `返回主控 ${title}`,
     removeRunningNote: "目前執行中的這一輪會繼續跑完但不再回報，宿主佇列中未派發的任務會被撤回。",
+    removePendingNote: "宿主佇列中如有未派發的任務會被撤回。",
     firstAssignTitle: "設為專案 Agent",
     leadWorkersCountLabel: (count) => `${count} 個 Worker`,
     workerUnavailable: "狀態未知",
@@ -82,6 +85,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     backToLeadLabel: (title) => `リード ${title} に戻る`,
     removeRunningNote:
       "実行中のターンは完了まで継続しますが報告されなくなり、ホストキュー内の未配信タスクは取り消されます。",
+    removePendingNote: "ホストキュー内に未配信のタスクがある場合は取り消されます。",
     firstAssignTitle: "プロジェクト Agent にする",
     leadWorkersCountLabel: (count) => `ワーカー ${count} 件`,
     workerUnavailable: "状態不明",
@@ -104,6 +108,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     backToLeadLabel: (title) => `Back to Lead ${title}`,
     removeRunningNote:
       "The running turn finishes without reporting, and pending tasks in the host queue are recalled.",
+    removePendingNote: "Any pending tasks in the host queue will be recalled.",
     firstAssignTitle: "Make Project Agent",
     leadWorkersCountLabel: (count) => `${count} ${count === 1 ? "Worker" : "Workers"}`,
     workerUnavailable: "Status unknown",

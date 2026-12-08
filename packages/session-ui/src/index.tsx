@@ -163,6 +163,10 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export {
+  WorkerRoleEditor,
+  type WorkerRoleEditorComponents,
+} from "./conversation/sessions/worker-role-editor";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,

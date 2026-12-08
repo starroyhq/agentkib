@@ -598,4 +598,33 @@ describe("remote catalog and history isolation", () => {
     expect(result.current.sessions).toHaveLength(1);
     expect(request).toHaveBeenCalledExactlyOnceWith({ operation: "catalog", id: "host-a" });
   });
+
+  it("advances per-host epochs only on that host's invalidation or reconnect, not on catalogVersion refresh", async () => {
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a"), host("host-b")]) });
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion: "aa".repeat(32) });
+    await refreshRemoteCatalog("host-a", true);
+    const epochA0 = useRemoteCatalogStore.getState().hostEpochs["host-a"] ?? 0;
+    const epochB0 = useRemoteCatalogStore.getState().hostEpochs["host-b"] ?? 0;
+
+    // Periodic catalog refresh changing catalogVersion does not advance hostEpochs.
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion: "bb".repeat(32) });
+    await refreshRemoteCatalog("host-a", true);
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-a"] ?? 0).toBe(epochA0);
+
+    // Invalidating host-b does not advance host-a's epoch.
+    invalidateRemoteHost("host-b");
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-a"] ?? 0).toBe(epochA0);
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-b"]).toBe(epochB0 + 1);
+
+    // Going offline then back online advances only host-a's epoch.
+    useRemoteStore.setState({
+      snapshot: snapshot([host("host-a", "offline"), host("host-b", "online")]),
+    });
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-a"] ?? 0).toBe(epochA0);
+    useRemoteStore.setState({
+      snapshot: snapshot([host("host-a", "online"), host("host-b", "online")]),
+    });
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-a"]).toBe(epochA0 + 1);
+    expect(useRemoteCatalogStore.getState().hostEpochs["host-b"]).toBe(epochB0 + 1);
+  });
 });

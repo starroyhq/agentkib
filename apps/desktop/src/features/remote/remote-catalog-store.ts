@@ -17,11 +17,13 @@ interface CachedCatalog extends RemoteCatalog {
 interface RemoteCatalogState {
   catalogs: Record<string, CachedCatalog>;
   errors: Record<string, string>;
+  hostEpochs: Record<string, number>;
   revision: number;
 }
 export const useRemoteCatalogStore = create<RemoteCatalogState>(() => ({
   catalogs: {},
   errors: {},
+  hostEpochs: {},
   revision: 0,
 }));
 const epochs = new Map<string, number>();
@@ -98,7 +100,12 @@ export function invalidateRemoteHost(id: string) {
     const errors = { ...state.errors };
     delete catalogs[id];
     delete errors[id];
-    return { catalogs, errors, revision: state.revision + 1 };
+    return {
+      catalogs,
+      errors,
+      hostEpochs: { ...state.hostEpochs, [id]: (state.hostEpochs[id] ?? 0) + 1 },
+      revision: state.revision + 1,
+    };
   });
 }
 
@@ -106,10 +113,23 @@ export function invalidateRemoteHost(id: string) {
 useRemoteStore.subscribe((state, previous) => {
   if (state.snapshot === previous.snapshot || !state.snapshot) return;
   const old = previous.snapshot?.connections ?? [];
+  const reconnected: string[] = [];
   for (const host of old) {
     const next = state.snapshot.connections.find((item) => item.id === host.id);
     if (retained(host) && !retained(next)) invalidateRemoteHost(host.id);
-    else if (next?.status === "online" && host.status !== "online") retryAt.delete(host.id);
+    else if (next?.status === "online" && host.status !== "online") {
+      retryAt.delete(host.id);
+      reconnected.push(host.id);
+    }
+  }
+  if (reconnected.length) {
+    useRemoteCatalogStore.setState((catalogState) => {
+      const hostEpochs = { ...catalogState.hostEpochs };
+      for (const id of reconnected) {
+        hostEpochs[id] = (hostEpochs[id] ?? 0) + 1;
+      }
+      return { hostEpochs };
+    });
   }
 });
 

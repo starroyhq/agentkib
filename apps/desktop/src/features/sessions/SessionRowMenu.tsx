@@ -152,10 +152,8 @@ export function SessionRowMenu({
     session.archived ||
     session.sidechain;
   const currentScope = useDesktopReadScope();
-  const remoteScopeToken = useRemoteCatalogStore((state) =>
-    session.remote
-      ? `${state.catalogs[session.remote.host_id]?.catalogVersion ?? ""}:${state.revision}`
-      : "",
+  const remoteHostEpoch = useRemoteCatalogStore((state) =>
+    session.remote ? (state.hostEpochs[session.remote.host_id] ?? 0) : 0,
   );
   const readStateMark: SessionManagementRowMenuProps["readStateMark"] = session.remote
     ? {
@@ -224,7 +222,7 @@ export function SessionRowMenu({
         capabilitiesCache={windowConversation?.menuCapabilitiesCache}
         capabilitiesCacheScope={
           session.remote
-            ? `remote:${session.remote.host_id}:${remoteScopeToken}`
+            ? `remote:${session.remote.host_id}:${remoteHostEpoch}`
             : currentScope.ready
               ? currentScope.key
               : ""

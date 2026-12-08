@@ -13,7 +13,11 @@ import {
   DesktopConversationWindowProvider,
   useDesktopConversationWindow,
 } from "./DesktopConversationWindow";
-import { useRemoteCatalogStore } from "@/features/remote/remote-catalog-store";
+import {
+  invalidateRemoteHost,
+  useRemoteCatalogStore,
+} from "@/features/remote/remote-catalog-store";
+import { useRemoteStore } from "@/features/remote/remote-store";
 import { SessionRowMenu } from "./SessionRowMenu";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 
@@ -1990,9 +1994,130 @@ describe("a session row's menu on the desktop", () => {
     );
   });
 
-  it("includes the remote host catalog version in paired remote cache scope so host restarts invalidate cached entries", async () => {
-    const previousRemoteState = useRemoteCatalogStore.getState();
+  it("keeps an open paired remote menu steady and reuses cache across catalog version refreshes and other-host invalidations", async () => {
+    const previousRemoteCatalog = useRemoteCatalogStore.getState();
+    const previousRemoteStore = useRemoteStore.getState();
     try {
+      useRemoteCatalogStore.setState({
+        catalogs: {
+          "peer-1": {
+            workspaces: [],
+            sessions: [],
+            catalogVersion: "aa".repeat(32),
+            syncedAt: "2026-12-07T00:00:00Z",
+          },
+          "peer-2": {
+            workspaces: [],
+            sessions: [],
+            catalogVersion: "11".repeat(32),
+            syncedAt: "2026-12-07T00:00:00Z",
+          },
+        },
+        errors: {},
+        revision: 1,
+      });
+      const remoteSession = {
+        ...summary("codex"),
+        remote: {
+          host_id: "peer-1",
+          host_name: "Studio Mac",
+          original_id: "remote-1",
+          online: true,
+          last_synced_at: "2026-12-07T00:00:00Z",
+        },
+      };
+      client.sessionCapabilities.mockResolvedValueOnce({
+        sessionId: "session",
+        features: { rename: { available: true }, delete: { available: false } },
+      });
+      render(
+        <AppDialogProvider>
+          <DesktopConversationWindowProvider>
+            <SessionRowMenu session={remoteSession} />
+          </DesktopConversationWindowProvider>
+        </AppDialogProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: copy.rowMenu });
+      fireEvent.click(trigger);
+      await act(async () => {
+        await client.sessionCapabilities.mock.results.at(-1)?.value;
+      });
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(1);
+
+      // While the menu stays open, peer-1's catalogVersion changes on a periodic refresh
+      // and another paired host (peer-2) is invalidated, bumping global revision.
+      act(() => {
+        useRemoteCatalogStore.setState((state) => ({
+          catalogs: {
+            ...state.catalogs,
+            "peer-1": {
+              workspaces: [],
+              sessions: [],
+              catalogVersion: "bb".repeat(32),
+              syncedAt: "2026-12-07T00:00:10Z",
+            },
+          },
+        }));
+        invalidateRemoteHost("peer-2");
+      });
+
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(1);
+
+      // Reopening after catalogVersion changed still reuses the cached capabilities immediately
+      // while silently refreshing in the background.
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      const silentRefresh = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(silentRefresh.promise);
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+    } finally {
+      useRemoteCatalogStore.setState(previousRemoteCatalog, true);
+      useRemoteStore.setState(previousRemoteStore, true);
+    }
+  });
+
+  it("invalidates a paired remote host's capability cache when that host reconnects or is invalidated", async () => {
+    const previousRemoteCatalog = useRemoteCatalogStore.getState();
+    const previousRemoteStore = useRemoteStore.getState();
+    const remoteSnapshot = (status: "online" | "offline") => ({
+      local: { id: "local", name: "This Mac", enabled: false, address: null },
+      interfaces: [],
+      discovered: [],
+      pending: [],
+      authorized: [],
+      connections: [
+        {
+          id: "peer-1",
+          name: "Studio Mac",
+          address: "192.168.1.20:43100",
+          status,
+          last_seen: 1_700_000_000,
+          error: null,
+        },
+      ],
+      pairing_code: null,
+      pairing_expires_at: null,
+    });
+    try {
+      useRemoteStore.setState({ snapshot: remoteSnapshot("online") });
       useRemoteCatalogStore.setState({
         catalogs: {
           "peer-1": {
@@ -2037,26 +2162,48 @@ describe("a session row's menu on the desktop", () => {
       );
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
+      // Peer goes offline and reconnects (e.g. peer restarted): cached capabilities must not be reused.
       act(() => {
-        useRemoteCatalogStore.setState({
-          catalogs: {
-            "peer-1": {
-              workspaces: [],
-              sessions: [],
-              catalogVersion: "bb".repeat(32),
-              syncedAt: "2026-12-07T00:05:00Z",
-            },
-          },
-          errors: {},
-          revision: 2,
-        });
+        useRemoteStore.setState({ snapshot: remoteSnapshot("offline") });
+        useRemoteStore.setState({ snapshot: remoteSnapshot("online") });
       });
 
-      const pending = deferred<{
+      const pendingAfterReconnect = deferred<{
         sessionId: string;
         features: Record<string, { available: boolean }>;
       }>();
-      client.sessionCapabilities.mockReturnValueOnce(pending.promise);
+      client.sessionCapabilities.mockReturnValueOnce(pendingAfterReconnect.promise);
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+        "aria-busy",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      await act(async () => {
+        pendingAfterReconnect.resolve({
+          sessionId: "session",
+          features: { rename: { available: true }, delete: { available: false } },
+        });
+        await pendingAfterReconnect.promise;
+      });
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+      // Explicit host invalidation also invalidates cached capabilities for that host.
+      act(() => {
+        invalidateRemoteHost("peer-1");
+      });
+      const pendingAfterInvalidate = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValueOnce(pendingAfterInvalidate.promise);
       fireEvent.click(trigger);
       expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
         "aria-busy",
@@ -2067,7 +2214,8 @@ describe("a session row's menu on the desktop", () => {
         "true",
       );
     } finally {
-      useRemoteCatalogStore.setState(previousRemoteState);
+      useRemoteCatalogStore.setState(previousRemoteCatalog, true);
+      useRemoteStore.setState(previousRemoteStore, true);
     }
   });
 });

@@ -19,6 +19,11 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
+import {
+  validateSessionActionSnapshot,
+  type SessionActionSnapshot,
+} from "../electron/main/web/session-control-reasons";
 import {
   CodexAppServerError,
   CodexAppServerSession,
@@ -3871,6 +3876,135 @@ describe("Codex Plan mode", () => {
         ...(fields.mode ? { collaborationMode: { mode: fields.mode } } : {}),
       });
       expect(commandOperations(f.root, f.summary.id)).toEqual(["settings", "send"]);
+    },
+  );
+
+  it("uses the live Codex settings watermark at the Web gateway and the native write boundary", async () => {
+    const f = fixture();
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    server.complete();
+    const form = await settingsState(f);
+    const target = { sessionId: f.summary.id, workspaceId: f.summary.workspace_id };
+    const executionMode = "codex-managed";
+    expect(form).toMatchObject({
+      ...target,
+      executionMode,
+      runtimeBootId: (await f.live()).runtimeBootId,
+    });
+    expect(Number.isSafeInteger(form.settingsRevisionFloor)).toBe(true);
+    expect(form.settingsRevisionFloor).toBeLessThanOrEqual(form.revision);
+    const gateway = (snapshot: SessionActionSnapshot, expectedRevision: number) =>
+      validateSessionActionSnapshot(
+        { ...target, operation: "settings", body: { expectedRevision } },
+        snapshot,
+        { available: true },
+        executionMode,
+      );
+    const updateUsage = (totalTokens: number) =>
+      server.emit("notification", {
+        method: "thread/tokenUsage/updated",
+        params: { threadId: nativeId, tokenUsage: { total: { totalTokens } } },
+      });
+    updateUsage(10);
+    const observed = (await settingsState(f)) as SessionActionSnapshot;
+    expect(observed.revision).toBeGreaterThan(form.revision);
+    expect(observed.settingsRevisionFloor).toBe(form.settingsRevisionFloor);
+    expect(() => gateway(observed, form.revision)).not.toThrow();
+    expect(
+      validateEmbeddedControl({
+        sessionId: target.sessionId,
+        executionMode,
+        request: {
+          operation: "settings",
+          legacyCodex: false,
+          settings: { body: { expectedRevision: form.revision, mode: "plan" }, state: observed },
+        },
+        verified: {},
+        fullAccess: true,
+      }),
+    ).toMatchObject({ result: { settings: { mode: "plan" } } });
+    await expect(control(f, "send", { expectedRevision: form.revision })).rejects.toThrow(
+      "stale-or-disabled-control",
+    );
+    f.intercept((method) => {
+      if (method === "model/list") updateUsage(20);
+    });
+
+    await expect(
+      control(f, "settings", { expectedRevision: form.revision, mode: "plan" }),
+    ).resolves.toMatchObject({ accepted: true });
+    const saved = await settingsState(f);
+    expect(saved.settings).toMatchObject({ selected: { mode: "plan" } });
+    expect(saved.revision).toBeGreaterThan(observed.revision);
+    expect(await f.live()).toMatchObject({ tokenUsage: { total: { totalTokens: 20 } } });
+
+    f.intercept(() => undefined);
+    server.emit("notification", {
+      method: "thread/settings/updated",
+      params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+    });
+    const changed = (await settingsState(f)) as SessionActionSnapshot;
+    expect(changed.settingsRevisionFloor).toBeGreaterThan(saved.revision);
+    expect(() => gateway(changed, saved.revision)).toThrow(REMOTE_ERROR_CODES.staleState);
+  });
+
+  it("rejects Codex settings when the runtime changes settings during final admission", async () => {
+    const f = fixture();
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    server.complete();
+    const form = await settingsState(f);
+    f.intercept((method) => {
+      if (method === "model/list")
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+        });
+    });
+
+    await expect(
+      control(f, "settings", { expectedRevision: form.revision, mode: "plan" }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
+      mode: null,
+      native_settings: { model: "model-b" },
+    });
+  });
+
+  it.each(["settings", "turn", "owner", "target"] as const)(
+    "rejects a Codex settings form after a substantive %s change",
+    async (change) => {
+      const f = fixture();
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      server.complete();
+      const form = await settingsState(f);
+      if (change === "settings") {
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: { model: "model-b" } },
+        });
+      } else if (change === "turn") {
+        expect(await control(f, "send")).toMatchObject({ accepted: true });
+        server.complete();
+      } else {
+        const record = readManagedRecord(f.root, f.summary.id)!;
+        if (change === "owner") saveManagedRecord(f.root, { ...record, released: true });
+        else saveManagedRecord(f.root, { ...record, native_id: forkId });
+      }
+      let rejected: unknown;
+      try {
+        rejected = await control(f, "settings", { expectedRevision: form.revision, mode: "plan" });
+      } catch (error) {
+        rejected = error;
+      }
+      if (rejected instanceof Error)
+        expect(rejected.message).toMatch(
+          /stale-or-disabled-control|native-session-unconfirmed|session-unavailable/,
+        );
+      else expect(rejected).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({ mode: null });
     },
   );
 

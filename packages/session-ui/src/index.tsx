@@ -142,6 +142,16 @@ export {
   type SessionManagementRowMenuProps,
 } from "./conversation/catalog/session-row-menu";
 export {
+  CAPABILITY_READ_TIMEOUT_MS,
+  MenuCapabilitySkeleton,
+  SessionMenuCapabilitiesCacheProvider,
+  createSessionMenuCapabilitiesCache,
+  useSessionMenuCapabilitiesCache,
+  type SessionMenuCapabilitiesCache,
+  type SessionMenuCapabilityView,
+} from "./conversation/catalog/session-menu-capabilities";
+export { sessionDeleteDetail } from "./agents/session-delete-copy";
+export {
   SessionReader,
   type ReaderContextUsageProps,
 } from "./conversation/sessions/session-reader";
@@ -533,7 +543,8 @@ export {
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
 } from "./session-detail-composer";
-export { SessionActivities, SessionActivityButton } from "./session-activities";
+export { SessionActivitiesProvider, SessionActivityButton } from "./session-activities";
+export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
 export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";

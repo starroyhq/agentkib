@@ -61,6 +61,7 @@ import {
   idlePromptReply,
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
 import {
   dshRefusal,
   queueDshPlainSend,
@@ -2000,7 +2001,7 @@ export class DshBridge {
     const goalChanged = new Set(report.goalChanged ?? []);
     const settingsChanged = new Set(report.settingsChanged ?? []);
     for (const id of new Set([...changed, ...historyChanged, ...goalChanged, ...settingsChanged])) {
-      if (revised.has(id)) this.#touch(id);
+      if (revised.has(id) || settingsChanged.has(id)) this.#touch(id);
       this.#publish(id, historyChanged.has(id), queueChanged.has(id), [
         ...(goalChanged.has(id) ? ["goal"] : []),
         ...(settingsChanged.has(id) ? ["settings"] : []),
@@ -3587,9 +3588,10 @@ export class DshBridge {
       return cached.catalog;
     const listing = await this.#readChildren(id, nativeId, runtime);
     if (!listing) return cached?.catalog ?? empty;
-    this.#children.set(nativeId, { runtime: runtime.token, at: Date.now(), ...listing });
+    const catalog = dshSubagentCatalog(listing.catalog);
+    this.#children.set(nativeId, { ...listing, runtime: runtime.token, at: Date.now(), catalog });
     if (this.#children.size > 64) this.#children.delete(this.#children.keys().next().value!);
-    return listing.catalog;
+    return catalog;
   }
 
   async #queryChildren(
@@ -3611,17 +3613,14 @@ export class DshBridge {
       ids.set(childId, child.sessionId);
       return {
         id: childId,
-        name: child.label?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || "DeepSeek Harness",
+        name: child.label?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() ?? "",
         agent: "deepseek-harness",
         status: child.status,
         ...(updatedAt ? { updatedAt } : {}),
         readable: true,
       };
     });
-    return {
-      ids,
-      catalog: { version: 1, sessionId: id, agents, truncated: parsed.data.truncated },
-    };
+    return { ids, catalog: dshActivityCatalog(id, agents, parsed.data.truncated) };
   }
   /** One page of a child's history, read like any DSH session's. */
   async #subagentEvents(

@@ -116,11 +116,11 @@
     },
     {
       "id": "outcome-unknown",
-      "description": "Host or transport cannot confirm whether the decision was dispatched; client must reconcile only and never render not-delivered or replay automatically.",
+      "description": "Host finds an unresolved receipt for the same interaction submission and returns outcome_unknown without a reason field. Reconcile only, with no automatic replay.",
       "response": {
         "httpStatus": 409,
         "error": "outcome_unknown",
-        "reason": "control-outcome-unconfirmed",
+        "reason": null,
         "controlOutcome": "unknown"
       },
       "expected": {

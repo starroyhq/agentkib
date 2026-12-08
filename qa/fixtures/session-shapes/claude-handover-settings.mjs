@@ -200,6 +200,7 @@ function stageLedger({
   turnId,
   settingsRequestId,
   settingsRowId = null,
+  queue = null,
 }) {
   const file = path.join(privateDirectory(dataDir, "codex-managed"), "executions.sqlite");
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -259,6 +260,23 @@ function stageLedger({
     for (let index = 0; index < 3; index++) put(randomUUID(), "settings", true);
     put(turnId, "send", true);
     put(settingsRequestId, "settings", false, settingsRowId);
+    // U118: A left dispatched by the previous backend with no native record; B still queued.
+    if (queue) put(queue.dispatchedRequestId, "send", false);
+    const item = (id, requestId, status, input) => ({
+      id,
+      requestId,
+      deviceId,
+      originDeviceId: deviceId,
+      originRequestId: requestId,
+      kind: "queue",
+      status,
+      input,
+      requiresAttachments: false,
+      createdAt,
+      ...(status === "dispatched" && { dispatchedAt: Date.parse(createdAt) }),
+      report: null,
+      usage: null,
+    });
     db.prepare("INSERT INTO claude_host_states(session_id,record) VALUES(?,?)").run(
       sessionId,
       JSON.stringify({
@@ -267,10 +285,15 @@ function stageLedger({
         revision: 1,
         title: null,
         settings: { permissionMode: "auto" },
-        paused: false,
-        reason: null,
+        paused: Boolean(queue),
+        reason: queue ? "scheduled-outcome-unknown" : null,
         goal: null,
-        work: [],
+        work: queue
+          ? [
+              item(queue.dispatchedWorkId, queue.dispatchedRequestId, "dispatched", "Fixture queued message A"),
+              item(queue.pendingWorkId, queue.pendingRequestId, "pending", "Fixture queued message B"),
+            ]
+          : [],
         settledRequests: [],
       }),
     );
@@ -317,8 +340,10 @@ export function seedClaudeHandoverSettings({
   deviceId,
   previousBootId,
   terminalTail = false,
+  queue = null,
 }) {
   assertFixturePaths(dataDir, home, workspace);
+  if (queue !== null && queue !== "u118") throw new Error("Unknown fixture queue shape");
   if (
     !/^[A-Za-z0-9-]{1,128}$/.test(sessionId) ||
     !/^[a-f0-9-]{36}$/.test(nativeId) ||
@@ -331,6 +356,14 @@ export function seedClaudeHandoverSettings({
   const replyId = randomUUID();
   const settingsRequestId = randomUUID();
   const tail = terminalTail ? { terminalTurnId: randomUUID(), settingsRowId: 715 } : undefined;
+  const u118 = queue
+    ? {
+        dispatchedWorkId: randomUUID(),
+        dispatchedRequestId: randomUUID(),
+        pendingWorkId: randomUUID(),
+        pendingRequestId: randomUUID(),
+      }
+    : undefined;
   const session = { dataDir, home, workspace, sessionId, nativeId, workspaceId };
   const project = privateDirectory(
     privateDirectory(home, "projects"),
@@ -352,6 +385,7 @@ export function seedClaudeHandoverSettings({
     turnId,
     settingsRequestId,
     settingsRowId: tail?.settingsRowId,
+    queue: u118,
   });
   stageBinding(session);
   writeJson(path.join(privateDirectory(dataDir, "claude-managed"), sessionId + ".json"), {
@@ -383,5 +417,5 @@ export function seedClaudeHandoverSettings({
     },
     completedRequests: [turnId],
   });
-  return { sessionId, nativeId, turnId, settingsRequestId, transcriptPath, ...tail };
+  return { sessionId, nativeId, turnId, settingsRequestId, transcriptPath, ...tail, ...(u118 && { queue: u118 }) };
 }

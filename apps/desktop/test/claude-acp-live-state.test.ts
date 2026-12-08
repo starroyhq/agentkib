@@ -108,7 +108,11 @@ describe("Claude native context and lifecycle", () => {
     expect(last).toMatchObject({ state: "ready", usedTokens: 400, contextWindow: 1000 });
     state.begin("next", randomUUID());
     state.frame({ type: "system", subtype: "status", status: "compacting" });
-    state.frame({ type: "system", subtype: "compact_boundary" });
+    state.frame({
+      type: "system",
+      subtype: "compact_boundary",
+      compact_metadata: { pre_tokens: 400 },
+    });
     assistant(state, { input_tokens: 120 });
     result(state, {});
     expect(state.snapshot().usage).toMatchObject({
@@ -208,6 +212,26 @@ describe("Claude native context and lifecycle", () => {
       });
     },
   );
+
+  it("U307 shows a verified post-compaction count after native init confirms a new model", () => {
+    const state = claude();
+    state.contextReading = new ClaudeManagedContextUsage();
+    assistant(state, { input_tokens: 400 });
+    result(state);
+    expect(state.snapshot().usage.state).toBe("ready");
+    state.begin("next", randomUUID());
+    state.frame({ type: "system", subtype: "init", model: "new-model" });
+    expect(state.snapshot().usage).toMatchObject({ available: false, state: "unavailable" });
+    state.frame({
+      type: "system",
+      subtype: "compact_boundary",
+      compact_metadata: { post_tokens: 2 },
+    });
+    const { usage } = state.snapshot();
+    expect(usage).toMatchObject({ state: "stale", usedTokens: 2 });
+    expect(usage).not.toHaveProperty("contextWindow");
+  });
+
   it("tracks real Worker activity separately from heartbeats and tool wait updates", () => {
     const state = claude();
     const initial = state.workerObservation();

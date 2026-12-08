@@ -1177,6 +1177,7 @@ export class ClaudeRunnerState {
           const post = claudePostCompactionUsage(frame.compact_metadata, this.usageReportId + 1);
           if (post) {
             this.contextUsage = post;
+            this.usageModel = null;
             this.usageReportId++;
             this.contextReading?.observeCompaction(post);
           } else this.#staleUsage();

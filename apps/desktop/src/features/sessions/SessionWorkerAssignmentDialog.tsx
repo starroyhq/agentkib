@@ -1,6 +1,6 @@
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, TriangleAlert } from "lucide-react";
 import {
   DelayedSpinner,
   LoadingSkeleton,
@@ -59,6 +59,7 @@ const READ_BACKOFF_DELAYS_MS = [400, 800] as const;
 const MAX_CACHED_LEADS = 8;
 const REFRESH_RETRY_DELAY_MS = 5_000;
 const MAX_REFRESH_RETRIES = 2;
+const WORKER_NOTICE_THRESHOLD = 10;
 const assignmentCache = new WeakMap<
   ReturnType<typeof desktopApi>,
   Map<string, AssignmentOptions>
@@ -243,7 +244,7 @@ function WorkerAssignmentDialog({
   const candidateRows = useMemo(() => {
     const leadIds = new Set([session.id, ...(session.indexedSessionIds ?? [])]);
     const usedIds = new Set([...leadIds, ...sessions.map((row) => row.id)]);
-    const rows: { row: ConversationSessionSummary; aliases: string[] }[] = [];
+    const rows: { row: ConversationSessionSummary; aliases: string[]; assigned: boolean }[] = [];
     for (const row of sessions) {
       if (row.remote || row.sidechain || leadIds.has(row.id) || disabled.has(row.agent)) continue;
       const assigned =
@@ -260,7 +261,7 @@ function WorkerAssignmentDialog({
         usedIds.add(id);
         return true;
       });
-      rows.push({ row, aliases });
+      rows.push({ row, aliases, assigned });
     }
     return rows;
   }, [disabled, session.id, session.indexedSessionIds, sessions]);
@@ -530,6 +531,25 @@ function WorkerAssignmentDialog({
       ? selected.filter((id) => eligible.has(id)).slice(0, options?.remaining ?? 0)
       : [];
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
+  const assignedInDialog = candidates.filter(
+    ({ candidate }) => candidate?.assigned === true,
+  ).length;
+  const catalogAssignedInDialog = candidateRows.filter(({ assigned }) => assigned).length;
+  const sessionAssignedCount =
+    session.orchestration?.role === "lead" && Number.isFinite(session.orchestration.workers)
+      ? Math.max(0, session.orchestration.workers)
+      : 0;
+  const assignedCount = Math.max(
+    assignedInDialog,
+    sessionAssignedCount - Math.max(0, catalogAssignedInDialog - assignedInDialog),
+  );
+  const limitReached = !!options && leadAvailable === true && !paused && options.remaining === 0;
+  const overTenNotice =
+    !!options &&
+    leadAvailable === true &&
+    !paused &&
+    options.remaining > 0 &&
+    assignedCount + workers.length > WORKER_NOTICE_THRESHOLD;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
 
   const renderRecovery = (
@@ -786,15 +806,20 @@ function WorkerAssignmentDialog({
                 })}
               </div>
             )}
-            {(initialLoading || (leadAvailable && !paused)) && (
-              <div className="mt-1 min-h-4 text-xs text-muted-foreground">
-                {options &&
-                  leadAvailable &&
-                  !paused &&
-                  (options.remaining === 0
-                    ? projectAgentReasonPhrase(locale, "worker-limit-reached")
-                    : copy.remaining(remaining))}
-              </div>
+            {limitReached && (
+              <p className="mt-2 text-xs leading-4 text-muted-foreground">
+                {projectAgentReasonPhrase(locale, "worker-limit-reached")}
+              </p>
+            )}
+            {overTenNotice && (
+              <p
+                role="status"
+                data-worker-over-limit-notice="true"
+                className="mt-2 flex items-start gap-1.5 text-xs leading-4 text-warning"
+              >
+                <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+                <span>{copy.overTenNotice}</span>
+              </p>
             )}
           </div>
         )}

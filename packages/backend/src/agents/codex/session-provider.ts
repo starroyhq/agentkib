@@ -559,6 +559,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         observedStart: (id, _attempt, origin, turnId) =>
           this.host.observeLane((observer) => observer.taskStarted?.(id, origin, turnId)),
       },
+      (sessionId) => this.#nativeQueue({ operation: "queue-list", sessionId }),
     );
     this.#desktopFollower = new CodexDesktopFollower({
       dataDir: host.dataDir,
@@ -2420,7 +2421,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.#hostQueue.list(
       request.sessionId,
       request.limit,
-      () => this.#nativeQueue(request),
       !!runner && hostQueueMode(runner) === "no-native-queue",
       () => this.#usageLimits.blocksHostQueue(request.sessionId),
     );

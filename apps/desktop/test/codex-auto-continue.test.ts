@@ -2651,6 +2651,100 @@ describe("Codex start probes", () => {
 });
 
 describe("Codex queued messages", () => {
+  async function mixedQueue() {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    for (const text of ["First hosted", "Second hosted"])
+      expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+    const native = [{ id: "legacy-native-item" }];
+    f.intercept((method) => {
+      if (method === "thread/queue/list") return { data: native, nextCursor: null };
+    });
+    const queue = (limit?: number) =>
+      (f.web.codexSessionProvider() as CodexSessionProvider).queue({
+        operation: "queue-list",
+        sessionId: f.summary.id,
+        ...(limit !== undefined && { limit }),
+      });
+    const { data } = await queue();
+    return { f, native, queue, ids: data.map(({ id }) => id as string) };
+  }
+
+  it("reorders the hosted suffix without touching the native prefix", async () => {
+    const { f, native, queue, ids } = await mixedQueue();
+    const [nativeItem, first, second] = ids;
+    expect(nativeItem).toBe("legacy-native-item");
+    const state = await f.live();
+    const requestId = randomUUID();
+    const reorder = (queuedSubmissionIds: Array<string | undefined>) =>
+      f.sendWithState(state, {
+        operation: "queue-reorder",
+        text: undefined,
+        requestId,
+        queuedSubmissionIds,
+      });
+    const accepted = await reorder([nativeItem, second, first]);
+    expect(accepted).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect((await queue()).data.map(({ id }) => id)).toEqual([nativeItem, second, first]);
+
+    native.splice(0);
+    expect(await reorder([nativeItem, second, first])).toEqual(accepted);
+    await expect(reorder(["changed-legacy-item", second, first])).rejects.toThrow(
+      "request-id-reused-with-different-input",
+    );
+    expect(f.methods).not.toContain("thread/queue/reorder");
+  });
+
+  it("projects a truncated mixed queue as incomplete", async () => {
+    const { native, queue, ids } = await mixedQueue();
+    expect(await queue()).toMatchObject({ complete: true });
+    expect(await queue(2)).toMatchObject({
+      complete: false,
+      data: [{ id: ids[0] }, { id: ids[1] }],
+    });
+
+    native.push({ id: "second-legacy-item" });
+    expect(await queue(1)).toMatchObject({
+      complete: false,
+      data: [{ id: ids[0] }],
+    });
+  });
+
+  it.each(["cross-source move", "truncated desired", "duplicate", "incomplete evidence"])(
+    "rejects a mixed reorder with %s before any write",
+    async (scenario) => {
+      const { f, queue, ids } = await mixedQueue();
+      const [nativeItem, first, second] = ids;
+      let order = [nativeItem, second, first];
+      if (scenario === "cross-source move") order = [second, nativeItem, first];
+      if (scenario === "truncated desired") order = [nativeItem, second];
+      if (scenario === "duplicate") order = [nativeItem, second, second];
+      if (scenario === "incomplete evidence")
+        f.intercept((method) => {
+          if (method === "thread/queue/list")
+            return {
+              data: Array.from({ length: 101 }, (_, index) => ({ id: `legacy-${index}` })),
+              nextCursor: null,
+            };
+        });
+      expect(
+        await f.send({
+          operation: "queue-reorder",
+          text: undefined,
+          queuedSubmissionIds: order,
+        }),
+      ).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "stale-queue-order",
+      });
+      expect(f.methods).not.toContain("thread/queue/reorder");
+      if (scenario !== "incomplete evidence")
+        expect((await queue()).data.map(({ id }) => id)).toEqual(ids);
+    },
+  );
+
   it("are not offered by a CLI without thread/queue, such as 0.147.0", async () => {
     const f = fixture();
     f.withoutQueue();

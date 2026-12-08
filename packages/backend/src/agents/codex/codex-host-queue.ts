@@ -41,6 +41,15 @@ export function hostQueueMode(runner: {
 type Target = SerialQueueTarget & { agent: "codex"; enabled: boolean };
 type Options = NonNullable<ConstructorParameters<typeof SerialSessionQueue>[7]>;
 type QueueRequest = Record<string, unknown> & { sessionId: string };
+type NativeQueue = { data: Record<string, unknown>[]; complete: boolean };
+
+function visibleNativeRows(native: NativeQueue, hosted: readonly { requestId: string }[]) {
+  const attempts = new Set(hosted.map(({ requestId }) => requestId));
+  return native.data.filter(
+    (item) =>
+      typeof item.clientUserMessageId !== "string" || !attempts.has(item.clientUserMessageId),
+  );
+}
 const writes = new Set([
   "queue-add",
   "queue-update",
@@ -62,6 +71,7 @@ export class CodexHostQueue {
     send: ConstructorParameters<typeof SerialSessionQueue>[4],
     changed: (id: string) => void,
     options: Options,
+    private readonly readNative: (id: string) => Promise<NativeQueue>,
   ) {
     this.serial = new SerialSessionQueue(
       dataDir,
@@ -96,29 +106,29 @@ export class CodexHostQueue {
     ];
   }
 
-  async list(
-    id: string,
-    limit: number | undefined,
-    readNative: () => Promise<{ data: Record<string, unknown>[]; complete: boolean }>,
-    noNativeQueue: boolean,
-    quotaHeld: () => boolean,
-  ) {
-    const host = this.serial.list(id, limit);
-    const native = noNativeQueue
-      ? { data: [], complete: true }
-      : await readNative().catch(() => ({ data: [], complete: false }));
-    const attempts = new Set(host.data.map(({ requestId }) => requestId));
+  async list(id: string, limit = 100, noNativeQueue: boolean, quotaHeld: () => boolean) {
+    const native = noNativeQueue ? { data: [], complete: true } : await this.#nativeQueue(id);
+    const host = this.serial.list(id);
+    const data = [...visibleNativeRows(native, host.data), ...host.data];
     return {
       ...host,
       ...(quotaHeld() &&
         !host.paused && { paused: true, requiresResume: false, reason: "usage-limit" }),
-      data: [
-        ...native.data.filter((item) => !attempts.has(String(item.clientUserMessageId))),
-        ...host.data,
-      ].slice(0, limit ?? 100),
-      complete: native.complete,
+      data: data.slice(0, limit),
+      complete: native.complete && data.length <= limit,
       nextCursor: null,
     };
+  }
+
+  #nativeQueue(id: string): Promise<NativeQueue> {
+    return this.readNative(id).catch(() => ({ data: [], complete: false }));
+  }
+
+  async #nativeReorderPrefix(id: string): Promise<readonly string[] | null> {
+    const native = await this.#nativeQueue(id);
+    if (!native.complete) return null;
+    const ids = visibleNativeRows(native, this.serial.list(id).data).map(({ id }) => id);
+    return ids.every((id): id is string => typeof id === "string" && id.length > 0) ? ids : null;
   }
 
   canControl(request: QueueRequest) {
@@ -130,8 +140,11 @@ export class CodexHostQueue {
         this.serial.owns(request.sessionId, request.queuedSubmissionId)
       );
     if (request.operation === "queue-reorder" && Array.isArray(request.queuedSubmissionIds))
-      return request.queuedSubmissionIds.every(
-        (id) => typeof id === "string" && this.serial.owns(request.sessionId, id),
+      return (
+        request.queuedSubmissionIds.length === 0 ||
+        request.queuedSubmissionIds.some(
+          (id) => typeof id === "string" && this.serial.owns(request.sessionId, id),
+        )
       );
     return true;
   }
@@ -166,6 +179,18 @@ export class CodexHostQueue {
           };
     const { resourceRefs: _resourceRefs, turnId: _turnId, ...request } = input;
     assertEnqueue();
+    const { sessionId } = value;
+    if (
+      request.operation === "queue-reorder" &&
+      Array.isArray(request.queuedSubmissionIds) &&
+      request.queuedSubmissionIds.some(
+        (id) => typeof id !== "string" || !this.serial.owns(sessionId, id),
+      )
+    ) {
+      return this.#nativeReorderPrefix(sessionId).then((prefix) =>
+        this.serial.control(request, delegated, undefined, assertEnqueue, prefix),
+      );
+    }
     return this.serial.control(request, delegated, undefined, assertEnqueue);
   }
 

@@ -120,7 +120,8 @@ const controlRequest = z
     historyInputHash: z.string().max(256).optional(),
     historyReferences: z.array(z.unknown()).max(32).optional(),
     queuedSubmissionId: z.uuid().optional(),
-    queuedSubmissionIds: z.array(z.uuid()).max(100).optional(),
+    // A mixed reorder includes already-visible native IDs, which are opaque strings.
+    queuedSubmissionIds: z.array(z.string().min(1).max(256)).max(100).optional(),
     publicInputHash: z.string().max(256).optional(),
   })
   .refine(
@@ -475,6 +476,7 @@ export class SerialSessionQueue {
     delegated = false,
     report?: LeadReportDispatch,
     assertEnqueue?: () => void,
+    nativeReorderPrefix?: readonly string[] | null,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
     if (request.operation !== "queue-add" && request.operation !== "queue-update")
@@ -578,12 +580,19 @@ export class SerialSessionQueue {
           return {};
         }
         if (request.operation === "queue-reorder") {
-          const orderedIds = request.queuedSubmissionIds ?? [];
+          const requestedIds = request.queuedSubmissionIds ?? [];
+          // A host reorder can leave the native prefix in place, but cannot move native items.
+          if (
+            nativeReorderPrefix === null ||
+            nativeReorderPrefix?.some((id, index) => requestedIds[index] !== id) ||
+            new Set(requestedIds).size !== requestedIds.length
+          )
+            return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
+          const orderedIds = requestedIds.slice(nativeReorderPrefix?.length);
           const pending = state.work.filter((work) => work.status === "pending");
           const pendingById = new Map(pending.map((work) => [work.id, work]));
           if (
             orderedIds.length !== pending.length ||
-            new Set(orderedIds).size !== pending.length ||
             !orderedIds.every((id) => pendingById.has(id))
           )
             return refusal(REMOTE_ERROR_CODES.staleQueueOrder);

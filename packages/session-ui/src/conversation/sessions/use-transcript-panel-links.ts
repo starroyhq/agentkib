@@ -43,6 +43,7 @@ export function useTranscriptPanelLinks({
     (platform.kind === "desktop" || online),
   );
   const current = filesOpen && target?.scope === scope ? target : undefined;
+  // The file panel stays mounted under an activity preview and consumes each reference once.
   const fileReference = useMemo(
     () =>
       current && "path" in current && canOpenFile

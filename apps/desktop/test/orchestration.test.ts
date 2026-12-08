@@ -5204,6 +5204,42 @@ describe("Project Agent supervision", () => {
     },
   );
 
+  it("does not reopen a recovered quota hold from a terminal key restored after restart", async () => {
+    const { lanes, lives } = host({ endedTurns: async () => [] });
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    cleanups.push(() => vi.useRealTimers());
+
+    const before = service(lanes, root, "before-quota-recovery", send);
+    before.designate(OWNER);
+    await assignWorker(before);
+    const laneId = before.status(LEAD)!.lanes[0]!.id;
+    lives.set(WORKER, { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } });
+    await before.laneTurnEnded(WORKER, "first-quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(now + 5_000);
+    lives.set(WORKER, { status: "running" });
+    await before.laneTurnEnded(WORKER, "late-quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(before.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual(["late-quota"]);
+    await before.close();
+
+    const after = service(lanes, root, "after-quota-recovery", send);
+    expect(after.registry.unresolvedWorkerQuotaTurns(LEAD, laneId)).toEqual(["late-quota"]);
+    vi.setSystemTime(now + 10_000);
+    lives.set(WORKER, { status: "idle" });
+    await after.limitEnded(WORKER);
+    vi.setSystemTime(now + 20_000);
+    await after.catchUp();
+    await after.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("does not reopen a recovered quota hold from a sample taken before recovery", async () => {
     const scanning = Promise.withResolvers<void>();
     const unblock = Promise.withResolvers<void>();

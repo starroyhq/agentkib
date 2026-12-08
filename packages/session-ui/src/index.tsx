@@ -334,11 +334,18 @@ export {
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
 export {
+  createTerminalGoneStore,
   TERMINAL_GONE_DURATION_MS,
+  terminalGoneAuthScope,
+  TerminalGoneStoreProvider,
+  useOptionalTerminalGoneStore,
   useTerminalGoneInteractions,
+  useTerminalGoneStore,
+  type TerminalGoneBucketSnapshot,
   type TerminalGoneInteractions,
   type TerminalGoneInteractionsOptions,
   type TerminalGoneState,
+  type TerminalGoneStore,
 } from "./interaction-terminal-gone";
 export {
   answerProblem,

@@ -9,6 +9,7 @@ import {
   interactionKey,
   LoadingSkeleton,
   sessionInteractionItems,
+  terminalGoneAuthScope,
   useTerminalGoneInteractions,
   type InteractionDockItem,
 } from "@agentkib/session-ui";
@@ -34,7 +35,7 @@ export function HomeInteraction({
   offline: boolean;
   onClose: () => void;
 }) {
-  const { locale, client, access } = useSession();
+  const { locale, client, access, origin } = useSession();
   const copy = homeSessionCopy(locale);
   const t = interactionCardCopy(locale);
   const [live, setLive] = useState<Live>();
@@ -82,17 +83,26 @@ export function HomeInteraction({
         })
       : undefined;
   const terminalGone = useTerminalGoneInteractions(built?.items ?? [], {
-    resetKey: session.id,
-    onEmpty: onClose,
+    store: replies.terminalGone,
+    authScope: terminalGoneAuthScope(origin, access),
+    sessionId: session.id,
+    onEmpty: ({ deferredAnswered }) => {
+      if (deferredAnswered) replies.markAnswered(session.id);
+      onClose();
+    },
   });
 
   if (state === "loading" || (state === "ready" && !access))
     return <LoadingSkeleton label={copy.loadingRequest} />;
   if (!terminalGone.items.length) {
-    if (terminalGone.hadGone) return null;
+    if (terminalGone.closedAfterExpiry) return null;
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        {state === "failed" ? copy.readFailed : copy.requestGone}
+        {state === "failed"
+          ? copy.readFailed
+          : terminalGone.lastStale === "handled-elsewhere"
+            ? copy.requestHandledElsewhere
+            : copy.requestGone}
       </p>
     );
   }
@@ -112,8 +122,12 @@ export function HomeInteraction({
           ...(next?.questions ?? []).map((question) => interactionKey(question)),
         ].filter((key) => !terminalGone.isGone(key));
         if (!remaining.length) {
-          replies.markAnswered(session.id);
-          onClose();
+          if (terminalGone.isActiveGone()) {
+            terminalGone.deferAnswered();
+          } else {
+            replies.markAnswered(session.id);
+            onClose();
+          }
         }
         return true;
       }

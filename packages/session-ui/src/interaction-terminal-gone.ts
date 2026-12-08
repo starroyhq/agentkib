@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  createElement,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import type { InteractionDockItem, InteractionStaleState } from "./interaction-card";
 
 /** How long a request whose submission was terminally refused stays visible and locked. */
@@ -6,189 +17,435 @@ export const TERMINAL_GONE_DURATION_MS = 5000;
 
 export type TerminalGoneState = Extract<InteractionStaleState, "expired" | "handled-elsewhere">;
 
-interface TerminalGhostEntry<T extends InteractionDockItem> {
-  scope?: string;
-  item: T;
+const MAX_RETAINED_BUCKETS = 128;
+
+interface TerminalGoneRecord {
+  item: InteractionDockItem;
   index: number;
+  stale: TerminalGoneState;
+  /** False while the 5s badge display window is active; true once the badge collapses. */
+  dismissed: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
-interface DismissedEntry {
-  scope?: string;
-  key: string;
+export interface TerminalGoneBucketSnapshot {
+  activeGhosts: ReadonlyArray<{ item: InteractionDockItem; index: number }>;
+  dismissedKeys: ReadonlySet<string>;
+  focusKey?: string;
+  lastStale?: TerminalGoneState;
+  hadGone: boolean;
+  expirationSeq: number;
+}
+
+const EMPTY_BUCKET_SNAPSHOT: TerminalGoneBucketSnapshot = Object.freeze({
+  activeGhosts: Object.freeze([]),
+  dismissedKeys: new Set<string>(),
+  focusKey: undefined,
+  lastStale: undefined,
+  hadGone: false,
+  expirationSeq: 0,
+});
+
+interface SessionBucket {
+  records: Map<string, TerminalGoneRecord>;
+  focusKey?: string;
+  lastStale?: TerminalGoneState;
+  hadGone: boolean;
+  deferredAnswered: boolean;
+  expirationSeq: number;
+  lastTouched: number;
+  cachedSnapshot: TerminalGoneBucketSnapshot;
+}
+
+export interface TerminalGoneStore {
+  subscribe: (listener: () => void) => () => void;
+  snapshot: (authScope: string, sessionId: string) => TerminalGoneBucketSnapshot;
+  markGone: (
+    authScope: string,
+    sessionId: string,
+    item: InteractionDockItem,
+    stale: TerminalGoneState,
+    index: number,
+    durationMs?: number,
+  ) => void;
+  isGone: (authScope: string, sessionId: string, key: string) => boolean;
+  hasActiveGone: (authScope: string, sessionId: string) => boolean;
+  deferAnswered: (authScope: string, sessionId: string) => void;
+  consumeDeferredAnswered: (authScope: string, sessionId: string) => boolean;
+  onBucketExpire: (authScope: string, sessionId: string, listener: () => void) => () => void;
+  dispose: () => void;
+}
+
+/**
+ * Authorization scope separating terminal-gone records across different origins, paired devices,
+ * and host boot generations.
+ */
+export function terminalGoneAuthScope(
+  origin: string | undefined,
+  access:
+    | { status?: string; bootId?: string | null; device?: { id?: string } | null }
+    | null
+    | undefined,
+): string {
+  const deviceId = access?.status === "approved" ? (access.device?.id ?? "") : "";
+  const bootId = access?.bootId ?? "";
+  return JSON.stringify([origin ?? "", deviceId, bootId]);
+}
+
+function bucketKeyOf(authScope: string, sessionId: string): string {
+  return JSON.stringify([authScope, sessionId]);
+}
+
+function buildBucketSnapshot(bucket: SessionBucket): TerminalGoneBucketSnapshot {
+  const activeGhosts: Array<{ item: InteractionDockItem; index: number }> = [];
+  const dismissedKeys = new Set<string>();
+  for (const [key, record] of bucket.records) {
+    if (record.dismissed) {
+      dismissedKeys.add(key);
+    } else {
+      activeGhosts.push({ item: record.item, index: record.index });
+    }
+  }
+  return {
+    activeGhosts,
+    dismissedKeys,
+    focusKey: bucket.focusKey,
+    lastStale: bucket.lastStale,
+    hadGone: bucket.hadGone,
+    expirationSeq: bucket.expirationSeq,
+  };
+}
+
+/**
+ * Long-lived per-(authScope, sessionId, requestKey) store for terminally refused interactions.
+ * Survives card unmounts when rows collapse/reopen or popovers close/reopen.
+ * The 5-second timer only governs when the locked badge hides; the terminal record itself
+ * stays in the store for the authorization scope so stale snapshots can never re-enable submission.
+ */
+export function createTerminalGoneStore(): TerminalGoneStore {
+  const buckets = new Map<string, SessionBucket>();
+  const listeners = new Set<() => void>();
+  const expireListeners = new Map<string, Set<() => void>>();
+  let touchClock = 0;
+
+  const emit = () => {
+    for (const listener of listeners) listener();
+  };
+
+  const emitExpire = (bucketKey: string) => {
+    const callbacks = expireListeners.get(bucketKey);
+    if (!callbacks) return;
+    for (const callback of [...callbacks]) callback();
+  };
+
+  const pruneIfNeeded = () => {
+    if (buckets.size <= MAX_RETAINED_BUCKETS) return;
+    let oldestKey: string | undefined;
+    let oldestTouch = Infinity;
+    for (const [key, bucket] of buckets) {
+      const hasTimer = [...bucket.records.values()].some((record) => record.timer !== undefined);
+      if (!hasTimer && bucket.lastTouched < oldestTouch) {
+        oldestTouch = bucket.lastTouched;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey !== undefined) buckets.delete(oldestKey);
+  };
+
+  const getOrCreateBucket = (bucketKey: string): SessionBucket => {
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        records: new Map(),
+        hadGone: false,
+        deferredAnswered: false,
+        expirationSeq: 0,
+        lastTouched: ++touchClock,
+        cachedSnapshot: EMPTY_BUCKET_SNAPSHOT,
+      };
+      buckets.set(bucketKey, bucket);
+      pruneIfNeeded();
+    } else {
+      bucket.lastTouched = ++touchClock;
+    }
+    return bucket;
+  };
+
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    snapshot(authScope, sessionId) {
+      return (
+        buckets.get(bucketKeyOf(authScope, sessionId))?.cachedSnapshot ?? EMPTY_BUCKET_SNAPSHOT
+      );
+    },
+
+    markGone(authScope, sessionId, item, stale, index, durationMs = TERMINAL_GONE_DURATION_MS) {
+      const bucketKey = bucketKeyOf(authScope, sessionId);
+      const bucket = getOrCreateBucket(bucketKey);
+      const existing = bucket.records.get(item.key);
+      if (existing?.timer !== undefined) clearTimeout(existing.timer);
+      const locked: InteractionDockItem = {
+        ...item,
+        enabled: false,
+        stale,
+        notice: undefined,
+      };
+      const record: TerminalGoneRecord = {
+        item: locked,
+        index: existing?.index ?? index,
+        stale,
+        dismissed: false,
+      };
+      record.timer = setTimeout(() => {
+        record.timer = undefined;
+        record.dismissed = true;
+        if (bucket.focusKey === item.key) bucket.focusKey = undefined;
+        bucket.expirationSeq += 1;
+        bucket.lastTouched = ++touchClock;
+        bucket.cachedSnapshot = buildBucketSnapshot(bucket);
+        emit();
+        emitExpire(bucketKey);
+      }, durationMs);
+      bucket.records.set(item.key, record);
+      bucket.focusKey = item.key;
+      bucket.lastStale = stale;
+      bucket.hadGone = true;
+      bucket.cachedSnapshot = buildBucketSnapshot(bucket);
+      emit();
+    },
+
+    isGone(authScope, sessionId, key) {
+      return buckets.get(bucketKeyOf(authScope, sessionId))?.records.has(key) === true;
+    },
+
+    hasActiveGone(authScope, sessionId) {
+      const bucket = buckets.get(bucketKeyOf(authScope, sessionId));
+      if (!bucket) return false;
+      for (const record of bucket.records.values()) {
+        if (!record.dismissed) return true;
+      }
+      return false;
+    },
+
+    deferAnswered(authScope, sessionId) {
+      const bucket = getOrCreateBucket(bucketKeyOf(authScope, sessionId));
+      bucket.deferredAnswered = true;
+    },
+
+    consumeDeferredAnswered(authScope, sessionId) {
+      const bucket = buckets.get(bucketKeyOf(authScope, sessionId));
+      if (!bucket || !bucket.deferredAnswered) return false;
+      bucket.deferredAnswered = false;
+      return true;
+    },
+
+    onBucketExpire(authScope, sessionId, listener) {
+      const bucketKey = bucketKeyOf(authScope, sessionId);
+      let set = expireListeners.get(bucketKey);
+      if (!set) {
+        set = new Set();
+        expireListeners.set(bucketKey, set);
+      }
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (set.size === 0) expireListeners.delete(bucketKey);
+      };
+    },
+
+    dispose() {
+      for (const bucket of buckets.values()) {
+        for (const record of bucket.records.values()) {
+          if (record.timer !== undefined) {
+            clearTimeout(record.timer);
+            record.timer = undefined;
+          }
+        }
+      }
+    },
+  };
+}
+
+const TerminalGoneStoreContext = createContext<TerminalGoneStore | undefined>(undefined);
+
+/** Provides a long-lived `TerminalGoneStore` shared across nested home and menu bar surfaces. */
+export function TerminalGoneStoreProvider({
+  store,
+  children,
+}: {
+  store?: TerminalGoneStore;
+  children: ReactNode;
+}) {
+  const [localStore] = useState(() => (store ? undefined : createTerminalGoneStore()));
+  const activeStore = store ?? localStore!;
+  useEffect(() => {
+    if (!localStore) return;
+    return () => localStore.dispose();
+  }, [localStore]);
+  return createElement(TerminalGoneStoreContext, { value: activeStore }, children);
+}
+
+export function useOptionalTerminalGoneStore(): TerminalGoneStore | undefined {
+  return use(TerminalGoneStoreContext);
+}
+
+/** Uses an explicit store, an ancestor provider's store, or a store owned by the calling host. */
+export function useTerminalGoneStore(provided?: TerminalGoneStore): TerminalGoneStore {
+  const contextStore = useOptionalTerminalGoneStore();
+  const [localStore] = useState(() =>
+    provided || contextStore ? undefined : createTerminalGoneStore(),
+  );
+  useEffect(() => {
+    if (!localStore) return;
+    return () => localStore.dispose();
+  }, [localStore]);
+  return provided ?? contextStore ?? localStore!;
 }
 
 export interface TerminalGoneInteractionsOptions {
-  /** Resets tracked terminal state when switching to a different session. */
-  resetKey?: string;
+  /** Long-lived store holding terminal-gone records across card mount/unmount cycles. */
+  store?: TerminalGoneStore;
+  /** Authorization scope separating different origins, paired devices, and host boot generations. */
+  authScope?: string;
+  /** Session identifier separating per-session request keys. */
+  sessionId?: string;
   durationMs?: number;
-  /** Called once when the last locked terminal item finishes its countdown and nothing else waits. */
-  onEmpty?: () => void;
+  /** Called once when the last locked terminal item finishes its 5s badge countdown and nothing else waits. */
+  onEmpty?: (info: { deferredAnswered: boolean }) => void;
 }
 
 export interface TerminalGoneInteractions<T extends InteractionDockItem> {
   /**
    * Current waiting items merged with per-request terminal locks:
-   * - Requests inside their terminal window stay visible with `enabled: false`, `stale` set,
+   * - Requests inside their 5s terminal window stay visible with `enabled: false`, `stale` set,
    *   and `notice` cleared, whether the latest snapshot still lists them or dropped them.
-   * - Requests whose terminal window already finished stay excluded even if a stale snapshot
-   *   still lists them, so they never become clickable again.
+   * - Requests whose 5s badge window already finished stay excluded even if a stale snapshot
+   *   still lists them or the card unmounts and remounts, so they never become clickable again.
    */
   items: T[];
-  /** Key of the most recently locked request while its terminal card is active. */
+  /** Key of the most recently locked request while its terminal badge is active. */
   focusKey?: string;
-  /** True while at least one submitted request is held in its terminal lock window. */
+  /** True while at least one submitted request is held in its 5s terminal badge window. */
   hasActiveGone: boolean;
-  /** True once at least one submitted request in the current scope was marked terminally gone. */
-  hadGone: boolean;
+  /** True when the last active badge expired on this mount and left nothing actionable. */
+  closedAfterExpiry: boolean;
+  /** Most recent terminal refusal state recorded for this session in the active auth scope. */
+  lastStale?: TerminalGoneState;
   /** Lock a submitted request with its terminal stale state for `durationMs` (default 5s). */
   markGone: (item: T, stale: TerminalGoneState) => void;
   /** True when `key` is currently locked or already dismissed after a terminal refusal. */
   isGone: (key: string) => boolean;
+  /** Synchronous check against the live store for whether any 5s badge window is still open. */
+  isActiveGone: () => boolean;
+  /** Defer marking the session answered until active 5s terminal badges finish. */
+  deferAnswered: () => void;
 }
 
 /**
- * Shared per-request terminal-refusal state for surfaces outside the session dock
+ * Shared per-request terminal-refusal hook for surfaces outside the session dock
  * (Desktop Home, Web Home, and Desktop Menu Bar).
  */
 export function useTerminalGoneInteractions<T extends InteractionDockItem>(
   items: readonly T[],
   options: TerminalGoneInteractionsOptions = {},
 ): TerminalGoneInteractions<T> {
-  const { resetKey, durationMs = TERMINAL_GONE_DURATION_MS, onEmpty } = options;
-  const [ghosts, setGhosts] = useState<Array<TerminalGhostEntry<T>>>([]);
-  const [dismissed, setDismissed] = useState<DismissedEntry[]>([]);
-  const [focusState, setFocusState] = useState<{ scope?: string; key: string }>();
-  const [goneScope, setGoneScope] = useState<{ scope?: string; active: boolean }>({
-    scope: resetKey,
-    active: false,
-  });
-  const [expiration, setExpiration] = useState<{ scope?: string; seq: number }>({
-    scope: resetKey,
-    seq: 0,
-  });
+  const {
+    store: explicitStore,
+    authScope = "",
+    sessionId = "",
+    durationMs = TERMINAL_GONE_DURATION_MS,
+    onEmpty,
+  } = options;
+  const store = useTerminalGoneStore(explicitStore);
+  const bucketKey = bucketKeyOf(authScope, sessionId);
+  const [closedBucketKey, setClosedBucketKey] = useState<string>();
 
   const itemsRef = useRef(items);
-  const resetKeyRef = useRef(resetKey);
   const onEmptyRef = useRef(onEmpty);
-  const goneKeysRef = useRef(new Set<string>());
-  const timersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const handledExpirationRef = useRef(0);
-
   useEffect(() => {
     itemsRef.current = items;
-    resetKeyRef.current = resetKey;
     onEmptyRef.current = onEmpty;
   });
 
-  const clearTimers = useCallback(() => {
-    for (const timer of timersRef.current.values()) clearTimeout(timer);
-    timersRef.current.clear();
-  }, []);
+  const snapshot = useSyncExternalStore(
+    store.subscribe,
+    () => store.snapshot(authScope, sessionId),
+    () => EMPTY_BUCKET_SNAPSHOT,
+  );
 
-  useEffect(() => clearTimers, [clearTimers]);
-
-  const previousResetKey = useRef(resetKey);
   useEffect(() => {
-    if (previousResetKey.current === resetKey) return;
-    previousResetKey.current = resetKey;
-    clearTimers();
-    goneKeysRef.current.clear();
-    handledExpirationRef.current = 0;
-  }, [resetKey, clearTimers]);
+    return store.onBucketExpire(authScope, sessionId, () => {
+      if (store.hasActiveGone(authScope, sessionId)) return;
+      const hasActionable = itemsRef.current.some(
+        (entry) => !store.isGone(authScope, sessionId, entry.key),
+      );
+      if (hasActionable) return;
+      const deferredAnswered = store.consumeDeferredAnswered(authScope, sessionId);
+      setClosedBucketKey(bucketKey);
+      onEmptyRef.current?.({ deferredAnswered });
+    });
+  }, [store, authScope, sessionId, bucketKey]);
 
   const markGone = useCallback(
     (item: T, stale: TerminalGoneState) => {
-      const scope = resetKeyRef.current;
-      const key = item.key;
-      const recordedIndex = itemsRef.current.findIndex((entry) => entry.key === key);
-      const locked = {
-        ...item,
-        enabled: false,
-        stale,
-        notice: undefined,
-      } as T;
-      goneKeysRef.current.add(key);
-      setGoneScope({ scope, active: true });
-      setFocusState({ scope, key });
-      setDismissed((list) => list.filter((entry) => entry.scope === scope && entry.key !== key));
-      setGhosts((list) => {
-        const scoped = list.filter((entry) => entry.scope === scope);
-        const existing = scoped.find((entry) => entry.item.key === key);
-        const index = existing?.index ?? (recordedIndex >= 0 ? recordedIndex : scoped.length);
-        return [
-          ...scoped.filter((entry) => entry.item.key !== key),
-          { scope, item: locked, index },
-        ];
-      });
-      clearTimeout(timersRef.current.get(key));
-      timersRef.current.set(
-        key,
-        setTimeout(() => {
-          timersRef.current.delete(key);
-          setGhosts((list) =>
-            list.filter((entry) => !(entry.scope === scope && entry.item.key === key)),
-          );
-          setDismissed((list) =>
-            list.some((entry) => entry.scope === scope && entry.key === key)
-              ? list
-              : [...list, { scope, key }],
-          );
-          setFocusState((current) =>
-            current && current.scope === scope && current.key === key ? undefined : current,
-          );
-          setExpiration((current) => ({
-            scope,
-            seq: current.scope === scope ? current.seq + 1 : 1,
-          }));
-        }, durationMs),
-      );
+      const recordedIndex = itemsRef.current.findIndex((entry) => entry.key === item.key);
+      const index = recordedIndex >= 0 ? recordedIndex : snapshot.activeGhosts.length;
+      setClosedBucketKey(undefined);
+      store.markGone(authScope, sessionId, item, stale, index, durationMs);
     },
-    [durationMs],
+    [store, authScope, sessionId, durationMs, snapshot.activeGhosts.length],
   );
 
-  const isGone = useCallback((key: string) => goneKeysRef.current.has(key), []);
+  const isGone = useCallback(
+    (key: string) => store.isGone(authScope, sessionId, key),
+    [store, authScope, sessionId],
+  );
 
-  const scopedGhosts = useMemo(
-    () => ghosts.filter((entry) => entry.scope === resetKey),
-    [ghosts, resetKey],
+  const isActiveGone = useCallback(
+    () => store.hasActiveGone(authScope, sessionId),
+    [store, authScope, sessionId],
+  );
+
+  const deferAnswered = useCallback(
+    () => store.deferAnswered(authScope, sessionId),
+    [store, authScope, sessionId],
   );
 
   const mergedItems = useMemo(() => {
-    const dismissedSet = new Set(
-      dismissed.filter((entry) => entry.scope === resetKey).map((entry) => entry.key),
-    );
-    const ghostByKey = new Map(scopedGhosts.map((entry) => [entry.item.key, entry]));
+    const ghostByKey = new Map(snapshot.activeGhosts.map((entry) => [entry.item.key, entry]));
     const present = new Set<string>();
     const result: T[] = [];
     for (const item of items) {
-      if (dismissedSet.has(item.key)) continue;
+      if (snapshot.dismissedKeys.has(item.key)) continue;
       present.add(item.key);
       const ghost = ghostByKey.get(item.key);
-      result.push(ghost ? ghost.item : item);
+      result.push((ghost ? ghost.item : item) as T);
     }
-    const vanishedGhosts = scopedGhosts
+    const vanishedGhosts = snapshot.activeGhosts
       .filter((entry) => !present.has(entry.item.key))
       .sort((a, b) => a.index - b.index);
     for (const entry of vanishedGhosts) {
       const targetIndex = Math.min(Math.max(0, entry.index), result.length);
-      result.splice(targetIndex, 0, entry.item);
+      result.splice(targetIndex, 0, entry.item as T);
     }
     return result;
-  }, [items, scopedGhosts, dismissed, resetKey]);
-
-  const scopedExpiration = expiration.scope === resetKey ? expiration.seq : 0;
-  useEffect(() => {
-    if (scopedExpiration === handledExpirationRef.current || scopedGhosts.length > 0) return;
-    handledExpirationRef.current = scopedExpiration;
-    if (mergedItems.length === 0) onEmptyRef.current?.();
-  }, [scopedExpiration, scopedGhosts.length, mergedItems.length]);
+  }, [items, snapshot]);
 
   return {
     items: mergedItems,
-    focusKey: focusState && focusState.scope === resetKey ? focusState.key : undefined,
-    hasActiveGone: scopedGhosts.length > 0,
-    hadGone: goneScope.scope === resetKey && goneScope.active,
+    focusKey: snapshot.focusKey,
+    hasActiveGone: snapshot.activeGhosts.length > 0,
+    closedAfterExpiry: closedBucketKey === bucketKey,
+    lastStale: snapshot.lastStale,
     markGone,
     isGone,
+    isActiveGone,
+    deferAnswered,
   };
 }

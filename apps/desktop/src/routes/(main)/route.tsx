@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { TerminalGoneStoreProvider } from "@agentkib/session-ui";
 import { useState, type CSSProperties } from "react";
 import {
   createFileRoute,
@@ -137,65 +138,67 @@ function MainLayout() {
   );
 
   return (
-    <SessionHubProvider active={isSessions}>
-      <div
-        style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
-        className={shellClassName}
-      >
-        <WindowToolbar />
-        <div className={cn("app-shell-header", isSessions && "!border-b-border")}>{toolbar}</div>
-        <WindowNavigationControls
-          hasSidebarPanel={hasSidebarPanel}
-          canGoBack={history.canGoBack}
-          canGoForward={history.canGoForward}
-          onBack={history.goBack}
-          onForward={history.goForward}
-          onOpenSearch={onOpenSearch}
-        />
-        {sidebar}
-        {hasSidebarPanel && !sidebarCollapsed && canResize && (
-          <SidebarResizeHandle width={visibleWidth} maxWidth={maxWidth} />
-        )}
-        {sidebarWidth.error && (
-          <div className="sidebar-resize-error" role="alert">
-            <span>{tr("sidebar.resizeSaveFailed")}</span>
-            <Button variant="ghost" size="sm" onClick={sidebarWidth.clearError}>
-              {tr("common.close")}
-            </Button>
-          </div>
-        )}
-        <main className="app-shell-main !flex !min-h-0 !min-w-0 !h-full !flex-col !overflow-hidden !text-sm">
-          <div
-            ref={scrollRef}
-            className={cn(
-              "page-scroll-container min-h-0 flex-1",
-              isMemory && "!flex !flex-col !overflow-hidden",
-            )}
-          >
-            <AppMessageBanner />
-            {active === "workspaces" && discoveryFailure?.error && (
-              <div className="mx-7 mt-3 flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive-text">
-                {discoveryFailure.error === REMOTE_ERROR_CODES.queueFull
-                  ? tr("workspace.discoveryBusy")
-                  : discoveryFailure.error}
-              </div>
-            )}
-            <section
+    <TerminalGoneStoreProvider>
+      <SessionHubProvider active={isSessions}>
+        <div
+          style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
+          className={shellClassName}
+        >
+          <WindowToolbar />
+          <div className={cn("app-shell-header", isSessions && "!border-b-border")}>{toolbar}</div>
+          <WindowNavigationControls
+            hasSidebarPanel={hasSidebarPanel}
+            canGoBack={history.canGoBack}
+            canGoForward={history.canGoForward}
+            onBack={history.goBack}
+            onForward={history.goForward}
+            onOpenSearch={onOpenSearch}
+          />
+          {sidebar}
+          {hasSidebarPanel && !sidebarCollapsed && canResize && (
+            <SidebarResizeHandle width={visibleWidth} maxWidth={maxWidth} />
+          )}
+          {sidebarWidth.error && (
+            <div className="sidebar-resize-error" role="alert">
+              <span>{tr("sidebar.resizeSaveFailed")}</span>
+              <Button variant="ghost" size="sm" onClick={sidebarWidth.clearError}>
+                {tr("common.close")}
+              </Button>
+            </div>
+          )}
+          <main className="app-shell-main !flex !min-h-0 !min-w-0 !h-full !flex-col !overflow-hidden !text-sm">
+            <div
+              ref={scrollRef}
               className={cn(
-                "content w-full",
-                isMemory
-                  ? "flex min-h-0 max-w-none flex-1 flex-col px-5 py-4 max-[640px]:px-3"
-                  : isSessions
-                    ? "app-sessions-content"
-                    : "mx-auto max-w-[1500px] px-6 pb-10 pt-5 max-[640px]:px-4",
+                "page-scroll-container min-h-0 flex-1",
+                isMemory && "!flex !flex-col !overflow-hidden",
               )}
             >
-              <Outlet />
-            </section>
-          </div>
-        </main>
-      </div>
-    </SessionHubProvider>
+              <AppMessageBanner />
+              {active === "workspaces" && discoveryFailure?.error && (
+                <div className="mx-7 mt-3 flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive-text">
+                  {discoveryFailure.error === REMOTE_ERROR_CODES.queueFull
+                    ? tr("workspace.discoveryBusy")
+                    : discoveryFailure.error}
+                </div>
+              )}
+              <section
+                className={cn(
+                  "content w-full",
+                  isMemory
+                    ? "flex min-h-0 max-w-none flex-1 flex-col px-5 py-4 max-[640px]:px-3"
+                    : isSessions
+                      ? "app-sessions-content"
+                      : "mx-auto max-w-[1500px] px-6 pb-10 pt-5 max-[640px]:px-4",
+                )}
+              >
+                <Outlet />
+              </section>
+            </div>
+          </main>
+        </div>
+      </SessionHubProvider>
+    </TerminalGoneStoreProvider>
   );
 }
 

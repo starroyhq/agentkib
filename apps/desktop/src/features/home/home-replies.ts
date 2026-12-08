@@ -16,7 +16,9 @@ import {
   reconcileControlReceipt,
   rememberPending,
   subscribePending,
+  useTerminalGoneStore,
   type PendingControl,
+  type TerminalGoneStore,
 } from "@agentkib/session-ui";
 
 /** How long an answered request stays off the home while the catalog catches up. */
@@ -38,6 +40,8 @@ export interface HomeReplies {
   stop: (session: { id: string; agent: string }) => Promise<InteractionReplyResult>;
   /** The session no longer waits for anything this home showed. */
   markAnswered: (sessionId: string) => void;
+  /** Long-lived store holding per-request terminal-gone records across card mounts. */
+  terminalGone?: TerminalGoneStore;
 }
 
 /**
@@ -50,6 +54,7 @@ export function useHomeReplies(
   sessions: readonly { id: string; continuation?: { status: string } }[],
 ): HomeReplies {
   const [client] = useState(createDesktopConversationClient);
+  const terminalGone = useTerminalGoneStore();
   const [access, setAccess] = useState<Omit<Access, "bearerToken">>();
   useEffect(() => {
     let cancelled = false;
@@ -197,5 +202,5 @@ export function useHomeReplies(
     [kept, replying, lost],
   );
   const answered = useMemo(() => new Set(answeredAt.keys()), [answeredAt]);
-  return { client, access, unconfirmed, answered, reply, stop, markAnswered };
+  return { client, access, unconfirmed, answered, reply, stop, markAnswered, terminalGone };
 }

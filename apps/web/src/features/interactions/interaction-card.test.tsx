@@ -6,10 +6,12 @@ import {
   approvalCardModel,
   classifyInteractionRefusal,
   CompactApprovalCard,
+  createTerminalGoneStore,
   displayCommand,
   interactionCardCopy,
   InteractionDock,
   sessionInteractionItems,
+  terminalGoneAuthScope,
   type AnswerContext,
   type InteractionDockItem,
   type InteractionLocale,
@@ -1653,5 +1655,59 @@ describe("approval card model", () => {
     expect(onChoose).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "更多选项" }));
     expect(onMore).toHaveBeenCalledOnce();
+  });
+
+  it("scopes terminal-gone records by authorization scope, session, and request key while 5s only collapses the badge", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scopeA = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const scopeRebooted = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-2",
+        device: { id: "dev-1" },
+      });
+      const scopeOtherDevice = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-2" },
+      });
+      const itemA: InteractionDockItem = {
+        kind: "approval",
+        key: "approval:7",
+        model: model({
+          requestId: 7,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: "pnpm test",
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      };
+
+      store.markGone(scopeA, "session-1", itemA, "handled-elsewhere", 0, 5000);
+      expect(store.isGone(scopeA, "session-1", "approval:7")).toBe(true);
+      expect(store.hasActiveGone(scopeA, "session-1")).toBe(true);
+      // Isolated across different request, session, host boot, and paired device.
+      expect(store.isGone(scopeA, "session-1", "approval:8")).toBe(false);
+      expect(store.isGone(scopeA, "session-2", "approval:7")).toBe(false);
+      expect(store.isGone(scopeRebooted, "session-1", "approval:7")).toBe(false);
+      expect(store.isGone(scopeOtherDevice, "session-1", "approval:7")).toBe(false);
+
+      // After 5s, badge closes (hasActiveGone becomes false), but terminal record stays blocked.
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scopeA, "session-1")).toBe(false);
+      expect(store.isGone(scopeA, "session-1", "approval:7")).toBe(true);
+      expect(store.snapshot(scopeA, "session-1").dismissedKeys.has("approval:7")).toBe(true);
+      expect(store.snapshot(scopeA, "session-1").activeGhosts).toHaveLength(0);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
   });
 });

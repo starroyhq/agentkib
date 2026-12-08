@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -589,6 +590,63 @@ describe("menu bar sessions", () => {
         approval: approvalB,
         decision: "accept",
       });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps approval A blocked in menu bar after 5s auto-collapse and reopening when stale live still returns A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const groups = homeSessionGroups([approvalSession], { recent: 0 });
+      function StatefulMenuBar() {
+        const [expanded, setExpanded] = useState<string | undefined>("approval");
+        return (
+          <MenuBarSessions
+            groups={groups}
+            describe={(session) => ({ title: session.title, workspace: "AgentKib" })}
+            replies={value}
+            workspacePath={() => "/tmp/agentkib"}
+            expanded={expanded}
+            onExpand={setExpanded}
+            onOpen={vi.fn()}
+          />
+        );
+      }
+      render(<StatefulMenuBar />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Wait 5s -> row auto-folds and unmounts MenuBarApproval.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5100);
+      });
+      const rowBtn = screen.getByRole("button", { name: /Fix the login timeout/ });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "false");
+
+      // Reopen row while live STILL returns stale A -> A must stay non-actionable, submit count remains 1.
+      fireEvent.click(rowBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByRole("button", { name: card.allowOnce })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: card.deny })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(value.reply).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

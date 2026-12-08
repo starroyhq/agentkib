@@ -31,6 +31,7 @@ import {
   type ArtifactTicket,
   type WorkspaceDiff,
 } from "@agentkib/web-client";
+import type { FileReferenceLines } from "@agentkib/conversation-state";
 import { ArtifactPreview } from "./artifact-viewers";
 import type { Dialog } from "@base-ui/react/dialog";
 import type { Select as SelectPrimitive } from "@base-ui/react/select";
@@ -88,7 +89,7 @@ export interface ArtifactBrowserControls {
   showTrigger?: boolean;
   alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
-  reference?: { serial: number; path: string };
+  reference?: { serial: number; path: string; lines?: FileReferenceLines };
   linkRequest?: TranscriptPreviewRequest;
 }
 
@@ -241,7 +242,7 @@ export function ArtifactBrowser({
   const [entry, setEntry] = useState<ArtifactEntry>();
   const [ticket, setTicket] = useState<ArtifactTicket>();
   const [download, setDownload] = useState<ArtifactTicket>();
-  const [text, setText] = useState<string>();
+  const [textPreview, setTextPreview] = useState<{ text: string; lines?: FileReferenceLines }>();
   const [diff, setDiff] = useState<WorkspaceDiff | null>();
   const [kind, setKind] = useState("worktree");
   const [oid, setOid] = useState("");
@@ -277,7 +278,7 @@ export function ArtifactBrowser({
     setEntry(undefined);
     setTicket(undefined);
     setDownload(undefined);
-    setText(undefined);
+    setTextPreview(undefined);
     playback.current = { time: 0, playing: false };
   }, [stopMedia]);
   useEffect(() => () => stopMedia(), [stopMedia]);
@@ -323,7 +324,7 @@ export function ArtifactBrowser({
     locale,
   ]);
   const readPreview = useCallback(
-    async (item: ArtifactEntry, signal: AbortSignal, g: number) => {
+    async (item: ArtifactEntry, signal: AbortSignal, g: number, lines?: FileReferenceLines) => {
       setEntry(item);
       if (item.previewKind === "text") {
         const query = new URLSearchParams({
@@ -336,7 +337,7 @@ export function ArtifactBrowser({
           undefined,
           signal,
         );
-        if (g === generation.current) setText(result.text);
+        if (g === generation.current) setTextPreview({ text: result.text, lines });
       } else {
         const result = await client.request<ArtifactTicket>(
           "artifact-tickets",
@@ -349,7 +350,7 @@ export function ArtifactBrowser({
     [client, workspaceId],
   );
   const load = useCallback(
-    async (directoryId?: string, older?: string, path?: string): Promise<void> => {
+    async (directoryId?: string, older?: string, target?: typeof reference): Promise<void> => {
       requests.current?.abort();
       const abort = new AbortController();
       requests.current = abort;
@@ -375,16 +376,16 @@ export function ArtifactBrowser({
             setCursor(undefined);
             return;
           }
-          if (path) {
+          if (target) {
             query.set("sessionId", selected);
-            query.set("reference", path);
+            query.set("reference", target.path);
             const { artifact } = await client.request<{ artifact: ArtifactEntry | null }>(
               `artifacts/resolve?${query}`,
               undefined,
               abort.signal,
             );
             if (g !== generation.current) return;
-            if (artifact) await readPreview(artifact, abort.signal, g);
+            if (artifact) await readPreview(artifact, abort.signal, g, target.lines);
             else setError({ text: copy.unavailable });
             if (g === generation.current) openedReference.current = true;
             return;
@@ -424,7 +425,7 @@ export function ArtifactBrowser({
         }
       } catch (e) {
         if (g === generation.current && !abort.signal.aborted)
-          setError({ text: message(e), retry: () => void load(directoryId, older, path) });
+          setError({ text: message(e), retry: () => void load(directoryId, older, target) });
       } finally {
         if (g === generation.current) setLoading(false);
       }
@@ -449,8 +450,8 @@ export function ArtifactBrowser({
     setDiff(undefined);
     setCursor(undefined);
     if (open && workspaceId && !previewOnly) {
-      const path = tab === "artifacts" && !openedReference.current ? reference?.path : undefined;
-      void load(undefined, undefined, path);
+      const target = tab === "artifacts" && !openedReference.current ? reference : undefined;
+      void load(undefined, undefined, target);
     }
     return () => {
       generation.current++;
@@ -633,7 +634,7 @@ export function ArtifactBrowser({
         <ArtifactPreview
           entry={entry}
           ticket={ticket}
-          text={text}
+          {...textPreview}
           onMediaRef={setMedia}
           onLoadedMetadata={restorePlayback}
           onMediaError={() => setError({ text: copy.mediaError })}
@@ -646,7 +647,7 @@ export function ArtifactBrowser({
     if (!open) return null;
     return (
       <div className="min-h-0 space-y-3 overflow-y-auto p-3">
-        {loading && !ticket && text === undefined && <LoadingSkeleton label={copy.loading} />}
+        {loading && !ticket && !textPreview && <LoadingSkeleton label={copy.loading} />}
         {error && (
           <div className="flex items-center gap-2">
             <p role="alert" className="break-words text-sm text-destructive-text">

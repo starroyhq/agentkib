@@ -5,6 +5,10 @@ export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
 import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
+import {
+  retainReturnedLeadReport,
+  type QueuedLeadReportAuthority,
+} from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -72,6 +76,7 @@ import {
   appendReportPart,
   canAppendReportPart,
   leadStatusReportTexts,
+  leadReportPauseAllows,
   openReportBatch,
   orderUsageBacklog,
   selectLeadReportForDispatch,
@@ -1737,7 +1742,7 @@ export class OrchestrationService {
     );
   }
 
-  #assignedReport(lead: Lead, { sourceLaneIds }: ReportDelivery): boolean {
+  #assignedReport(lead: Lead, { sourceLaneIds }: Pick<ReportDelivery, "sourceLaneIds">): boolean {
     return (
       sourceLaneIds?.every((id) =>
         lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
@@ -1770,6 +1775,28 @@ export class OrchestrationService {
       reportAllowedWithoutProviderControl(lead, report, "antigravity")
     );
   }
+
+  serialLeadReports: QueuedLeadReportAuthority = {
+    check: (database, report) => {
+      const { sessionId, generation, deviceId, routing } = report;
+      const lead = this.registry.readReportLead(database, sessionId);
+      if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
+        return "drop";
+      return !this.#closed &&
+        this.#enabledLead(sessionId) &&
+        lead.deviceId === deviceId &&
+        leadReportPauseAllows(lead, routing, this.#readyUsageHolds.has(sessionId)) &&
+        this.#enabledReport(lead, { ...routing, text: report.text }) &&
+        this.#assignedReport(lead, routing)
+        ? "send"
+        : "return";
+    },
+    return: (report) => {
+      if (this.#closed) throw new Error("report-pump-unavailable");
+      retainReturnedLeadReport(this.registry, report);
+      queueMicrotask(() => this.#kickReports(report.sessionId));
+    },
+  };
 
   #kickReports(
     leadId: string,
@@ -1808,13 +1835,10 @@ export class OrchestrationService {
           continue;
         }
         this.#reportWake.schedule(leadId, open?.notBefore);
-        const canUseHeldReport = (current: Lead) =>
-          !current.paused ||
-          (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),
-          regular: canUseHeldReport(lead),
+          regular: leadReportPauseAllows(lead, {}, this.#readyUsageHolds.has(leadId)),
           enabled: (entry) => this.#enabledReport(lead, entry),
           upgrading: (lane) =>
             this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
@@ -1823,13 +1847,13 @@ export class OrchestrationService {
         const started = performance.now();
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          briefing ||
-          (report.quitLaneId
-            ? current.reason !== "user-paused" &&
-              current.lanes.some(
-                (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
-              )
-            : canUseHeldReport(current) && this.#assignedReport(current, report));
+          leadReportPauseAllows(current, report, this.#readyUsageHolds.has(leadId)) &&
+          (briefing ||
+            (report.quitLaneId
+              ? current.lanes.some(
+                  (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
+                )
+              : this.#assignedReport(current, report)));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             if (this.registry.pruneDepartedReportSources(lead, report)) {

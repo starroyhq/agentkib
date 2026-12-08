@@ -18,7 +18,13 @@ import {
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { LeadReportDispatch } from "../message-lead-reports";
-import { activeLeadGeneration, queuedLeadReportOrigin } from "../orchestration/queued-lead-report";
+import {
+  mergeQueuedReportRouting,
+  retainedLeadGeneration,
+  queuedLeadReportOrigin,
+  type QueuedLeadReport,
+  type QueuedLeadReportAuthority,
+} from "../orchestration/queued-lead-report";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
@@ -175,6 +181,7 @@ export class SerialSessionQueue {
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
+    private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -321,7 +328,7 @@ export class SerialSessionQueue {
       throw new Error("session-workspace-mismatch");
     const leadGeneration = report
       ? withManagedLedgerReader(this.#store.dataDir, (database) =>
-          activeLeadGeneration(database, scope.sessionId, request.deviceId),
+          retainedLeadGeneration(database, scope.sessionId),
         )
       : undefined;
     let refused = false;
@@ -347,7 +354,7 @@ export class SerialSessionQueue {
           report &&
           (refused ||
             !leadGeneration ||
-            activeLeadGeneration(database, scope.sessionId, request.deviceId) !== leadGeneration)
+            retainedLeadGeneration(database, scope.sessionId) !== leadGeneration)
         )
           return refusal(REMOTE_ERROR_CODES.accessChanged);
         if (
@@ -380,7 +387,10 @@ export class SerialSessionQueue {
             report: null,
             usage: null,
           };
-          if (leadGeneration) receipt.projectAgentLeadCreatedAt = leadGeneration;
+          if (leadGeneration) {
+            receipt.projectAgentLeadCreatedAt = leadGeneration;
+            receipt.projectAgentReportRouting = report?.queueRouting;
+          }
           state.work.push(item);
           recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
@@ -432,10 +442,14 @@ export class SerialSessionQueue {
             item.id,
             item.originRequestId,
           );
-          if (report && origin !== leadGeneration)
+          if (report && origin?.generation !== leadGeneration)
             return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
           // An edit can replace the origin request ID, but cannot change report ownership.
-          receipt.projectAgentLeadCreatedAt = origin;
+          receipt.projectAgentLeadCreatedAt = origin === null ? null : origin?.generation;
+          if (origin)
+            receipt.projectAgentReportRouting = report?.queueRouting
+              ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
+              : origin.routing;
         }
         if (item.originRequestId && (request.operation === "queue-delete" || !structured)) {
           state.settledRequests.push(item.originRequestId);
@@ -610,6 +624,7 @@ export class SerialSessionQueue {
     permit.sending = true;
     let dispatched = false;
     let reportRefused = false;
+    let reportToReturn: QueuedLeadReport | undefined;
     const beforeNativeDispatch = () => {
       if (
         this.#permits.get(request.permitId) !== permit ||
@@ -625,14 +640,25 @@ export class SerialSessionQueue {
           item.id,
           item.originRequestId,
         );
+        if (origin === undefined) return;
         if (
-          origin !== undefined &&
-          (origin === null ||
-            activeLeadGeneration(database, scope.sessionId, item.deviceId) !== origin)
+          origin &&
+          retainedLeadGeneration(database, scope.sessionId) === origin.generation &&
+          typeof item.input === "string"
         ) {
-          reportRefused = true;
-          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+          const candidate = {
+            sessionId: scope.sessionId,
+            deviceId: item.deviceId,
+            itemId: item.id,
+            text: item.input,
+            ...origin,
+          };
+          const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
+          if (decision === "send") return;
+          if (decision === "return") reportToReturn = candidate;
         }
+        reportRefused = true;
+        throw new Error(REMOTE_ERROR_CODES.accessChanged);
       });
       this.#permits.delete(request.permitId);
       dispatched = true;
@@ -676,6 +702,16 @@ export class SerialSessionQueue {
       };
     this.#permits.delete(request.permitId);
     if (!dispatched && reportRefused) {
+      if (reportToReturn) {
+        try {
+          const authority = this.queuedReports?.();
+          if (!authority) throw new Error("report-pump-unavailable");
+          authority.return(reportToReturn);
+        } catch {
+          this.#store.releaseClaim(scope.key, permit.item.id);
+          return refusal(REMOTE_ERROR_CODES.workerBusy);
+        }
+      }
       this.#store.update(scope.key, (state) => {
         state.work = state.work.filter(({ id }) => id !== permit.item.id);
         if (permit.item.originRequestId)

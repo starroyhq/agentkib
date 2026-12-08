@@ -10,7 +10,7 @@ import {
   leadReportAttemptId,
   leadReportWithdrawalId,
 } from "./orchestration/lead-report-identities";
-import type { LeadReportOptions } from "./report-delivery";
+import type { LeadReportCanSend, LeadReportOptions, QueuedReportRouting } from "./report-delivery";
 import { randomUUID } from "node:crypto";
 import { readControlReceipt } from "./control-receipt";
 import { withManagedLedgerReader } from "./managed-ledger";
@@ -21,6 +21,7 @@ import {
 } from "./worker-report-ledger";
 
 export type LeadReportDispatch = {
+  queueRouting?: QueuedReportRouting;
   /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
   beforeDispatch(): void;
 };
@@ -141,7 +142,7 @@ export class MessageLeadReports {
     sessionId: string,
     deviceId: string,
     text: string,
-    canSend?: () => boolean,
+    canSend?: LeadReportCanSend,
     reportId?: string,
     options?: LeadReportOptions,
   ): Promise<boolean> {
@@ -295,7 +296,7 @@ export class MessageLeadReports {
     sessionId: string,
     deviceId: string,
     text: string,
-    canSend: (() => boolean) | undefined,
+    canSend: LeadReportCanSend | undefined,
     reportId: string | undefined,
     options: LeadReportOptions | undefined,
   ): Promise<boolean> {
@@ -312,6 +313,7 @@ export class MessageLeadReports {
       if (!canSend) return this.controls.control(request);
       let refusal: { error: unknown } | undefined;
       const result = await this.controls.control(request, {
+        queueRouting: canSend.queueRouting,
         beforeDispatch() {
           try {
             if (canSend()) return;
@@ -360,7 +362,8 @@ export class MessageLeadReports {
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
     const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
-    const waiting = running && !options?.independent ? this.#waiting.get(sessionId) : undefined;
+    const independent = options?.independent || !!canSend?.queueRouting?.quitLaneId;
+    const waiting = running && !independent ? this.#waiting.get(sessionId) : undefined;
     const dataDir = this.controls.dataDir?.();
     if (waiting) {
       const queue = await this.controls.queue(sessionId).catch(() => null);
@@ -428,7 +431,7 @@ export class MessageLeadReports {
       throw new Error(reason);
     }
     if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
-    if (running && !options?.independent) this.#waiting.set(sessionId, { requestId, text });
+    if (running && !independent) this.#waiting.set(sessionId, { requestId, text });
     else this.#waiting.delete(sessionId);
     return false;
   }

@@ -6,6 +6,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import {
+  retainReturnedLeadReport,
+  type QueuedLeadReportAuthority,
+} from "../../../packages/backend/src/orchestration/queued-lead-report";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   initializeProviderWork,
@@ -62,7 +66,15 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
     return { accepted: true };
   });
   const changed = vi.fn();
-  const open = (bootId: string) =>
+  const open = (
+    bootId: string,
+    reportAuthority: QueuedLeadReportAuthority = {
+      check: () => "send",
+      return: () => {
+        throw new Error("unexpected-return");
+      },
+    },
+  ) =>
     new SerialSessionQueue(
       directory,
       bootId,
@@ -70,6 +82,8 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
       async () => ({ ...state, runtimeBootId: bootId }),
       send,
       changed,
+      undefined,
+      () => reportAuthority,
     );
   const queue = open("boot");
   const control =
@@ -137,10 +151,8 @@ function registerLead(f: Awaited<ReturnType<typeof fixture>>) {
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
   it.each([
-    ["devin", "pause"],
     ["antigravity", "release"],
     ["devin", "replace"],
-    ["antigravity", "owner"],
     ["devin", "authorization"],
   ] as const)("discards only a %s report after a late %s", async (agent, change) => {
     const f = await fixture(agent);
@@ -159,8 +171,6 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           registry.create({ ...lead, createdAt: "2026-12-07T00:01:00.000Z" });
       } else {
         registry.update(f.sessionId, (current) => {
-          if (change === "pause") current.paused = true;
-          if (change === "owner") current.deviceId = "device-b";
           if (change === "authorization") current.reason = "authorization-changed";
         });
       }
@@ -181,6 +191,64 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     });
     await expect(f.queue.schedule(await f.prepare())).resolves.toMatchObject({ accepted: true });
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal message"]);
+  });
+
+  it.each([
+    ["devin", "paused"],
+    ["antigravity", "new device"],
+  ] as const)(
+    "returns a %s report to orchestration before removing the item for %s",
+    async (agent, reason) => {
+      const f = await fixture(agent);
+      const { registry } = registerLead(f);
+      const returned = vi.fn<QueuedLeadReportAuthority["return"]>((report) => {
+        expect(owner.list(f.sessionId).data.map(({ text }) => text)).toContain("Worker report");
+        retainReturnedLeadReport(registry, report);
+      });
+      const owner = f.open("report-boot", { check: () => "return", return: returned });
+      const control = f.control(owner);
+      await control("queue-add", { text: "Worker report" }, { beforeDispatch() {} });
+      await control("queue-add", { text: "Personal message" });
+      const prepared = await f.prepare(owner);
+      registry.update(f.sessionId, (lead) => {
+        if (reason === "paused") lead.paused = true;
+        else lead.deviceId = "device-b";
+      });
+      expect(await owner.schedule(prepared)).toMatchObject({
+        completed: true,
+        controlOutcome: "not-dispatched",
+      });
+      expect(returned).toHaveBeenCalledOnce();
+      expect(registry.get(f.sessionId)?.reportDeliveries?.map(({ text }) => text)).toEqual([
+        "Worker report",
+      ]);
+      expect(f.requests).toEqual([]);
+      expect(owner.list(f.sessionId).data).toMatchObject([{ text: "Personal message" }]);
+    },
+  );
+
+  it("keeps the serial queue item when the report pump could not take it back", async () => {
+    const f = await fixture("devin");
+    const { registry } = registerLead(f);
+    const owner = f.open("report-boot", {
+      check: () => "return",
+      return: () => {
+        throw new Error("ledger-write-failed");
+      },
+    });
+    await f.control(owner)("queue-add", { text: "Worker report" }, { beforeDispatch() {} });
+    registry.update(f.sessionId, (lead) => {
+      lead.paused = true;
+    });
+    expect(await owner.schedule(await f.prepare(owner))).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.workerBusy,
+    });
+    expect(f.requests).toEqual([]);
+    expect(registry.get(f.sessionId)?.reportDeliveries ?? []).toEqual([]);
+    expect(owner.list(f.sessionId).data).toMatchObject([
+      { text: "Worker report", status: "pending" },
+    ]);
   });
 
   it.each(["verified", "changed", "older receipt"] as const)(

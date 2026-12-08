@@ -9,7 +9,7 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import type { LeadReportOptions } from "../../report-delivery";
+import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -627,6 +627,7 @@ export class ClaudeHostStateStore {
       executionMode: string;
       runtimeBootId?: string;
       projectAgentLeadCreatedAt?: string | null;
+      projectAgentReportRouting?: QueuedReportRouting;
     },
   ): Record<string, unknown> {
     const requestId = value.requestId;
@@ -670,6 +671,7 @@ export class ClaudeHostStateStore {
           runtimeBootId,
           ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
             projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
+            projectAgentReportRouting: receipt.projectAgentReportRouting,
           }),
           ...(typeof value.publicInputHash === "string"
             ? { publicInputHash: value.publicInputHash }

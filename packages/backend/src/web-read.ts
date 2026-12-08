@@ -235,7 +235,9 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">> & {
+        serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+      },
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
@@ -374,6 +376,7 @@ export class WebReadRequests {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
+      deferredCodex?.serialLeadReports,
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);

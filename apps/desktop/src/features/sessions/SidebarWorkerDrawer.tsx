@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -91,6 +92,7 @@ export function SidebarWorkerDrawer({
   onDragOver,
   onDragLeave,
   onDrop,
+  onWorkerDetailsChange,
   onRequestRemoveWorker,
 }: {
   model: WorkerDrawerModel;
@@ -113,10 +115,11 @@ export function SidebarWorkerDrawer({
   onDragOver: (event: DragEvent) => void;
   onDragLeave: (event: DragEvent) => void;
   onDrop: (event: DragEvent) => void;
+  onWorkerDetailsChange?: (leadId: string, workers: Map<string, WorkerStatusDetail>) => void;
   onRequestRemoveWorker: (
     leadId: string,
     worker: ConversationSessionSummary,
-    liveStatus?: string,
+    detail?: WorkerStatusDetail,
   ) => void;
 }) {
   const { locale, tr } = useI18n();
@@ -129,7 +132,10 @@ export function SidebarWorkerDrawer({
   const setExpanded = useSessionViewStore((state) => state.setWorkerDrawerOpen);
   const setSavedHeight = useSessionViewStore((state) => state.setWorkerDrawerHeight);
 
+  const overTenHintId = useId();
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
+  const pointerFocusRef = useRef(false);
+  const [keyboardFocusHint, setKeyboardFocusHint] = useState(false);
   const listViewportRef = useRef<HTMLDivElement>(null);
   const [assignOpen, setAssignOpen] = useState(false);
   const [editingRole, setEditingRole] = useState<{
@@ -167,9 +173,22 @@ export function SidebarWorkerDrawer({
     model.kind === "lead" || model.kind === "worker-team" ? model.ownerLead.id : undefined;
   const activeLeadReadOnly =
     model.kind === "lead" || model.kind === "worker-team" ? model.readOnly : true;
-  const activeWorkerIdsKey =
+  const activeWorkersSignalKey =
     model.kind === "lead" || model.kind === "worker-team"
-      ? model.workers.map((worker) => worker.id).join("\n")
+      ? [
+          model.ownerLead.continuation?.status ?? "",
+          model.ownerLead.updated_at ?? "",
+          ...model.workers.map((worker) =>
+            [
+              worker.id,
+              worker.continuation?.status ?? "",
+              worker.externalTurn?.status ?? "",
+              worker.readState?.status ?? "",
+              worker.readState?.version ?? "",
+              worker.updated_at ?? "",
+            ].join(":"),
+          ),
+        ].join("\n")
       : "";
 
   // Enrich expanded lead workers with role labels, model settings, stopEnabled, and lastReportAt
@@ -182,10 +201,12 @@ export function SidebarWorkerDrawer({
         if (!live || !value || typeof value !== "object" || !("lead" in value)) return;
         const lead = (value as { lead?: Partial<ProjectAgentState> | null }).lead;
         if (!lead || !Array.isArray(lead.workers)) return;
+        const workersMap = new Map(lead.workers.map((item) => [item.sessionId, item]));
         setLeadStatus({
           leadId: activeLeadId,
-          workers: new Map(lead.workers.map((item) => [item.sessionId, item])),
+          workers: workersMap,
         });
+        onWorkerDetailsChange?.(activeLeadId, workersMap);
       },
       () => undefined,
     );
@@ -196,7 +217,8 @@ export function SidebarWorkerDrawer({
     expanded,
     activeLeadId,
     activeLeadReadOnly,
-    activeWorkerIdsKey,
+    activeWorkersSignalKey,
+    onWorkerDetailsChange,
     statusRevision,
     localStatusRevision,
   ]);
@@ -316,7 +338,8 @@ export function SidebarWorkerDrawer({
       : savedHeight !== undefined
         ? clampDrawerHeight(savedHeight, containerHeight)
         : defaultDrawerHeight(containerHeight);
-  const assignDisabled = !model.canAssign || operationBusy;
+  const assignDisabled = !model.canOpenAssign || operationBusy;
+  const showOverTenBanner = transientOverTenNotice || (overTen && keyboardFocusHint);
   const dropBannerText = isCandidate ? copy.makeLeadAndAdd : copy.addAsWorker;
 
   return (
@@ -357,6 +380,19 @@ export function SidebarWorkerDrawer({
             size="content"
             aria-expanded={expanded}
             aria-label={copy.title(count)}
+            aria-describedby={overTen ? overTenHintId : undefined}
+            title={overTen ? copy.overTenNotice : undefined}
+            onPointerDown={() => {
+              pointerFocusRef.current = true;
+            }}
+            onFocus={() => {
+              if (!pointerFocusRef.current && overTen) setKeyboardFocusHint(true);
+              pointerFocusRef.current = false;
+            }}
+            onBlur={() => setKeyboardFocusHint(false)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") setKeyboardFocusHint(false);
+            }}
             onClick={() => setExpanded(!expanded)}
             className="worker-drawer-header-btn flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-semibold disabled:opacity-100"
           >
@@ -370,7 +406,7 @@ export function SidebarWorkerDrawer({
               <span
                 data-worker-over-threshold="true"
                 title={copy.overTenNotice}
-                aria-label={copy.overTenNotice}
+                aria-hidden="true"
                 className="worker-drawer-amber-pill inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums leading-3"
               >
                 <AlertTriangle className="size-2.5 shrink-0" aria-hidden="true" />
@@ -378,6 +414,11 @@ export function SidebarWorkerDrawer({
               </span>
             )}
           </Button>
+          {overTen && (
+            <span id={overTenHintId} className="sr-only">
+              {copy.overTenNotice}
+            </span>
+          )}
 
           {!expanded && activity && (activity.running > 0 || activity.waiting > 0) && (
             <span
@@ -450,11 +491,14 @@ export function SidebarWorkerDrawer({
           </Button>
         )}
 
-        {expanded && transientOverTenNotice && (
+        {showOverTenBanner && (
           <div
             role="status"
             data-worker-over-ten-notice=""
-            className="worker-drawer-amber-pill mx-2 mt-1 flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium"
+            className={cn(
+              "worker-drawer-amber-pill mx-2 flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium",
+              expanded ? "mt-1" : "mb-1.5",
+            )}
           >
             <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
             <span className="min-w-0 truncate">{copy.overTenNotice}</span>
@@ -493,15 +537,14 @@ export function SidebarWorkerDrawer({
                     detail={detail}
                     selected={selectedSessionId === worker.id}
                     readOnly={model.readOnly}
+                    providerDisabled={model.providerDisabled}
                     busy={operationBusy || stoppingWorkerId === worker.id}
                     onSelect={() => onSelectSession(worker.id)}
                     onStop={() => void handleStopWorker(model.ownerLead.id, worker.id)}
                     onEditRole={() =>
                       setEditingRole({ leadId: model.ownerLead.id, worker, detail })
                     }
-                    onRemove={() =>
-                      onRequestRemoveWorker(model.ownerLead.id, worker, detail?.status)
-                    }
+                    onRemove={() => onRequestRemoveWorker(model.ownerLead.id, worker, detail)}
                     onDragStart={(event) => onStartRemoveDrag(event, model.ownerLead.id, worker)}
                     onDragEnd={onFinishDrag}
                   />
@@ -545,6 +588,7 @@ export function SidebarWorkerDrawer({
           workerSessionId={editingRole.worker.id}
           workerName={displaySessionTitle(editingRole.worker.title, tr)}
           currentRole={editingRole.detail?.role}
+          editable={!model.providerDisabled}
           onClose={() => setEditingRole(null)}
           onSaved={() => {
             void onChanged();

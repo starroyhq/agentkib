@@ -1,6 +1,8 @@
 import { REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
 import type { ProjectAgentPanelClient } from "@agentkib/session-ui";
 import { desktopApi } from "@/core/desktop";
+import { useSessionViewStore } from "@/features/sessions/session-view-store";
+import { extractHostLeadEligibility } from "@/features/sessions/worker-drawer-dnd";
 
 const operations = {
   designate: "lead-designate",
@@ -31,7 +33,13 @@ export function requestProjectAgentControl(params: Record<string, unknown>) {
 
 export const desktopProjectAgentClient: ProjectAgentPanelClient = {
   projectAgent(sessionId) {
-    return request({ operation: "lead-status", sessionId });
+    return request({ operation: "lead-status", sessionId }).then((value) => {
+      const eligibility = extractHostLeadEligibility(value);
+      if (eligibility.leadCapable !== undefined) {
+        useSessionViewStore.getState().updateActiveSessionLeadStatus(sessionId, eligibility);
+      }
+      return value;
+    });
   },
   manageProjectAgent({ operation, ...params }) {
     return request({ ...params, operation: operations[operation] });

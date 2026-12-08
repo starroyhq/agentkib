@@ -23,7 +23,15 @@ import {
   useDirectoryFocusedSession,
 } from "@agentkib/session-ui";
 import { cn } from "cn";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Folder, FolderOpen, LoaderCircle, MessageSquare, Monitor } from "lucide-react";
 import { Button } from "@agentkib/ui/button";
@@ -48,10 +56,19 @@ import { SessionDirectoryEntry } from "./SessionDirectoryEntry";
 import { SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
 import { SessionDirectoryHoverCard } from "./SessionDirectoryHoverCard";
 import { SessionDirectoryNotices } from "./SessionSourceNotices";
+import {
+  hasProjectAgentControl,
+  requestProjectAgentControl,
+} from "./conversation/features/sessions/project-agent-adapter";
 import { SidebarWorkerDrawer } from "./SidebarWorkerDrawer";
+import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
 import { workerDrawerCopy } from "./worker-drawer-copy";
-import { resolveLeadWorkers, resolveWorkerDrawerModel } from "./worker-drawer-dnd";
+import {
+  extractHostLeadEligibility,
+  resolveLeadWorkers,
+  resolveWorkerDrawerModel,
+} from "./worker-drawer-dnd";
 import {
   DirectoryAgentFilterSlot,
   useSessionDirectoryAgentMotion,
@@ -76,6 +93,20 @@ export function SessionDirectory({
   const drawerCopy = workerDrawerCopy[locale];
   const [drawerStatusRevision, setDrawerStatusRevision] = useState(0);
   const directoryRef = useRef<HTMLDivElement>(null);
+  const workerDetailsRef = useRef<{
+    leadId: string;
+    workers: Map<string, WorkerStatusDetail>;
+  }>(undefined);
+  const handleWorkerDetailsChange = useCallback(
+    (leadId: string, workers: Map<string, WorkerStatusDetail>) => {
+      workerDetailsRef.current = { leadId, workers };
+    },
+    [],
+  );
+  const getWorkerDetail = useCallback((leadId: string, workerId: string) => {
+    const current = workerDetailsRef.current;
+    return current?.leadId === leadId ? current.workers.get(workerId) : undefined;
+  }, []);
   const view = useSessionViewStore(
     useShallow((state) => ({
       agent: state.agent,
@@ -125,6 +156,38 @@ export function SessionDirectory({
       }),
     [disabledProviders, selectedWithLive, sessionsWithLive, view.activeSessionProjectAgent],
   );
+  // Query host lead eligibility for a standalone candidate session so non-controllable sessions
+  // (e.g. capable=false / lead-not-controllable) render disabled immediately (A1 / U16).
+  const candidateLeadId =
+    selectedWithLive &&
+    !selectedWithLive.remote &&
+    selectedWithLive.orchestration?.role !== "lead" &&
+    selectedWithLive.orchestration?.role !== "worker" &&
+    drawerModel.kind !== "hidden"
+      ? selectedWithLive.id
+      : undefined;
+  const candidateLeadSignal = selectedWithLive
+    ? `${selectedWithLive.continuation?.status ?? ""}:${selectedWithLive.updated_at ?? ""}`
+    : "";
+  useEffect(() => {
+    if (!candidateLeadId || !hasProjectAgentControl()) return;
+    let live = true;
+    void requestProjectAgentControl({ operation: "lead-status", sessionId: candidateLeadId }).then(
+      (value) => {
+        if (!live) return;
+        const eligibility = extractHostLeadEligibility(value);
+        if (eligibility.leadCapable !== undefined) {
+          useSessionViewStore
+            .getState()
+            .updateActiveSessionLeadStatus(candidateLeadId, eligibility);
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [candidateLeadId, candidateLeadSignal, drawerStatusRevision]);
   const { focused, ...focusEvents } = useDirectoryFocusedSession();
   const scrollRef = useRef<HTMLDivElement>(null);
   const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
@@ -179,6 +242,7 @@ export function SessionDirectory({
     targetGroupId: ownerLeadGroup?.id,
     drawerOpen: view.workerDrawerOpen,
     setDrawerOpen: view.setWorkerDrawerOpen,
+    getWorkerDetail,
     onChanged: () => hub.refresh(),
     onStatusChanged: () => setDrawerStatusRevision((version) => version + 1),
   });
@@ -799,8 +863,9 @@ export function SessionDirectory({
         onDragOver={workerDrop.handleDrawerDragOver}
         onDragLeave={workerDrop.handleDrawerDragLeave}
         onDrop={(event) => void workerDrop.handleDrawerDrop(event)}
-        onRequestRemoveWorker={(leadId, worker, liveStatus) =>
-          void workerDrop.requestRemoveWorker(leadId, worker, liveStatus)
+        onWorkerDetailsChange={handleWorkerDetailsChange}
+        onRequestRemoveWorker={(leadId, worker, detail) =>
+          void workerDrop.requestRemoveWorker(leadId, worker, detail)
         }
       />
     </div>

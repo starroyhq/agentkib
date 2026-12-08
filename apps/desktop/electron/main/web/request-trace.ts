@@ -4,6 +4,7 @@ import {
   controlReceiptTraceState,
   type ControlDeliveryDetail,
   type ControlDeliveryTransport,
+  type HostQueueAdmissionTraceCheck,
 } from "@agentkib/backend/control-delivery-trace";
 import {
   isTraceHostOperation,
@@ -94,6 +95,18 @@ export function traceHostReceipt(
   if (!record || !requestId || fields(receipt)?.requestId !== requestId) return;
   const state = controlReceiptTraceState(receipt);
   if (state) recordControlDelivery(record, requestId, { stage: "receipt", state, transport });
+}
+
+export function traceHostQueueAdmission(
+  svc: WebAccessService,
+  requestId: string,
+  check: HostQueueAdmissionTraceCheck,
+) {
+  recordControlDelivery(svc.options.traceRequest, requestId, {
+    stage: "host-queue-admission",
+    operation: "queue-add",
+    check,
+  });
 }
 
 export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTrace> {

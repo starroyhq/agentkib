@@ -1,4 +1,5 @@
-import { createElement, type ComponentType } from "react";
+import { createElement, useLayoutEffect, useMemo, useRef, type ComponentType } from "react";
+import type { FileReferenceLines } from "@agentkib/conversation-state";
 import type { ArtifactEntry, ArtifactPreviewKind, ArtifactTicket } from "@agentkib/web-client";
 import { SafeMarkdown } from "./safe-markdown";
 
@@ -6,6 +7,7 @@ export interface ArtifactViewerProps {
   entry?: ArtifactEntry;
   ticket?: ArtifactTicket;
   text?: string;
+  lines?: FileReferenceLines;
   onMediaRef?: (node: HTMLMediaElement | null) => void;
   onLoadedMetadata?: () => void;
   onMediaError?: () => void;
@@ -29,17 +31,58 @@ const Download: ComponentType<ArtifactViewerProps> = ({ ticket, openLabel = "打
       {openLabel}
     </a>
   ) : null;
-const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> = {
-  text: ({ entry, text }) =>
-    text === undefined ? null : /\.(?:md|markdown|mdown)$/i.test(entry?.name ?? "") ? (
+function TextPreview({ entry, text, lines }: ArtifactViewerProps) {
+  const scroller = useRef<HTMLPreElement>(null);
+  const marker = useRef<HTMLElement>(null);
+  const range = useMemo(() => {
+    if (text === undefined || !lines) return;
+    const rows = text.split("\n");
+    const lineCount = !text || text.endsWith("\n") ? rows.length - 1 : rows.length;
+    if (lines.start > lineCount) return;
+    const end = Math.min(lines.end, lineCount);
+    return {
+      before: lines.start > 1 ? rows.slice(0, lines.start - 1).join("\n") + "\n" : "",
+      selected: rows.slice(lines.start - 1, end).join("\n"),
+      after: rows.length > end ? "\n" + rows.slice(end).join("\n") : "",
+    };
+  }, [text, lines]);
+  useLayoutEffect(() => {
+    const view = scroller.current;
+    const target = marker.current;
+    if (view && target)
+      view.scrollTop +=
+        target.getBoundingClientRect().top - view.getBoundingClientRect().top - view.clientTop;
+  }, [range]);
+  if (text === undefined) return null;
+  // Markdown's rendered blocks don't preserve source line numbers.
+  if (!range && /\.(?:md|markdown|mdown)$/i.test(entry?.name ?? ""))
+    return (
       <div className="max-h-[50dvh] overflow-auto">
         <SafeMarkdown text={text} />
       </div>
-    ) : (
-      <pre className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs">
-        {text}
-      </pre>
-    ),
+    );
+  return (
+    <pre
+      ref={scroller}
+      className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs"
+    >
+      {range ? (
+        <>
+          {range.before}
+          <mark ref={marker} className="bg-accent text-accent-foreground">
+            {range.selected}
+          </mark>
+          {range.after}
+        </>
+      ) : (
+        text
+      )}
+    </pre>
+  );
+}
+
+const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> = {
+  text: TextPreview,
   image: ({ entry, ticket }) =>
     ticket ? (
       <img

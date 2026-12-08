@@ -240,7 +240,8 @@ import {
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
-import { createSentAttachments, type SessionSentAttachments } from "./sessions/sent-attachments";
+import { SessionSentAttachments } from "./session-sent-attachments";
+import { readDispatchProof } from "./sessions/providers";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
@@ -735,7 +736,7 @@ export class TypeScriptBackend {
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = createSentAttachments(dataDir, environment);
+        const sentAttachments = new SessionSentAttachments(dataDir, environment, readDispatchProof);
         this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);

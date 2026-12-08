@@ -2,18 +2,21 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   parseRemoteErrorCode,
+  REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type RemoteErrorCode,
   type WorkerDispatchStatus,
 } from "@agentkib/runtime-protocol";
 import {
+  beginManagedLedgerWrite,
   observeManagedCommandResolutions,
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
-import type { Lane, Lead } from "../orchestration-registry";
+import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { WorkerRoleDelivery } from "./worker-role-delivery";
 
-type DispatchOperation = "send" | "steer" | "queue-add";
+export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
 type DispatchReceipt = {
   request_id: string;
@@ -40,6 +43,7 @@ const RECEIPTS = `
   WHERE dispatch.status IN ('queued','unknown')
     AND command.phase='resolved' AND command.result IS NOT NULL`;
 const READ_BATCH = 32;
+const MAX_DISPATCHES_PER_LEAD = 2_000;
 
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
   let ack: Record<string, unknown>;
@@ -60,47 +64,99 @@ function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome
   return { status: operation === "queue-add" || ack.status === "queued" ? "queued" : "sent" };
 }
 
+export const workerTaskRegistrationFailure = {
+  accepted: false,
+  controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+  reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
+} as const;
+
 /** This ledger is a history projection. Bookkeeping never changes a dispatch or its receipt. */
 export class WorkerDispatchLedger {
   #unsubscribe: () => void;
   #cursor = "";
 
   constructor(
-    private readonly dataDir: string,
+    private readonly registry: LeadRegistry,
     private readonly changed?: (leadId: string) => void,
   ) {
-    this.#unsubscribe = observeManagedCommandResolutions(dataDir, (id) => this.readReceipt(id));
+    this.#unsubscribe = observeManagedCommandResolutions(registry.dataDir, (id) =>
+      this.readReceipt(id),
+    );
+    this.reconcile();
   }
 
-  remember(
+  registerTask(
+    lead: Lead,
+    worker: Lane,
+    request: { requestId: string; operation: DispatchOperation; text: string },
+    title: string | undefined,
+    bodyLength: number,
+    delivery: WorkerRoleDelivery | undefined,
+    revalidateReview?: () => void,
+  ): (() => void) | undefined {
+    const source = revalidateReview ? "host-forwarded" : "worker-send";
+    try {
+      revalidateReview?.();
+      this.registry.rememberWorkerTask(
+        lead.sessionId,
+        worker.id,
+        request.requestId,
+        title,
+        source,
+        delivery,
+      );
+    } catch {
+      return undefined;
+    }
+    return () => this.#remember(lead, worker, request, title, bodyLength, source);
+  }
+
+  #remember(
     lead: Pick<Lead, "sessionId" | "deviceId">,
     worker: Lane,
     request: { requestId: string; operation: DispatchOperation; text: string },
     title: string | undefined,
     bodyLength: number,
-    forwarded: boolean,
+    source: "worker-send" | "host-forwarded",
   ): void {
     this.#write((db) => {
-      db.exec(TABLE);
-      db.prepare(
-        `INSERT OR IGNORE INTO worker_dispatches(
-          request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
-          body_start,body_fingerprint,status
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
-      ).run(
-        request.requestId,
-        lead.sessionId,
-        worker.sessionId,
-        worker.workspaceId,
-        lead.deviceId,
-        request.operation,
-        forwarded ? "host-forwarded" : "worker-send",
-        worker.name,
-        worker.role?.label ?? null,
-        title ?? null,
-        request.text.length - bodyLength,
-        createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
-      );
+      beginManagedLedgerWrite(db);
+      try {
+        db.exec(TABLE);
+        db.prepare(
+          `INSERT OR IGNORE INTO worker_dispatches(
+            request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
+            body_start,body_fingerprint,status
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
+        ).run(
+          request.requestId,
+          lead.sessionId,
+          worker.sessionId,
+          worker.workspaceId,
+          lead.deviceId,
+          request.operation,
+          source,
+          worker.name,
+          worker.role?.label ?? null,
+          title ?? null,
+          request.text.length - bodyLength,
+          createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
+        );
+        // This table's rowid orders inserts even when several dispatches share a clock tick.
+        const pruned = db
+          .prepare(
+            `DELETE FROM worker_dispatches WHERE rowid IN (
+              SELECT rowid FROM worker_dispatches WHERE lead_id=?
+              ORDER BY rowid DESC LIMIT -1 OFFSET ?
+            )`,
+          )
+          .run(lead.sessionId, MAX_DISPATCHES_PER_LEAD);
+        db.exec("COMMIT");
+        if (pruned.changes) return { lead_id: lead.sessionId };
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     }, true);
   }
 
@@ -165,7 +221,7 @@ export class WorkerDispatchLedger {
 
   #reconcile(read: (db: DatabaseSync) => unknown[]): DispatchReceipt[] | undefined {
     try {
-      const rows = withManagedLedgerReader(this.dataDir, read) as DispatchReceipt[] | null;
+      const rows = withManagedLedgerReader(this.registry.dataDir, read) as DispatchReceipt[] | null;
       if (!rows) return;
       for (const row of rows) {
         const outcome = receiptOutcome(row);
@@ -204,7 +260,7 @@ export class WorkerDispatchLedger {
 
   #write(action: (db: DatabaseSync) => { lead_id: string } | void, create = false): void {
     try {
-      const db = openManagedLedger(this.dataDir, create, 100);
+      const db = openManagedLedger(this.registry.dataDir, create, 100);
       if (!db) return;
       let updated: { lead_id: string } | void;
       try {

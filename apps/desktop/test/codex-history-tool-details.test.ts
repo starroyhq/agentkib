@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { codexWorkerDispatchOutput } from "../../../packages/backend/src/agents/codex/codex-worker-dispatch-history";
 import { Commands } from "../../../packages/backend/src/commands";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
-import { workerDispatchRequestId } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
+import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
+import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { MAX_PAGE_BYTES } from "../../../packages/backend/src/session-events";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -153,10 +154,10 @@ function turnRows(turn: string, duration = 127_000) {
 }
 
 const dispatchRequestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
+const dispatchProof = { requestId: dispatchRequestId, operation: "queue-add" as const };
 const dispatchReply = JSON.stringify({
-  requestId: dispatchRequestId,
+  ...dispatchProof,
   accepted: true,
-  operation: "queue-add",
   text: "private receipt detail",
 });
 const dispatchText = { type: "input_text", text: dispatchReply };
@@ -209,9 +210,7 @@ describe("Codex history tool details", () => {
         { provider: "codex", nativeId: "fixture", transcript, workspace: home },
         100,
       );
-      expect(events.map((event) => workerDispatchRequestId({ ...event }))).toEqual([
-        dispatchRequestId,
-      ]);
+      expect(events.map((event) => workerDispatchProof({ ...event }))).toEqual([dispatchProof]);
     } finally {
       readers.close();
       commands.close();
@@ -254,11 +253,8 @@ describe("Codex history tool details", () => {
         },
       });
       const [block] = tool.tool?.content ?? [];
-      expect(block?.type === "text" && JSON.parse(block.text)).toEqual({
-        requestId: dispatchRequestId,
-        operation: "queue-add",
-      });
-      expect(workerDispatchRequestId({ ...tool })).toBe(dispatchRequestId);
+      expect(block?.type === "text" && JSON.parse(block.text)).toEqual(dispatchProof);
+      expect(workerDispatchProof({ ...tool })).toEqual(dispatchProof);
       expect(JSON.stringify(tool)).not.toContain("private");
     },
   );
@@ -296,7 +292,7 @@ describe("Codex history tool details", () => {
     const tool = page.events[0]!;
     expect(tool.kind).toBe("tool-summary");
     expect(tool.tool).toBeUndefined();
-    expect(workerDispatchRequestId({ ...tool })).toBeUndefined();
+    expect(workerDispatchProof({ ...tool })).toBeUndefined();
   });
 
   it("rejects conflicting results for the same call", () => {
@@ -304,68 +300,89 @@ describe("Codex history tool details", () => {
       rollout([
         workerCall(),
         workerOutput([dispatchText]),
-        workerOutput(JSON.stringify({ requestId: "c08064e7-66e8-4303-bb7f-4d23910f821e" })),
+        workerOutput(
+          JSON.stringify({ ...dispatchProof, requestId: "c08064e7-66e8-4303-bb7f-4d23910f821e" }),
+        ),
       ]),
     );
     expect(page.events).toHaveLength(1);
     expect(page.events[0]?.tool).toBeUndefined();
   });
 
-  it("emits receipt evidence only for the dispatch when a later refusal repeats its request ID", () => {
-    const refusal = JSON.stringify({
+  it("only projects a dispatch card when Codex output proves the operation recorded in the ledger", () => {
+    const refusal = {
       requestId: dispatchRequestId,
       accepted: false,
       status: "waiting-for-owner",
       reason: "codex-waiting-for-owner",
-    });
+    };
     const file = rollout([
       workerCall(),
       workerOutput([dispatchText]),
       workerCall({ call_id: "refused-call" }, "next"),
-      workerOutput(refusal, { call_id: "refused-call", ...pass("next") }),
+      workerOutput(JSON.stringify(refusal), { call_id: "refused-call", ...pass("next") }),
+      workerCall({ call_id: "wrong-operation" }, "later"),
+      workerOutput(JSON.stringify({ ...refusal, operation: "send" }), {
+        call_id: "wrong-operation",
+        ...pass("later"),
+      }),
     ]);
     const page = read(file);
-    expect(
-      page.events.map((event) => [event.turn_id, workerDispatchRequestId({ ...event })]),
-    ).toEqual([
-      ["dispatch", dispatchRequestId],
+    expect(page.events.map((event) => [event.turn_id, workerDispatchProof({ ...event })])).toEqual([
+      ["dispatch", dispatchProof],
       ["next", undefined],
+      ["later", { requestId: dispatchRequestId, operation: "send" }],
     ]);
 
     const dataDir = path.dirname(file);
-    const ledger = new WorkerDispatchLedger(dataDir);
-    const request = {
-      requestId: dispatchRequestId,
-      operation: "queue-add" as const,
-      text: "Fix it",
+    const lane: Lane = {
+      id: "lane",
+      name: "Worker 1",
+      sessionId: "worker",
+      workspaceId: "project",
+      policyId: null,
+      title: null,
+      createdAt: at(0),
+      reportedTurns: [],
+      lastReport: null,
     };
+    const registry = new LeadRegistry(dataDir, "fixture-boot");
+    registry.registerWorkers(
+      "lead",
+      () => [lane],
+      null,
+      () => ({
+        sessionId: "lead",
+        deviceId: "desktop",
+        createdAt: lane.createdAt,
+        paused: false,
+        reason: null,
+        scope: { workspaceIds: [lane.workspaceId], policies: [], maxLanes: 1, maxAutoTurns: 1 },
+      }),
+    );
+    const ledger = new WorkerDispatchLedger(registry);
+    const request = { ...dispatchProof, text: "Fix it" };
     try {
-      ledger.remember(
-        { sessionId: "lead", deviceId: "desktop" },
-        {
-          id: "lane",
-          name: "Worker 1",
-          sessionId: "worker",
-          workspaceId: "project",
-          policyId: null,
-          title: null,
-          createdAt: at(0),
-          reportedTurns: [],
-          lastReport: null,
-        },
+      const record = ledger.registerTask(
+        registry.get("lead")!,
+        lane,
         request,
         "Fix it",
         request.text.length,
-        false,
+        undefined,
       );
+      expect(record).toBeTypeOf("function");
+      record!();
       ledger.initial(request, { controlOutcome: "accepted" }, "queued");
-      const [dispatch, rejected] = snapshotHistoryFromPage(page, dataDir, "lead").items;
+      const [dispatch, rejected, mismatched] = snapshotHistoryFromPage(page, dataDir, "lead").items;
       expect(dispatch).toMatchObject({
         turn_id: "dispatch",
         worker_dispatch: { dispatchId: dispatchRequestId, status: "queued" },
       });
       expect(rejected).toMatchObject({ turn_id: "next", kind: "tool-summary" });
       expect(rejected).not.toHaveProperty("worker_dispatch");
+      expect(mismatched).toMatchObject({ turn_id: "later", kind: "tool-summary" });
+      expect(mismatched).not.toHaveProperty("worker_dispatch");
     } finally {
       ledger.close();
     }
@@ -394,7 +411,7 @@ describe("Codex history tool details", () => {
     const tool = page.events[0]!;
     expect(tool.kind).toBe("tool-summary");
     expect(tool.tool).toBeUndefined();
-    expect(workerDispatchRequestId({ ...tool })).toBeUndefined();
+    expect(workerDispatchProof({ ...tool })).toBeUndefined();
   });
 
   it("preserves a matching structured MCP item when a rollout output is also present", () => {

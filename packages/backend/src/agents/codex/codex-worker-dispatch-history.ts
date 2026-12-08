@@ -1,8 +1,5 @@
 import { codexItemTool } from "../../conversation-tools";
-import {
-  parseWorkerDispatchOutput,
-  workerDispatchRequestIdFromOutput,
-} from "../../orchestration/worker-dispatch-proof";
+import { workerDispatchOutputProof } from "../../orchestration/worker-dispatch-proof";
 import { isObject } from "../../orchestration-worker-state";
 import type { TranscriptToolOutput } from "../../session-event-parser";
 
@@ -17,13 +14,10 @@ export const codexWorkerDispatchOutput: TranscriptToolOutput = {
       if (output.length !== 1 || !isObject(output[0]) || output[0].type !== "input_text") return;
       output = output[0].text;
     }
-    const receipt = parseWorkerDispatchOutput(output);
-    const requestId = workerDispatchRequestIdFromOutput(receipt);
-    const operation = receipt?.operation;
+    if (typeof output !== "string") return;
     // Preflight refusals can echo a previous request ID without dispatching an operation.
-    if (!requestId || (operation !== "send" && operation !== "steer" && operation !== "queue-add"))
-      return;
-    return JSON.stringify({ requestId, operation });
+    const proof = workerDispatchOutputProof(output);
+    if (proof) return JSON.stringify(proof);
   },
   detail(name, scope, output) {
     const namespaced = name === tool && (scope === namespace || scope === server);

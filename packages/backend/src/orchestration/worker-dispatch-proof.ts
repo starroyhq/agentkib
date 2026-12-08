@@ -1,15 +1,22 @@
 import { z } from "zod";
 import { isObject } from "../orchestration-worker-state";
+import type { DispatchOperation } from "./worker-dispatch-ledger";
 
 const mcpServers = new Set(["agentkib_workers", "agentkib-bridge"]);
-const antigravityNames = new Set([
-  "mcp_agentkib_workers_worker_send",
-  "Run mcp_agentkib_workers_worker_send",
-]);
 const uuid = z.string().uuid();
 const outputByteLimit = 16 * 1024;
 
-export function parseWorkerDispatchOutput(value: unknown): Record<string, unknown> | undefined {
+interface WorkerDispatchProof {
+  requestId: string;
+  operation: DispatchOperation;
+}
+
+export type WorkerDispatchAdapter = (
+  event: Record<string, unknown>,
+) => WorkerDispatchProof | undefined;
+
+export function workerDispatchOutput(value: unknown): Record<string, unknown> | undefined {
+  if (isObject(value)) return value;
   if (
     typeof value !== "string" ||
     value.length > outputByteLimit ||
@@ -24,31 +31,25 @@ export function parseWorkerDispatchOutput(value: unknown): Record<string, unknow
   }
 }
 
-export function workerDispatchRequestIdFromOutput(output: unknown): string | undefined {
-  const value = typeof output === "string" ? parseWorkerDispatchOutput(output) : output;
-  if (!isObject(value) || !Object.hasOwn(value, "requestId")) return undefined;
+export function workerDispatchOutputId(value: Record<string, unknown> | undefined) {
+  if (!value || !Object.hasOwn(value, "requestId")) return undefined;
   const result = uuid.safeParse(value.requestId);
   return result.success ? result.data : undefined;
 }
 
-function antigravityRequestId(output: unknown): string | undefined {
-  const result = parseWorkerDispatchOutput(output);
-  if (!result) return undefined;
-  // ACP replay combines its two output representations in this envelope.
-  if (
-    Object.keys(result).length === 2 &&
-    Object.hasOwn(result, "rawOutput") &&
-    typeof result.contentText === "string"
-  ) {
-    const raw = workerDispatchRequestIdFromOutput(result.rawOutput);
-    const text = workerDispatchRequestIdFromOutput(result.contentText);
-    if (raw && text && raw !== text) return undefined;
-    return raw ?? text;
-  }
-  return workerDispatchRequestIdFromOutput(result);
+export function workerDispatchOutputProof(output: unknown): WorkerDispatchProof | undefined {
+  const value = workerDispatchOutput(output);
+  const requestId = workerDispatchOutputId(value);
+  const operation = value && Object.hasOwn(value, "operation") ? value.operation : undefined;
+  if (!requestId || (operation !== "send" && operation !== "steer" && operation !== "queue-add"))
+    return undefined;
+  return { requestId, operation };
 }
 
-export function workerDispatchRequestId(event: Record<string, unknown>): string | undefined {
+export function workerDispatchProof(
+  event: Record<string, unknown>,
+  adapter?: WorkerDispatchAdapter,
+): WorkerDispatchProof | undefined {
   const { id, kind, tool, tool_name: name, tool_status: status } = event;
   if (
     kind !== "tool-summary" ||
@@ -60,31 +61,22 @@ export function workerDispatchRequestId(event: Record<string, unknown>): string 
   )
     return undefined;
 
-  if (isObject(tool)) {
-    const mcp = tool.mcp;
-    if (
-      !isObject(mcp) ||
-      typeof mcp.server !== "string" ||
-      !mcpServers.has(mcp.server) ||
-      mcp.tool !== "worker_send" ||
-      !Array.isArray(tool.content)
-    )
-      return undefined;
-    const outputs = tool.content.filter(
-      (block): block is Record<string, unknown> =>
-        isObject(block) && block.type === "text" && block.label === "output",
-    );
-    const [output] = outputs;
-    if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
-      return undefined;
-    return workerDispatchRequestIdFromOutput(output.text);
-  }
-
-  if (id.startsWith("dsh-tool:") && name === "worker_send" && typeof event.content === "string")
-    return workerDispatchRequestIdFromOutput(event.content);
-
-  // ACP can mark a tool call completed even on the input row.
-  if (/^antigravity-update-\d+-result$/.test(id) && antigravityNames.has(name))
-    return antigravityRequestId(event.content);
-  return undefined;
+  if (!isObject(tool)) return adapter?.(event);
+  const mcp = tool.mcp;
+  if (
+    !isObject(mcp) ||
+    typeof mcp.server !== "string" ||
+    !mcpServers.has(mcp.server) ||
+    mcp.tool !== "worker_send" ||
+    !Array.isArray(tool.content)
+  )
+    return undefined;
+  const outputs = tool.content.filter(
+    (block): block is Record<string, unknown> =>
+      isObject(block) && block.type === "text" && block.label === "output",
+  );
+  const [output] = outputs;
+  if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
+    return undefined;
+  return workerDispatchOutputProof(output.text);
 }

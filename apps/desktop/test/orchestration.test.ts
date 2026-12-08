@@ -66,6 +66,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
@@ -323,6 +324,72 @@ it("keeps a dispatch status beyond the Lead log and advances it when its Worker 
   expect(dispatch()).toMatchObject({ status: "sent" });
 });
 
+it("keeps the most recent 2,000 dispatches for each Lead", async () => {
+  const { lanes } = host();
+  const dataDir = directory();
+  const orchestration = service(lanes, dataDir);
+  await assignWorker(orchestration);
+  const send = async (text: string) =>
+    parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text }));
+  const oldest = await send("Oldest recorded dispatch");
+
+  const db = openManagedLedger(dataDir)!;
+  try {
+    const seed = db.prepare(
+      `INSERT INTO worker_dispatches(request_id, lead_id, worker_id, workspace_id, device_id,
+        operation, source, label, body_start, body_fingerprint, status)
+       VALUES (?, ?, ?, 'w1', ?, 'send', 'worker-send', 'worker-1', 0, 'fixture', 'sent')`,
+    );
+    beginManagedLedgerWrite(db);
+    for (let index = 0; index < 1_998; index++) seed.run(`dispatch-${index}`, LEAD, WORKER, DEVICE);
+    seed.run("other-lead-dispatch", "other-lead", WORKER, DEVICE);
+    db.exec("COMMIT");
+
+    const atLimit = await send("Dispatch number 2,000");
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+
+    db.exec(`
+      CREATE TRIGGER refuse_dispatch_prune BEFORE DELETE ON worker_dispatches
+      BEGIN SELECT RAISE(ABORT, 'fixture prune failure'); END
+    `);
+    const unrecorded = await send("Dispatch while pruning is unavailable");
+    expect(unrecorded).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, unrecorded.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+    db.exec("DROP TRIGGER refuse_dispatch_prune");
+
+    const latest = await send("Dispatch number 2,001");
+    expect(latest).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, "dispatch-0")).toBeDefined();
+    expect(dispatchRow(dataDir, atLimit.requestId)).toBeDefined();
+    expect(dispatchRow(dataDir, latest.requestId)).toMatchObject({ status: "sent" });
+    expect(
+      db
+        .prepare(
+          "SELECT lead_id, count(*) AS count FROM worker_dispatches GROUP BY lead_id ORDER BY lead_id",
+        )
+        .all(),
+    ).toEqual([
+      { lead_id: LEAD, count: 2_000 },
+      { lead_id: "other-lead", count: 1 },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+function dispatchReceiptObserved(dataDir: string, requestId: string) {
+  const observed = Promise.withResolvers<void>();
+  const stop = observeManagedCommandResolutions(dataDir, (id) => {
+    if (id !== requestId) return;
+    stop();
+    observed.resolve();
+  });
+  cleanups.push(stop);
+  return observed.promise;
+}
+
 it.each([
   "live receipt",
   "restart",
@@ -332,7 +399,8 @@ it.each([
   "other operation",
 ])("updates a historical Dispatch Card only from its original receipt (%s)", async (settlement) => {
   const dataDir = directory();
-  const changed = vi.fn();
+  const reloaded = Promise.withResolvers<string>();
+  const changed = vi.fn((leadId: string) => reloaded.resolve(leadId));
   const { lanes } = host({
     dispatchHistoryChanged: changed,
     control: async () => ({ accepted: false, controlOutcome: "unknown" }),
@@ -349,6 +417,7 @@ it.each([
   changed.mockClear();
   if (settlement === "restart") await before.close();
 
+  const observed = dispatchReceiptObserved(dataDir, result.requestId);
   claimManagedCommand(
     dataDir,
     result.requestId,
@@ -365,8 +434,11 @@ it.each([
     accepted: true,
     controlOutcome: "accepted",
   });
-  if (settlement === "restart") service(lanes, dataDir, "boot-2");
-  await Promise.resolve();
+  if (settlement === "restart") {
+    service(lanes, dataDir, "boot-2");
+    expect(await reloaded.promise).toBe(LEAD);
+  }
+  await observed;
   const matches = settlement === "live receipt" || settlement === "restart";
   expect(dispatchRow(dataDir, result.requestId)).toMatchObject({
     status: matches ? "sent" : "unknown",
@@ -402,52 +474,101 @@ it("keeps the confirmed start when the queued Dispatch Card's initial receipt ar
   expect(dispatchRow(dataDir, id)).toBeUndefined();
 });
 
-it("settles a withdrawn Codex owner wait in the Lead's Dispatch Card", async () => {
-  const dataDir = directory();
-  const changed = vi.fn();
-  const deliver = vi.fn();
-  const waiting = new CodexOwnerWait({
-    dataDir,
-    bootId: "boot",
-    canDeliver: () => "ready",
-    changed: () => undefined,
-    deliver,
-    report: () => undefined,
-  });
-  cleanups.push(() => waiting.stop());
-  const { lanes } = host({
-    dispatchHistoryChanged: changed,
-    deferCodexSend: async (request, worker) =>
-      waiting.accept(
-        {
-          request: request as OwnerWaitEntry["request"],
-          nativeId: randomUUID(),
-          workspaceId: "w1",
-          home: dataDir,
-          lock: path.join(dataDir, "fixture-writer.lock"),
-          acceptedAt: Date.now(),
-          restrictNativePolicy: false,
-          worker,
+it.each(["withdraw", "resume then withdraw", "withdraw before admission"])(
+  "settles only the original Codex owner wait in the Lead's Dispatch Card (%s)",
+  async (action) => {
+    const dataDir = directory();
+    const changed = vi.fn();
+    const deliver = vi.fn();
+    const waiting = new CodexOwnerWait({
+      dataDir,
+      bootId: "boot",
+      canDeliver: () => "ready",
+      changed: () => undefined,
+      deliver,
+      report: () => undefined,
+    });
+    cleanups.push(() => waiting.stop());
+    const { lanes, lives } = host({
+      dispatchHistoryChanged: changed,
+      deferCodexSend: async (request, worker, _handoff, beforeNewSend) => {
+        const existing = waiting.read(WORKER);
+        if (existing) {
+          expect(
+            waiting.matchesPausedSend(existing, request as OwnerWaitEntry["request"], worker),
+          ).toBe(true);
+          expect(waiting.resume(existing)).toBe(true);
+          return {
+            accepted: true,
+            status: "waiting-for-owner",
+            requestId: request.requestId,
+          };
+        }
+        beforeNewSend?.();
+        return waiting.accept(
+          {
+            request: request as OwnerWaitEntry["request"],
+            nativeId: randomUUID(),
+            workspaceId: "w1",
+            home: dataDir,
+            lock: path.join(dataDir, "fixture-writer.lock"),
+            acceptedAt: Date.now(),
+            restrictNativePolicy: false,
+            worker,
+          },
+          String(request.requestId),
+          { operation: "send", workspaceId: "w1" },
+        );
+      },
+    });
+    const orchestration = service(lanes, dataDir);
+    await assignWorker(orchestration);
+    const result = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Wait" }),
+    );
+    expect(result).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+    expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "queued" });
+    let activeRequestId = result.requestId;
+    if (action !== "withdraw") {
+      waiting.suspendDevice(DEVICE);
+      lives.set(WORKER, {
+        ...lives.get(WORKER),
+        ownerWait: {
+          requestId: result.requestId,
+          status: "paused",
+          source: "worker",
+          laneId: orchestration.status(LEAD)!.lanes[0]!.id,
         },
-        String(request.requestId),
-        { operation: "send", workspaceId: "w1" },
-      ),
-  });
-  const orchestration = service(lanes, dataDir);
-  await assignWorker(orchestration);
-  const result = parse(
-    await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Wait" }),
-  );
-  expect(result).toMatchObject({ accepted: true, status: "waiting-for-owner" });
-  expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "queued" });
-  changed.mockClear();
+      });
+      if (action === "withdraw before admission") {
+        const observed = dispatchReceiptObserved(dataDir, result.requestId);
+        expect(waiting.cancel(waiting.read(WORKER)!)).toBe(true);
+        await observed;
+      }
+      const resumed = parse(
+        await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Wait" }),
+      );
+      expect(resumed).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+      expect(resumed.requestId).not.toBe(result.requestId);
+      if (action === "withdraw before admission") {
+        activeRequestId = resumed.requestId;
+        expect(dispatchRow(dataDir, resumed.requestId)).toMatchObject({ status: "queued" });
+        expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "not-dispatched" });
+      } else {
+        expect(dispatchRow(dataDir, resumed.requestId)).toBeUndefined();
+        expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "queued" });
+      }
+    }
+    changed.mockClear();
 
-  expect(waiting.cancel(waiting.read(WORKER)!)).toBe(true);
-  await Promise.resolve();
-  expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "not-dispatched" });
-  expect(changed).toHaveBeenCalledExactlyOnceWith(LEAD);
-  expect(deliver).not.toHaveBeenCalled();
-});
+    const observed = dispatchReceiptObserved(dataDir, activeRequestId);
+    expect(waiting.cancel(waiting.read(WORKER)!)).toBe(true);
+    await observed;
+    expect(dispatchRow(dataDir, activeRequestId)).toMatchObject({ status: "not-dispatched" });
+    expect(changed).toHaveBeenCalledExactlyOnceWith(LEAD);
+    expect(deliver).not.toHaveBeenCalled();
+  },
+);
 
 it("keeps the original worker_send receipt when the Dispatch Card cannot be saved", async () => {
   const dataDir = directory();
@@ -4827,6 +4948,7 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
       expect.objectContaining({ operation: "send", text: original }),
       expect.objectContaining({ laneId: lane.id, deviceId: DEVICE }),
       false,
+      expect.any(Function),
     );
   });
 

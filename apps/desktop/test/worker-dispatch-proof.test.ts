@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
+import { dshConversationEvents } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { acpToolCall, codexItemTool } from "../../../packages/backend/src/conversation-tools";
-import { workerDispatchRequestId } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
+import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
+import { createSentAttachments } from "../../../packages/backend/src/sessions/sent-attachments";
 
 const requestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
 const otherRequestId = "c08064e7-66e8-4303-bb7f-4d23910f821e";
@@ -14,6 +16,8 @@ const output = JSON.stringify({
 const terminal = { kind: "tool-summary", tool_status: "failed" };
 const outputBlock = { type: "text", label: "output", text: output };
 const inputBlock = { type: "text", label: "input", text: output };
+const proof = { requestId, operation: "queue-add" };
+const adapter = createSentAttachments("", {}).workerDispatchAdapter;
 
 function detail(server: string, tool = "worker_send") {
   return { mcp: { server, tool }, content: [inputBlock, outputBlock] };
@@ -25,15 +29,49 @@ const codex = {
   tool_name: "worker_send",
   tool: detail("agentkib_workers"),
 };
-const dsh = { ...terminal, id: "dsh-tool:example", tool_name: "worker_send", content: output };
-const agy = {
-  ...terminal,
-  id: "antigravity-update-6-result",
-  tool_name: "Run mcp_agentkib_workers_worker_send",
-  content: output,
-};
+const agyTool = "Run mcp_agentkib_workers_worker_send";
 
-describe("workerDispatchRequestId", () => {
+function dshResult(preview: string, isError = true) {
+  return dshConversationEvents([
+    { seq: 1, time: null, kind: "tool-call", turn: 1, callId: "a", name: "worker_send" },
+    {
+      seq: 2,
+      time: null,
+      kind: "tool-result",
+      turn: 1,
+      callId: "a",
+      preview,
+      isError,
+      truncated: false,
+    },
+  ])[0]!;
+}
+
+function agyReplay(rawOutput: unknown, contentText?: string) {
+  return parseAntigravityReplay([
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "synthetic-call",
+      title: agyTool,
+      status: "completed",
+      rawInput: { requestId: otherRequestId },
+    },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "synthetic-call",
+      status: "completed",
+      rawOutput,
+      ...(contentText && {
+        content: [{ type: "content", content: { type: "text", text: contentText } }],
+      }),
+    },
+  ]).events;
+}
+
+const dsh = dshResult(output);
+const [agyInput, agy] = agyReplay(JSON.parse(output));
+
+describe("workerDispatchProof", () => {
   it.each([
     ["Codex app-server", codex],
     [
@@ -64,24 +102,22 @@ describe("workerDispatchRequestId", () => {
       },
     ],
     ["DSH", dsh],
-    ["Antigravity ACP", agy],
+    ["Antigravity ACP", agy!],
     [
       "Antigravity ACP with two representations of its result",
-      {
-        ...agy,
-        content: JSON.stringify({ rawOutput: JSON.parse(output), contentText: output }),
-      },
+      agyReplay(JSON.parse(output), output)[1]!,
     ],
     [
       "an accepted result",
-      {
-        ...dsh,
-        tool_status: "completed",
-        content: JSON.stringify({ accepted: true, requestId, operation: "queue-add" }),
-      },
+      dshResult(JSON.stringify({ accepted: true, requestId, operation: "queue-add" }), false),
     ],
   ])("reads a terminal AgentKib result from %s", (_provider, event) => {
-    expect(workerDispatchRequestId(event)).toBe(requestId);
+    expect(workerDispatchProof({ ...event }, adapter)).toEqual(proof);
+  });
+
+  it("requires the injected provider adapters for native tool rows", () => {
+    expect(workerDispatchProof({ ...dsh })).toBeUndefined();
+    expect(workerDispatchProof({ ...agy })).toBeUndefined();
   });
 
   it("reads the normalized Codex app-server and Devin ACP results", () => {
@@ -105,37 +141,22 @@ describe("workerDispatchRequestId", () => {
       ["devin-tool-example", devinTool],
     ] as const) {
       expect(
-        workerDispatchRequestId({
+        workerDispatchProof({
           ...terminal,
           id,
           tool_name: tool?.name,
           tool_status: tool?.status,
           tool: tool?.detail,
         }),
-      ).toBe(requestId);
+      ).toEqual(proof);
     }
   });
 
   it("distinguishes an Antigravity replay result from a completed input row", () => {
-    const { events } = parseAntigravityReplay([
-      {
-        sessionUpdate: "tool_call",
-        toolCallId: "synthetic-call",
-        title: agy.tool_name,
-        status: "completed",
-        rawInput: { requestId: otherRequestId },
-      },
-      {
-        sessionUpdate: "tool_call_update",
-        toolCallId: "synthetic-call",
-        status: "completed",
-        rawOutput: { nativeWrapper: true },
-        content: [{ type: "content", content: { type: "text", text: output } }],
-      },
-    ]);
-    expect(events.map((event) => workerDispatchRequestId({ ...event }))).toEqual([
+    const events = agyReplay({ nativeWrapper: true }, output);
+    expect(events.map((event) => workerDispatchProof({ ...event }, adapter))).toEqual([
       undefined,
-      requestId,
+      proof,
     ]);
   });
 
@@ -157,7 +178,7 @@ describe("workerDispatchRequestId", () => {
       "a matching name substring",
       { ...agy, tool_name: "Run mcp_other_agentkib_workers_worker_send" },
     ],
-    ["an Antigravity tool input marked completed", { ...agy, id: "antigravity-update-6" }],
+    ["an Antigravity tool input marked completed", agyInput],
     [
       "a claimed result in a tool input",
       { ...codex, tool: { ...codex.tool, content: [inputBlock] } },
@@ -171,17 +192,12 @@ describe("workerDispatchRequestId", () => {
       { ...codex, tool: { ...codex.tool, content: [{ ...outputBlock, truncated: true }] } },
     ],
     ["a truncated result", { ...dsh, truncated: true }],
-    ["an invalid UUID", { ...dsh, content: JSON.stringify({ requestId: "not-a-uuid" }) }],
-    ["a nested acknowledgement", { ...dsh, content: JSON.stringify({ ack: { requestId } }) }],
-    ["an arbitrary ACP wrapper", { ...agy, content: JSON.stringify({ content: { requestId } }) }],
-    [
-      "conflicting ACP representations",
-      {
-        ...agy,
-        content: JSON.stringify({ rawOutput: { requestId: otherRequestId }, contentText: output }),
-      },
-    ],
+    ["an invalid UUID", dshResult(JSON.stringify({ ...proof, requestId: "not-a-uuid" }))],
+    ["a nested acknowledgement", dshResult(JSON.stringify({ ack: proof }))],
+    ["an arbitrary ACP wrapper", agyReplay({ content: proof })[1]],
+    ["conflicting ACP representations", agyReplay({ requestId: otherRequestId }, output)[1]],
+    ["conflicting ACP operations", agyReplay({ ...proof, operation: "steer" }, output)[1]],
   ])("rejects %s", (_reason, event) => {
-    expect(workerDispatchRequestId(event)).toBeUndefined();
+    expect(workerDispatchProof({ ...event }, adapter)).toBeUndefined();
   });
 });

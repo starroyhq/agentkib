@@ -194,7 +194,7 @@ describe("session view source visibility", () => {
       sessionOrder: { workspace: ["saved-session", "new-session"] },
     });
   });
-  it("scrubs remote records from both stored preferences when the store loads", async () => {
+  it("scrubs remote records and retires legacy collapsed-leads storage when the store loads", async () => {
     const orderKey = "agentkib.session-directory-order";
     const collapseKey = "agentkib.session-directory-collapsed-leads";
     const peerFolder = 'remote:["peer","folder"]';
@@ -219,12 +219,9 @@ describe("session view source visibility", () => {
       workspaceOrder: [localRepo, "local-workspace"],
       sessionOrder: { [localRepo]: ["local-session"] },
     };
-    expect(restoredView.getState()).toMatchObject({
-      ...localOrder,
-      collapsedLeads: { "local-lead": true },
-    });
+    expect(restoredView.getState()).toMatchObject(localOrder);
     expect(JSON.parse(localStorage.getItem(orderKey)!)).toEqual(localOrder);
-    expect(JSON.parse(localStorage.getItem(collapseKey)!)).toEqual({ "local-lead": true });
+    expect(localStorage.getItem(collapseKey)).toBeNull();
     expect(JSON.stringify(Object.entries(localStorage))).not.toContain('"peer"');
   });
 

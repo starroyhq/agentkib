@@ -17,6 +17,18 @@ const operations = {
 const request = (params: Record<string, unknown>) =>
   Promise.resolve().then(() => desktopApi().claude.request(params));
 
+export function hasProjectAgentControl(): boolean {
+  try {
+    return typeof desktopApi()?.claude?.request === "function";
+  } catch {
+    return false;
+  }
+}
+
+export function requestProjectAgentControl(params: Record<string, unknown>) {
+  return request(params);
+}
+
 export const desktopProjectAgentClient: ProjectAgentPanelClient = {
   projectAgent(sessionId) {
     return request({ operation: "lead-status", sessionId });

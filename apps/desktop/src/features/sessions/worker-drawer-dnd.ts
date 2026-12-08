@@ -1,0 +1,240 @@
+import {
+  assignmentProjectKeys,
+  PROJECT_AGENT_MAX_WORKERS,
+  sessionProviderDeclaration,
+} from "@agentkib/runtime-protocol";
+import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
+
+/** Distinct MIME types isolate Worker Drawer drag-and-drop from sidebar reordering. */
+export const WORKER_ASSIGN_MIME = "application/x-agentkib-worker-assign";
+export const WORKER_REMOVE_MIME = "application/x-agentkib-worker-remove";
+
+export type WorkerDrawerDragPayload =
+  | { kind: "assign"; session: ConversationSessionSummary; groupId: string }
+  | { kind: "remove"; leadId: string; worker: ConversationSessionSummary };
+
+export type HostSessionProjectAgent = {
+  sessionId: string;
+  lead: boolean;
+  worker: boolean;
+  providerDisabled?: boolean;
+};
+
+export type WorkerDrawerModel =
+  | { kind: "hidden" }
+  | { kind: "disabled"; session: ConversationSessionSummary }
+  | {
+      kind: "lead" | "worker-team" | "candidate";
+      ownerLead: ConversationSessionSummary;
+      selectedWorker?: ConversationSessionSummary;
+      workers: ConversationSessionSummary[];
+      readOnly: boolean;
+      canAssign: boolean;
+      canOpenSettings: boolean;
+      isAtCap: boolean;
+      isPaused: boolean;
+    };
+
+export function matchesSessionOrAlias(
+  session: ConversationSessionSummary,
+  targetId: string,
+): boolean {
+  return session.id === targetId || session.indexedSessionIds?.includes(targetId) === true;
+}
+
+export function resolveLeadWorkers(
+  lead: ConversationSessionSummary,
+  sessions: readonly ConversationSessionSummary[],
+): ConversationSessionSummary[] {
+  const leadIds = new Set([lead.id, ...(lead.indexedSessionIds ?? [])]);
+  return sessions.filter(
+    (candidate) =>
+      candidate.orchestration?.role === "worker" && leadIds.has(candidate.orchestration.leadId),
+  );
+}
+
+/**
+ * Resolve host-projected `projectAgent.lead` without judging host platform in the renderer.
+ * Priority: catalog row projection -> active host capability projection -> static registration.
+ */
+export function resolveHostProjectAgentLead(
+  session: ConversationSessionSummary,
+  activeCapabilities?: HostSessionProjectAgent,
+): boolean {
+  if (session.projectAgent !== undefined) return session.projectAgent.lead === true;
+  if (activeCapabilities?.sessionId === session.id) return activeCapabilities.lead === true;
+  return sessionProviderDeclaration(session.agent)?.projectAgent?.lead === true;
+}
+
+export function resolveHostProjectAgentWorker(session: ConversationSessionSummary): boolean {
+  if (session.projectAgent !== undefined) return session.projectAgent.worker === true;
+  return sessionProviderDeclaration(session.agent)?.projectAgent?.worker === true;
+}
+
+export function resolveWorkerDrawerModel({
+  selected,
+  sessions,
+  disabledProviders,
+  activeCapabilities,
+}: {
+  selected: ConversationSessionSummary | undefined;
+  sessions: readonly ConversationSessionSummary[];
+  disabledProviders: ReadonlySet<string>;
+  activeCapabilities?: HostSessionProjectAgent;
+}): WorkerDrawerModel {
+  if (!selected) return { kind: "hidden" };
+
+  // Row B: selected session is a Worker -> follow its owner Lead team.
+  if (selected.orchestration?.role === "worker") {
+    const ownerLead = sessions.find((candidate) =>
+      matchesSessionOrAlias(
+        candidate,
+        selected.orchestration!.role === "worker" ? selected.orchestration!.leadId : "",
+      ),
+    );
+    if (!ownerLead) {
+      return resolveHostProjectAgentLead(selected, activeCapabilities)
+        ? { kind: "disabled", session: selected }
+        : { kind: "hidden" };
+    }
+    const leadHostSupported = resolveHostProjectAgentLead(ownerLead, activeCapabilities);
+    if (!leadHostSupported) return { kind: "hidden" };
+    const workers = resolveLeadWorkers(ownerLead, sessions);
+    const readOnly = Boolean(ownerLead.remote);
+    const isPaused = ownerLead.orchestration?.role === "lead" && ownerLead.orchestration.paused;
+    const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;
+    const providerDisabled =
+      disabledProviders.has(ownerLead.agent) ||
+      (activeCapabilities?.sessionId === ownerLead.id &&
+        activeCapabilities.providerDisabled === true);
+    const canAssign =
+      !readOnly &&
+      !isPaused &&
+      !isAtCap &&
+      !providerDisabled &&
+      !ownerLead.archived &&
+      ownerLead.availability === "readable";
+    return {
+      kind: "worker-team",
+      ownerLead,
+      selectedWorker: selected,
+      workers,
+      readOnly,
+      canAssign,
+      canOpenSettings: !readOnly,
+      isAtCap,
+      isPaused,
+    };
+  }
+
+  const hostLeadSupported = resolveHostProjectAgentLead(selected, activeCapabilities);
+  // Row E: host projects projectAgent.lead === false -> hide drawer (U140).
+  if (!hostLeadSupported) return { kind: "hidden" };
+
+  // Row A: selected session is already a Project Agent (Lead).
+  if (selected.orchestration?.role === "lead") {
+    const workers = resolveLeadWorkers(selected, sessions);
+    const readOnly = Boolean(selected.remote);
+    const isPaused = selected.orchestration.paused;
+    const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;
+    const providerDisabled =
+      disabledProviders.has(selected.agent) ||
+      (activeCapabilities?.sessionId === selected.id &&
+        activeCapabilities.providerDisabled === true);
+    const canAssign =
+      !readOnly &&
+      !isPaused &&
+      !isAtCap &&
+      !providerDisabled &&
+      !selected.archived &&
+      selected.availability === "readable";
+    return {
+      kind: "lead",
+      ownerLead: selected,
+      workers,
+      readOnly,
+      canAssign,
+      canOpenSettings: !readOnly,
+      isAtCap,
+      isPaused,
+    };
+  }
+
+  // Row D: host projects lead === true, but session is temporarily ineligible -> disabled Worker (0) (U16).
+  const providerDisabled =
+    disabledProviders.has(selected.agent) ||
+    (activeCapabilities?.sessionId === selected.id && activeCapabilities.providerDisabled === true);
+  const temporarilyIneligible =
+    Boolean(selected.remote) ||
+    selected.archived ||
+    selected.sidechain ||
+    selected.availability !== "readable" ||
+    selected.origin === "execution" ||
+    selected.origin === "auxiliary" ||
+    providerDisabled ||
+    selected.continuation?.status === "unsupported";
+  if (temporarilyIneligible) {
+    return { kind: "disabled", session: selected };
+  }
+
+  // Row C: standalone eligible candidate session -> Worker (0), gear hidden (U140).
+  return {
+    kind: "candidate",
+    ownerLead: selected,
+    workers: [],
+    readOnly: false,
+    canAssign: true,
+    canOpenSettings: false,
+    isAtCap: false,
+    isPaused: false,
+  };
+}
+
+/**
+ * Local synchronous pre-validation before issuing `lead-assignment-options`.
+ * Enforces cross-project isolation (D-3), role boundaries (D-7), 32-worker cap (T6), and U16 blocks.
+ */
+export function canLocallyAssignToDrawer({
+  dragged,
+  draggedGroupId,
+  model,
+  sessions,
+  workspaces,
+  disabledProviders,
+  targetGroupId,
+}: {
+  dragged: ConversationSessionSummary;
+  draggedGroupId: string;
+  model: WorkerDrawerModel;
+  sessions: readonly ConversationSessionSummary[];
+  workspaces: readonly WorkspaceSummary[];
+  disabledProviders: ReadonlySet<string>;
+  targetGroupId?: string;
+}): boolean {
+  if (model.kind === "hidden" || model.kind === "disabled") return false;
+  if (!model.canAssign || model.readOnly || model.isPaused || model.isAtCap) return false;
+  const targetLead = model.ownerLead;
+  if (matchesSessionOrAlias(targetLead, dragged.id)) return false;
+  if (dragged.remote || dragged.archived || dragged.sidechain) return false;
+  if (dragged.availability !== "readable") return false;
+  if (dragged.origin === "execution" || dragged.origin === "auxiliary") return false;
+  if (disabledProviders.has(dragged.agent)) return false;
+  if (!resolveHostProjectAgentWorker(dragged)) return false;
+  if (dragged.orchestration?.role === "lead" || dragged.orchestration?.role === "worker") {
+    return false;
+  }
+
+  // Cross-project guard using the canonical shared runtime-protocol key.
+  const projectKeys = assignmentProjectKeys(sessions, workspaces);
+  const leadKey = projectKeys.get(targetLead.id);
+  const draggedKey = projectKeys.get(dragged.id);
+  if (leadKey && draggedKey) {
+    if (leadKey !== draggedKey) return false;
+  } else if (targetGroupId && draggedGroupId !== targetGroupId) {
+    return false;
+  } else if (targetLead.workspace_id !== dragged.workspace_id) {
+    return false;
+  }
+
+  return true;
+}

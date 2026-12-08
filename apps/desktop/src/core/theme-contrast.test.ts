@@ -382,3 +382,189 @@ describe.each([
     }
   });
 });
+
+function mediaBlocksContaining(css: string, token: string): string {
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < css.length) {
+    const at = css.indexOf("@media", cursor);
+    if (at === -1) break;
+    const open = css.indexOf("{", at);
+    if (open === -1) break;
+    const prelude = css.slice(at, open);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < css.length; i++) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (close === -1) break;
+    if (prelude.includes(token)) chunks.push(css.slice(open + 1, close));
+    cursor = close + 1;
+  }
+  return chunks.join("\n");
+}
+
+function rulesMap(css: string) {
+  return [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selectors: match[1]
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split(",")
+      .map((item) => item.trim().replace(/\s+/g, " "))
+      .filter(Boolean),
+    values: Object.fromEntries(
+      [...match[2].matchAll(/([\w-]+):\s*([^;]+);/g)].map((item) => [item[1], item[2].trim()]),
+    ),
+  }));
+}
+
+function resolveSolidActionMenuDisabled(
+  css: string,
+  basePalette: Palette,
+  selectors: readonly string[],
+): { color: string; opacity?: string; palette: Palette } {
+  const contrastCss = mediaBlocksContaining(css, "(prefers-contrast: more)");
+  const entries = rulesMap(contrastCss);
+  const palette: Palette = { ...basePalette };
+  let resolvedColor: string | undefined;
+  let resolvedOpacity: string | undefined;
+
+  for (const selector of selectors) {
+    for (const entry of entries) {
+      if (!entry.selectors.includes(selector)) continue;
+      for (const [key, value] of Object.entries(entry.values)) {
+        if (key.startsWith("--")) palette[key] = value;
+        if (key === "color") resolvedColor = value;
+        if (key === "opacity") resolvedOpacity = value;
+      }
+    }
+  }
+  if (!resolvedColor) {
+    throw new Error(`Missing high-contrast disabled menu color for ${selectors.join(" | ")}`);
+  }
+  return { color: resolvedColor, opacity: resolvedOpacity, palette };
+}
+
+describe("solid action menu disabled items in high contrast", () => {
+  const itemStates = [
+    '[role="menuitem"][aria-disabled="true"]',
+    '[role="menuitem"][data-disabled]',
+  ] as const;
+
+  it.each(desktopPalettes)(
+    "$name keeps disabled menu ink in 4.2-4.8:1 against the actual menu surface and clearly separated from enabled items",
+    ({ name, palette }) => {
+      const [, accent, mode] = name.split("/");
+      const surface = color(palette["--popover"], palette);
+      const enabled = color(palette["--popover-foreground"], palette);
+      expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
+
+      for (const itemState of itemStates) {
+        const selectors = [
+          "[data-solid-action-menu]",
+          ...(mode === "dark"
+            ? [
+                ':root[data-theme="dark"] [data-solid-action-menu]',
+                ...(accent !== "vtron"
+                  ? [
+                      `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu]`,
+                    ]
+                  : []),
+              ]
+            : []),
+          `[data-solid-action-menu] ${itemState}`,
+          ...(mode === "dark"
+            ? [
+                `:root[data-theme="dark"] [data-solid-action-menu] ${itemState}`,
+                ...(accent !== "vtron"
+                  ? [
+                      `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu] ${itemState}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ];
+        const disabled = resolveSolidActionMenuDisabled(conversationCss, palette, selectors);
+        expect(disabled.opacity, `${name} ${itemState} opacity`).toBe("1");
+
+        const ink = color(disabled.color, disabled.palette);
+        expect(ink[3], `${name} ${itemState} solid ink`).toBe(1);
+
+        const vsMenu = contrast(ink, surface);
+        expect(vsMenu, `${name} ${itemState} vs menu`).toBeGreaterThanOrEqual(4.2);
+        expect(vsMenu, `${name} ${itemState} vs menu`).toBeLessThanOrEqual(4.8);
+
+        const vsEnabled = contrast(ink, enabled);
+        const minSeparation =
+          accent === "vtron" ||
+          accent === "minimal-neutral" ||
+          (accent === "claude" && mode === "light")
+            ? 3
+            : 1.7;
+        expect(vsEnabled, `${name} ${itemState} vs enabled`).toBeGreaterThanOrEqual(minSeparation);
+      }
+    },
+  );
+
+  it.each(webPalettes)(
+    "$name keeps disabled menu ink in 4.2-4.8:1 against the actual menu surface and >= 3:1 separated from enabled items",
+    ({ name, palette }) => {
+      const mode = name.endsWith("/dark") ? "dark" : "light";
+      const surface = color(palette["--background"], palette);
+      const enabled = color(palette["--foreground"], palette);
+      expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
+
+      for (const itemState of itemStates) {
+        const selectors = [
+          "[data-solid-action-menu]",
+          ...(mode === "dark" ? [".dark [data-solid-action-menu]"] : []),
+          `[data-solid-action-menu] ${itemState}`,
+          ...(mode === "dark" ? [`.dark [data-solid-action-menu] ${itemState}`] : []),
+        ];
+        const disabled = resolveSolidActionMenuDisabled(webCss, palette, selectors);
+        expect(disabled.opacity, `${name} ${itemState} opacity`).toBe("1");
+
+        const ink = color(disabled.color, disabled.palette);
+        expect(ink[3], `${name} ${itemState} solid ink`).toBe(1);
+
+        const vsMenu = contrast(ink, surface);
+        expect(vsMenu, `${name} ${itemState} vs menu`).toBeGreaterThanOrEqual(4.2);
+        expect(vsMenu, `${name} ${itemState} vs menu`).toBeLessThanOrEqual(4.8);
+
+        const vsEnabled = contrast(ink, enabled);
+        expect(vsEnabled, `${name} ${itemState} vs enabled`).toBeGreaterThanOrEqual(3);
+      }
+    },
+  );
+
+  it("keeps forced-colors GrayText and opacity 1 without being shadowed by dark-mode contrast rules", () => {
+    for (const [label, css] of [
+      ["desktop", conversationCss],
+      ["web", webCss],
+    ] as const) {
+      const forcedCss = mediaBlocksContaining(css, "(forced-colors: active)");
+      const forcedEntries = rulesMap(forcedCss);
+      for (const itemState of itemStates) {
+        const target = `[data-solid-action-menu] ${itemState}`;
+        const matching = forcedEntries.filter((entry) => entry.selectors.includes(target));
+        expect(matching.at(-1)?.values, `${label} ${target}`).toEqual({
+          opacity: "1",
+          color: "GrayText",
+        });
+        // No higher-specificity dark-mode rule may shadow forced-colors GrayText.
+        expect(
+          forcedEntries.some((entry) =>
+            entry.selectors.some((sel) => sel.includes(itemState) && sel !== target),
+          ),
+          `${label} ${target} shadowed in forced-colors`,
+        ).toBe(false);
+      }
+    }
+  });
+});

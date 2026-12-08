@@ -77,16 +77,34 @@
   [data-worker-hover-card] .text-muted-foreground {
     color: var(--foreground);
   }
+}
+
+/* Disabled menu items are exempt from the 7:1 active-text floor: target ~4.2-4.8:1 against each
+   actual menu surface so disabled entries stay clearly separated from active menu labels. */
+@media (prefers-contrast: more) {
+  [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #64748b;
+  }
+  :root[data-theme="dark"] [data-solid-action-menu],
+  :root:not([data-theme]) [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #68768a;
+  }
+  :root[data-theme="dark"][data-accent-theme="minimal-neutral"] [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #738195;
+  }
+  :root[data-theme="dark"][data-accent-theme="sakura"] [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #79879b;
+  }
+  :root[data-theme="dark"][data-accent-theme="ocean-breeze"] [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #8391a5;
+  }
+  :root[data-theme="dark"][data-accent-theme="claude"] [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #8b99ad;
+  }
   [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
   [data-solid-action-menu] [role="menuitem"][data-disabled] {
     opacity: 1;
-    color: #475569;
-  }
-  :root[data-theme="dark"] [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
-  :root[data-theme="dark"] [data-solid-action-menu] [role="menuitem"][data-disabled],
-  :root:not([data-theme]) [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
-  :root:not([data-theme]) [data-solid-action-menu] [role="menuitem"][data-disabled] {
-    color: #b8c0cc;
+    color: var(--solid-action-menu-disabled-foreground);
   }
 }
 

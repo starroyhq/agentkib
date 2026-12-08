@@ -350,14 +350,19 @@
   [data-worker-hover-card] .text-muted-foreground {
     color: var(--foreground);
   }
+}
+
+@media (prefers-contrast: more) {
+  [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #64748b;
+  }
+  .dark [data-solid-action-menu] {
+    --solid-action-menu-disabled-foreground: #738195;
+  }
   [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
   [data-solid-action-menu] [role="menuitem"][data-disabled] {
     opacity: 1;
-    color: #475569;
-  }
-  .dark [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
-  .dark [data-solid-action-menu] [role="menuitem"][data-disabled] {
-    color: #b8c0cc;
+    color: var(--solid-action-menu-disabled-foreground);
   }
 }
 

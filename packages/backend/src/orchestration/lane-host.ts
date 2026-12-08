@@ -43,6 +43,8 @@ export type LaneHost = {
     request: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
+    /** Register the dispatch only if this creates a send instead of resuming one. */
+    beforeNewSend?: () => void,
   ): Promise<unknown>;
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,

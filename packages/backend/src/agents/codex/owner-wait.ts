@@ -9,7 +9,7 @@ import {
 } from "../../managed-ledger";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
-import type { managedControlSchema } from "../../sessions/control-admission";
+import { stableJson, type managedControlSchema } from "../../sessions/control-admission";
 import { finishControlReceiptInTransaction } from "../../sessions/control-receipts";
 
 export const OWNER_WAIT_REASON = "codex-waiting-for-owner";
@@ -125,6 +125,28 @@ export class CodexOwnerWait {
       entry.bootId !== this.deps.bootId ||
       !this.#timers.has(entry.request.sessionId) ||
       this.deps.canDeliver(entry) === "paused"
+    );
+  }
+
+  matchesPausedSend(
+    entry: StoredWait,
+    request: OwnerWaitEntry["request"],
+    worker: DeferredCodexSendOwner | undefined,
+  ): boolean {
+    const input = (value: OwnerWaitEntry["request"]) => [
+      value.text,
+      value.input,
+      value.resourceRefs,
+    ];
+    return (
+      this.paused(entry) &&
+      !entry.delivering &&
+      request.deviceId === entry.request.deviceId &&
+      (worker !== undefined ||
+        isLocalCodexSender(request.deviceId) ||
+        request.allowOwnerWait === true) &&
+      stableJson(entry.worker) === stableJson(worker) &&
+      stableJson(input(request)) === stableJson(input(entry.request))
     );
   }
 

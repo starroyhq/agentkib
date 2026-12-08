@@ -2664,13 +2664,9 @@ export class TypeScriptBackend {
       autoAdoptTerminalLead: (sessionId, canAdopt) =>
         this.#claudeSessionProvider?.autoAdoptTerminalLead(sessionId, canAdopt) ??
         Promise.resolve(false),
-      deferCodexSend: (value, binding, handoff) =>
+      deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(
-            value,
-            binding,
-            handoff,
-          ),
+          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
         this.#withWebRead((owner) =>

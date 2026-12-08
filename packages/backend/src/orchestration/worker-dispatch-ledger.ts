@@ -13,7 +13,7 @@ import {
 } from "../managed-ledger";
 import type { Lane, Lead } from "../orchestration-registry";
 
-type DispatchOperation = "send" | "steer" | "queue-add";
+export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
 type DispatchReceipt = {
   request_id: string;

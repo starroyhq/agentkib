@@ -1,5 +1,6 @@
 import { conversationBlockSourceScope } from "@agentkib/runtime-protocol";
 import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
+import type { WorkerDispatchAdapter } from "./orchestration/worker-dispatch-proof";
 import { projectWorkerReports } from "./worker-report-ledger";
 
 export interface SnapshotHistory {
@@ -12,11 +13,17 @@ export function snapshotHistoryFromPage(
   value: unknown,
   dataDir: string,
   sessionId: string,
+  workerDispatchAdapter?: WorkerDispatchAdapter,
 ): SnapshotHistory {
   const record = (item: unknown): item is Record<string, unknown> =>
     !!item && typeof item === "object" && !Array.isArray(item);
   const page = record(value)
-    ? projectWorkerDispatches(dataDir, sessionId, projectWorkerReports(dataDir, sessionId, value))
+    ? projectWorkerDispatches(
+        dataDir,
+        sessionId,
+        projectWorkerReports(dataDir, sessionId, value),
+        workerDispatchAdapter,
+      )
     : {};
   const blockSourceScope = conversationBlockSourceScope(page.block_source_scope);
   return {

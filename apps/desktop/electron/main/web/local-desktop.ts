@@ -617,6 +617,7 @@ async function readTrackedOutcome(
     svc.active.has(sessionId)
   )
     return false;
+  if (receipt.status === "accepted" && target.deletedUploads) await target.deletedUploads.remove();
   settleOutcome(svc, sessionId, requestId);
   return true;
 }

@@ -22,11 +22,11 @@ import {
 } from "../../../packages/backend/src/session-activities";
 import { SessionSubagentSnapshots } from "../../../packages/backend/src/session-subagent-snapshots";
 import {
-  SessionSubagents,
   projectSubagentObservations,
   type SubagentParent,
   type SubagentObservation,
 } from "../../../packages/backend/src/session-subagents";
+import { createSessionSubagents } from "../../../packages/backend/src/sessions/providers";
 import claudeActivity from "./fixtures/session-activities/claude.json";
 import claudeNativeActivity from "./fixtures/session-activities/claude-2.1.337.json";
 import codexActivity from "./fixtures/session-activities/codex.json";
@@ -45,7 +45,7 @@ function fixture(agent: "codex" | "claude-code" = "codex") {
   writeFileSync(transcript, "");
   return {
     directory,
-    reader: new SessionSubagents("synthetic-salt"),
+    reader: createSessionSubagents("synthetic-salt"),
     parent: {
       sessionId,
       nativeId,

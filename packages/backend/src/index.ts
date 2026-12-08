@@ -1519,11 +1519,9 @@ export class TypeScriptBackend {
       const receipt = readControlReceipt(this.#dataDir, params);
       const deviceId = string(params, "deviceId");
       return (async () => {
-        const codexProvider = this.#webRead?.codexSessionProvider();
-        const codexReceipt = codexProvider
-          ? await codexProvider.receipt(receipt, deviceId)
-          : receipt;
-        const dshReceipt = this.#dshBridge?.receipt(codexReceipt) ?? codexReceipt;
+        const providerReceipt =
+          (await this.#webRead?.sessionProviders.reconcileReceipt(receipt, deviceId)) ?? receipt;
+        const dshReceipt = this.#dshBridge?.receipt(providerReceipt) ?? providerReceipt;
         const nativeReceipt = this.#claudeBridge
           ? await this.#claudeBridge.reconcileReceipt(dshReceipt, deviceId)
           : dshReceipt;
@@ -3474,6 +3472,7 @@ export class TypeScriptBackend {
           },
           checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
           this.#providerPolicy,
+          async (id) => this.#orchestration?.sessionGone(id),
         ],
         {
           lanes: {

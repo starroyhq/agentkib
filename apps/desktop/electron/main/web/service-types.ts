@@ -172,6 +172,7 @@ export type ActionAdmission = {
   sessionId: string;
   requestId: string;
   workspaceId: string;
+  removeDeletedUploads?: () => Promise<void>;
   legacyCodex: boolean;
   opensPicker: boolean;
   settingsControl: boolean;

@@ -329,10 +329,16 @@ export class SerialSessionQueue {
     };
   }
 
+  hasWork(sessionId: string): boolean {
+    const scope = this.scope(sessionId);
+    return !!(scope && this.#state(scope)?.work.some(isPendingWork));
+  }
+
   async control(
     value: unknown,
     delegated = false,
     report?: LeadReportDispatch,
+    blocksQueueAdd?: (sessionId: string) => boolean,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
     if (request.operation !== "queue-add" && request.operation !== "queue-update")
@@ -370,6 +376,8 @@ export class SerialSessionQueue {
       (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (request.operation === "queue-add" && blocksQueueAdd?.(scope.sessionId))
+          return refusal(REMOTE_ERROR_CODES.sessionBusy);
         if (
           report &&
           (refused ||

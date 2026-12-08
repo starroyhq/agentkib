@@ -1,3 +1,4 @@
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
@@ -62,7 +63,6 @@ import {
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
   recoverClaudeScheduleBoot,
-  resetScheduleWork,
   retireLegacyArchive,
   retireScheduleWork,
   resumeClaudeScheduleQueue,
@@ -1239,7 +1239,7 @@ export class ClaudeHostStateStore {
         if (prepared)
           settlePreparedScheduleReceipt(database, sessionId, identity.requestId, this.bootId);
         if (work && active(work) && (row || work.status !== "pending")) {
-          resetScheduleWork(database, sessionId, work, !!row);
+          resetQueuedDispatchAttempt(database, sessionId, work, !!row);
           state.revision++;
         }
         return "not-dispatched";
@@ -1279,7 +1279,7 @@ export class ClaudeHostStateStore {
         const result = receiptObject(row?.result ?? null);
         if (row && !result) continue;
         if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
-          resetScheduleWork(database, sessionId, work, true);
+          resetQueuedDispatchAttempt(database, sessionId, work, true);
         else {
           const delivered =
             receiptProvesScheduleDelivery(result) ||

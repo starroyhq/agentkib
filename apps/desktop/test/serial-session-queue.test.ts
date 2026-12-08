@@ -168,6 +168,70 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["first"]);
   });
 
+  it("keeps the native Codex fence through delete and resume until the attempt is settled", async () => {
+    const reconcile = vi.fn(async () => ({ outcome: "unknown" as const }));
+    const f = await fixture("codex", { reconcile });
+    const control = f.control();
+    await control("queue-add", { text: "Unconfirmed native add" });
+    await control("queue-add", { text: "Next" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch) => {
+      dispatch();
+      throw new Error("lost reply after the native add");
+    });
+    expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+
+    expect(f.queue.list(f.sessionId).data[0]).toMatchObject({
+      id: first.itemId,
+      status: "unknown",
+      actions: {
+        delete: { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed },
+      },
+    });
+    expect(await control("queue-delete", { queuedSubmissionId: first.itemId })).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+    });
+    await expect(control("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
+    expect(f.queue.list(f.sessionId).data[0]?.requestId).toBe(first.requestId);
+    expect(f.requests).toEqual([]);
+  });
+
+  it.each(["unknown", "read error"] as const)(
+    "retries an unconfirmed Codex attempt after a %s in the same process",
+    async (firstRead) => {
+      const reconcile = vi
+        .fn<NonNullable<ConstructorParameters<typeof SerialSessionQueue>[7]>["reconcile"]>()
+        .mockResolvedValue({ outcome: "not-dispatched" });
+      if (firstRead === "unknown") reconcile.mockResolvedValueOnce({ outcome: "unknown" });
+      else reconcile.mockRejectedValueOnce(new Error("temporary native read failure"));
+      const f = await fixture("codex", { reconcile });
+      await f.control()("queue-add", { text: "First" });
+      const first = await f.prepare();
+      f.send.mockImplementationOnce(async (_request, dispatch) => {
+        dispatch();
+        throw new Error("lost reply after the native add");
+      });
+      expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+
+      await f.queue.scheduleList();
+      expect(f.queue.list(f.sessionId).data[0]).toMatchObject({
+        id: first.itemId,
+        requestId: first.requestId,
+        status: "unknown",
+      });
+      await f.queue.scheduleList();
+      expect(reconcile.mock.calls).toEqual([
+        [f.sessionId, first.requestId],
+        [f.sessionId, first.requestId],
+      ]);
+      const recovered = f.queue.list(f.sessionId).data[0]!;
+      expect(recovered).toMatchObject({ id: first.itemId, status: "pending" });
+      expect(recovered.requestId).not.toBe(first.requestId);
+      expect(f.requests).toEqual([]);
+    },
+  );
+
   it("checks a Codex permit again after fencing if the user pauses", async () => {
     const f = await fixture("codex", unknownCodexAttempt);
     await f.control()("queue-add", { text: "first" });

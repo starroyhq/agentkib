@@ -15,7 +15,6 @@ import {
 import {
   active as isPendingWork,
   activeWorkStatuses,
-  resetScheduleWork,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
@@ -24,6 +23,7 @@ import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-dele
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import type { PersonalSendAdmission } from "./queue-personal-send";
+import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 
 export type SerialQueueTarget = {
@@ -220,7 +220,7 @@ export class SerialSessionQueue {
   #permits = new Map<string, Permit>();
   #codexDispatches = new Set<string>();
   #codexStarts = new Set<string>();
-  #codexReconciled = new Map<string, string>();
+  #codexRecovering = new Set<string>();
 
   constructor(
     dataDir: string,
@@ -294,34 +294,31 @@ export class SerialSessionQueue {
   async #recoverCodexDispatch(scope: QueueScope): Promise<void> {
     if (!this.codex) return;
     const item = this.#state(scope)?.work.find((work) => work.status === "unknown");
-    if (!item) {
-      this.#codexReconciled.delete(scope.key);
+    if (!item || this.#codexDispatches.has(item.requestId) || this.#codexRecovering.has(scope.key))
       return;
-    }
-    if (
-      this.#codexDispatches.has(item.requestId) ||
-      this.#codexReconciled.get(scope.key) === item.requestId
-    )
-      return;
-    this.#codexReconciled.set(scope.key, item.requestId);
-    const proof = await this.codex.reconcile(scope.sessionId, item.requestId);
-    if (
-      proof.outcome === "unknown" ||
-      (proof.outcome === "accepted" && !proof.turnId) ||
-      this.scope(scope.sessionId)?.key !== scope.key ||
-      !this.#state(scope)?.work.some(
-        (work) => work.requestId === item.requestId && work.status === "unknown",
+    this.#codexRecovering.add(scope.key);
+    try {
+      const proof = await this.codex.reconcile(scope.sessionId, item.requestId);
+      if (
+        proof.outcome === "unknown" ||
+        (proof.outcome === "accepted" && !proof.turnId) ||
+        this.scope(scope.sessionId)?.key !== scope.key ||
+        !this.#state(scope)?.work.some(
+          (work) => work.requestId === item.requestId && work.status === "unknown",
+        )
       )
-    )
-      return;
-    if (proof.outcome === "accepted" && proof.turnId)
-      this.codex.observedStart?.(
-        scope.sessionId,
-        item.requestId,
-        item.originRequestId ?? item.requestId,
-        proof.turnId,
-      );
-    this.#settleCodexDispatch(scope, item, proof.outcome);
+        return;
+      if (proof.outcome === "accepted" && proof.turnId)
+        this.codex.observedStart?.(
+          scope.sessionId,
+          item.requestId,
+          item.originRequestId ?? item.requestId,
+          proof.turnId,
+        );
+      this.#settleCodexDispatch(scope, item, proof.outcome);
+    } finally {
+      this.#codexRecovering.delete(scope.key);
+    }
   }
 
   #settleCodexDispatch(
@@ -338,7 +335,8 @@ export class SerialSessionQueue {
           work.status === "unknown",
       );
       if (!current) return;
-      if (outcome === "not-dispatched") resetScheduleWork(database, scope.key, current, true);
+      if (outcome === "not-dispatched")
+        resetQueuedDispatchAttempt(database, scope.sessionId, current, true);
       else {
         current.status = "succeeded";
         current.input = "";
@@ -354,7 +352,6 @@ export class SerialSessionQueue {
         state.reason = null;
       }
     });
-    this.#codexReconciled.delete(scope.key);
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
@@ -454,9 +451,11 @@ export class SerialSessionQueue {
                 ? { available: true }
                 : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
             delete:
-              item.status === "pending" || item.status === "unknown"
-                ? { available: true }
-                : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+              this.codex && item.status === "unknown"
+                ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
+                : item.status === "pending" || item.status === "unknown"
+                  ? { available: true }
+                  : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
           },
         })),
     };
@@ -564,6 +563,10 @@ export class SerialSessionQueue {
             !(item.status === "unknown" && request.operation === "queue-delete"))
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
+        // The original native add may still own a pending submission. Removing only
+        // the host row here would discard the proof needed to settle that attempt.
+        if (codex && item.status === "unknown")
+          return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
         if (item.originRequestId && (request.operation === "queue-delete" || !structured)) {
           state.settledRequests.push(item.originRequestId);
           state.settledRequests = state.settledRequests.slice(-200);
@@ -920,7 +923,7 @@ export class SerialSessionQueue {
         const item = state.work.find(({ requestId }) => requestId === permit.item.requestId);
         if (item && ["claimed", "dispatched"].includes(item.status)) {
           if (rejection === "unknown") item.status = "unknown";
-          else if (codex) resetScheduleWork(database, scope.key, item, true);
+          else if (codex) resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
           else {
             item.status = "pending";
             item.requestId = randomUUID();

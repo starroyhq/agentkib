@@ -365,10 +365,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     string,
     { agent: string; workspace_id: string; sidechain: boolean; availability: "readable" }
   >();
+  let registeredRoot = workspace;
   const store = {
     workspacePath: (id: string) => {
       if (id !== "workspace") throw new Error("Workspace does not exist");
-      return workspace;
+      return registeredRoot;
     },
     listWorkspaces: () => [{ id: "workspace", name: "Fixture" }],
     sessions: {
@@ -477,6 +478,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       writeFileSync(turnId ? `${resultGate}.${turnId}` : resultGate, "go"),
     setExternalOwner: (id: string | null) => {
       externalOwner = id;
+    },
+    replaceWorkspaceRoot() {
+      registeredRoot = path.join(root, "replacement-workspace");
+      mkdirSync(registeredRoot);
     },
     indexNative: (settings?: { model: string; permissionMode: string }) => {
       const id = randomUUID();
@@ -3034,6 +3039,89 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(live.usage).toMatchObject({ historical: true, usedTokens: 8100 });
       expect(live.usage).not.toHaveProperty("contextWindow");
       expect(f.frames()).toEqual([]);
+    });
+
+    it.each([
+      "usage display",
+      "confirmed setting",
+      "completed turn",
+      "new owner",
+      "workspace replacement",
+    ] as const)("validates Claude settings observed before a %s", async (change) => {
+      const f = fixture();
+      const id = f.indexNative({ model: "fixture-model", permissionMode: "default" });
+      if (change !== "usage display") await start(f.owner, id);
+      const observed = await f.owner.settingsState(id);
+      const submit = () =>
+        control(f.owner, id, "settings", {
+          permissionMode: "plan",
+          expectedRevision: observed.revision,
+        });
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      if (change === "usage display") {
+        const appendUsage = (postTokens: number, timestamp: string) =>
+          appendFileSync(
+            f.transcript(id),
+            JSON.stringify({
+              type: "system",
+              subtype: "compact_boundary",
+              compactMetadata: { postTokens },
+              sessionId: id,
+              cwd: f.workspace,
+              timestamp,
+            }) + "\n",
+          );
+        const date = new Date();
+        appendUsage(100, date.toISOString());
+        expect(await f.owner.request({ operation: "usage", sessionId: id })).toMatchObject({
+          usedTokens: 100,
+        });
+        appendUsage(200, new Date(date.getTime() + 1000).toISOString());
+        expect(await f.owner.request({ operation: "usage", sessionId: id })).toMatchObject({
+          usedTokens: 200,
+        });
+        expect(await submit()).toMatchObject({ accepted: true });
+        expect(host.read(id).settings).toMatchObject({ permissionMode: "plan" });
+        return;
+      }
+      if (change === "confirmed setting") {
+        expect(
+          await control(f.owner, id, "settings", { permissionMode: "acceptEdits" }),
+        ).toMatchObject({
+          accepted: true,
+        });
+      } else if (change === "completed turn") {
+        const sent = await control(f.owner, id, "send", { text: "A newer fixture turn" });
+        expect(sent).toMatchObject({ accepted: true });
+        await expect.poll(async () => (await f.owner.live(id, true)).status).toBe("idle");
+      } else if (change === "new owner") {
+        expect(
+          await f.owner.request({
+            operation: "release",
+            sessionId: id,
+            requestId: randomUUID(),
+            deviceId: "browser-device-a",
+            runtimeBootId: f.owner.bootId,
+            expectedRevision: (await f.owner.live(id, true)).revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        f.setExternalOwner(id);
+        expect(await f.owner.live(id, true, true)).toMatchObject({
+          executionLocation: "external",
+        });
+      } else f.replaceWorkspaceRoot();
+      const controls = f
+        .frames()
+        .filter(({ request }) => request?.subtype === "apply_flag_settings");
+      const refusal = { accepted: false, controlOutcome: "not-dispatched" };
+      if (change === "new owner") await expect(submit()).resolves.toMatchObject(refusal);
+      else if (change === "workspace replacement")
+        await expect(submit()).rejects.toThrow("session-workspace-mismatch");
+      else await expect(submit()).rejects.toMatchObject({ result: refusal });
+      expect(
+        f.frames().filter(({ request }) => request?.subtype === "apply_flag_settings"),
+      ).toEqual(controls);
+      expect(host.read(id).settings.permissionMode).not.toBe("plan");
     });
 
     it("reads a scoped new-session catalog without persisting a session, then sends with the explicit choice", async () => {

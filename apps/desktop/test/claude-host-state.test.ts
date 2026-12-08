@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -39,6 +40,7 @@ import {
 } from "../../../packages/backend/src/worker-report-ledger";
 
 import {
+  appendClaudeQueuedInput,
   claudeWorkerControlInput,
   claudeWorkerQueueBlocked,
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
@@ -671,8 +673,116 @@ it("marks only a scheduled quota continuation on the Worker start observer", asy
   started(queue.requestId, "queued-turn");
   expect(taskStarted.mock.calls).toEqual([
     [sessionId, continuation.requestId, "continued-turn", undefined, true],
-    [sessionId, queue.originRequestId, "queued-turn"],
+    [sessionId, queue.originRequestId, "queued-turn", undefined, undefined, queue.requestId],
   ]);
+});
+
+it("rebinds a Claude retry to its original dispatch after the queue origin changes", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const leadId = randomUUID();
+  const requestId = randomUUID();
+  const registry = new LeadRegistry(directory, store.bootId);
+  const ledger = new WorkerDispatchLedger(directory, vi.fn());
+  const now = new Date().toISOString();
+  const worker = {
+    id: randomUUID(),
+    sessionId,
+    name: "worker-1",
+    agent: "claude-code" as const,
+    workspaceId: "workspace",
+    policyId: null,
+    title: null,
+    createdAt: now,
+    reportedTurns: [],
+    lastReport: null,
+  };
+  const input = "Synthetic dispatch task";
+  const status = () => {
+    const database = openManagedLedger(directory)!;
+    try {
+      return database
+        .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+        .get(requestId)?.status;
+    } finally {
+      database.close();
+    }
+  };
+  try {
+    const lead = registry.create({
+      sessionId: leadId,
+      deviceId: "device-a",
+      createdAt: now,
+      paused: false,
+      reason: null,
+      scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+    });
+    registry.registerWorkers(leadId, () => [worker], null);
+    registry.rememberWorkerTask(leadId, worker.id, requestId);
+    const request = { requestId, operation: "queue-add" as const, text: input };
+    ledger.remember(lead, worker, request, undefined, input.length, false);
+    ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+    const add = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+    store.command(sessionId, add, worker.workspaceId, (state, database) =>
+      appendClaudeQueuedInput(add, state, database, sessionId, [], () => input),
+    );
+    const first = store.peek(sessionId)!.work[0]!;
+    const editedOrigin = randomUUID();
+    store.update(sessionId, (state) => {
+      state.work[0]!.originRequestId = editedOrigin;
+    });
+    store.claim(sessionId, first.id, first.deviceId);
+    claimManagedCommand(directory, first.requestId, sessionId, first.requestId, first.deviceId, {
+      operation: "send",
+      executionMode: "claude-managed",
+    });
+    expect(
+      store.recoverScheduleDispatch(sessionId, {
+        itemId: first.id,
+        requestId: first.requestId,
+        deviceId: first.deviceId,
+      }),
+    ).toBe("not-dispatched");
+    const retry = store.next(sessionId)!.requestId;
+    expect(retry).not.toBe(first.requestId);
+    const restarted = new ClaudeHostStateStore(directory, store.bootId);
+    const started = scheduledWorkerStart(restarted, sessionId, () => ({
+      taskStarted: (id, origin, _turn, _title, _continuation, attempt) =>
+        ledger.started(id, origin, attempt),
+      turnEnded: vi.fn(),
+      waiting: vi.fn(),
+      controlled: vi.fn(),
+      isWorker: () => true,
+    }));
+    started(first.requestId, "late");
+    ledger.started(sessionId, requestId, first.requestId);
+    ledger.started("different-worker", requestId, retry);
+    expect(status()).toBe("queued");
+    started(retry, "current");
+    expect(status()).toBe("sent");
+    expect(restarted.peek(sessionId)!.work[0]).toMatchObject({
+      originRequestId: editedOrigin,
+      id: first.id,
+      requestId: retry,
+    });
+    const database = openManagedLedger(directory)!;
+    try {
+      expect(
+        database
+          .prepare(
+            "SELECT dispatch_id, attempt_id FROM worker_dispatch_attempts WHERE worker_id=? AND work_id=?",
+          )
+          .get(sessionId, first.id),
+      ).toMatchObject({ dispatch_id: requestId, attempt_id: retry });
+      ledger.removeLead(leadId);
+      expect(
+        database.prepare("SELECT count(*) AS count FROM worker_dispatch_attempts").get(),
+      ).toEqual({ count: 0 });
+    } finally {
+      database.close();
+    }
+  } finally {
+    ledger.close();
+  }
 });
 
 function changeSavedHostState(

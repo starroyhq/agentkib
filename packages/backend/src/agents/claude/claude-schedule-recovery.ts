@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { rebindWorkerDispatchAttempt } from "../../orchestration/worker-dispatch-ledger";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import type { WorkerObserver } from "../../orchestration-service";
@@ -19,6 +20,7 @@ export type TaskStartObserver = (
   sessionId: string,
   requestId: string,
   continuation?: boolean,
+  dispatchAttemptId?: string,
 ) => void;
 
 export function scheduledWorkerStart(
@@ -27,11 +29,18 @@ export function scheduledWorkerStart(
   getObserver: () => WorkerObserver | undefined,
 ) {
   return (requestId: string, turnId?: string) =>
-    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
-      const observer = getObserver();
-      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
-      else observer?.taskStarted?.(id, origin, turnId);
-    });
+    observeScheduledStart(
+      store,
+      sessionId,
+      requestId,
+      (id, origin, continuation, dispatchAttemptId) => {
+        const observer = getObserver();
+        if (dispatchAttemptId)
+          observer?.taskStarted?.(id, origin, turnId, undefined, continuation, dispatchAttemptId);
+        else if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+        else observer?.taskStarted?.(id, origin, turnId);
+      },
+    );
 }
 
 export function observeScheduledStart(
@@ -44,11 +53,10 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(
-      sessionId,
-      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
-      ...(scheduled?.kind === "continue" ? [true] : []),
-    );
+    const origin = scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId;
+    if (scheduled?.kind === "queue") notify(sessionId, origin, undefined, requestId);
+    else if (scheduled?.kind === "continue") notify(sessionId, origin, true);
+    else notify(sessionId, origin);
   });
 }
 
@@ -783,7 +791,10 @@ export function resetScheduleWork(
   delete work.dispatchedAt;
   if (!rotateRequestId) return;
   // Retain the original refusal and assign a new native attempt to the same queued item.
+  const previousId = work.requestId;
   work.requestId = randomUUID();
+  if (work.kind === "queue")
+    rebindWorkerDispatchAttempt(database, sessionId, work.id, previousId, work.requestId);
   if (work.workerReportIds?.length && typeof work.input === "string")
     bindWorkerReportMessageInTransaction(
       database,

@@ -30,6 +30,13 @@ const TABLE = `
     reason TEXT, observed_receipt INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS worker_dispatches_lead ON worker_dispatches(lead_id);`;
+const ATTEMPTS = `
+  CREATE TABLE IF NOT EXISTS worker_dispatch_attempts (
+    dispatch_id TEXT PRIMARY KEY REFERENCES worker_dispatches(request_id) ON DELETE CASCADE,
+    worker_id TEXT NOT NULL, work_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    UNIQUE(worker_id, work_id), UNIQUE(worker_id, attempt_id)
+  )`;
+
 const RECEIPTS = `
   SELECT dispatch.request_id, dispatch.operation, command.result
   FROM worker_dispatches AS dispatch
@@ -58,6 +65,50 @@ function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome
   if (ack.status === "waiting-for-owner")
     return { status: "queued", reason: REMOTE_ERROR_CODES.codexWaitingForOwner };
   return { status: operation === "queue-add" || ack.status === "queued" ? "queued" : "sent" };
+}
+
+/** The caller holds the same transaction that admits the hosted queue item. */
+export function bindWorkerDispatchAttempt(
+  db: DatabaseSync,
+  workerId: string,
+  deviceId: string,
+  dispatchId: string,
+  workId: string,
+  attemptId: string,
+): void {
+  try {
+    if (
+      !db
+        .prepare(
+          `SELECT 1 FROM worker_dispatches
+         WHERE request_id=? AND worker_id=? AND device_id=? AND operation='queue-add'`,
+        )
+        .get(dispatchId, workerId, deviceId)
+    )
+      return;
+    db.exec(ATTEMPTS);
+    db.prepare(
+      "INSERT INTO worker_dispatch_attempts(dispatch_id,worker_id,work_id,attempt_id) VALUES(?,?,?,?)",
+    ).run(dispatchId, workerId, workId, attemptId);
+  } catch {
+    // Missing projection evidence must not block queue admission.
+  }
+}
+
+export function rebindWorkerDispatchAttempt(
+  db: DatabaseSync,
+  workerId: string,
+  workId: string,
+  previousId: string,
+  nextId: string,
+): void {
+  try {
+    db.prepare(
+      "UPDATE worker_dispatch_attempts SET attempt_id=? WHERE worker_id=? AND work_id=? AND attempt_id=?",
+    ).run(nextId, workerId, workId, previousId);
+  } catch {
+    // Compatibility: Older ledgers have no dispatch attempt mapping.
+  }
 }
 
 /** This ledger is a history projection. Bookkeeping never changes a dispatch or its receipt. */
@@ -127,16 +178,21 @@ export class WorkerDispatchLedger {
     );
   }
 
-  started(workerId: string, requestId: string): void {
+  started(workerId: string, requestId: string, attemptId?: string): void {
+    const identity =
+      attemptId === undefined
+        ? "?"
+        : `(SELECT dispatch_id FROM worker_dispatch_attempts
+          WHERE worker_id=worker_dispatches.worker_id AND attempt_id=?)`;
     this.#write(
       (db) =>
         db
           .prepare(
             `UPDATE worker_dispatches SET status='sent',reason=NULL
-        WHERE request_id=? AND worker_id=? AND status IN ('queued','unknown')
+        WHERE request_id=${identity} AND worker_id=? AND status IN ('queued','unknown')
         RETURNING lead_id`,
           )
-          .get(requestId, workerId) as { lead_id: string } | undefined,
+          .get(attemptId ?? requestId, workerId) as { lead_id: string } | undefined,
     );
   }
 

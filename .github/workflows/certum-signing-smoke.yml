@@ -1,0 +1,194 @@
+name: Certum Signing Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_candidate:
+        description: Build a signed x64 installer from the latest GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: certum-signing
+  cancel-in-progress: false
+
+jobs:
+  sign-test-exe:
+    runs-on: windows-2025
+    environment: certum-signing
+    timeout-minutes: 45
+    steps:
+      - name: Resolve the latest published AgentKib version
+        if: inputs.build_candidate
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the published source
+        if: inputs.build_candidate
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify published source and find the quota collector
+        if: inputs.build_candidate
+        id: collector
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          version=$(node -p "JSON.parse(require('fs').readFileSync('apps/desktop/package.json')).version")
+          [[ "$RELEASE_TAG" == "v$version" ]]
+          RELEASE_SHA=$(git rev-parse HEAD) node .github/scripts/select-release-collectors.mjs
+
+      - name: Download the verified Windows quota collector
+        if: inputs.build_candidate && steps.collector.outputs.collector_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: quota-collector-x86_64-pc-windows-msvc
+          path: apps/desktop/resources/quota/
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.collector.outputs.collector_run_id }}
+          digest-mismatch: error
+
+      - name: Set up the Windows collector toolchain
+        if: inputs.build_candidate && steps.collector.outputs.collector_run_id == ''
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          'RUSTUP_TOOLCHAIN=1.92.0' >> $env:GITHUB_ENV
+
+      - uses: pnpm/action-setup@v6
+        if: inputs.build_candidate
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        if: inputs.build_candidate
+        with:
+          node-version: 22
+
+      - name: Prepare the Electron application
+        if: inputs.build_candidate
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm quota:prepare
+          pnpm quota:stage
+          pnpm build:electron
+
+      - name: Connect to Certum SimplySign
+        uses: dismine/windows-app-signing-setup-action@89ae3b032d4bc7a5b98d1a42a34e61ecb6faad64
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_THUMBPRINT }}
+          capture-diagnostics: "false"
+
+      - name: Sign and verify a test executable
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: |
+          Set-Location $env:RUNNER_TEMP
+          'class Probe { static void Main() {} }' | Set-Content probe.cs
+          $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $compiler /nologo /out:probe.exe probe.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the test executable.' }
+
+          $sdkBins = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signTool = Get-ChildItem -Path "$sdkBins\*\x64\signtool.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signTool) { throw 'Windows SDK SignTool was not found.' }
+          & $signTool.FullName sign /sha1 $env:CERTUM_THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 probe.exe
+          if ($LASTEXITCODE -ne 0) { throw 'SignTool could not sign the test executable.' }
+
+          $signature = Get-AuthenticodeSignature -LiteralPath .\probe.exe
+          if ($signature.Status -ne 'Valid') { throw "Signature verification failed: $($signature.Status)" }
+          if ($signature.SignerCertificate.Thumbprint -ne $env:CERTUM_THUMBPRINT) { throw 'Unexpected signing certificate.' }
+          $publisherName = $signature.SignerCertificate.GetNameInfo(
+            [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          if ($publisherName -cne $env:CERTUM_PUBLISHER_NAME) { throw 'Unexpected certificate publisher name.' }
+          if (-not $signature.TimeStamperCertificate) { throw 'The signature is missing its timestamp.' }
+          Write-Host "Verified timestamped signature from $publisherName"
+
+      - name: Build and sign the x64 NSIS installer
+        if: inputs.build_candidate
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: |
+          @{
+            extends = './electron-builder.yml'
+            win = @{
+              forceCodeSigning = $true
+              signExts = @('.dll', '.node')
+              signtoolOptions = @{
+                certificateSha1 = $env:CERTUM_THUMBPRINT
+                publisherName = @($env:CERTUM_PUBLISHER_NAME)
+                signingHashAlgorithms = @('sha256')
+                rfc3161TimeStampServer = 'http://time.certum.pl'
+              }
+            }
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 electron-builder.certum.json
+          pnpm exec electron-builder --config electron-builder.certum.json --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Signed NSIS packaging failed.' }
+
+      - name: Verify the candidate signatures and write a checksum
+        if: inputs.build_candidate
+        working-directory: apps/desktop/release-electron
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          $installer = "AgentKib_${version}_windows-x64.exe"
+          foreach ($file in @($installer, 'win-unpacked/AgentKib.exe')) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.Thumbprint -ne $env:CERTUM_THUMBPRINT -or
+                -not $signature.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature for $file (status: $($signature.Status))."
+            }
+            Write-Host "Verified $file"
+          }
+          $checksum = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  $installer" | Set-Content -Encoding ascii "$installer.sha256"
+
+      - name: Smoke-test the signed installer
+        if: inputs.build_candidate
+        shell: pwsh
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron
+
+      - name: Upload the signed candidate
+        if: inputs.build_candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: agentkib-${{ steps.release.outputs.tag }}-certum-win-x64
+          path: |
+            apps/desktop/release-electron/AgentKib_*_windows-x64.exe
+            apps/desktop/release-electron/AgentKib_*_windows-x64.exe.sha256
+          if-no-files-found: error
+          retention-days: 7

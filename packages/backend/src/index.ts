@@ -234,13 +234,13 @@ import {
 } from "./catalog-read-trace";
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
-import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import {
   MessageLeadReports,
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
+import { readDispatchProof } from "./sessions/providers";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
@@ -374,6 +374,7 @@ export class TypeScriptBackend {
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
     readonly claudeLogin?: ClaudeLoginCoordinator,
+    readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
   launchClaudeLogin(scope?: string) {
@@ -729,14 +730,13 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
-        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        const environment = { ...process.env, ...this.environment };
+        this.#providerPolicy = new ProviderPolicy(dataDir, environment, this.projectAgentPlatform);
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
-          ...process.env,
-          ...this.environment,
-        }));
+        const sentAttachments = new SessionSentAttachments(dataDir, environment, readDispatchProof);
+        this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -766,10 +766,7 @@ export class TypeScriptBackend {
         this.#quota.setCostAutoRefresh(
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
-        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
         this.#insightRefresh = new InsightRefreshWorker(databasePath, {
           ...process.env,
           ...this.environment,
@@ -1028,7 +1025,6 @@ export class TypeScriptBackend {
         // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
         // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        // A Codex session AgentKib runs, once its web services are loaded (#requestLead loads them).
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
@@ -1380,6 +1376,7 @@ export class TypeScriptBackend {
                 }),
                 dataDir,
                 sessionId,
+                sentAttachments.workerDispatchAdapter,
               );
             const claude = this.#claudeManaged;
             const index = this.#sessionIndex;
@@ -2615,10 +2612,9 @@ export class TypeScriptBackend {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: leadReportTransferAdapter((id) => {
         const provider = sessionProviderDeclaration(session(id)?.agent);
-        if (
-          this.#claudeManaged &&
-          (provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id))
-        )
+        const terminal =
+          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
+        if (this.#claudeManaged && terminal)
           return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
         if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
           return { kind: "message", reports: this.#dshLeadReports };
@@ -2634,8 +2630,11 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(id);
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
+      dispatchHistoryChanged: (id) =>
+        this.#publishSession(id, "invalidate", { domains: ["history"] }),
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
+      projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
@@ -2663,13 +2662,9 @@ export class TypeScriptBackend {
       autoAdoptTerminalLead: (sessionId, canAdopt) =>
         this.#claudeSessionProvider?.autoAdoptTerminalLead(sessionId, canAdopt) ??
         Promise.resolve(false),
-      deferCodexSend: (value, binding, handoff) =>
+      deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(
-            value,
-            binding,
-            handoff,
-          ),
+          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
         this.#withWebRead((owner) =>
@@ -2686,11 +2681,12 @@ export class TypeScriptBackend {
           return this.#withWebRead((owner) =>
             (owner.codexSessionProvider() as CodexSessionProvider).workerLive(sessionId, false),
           );
-        if (agent === "devin") {
-          if (indexed?.availability !== "readable")
-            return { status: "unavailable", reason: "session-unavailable" };
-          return observeDevinWorkerUsage(dataDir, sessionId, startedAt);
-        }
+        if (agent === "devin")
+          return indexed?.availability !== "readable"
+            ? { status: "unavailable", reason: "session-unavailable" }
+            : this.#withWebRead((owner) =>
+                owner.devinSessionProvider().observeWorkerUsage(sessionId, startedAt),
+              );
         if (agent === "antigravity")
           return this.#withWebRead((owner) =>
             (owner.antigravitySessionProvider() as AntigravitySessionProvider).workerLive(
@@ -3470,6 +3466,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>
@@ -3658,7 +3655,6 @@ export class TypeScriptBackend {
     const activityBinding = this.#dshBridge?.activitySubagentScope(sessionId);
     return activityBinding ? { ...live, activityBinding } : undefined;
   }
-
   async #readStreamSubagents(sessionId: string, live: Record<string, unknown>) {
     const scope = this.#activityScope(sessionId, live);
     const readLegacy = async () =>

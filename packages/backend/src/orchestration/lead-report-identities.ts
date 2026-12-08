@@ -35,6 +35,10 @@ export function leadReportWithdrawalId(reportId: string): string {
   return derivedReportId("agentkib-lead-report-withdrawal", reportId);
 }
 
+export function returnedLeadReportId(queueItemId: string): string {
+  return derivedReportId("agentkib-returned-serial-report", queueItemId);
+}
+
 export function leadReportDispatchOptions(
   dataDir: string,
   lead: { sessionId: string; createdAt: string; transferredAt?: string },

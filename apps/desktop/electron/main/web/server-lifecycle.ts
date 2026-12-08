@@ -67,11 +67,7 @@ export function dispose(svc: WebAccessService): Promise<void> {
   return result;
 }
 
-export async function start(
-  svc: WebAccessService,
-  connectRelay = true,
-  wakeScheduledDevices = true,
-) {
+export async function start(svc: WebAccessService, connectRelay = true, wakeSchedules = true) {
   if (svc.disposed) return;
   svc.error = undefined;
   if (
@@ -160,8 +156,7 @@ export async function start(
     server.on("error", () => {
       svc.error = REMOTE_ERROR_CODES.webServerError;
     });
-    if (wakeScheduledDevices && svc.options.mode !== "lan")
-      for (const { device } of svc.credentials) svc.scheduler?.authorizationChanged(device.id);
+    if (wakeSchedules && svc.options.mode !== "lan") svc.scheduler?.authorizationChanged();
   } catch (error) {
     // A preview/relay initialization failure must not leave a half-started listener.
     if (svc.server === server) await svc.shutdown();

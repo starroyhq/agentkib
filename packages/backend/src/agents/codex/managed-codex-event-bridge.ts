@@ -43,6 +43,19 @@ export class ManagedCodexEventBridge {
     return this.state.snapshot(runtimeBootId, controls && this.session.connected);
   }
 
+  async settingsSnapshot(runtimeBootId: string) {
+    await this.#pending;
+    const { settings, revision } = this.state.snapshot(runtimeBootId, false);
+    return {
+      settings,
+      revisionEvidence: {
+        revision,
+        settingsRevisionFloor: this.state.mutationRevision,
+        runtimeBootId,
+      },
+    };
+  }
+
   async acceptVerifiedCompletion(
     threadId: string,
     turn: JsonObject,

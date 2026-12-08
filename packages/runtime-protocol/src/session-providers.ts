@@ -116,6 +116,8 @@ interface SessionProviderIntegrationCapabilities {
   pendingInteractions?: { approval?: true; question?: true };
   queue?: { actions: readonly SessionQueueAction[] };
   projectAgent?: SessionProjectAgentCapabilities;
+  /** Local registration of Electron/Node host platform names, omitted when unrestricted. */
+  projectAgentPlatforms?: readonly string[];
   projectAgentWorkerActions?: readonly ProjectAgentWorkerAction[];
   /** A locally managed turn may be resumed after an explicit desktop quit. */
   resumeAfterQuit?: boolean;
@@ -424,6 +426,7 @@ const PROVIDERS = {
     approvalRules: { list: true, revoke: false },
     commands: { source: "none" },
     projectAgent: { lead: true, worker: true },
+    projectAgentPlatforms: ["darwin"],
     projectAgentWorkerActions: ["send", "queue", "stop"],
     queue: { actions: ["list", "add", "update", "delete", "reorder", "pause", "resume"] },
     connection: { kind: "acp" },
@@ -508,6 +511,15 @@ export function sessionProviderCapabilities(
 export function sessionProviderDeclaration(agent: unknown): SessionProviderDeclaration | undefined {
   if (agent === "antigravity") return PROVIDERS.antigravity;
   return isSessionProviderAgent(agent) ? PROVIDERS[agent] : undefined;
+}
+
+/** Providers with a platform restriction require a known host platform. */
+export function sessionProjectAgentPlatformSupported(
+  agent: unknown,
+  hostPlatform: string | undefined,
+): boolean {
+  const platforms = sessionProviderDeclaration(agent)?.projectAgentPlatforms;
+  return !platforms || (hostPlatform !== undefined && platforms.includes(hostPlatform));
 }
 
 export function sessionDetailCapabilities(agent: unknown): {

@@ -46,6 +46,7 @@ import {
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
+  queueAppendEvidence,
   receiptRefusalReason,
   reconcileControlReceipt,
   reconciledSettingsFeedback,
@@ -92,6 +93,7 @@ import { capabilityAccessBinding, useSessionCapabilities } from "../../use-sessi
 import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
+import { useWebPreferences } from "../preferences/web-accent";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
@@ -265,10 +267,9 @@ export function useSessionController<Words extends ControllerWords>(
   });
   const origin = client.origin;
   const isLan = client.connection.type === "lan-http";
-  const [locale, setLocale] = useState<Locale>(initialLocale),
-    [theme, setTheme] = useState(initialTheme),
-    [accent, setAccent] = useState("blue"),
-    [access, setAccess] = useState<Access>(),
+  const prefs = useWebPreferences(initialLocale, initialTheme);
+  const { locale, theme, accent } = prefs;
+  const [access, setAccess] = useState<Access>(),
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
@@ -2523,9 +2524,7 @@ export function useSessionController<Words extends ControllerWords>(
         sessionId: id,
         bootId: access.bootId,
         expectedRevision: refreshedRevision ?? live.revision ?? 0,
-        ...(queueAppend && live.queueAppendScope
-          ? { expectedQueueAppendScope: live.queueAppendScope }
-          : {}),
+        ...(queueAppend && queueAppendEvidence(live, desktop)),
         requestId,
       });
     };
@@ -2892,12 +2891,7 @@ export function useSessionController<Words extends ControllerWords>(
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,
     imageRequestVersion,
-    locale,
-    setLocale,
-    theme,
-    setTheme,
-    accent,
-    setAccent,
+    ...prefs,
     t,
     c,
     access,

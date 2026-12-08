@@ -160,7 +160,7 @@ describe("Project Agent from a paired device", () => {
     verifiedClaudeManaged = true,
     options?: Pick<
       ConstructorParameters<typeof WebAccessService>[0],
-      "disabledSessionProviders" | "historyRequest"
+      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform"
     >,
   ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
@@ -211,28 +211,35 @@ describe("Project Agent from a paired device", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("publishes independent Project Agent and Worker declarations in the paired catalog", async () => {
-    await startService(false);
-    const device = await phone();
-    const result = await device.api("catalog");
-    expect(result.status).toBe(200);
-    expect(result.data.sessions).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "devin-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "antigravity-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "cursor-session",
-          projectAgent: { lead: false, worker: false },
-        }),
-      ]),
-    );
-  });
+  it.each([
+    ["darwin", true],
+    ["linux", false],
+    ["win32", false],
+  ] as const)(
+    "publishes independent project roles in the paired catalog on %s",
+    async (platform, supported) => {
+      await startService(false, { projectAgentPlatform: platform });
+      const device = await phone();
+      const result = await device.api("catalog");
+      expect(result.status).toBe(200);
+      expect(result.data.sessions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "devin-session",
+            projectAgent: { lead: true, worker: true },
+          }),
+          expect.objectContaining({
+            id: "antigravity-session",
+            projectAgent: { lead: supported, worker: supported },
+          }),
+          expect.objectContaining({
+            id: "cursor-session",
+            projectAgent: { lead: false, worker: false },
+          }),
+        ]),
+      );
+    },
+  );
 
   const assignmentPath = `managed/project-agent?sessionId=claude-session&operation=${assignment.optionsOperation}`;
   const assignWorkers = (workers: string[]) => ({

@@ -57,6 +57,7 @@ function fixture(agent = "codex", reconcileWorkerRestart?: LaneHost["reconcileWo
   const readLive = vi.fn(async () => live);
   const host: LaneHost = {
     antigravityAcpEnabled: agent === "antigravity",
+    projectAgentPlatform: "darwin",
     restart,
     reconcileWorkerRestart,
     live: readLive,

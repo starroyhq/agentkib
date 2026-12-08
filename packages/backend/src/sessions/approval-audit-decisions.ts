@@ -242,6 +242,7 @@ export async function classifyAuditDecision(
 const expiredReasons = new Set([
   "approval-unavailable",
   "interaction-answered-elsewhere",
+  REMOTE_ERROR_CONTRACT.interactionHandledElsewhere.code,
   "interaction-expired",
   "missing-approval",
   "missing-question",

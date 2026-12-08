@@ -230,6 +230,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
           if (approvalAudit) void recordExpiredApproval(svc, approvalAudit, snapshot, params);
         },
         receipt: svc.options.receiptRequest,
+        interactionDecisions: svc.interactionDecisions,
         sawDispatch: (id) => svc.requests.has(id),
         attachments: svc.attachmentStore,
         history: async (body) => {

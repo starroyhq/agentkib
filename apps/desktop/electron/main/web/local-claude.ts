@@ -11,6 +11,10 @@ import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attac
 import { historyInputHash } from "./history-references";
 import { liveMessageLimitBytes } from "./conversation-transport";
 import {
+  interactionTarget,
+  type InteractionDecisionEvidence,
+} from "./interaction-decision-evidence";
+import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CODES,
@@ -51,6 +55,7 @@ export interface LocalClaudeDependencies {
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
   sawDispatch?(requestId: string): boolean;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
+  interactionDecisions?: InteractionDecisionEvidence;
   expiredApproval?(snapshot: unknown, params: Record<string, unknown>): void;
   attachments: AttachmentStore;
   history?: (body: Record<string, unknown>) => Promise<{
@@ -509,6 +514,13 @@ async function localClaudeRequestInner(
   await validateHistory?.();
   carryClaudeSendAdmission(params, live);
   const result = record(await (semanticSend ? deps.managed(params, true) : deps.managed(params)));
+  if (receipt.found === false && receipt.requestId === requestId)
+    deps.interactionDecisions?.recordAccepted(
+      interactionTarget(operation, sessionId, params),
+      live,
+      requestId,
+      result,
+    );
   if (result.requestId === requestId && result.controlOutcome === "not-dispatched")
     await deps.attachments.settle(OWNER, sessionId, requestId);
   return result;

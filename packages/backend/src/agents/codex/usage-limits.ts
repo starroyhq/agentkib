@@ -104,7 +104,7 @@ export class CodexUsageLimits {
   #runnerCredentials = new WeakMap<
     Pick<CodexAppServerSession, "request">,
     {
-      version: string;
+      version: string | undefined;
       account?: Promise<string | null>;
     }
   >();
@@ -270,7 +270,6 @@ export class CodexUsageLimits {
 
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
     const version = this.#credentials();
-    if (version === undefined || !this.dependencies.accountSalt) return;
     this.#runnerCredentials.set(session, { version });
   }
 
@@ -289,22 +288,26 @@ export class CodexUsageLimits {
   async prepareQueueAdmission(
     sessionId: string,
     session: Pick<CodexAppServerSession, "request">,
-  ): Promise<string | undefined> {
+  ): Promise<() => void> {
     const runner = this.#runnerCredentials.get(session);
     const version = this.#credentials();
-    if (!runner || version === undefined || version === runner.version) return;
-    const previous = await runner.account;
-    if (!previous || version !== this.#credentials()) return;
-    const current = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
-    if (!current || version !== this.#credentials()) return;
-    if (current !== previous) return version;
-    runner.version = version;
+    if (runner && version !== undefined && version !== runner.version) {
+      const previous = await runner.account;
+      if (previous && version === this.#credentials()) {
+        const current = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
+        if (current === previous && version === this.#credentials()) runner.version = version;
+      }
+    }
+    return () => {
+      this.assertQueueAdmission(sessionId);
+      // Only positive account evidence may reuse a runner after the credentials change.
+      if (version !== this.#credentials() || (runner && runner.version !== version))
+        throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+    };
   }
 
-  assertQueueAdmission(sessionId: string, changedAccountVersion?: string): void {
+  assertQueueAdmission(sessionId: string): void {
     if (this.isLimited(sessionId)) throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
-    if (changedAccountVersion !== undefined && changedAccountVersion === this.#credentials())
-      throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
   }
 
   isAutomaticContinue(sessionId: string, requestId: string): boolean {
@@ -495,11 +498,14 @@ export class CodexUsageLimits {
     };
     // The terminal event proves the limit before the account read supplies a reset time.
     // Publish after the account read so the ordered live events and Worker report agree.
-    const pendingRead = { cancelled: false };
-    this.#arm(sessionId, holdUsageLimit("codex", codexUsageLimitHit(null, message), context), {
-      publish: false,
-      pendingRead,
-    });
+    const pendingRead = {
+      // Codex can finish old native queue items after the person cancels this hold.
+      cancelled: held?.limit.manual === "cancelled" || held?.pendingRead?.cancelled === true,
+    };
+    const keepCancellation = (limit: UsageLimit): UsageLimit =>
+      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit;
+    const initial = holdUsageLimit("codex", codexUsageLimitHit(null, message), context);
+    this.#arm(sessionId, keepCancellation(initial), { publish: false, pendingRead });
     const read = await session
       .request(CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS)
       .catch(() => null);
@@ -519,10 +525,7 @@ export class CodexUsageLimits {
       codexUsageLimitHit(currentAccount ? read : null, message),
       { ...context, accountKey: currentAccount ? accountKey : null },
     );
-    this.#arm(
-      sessionId,
-      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit,
-    );
+    this.#arm(sessionId, keepCancellation(limit));
     if (!currentAccount) this.observeAccount(true);
   }
 
@@ -827,9 +830,14 @@ export class CodexUsageLimits {
     this.#restore();
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
-      if (held.pendingRead) held.pendingRead.cancelled = true;
-      else if (held.limit.continueAt !== null || held.continuing)
-        this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
+      const pendingRead = held.pendingRead;
+      if (pendingRead) pendingRead.cancelled = true;
+      if (!pendingRead && held.limit.continueAt === null && !held.continuing) continue;
+      this.#arm(
+        sessionId,
+        { ...held.limit, continueAt: null, manual: "cancelled" },
+        pendingRead && { pendingRead, publish: false },
+      );
     }
   }
 }

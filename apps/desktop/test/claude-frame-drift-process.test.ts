@@ -504,16 +504,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()[0]).toMatchObject({ env: { background: "1" } });
     }, 30_000);
 
-    it.each(["toolu_agent", `${"界".repeat(85)}a`])(
-      "keeps a sub-agent's prompt out of the conversation and still shows its tool calls (%s)",
-      async (spawn) => {
-        vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    it.each([
+      { spawn: "toolu_agent", hasActivity: true, emitSpawn: true },
+      { spawn: `${"界".repeat(85)}a`, hasActivity: false, emitSpawn: true },
+      { spawn: "toolu_missing", hasActivity: false, emitSpawn: false },
+    ])(
+      "keeps child tools out of the conversation and diagnoses missing activity ($spawn)",
+      async ({ spawn, hasActivity, emitSpawn }) => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const finished = Promise.withResolvers<void>();
         const promptId = randomUUID();
         const f = fake({
           onUser: [
-            cliFrame({
-              message: { content: [{ type: "tool_use", id: spawn, name: "Agent", input: {} }] },
-            }),
+            ...(emitSpawn
+              ? [
+                  cliFrame({
+                    message: {
+                      content: [{ type: "tool_use", id: spawn, name: "Agent", input: {} }],
+                    },
+                  }),
+                ]
+              : []),
             {
               type: "user",
               parent_tool_use_id: spawn,
@@ -539,19 +550,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 content: [{ type: "tool_result", tool_use_id: "toolu_sub_read", content: "ok" }],
               },
             },
-            {
-              type: "user",
-              parent_tool_use_id: null,
-              message: {
-                role: "user",
-                content: [{ type: "tool_result", tool_use_id: spawn, content: "done" }],
-              },
-            },
+            ...(emitSpawn
+              ? [
+                  {
+                    type: "user",
+                    parent_tool_use_id: null,
+                    message: {
+                      role: "user",
+                      content: [{ type: "tool_result", tool_use_id: spawn, content: "done" }],
+                    },
+                  },
+                ]
+              : []),
           ],
         });
-        const { runner, events } = runnerFor(f);
+        const { runner, events } = runnerFor(f, { onResult: () => finished.resolve() });
         const turnId = await send(f, runner);
-        await settle(runner, "idle");
+        await finished.promise;
         const items = events.flatMap(({ type, payload }) =>
           type === "item-upsert" ? [payload] : type === "snapshot" ? (payload.items ?? []) : [],
         ) as Array<Record<string, any>>;
@@ -562,15 +577,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(items.some((item) => JSON.stringify(item).includes("sub-agent narration"))).toBe(
           false,
         );
-        expect(items.filter((item) => item.id === "toolu_sub_read").at(-1)).toMatchObject({
-          kind: "tool-summary",
-          tool_name: "Read",
-          tool_status: "completed",
-        });
-        expect(items.filter((item) => item.id === spawn).at(-1)).toMatchObject({
-          tool_name: "Agent",
-          tool_status: "completed",
-        });
+        expect(items.some((item) => item.id === "toolu_sub_read")).toBe(false);
+        const activity = runner.subagentEvents(spawn);
+        if (hasActivity) {
+          expect(activity?.findLast((item) => item.id === "toolu_sub_read")).toMatchObject({
+            kind: "tool-summary",
+            tool_name: "Read",
+            tool_status: "completed",
+          });
+        } else {
+          expect(activity).toBeNull();
+        }
+        expect(runner.protocolDiagnostics.unregisteredSubagentFrames).toEqual(
+          hasActivity ? undefined : { "missing-registration": 3 },
+        );
+        expect(warn.mock.calls).toEqual(
+          hasActivity
+            ? []
+            : [
+                [
+                  'Claude Code protocol: subagent frame has no registered activity "missing-registration"',
+                ],
+              ],
+        );
+        if (emitSpawn) {
+          expect(items.filter((item) => item.id === spawn).at(-1)).toMatchObject({
+            tool_name: "Agent",
+            tool_status: "completed",
+          });
+        }
         expect(runner.snapshot()).toMatchObject({ lastOutcome: "succeeded", streamText: "" });
       },
       30_000,

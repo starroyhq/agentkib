@@ -11,6 +11,7 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
 
 async function withPlainRollout<T>(
   file: string,
@@ -146,7 +147,7 @@ export function createCodexHistoryReader({
           offset,
           count,
           "codex",
-          { workspace, cwd: native.cwd ?? workspace },
+          { workspace, cwd: native.cwd ?? workspace, toolOutput: codexWorkerDispatchOutput },
           retain,
           imageScope(native, workspace),
           imageScanBudget,
@@ -182,8 +183,9 @@ export function createCodexHistoryReader({
           candidates.push({
             nativeId: source.session.native_ref,
             parentNativeId: source.session.spawned_by_session_id,
-            name: source.session.title ?? "Codex",
+            name: source.session.title ?? "",
             transcript: source.transcript,
+            startedAt: source.session.created_at ?? undefined,
           });
         }
         if (!next.size) break;

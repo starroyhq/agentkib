@@ -112,6 +112,63 @@ export function resolveHostProjectAgentWorker(session: ConversationSessionSummar
   return sessionProviderDeclaration(session.agent)?.projectAgent?.worker === true;
 }
 
+export function leadSupportsWorkerDrawer(
+  session: ConversationSessionSummary,
+  activeCapabilities?: HostSessionProjectAgent,
+): boolean {
+  return (
+    session.orchestration?.role === "lead" &&
+    resolveHostProjectAgentLead(session, activeCapabilities)
+  );
+}
+
+/** Explicit user "Mark as unread" writes a threadStart cursor in both agentkib and Codex native read state. */
+export function isManualUnreadSession(session: ConversationSessionSummary): boolean {
+  return (
+    session.readState?.status === "unread" && session.readState.firstUnread?.type === "threadStart"
+  );
+}
+
+/**
+ * Collect Worker session IDs belonging to same-group Leads that currently support the bottom drawer.
+ * Built from full workspace groups (before `unreadOnly` filtering) so reading a Lead never leaks
+ * its automatic unread Workers back into the upper unread list (P29 ③), while Row E Leads without
+ * a drawer keep their Workers visible in the upper project list (P29 ②).
+ */
+export function collectDrawerManagedWorkerIds(
+  groups: readonly { sessions: readonly ConversationSessionSummary[] }[],
+  activeCapabilities?: HostSessionProjectAgent,
+): Set<string> {
+  const hiddenWorkers = new Set<string>();
+  for (const group of groups) {
+    const leadIds = new Set<string>();
+    for (const session of group.sessions) {
+      if (!leadSupportsWorkerDrawer(session, activeCapabilities)) continue;
+      leadIds.add(session.id);
+      for (const alias of session.indexedSessionIds ?? []) {
+        leadIds.add(alias);
+      }
+    }
+    if (leadIds.size === 0) continue;
+    for (const session of group.sessions) {
+      if (session.orchestration?.role === "worker" && leadIds.has(session.orchestration.leadId)) {
+        hiddenWorkers.add(session.id);
+      }
+    }
+  }
+  return hiddenWorkers;
+}
+
+export function isWorkerHiddenInUpperDirectory(
+  session: ConversationSessionSummary,
+  drawerManagedWorkerIds: ReadonlySet<string>,
+  unreadOnly: boolean,
+): boolean {
+  if (!drawerManagedWorkerIds.has(session.id)) return false;
+  if (unreadOnly && isManualUnreadSession(session)) return false;
+  return true;
+}
+
 export function resolveWorkerDrawerModel({
   selected,
   sessions,
@@ -150,11 +207,10 @@ export function resolveWorkerDrawerModel({
         activeCapabilities.providerDisabled === true);
     const canOpenAssign =
       !readOnly &&
-      !isPaused &&
       !providerDisabled &&
       !ownerLead.archived &&
       ownerLead.availability === "readable";
-    const canAssign = canOpenAssign && !isAtCap;
+    const canAssign = canOpenAssign && !isAtCap && !isPaused;
     return {
       kind: "worker-team",
       ownerLead,
@@ -185,12 +241,8 @@ export function resolveWorkerDrawerModel({
       (activeCapabilities?.sessionId === selected.id &&
         activeCapabilities.providerDisabled === true);
     const canOpenAssign =
-      !readOnly &&
-      !isPaused &&
-      !providerDisabled &&
-      !selected.archived &&
-      selected.availability === "readable";
-    const canAssign = canOpenAssign && !isAtCap;
+      !readOnly && !providerDisabled && !selected.archived && selected.availability === "readable";
+    const canAssign = canOpenAssign && !isAtCap && !isPaused;
     return {
       kind: "lead",
       ownerLead: selected,

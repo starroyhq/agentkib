@@ -3,6 +3,7 @@ import { Ellipsis, Square } from "lucide-react";
 import {
   projectAgentCopy,
   projectAgentReasonPhrase,
+  readStateCopy,
   SessionContinuationDot,
   sessionContinuationCopy,
   useKeepWindowedSessionRow,
@@ -124,6 +125,9 @@ export function SidebarWorkerRow({
     .filter(Boolean)
     .join("\n");
 
+  const isUnread = worker.readState?.status === "unread";
+  const unreadCopy = readStateCopy(locale);
+  const unreadLabel = worker.readState?.latestResult ? unreadCopy.unread : unreadCopy.manualUnread;
   const statusLabel =
     statusKind === "waiting"
       ? management.status["awaiting-approval"]
@@ -132,6 +136,13 @@ export function SidebarWorkerRow({
         : statusKind === "unavailable"
           ? (unavailableReason ?? copy.workerUnavailable)
           : undefined;
+  const showIndicator = statusKind !== "idle" || isUnread;
+  const indicatorLabel =
+    statusKind === "idle"
+      ? unreadLabel
+      : isUnread && statusLabel
+        ? `${statusLabel} · ${unreadLabel}`
+        : (statusLabel ?? unreadLabel);
 
   return (
     <div
@@ -178,23 +189,24 @@ export function SidebarWorkerRow({
         </Button>
       </SessionDirectoryHoverCard>
 
-      {statusKind !== "idle" && (
+      {showIndicator && (
         <span
           className="flex size-4 shrink-0 items-center justify-center"
-          data-worker-status={statusKind}
+          data-worker-status={statusKind === "idle" ? "unread" : statusKind}
         >
           {statusKind === "unavailable" ? (
             <span
               role="img"
-              aria-label={statusLabel}
-              title={statusLabel}
+              aria-label={indicatorLabel}
+              title={indicatorLabel}
               className="inline-block size-2 rounded-full bg-amber-600 dark:bg-amber-400"
             />
           ) : (
             <SessionContinuationDot
-              label={statusLabel ?? ""}
+              label={indicatorLabel}
               active={statusKind === "running"}
               waiting={statusKind === "waiting"}
+              unread={isUnread}
             />
           )}
         </span>

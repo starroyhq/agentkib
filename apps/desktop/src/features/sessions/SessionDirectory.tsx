@@ -11,7 +11,7 @@ import {
   PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
   sessionCollection,
 } from "@agentkib/runtime-protocol";
-import { groupWorkersUnderLeads, partitionProjectSessions } from "@agentkib/session-catalog";
+import { partitionProjectSessions } from "@agentkib/session-catalog";
 import {
   ProjectSessionOverflow,
   sessionGroupActivity,
@@ -50,6 +50,7 @@ import {
   sessionWithObservedActivity,
   worktreeLabel,
 } from "./session-labels";
+import { groupSessions } from "./session-catalog";
 import { SessionDirectoryControls } from "./SessionDirectoryControls";
 import { sessionOrder, useSessionDirectoryOrder } from "./useSessionDirectoryOrder";
 import { SessionDirectoryEntry } from "./SessionDirectoryEntry";
@@ -65,7 +66,10 @@ import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import {
+  collectDrawerManagedWorkerIds,
   extractHostLeadEligibility,
+  isWorkerHiddenInUpperDirectory,
+  leadSupportsWorkerDrawer,
   resolveLeadWorkers,
   resolveWorkerDrawerModel,
 } from "./worker-drawer-dnd";
@@ -192,13 +196,26 @@ export function SessionDirectory({
   const scrollRef = useRef<HTMLDivElement>(null);
   const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([view.agent, view.filter, view.host, view.unreadOnly]);
+  const fullGroups = useMemo(
+    () => groupSessions(sessionsWithLive, hub.workspaces, hub.visibility),
+    [hub.visibility, hub.workspaces, sessionsWithLive],
+  );
+  const fullGroupSessionsById = useMemo(
+    () => new Map(fullGroups.map((group) => [group.id, group.sessions])),
+    [fullGroups],
+  );
+  const drawerManagedWorkerIds = useMemo(
+    () => collectDrawerManagedWorkerIds(fullGroups, view.activeSessionProjectAgent),
+    [fullGroups, view.activeSessionProjectAgent],
+  );
   // Review filtering is directory-only: an ACK must not close the reader it came from.
   const directorySessions = useMemo(
     () =>
-      view.unreadOnly
-        ? hub.filtered.filter((session) => session.readState?.status === "unread")
-        : hub.filtered,
-    [hub.filtered, view.unreadOnly],
+      hub.filtered.filter((session) => {
+        if (view.unreadOnly && session.readState?.status !== "unread") return false;
+        return !isWorkerHiddenInUpperDirectory(session, drawerManagedWorkerIds, view.unreadOnly);
+      }),
+    [drawerManagedWorkerIds, hub.filtered, view.unreadOnly],
   );
   const revealed = useSessionViewStore((state) => state.revealedSessionId);
   const setScrollTop = view.setScrollTop;
@@ -254,7 +271,20 @@ export function SessionDirectory({
       : -1;
     if (selectedLive && observed >= 0)
       sessions[observed] = sessionWithObservedActivity(sessions[observed], selectedLive);
-    const entries = groupWorkersUnderLeads(sessions);
+    const groupFullSessions = fullGroupSessionsById.get(group.id) ?? sessions;
+    const entries = sessions.map((session) => ({
+      session,
+      workers: leadSupportsWorkerDrawer(session, view.activeSessionProjectAgent)
+        ? resolveLeadWorkers(session, groupFullSessions)
+        : [],
+    }));
+    const activitySessionsById = new Map<string, (typeof sessions)[number]>();
+    for (const entry of entries) {
+      activitySessionsById.set(entry.session.id, entry.session);
+      for (const worker of entry.workers) {
+        activitySessionsById.set(worker.id, worker);
+      }
+    }
     const folded = partitionProjectSessions(entries, [selectedId, revealed], focused);
     const showAll = !!view.expandedProjects[group.id];
     const visible = limitProjects && !showAll ? folded.visible : entries;
@@ -266,7 +296,7 @@ export function SessionDirectory({
         ...group,
         sessions: visible.map(({ session }) => session),
       },
-      sessions,
+      sessions: Array.from(activitySessionsById.values()),
       orderable,
       hidden: showAll ? [] : folded.hidden,
       toggle: limitProjects && folded.hasOverflow,
@@ -318,7 +348,10 @@ export function SessionDirectory({
   // A revealed session can sit in its repository's group rather than its own workspace's.
   const windowed = projects.reduce((count, { group }) => count + group.sessions.length, 0) > 96;
   const revealedGroup = revealed
-    ? groups.find((group) => group.sessions.some((session) => session.id === revealed))?.id
+    ? (
+        groups.find((group) => group.sessions.some((session) => session.id === revealed)) ??
+        fullGroups.find((group) => group.sessions.some((session) => session.id === revealed))
+      )?.id
     : undefined;
   useEffect(() => {
     if (revealedGroup) useSessionViewStore.getState().expandRevealed(revealedGroup);
@@ -393,7 +426,13 @@ export function SessionDirectory({
             if (index !== -1)
               sessions[index] = sessionWithObservedActivity(sessions[index], selectedLive);
           }
-          const workerGroups = groupWorkersUnderLeads(sessions);
+          const groupFullSessions = fullGroupSessionsById.get(group.id) ?? sessions;
+          const workerGroups = sessions.map((session) => ({
+            session,
+            workers: leadSupportsWorkerDrawer(session, view.activeSessionProjectAgent)
+              ? resolveLeadWorkers(session, groupFullSessions)
+              : [],
+          }));
           const revealRow = revealed;
           const revealLead =
             revealRow &&

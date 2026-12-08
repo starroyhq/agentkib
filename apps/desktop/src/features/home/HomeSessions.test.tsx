@@ -573,4 +573,91 @@ describe("HomeSessions answering in place", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders waiting, failed, completed and running home rows using D22 semantic status tokens", () => {
+    renderSessions([
+      session("waiting-row", "Approve deploy", {
+        continuation: { status: "awaiting-approval" },
+      }),
+      session("running-row", "Build packages", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+      }),
+      session("failed-row", "Nightly migration failed", {
+        readState: {
+          source: "agentkib",
+          status: "unread",
+          freshness: "current",
+          version: "1",
+          firstUnread: { type: "result", resultId: "r-fail", turnId: "t-fail" },
+          latestResult: {
+            id: "r-fail",
+            turnId: "t-fail",
+            itemId: null,
+            outcome: "failed",
+            completedAt: null,
+          },
+        },
+      }),
+      session("completed-row", "Release notes ready", {
+        readState: {
+          source: "agentkib",
+          status: "unread",
+          freshness: "current",
+          version: "2",
+          firstUnread: { type: "result", resultId: "r-ok", turnId: "t-ok" },
+          latestResult: {
+            id: "r-ok",
+            turnId: "t-ok",
+            itemId: null,
+            outcome: "completed",
+            completedAt: null,
+          },
+        },
+      }),
+    ]);
+
+    const cases = [
+      {
+        label: /Approve deploy/,
+        soft: "bg-status-waiting-soft",
+        text: "text-status-waiting-text",
+      },
+      {
+        label: /Build packages/,
+        soft: "bg-status-running-soft",
+        text: "text-status-running-text",
+      },
+      {
+        label: /Nightly migration failed/,
+        soft: "bg-status-failed-soft",
+        text: "text-status-failed-text",
+      },
+      {
+        label: /Release notes ready/,
+        soft: "bg-status-completed-soft",
+        text: "text-status-completed-text",
+      },
+    ] as const;
+
+    for (const { label, soft, text } of cases) {
+      const row = screen.getByRole("button", { name: label });
+      const iconCircle = row.querySelector("span.rounded-full")!;
+      const pill = row.querySelector("span.rounded-md")!;
+      expect(iconCircle.className).toContain(soft);
+      expect(iconCircle.className).toContain(text);
+      expect(pill.className).toContain(soft);
+      expect(pill.className).toContain(text);
+      expect(row.innerHTML).not.toMatch(/bg-amber-500\/10|bg-emerald-500\/10|bg-destructive\/10/);
+      expect(row.innerHTML).not.toMatch(/text-amber-700|text-emerald-700/);
+    }
+  });
+
+  it("renders the all-clear home status icon with D22 completed semantic tokens", () => {
+    renderSessions([session("idle", "Idle recent session")]);
+    const heading = screen.getByRole("heading", { name: home.allClear });
+    const badge = heading.parentElement!.querySelector("span.rounded-full")!;
+    expect(badge.className).toContain("bg-status-completed-soft");
+    expect(badge.className).toContain("text-status-completed-text");
+    expect(badge.className).not.toContain("bg-emerald-500/10");
+  });
 });

@@ -22,9 +22,20 @@ const admissionChecks = [
   "queue-scope-mismatch",
   "queue-scope-unavailable",
 ] as const;
+const hostQueueAdmissionChecks = [
+  "scope-missing",
+  "scope-unavailable",
+  "scope-mismatch",
+  "revision-mismatch",
+  "revision-ahead",
+  "boot-mismatch",
+  "binding-unavailable",
+  "runtime-unavailable",
+] as const;
 
 type ControlReceiptTraceState = (typeof receiptStates)[number];
 export type ClaudeAdmissionTraceCheck = (typeof admissionChecks)[number];
+export type HostQueueAdmissionTraceCheck = (typeof hostQueueAdmissionChecks)[number];
 export type ClaudeBridgeTraceState = (typeof bridgeStates)[number];
 export type ControlDeliveryTransport = (typeof transports)[number];
 
@@ -37,6 +48,7 @@ export type ControlDeliveryDetail =
     }
   | { stage: "runtime-refused"; operation: unknown; reason: RemoteErrorCode }
   | { stage: "claude-admission"; operation: unknown; check: ClaudeAdmissionTraceCheck }
+  | { stage: "host-queue-admission"; operation: "queue-add"; check: HostQueueAdmissionTraceCheck }
   | { stage: "bridge"; operation: unknown; state: ClaudeBridgeTraceState; revisionChanged?: true }
   | { stage: "receipt"; state: ControlReceiptTraceState; transport?: ControlDeliveryTransport };
 
@@ -114,6 +126,12 @@ export function projectControlDeliveryTrace(
     case "claude-admission": {
       const check = admissionChecks.find((candidate) => candidate === value.check);
       if (check) return { ...base, stage: "claude-admission", operation, check };
+      return;
+    }
+    case "host-queue-admission": {
+      const check = hostQueueAdmissionChecks.find((candidate) => candidate === value.check);
+      if (operation === "queue-add" && check)
+        return { ...base, stage: "host-queue-admission", operation, check };
       return;
     }
     case "bridge": {

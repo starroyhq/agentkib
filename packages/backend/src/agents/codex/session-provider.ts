@@ -21,7 +21,7 @@ import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
 import type { SessionReaders } from "../../session-readers";
 import { enrichLedgerImages } from "../../session-image-matching";
-import { projectManagedCodexHistory } from "./history-reader";
+import { ManagedCodexHistory } from "./history-reader";
 import {
   acceptNativeControlReceipt,
   completeAcceptedStopReceipt,
@@ -513,6 +513,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #usageLimits: CodexUsageLimits;
   /** The temporary threads that name managed Codex threads (`codex-thread-title.ts`). */
   #titleThreads = new CodexTitleThreads();
+  #managedHistory = new ManagedCodexHistory();
   /**
    * The native threads AgentKib tried to name while it runs, at most once each, and whether the
    * person renamed one meanwhile: their name is never replaced.
@@ -6041,54 +6042,44 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const envelope = isObject(value) ? value : {};
           const method = typeof envelope.method === "string" ? envelope.method : "";
           const params = isObject(envelope.params) ? envelope.params : {};
-          if (
-            method === "turn/completed" &&
-            isObject(params.turn) &&
-            typeof params.turn.id === "string" &&
-            record.native_id &&
-            !(
-              params.turn.status === "interrupted" &&
-              this.#quitInterruptions.get(record.id) === params.turn.id
-            )
-          ) {
-            const turn = params.turn;
-            const outcome = codexTurnMeta(turn)?.outcome;
+          const managed = current.record as ManagedRecord;
+          const item = result.event && this.#managedHistory.liveItem(managed, result.event);
+          const turn = method === "turn/completed" && isObject(params.turn) ? params.turn : null;
+          const quitInterrupted =
+            turn?.status === "interrupted" && this.#quitInterruptions.get(record.id) === turn.id;
+          const terminal = typeof turn?.id === "string" && !quitInterrupted ? turn : null;
+          const meta = terminal && codexTurnMeta(terminal);
+          if (terminal && record.native_id) {
             new ReadStateLedger(this.host.dataDir).record(
               conversationReadKey("codex", record.home, record.native_id),
               {
-                id: `turn:${turn.id}`,
-                turnId: String(turn.id),
+                id: `turn:${terminal.id}`,
+                turnId: String(terminal.id),
+                // A runtime-only history ID still has a durable turn anchor.
                 itemId:
-                  typeof result.event?.id === "string" && !isCodexTurnEndEvent(result.event)
+                  typeof result.event?.id === "string" &&
+                  item?.id === result.event.id &&
+                  !isCodexTurnEndEvent(result.event)
                     ? result.event.id
                     : null,
-                outcome: outcome === "aborted" ? "cancelled" : (outcome ?? "ended"),
+                outcome: meta?.outcome === "aborted" ? "cancelled" : (meta?.outcome ?? "ended"),
                 completedAt: new Date().toISOString(),
               },
             );
             this.host.catalogChanged?.();
           }
-          if (method === "turn/completed" && isObject(params.turn))
-            this.#usageLimits.onTurnCompleted(record.id, session, current.limitedTurn, params.turn);
+          if (turn)
+            this.#usageLimits.onTurnCompleted(record.id, session, current.limitedTurn, turn);
           // A new worker reports its first turn before its native ID is stored.
-          if (
-            method === "turn/completed" &&
-            isObject(params.turn) &&
-            typeof params.turn.id === "string" &&
-            !(
-              params.turn.status === "interrupted" &&
-              this.#quitInterruptions.get(record.id) === params.turn.id
-            )
-          ) {
-            const turn = params.turn;
-            const outcome = codexObservedTurnOutcome(turn, current.limitedTurn?.turnId);
+          if (terminal) {
+            const outcome = codexObservedTurnOutcome(terminal, current.limitedTurn?.turnId);
             // The bridge persists the reply before the rollout necessarily contains it.
             this.host.observeLane((observer) => {
               const ended = [
                 record.id,
-                String(turn.id),
+                String(terminal.id),
                 outcome === "aborted" ? "cancelled" : (outcome ?? "ended"),
-                codexTurnMeta(turn)?.duration_ms ?? null,
+                meta?.duration_ms ?? null,
               ] as const;
               if (result.turnReply === undefined) observer.turnEnded(...ended);
               else observer.turnEnded(...ended, undefined, result.turnReply);
@@ -6106,6 +6097,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const delta = typeof params.delta === "string" ? params.delta : "";
             const streamText = typeof live.streamText === "string" ? live.streamText : "";
             if (delta && streamText === previousStreamText + delta) {
+              const itemId = startingRunner?.usesNativeHistory
+                ? this.#managedHistory.previewItemId(managed, params)
+                : params.itemId;
               this.host.publishConversationEvent?.(
                 record.id,
                 "text-delta",
@@ -6113,7 +6107,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   text: delta,
                   offset: previousStreamText.length,
                   ...(typeof params.turnId === "string" ? { turnId: params.turnId } : {}),
-                  ...(typeof params.itemId === "string" ? { itemId: params.itemId } : {}),
+                  ...(typeof itemId === "string" && { itemId }),
                   ephemeral: true,
                 },
                 live,
@@ -6123,8 +6117,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             return;
           }
           previousStreamText = typeof live.streamText === "string" ? live.streamText : "";
-          if (result.event) {
-            this.host.publishConversationEvent?.(record.id, "item-upsert", result.event, live);
+          if (item) {
+            this.host.publishConversationEvent?.(record.id, "item-upsert", item, live);
             // Item upserts do not update the subscriber's activity or live state.
             if (method !== "turn/completed" && !result.publishState) return;
           }
@@ -8200,7 +8194,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       events = {
         ...page,
-        events: projectManagedCodexHistory(this.host.dataDir, managed.id, page.events),
+        events: this.#managedHistory.rows(
+          this.host.dataDir,
+          managed,
+          page.events,
+          runner?.state.turnId,
+        ),
         next_cursor: page.next_cursor ? nativePrefix + page.next_cursor : null,
       };
     } else {

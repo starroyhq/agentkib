@@ -13,6 +13,7 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import type { ManagedRecord } from "./managed-records";
 
 async function withPlainRollout<T>(
   file: string,
@@ -25,30 +26,108 @@ async function withPlainRollout<T>(
   return read(plain);
 }
 
-/** Keep the rollout's content and metadata, projecting only a verified managed ID. */
-export function projectManagedCodexHistory(
-  dataDir: string,
-  sessionId: string,
-  rows: ConversationEvent[],
+const MAX_MANAGED_MESSAGE_CHOICES = 4096;
+type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count">;
+type ManagedMessageScope = Pick<
+  ManagedRecord,
+  "id" | "native_id" | "workspace_id" | "home" | "cwd"
+>;
+
+function managedMessageKey(
+  record: ManagedMessageScope,
+  id: unknown,
+  turnId: unknown,
+  kind: unknown,
 ) {
-  const candidates = rows.flatMap(({ codexManagedMessage }) =>
-    codexManagedMessage ? [codexManagedMessage.itemId] : [],
-  );
-  const managed = candidates.length
-    ? new Map(
-        readManagedEventIdentities(dataDir, sessionId, candidates).map((row) => [
-          row.event_id,
-          row,
-        ]),
-      )
-    : undefined;
-  return rows.map(({ codexManagedMessage, ...event }) => {
-    if (!codexManagedMessage || codexManagedMessage.turnId !== event.turn_id) return event;
-    const identity = managed?.get(codexManagedMessage.itemId);
-    return identity?.turn_id === event.turn_id && identity?.kind === event.kind
-      ? { ...event, id: identity.event_id }
+  if (
+    typeof id !== "string" ||
+    id.length > 256 ||
+    typeof turnId !== "string" ||
+    turnId.length > 256 ||
+    (kind !== "user-message" && kind !== "agent-message")
+  )
+    return undefined;
+  return JSON.stringify([
+    record.id,
+    record.native_id,
+    record.workspace_id,
+    record.home,
+    record.cwd,
+    turnId,
+    kind,
+    id,
+  ]);
+}
+
+/** Continue using the ID already exposed by history or live preview in this runtime. */
+export class ManagedCodexHistory {
+  #choices = new Map<string, ManagedMessageChoice | null>();
+
+  #remember(key: string, value: ManagedMessageChoice | null): void {
+    this.#choices.set(key, value);
+    if (this.#choices.size > MAX_MANAGED_MESSAGE_CHOICES)
+      this.#choices.delete(this.#choices.keys().next().value!);
+  }
+
+  rows(
+    dataDir: string,
+    record: ManagedMessageScope,
+    rows: ConversationEvent[],
+    activeTurn?: string | null,
+  ) {
+    const candidates = rows.flatMap(({ codexManagedMessage }) =>
+      codexManagedMessage ? [codexManagedMessage.itemId] : [],
+    );
+    const managed = candidates.length
+      ? new Map(
+          readManagedEventIdentities(dataDir, record.id, candidates).map((row) => [
+            row.event_id,
+            row,
+          ]),
+        )
+      : undefined;
+    return rows.map(({ codexManagedMessage, ...event }) => {
+      if (!codexManagedMessage || codexManagedMessage.turnId !== event.turn_id) return event;
+      const { itemId, turnId } = codexManagedMessage;
+      const key = managedMessageKey(record, itemId, turnId, event.kind);
+      if (key === undefined) return event;
+      const choice = this.#choices.get(key);
+      const identity = managed?.get(itemId);
+      if (identity?.turn_id === turnId && identity.kind === event.kind)
+        return { ...event, id: choice?.id ?? itemId };
+      // A malformed row or a conflicting identity is not absence of evidence.
+      if (identity || turnId !== activeTurn) return event;
+      if (choice === null) return { ...event, id: itemId }; // Already streamed by the same runner.
+      if (!choice)
+        this.#remember(key, {
+          id: event.id,
+          ...(event.images && { images: event.images }),
+          attachment_count: event.attachment_count,
+        });
+      return { ...event, id: choice?.id ?? event.id };
+    });
+  }
+
+  liveItem(record: ManagedMessageScope, event: Record<string, unknown>) {
+    const key = managedMessageKey(record, event.id, event.turn_id, event.kind);
+    if (key === undefined) return event;
+    const choice = this.#choices.get(key);
+    if (choice === null) this.#choices.delete(key); // A durable item has replaced the preview.
+    return choice
+      ? {
+          ...event,
+          ...choice,
+          attachment_count: Math.max(Number(event.attachment_count) || 0, choice.attachment_count),
+        }
       : event;
-  });
+  }
+
+  previewItemId(record: ManagedMessageScope, params: Record<string, unknown>): string | undefined {
+    const id = typeof params.itemId === "string" ? params.itemId : undefined;
+    const key = managedMessageKey(record, id, params.turnId, "agent-message");
+    if (key !== undefined && !this.#choices.has(key)) this.#remember(key, null);
+    return (key === undefined ? undefined : this.#choices.get(key)?.id) ?? id;
+  }
 }
 
 export function createCodexHistoryReader({

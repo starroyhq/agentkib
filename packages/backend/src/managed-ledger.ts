@@ -1114,8 +1114,10 @@ export function readManagedEventIdentities(dataDir: string, sessionId: string, i
     if (!hasLedgerTable(database, "managed_events")) return [];
     return database
       .prepare(
-        `SELECT event_id, event ->> '$.turn_id' AS turn_id, event ->> '$.kind' AS kind
-       FROM managed_events WHERE session_id=? AND event_id IN (SELECT value FROM json_each(?))`,
+        `SELECT event_id,
+          CASE WHEN json_valid(event) THEN event ->> '$.turn_id' END AS turn_id,
+          CASE WHEN json_valid(event) THEN event ->> '$.kind' END AS kind
+        FROM managed_events WHERE session_id=? AND event_id IN (SELECT value FROM json_each(?))`,
       )
       .all(sessionId, JSON.stringify(ids)) as Array<{
       event_id: string;

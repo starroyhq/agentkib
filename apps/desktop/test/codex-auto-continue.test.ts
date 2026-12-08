@@ -18,7 +18,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mergeNativeCoverage, type ConversationEvent } from "@agentkib/conversation-state";
+import {
+  mergeNativeCoverage,
+  mergeOrderedPersistedHistory,
+  type ConversationEvent,
+} from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -5851,18 +5855,28 @@ describe("Codex automatic CLI continuation", () => {
     );
   });
 
-  it.each(["paginated", "legacy"] as const)(
-    "shows the resumed %s runner's active messages once across history and live events",
-    async (resume) => {
+  it.each([
+    ["paginated", "live-first"],
+    ["paginated", "rollout-first"],
+    ["paginated", "preview-first"],
+    ["legacy", "live-first"],
+  ] as const)(
+    "shows the resumed %s runner's active messages once across history and live events (%s)",
+    async (resume, timing) => {
       const upserts: ConversationEvent[] = [];
       const commentaryPublished = Promise.withResolvers<void>();
+      const previewPublished = Promise.withResolvers<string>();
+      const unpersistedPublished = Promise.withResolvers<void>();
       const userText = "Synthetic direct input";
       const replyText = "Synthetic progress report.";
       const turnId = "new-turn";
       const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
-        if (type !== "item-upsert" || state.turnId !== turnId) return;
+        if (state.turnId !== turnId) return;
+        if (type === "text-delta") previewPublished.resolve(String(payload.itemId));
+        if (type !== "item-upsert") return;
         upserts.push(payload as unknown as ConversationEvent);
-        if (payload.id === "runtime-reply-2") commentaryPublished.resolve();
+        if (upserts.length === 3) commentaryPublished.resolve();
+        if (payload.id === "runtime-unpersisted") unpersistedPublished.resolve();
       });
       if (resume === "paginated")
         f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
@@ -5879,20 +5893,30 @@ describe("Codex automatic CLI continuation", () => {
       expect(await f.send({ text: userText })).toMatchObject({ accepted: true });
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
       const server = f.servers.at(-1)!;
-      for (const item of [
-        {
-          id: "runtime-user",
-          type: "userMessage",
-          content: [{ type: "text", text: userText }],
-        },
-        { id: "runtime-reply", type: "agentMessage", phase: "commentary", text: replyText },
-        { id: "runtime-reply-2", type: "agentMessage", phase: "commentary", text: replyText },
-      ])
+      const sendLive = async () => {
+        for (const item of [
+          {
+            id: "runtime-user",
+            type: "userMessage",
+            content: [{ type: "text", text: userText }],
+          },
+          { id: "runtime-reply", type: "agentMessage", phase: "commentary", text: replyText },
+          { id: "runtime-reply-2", type: "agentMessage", phase: "commentary", text: replyText },
+        ])
+          server.emit("notification", {
+            method: "item/completed",
+            params: { threadId: nativeId, turnId, item },
+          });
+        await commentaryPublished.promise;
+      };
+      if (timing === "live-first") await sendLive();
+      if (timing === "preview-first") {
         server.emit("notification", {
-          method: "item/completed",
-          params: { threadId: nativeId, turnId, item },
+          method: "item/agentMessage/delta",
+          params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: replyText },
         });
-      await commentaryPublished.promise;
+        await expect(previewPublished.promise).resolves.toBe("runtime-reply");
+      }
 
       const currentMessages = (events: ConversationEvent[]) =>
         events
@@ -5913,7 +5937,7 @@ describe("Codex automatic CLI continuation", () => {
           preserveItemsOutsideCoverage: true,
         });
       const before = (await f.web.request(request)).events as ConversationEvent[];
-      expect(currentMessages(merge(before))).toEqual(expected);
+      if (timing === "live-first") expect(currentMessages(merge(before))).toEqual(expected);
       if (resume === "paginated") expect(currentMessages(before)).toEqual([]);
 
       const nativeMessage = (
@@ -5962,14 +5986,57 @@ describe("Codex automatic CLI continuation", () => {
         f.compressedTranscript,
         zstdCompressSync(f.history + rollout.map((row) => JSON.stringify(row)).join("\n") + "\n"),
       );
+      let expectedIds = ["runtime-user", "runtime-reply", "runtime-reply-2"];
+      const unpersistedText = "Synthetic reply awaiting rollout.";
+      const expectedVisible = [
+        ...expected,
+        ...(timing === "rollout-first" ? [["agent-message", unpersistedText]] : []),
+      ];
+      if (timing !== "live-first") {
+        const readBeforeLive = (await f.web.request(request)).events as ConversationEvent[];
+        expect(currentMessages(readBeforeLive)).toEqual(expected);
+        expectedIds = readBeforeLive
+          .filter((item) => item.turn_id === turnId)
+          .map((item) => item.id);
+        expect(expectedIds).toEqual([
+          expect.stringMatching(/^event-/),
+          timing === "preview-first" ? "runtime-reply" : expect.stringMatching(/^event-/),
+          expect.stringMatching(/^event-/),
+        ]);
+        await sendLive();
+        if (timing === "rollout-first") {
+          server.emit("notification", {
+            method: "item/completed",
+            params: {
+              threadId: nativeId,
+              turnId,
+              item: {
+                id: "runtime-unpersisted",
+                type: "agentMessage",
+                phase: "commentary",
+                text: unpersistedText,
+              },
+            },
+          });
+          await unpersistedPublished.promise;
+        }
+        const merged = merge(readBeforeLive);
+        const refresh = (await f.web.request({ ...request, limit: 1 }))
+          .events as ConversationEvent[];
+        expect(
+          currentMessages(mergeOrderedPersistedHistory(merged, refresh, "latest", true)),
+        ).toEqual(expectedVisible);
+        expect(currentMessages(merged)).toEqual(expectedVisible);
+        expect(merged.filter((item) => item.turn_id !== turnId)).toEqual(
+          readBeforeLive.filter((item) => item.turn_id !== turnId),
+        );
+      }
       const page = await f.web.request(request);
       const history = page.events as ConversationEvent[];
       expect(currentMessages(history)).toEqual(expected);
       expect(await f.live()).toMatchObject({ status: "running", turnId });
-      expect(currentMessages(merge(history))).toEqual(expected);
-      expect(history.map(({ id }) => id)).toEqual(
-        expect.arrayContaining(["runtime-user", "runtime-reply", "runtime-reply-2"]),
-      );
+      expect(currentMessages(merge(history))).toEqual(expectedVisible);
+      expect(history.map(({ id }) => id)).toEqual(expect.arrayContaining(expectedIds));
       expect(history).not.toContainEqual(
         expect.objectContaining({
           codexManagedMessage: expect.anything(),
@@ -5982,13 +6049,51 @@ describe("Codex automatic CLI continuation", () => {
         const first = await f.web.request({ ...request, limit: 1 });
         const second = await f.web.request({ ...request, limit: 1, cursor: first.next_cursor });
         const third = await f.web.request({ ...request, limit: 1, cursor: second.next_cursor });
-        expect([first, second, third].map((page) => page.events[0].id)).toEqual([
-          "runtime-reply-2",
-          "runtime-reply",
-          "runtime-user",
-        ]);
+        expect([first, second, third].map((page) => page.events[0].id)).toEqual(
+          [...expectedIds].reverse(),
+        );
         const older = await f.web.request({ ...request, limit: 1, cursor: third.next_cursor });
         expect(older.events).toMatchObject([{ id: expect.stringMatching(/^event-/) }]);
+        if (timing === "live-first") {
+          const ledger = openManagedLedger(f.root)!;
+          const update = (id: string, event: string) =>
+            ledger
+              .prepare("UPDATE managed_events SET event=? WHERE session_id=? AND event_id=?")
+              .run(event, f.summary.id, id);
+          try {
+            ledger
+              .prepare("DELETE FROM managed_events WHERE session_id=? AND event_id=?")
+              .run(f.summary.id, "runtime-reply");
+            update("runtime-reply-2", JSON.stringify({ turn_id: turnId, kind: "user-message" }));
+            const mismatched = await f.web.request(request);
+            expect(currentMessages(mismatched.events)).toEqual(expected);
+            expect(
+              mismatched.events
+                .filter((item: ConversationEvent) => item.turn_id === turnId)
+                .map((item: ConversationEvent) => item.id),
+            ).toEqual([
+              "runtime-user",
+              expect.stringMatching(/^event-/),
+              expect.stringMatching(/^event-/),
+            ]);
+
+            update("runtime-reply-2", "{");
+            const broken = await f.web.request({ ...request, limit: 3 });
+            expect(currentMessages(broken.events)).toEqual(expected);
+            expect(broken.events.map(({ id }: ConversationEvent) => id)).toEqual([
+              "runtime-user",
+              expect.stringMatching(/^event-/),
+              expect.stringMatching(/^event-/),
+            ]);
+            expect(broken.next_cursor).toMatch(/^codex-native-v1:/);
+            const older = await f.web.request({ ...request, cursor: broken.next_cursor, limit: 1 });
+            expect(older.events).toMatchObject([
+              { turn_id: olderTurn, id: expect.stringMatching(/^event-/) },
+            ]);
+          } finally {
+            ledger.close();
+          }
+        }
       }
     },
   );

@@ -658,6 +658,7 @@ export async function handleStreams(
       workspaces,
       !lan,
       trustedLocal ? undefined : registrations,
+      catalogProjection?.leadSummaries,
     );
   }
   if (liveRead) {

@@ -12,6 +12,7 @@ import {
 import { invalidParams } from "../rpc";
 import { catalogRequestParams, isCatalogRecord } from "../session-catalog-stream";
 import type { BackendStore } from "../store";
+import { CATALOG_LEAD_SUMMARIES, type CatalogLeadSummaries } from "./catalog-lead-summaries";
 import { catalogLinkScope } from "./catalog-link-scope";
 
 export interface CatalogSelection {
@@ -110,7 +111,10 @@ export function projectCatalog(
       visibleWorkspace(row.workspace_id) &&
       visibleAgent(row.agent),
   );
-  const links = catalogLinkScope(sessions, workspaces, registrations);
+  const { [CATALOG_LEAD_SUMMARIES]: leadSummaries, ...catalog } = result as typeof result & {
+    [CATALOG_LEAD_SUMMARIES]?: CatalogLeadSummaries;
+  };
+  const links = catalogLinkScope(sessions, workspaces, registrations, leadSummaries);
   const scopedSources = (entries: unknown) =>
     Array.isArray(entries)
       ? entries.filter(
@@ -120,7 +124,7 @@ export function projectCatalog(
             visibleAgent(source.agent),
         )
       : undefined;
-  const { sourceIssues, incompleteSources, taskSummarySourceCoverage, ...other } = result;
+  const { sourceIssues, incompleteSources, taskSummarySourceCoverage, ...other } = catalog;
   const issues = scopedSources(sourceIssues);
   const incomplete = scopedSources(incompleteSources);
   const coverage: Record<string, unknown> | undefined = isCatalogRecord(taskSummarySourceCoverage)

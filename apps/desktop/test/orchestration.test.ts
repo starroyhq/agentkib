@@ -68,6 +68,8 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
+import { projectCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
 import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
@@ -395,6 +397,80 @@ it("counts occupied Lead reports from their eligibility and keeps the marker out
   const contract = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.reportWait.value;
   expect(contract.additionalProperties).toBe(false);
   expect(Object.keys(reportWait as object).sort()).toEqual([...contract.required].sort());
+});
+
+it("projects catalog totals from visible assignments and fully attributed batches", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
+  const ready = Date.now() - 5_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      occupiedReport(visible!.id, ready),
+      { ...occupiedReport(hidden!.id, ready - 100_000), reportId: "restricted" },
+      {
+        ...occupiedReport(visible!.id, ready - 200_000),
+        reportId: "mixed",
+        sourceLaneIds: [visible!.id, hidden!.id],
+      },
+      {
+        ...occupiedReport(visible!.id, ready - 300_000),
+        reportId: "partially-attributed",
+        parts: [{ text: "legacy" }, { text: "known", sourceLaneIds: [visible!.id] }],
+      },
+    ];
+  });
+  const workspaces = [
+    { id: "w1", name: "Visible", path: "/fixtures/visible" },
+    { id: "w2", name: "Other", path: "/fixtures/other" },
+  ];
+  const rows = [
+    { id: LEAD, agent: "claude-code", workspace_id: "w1" },
+    { id: "worker-canonical", indexedSessionIds: [WORKER], agent: "codex", workspace_id: "w1" },
+    { id: "codex-branch", agent: "codex", workspace_id: "w2" },
+  ];
+  const catalog = { workspaces, ...projectCatalogRoles(rows, subject) };
+  const workspacesVisible = new Set(["w1"]);
+  const role = {
+    role: "lead",
+    workers: 1,
+    reports: 1,
+    reportWait: {
+      count: 1,
+      since: ready,
+      openElsewhere: true,
+    },
+  };
+  expect(await subject.overview(LEAD, "w1", ["w1"])).toMatchObject({
+    workers: [{ sessionId: WORKER }],
+    pendingReports: role.reports,
+    reportWait: { count: 1, since: ready },
+  });
+  const remote = projectCatalog(catalog, { workspaces: workspacesVisible }, workspaces);
+  expect(remote.sessions).toMatchObject([{ orchestration: role }, { id: "worker-canonical" }]);
+  expect(Object.getOwnPropertySymbols(remote)).toEqual([]);
+
+  const read = new SessionCatalogRead(() => ({ boot: "fixture", registry: 1, attribution: 1 }));
+  const options = { assignmentScopeCheck: false };
+  const fetch = async () => catalog;
+  const local = await read.readProjection(fetch, options, (rows) => rows);
+  expect(local).toMatchObject({
+    sessions: [
+      { orchestration: { workers: 2, reports: 4 } },
+      { id: "worker-canonical" },
+      { id: "codex-branch" },
+    ],
+  });
+  expect(Object.getOwnPropertySymbols(local)).toEqual([]);
+  const proven = await read.readProjection(
+    fetch,
+    { ...options, catalogProof: true },
+    (rows) => rows,
+  );
+  const wire = JSON.parse(JSON.stringify(proven));
+  expect(wire.leadSummaries).toHaveLength(1);
+  expect(JSON.stringify(wire.leadSummaries)).not.toContain("legacy");
 });
 
 it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {

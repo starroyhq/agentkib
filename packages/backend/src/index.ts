@@ -3365,7 +3365,7 @@ export class TypeScriptBackend {
           row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
       const projectionStartedAt = startCatalogReadStage();
-      const { sessions: withRoles, orchestrationUnavailable } = projectCatalogRoles(
+      const { sessions: withRoles, ...orchestration } = projectCatalogRoles(
         merged,
         this.#orchestration,
       );
@@ -3374,7 +3374,7 @@ export class TypeScriptBackend {
       finishCatalogReadStage("projection", projectionStartedAt);
       return {
         ...catalog,
-        ...(orchestrationUnavailable && { orchestrationUnavailable }),
+        ...orchestration,
         sessions: organized,
       };
     });

@@ -1371,6 +1371,76 @@ describe("WebAccessService loopback security boundary", () => {
       expect(result.json()).not.toHaveProperty("scope");
     });
 
+    it("filters proven lead metrics without exposing the internal catalog proof", async () => {
+      await bootstrap();
+      await pair();
+      const registrations = [
+        ...workspaces(),
+        { id: "other", name: "Other", path: join(dir, "other") },
+      ];
+      catalogRegistry.mockResolvedValue({
+        ...scope,
+        digest: "fixture",
+        indexEnabled: true,
+        workspaces: registrations,
+      });
+      registryForRead.mockReturnValue(catalogRegistry);
+      const key = (id: string, workspace: string) => JSON.stringify([id, workspace, "codex"]);
+      const shown = key("visible-worker", "workspace");
+      const restricted = key("restricted-worker", "other");
+      runtime.mockResolvedValueOnce({
+        scope,
+        result: {
+          workspaces: registrations,
+          sessions: [
+            {
+              ...catalog("lead").sessions[0],
+              orchestration: {
+                role: "lead",
+                workers: 2,
+                paused: false,
+                reports: 3,
+                reportWait: { count: 2, since: 10 },
+              },
+            },
+            ...catalog("visible-worker").sessions,
+            { ...catalog("restricted-worker").sessions[0], workspace_id: "other" },
+          ],
+        },
+        leadSummaries: [
+          [
+            key("lead", "workspace"),
+            {
+              workers: [shown, restricted],
+              reportSources: [[shown], [restricted], [shown, restricted]],
+              waitTimings: [
+                { count: 1, since: 30, sourceLaneIds: [shown] },
+                { count: 1, since: 10, sourceLaneIds: [restricted] },
+              ],
+            },
+          ],
+        ],
+      });
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json()).toMatchObject({
+        sessions: [
+          {
+            id: "lead",
+            orchestration: {
+              role: "lead",
+              workers: 1,
+              reports: 1,
+              reportWait: { count: 1, since: 30 },
+            },
+          },
+          { id: "visible-worker" },
+        ],
+      });
+      expect(result.json()).not.toHaveProperty("leadSummaries");
+      expect(result.body).not.toContain("restricted-worker");
+    });
+
     it("keeps revocation authoritative when the workspace read fails", async () => {
       await bootstrap();
       const id = await pair();
@@ -1643,11 +1713,43 @@ describe("WebAccessService loopback security boundary", () => {
       expect(result.json().workspaces).toMatchObject(workspaceRows());
     });
 
+    const leadRow = () => ({
+      ...row("visible-parent"),
+      orchestration: {
+        role: "lead",
+        workers: 3,
+        paused: false,
+        reports: 5,
+        reportsUnavailable: true,
+        reportWait: { count: 4, since: 10 },
+      },
+    });
+
+    it("uses only visible Worker rows and omits unattributed report summaries", async () => {
+      await pair();
+      const sessions = [
+        leadRow(),
+        visibleRelations(),
+        { ...visibleRelations(), id: "restricted-worker", workspace_id: "private" },
+        { ...visibleRelations(), id: "auxiliary-worker", origin: "auxiliary" },
+      ];
+      runtime.mockResolvedValue({ workspaces: workspaceRows(), sessions });
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json().sessions[0].orchestration).toEqual({
+        role: "lead",
+        workers: 1,
+        paused: false,
+        reports: 0,
+      });
+    });
+
     it.each([
       "forked_from_session_id",
       "spawned_by_session_id",
       "orchestration",
       "worktree",
+      "lead-summary",
     ] as const)(
       "invalidates rather than emitting an unverified %s in a catalog patch",
       async (field) => {
@@ -1657,7 +1759,10 @@ describe("WebAccessService loopback security boundary", () => {
         try {
           await stream.nextFrame("session-ready");
           const changed = stream.nextFrame("catalog-invalidated");
-          const target = { ...row("visible-worker"), [field]: relatedRow()[field] };
+          const target =
+            field === "lead-summary"
+              ? leadRow()
+              : { ...row("visible-worker"), [field]: relatedRow()[field] };
           pushEvent("invalidate", {
             domains: ["catalog"],
             catalogPatch: {

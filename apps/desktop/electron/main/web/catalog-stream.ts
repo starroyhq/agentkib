@@ -1,4 +1,8 @@
-import { catalogLinkScope, catalogRowHasScopedLinks } from "@agentkib/backend/catalog-link-scope";
+import {
+  catalogLinkScope,
+  catalogRowHasScopedLinks,
+  type CatalogLeadSummaries,
+} from "@agentkib/backend/catalog-link-scope";
 import { PROJECT_AGENT_HOST_PLATFORM } from "@agentkib/backend/project-agent-platform";
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import {
@@ -108,6 +112,7 @@ export function projectCatalogReadScope(
   workspaceIds: readonly string[],
   scopeRecords: boolean,
   remoteRegistrations?: ScopeRegistry["workspaces"],
+  leadSummaries?: CatalogLeadSummaries,
 ): unknown {
   const visible = new Set(workspaceIds);
   const projection = {
@@ -131,7 +136,7 @@ export function projectCatalogReadScope(
   }
   if (remoteRegistrations) {
     const sessions = projection.sessions?.filter((row) => row.origin !== "auxiliary");
-    const links = catalogLinkScope(sessions ?? [], visible, remoteRegistrations);
+    const links = catalogLinkScope(sessions ?? [], visible, remoteRegistrations, leadSummaries);
     projection.sessions = sessions?.map(links.session);
     projection.workspaces = projection.workspaces?.map(links.workspace);
   }

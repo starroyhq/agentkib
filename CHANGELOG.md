@@ -15,6 +15,7 @@
 - Desktop and paired Web share six accent themes. Menus and cards use consistent light and dark surfaces, and session status colors stay distinct when you change the accent.
 - Session menus show when actions are loading and let you retry a failed lookup in place. You can rename a Codex conversation from desktop or paired Web while AgentKib is following it in Codex App.
 - Visible Claude Code progress updates look like regular replies and stay between the tool steps where they appeared.
+- Managed Claude Code keeps the last context usage reading while a complete sample is unavailable. After compaction, the indicator shows the token count until a new context window is known. Confirmed readings can be restored after a restart.
 - Session settings can still be saved after a display-only refresh. Changes to the underlying session or its writable settings still require a fresh view. Claude Code scheduled messages check workspace access again when an earlier rejection arrives after permissions change.
 - Worker reports queued before a Project Agent was paused can continue after delegation resumes. Reports tied to a revoked assignment stay unsent. A Worker reports a given usage-limit interruption once, and Codex keeps your cancellation of automatic continuation if old queued work hits the limit again.
 
@@ -33,6 +34,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 桌面与配对 Web 统一为六套主题色。菜单和卡片采用一致的浅色、深色底面，切换主题色后，会话状态仍用各自的固定颜色。
 - 会话菜单会提示操作还在读取，读取失败时可就地重试。AgentKib 正在跟随 Codex App 会话时，可以在桌面或配对 Web 为会话改名。
 - Claude Code 可见的进度更新按普通回复显示，保留在原来的工具步骤之间。
+- 托管 Claude Code 暂时读不到完整的上下文用量时，会保留上次读数。压缩后会先显示 Token 数，读到新的上下文窗口后再显示百分比。重启后可以恢复已确认的读数。
 - 只有展示信息更新时，会话设置仍可保存。会话或可写设置实质变化后，需要重新读取。权限已变化时，如果 Claude Code 排程收到迟到的拒绝，会按当前工作区授权重新判断。
 - 项目 Agent 暂停前已排队的 Worker 汇报可在恢复委派后继续投递，授权已撤销的旧汇报保持未发送。每个 Worker 对同一次额度中断汇报一次；Codex 的旧待发任务再次撞额度时，仍保留你已取消的自动续跑。
 
@@ -51,6 +53,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 桌面與配對 Web 統一為六套主題色。選單和卡片採用一致的淺色、深色底面，切換主題色後，對話狀態仍使用各自的固定顏色。
 - 對話選單會提示操作仍在讀取，讀取失敗時可就地重試。AgentKib 正在跟隨 Codex App 對話時，可以在桌面或配對 Web 為對話重新命名。
 - Claude Code 可見的進度更新會以一般回覆顯示，保留在原本的工具步驟之間。
+- 託管 Claude Code 暫時無法讀取完整的上下文用量時，會保留上次讀數。壓縮後會先顯示 Token 數，讀到新的上下文視窗後再顯示百分比。重新啟動後可以恢復已確認的讀數。
 - 只有顯示資訊更新時，對話設定仍可儲存。對話或可寫入的設定有實質變更時，需要重新讀取。權限已變更時，如果 Claude Code 排程收到延遲的拒絕，會依目前的工作區授權重新判斷。
 - 專案 Agent 暫停前已排入佇列的 Worker 回報可在恢復委派後繼續投遞，授權已撤銷的舊回報維持未傳送。每個 Worker 對同一次額度中斷回報一次；Codex 的舊待發工作再次達到額度上限時，會保留你已取消的自動續跑。
 
@@ -69,6 +72,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - デスクトップとペアリング済みの Web で 6 種類のアクセントテーマを使えます。メニューとカードの明暗の配色をそろえ、アクセントを変えてもセッションの状態色は一定です。
 - セッションのメニューに操作の読み込み状態が表示され、失敗したときはその場で再試行できます。AgentKib が Codex App の会話をフォロー中でも、デスクトップやペアリング済みの Web から会話名を変更できます。
 - Claude Code の表示対象となる進捗更新を通常の返信と同じように表示し、元のツール処理の間に残します。
+- 管理中の Claude Code は、完全なコンテキスト使用量を取得できない間、直前の値を表示します。圧縮後はトークン数を表示し、新しいコンテキストウィンドウが確認できると割合表示に戻ります。確認済みの値は再起動後に復元できます。
 - 表示情報だけが更新されたときは、開いていたセッション設定をそのまま保存できます。会話や書き込み可能な設定が変わったときは、最新の状態を読み直します。権限変更の後に Claude Code の予定メッセージへ以前の拒否が返った場合は、現在のワークスペース権限を確認します。
 - プロジェクト Agent の一時停止前にキューに入った Worker の報告は、委任を再開すると配信を続けられます。権限が取り消された報告は送信されません。Worker は同じ使用上限による中断を一度だけ報告します。Codex の以前の送信待ちタスクが再び上限に達しても、自動再開の取り消しは維持されます。
 

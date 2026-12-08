@@ -13,7 +13,10 @@ import {
   compareQuotaProviders,
   isQuotaProviderSupported,
   lowestRemaining,
+  quotaFreshness,
   quotaSeverity,
+  quotaRemaining,
+  quotaSample,
   visibleQuotaWindows,
   type QuotaDisplayWindow,
   type QuotaSeverity,
@@ -71,7 +74,7 @@ export function QuotaRing({
   const { tr } = useI18n();
   const remaining = lowestRemaining(provider);
   const known = remaining !== undefined;
-  const value = known ? Math.min(100, Math.max(0, remaining)) : 0;
+  const value = remaining ?? 0;
   const rounded = Math.round(value);
   const severity = known ? quotaSeverity(value) : undefined;
   const exhausted = known && rounded <= 0;
@@ -154,6 +157,9 @@ export function QuotaPanel({
   const { tr, formatRelativeTime } = useI18n();
   const agent = providerAgent(provider);
   const windows = visibleQuotaWindows(provider, preferences);
+  const sample = quotaSample(snapshot, provider);
+  const now = useQuotaClock(NaN, sample.staleAt);
+  const stale = quotaFreshness(sample, now) !== "fresh";
   return (
     <section
       aria-label={provider.name}
@@ -165,12 +171,12 @@ export function QuotaPanel({
         <span
           className={cn(
             "text-[11px] text-[var(--mb-ink-muted)]",
-            snapshot.freshness === "stale" && "text-[var(--mb-waiting)]",
+            stale && "text-[var(--mb-waiting)]",
           )}
         >
-          {snapshot.freshness === "stale"
+          {stale
             ? tr("quota.freshness.stale")
-            : formatRelativeTime(snapshot.fetched_at)}
+            : formatRelativeTime(sample.measuredAt ?? snapshot.fetched_at)}
         </span>
         <Button
           variant="bare"
@@ -184,7 +190,7 @@ export function QuotaPanel({
         </Button>
       </div>
       {windows.map((item) => (
-        <QuotaBar key={item.key} item={item} snapshot={snapshot} />
+        <QuotaBar key={item.key} item={item} snapshot={snapshot} provider={provider} />
       ))}
       {error && <p className="text-xs text-[var(--mb-waiting)]">{error}</p>}
       <Button
@@ -199,21 +205,35 @@ export function QuotaPanel({
   );
 }
 
-function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: QuotaSnapshot }) {
+function QuotaBar({
+  item,
+  snapshot,
+  provider,
+}: {
+  item: QuotaDisplayWindow;
+  snapshot: QuotaSnapshot;
+  provider: QuotaProvider;
+}) {
   const { tr } = useI18n();
   const resetAt = item.window.reset_at ? Date.parse(item.window.reset_at) : NaN;
-  const staleAt = Date.parse(snapshot.generated_at) + snapshot.stale_after_seconds * 1000;
-  const now = useQuotaClock(resetAt, staleAt);
-  const known =
-    item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
-  const remaining = known ? Math.min(100, Math.max(0, item.window.remaining_percent!)) : 0;
+  const sample = quotaSample(snapshot, provider, item.account);
+  const now = useQuotaClock(resetAt, sample.staleAt);
+  const displayRemaining = quotaRemaining(item.window);
+  const known = displayRemaining !== undefined;
+  const remaining = displayRemaining ?? 0;
   const severity = known ? quotaSeverity(remaining) : undefined;
+  const stale = quotaFreshness(sample, now) !== "fresh";
   const reset =
     !Number.isFinite(resetAt) || resetAt <= now
       ? undefined
       : tr("quota.resets", { time: relativeReset(resetAt - now, tr) });
   const detail = known
-    ? [tr("quota.remaining", { value: Math.round(remaining) }), reset].filter(Boolean).join(" · ")
+    ? [
+        tr("quota.remaining", { value: Math.round(remaining) }),
+        stale ? tr("quota.freshness.stale") : reset,
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : tr("quota.unavailable");
   return (
     <div className="grid gap-1">

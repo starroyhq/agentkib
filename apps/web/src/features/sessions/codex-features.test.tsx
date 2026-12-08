@@ -458,7 +458,7 @@ describe("Codex composer", () => {
     });
     render(<SessionComposer />);
     const picker = await screen.findByRole("button", { name: /GPT-6 Sol.*Fast/ });
-    expect(picker).toHaveTextContent(/^GPT-6 Sol$/);
+    expect(picker).toHaveTextContent(/^GPT-6 Sol 高$/);
     const usage = screen.getByRole("img", { name: "上下文用量" });
     expect(usage).toHaveAccessibleDescription(expect.stringContaining("50%"));
     expect(usage).toHaveAccessibleDescription(/已使用 50%（剩余 50%）.*50 \/ 100/);
@@ -557,7 +557,7 @@ describe("Codex composer", () => {
     state.live = { ...state.live, revision: 5 };
     view.rerender(<SessionComposer />);
     const fastPicker = await screen.findByRole("button", { name: /Claude Opus.*Fast/ });
-    expect(fastPicker).toHaveTextContent(/^Claude Opus$/);
+    expect(fastPicker).toHaveTextContent(/^Claude Opus 高$/);
     await user.hover(await screen.findByRole("img", { name: copy.contextUsage }));
     expect(screen.queryByText("设置已由这台电脑确认")).not.toBeInTheDocument();
     const usage = await screen.findByRole("tooltip");
@@ -785,7 +785,7 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     expect(screen.queryByRole("button", { name: obsoleteResume })).not.toBeInTheDocument();
     expect(
       screen.queryByText(
-        /我已处理待审批事项|我已處理待審批事項|I have handled pending|保留中のリクエストとバックグラウンド/,
+        /我已处理待审批事项|我已處理待審批事項|我已處理待核准事項|I have handled pending|保留中のリクエストとバックグラウンド/,
       ),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();

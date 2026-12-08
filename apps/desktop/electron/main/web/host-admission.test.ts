@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
 import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
+import { ClaudeHostScheduler } from "./claude-scheduler";
 import {
   createWebControlState,
   HOSTED_ORIGIN,
@@ -78,9 +79,11 @@ async function fixture({
   claudeLive?: {
     workspaceId?: string;
     status?: string;
+    revision?: number;
+    runtimeBootId?: string;
     executionLocation?: "agentkib" | "external" | null;
     ownershipReason?: string | null;
-    queueAppendScope?: string;
+    queueAppendScope?: string | null;
     sendAdmissionVersion?: number;
     sendClaimSequence?: number;
     stopEnabled?: boolean;
@@ -200,6 +203,7 @@ async function fixture({
             ...(antigravitySettings &&
               session.executionMode === "acp-managed" && {
                 settings: { available: true },
+                "queue-resume": { available: true },
               }),
             ...(queues.has(session.id) && {
               "queue-list": { available: true },
@@ -230,9 +234,15 @@ async function fixture({
           }),
         };
       if (
-        !["queue-add", "queue-delete", "send", "stop", "compact", "settings"].includes(
-          String(input.operation),
-        )
+        ![
+          "queue-add",
+          "queue-delete",
+          "queue-resume",
+          "send",
+          "stop",
+          "compact",
+          "settings",
+        ].includes(String(input.operation))
       )
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
@@ -457,6 +467,82 @@ function acpSettingsFixture() {
 }
 
 describe("host session-control admission by provider and device", () => {
+  it.each(["settings", "queue-resume"] as const)(
+    "clears only the affected schedule's backoff after a desktop %s succeeds",
+    async (operation) => {
+      const host = await fixture({ antigravitySettings: acpSettingsFixture() });
+      const sessionId = "antigravity:allowed";
+      const otherId = "antigravity:other";
+      const sessions = [sessionId, otherId].map((id) => ({
+        sessionId: id,
+        agent: "antigravity" as const,
+        workspaceId: "allowed",
+        runtimeBootId: "fixture-runtime",
+        revision: 4,
+        paused: false,
+        next: { itemId: id, requestId: id, deviceId: "desktop-local", kind: "queue" },
+      }));
+      let busy = true;
+      const prepare = vi.fn((_sessionId: string) =>
+        busy
+          ? { accepted: false, reason: "session-busy" }
+          : { accepted: true, permitId: "permit", runtimeBootId: "fixture-runtime" },
+      );
+      const dispatch = vi.fn((_sessionId: string) => ({ accepted: true }));
+      const scheduler = new ClaudeHostScheduler(async (input) => {
+        const request = input as { operation: string; sessionId: string };
+        if (request.operation === "schedule-list") return { sessions };
+        if (request.operation === "schedule-prepare") return prepare(request.sessionId);
+        return dispatch(request.sessionId);
+      });
+      host.service.scheduler = scheduler;
+      const unregister = scheduler.register({
+        owns: (id) => id === "desktop-local",
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => {},
+      });
+      const clock = vi.spyOn(Date, "now");
+      let now = Date.now();
+      clock.mockImplementation(() => now);
+      try {
+        const access = await host.service.localRequest("/access");
+        const bootId = (access.body as { bootId: string }).bootId;
+        const submit = (boot: string) =>
+          host.service.localRequest("/managed/action", {
+            operation,
+            agent: "antigravity",
+            bootId: boot,
+            sessionId,
+            expectedRevision: 4,
+            requestId: randomUUID(),
+            ...(operation === "settings" && { model: "hydrogen" }),
+          });
+
+        await scheduler.tick();
+        now += 5_000;
+        await scheduler.tick();
+        expect(prepare.mock.calls).toEqual([[sessionId], [otherId], [sessionId], [otherId]]);
+        expect(await submit("old-boot")).toMatchObject({
+          status: 409,
+          body: { controlOutcome: "not-dispatched" },
+        });
+        await scheduler.tick();
+        expect(prepare).toHaveBeenCalledTimes(4);
+
+        busy = false;
+        expect(await submit(bootId)).toMatchObject({ status: 200, body: { accepted: true } });
+        await scheduler.tick();
+        expect(prepare.mock.calls.slice(4)).toEqual([[sessionId]]);
+        expect(dispatch).toHaveBeenCalledExactlyOnceWith(sessionId);
+      } finally {
+        clock.mockRestore();
+        unregister();
+      }
+    },
+  );
+
   it("uses the assembled Antigravity settings snapshot after the live revision advances", async () => {
     const settings = acpSettingsFixture();
     const settingsScope = settings.settingsScope;
@@ -802,6 +888,160 @@ describe("host session-control admission by provider and device", () => {
     expect(host.dispatched[0]).not.toHaveProperty("expectedQueueAppendScope");
     expect(host.dispatched[0]).not.toHaveProperty("expectedQueueWorkspaceId");
   });
+
+  it("passes the original desktop queue scope through a newer host preflight", async () => {
+    const claudeLive = { revision: 4, status: "running" };
+    const host = await fixture({ claudeLive });
+    const access = await host.service.localRequest("/access");
+    const sessionId = "claude-code:allowed";
+    const click = await host.service.localRequest(
+      `/live?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    expect(click).toMatchObject({
+      status: 200,
+      body: { status: "running", revision: 4, queueAppendScope: claudeQueueAppendScope },
+    });
+    claudeLive.revision++;
+    const requestId = randomUUID();
+    expect(
+      await host.service.localRequest("/managed/action", {
+        operation: "queue-add",
+        sessionId,
+        requestId,
+        text: "Queue for the next turn",
+        bootId: (access.body as { bootId: string }).bootId,
+        expectedRevision: (click.body as { revision: number }).revision,
+        expectedQueueAppendScope: (click.body as { queueAppendScope: string }).queueAppendScope,
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        requestId,
+        expectedRevision: 4,
+        expectedQueueAppendScope: claudeQueueAppendScope,
+      }),
+    ]);
+  });
+
+  it("rejects an unscoped desktop click when a restarted runtime has the same revision", async () => {
+    const trace = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+    const claudeLive = { revision: 4, status: "running", runtimeBootId: "original-runtime" };
+    const host = await fixture({ traceRequest: trace, claudeLive });
+    const access = await host.service.localRequest("/access");
+    const sessionId = "claude-code:allowed";
+    const click = await host.service.localRequest(
+      `/live?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    expect(click).toMatchObject({ body: { revision: 4, runtimeBootId: "original-runtime" } });
+    claudeLive.runtimeBootId = "restarted-runtime";
+    const requestId = randomUUID();
+    const input = {
+      operation: "queue-add",
+      sessionId,
+      requestId,
+      text: "Keep the input on the original runtime",
+      bootId: (access.body as { bootId: string }).bootId,
+      expectedRevision: 4,
+      desktopQueueRuntimeBootId: (click.body as { runtimeBootId: string }).runtimeBootId,
+    };
+    expect(await host.service.localRequest("/managed/action", input)).toMatchObject(stale);
+    expect(host.dispatched).toEqual([]);
+    const arrival = controlDeliveryTrace(requestId, {
+      stage: "host-received",
+      operation: "queue-add",
+      source: "desktop",
+    })!;
+    expect(trace).toHaveBeenCalledWith({
+      kind: "control-delivery",
+      stage: "host-queue-admission",
+      operation: "queue-add",
+      requestFingerprint: arrival.requestFingerprint,
+      check: "boot-mismatch",
+    });
+    expect(
+      await host.service.localRequest("/managed/action", {
+        ...input,
+        requestId: randomUUID(),
+        desktopQueueRuntimeBootId: claudeLive.runtimeBootId,
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toHaveLength(1);
+  });
+
+  it("ignores desktop queue runtime evidence sent by a paired device", async () => {
+    const claudeLive = { status: "running", runtimeBootId: "current-runtime" };
+    const host = await fixture({ claudeLive });
+    const device = await host.device("full");
+    const requestId = randomUUID();
+
+    expect(
+      await device.control(providers[1], "allowed", "queue-add", undefined, {
+        requestId,
+        desktopQueueRuntimeBootId: "previous-runtime",
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        operation: "queue-add",
+        sessionId: "claude-code:allowed",
+        requestId,
+        deviceId: device.id,
+        runtimeBootId: claudeLive.runtimeBootId,
+      }),
+    ]);
+    expect(host.dispatched[0]).not.toHaveProperty("desktopQueueRuntimeBootId");
+  });
+
+  it.each([
+    ["scope-missing", undefined, undefined, 3],
+    ["scope-unavailable", claudeQueueAppendScope, { queueAppendScope: null }, 3],
+    ["scope-mismatch", "b".repeat(64), undefined, 4],
+    ["revision-ahead", claudeQueueAppendScope, undefined, 5],
+    ["binding-unavailable", claudeQueueAppendScope, { executionLocation: "external" }, 4],
+    ["runtime-unavailable", claudeQueueAppendScope, { runtimeBootId: undefined }, 4],
+  ] as const)(
+    "correlates a desktop queue refusal with %s",
+    async (check, scope, hostLive, expectedRevision) => {
+      const trace = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+      const host = await fixture({
+        traceRequest: trace,
+        claudeLive: { status: "running", ...hostLive },
+      });
+      const access = await host.service.localRequest("/access");
+      const requestId = randomUUID();
+      const sessionId = "claude-code:allowed";
+      const text = "private fixture input";
+      const response = await host.service.localRequest("/managed/action", {
+        operation: "queue-add",
+        sessionId,
+        requestId,
+        text,
+        bootId: (access.body as { bootId: string }).bootId,
+        expectedRevision,
+        ...(scope && { expectedQueueAppendScope: scope }),
+      });
+      expect(response).toMatchObject(stale);
+      expect(response.body).toEqual(stale.body);
+      expect(host.dispatched).toEqual([]);
+      const arrival = controlDeliveryTrace(requestId, {
+        stage: "host-received",
+        operation: "queue-add",
+        source: "desktop",
+      })!;
+      expect(trace.mock.calls.filter(([row]) => row.kind === "control-delivery")).toEqual([
+        [arrival],
+        [
+          {
+            kind: "control-delivery",
+            stage: "host-queue-admission",
+            operation: "queue-add",
+            requestFingerprint: arrival.requestFingerprint,
+            check,
+          },
+        ],
+      ]);
+    },
+  );
 
   it("rejects an original queue scope after both current reads see a different workspace", async () => {
     const claudeLive = { status: "running", queueAppendScope: claudeQueueAppendScope };
@@ -1314,6 +1554,24 @@ describe("host session-control admission by provider and device", () => {
       }
     },
   );
+
+  it("ignores report-only control options in a paired device request", async () => {
+    const host = await fixture();
+    const device = await host.device("full");
+    expect(
+      await device.control(providers[0], "allowed", "send", "/send", {
+        report: { beforeDispatch: "claimed report callback" },
+        requireManaged: true,
+        host: { report: true, requireManaged: true },
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.hostDispatches).toHaveLength(1);
+    const dispatch = host.hostDispatches[0]!;
+    for (const key of ["report", "requireManaged", "host"]) {
+      expect(dispatch).not.toHaveProperty(key);
+      expect(dispatch.request).not.toHaveProperty(key);
+    }
+  });
 
   it("does not restrict Codex native policy for the trusted desktop sender", async () => {
     const host = await fixture({ elevatedCodexPolicy: true });

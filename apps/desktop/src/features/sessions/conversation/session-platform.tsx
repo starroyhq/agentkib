@@ -1,3 +1,4 @@
+import { desktopApi } from "@/core/desktop";
 import { agentName } from "@agentkib/agent-identity";
 import { isSessionVisible } from "@agentkib/session-catalog";
 import type { SessionPlatform } from "@agentkib/session-ui";
@@ -58,6 +59,7 @@ import {
 import { desktopReadScope, subscribeDesktopReadScope } from "../read-state-scope";
 import { Dialog as SessionDialog } from "./components/dialog";
 import { LivePreview } from "./desktop-live-preview";
+import { browserLinkAction } from "@/core/web-link-preference";
 import { localizedUnavailableReasonText } from "./live-status";
 
 export { desktopSessionImages as sessionImages } from "./desktop-session-images";
@@ -232,7 +234,12 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
         isSessionVisible,
         openIndexSettings: openSettings ? () => openSettings("privacy") === true : undefined,
       },
-      preview: { canOpen: (access) => access?.device?.files === true, Panel: LivePreview },
+      preview: {
+        canOpen: (access) => access?.device?.files === true,
+        Panel: LivePreview,
+        bundledArtifactHost: true,
+        browserLinkAction,
+      },
       controls: {
         commandSurface: "local-owner",
         restrictedComposer: "attachments",
@@ -263,6 +270,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
               : undefined,
             readClipboardFiles: isMacOS ? readDesktopClipboardFiles : undefined,
             openExternal: api.openExternal,
+            artifactAction: (request) => desktopApi().shell.artifactAction(request),
             components: desktopComponents,
           }
         : undefined,

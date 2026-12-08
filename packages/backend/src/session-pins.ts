@@ -93,15 +93,13 @@ export class SessionPins {
         .map((row) => row.session_id),
     );
     return rows.map((row) => {
-      if (!isSessionPinRow(row)) return row;
-      const eligible = acceptsPin(row);
+      if (!isSessionPinRow(row) || !acceptsPin(row)) return row;
       const state = native.get(row.agent)?.get(row.id);
       const useLocal = sessionProviderDeclaration(row.agent)?.pinning !== "native";
       return {
         ...row,
-        pinned:
-          eligible && (state?.pinned ?? (useLocal && identities(row).some((id) => local.has(id)))),
-        pinningAvailable: eligible && (state?.available ?? useLocal),
+        pinned: state?.pinned ?? (useLocal && identities(row).some((id) => local.has(id))),
+        pinningAvailable: state?.available ?? useLocal,
       };
     });
   }

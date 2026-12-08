@@ -1,0 +1,51 @@
+{
+  "access": {
+    "push": { "version": 1, "subscribed": false, "activityEnvelopeVersion": 2 }
+  },
+  "subscriptionFields": { "activityDetails": 1, "activityEnvelopeVersion": 2 },
+  "waiting": {
+    "clearContentState": {
+      "waiting": 2,
+      "running": 4,
+      "need": "approval",
+      "startedAt": 1796116800
+    },
+    "decryptedEnvelope": {
+      "v": 2,
+      "c": "desk-studio",
+      "p": {
+        "id": "session-ledger",
+        "a": "claude-code",
+        "k": "approval",
+        "t": "交易对账",
+        "s": 1796116820,
+        "m": "pytest tests/test_csv_export.py -q"
+      }
+    }
+  },
+  "running": {
+    "clearContentState": { "waiting": 0, "running": 7, "startedAt": 1796116800 },
+    "decryptedEnvelope": {
+      "v": 2,
+      "c": "desk-studio",
+      "r": [
+        { "id": "session-lead", "a": "claude-code", "t": "发布准备", "s": 1796116800, "w": 2 },
+        { "id": "session-catalog", "a": "codex", "t": "目录测试", "s": 1796116900 },
+        { "id": "session-docs", "a": "codex", "t": "文档核对", "s": 1796116950 }
+      ],
+      "rm": 2
+    }
+  },
+  "ended": {
+    "clearContentState": {
+      "waiting": 0,
+      "running": 0,
+      "startedAt": 1796116800,
+      "endedAt": 1796117020
+    },
+    "decryptedEnvelope": { "v": 2, "c": "desk-studio" }
+  },
+  "countsOnly": {
+    "clearContentState": { "waiting": 2, "running": 0, "need": "question", "startedAt": 1796116800 }
+  }
+}

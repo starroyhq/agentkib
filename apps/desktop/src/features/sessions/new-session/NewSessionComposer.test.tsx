@@ -758,7 +758,7 @@ describe("NewSessionComposer", () => {
     expect(fast.querySelector("svg")).toHaveAttribute("fill", "currentColor");
     await userEvent.setup().keyboard("{Escape}");
     expect(screen.getByRole("button", { name: /gpt-6\.1-sol.*Fast/ })).toHaveTextContent(
-      /^gpt-6\.1-sol$/,
+      /^gpt-6\.1-sol Medium$/,
     );
 
     await write("Review the routes");
@@ -1469,7 +1469,7 @@ describe("NewSessionComposer", () => {
     fireEvent.click(fast);
     await waitFor(() => expect(fast).toHaveAttribute("aria-pressed", "true"));
     await userEvent.setup().keyboard("{Escape}");
-    expect(screen.getByRole("button", { name: /Opus.*Fast/ })).toHaveTextContent(/^Opus$/);
+    expect(screen.getByRole("button", { name: /Opus.*Fast/ })).toHaveTextContent(/^Opus High$/);
 
     await write("Review the routes");
     fireEvent.click(send());

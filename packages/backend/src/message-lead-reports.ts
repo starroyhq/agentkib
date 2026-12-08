@@ -1,3 +1,7 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { controlRequestFingerprint } from "./control-delivery-trace";
+import { recordLocalRuntimeTrace } from "./local-runtime-activity";
+import { LOCAL_RUNTIME_TRACE_REPORT_METHOD } from "./local-runtime-trace";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -19,6 +23,11 @@ import {
   readWorkerReportMessageIds,
 } from "./worker-report-ledger";
 
+export type LeadReportDispatch = {
+  /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
+  beforeDispatch(): void;
+};
+
 type LeadMessageQueue = { data?: Array<Record<string, unknown>>; nextCursor?: unknown };
 
 type LeadMessageReceipt = {
@@ -29,6 +38,11 @@ type LeadMessageReceipt = {
   ack?: unknown;
 };
 
+function ownerWaitStatus(ack: unknown) {
+  if (typeof ack !== "object" || !ack || !("status" in ack)) return;
+  if (ack.status === "waiting-for-owner" || ack.status === "cancelled") return ack.status;
+}
+
 /**
  * What a Project Agent's reports go through when they are messages to it: AgentKib's own controls
  * of a Codex session it runs, or of a DeepSeek Harness session through the DSH bridge.
@@ -36,7 +50,10 @@ type LeadMessageReceipt = {
 export type LeadMessageControls = {
   dataDir?(): string | undefined;
   live(sessionId: string): Promise<Record<string, unknown>>;
-  control(value: Record<string, unknown>): Promise<Record<string, unknown>>;
+  control(
+    value: Record<string, unknown>,
+    report?: LeadReportDispatch,
+  ): Promise<Record<string, unknown>>;
   queue(sessionId: string): Promise<LeadMessageQueue | null>;
   receipt?(requestId: string, deviceId: string): LeadMessageReceipt | Promise<LeadMessageReceipt>;
   transferReceipt?(requestId: string, deviceId: string): LeadMessageReceipt;
@@ -148,18 +165,26 @@ export class MessageLeadReports {
     sessionId: string,
     deviceId: string,
     reportId: string,
-    receiptReader = this.controls.receipt,
-    deleting = false,
+    {
+      receiptReader = this.controls.receipt,
+      deleting = false,
+      withdrawWaiting,
+    }: {
+      receiptReader?: LeadMessageControls["receipt"];
+      deleting?: boolean;
+      withdrawWaiting?: (requestId: string) => Promise<boolean>;
+    } = {},
   ) {
+    const read = async (requestId: string) => {
+      const receipt = await receiptReader?.(requestId, deviceId);
+      if (!receipt) throw new Error("report-receipt-unavailable");
+      return receipt;
+    };
     for (let attempt = 0; ; attempt++) {
       const requestId = leadReportAttemptId(reportId, attempt);
-      let receipt: LeadMessageReceipt | undefined;
-      try {
-        receipt = await receiptReader?.(requestId, deviceId);
-      } catch {
+      const receipt = await read(requestId).catch(() => {
         throw new Error("report-receipt-unavailable");
-      }
-      if (!receipt) throw new Error("report-receipt-unavailable");
+      });
       if (!receipt.found) return { requestId };
       const operation = receipt.operation;
       if (
@@ -169,7 +194,25 @@ export class MessageLeadReports {
           : operation !== "send" && operation !== "queue-add" && operation !== "queue-update")
       )
         throw new Error("report-receipt-mismatch");
-      if (receipt.status === "accepted") return { requestId, operation };
+      if (receipt.status === "accepted") {
+        const waiting = operation === "send" && ownerWaitStatus(receipt.ack);
+        if (!waiting) return { requestId, operation };
+        if (waiting === "cancelled") continue;
+        if (await withdrawWaiting?.(requestId)) {
+          // A queue deletion can also dismiss a submission interrupted during dispatch.
+          // Only a cancellation on the original receipt proves that it never sent.
+          const original = await read(requestId).catch(() => undefined);
+          if (
+            original?.found &&
+            original.sessionId === sessionId &&
+            original.operation === "send" &&
+            original.status === "accepted" &&
+            ownerWaitStatus(original.ack) === "cancelled"
+          )
+            continue;
+        }
+        throw new Error("control-outcome-unconfirmed");
+      }
       if (
         receipt.status !== "not-dispatched" ||
         !receipt.ack ||
@@ -206,16 +249,13 @@ export class MessageLeadReports {
   ): Promise<LeadReportTransferState> {
     const { sessionId, requestId } = target;
     try {
-      const receipt = this.controls.transferReceipt ?? this.controls.receipt;
-      const removal = await this.#delivery(
-        sessionId,
-        deviceId,
-        leadReportWithdrawalId(requestId),
-        receipt,
-        true,
-      );
+      const receiptReader = this.controls.transferReceipt ?? this.controls.receipt;
+      const removal = await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
+        receiptReader,
+        deleting: true,
+      });
       if (removal.operation === "queue-delete") return "clear";
-      const delivery = await this.#delivery(sessionId, deviceId, requestId, receipt);
+      const delivery = await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
       if (delivery.operation === "send") return "delivered";
       const live = withdraw ? await this.controls.live(sessionId) : undefined;
       const queue = await this.controls.queue(sessionId);
@@ -262,8 +302,53 @@ export class MessageLeadReports {
     reportId: string | undefined,
     options: LeadReportOptions | undefined,
   ): Promise<boolean> {
+    const control = async (live: Record<string, unknown>, value: Record<string, unknown>) => {
+      if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
+      const request = {
+        sessionId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        ...value,
+      };
+      if (!canSend) return this.controls.control(request);
+      let refusal: { error: unknown } | undefined;
+      const result = await this.controls.control(request, {
+        beforeDispatch() {
+          try {
+            if (canSend()) return;
+          } catch (error) {
+            refusal = { error };
+            throw error;
+          }
+          refusal = { error: new LeadReportNotDispatched("report-authorization-changed") };
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        },
+      });
+      if (refusal && result?.accepted !== true && result?.controlOutcome === "not-dispatched")
+        throw refusal.error;
+      return result;
+    };
     const baseId = options?.requestId ?? reportId;
-    const delivery = baseId ? await this.#delivery(sessionId, deviceId, baseId) : undefined;
+    const delivery = baseId
+      ? await this.#delivery(sessionId, deviceId, baseId, {
+          withdrawWaiting: async (requestId) => {
+            try {
+              const live = await this.controls.live(sessionId);
+              const result = await control(live, {
+                operation: "queue-delete",
+                ownerWaitOnly: true,
+                requestId: leadReportWithdrawalId(requestId),
+                queuedSubmissionId: requestId,
+              });
+              return result?.accepted === true;
+            } catch {
+              return false;
+            }
+          },
+        })
+      : undefined;
     if (delivery?.operation !== undefined) {
       if (options?.independent || delivery.operation === "queue-update") {
         // If the queue update's response was lost, our in-memory text could predate it.
@@ -278,17 +363,6 @@ export class MessageLeadReports {
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
     const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
-    const control = (value: Record<string, unknown>) => {
-      if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
-      return this.controls.control({
-        sessionId,
-        deviceId,
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-        ...value,
-      });
-    };
     const waiting = running && !options?.independent ? this.#waiting.get(sessionId) : undefined;
     const dataDir = this.controls.dataDir?.();
     if (waiting) {
@@ -305,7 +379,7 @@ export class MessageLeadReports {
             options?.reportIds ?? [reportId],
             joined,
           );
-        const updated = await control({
+        const updated = await control(live, {
           operation: "queue-update",
           requestId: delivery?.requestId ?? randomUUID(),
           queuedSubmissionId: row.id,
@@ -333,12 +407,37 @@ export class MessageLeadReports {
         options?.reportIds ?? [reportId],
         text,
       );
-    const result = await control({ operation: running ? "queue-add" : "send", requestId, text });
+    const started = performance.now();
+    const result = await control(live, {
+      operation: running ? "queue-add" : "send",
+      requestId,
+      text,
+    });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
-      if (result?.controlOutcome === "not-dispatched") throw new LeadReportNotDispatched(reason);
+      if (result?.controlOutcome === "not-dispatched") {
+        const codexOccupied =
+          reason === REMOTE_ERROR_CODES.codexOwnerBusy ||
+          reason === REMOTE_ERROR_CODES.codexWaitingForOwner;
+        if (codexOccupied)
+          recordLocalRuntimeTrace({
+            kind: "request",
+            method: LOCAL_RUNTIME_TRACE_REPORT_METHOD,
+            operation: running ? "queue-add" : "send",
+            stage: "report-delivery",
+            durationMs: performance.now() - started,
+            outcome: "refused",
+            reason,
+            requestFingerprint: controlRequestFingerprint(requestId),
+          });
+        const occupied = codexOccupied || reason === REMOTE_ERROR_CODES.sessionOpenElsewhere;
+        throw new LeadReportNotDispatched(
+          occupied ? REMOTE_ERROR_CODES.sessionOpenElsewhere : reason,
+        );
+      }
       throw new Error(reason);
     }
+    if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
     if (running && !options?.independent) this.#waiting.set(sessionId, { requestId, text });
     else this.#waiting.delete(sessionId);
     return false;

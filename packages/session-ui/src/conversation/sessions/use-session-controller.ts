@@ -31,6 +31,7 @@ import {
   recordRefreshedHistory,
   historyBeforeRefresh,
   isOlderSourcePage,
+  mergeRefreshedHistoryEvents,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -45,6 +46,7 @@ import {
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
+  queueAppendEvidence,
   receiptRefusalReason,
   reconcileControlReceipt,
   reconciledSettingsFeedback,
@@ -96,13 +98,11 @@ import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
-  mergeConversationItems,
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
   mergeOpeningHistory,
   mergeOrderedPersistedHistory,
-  removePersistedOverlays,
   retainHistoryForSource,
   observeNativeHistorySource,
   mergeNativeCoverage,
@@ -1318,13 +1318,12 @@ export function useSessionController<Words extends ControllerWords>(
               // item content or drop a reply appended while that read was pending.
               const result = {
                 ...merged,
-                events: mergeConversationItems(
+                events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  removePersistedOverlays(
-                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
-                    history.events,
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
+                  previousItems,
+                  history.events,
+                  sameDelivery,
+                  coverage.preserveItemsOutsideCoverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(
@@ -2525,9 +2524,7 @@ export function useSessionController<Words extends ControllerWords>(
         sessionId: id,
         bootId: access.bootId,
         expectedRevision: refreshedRevision ?? live.revision ?? 0,
-        ...(queueAppend && live.queueAppendScope
-          ? { expectedQueueAppendScope: live.queueAppendScope }
-          : {}),
+        ...(queueAppend && queueAppendEvidence(live, desktop)),
         requestId,
       });
     };

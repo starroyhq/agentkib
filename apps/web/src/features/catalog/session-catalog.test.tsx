@@ -59,6 +59,81 @@ afterEach(() => {
 });
 
 describe("SessionCatalog", () => {
+  it("keeps all pins and a selected worker's lead outside the default five", () => {
+    const roots: ConversationSessionSummary[] = Array.from({ length: 9 }, (_, index) => ({
+      ...sessions[0],
+      id: `root-${index + 1}`,
+      title: `Session ${index + 1}`,
+      pinned: index < 6,
+      updated_at: new Date(Date.UTC(2026, 10, 20 - index)).toISOString(),
+    }));
+    roots[7].orchestration = { role: "lead", workers: 1, paused: false };
+    const worker = {
+      ...sessions[0],
+      id: "worker",
+      title: "Review worker",
+      orchestration: { role: "worker" as const, leadId: "root-8", name: "reviewer" },
+    };
+    localStorage.setItem("agentkib.web.collapsed-leads", JSON.stringify({ "root-8": true }));
+    const props = {
+      sessions: [...roots, worker],
+      workspaces,
+      onSelect: vi.fn(),
+      readContext: {},
+    };
+    const { rerender } = render(<SessionCatalog {...props} selected="" />);
+    const rowIds = () =>
+      Array.from(document.querySelectorAll<HTMLElement>("[data-session-menu-row]")).map((row) =>
+        row.dataset.directoryAnchor?.slice("session:".length),
+      );
+    expect(rowIds()).toEqual(["root-1", "root-2", "root-3", "root-4", "root-5", "root-6"]);
+    rerender(<SessionCatalog {...props} selected="worker" />);
+    expect(rowIds()).toEqual([
+      "root-1",
+      "root-2",
+      "root-3",
+      "root-4",
+      "root-5",
+      "root-6",
+      "root-8",
+      "worker",
+    ]);
+    expect(screen.getByRole("button", { name: /Review worker/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("scopes temporary expansion to one host and shows all search matches", () => {
+    const rows = Array.from({ length: 8 }, (_, index) => ({
+      ...sessions[0],
+      id: `row-${index + 1}`,
+      title: `Searchable session ${index + 1}`,
+      updated_at: new Date(Date.UTC(2026, 10, 20 - index)).toISOString(),
+    }));
+    const props = { sessions: rows, workspaces, onSelect: vi.fn(), selected: "", readContext: {} };
+    const { unmount } = render(<SessionCatalog {...props} pendingSessions={{ "row-8": true }} />);
+    const toggle = screen.getByRole("button", { name: /^显示更多/ });
+    expect(
+      within(toggle).getByTitle(sessionContinuationCopy("zh-CN").groupWaiting(1)),
+    ).toBeVisible();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: /Searchable session 8/ })).toBeVisible();
+    unmount();
+
+    const secondView = render(<SessionCatalog {...props} />);
+    expect(screen.getByRole("button", { name: "收起" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /Searchable session 8/ })).toBeVisible();
+    secondView.rerender(<SessionCatalog {...props} readContext={{}} />);
+    expect(screen.queryByRole("button", { name: /Searchable session 8/ })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索会话" }), {
+      target: { value: "Searchable" },
+    });
+    expect(screen.getByRole("button", { name: /Searchable session 8/ })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^显示更多/ })).not.toBeInTheDocument();
+  });
+
   it("offers a retry only when the directory could not be read", () => {
     const onRetry = vi.fn();
     const props = { sessions, workspaces, selected: "", onSelect: vi.fn(), onRetry };

@@ -1,30 +1,45 @@
 import { Check, Copy } from "lucide-react";
-import { createContext, useContext, type ReactNode } from "react";
+import { ContextMenu } from "@base-ui/react/context-menu";
+import {
+  fileReferenceLines,
+  fileReferencePath,
+  looksLikeFilePath,
+  type FileReferenceLines,
+} from "@agentkib/conversation-state";
+import { createContext, useContext, type MouseEvent, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
 import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
+import { TranscriptFileLinks, transcriptWebUrl } from "./transcript-file-links";
+import { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
+import { InlineFileImageView, isInlineImageReference } from "./inline-file-image";
 
 const TranscriptLocale = createContext<string | undefined>(undefined);
+const InlineFileLinks = createContext(true);
 
 const localPathCopy = {
   "zh-CN": {
     copy: (path: string) => `复制路径：${path}`,
     copied: "已复制路径",
+    image: "图片",
   },
   "zh-Hant": {
     copy: (path: string) => `複製路徑：${path}`,
     copied: "已複製路徑",
+    image: "圖片",
   },
   "en-US": {
     copy: (path: string) => `Copy path: ${path}`,
     copied: "Path copied",
+    image: "Image",
   },
   "ja-JP": {
     copy: (path: string) => `パスをコピー: ${path}`,
     copied: "パスをコピーしました",
+    image: "画像",
   },
 } as const;
 
@@ -33,6 +48,7 @@ const sanitizeSchema = {
   protocols: {
     ...defaultSchema.protocols,
     href: [...(defaultSchema.protocols?.href ?? []), "file"],
+    src: [...(defaultSchema.protocols?.src ?? []), "file"],
   },
 };
 
@@ -43,60 +59,201 @@ function normalizeLocale(locale?: string): keyof typeof localPathCopy {
   return "en-US";
 }
 
-function extractLocalPath(href: string | undefined): string | null {
-  if (!href) return null;
-  const trimmed = href.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
-  if (/^file:\/\//i.test(trimmed)) {
-    const raw = trimmed.replace(/^file:\/\//i, "");
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
+function pathToCopy(reference: string): string {
+  if (!/^file:\/\//i.test(reference)) return reference;
+  const path = reference.slice("file://".length);
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
   }
-  // Reject all other URI schemes (http, https, mailto, javascript, data, vbscript, etc.).
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
 }
 
-function LocalPathChip({ path, children }: { path: string; children: ReactNode }) {
+function LocalPathChip({
+  path,
+  reference,
+  lines,
+  children,
+}: {
+  path: string;
+  reference: string;
+  lines?: FileReferenceLines;
+  children: ReactNode;
+}) {
   const locale = useContext(TranscriptLocale);
+  const { open, reveal } = useContext(TranscriptFileLinks) ?? {};
   const platform = useOptionalSessionPlatform();
   const { feedback, copyText } = useClipboardFeedback();
   const words = localPathCopy[normalizeLocale(locale)];
-
-  if (platform?.kind === "desktop") {
+  const displayedPath = pathToCopy(reference);
+  const copyButton = platform?.kind === "desktop" && (
+    <button
+      type="button"
+      className={open ? "shrink-0 rounded-sm p-0.5 hover:bg-accent" : "aui-local-path"}
+      data-local-path={open ? undefined : displayedPath}
+      title={open ? words.copy(displayedPath) : displayedPath}
+      aria-label={feedback === "copied" ? words.copied : words.copy(displayedPath)}
+      onClick={() => void copyText(displayedPath)}
+    >
+      {!open && <span>{children}</span>}
+      {feedback === "copied" ? (
+        <Check
+          aria-hidden="true"
+          className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400"
+        />
+      ) : (
+        <Copy aria-hidden="true" className="size-3 shrink-0 opacity-60" />
+      )}
+    </button>
+  );
+  if (open) {
     return (
-      <button
-        type="button"
-        className="aui-local-path"
-        data-local-path={path}
-        title={path}
-        aria-label={feedback === "copied" ? words.copied : words.copy(path)}
-        onClick={() => void copyText(path)}
-      >
-        <span>{children}</span>
-        {feedback === "copied" ? (
-          <Check
-            aria-hidden="true"
-            className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400"
-          />
-        ) : (
-          <Copy aria-hidden="true" className="size-3 shrink-0 opacity-60" />
-        )}
-      </button>
+      <span className="aui-local-path gap-1" data-local-path={displayedPath}>
+        <button
+          type="button"
+          className="min-w-0 hover:underline"
+          title={displayedPath}
+          onClick={(event) => {
+            if (reveal && (event.metaKey || event.ctrlKey)) reveal(path);
+            else if (lines) open(path, lines);
+            else open(path);
+          }}
+        >
+          {children}
+        </button>
+        {copyButton}
+      </span>
     );
   }
-
   return (
-    <span className="aui-local-path" data-local-path={path} title={path}>
-      {children}
-    </span>
+    copyButton || (
+      <span className="aui-local-path" data-local-path={displayedPath} title={displayedPath}>
+        {children}
+      </span>
+    )
   );
 }
+
+function WebLink({ url, children }: { url: URL; children: ReactNode }) {
+  const actions = useContext(TranscriptFileLinks);
+  const open = actions?.openWeb;
+  const locale = useContext(TranscriptLocale);
+  const platform = useOptionalSessionPlatform();
+  const click = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!event.nativeEvent.isTrusted || event.defaultPrevented) return;
+    if (event.button !== 0 && event.button !== 1) return;
+    const alternate =
+      typeof document !== "undefined" && document.documentElement.dataset.platform === "macos"
+        ? event.metaKey
+        : event.ctrlKey;
+    if (open?.(url, event.button === 1 ? "external" : alternate ? "alternate" : "default"))
+      event.preventDefault();
+  };
+  const anchor = (
+    <a href={url.href} target="_blank" rel="noreferrer noopener" onClick={click} onAuxClick={click}>
+      {children}
+    </a>
+  );
+  if (platform?.kind !== "desktop" || !open) return anchor;
+  const copy = livePreviewCopy(normalizeLocale(locale));
+  const item = "cursor-default rounded px-2 py-1.5 outline-none data-highlighted:bg-accent";
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger render={anchor} />
+      <ContextMenu.Portal>
+        <ContextMenu.Positioner className="z-[70]">
+          <ContextMenu.Popup className="min-w-44 rounded-md border bg-popover p-1 text-xs shadow-md">
+            {actions?.canPreviewWeb && (
+              <ContextMenu.Item className={item} onClick={() => open(url, "panel")}>
+                {copy.openInPanel}
+              </ContextMenu.Item>
+            )}
+            <ContextMenu.Item className={item} onClick={() => open(url, "external")}>
+              {copy.external}
+            </ContextMenu.Item>
+            {navigator.clipboard?.writeText && (
+              <ContextMenu.Item
+                className={item}
+                onClick={() => void navigator.clipboard.writeText(url.href).catch(() => undefined)}
+              >
+                {copy.copyAddress}
+              </ContextMenu.Item>
+            )}
+          </ContextMenu.Popup>
+        </ContextMenu.Positioner>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}
+
+const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, ...props }) => {
+  const inline = useContext(InlineFileLinks);
+  if (inline && typeof children === "string" && !children.includes("\n")) {
+    const local = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#].*)?$/i.test(children);
+    const url = transcriptWebUrl(local ? `http://${children}` : children);
+    if (url)
+      return (
+        <WebLink url={url}>
+          <code {...props}>{children}</code>
+        </WebLink>
+      );
+  }
+  if (
+    inline &&
+    typeof children === "string" &&
+    !children.includes("\n") &&
+    looksLikeFilePath(children)
+  ) {
+    const path = fileReferencePath(children);
+    if (path)
+      return (
+        <LocalPathChip path={path} reference={children} lines={fileReferenceLines(children)}>
+          {children}
+        </LocalPathChip>
+      );
+  }
+  return <code {...props}>{children}</code>;
+};
+
+const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src, node }) => {
+  const { open, inlineImage } = useContext(TranscriptFileLinks) ?? {};
+  const locale = useContext(TranscriptLocale);
+  const label = alt || localPathCopy[normalizeLocale(locale)].image;
+  const path = src && fileReferencePath(src);
+  if (src && path) {
+    const chip = (
+      <LocalPathChip path={path} reference={src}>
+        {label}
+      </LocalPathChip>
+    );
+    if (
+      open &&
+      inlineImage &&
+      node?.properties.inlineArtifactImage === true &&
+      isInlineImageReference(path)
+    )
+      return (
+        <InlineFileImageView
+          key={JSON.stringify([inlineImage.scope, path])}
+          source={inlineImage}
+          path={path}
+          alt={label}
+          chip={chip}
+          onOpen={() => open(path)}
+        />
+      );
+    return chip;
+  }
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      className="inline rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
+    >
+      {label}
+    </span>
+  );
+};
 
 const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props }) => {
   const locale = useContext(TranscriptLocale);
@@ -108,7 +265,11 @@ const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props 
     code.tagName !== "code" ||
     !code.children.every((child) => child.type === "text")
   ) {
-    return <pre {...props}>{children}</pre>;
+    return (
+      <pre {...props}>
+        <InlineFileLinks value={false}>{children}</InlineFileLinks>
+      </pre>
+    );
   }
 
   const names = code.properties.className;
@@ -136,29 +297,20 @@ const markdownComponents: Components = {
       <table {...props}>{children}</table>
     </div>
   ),
-  img: ({ alt }) => (
-    <span
-      role="img"
-      aria-label={alt || "Image omitted"}
-      title={alt || "Image omitted"}
-      className="inline rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
-    >
-      {alt || "Image omitted"}
-    </span>
-  ),
+  code: MarkdownCode,
+  img: MarkdownImage,
   a: ({ href, children }) => {
-    if (href && /^https?:\/\//i.test(href)) {
+    const label = <InlineFileLinks value={false}>{children}</InlineFileLinks>;
+    const url = href && transcriptWebUrl(href);
+    if (url) return <WebLink url={url}>{label}</WebLink>;
+    const path = href && fileReferencePath(href);
+    if (href && path)
       return (
-        <a href={href} target="_blank" rel="noreferrer noopener">
-          {children}
-        </a>
+        <LocalPathChip path={path} reference={href} lines={fileReferenceLines(href)}>
+          {label}
+        </LocalPathChip>
       );
-    }
-    const localPath = extractLocalPath(href);
-    if (localPath) {
-      return <LocalPathChip path={localPath}>{children}</LocalPathChip>;
-    }
-    return <span>{children}</span>;
+    return <span>{label}</span>;
   },
 };
 
@@ -199,13 +351,38 @@ function keepAsWritten(node: MarkdownNode): void {
   );
 }
 
+type MarkdownElement = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: MarkdownElement[];
+};
+
+function markInlineImageReferences() {
+  return (tree: MarkdownElement) => {
+    let count = 0;
+    const visit = (node: MarkdownElement) => {
+      if (
+        node.type === "element" &&
+        node.tagName === "img" &&
+        typeof node.properties?.src === "string" &&
+        isInlineImageReference(node.properties.src)
+      ) {
+        node.properties.inlineArtifactImage = ++count <= 6;
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
 const remarkPlugins = [remarkGfm];
 const literalRemarkPlugins = [remarkGfm, remarkLiteral];
 
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (extractLocalPath(trimmed)) return trimmed;
+  if (fileReferencePath(trimmed)) return trimmed;
   return "";
 }
 
@@ -226,7 +403,7 @@ export function SafeMarkdown({
     <TranscriptLocale.Provider value={locale}>
       <Markdown
         remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
-        rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
+        rehypePlugins={[[rehypeSanitize, sanitizeSchema], markInlineImageReferences]}
         urlTransform={safeUrlTransform}
         components={markdownComponents}
       >

@@ -10,7 +10,14 @@ import type { WebAdminRequest } from "../main/web/service";
 import type { DesktopAccountRequest, DesktopAccountStatus } from "../main/account/state";
 import { contextBridge } from "electron";
 import { ipcRenderer } from "./ipc";
-import type { DesktopApi, DesktopRuntimeStatus, DesktopConversationApi, QuitRequest } from "../api";
+import type {
+  DesktopApi,
+  DesktopRuntimeStatus,
+  DesktopConversationApi,
+  QuitRequest,
+  WebLinkPreviewRequest,
+  WebLinkPreviewState,
+} from "../api";
 import type {
   AgentKind,
   AppMenuCommandRequest,
@@ -98,6 +105,8 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:account:status", listener),
   }),
   events: Object.freeze({
+    onWebLinkPreviewChanged: (listener: (state: WebLinkPreviewState | undefined) => void) =>
+      subscribe("agentkib:shell:web-link-preview-changed", listener),
     onWindowActivity: (listener: (active: boolean) => void) => {
       const unsubscribe = subscribe(windowActivityChannel, listener);
       if (windowActivity !== undefined) listener(windowActivity);
@@ -417,6 +426,10 @@ const desktopApi = Object.freeze({
     },
     openDirectory: (title?: string) => ipcRenderer.invoke("agentkib:shell:open-directory", title),
     openExternal: (url: string) => ipcRenderer.invoke("agentkib:shell:open-external", url),
+    artifactAction: (request: unknown) =>
+      ipcRenderer.invoke("agentkib:shell:artifact-action", request),
+    webLinkPreview: (request: WebLinkPreviewRequest) =>
+      ipcRenderer.invoke("agentkib:shell:web-link-preview", request),
     prepareLivePreview: (url: string) =>
       ipcRenderer.invoke("agentkib:shell:prepare-live-preview", url),
     openFilesAndFoldersSettings: () =>

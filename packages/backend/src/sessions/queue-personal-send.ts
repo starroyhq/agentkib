@@ -196,7 +196,7 @@ export function firstQueueBeforeAutomaticWork(
     : queued;
 }
 
-function hasPersonalQueuedSend(
+export function hasPersonalQueuedSend(
   database: DatabaseSync,
   sessionId: string,
   work: readonly ClaudeHostWork[],

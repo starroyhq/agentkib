@@ -205,6 +205,8 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
+type AcpTransportOptions = { timeout?: number; deadline?: number; version?: string };
+
 /** Pull-based framed I/O applies stream backpressure while commands remain independently writable. */
 export class AntigravityAcp {
   #closed = false;
@@ -229,7 +231,7 @@ export class AntigravityAcp {
   constructor(
     readonly reader: Readable,
     readonly writer: Writable,
-    readonly options: { timeout?: number; deadline?: number; version?: string } = {},
+    readonly options: AcpTransportOptions = {},
   ) {
     if (
       !(options.timeout === undefined || (Number.isFinite(options.timeout) && options.timeout > 0))
@@ -245,7 +247,9 @@ export class AntigravityAcp {
     args: string[],
     cwd: string,
     env: NodeJS.ProcessEnv = process.env,
-    options: { timeout?: number; deadline?: number; version?: string } = {},
+    options: AcpTransportOptions & {
+      onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
+    } = {},
   ): AntigravityAcp {
     if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
     if (
@@ -259,6 +263,7 @@ export class AntigravityAcp {
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
     child.on("error", (error) => client.#poison(error));
+    options.onSpawn?.(client, child);
     if (process.platform === "win32" && child.pid) {
       try {
         client.#tree = windowsProcessTree(child.pid);

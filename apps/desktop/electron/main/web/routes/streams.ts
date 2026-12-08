@@ -431,6 +431,7 @@ export async function handleStreams(
               (await historyAccessScope(svc, hash)).workspaces,
               trustedLocal,
               patchVersion === "2" ? 2 : 1,
+              svc.options.projectAgentPlatform,
             );
           if (
             (!scoped || scoped.updates.length) &&
@@ -710,7 +711,8 @@ export async function handleStreams(
     const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
     return svc.json(res, 200, { taskSummary: taskSummary?.() }, options);
   }
-  if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
+  if (readCatalog)
+    result = projectCatalogForClient(result, remoteCatalog, svc.options.projectAgentPlatform);
   if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
   return svc.json(res, 200, result, { compress: gzip });
 }

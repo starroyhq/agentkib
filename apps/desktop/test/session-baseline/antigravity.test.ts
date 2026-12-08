@@ -14,15 +14,40 @@ import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigrav
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
-import type { SessionProviderResponse } from "../../../../packages/backend/src/session-provider";
+import {
+  sessionResultProjectors,
+  type SessionProviderResponse,
+} from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
 const localId = "antigravity-local-v1-app-baseline";
 const allowed = { available: true };
+
+it.each([
+  ["darwin", true],
+  ["linux", false],
+  ["win32", false],
+] as const)("projects host capabilities on %s", (platform, supported) => {
+  const raw = { sessionId: nativeId, status: "idle", features: { send: allowed } };
+  const capabilities = sessionResultProjectors.capabilities;
+  const antigravity = capabilities("antigravity", raw, platform);
+  expect(antigravity.provider).not.toHaveProperty("projectAgentPlatforms");
+  expect(antigravity).toMatchObject({
+    provider: { projectAgent: { lead: supported, worker: supported } },
+    features: raw.features,
+  });
+  expect(capabilities("codex", raw, platform).provider?.projectAgent).toEqual({
+    lead: true,
+    worker: true,
+    workerServiceTiers: true,
+  });
+});
+
 type Frame = {
   jsonrpc: "2.0";
   id?: number | string;
@@ -112,6 +137,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   let nativeSessions: NativeSession[];
   let sessionId: string;
   let localSessionId: string;
+  const projectAgentPlatform = "darwin";
 
   const openBackend = (reuseData = false, enableAcp = true) => {
     const home = join(root, "home");
@@ -128,6 +154,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       },
       indexSessions: true,
       reuseData,
+      projectAgentPlatform,
     });
   };
 
@@ -183,7 +210,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     } finally {
       store.close();
     }
-    host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
+    host = await startHost({
+      root,
+      workspace,
+      rpc: backend.rpc,
+      enableClaudeScheduler: true,
+      projectAgentPlatform,
+    });
   });
 
   afterEach(async () => {
@@ -510,7 +543,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const queuePath = `/managed/queue?${new URLSearchParams({ sessionId, agent: "antigravity" })}`;
     const queue = (operation: string, fields: Record<string, unknown> = {}) => {
       const request =
-        operation === "queue-update" && editor === "desktop" ? host.desktop : host.http;
+        editor === "desktop" && (operation === "queue-update" || operation === "queue-resume")
+          ? host.desktop
+          : host.http;
       return live().then(({ body }) =>
         request("/managed/action", {
           operation,
@@ -623,7 +658,16 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
     await host.tickClaudeQueue();
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
-    expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+    const workChanged = vi.spyOn(ClaudeHostScheduler.prototype, "sessionWorkChanged");
+    try {
+      expect(await queue("queue-resume")).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(workChanged).toHaveBeenCalledExactlyOnceWith(sessionId);
+    } finally {
+      workChanged.mockRestore();
+    }
     await host.tickClaudeQueue();
     if (editor === "phone") {
       expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
@@ -631,8 +675,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
       });
-      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({ status: 200 });
-      expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(await host.http(queuePath)).toMatchObject({
+        status: 200,
+        body: { paused: false, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+      });
       await host.tickClaudeQueue();
     }
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
@@ -803,10 +853,15 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
     const initial = (await request("live")) as SessionProviderResponse<"live">;
     expect(acp.frames).toEqual([]);
-    const caps = await Promise.all([request("capabilities"), request("capabilities")]);
+    const caps = (await Promise.all([
+      request("capabilities"),
+      request("capabilities"),
+    ])) as SessionProviderResponse<"capabilities">[];
     for (const result of caps) {
+      expect(result.result.provider).not.toHaveProperty("projectAgentPlatforms");
       expect(result).toMatchObject({
         result: {
+          provider: { projectAgent: { lead: true, worker: true } },
           features: {
             attachments: {
               available: true,

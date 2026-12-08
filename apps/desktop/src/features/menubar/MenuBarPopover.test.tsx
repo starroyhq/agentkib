@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -401,6 +403,8 @@ describe("menu bar sessions", () => {
     ).toBeTruthy();
     expect(allowButton).toHaveClass("bg-primary");
     expect(denyButton).not.toHaveClass("bg-primary");
+    expect(moreButton).toHaveClass("text-muted-foreground");
+    expect(moreButton).not.toHaveClass("text-primary-text");
 
     fireEvent.click(allowButton);
     await waitFor(() =>
@@ -655,9 +659,11 @@ describe("popover material hook", () => {
   afterEach(() => {
     cleanup();
     delete document.documentElement.dataset.popoverMaterial;
+    delete document.documentElement.dataset.popoverGlassWindow;
+    document.documentElement.style.removeProperty("--mb-glass-radius");
   });
 
-  it("syncs native material from Electron and forces solid when prefers-reduced-transparency matches", async () => {
+  it("syncs native material including macOS 26 glass, preserves glass corner radius on live solid switch, and forces solid on reduced transparency", async () => {
     let publish: ((next: PopoverMaterial) => void) | undefined;
     const unsubscribe = vi.fn();
     const mediaListeners = new Set<() => void>();
@@ -685,7 +691,7 @@ describe("popover material hook", () => {
     const prevDesktop = window.agentkibDesktop;
     Object.assign(window.agentkibDesktop as object, {
       platform: "darwin",
-      shell: { popoverMaterial: vi.fn(async () => "vibrancy" as const) },
+      shell: { popoverMaterial: vi.fn(async () => "glass" as const) },
       events: {
         ...(prevDesktop as { events?: Record<string, unknown> }).events,
         onPopoverMaterialChanged: (listener: (next: PopoverMaterial) => void) => {
@@ -696,12 +702,16 @@ describe("popover material hook", () => {
     });
     try {
       const { unmount } = render(<MaterialHarness />);
-      await waitFor(() => expect(screen.getByTestId("material")).toHaveTextContent("vibrancy"));
-      expect(document.documentElement.dataset.popoverMaterial).toBe("vibrancy");
+      await waitFor(() => expect(screen.getByTestId("material")).toHaveTextContent("glass"));
+      expect(document.documentElement.dataset.popoverMaterial).toBe("glass");
+      expect(document.documentElement.dataset.popoverGlassWindow).toBe("true");
+      expect(document.documentElement.style.getPropertyValue("--mb-glass-radius")).toBe("24px");
 
+      // Switching live to solid keeps popoverGlassWindow locked until window closes & rebuilds.
       act(() => publish?.("solid"));
       expect(screen.getByTestId("material")).toHaveTextContent("solid");
       expect(document.documentElement.dataset.popoverMaterial).toBe("solid");
+      expect(document.documentElement.dataset.popoverGlassWindow).toBe("true");
 
       act(() => publish?.("acrylic"));
       expect(screen.getByTestId("material")).toHaveTextContent("acrylic");
@@ -720,6 +730,64 @@ describe("popover material hook", () => {
         configurable: true,
         value: originalMatchMedia,
       });
+    }
+  });
+
+  it("uses 100% opaque hex status badge tokens in solid and accessibility media modes with zero backdrop-filter", () => {
+    const css = readFileSync(path.resolve(import.meta.dirname, "menubar-popover.css"), "utf8");
+    expect(css).not.toMatch(/backdrop-filter\s*:/);
+
+    const solidLight = css.match(
+      /\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const solidDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const mediaBlock = css.match(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[^{]*\{([\s\S]*?)\n\}/,
+    )?.[1];
+    const mediaLight = mediaBlock?.match(/\n\s*\.menubar-popover\s*\{([\s\S]*?)\}/)?.[1];
+    const mediaDark = mediaBlock?.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\s*\{([\s\S]*?)\}/,
+    )?.[1];
+
+    const opaqueStatusTokens = [
+      "--mb-waiting-bg",
+      "--mb-waiting-border",
+      "--mb-success-bg",
+      "--mb-danger-bg",
+      "--mb-danger-border",
+    ];
+    const solidBorderTokens = [
+      "--mb-shell-border",
+      "--mb-tile-border",
+      "--mb-pill-border",
+      "--mb-menu-border",
+    ];
+    for (const block of [solidLight, solidDark, mediaLight, mediaDark]) {
+      expect(block).toBeTruthy();
+      for (const token of opaqueStatusTokens) {
+        expect(block).toMatch(new RegExp(`${token}:\\s*#[0-9a-fA-F]{6};`));
+      }
+      for (const token of solidBorderTokens) {
+        expect(block).toMatch(new RegExp(`${token}:\\s*#64748b;`));
+      }
+    }
+
+    const contrastBlock = css.match(
+      /@media\s*\(prefers-contrast:\s*more\)\s*\{([\s\S]*?)\n\}/,
+    )?.[1];
+    const contrastLight = contrastBlock?.match(
+      /\.menubar-popover,\s*\n\s*\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const contrastDark = contrastBlock?.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover,\s*\n\s*:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(contrastLight).toBeTruthy();
+    expect(contrastDark).toBeTruthy();
+    for (const token of solidBorderTokens) {
+      expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
+      expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
   });
 });

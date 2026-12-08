@@ -1,9 +1,11 @@
 import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
 import type { Lead } from "../orchestration-registry";
 
-export type LeadReportWait = { count: number; since: number };
+export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
 
-export type ReportDeliveryTiming = LeadReportWait & { sourceLaneIds?: string[] };
+export type ReportDeliveryTiming = Pick<LeadReportWait, "count" | "since"> & {
+  sourceLaneIds?: string[];
+};
 export type QueuedReportTiming = (
   sessionId: string,
   pending: ReadonlySet<string>,
@@ -55,20 +57,27 @@ export function leadReportWait(
   const manualQuota = lead.reason === "usage-limit" && availability.manualQuota();
   if (lead.reason === "usage-limit" && !manualQuota) return;
   const { unavailableSince } = availability;
-  let count = 0;
-  let since = Infinity;
-  const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number) => {
+  const wait = { count: 0, since: Infinity };
+  const occupiedWait = { ...wait, openElsewhere: true } satisfies LeadReportWait;
+  const showOccupation = unavailableSince === undefined && !manualQuota;
+  const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number, bucket = wait) => {
     if (!timing || !visible(timing.sourceLaneIds)) return;
-    since = Math.min(since, Math.max(timing.since, blockedSince ?? -Infinity));
-    count += timing.count;
+    bucket.since = Math.min(bucket.since, Math.max(timing.since, blockedSince ?? -Infinity));
+    bucket.count += timing.count;
   };
   for (const report of reports) {
+    const occupied = report.failure?.code === "session-open-elsewhere";
     const blocked =
       manualQuota ||
+      occupied ||
       report.failure?.code === "session-unavailable" ||
       (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
     if (blocked || unavailableSince !== undefined)
-      add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince);
+      add(
+        reportDeliveryTiming(report),
+        blocked ? undefined : unavailableSince,
+        occupied && showOccupation ? occupiedWait : wait,
+      );
   }
   if (manualQuota)
     for (const parts of lead.pendingReportParts ?? [])
@@ -78,5 +87,6 @@ export function leadReportWait(
   if (unavailableSince !== undefined || manualQuota)
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);
-  return count ? { count, since } : undefined;
+  if (occupiedWait.count) return occupiedWait;
+  return wait.count ? wait : undefined;
 }

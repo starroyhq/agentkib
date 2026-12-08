@@ -1,0 +1,499 @@
+{
+  "legacyAccess": {
+    "status": "approved"
+  },
+  "capableAccess": {
+    "status": "approved",
+    "sessionHistoryOutline": true,
+    "sessionSummary": true
+  },
+  "features": {
+    "historyOutline": {
+      "available": true
+    },
+    "historyChanges": {
+      "available": true
+    },
+    "historySources": {
+      "available": true
+    }
+  },
+  "outline": {
+    "request": {
+      "sessionId": "parent-session"
+    },
+    "response": {
+      "historyVersion": "snapshot-0",
+      "complete": false,
+      "warnings": [],
+      "items": [
+        {
+          "eventId": "event-29728",
+          "turnId": "turn-17",
+          "timestamp": "2026-12-03T05:00:00Z",
+          "userPreview": "补回归测试",
+          "assistantPreview": "已加回归",
+          "pageCursor": "ho1-parent-page-evidence",
+          "kind": "user"
+        }
+      ],
+      "nextCursor": "projection-outline-page-2"
+    }
+  },
+  "outlineAfterAppend": {
+    "historyVersion": "snapshot-2",
+    "complete": true,
+    "warnings": [],
+    "items": [
+      {
+        "eventId": "event-29728",
+        "turnId": "turn-17",
+        "timestamp": "2026-12-03T05:00:00Z",
+        "userPreview": "补回归测试",
+        "assistantPreview": "已加回归",
+        "pageCursor": "ho1-parent-page-evidence",
+        "kind": "user"
+      },
+      {
+        "eventId": "event-32220",
+        "turnId": null,
+        "timestamp": null,
+        "userPreview": "记录验收结果",
+        "pageCursor": "ho1-parent-later-evidence",
+        "kind": "user"
+      },
+      {
+        "kind": "report",
+        "eventId": "event-report",
+        "turnId": "turn-report",
+        "timestamp": null,
+        "report": {
+          "workerName": "Worker C",
+          "kind": "waiting-question",
+          "requiresUser": true,
+          "count": 4
+        },
+        "pageCursor": "ho1-report-page-evidence"
+      },
+      {
+        "kind": "user",
+        "eventId": "event-image",
+        "turnId": "turn-image",
+        "timestamp": null,
+        "userPreview": "screenshot.png",
+        "pageCursor": "ho1-image-page-evidence"
+      }
+    ],
+    "nextCursor": null
+  },
+  "summary": {
+    "request": {
+      "sessionId": "parent-session"
+    },
+    "response": {
+      "historyVersion": "snapshot-1",
+      "complete": true,
+      "warnings": ["edit-result-unverified", "shell-edits-untracked"],
+      "changes": {
+        "available": true,
+        "total": 2,
+        "rows": [
+          {
+            "id": "repo-group-1",
+            "root": "example-worktree",
+            "branch": "main",
+            "files": 2,
+            "added": 7,
+            "removed": 2,
+            "fileRows": [
+              {
+                "path": "lib/example.dart",
+                "added": 5,
+                "removed": 2,
+                "sessions": [
+                  {
+                    "sessionId": "parent-session"
+                  },
+                  {
+                    "sessionId": "parent-session",
+                    "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  }
+                ],
+                "anchor": {
+                  "sessionId": "parent-session",
+                  "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "eventId": "event-child-1",
+                  "pageCursor": "ho1-child-page-evidence"
+                }
+              }
+            ]
+          }
+        ],
+        "nextCursor": "projection-changes-page-2"
+      },
+      "sources": {
+        "available": true,
+        "total": 3,
+        "rows": [
+          {
+            "kind": "image",
+            "title": "",
+            "imageIndex": 1,
+            "anchor": {
+              "sessionId": "parent-session",
+              "eventId": "event-image",
+              "pageCursor": "ho1-image-page-evidence"
+            }
+          },
+          {
+            "kind": "link",
+            "title": "验收",
+            "url": "https://example.test/check",
+            "anchor": {
+              "sessionId": "parent-session",
+              "eventId": "event-29728",
+              "pageCursor": "ho1-parent-page-evidence"
+            }
+          },
+          {
+            "kind": "search",
+            "title": "历史页回放"
+          }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  "changesNextPage": {
+    "request": {
+      "sessionId": "parent-session",
+      "section": "changes",
+      "cursor": "projection-changes-page-2"
+    },
+    "response": {
+      "historyVersion": "snapshot-1",
+      "complete": true,
+      "warnings": ["edit-result-unverified", "shell-edits-untracked"],
+      "changes": {
+        "available": true,
+        "total": 2,
+        "rows": [
+          {
+            "id": "repo-group-1",
+            "root": "example-worktree",
+            "branch": "main",
+            "files": 2,
+            "added": 7,
+            "removed": 2,
+            "fileRows": [
+              {
+                "path": "test/example_test.dart",
+                "added": 2,
+                "removed": 0,
+                "sessions": [
+                  {
+                    "sessionId": "parent-session"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  "parentJump": {
+    "path": "/events",
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-parent-page-evidence"
+    },
+    "response": {
+      "events": [
+        {
+          "id": "event-29728",
+          "kind": "user-message",
+          "turn_id": "turn-17",
+          "content": "补回归测试",
+          "attachment_count": 0,
+          "truncated": false
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "childJump": {
+    "path": "/subagent/events",
+    "query": {
+      "sessionId": "parent-session",
+      "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "cursor": "ho1-child-page-evidence"
+    },
+    "response": {
+      "version": 1,
+      "sessionId": "parent-session",
+      "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "epoch": "child-history-epoch",
+      "events": [
+        {
+          "id": "event-child-1",
+          "kind": "tool-summary",
+          "tool_name": "Edit",
+          "attachment_count": 0,
+          "truncated": false
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "partiallyAvailable": {
+    "historyVersion": "snapshot-3",
+    "complete": true,
+    "warnings": ["source-records-partial"],
+    "changes": {
+      "available": true,
+      "total": 0,
+      "rows": [],
+      "nextCursor": null
+    },
+    "sources": {
+      "available": false,
+      "reason": "history-projection-unavailable",
+      "total": 0,
+      "rows": [],
+      "nextCursor": null
+    }
+  },
+  "antigravityWithoutAcp": {
+    "features": {
+      "historyOutline": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      },
+      "historyChanges": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      },
+      "historySources": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      }
+    },
+    "status": 404,
+    "body": {
+      "error": "history-projection-unavailable"
+    }
+  },
+  "stalePage": {
+    "status": 409,
+    "body": {
+      "error": "history-source-stale"
+    }
+  },
+  "staleJumpAfterBranchSwitch": {
+    "status": 409,
+    "body": {
+      "error": "history-source-stale"
+    }
+  },
+  "imageJump": {
+    "path": "/events",
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-image-page-evidence"
+    },
+    "response": {
+      "events": [
+        {
+          "id": "event-image",
+          "kind": "user-message",
+          "turn_id": "turn-image",
+          "content": "",
+          "attachment_count": 2,
+          "truncated": false,
+          "images": [
+            {
+              "id": "session-image-v1-38a2f385-70ba-457f-aed7-ea5d47200179",
+              "name": "screenshot.png",
+              "mimeType": "image/png"
+            },
+            {
+              "id": "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+              "mimeType": "image/png"
+            }
+          ]
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "reportJump": {
+    "path": "/events",
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-report-page-evidence"
+    },
+    "response": {
+      "events": [
+        {
+          "id": "event-report",
+          "kind": "user-message",
+          "turn_id": "turn-report",
+          "content": "",
+          "attachment_count": 0,
+          "truncated": false,
+          "worker_reports": {
+            "reportId": "history-report",
+            "parts": [
+              {
+                "kind": "turn-ended",
+                "workerSessionId": "worker-session-A",
+                "workerName": "Worker A",
+                "agent": "devin",
+                "occurredAt": "2026-12-03T05:00:00Z",
+                "requiresUser": false,
+                "outcome": "completed"
+              },
+              {
+                "kind": "waiting-approval",
+                "workerSessionId": "worker-session-B",
+                "workerName": "Worker B",
+                "agent": "devin",
+                "occurredAt": "2026-12-03T05:04:00Z",
+                "requiresUser": true
+              },
+              {
+                "kind": "waiting-question",
+                "workerSessionId": "worker-session-C",
+                "workerName": "Worker C",
+                "agent": "devin",
+                "occurredAt": "2026-12-03T05:02:00Z",
+                "requiresUser": true
+              },
+              {
+                "kind": "waiting-approval",
+                "workerSessionId": "worker-session-D",
+                "workerName": "Worker D",
+                "agent": "devin",
+                "occurredAt": "2026-12-03T05:02:00Z",
+                "requiresUser": true
+              }
+            ]
+          }
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "unavailableImageReferences": [
+    {
+      "imageIndex": 2,
+      "images": [
+        {
+          "id": "session-image-v1-38a2f385-70ba-457f-aed7-ea5d47200179",
+          "name": "screenshot.png",
+          "mimeType": "image/png"
+        },
+        {
+          "id": "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+          "mimeType": "image/png"
+        }
+      ]
+    },
+    {
+      "imageIndex": 1,
+      "images": [
+        {
+          "id": "session-image-v1-38a2f385-70ba-457f-aed7-ea5d47200179",
+          "name": "screenshot.png",
+          "mimeType": "image/png"
+        },
+        {
+          "mimeType": "image/png"
+        }
+      ]
+    }
+  ],
+  "changesWithDeletedFiles": {
+    "historyVersion": "snapshot-with-deletions",
+    "complete": true,
+    "warnings": [],
+    "changes": {
+      "available": true,
+      "total": 2,
+      "rows": [
+        {
+          "id": "group-outside",
+          "root": "",
+          "branch": null,
+          "rootStatus": "outside-git",
+          "files": 1,
+          "added": 0,
+          "removed": 0,
+          "fileRows": [
+            {
+              "path": "notes.txt",
+              "added": 0,
+              "removed": 0,
+              "deleted": true,
+              "sessions": [
+                {
+                  "sessionId": "parent-session"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "group-missing",
+          "root": "retired-worktree",
+          "branch": "review/example",
+          "rootStatus": "missing",
+          "files": 1,
+          "added": 0,
+          "removed": 12,
+          "fileRows": [
+            {
+              "path": "test/retired.test.ts",
+              "added": 0,
+              "removed": 12,
+              "deleted": true,
+              "sessions": [
+                {
+                  "sessionId": "parent-session"
+                }
+              ],
+              "anchor": {
+                "sessionId": "parent-session",
+                "eventId": "event-delete",
+                "pageCursor": "ho1-deleted-file-page-evidence"
+              }
+            }
+          ]
+        }
+      ],
+      "nextCursor": null
+    }
+  },
+  "staleJumpAfterRestart": {
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-parent-page-evidence"
+    },
+    "status": 409,
+    "body": {
+      "error": "history-source-stale"
+    }
+  },
+  "invalidJumpFormat": {
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-"
+    },
+    "status": 400,
+    "body": {
+      "error": "invalid_cursor"
+    }
+  }
+}

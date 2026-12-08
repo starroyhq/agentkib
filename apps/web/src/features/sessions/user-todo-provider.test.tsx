@@ -131,7 +131,7 @@ it("retains a definitively refused choice and uses a new request id on the next 
   });
   render(host.view());
   await chooseFirst();
-  await screen.findByText("Not delivered");
+  await screen.findByText("Not sent");
   await waitFor(() => expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled());
   expect(screen.getByRole("button", { name: /Plan A/ })).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));

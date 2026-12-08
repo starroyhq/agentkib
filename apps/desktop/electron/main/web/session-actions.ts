@@ -41,7 +41,7 @@ import {
   type SessionActionSnapshot,
 } from "./session-control-reasons";
 import { requestProjectAgent } from "./project-agent-request";
-import { traceHostControlReceived } from "./request-trace";
+import { traceHostControlReceived, traceHostQueueAdmission } from "./request-trace";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
@@ -582,6 +582,7 @@ async function prepareSessionAction(
     snapshot,
     policy,
     capabilities.executionMode,
+    (check) => traceHostQueueAdmission(svc, requestId, check),
   );
   if (operation === "queue-add" && admission.legacyCodex && snapshot.status !== "running")
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
@@ -869,6 +870,12 @@ async function dispatchSessionAction(
         : invoke(),
     )
     .then((result) => {
+      if (
+        (operation === "settings" || operation === "queue-resume") &&
+        snapshotField(result, "accepted") === true &&
+        svc.bootId === body.bootId
+      )
+        svc.scheduler?.sessionWorkChanged(sessionId);
       if (!settingsControl) return result;
       settingsConfirmed =
         correlatedControlOutcome(result, requestId, sessionId, params.runtimeBootId) !== undefined;

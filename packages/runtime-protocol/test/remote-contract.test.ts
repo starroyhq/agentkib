@@ -31,6 +31,8 @@ import {
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
   REMOTE_SEND_QUEUE_CONTRACT,
+  REMOTE_SESSION_ACTIVITIES_CONTRACT,
+  REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
   REMOTE_VERSIONS,
@@ -53,6 +55,7 @@ import {
 } from "../src/generated/remote-contract.ts";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
 import type { ConversationQuestionnaire } from "../src/conversation-tools.ts";
+import type { SessionActivity } from "../src/session-providers.ts";
 import type {
   ProjectAgentAssignmentOptions,
   ProjectAgentAssignWorkersInput,
@@ -64,6 +67,7 @@ import type {
 } from "../../web-client/src/conversation-event.ts";
 import type {
   ControlReceipt,
+  Live,
   ProjectAgentState,
   SessionActionBody,
   SessionActionResult,
@@ -73,6 +77,102 @@ import type { ConversationTaskSummary } from "../../web-client/src/task-summary.
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("session activity samples separate host order and stable panel grouping", () => {
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/session-activities.json", import.meta.url), "utf8"),
+  ) as Record<
+    "legacy" | "legacyWithActivities" | "clear" | "claude-code" | "codex" | "deepseek-harness",
+    { live: Live }
+  > & {
+    "claude-code": { panelOrder: string[] };
+    statePatches: { type: "state"; payload: Partial<Live> }[];
+  };
+  const contract = REMOTE_SESSION_ACTIVITIES_CONTRACT;
+  const {
+    container,
+    field,
+    legacyField,
+    optional,
+    kinds,
+    activeStatuses,
+    finishedStatuses,
+    unprovenStatus,
+  } = contract;
+  const active = new Set<SessionActivity["status"]>(activeStatuses);
+  const statuses = new Set<SessionActivity["status"]>([
+    ...activeStatuses,
+    ...finishedStatuses,
+    unprovenStatus,
+  ]);
+  assert.equal(container, "live");
+  assert.equal(field, "activities");
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(samples.legacy[container], field), false);
+  assert.equal(samples.legacy.live[legacyField]?.sessionId, samples.legacy.live.sessionId);
+  assert.deepEqual(
+    samples.legacy.live[legacyField]?.agents.map(({ readable }) => readable),
+    [true, false],
+  );
+  assert.equal(samples.legacyWithActivities.live[field]?.[0]?.startedAt, null);
+  assert.ok(samples.legacyWithActivities.live[legacyField]?.agents.length);
+  assert.equal(Object.hasOwn(samples.statePatches[0]!.payload, field), false);
+  assert.deepEqual(samples.statePatches[1]!.payload[field], []);
+  assert.deepEqual(samples.clear[container][field], []);
+  assert.equal(samples.clear.live.sessionId, samples["claude-code"].live.sessionId);
+  assert.ok(samples.clear.live.revision > samples["claude-code"].live.revision);
+
+  for (const agent of ["claude-code", "codex", "deepseek-harness"] as const) {
+    const activities = samples[agent][container][field];
+    assert.ok(activities?.length, agent);
+    assert.equal(new Set(activities.map(({ id }) => id)).size, activities.length, agent);
+    let previous = { running: true, time: Infinity };
+    for (const { kind, id, title, status, startedAt, endedAt, childId } of activities) {
+      assert.ok(id && kinds.includes(kind), agent);
+      assert.equal(title.trim(), title, agent);
+      assert.ok(statuses.has(status), status);
+      if (childId !== undefined) assert.equal(kind, "subagent");
+      const running = active.has(status);
+      const time = Date.parse(endedAt ?? startedAt ?? "");
+      assert.ok(previous.running || !running, agent);
+      if (running === previous.running)
+        assert.ok((Number.isNaN(time) ? -Infinity : time) <= previous.time, agent);
+      previous = { running, time: Number.isNaN(time) ? -Infinity : time };
+    }
+  }
+
+  const claude = samples["claude-code"].live.activities!;
+  assert.deepEqual(
+    claude.map(({ kind, title, status }) => [kind, title, status]),
+    [
+      ["background-task", "pnpm test", "running"],
+      ["subagent", "Review test evidence", "running"],
+      ["subagent", "Explore", "failed"],
+      ["background-task", "Build index", "completed"],
+      ["subagent", "Compare the two plans", "completed"],
+      ["subagent", contract.unnamedTitle, unprovenStatus],
+    ],
+  );
+  const hostOrder = claude.map(({ id }) => id);
+  const { panelOrder } = samples["claude-code"];
+  assert.notDeepEqual(panelOrder, hostOrder);
+  assert.deepEqual(
+    panelOrder,
+    [
+      ...claude.filter(({ kind }) => kind === "subagent"),
+      ...claude.filter(({ kind }) => kind !== "subagent"),
+    ].map(({ id }) => id),
+  );
+  assert.equal(claude.at(-1)?.childId, undefined);
+  const [first, second] = samples.codex.live.activities!;
+  assert.ok(first && second);
+  assert.equal(first.title, second.title);
+  assert.notEqual(first.id, second.id);
+  const dsh = samples["deepseek-harness"].live.activities!;
+  assert.equal(dsh.at(-1)?.title, contract.unnamedTitle);
+  assert.equal(dsh.at(-1)?.status, unprovenStatus);
+  assert.equal(dsh[0]?.endedAt, undefined);
+});
 
 const teamFixture = JSON.parse(
   readFileSync(new URL("./fixtures/project-agent-team-template.json", import.meta.url), "utf8"),
@@ -112,6 +212,203 @@ test("peer history uses shared message, page and controller cache budgets", () =
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
   assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
   assert.equal(SESSION_HISTORY_LIMITS.cacheBytes, 32 * 1024 * 1024);
+});
+
+const historyProjection = JSON.parse(
+  readFileSync(new URL("./fixtures/history-projection.json", import.meta.url), "utf8"),
+);
+const historyProjectionContract = REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT;
+
+test("history projections use independent opt-in capabilities and reserve read-only routes", () => {
+  const { outline, summary } = historyProjectionContract;
+  for (const route of [outline, summary]) {
+    assert.equal(route.method, "GET");
+    assert.equal(route.lan, true);
+    assert.equal(REMOTE_CAPABILITIES.access[route.capability], route.capability);
+    assert.equal(historyProjection.legacyAccess[route.capability], undefined);
+    assert.equal(historyProjection.capableAccess[route.capability], true);
+    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.GET, route.path), false);
+    assert.equal(Reflect.has(REMOTE_ROUTE_SPECS.POST, route.path), false);
+  }
+  assert.deepEqual(Object.keys(historyProjection.features), [
+    outline.feature,
+    ...Object.values(summary.features),
+  ]);
+  assert.equal(outline.path, "/history/outline");
+  assert.equal(summary.path, "/history/summary");
+});
+
+test("history outline keeps an issued jump cursor valid across append and uses the existing history queries", () => {
+  const { outline, outlineAfterAppend, summary, parentJump, childJump } = historyProjection;
+  const row = outline.response.items[0];
+  const anchor = summary.response.changes.rows[0].fileRows[0].anchor;
+  assert.equal(outline.response.complete, false);
+  assert.equal(outlineAfterAppend.complete, true);
+  assert.notEqual(outline.response.historyVersion, outlineAfterAppend.historyVersion);
+  assert.deepEqual(outlineAfterAppend.items[0], row);
+  assert.notEqual(outline.response.nextCursor, row.pageCursor);
+  for (const { userPreview, assistantPreview, pageCursor } of outlineAfterAppend.items) {
+    for (const [preview, limit] of [
+      [userPreview, historyProjectionContract.outline.userPreview],
+      [assistantPreview, historyProjectionContract.outline.assistantPreview],
+    ] as const) {
+      if (preview === undefined) continue;
+      assert.ok([...preview].length <= limit.characters);
+      assert.ok(preview.split("\n").length <= limit.lines);
+    }
+    assert.ok(pageCursor.startsWith(historyProjectionContract.jumpCursorPrefix));
+    assert.ok(Buffer.byteLength(pageCursor) <= historyProjectionContract.cursorBytes);
+  }
+  assert.equal(parentJump.path, REMOTE_ROUTE.events);
+  assert.deepEqual(parentJump.query, {
+    sessionId: outline.request.sessionId,
+    cursor: row.pageCursor,
+  });
+  assert.ok(parentJump.response.events.some(({ id }) => id === row.eventId));
+  assert.equal(childJump.path, REMOTE_ROUTE.subagentEvents);
+  assert.deepEqual(childJump.query, {
+    sessionId: anchor.sessionId,
+    subagentId: anchor.subagentId,
+    cursor: anchor.pageCursor,
+  });
+  assert.ok(childJump.response.events.some(({ id }) => id === anchor.eventId));
+});
+
+test("history outline represents the same group of reports as its event page", () => {
+  const { outlineAfterAppend, reportJump } = historyProjection;
+  const report = outlineAfterAppend.items.find(({ kind }) => kind === "report");
+  assert.equal(reportJump.path, REMOTE_ROUTE.events);
+  assert.equal(reportJump.query.cursor, report.pageCursor);
+  const event = reportJump.response.events.find(({ id }) => id === report.eventId);
+  const parts = event.worker_reports.parts;
+  const { workerName, kind, requiresUser, outcome } = parts[2];
+  assert.equal(workerName, "Worker C");
+  assert.deepEqual(report.report, {
+    workerName,
+    kind,
+    requiresUser,
+    ...(outcome && { outcome }),
+    count: parts.length,
+  });
+  assert.equal(report.userPreview, undefined);
+});
+
+test("history sources resolve only the indexed image through their event page", () => {
+  const { outlineAfterAppend, summary, imageJump, unavailableImageReferences } = historyProjection;
+  const image = summary.response.sources.rows.find(({ kind }) => kind === "image");
+  const row = outlineAfterAppend.items.find(({ eventId }) => eventId === image.anchor.eventId);
+  assert.equal(row.userPreview, "screenshot.png");
+  assert.equal(image.title, "");
+  assert.equal(image.imageId, undefined);
+  assert.deepEqual(imageJump.query, { sessionId: image.anchor.sessionId, cursor: row.pageCursor });
+  const event = imageJump.response.events.find(({ id }) => id === image.anchor.eventId);
+  assert.equal(image.imageIndex, 1);
+  assert.equal(
+    event.images[image.imageIndex].id,
+    "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+  );
+  for (const { imageIndex, images } of unavailableImageReferences) {
+    assert.ok(images[0].id);
+    assert.equal(images[imageIndex]?.id, undefined);
+  }
+});
+
+test("history summary distinguishes groups outside Git and missing worktrees with deletion counts", () => {
+  const { summary, changesWithDeletedFiles } = historyProjection;
+  const { changes } = changesWithDeletedFiles;
+  const [outside, missing] = changes.rows;
+  assert.deepEqual(
+    changes.rows.map(({ rootStatus }) => rootStatus),
+    historyProjectionContract.summary.rootStatuses,
+  );
+  assert.equal(outside.root, "");
+  assert.equal(outside.branch, null);
+  assert.deepEqual([outside.files, outside.added, outside.removed], [1, 0, 0]);
+  assert.ok(missing.root && missing.branch);
+  assert.deepEqual([missing.files, missing.added, missing.removed], [1, 0, 12]);
+  assert.ok(
+    missing.fileRows[0].anchor.pageCursor.startsWith(historyProjectionContract.jumpCursorPrefix),
+  );
+  for (const group of changes.rows) {
+    assert.equal(group.files, group.fileRows.length);
+    assert.deepEqual(
+      group.fileRows.map(({ deleted, added, removed }) => [deleted, added, removed]),
+      [[true, group.added, group.removed]],
+    );
+  }
+  assert.equal(changes.total, 2);
+  assert.equal(summary.response.changes.rows[0].rootStatus, undefined);
+  assert.equal(summary.response.changes.rows[0].fileRows[0].deleted, undefined);
+});
+
+test("history summary pages keep group totals and distinguish coverage warnings from route errors", () => {
+  const { summary, changesNextPage, partiallyAvailable, antigravityWithoutAcp } = historyProjection;
+  const first = summary.response;
+  const next = changesNextPage.response;
+  assert.equal(changesNextPage.request.section, "changes");
+  assert.equal(changesNextPage.request.cursor, first.changes.nextCursor);
+  assert.equal(first.historyVersion, next.historyVersion);
+  assert.equal(next.sources, undefined);
+  assert.equal(next.changes.nextCursor, null);
+  const [{ fileRows, ...group }] = first.changes.rows;
+  const [{ fileRows: moreFiles, ...nextGroup }] = next.changes.rows;
+  assert.deepEqual(group, nextGroup);
+  const files = [...fileRows, ...moreFiles];
+  assert.equal(fileRows[0].sessions.length, 2);
+  assert.equal(new Set(files.map(({ path }) => path)).size, first.changes.total);
+  assert.equal(
+    files.reduce((sum, file) => sum + file.added, 0),
+    group.added,
+  );
+  assert.equal(
+    files.reduce((sum, file) => sum + file.removed, 0),
+    group.removed,
+  );
+  assert.deepEqual(
+    first.sources.rows.map(({ kind }) => kind),
+    historyProjectionContract.summary.sourceKinds,
+  );
+  for (const page of [first, next, partiallyAvailable]) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= SESSION_HISTORY_LIMITS.pageBytes);
+    assert.ok(
+      page.warnings.every((warning: string) =>
+        historyProjectionContract.warnings.some((registered) => registered === warning),
+      ),
+    );
+  }
+  assert.deepEqual(partiallyAvailable.sources, {
+    available: false,
+    reason: REMOTE_ERROR_CODES.historyProjectionUnavailable,
+    total: 0,
+    rows: [],
+    nextCursor: null,
+  });
+  assert.equal(
+    historyProjectionContract.unavailableError,
+    REMOTE_ERROR_CODES.historyProjectionUnavailable,
+  );
+  assert.equal(
+    antigravityWithoutAcp.status,
+    REMOTE_ERROR_CONTRACT.historyProjectionUnavailable.http.status,
+  );
+  assert.equal(antigravityWithoutAcp.body.error, historyProjectionContract.unavailableError);
+  assert.equal(historyProjectionContract.staleError, REMOTE_ERROR_CODES.historySourceStale);
+  for (const result of [
+    historyProjection.stalePage,
+    historyProjection.staleJumpAfterBranchSwitch,
+    historyProjection.staleJumpAfterRestart,
+  ]) {
+    assert.equal(result.status, REMOTE_ERROR_CONTRACT.historySourceStale.http.status);
+    assert.equal(result.body.error, historyProjectionContract.staleError);
+  }
+});
+
+test("history jump examples distinguish a stale signed cursor from malformed input", () => {
+  const { parentJump, staleJumpAfterRestart, invalidJumpFormat } = historyProjection;
+  assert.deepEqual(staleJumpAfterRestart.query, parentJump.query);
+  assert.ok(invalidJumpFormat.query.cursor.startsWith(historyProjectionContract.jumpCursorPrefix));
+  assert.equal(invalidJumpFormat.status, REMOTE_ERROR_CONTRACT.invalidCursor.http.status);
+  assert.equal(invalidJumpFormat.body.error, REMOTE_ERROR_CODES.invalidCursor);
 });
 
 type SessionStateSample = {
@@ -712,16 +1009,28 @@ test("paired Worker assignment is an additive versioned operation on the existin
 
   const { optionsOperation, assignOperation, assignSuccessOutcome } =
     REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT;
-  const { optionsQuery, options, assignQuery, assign, assigned, refused, unconfirmed } =
-    fixture.projectAgentAssignment as {
-      optionsQuery: { operation: string; sessionId: string };
-      options: ProjectAgentAssignmentOptions;
-      assignQuery: { operation: string };
-      assign: ProjectAgentAssignWorkersInput;
-      assigned: { controlOutcome: string; lead: { workers: { sessionId: string }[] } };
-      refused: { error: string; controlOutcome: string };
-      unconfirmed: { error: string; controlOutcome: string };
+  const {
+    optionsQuery,
+    options,
+    optionsWithBatchRoom,
+    assignQuery,
+    assign,
+    assigned,
+    refused,
+    unconfirmed,
+  } = fixture.projectAgentAssignment as {
+    optionsQuery: { operation: string; sessionId: string };
+    options: ProjectAgentAssignmentOptions;
+    optionsWithBatchRoom: ProjectAgentAssignmentOptions;
+    assignQuery: { operation: string };
+    assign: ProjectAgentAssignWorkersInput;
+    assigned: {
+      controlOutcome: string;
+      lead: { workers: { sessionId: string }[]; scope: { maxLanes: number } };
     };
+    refused: { error: string; controlOutcome: string };
+    unconfirmed: { error: string; controlOutcome: string };
+  };
   assert.equal(REMOTE_ROUTE.managedProjectAgent, "/managed/project-agent");
   for (const method of ["GET", "POST"] as const)
     assert.deepEqual(REMOTE_ROUTE_SPECS[method][REMOTE_ROUTE.managedProjectAgent], {});
@@ -729,6 +1038,7 @@ test("paired Worker assignment is an additive versioned operation on the existin
   assert.deepEqual(assignQuery, { operation: assignOperation });
   assert.equal(assign.operation, assignOperation);
   assert.equal(assigned.controlOutcome, assignSuccessOutcome);
+  assert.equal(assigned.lead.scope.maxLanes, 32);
   assert.deepEqual(
     assigned.lead.workers.map(({ sessionId }) => sessionId),
     assign.workers,
@@ -743,6 +1053,7 @@ test("paired Worker assignment is an additive versioned operation on the existin
   });
   assert.equal(options.capable, options.eligibility.availability.available);
   assert.ok(Number.isSafeInteger(options.remaining) && options.remaining >= assign.workers.length);
+  assert.equal(optionsWithBatchRoom.remaining, 10);
   const available = options.candidates.find((candidate) => candidate.reason === null);
   const disconnected = options.candidates.find(
     (candidate) => candidate.reason === REMOTE_ERROR_CODES.workerTerminalDisconnected,
@@ -1011,6 +1322,64 @@ test("every error has a shared response example for its HTTP and IPC representat
       }
     }
   }
+});
+
+const { scenarios: interactionRefusals } = JSON.parse(
+  readFileSync(new URL("./fixtures/interaction-refusals.json", import.meta.url), "utf8"),
+) as {
+  scenarios: {
+    id: string;
+    response: { httpStatus: number; error: string; reason: string | null };
+    expected: { automaticRetries: number };
+  }[];
+};
+
+test("shared interaction refusals use registered HTTP error and reason pairs", () => {
+  const errors = Object.values(REMOTE_ERROR_CONTRACT);
+  for (const { id, response, expected } of interactionRefusals) {
+    const { httpStatus, error, reason } = response;
+    assert.ok(
+      errors.some(({ code }) => code === error),
+      `${id}: ${error}`,
+    );
+    const registered = errors.find(({ code }) => code === (reason ?? error));
+    assert.ok(registered && "http" in registered, `${id}: ${reason ?? error}`);
+    const { http } = registered;
+    const statusOverrides = "overrides" in http ? Object.values(http.overrides) : [];
+    const primary = "reasonFor" in http ? http.reasonFor : null;
+    const additional = "additional" in http ? Object.values(http.additional) : [];
+    assert.ok(
+      (primary === (reason === null ? null : error) &&
+        [http.status, ...statusOverrides].includes(httpStatus)) ||
+        (reason !== null &&
+          additional.some((shape) => shape.reasonFor === error && shape.status === httpStatus)),
+      `${id}: HTTP ${httpStatus} ${error}${reason ? ` / ${reason}` : ""}`,
+    );
+    assert.equal(expected.automaticRetries, 0, id);
+  }
+});
+
+test("an interaction known to be handled elsewhere stays an expired, unreplayed write", () => {
+  assert.deepEqual(REMOTE_ERROR_CONTRACT.interactionHandledElsewhere, {
+    code: "interaction-handled-elsewhere",
+    retry: "after-refresh",
+    http: { status: 409, reasonFor: "interaction_expired" },
+    ipc: { kind: "none" },
+  });
+
+  const handledElsewhere = interactionRefusals.find(({ id }) => id === "expired-handled-elsewhere");
+  assert.deepEqual(handledElsewhere?.response, {
+    httpStatus: REMOTE_ERROR_CONTRACT.interactionHandledElsewhere.http.status,
+    error: REMOTE_ERROR_CODES.interactionExpired,
+    reason: REMOTE_ERROR_CODES.interactionHandledElsewhere,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+  });
+  assert.deepEqual(handledElsewhere?.expected, {
+    cardState: "handled-elsewhere",
+    automaticRetries: 0,
+    retryable: false,
+    reconcileOnly: false,
+  });
 });
 
 test("shared retry examples exercise every policy without changing response bodies", () => {

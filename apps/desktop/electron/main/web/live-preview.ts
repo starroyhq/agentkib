@@ -78,6 +78,10 @@ const BAD_PORTS = new Set([
   995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
   6669, 6679, 6697, 10080,
 ]);
+
+export function isBlockedPreviewPort(port: number): boolean {
+  return port < 1 || BAD_PORTS.has(port);
+}
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -528,7 +532,7 @@ export class LivePreviewService {
       reject(400, "invalid_input");
     const path = previewPath(input.path);
     if (this.options.reservedPorts().includes(port)) reject(403, "live_preview_port_reserved");
-    if (BAD_PORTS.has(port)) reject(403, "live_preview_port_blocked");
+    if (isBlockedPreviewPort(port)) reject(403, "live_preview_port_blocked");
     const { preview } = this.options.origins();
     if (!preview) reject(503, "preview_unavailable");
     if (!(await this.reachable(port))) reject(409, "live_preview_unreachable");

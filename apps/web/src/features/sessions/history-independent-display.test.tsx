@@ -466,6 +466,85 @@ describe("independent history display", () => {
     expect(host.result.current.canSend).toBe(true);
   });
 
+  it("keeps a tool seen only in the live stream before the next turn during a latest-page refresh", async () => {
+    const host = await fixture();
+    const fields = { attachment_count: 0, truncated: false };
+    const previousInput = {
+      ...fields,
+      id: "turn-b",
+      kind: "user-message" as const,
+      turn_id: "turn-b",
+    };
+    const nativeTool = {
+      ...fields,
+      id: "main-tool",
+      kind: "tool-summary" as const,
+      turn_id: "turn-b",
+      tool_name: "Read",
+      tool_status: "running",
+    };
+    const previousReply = {
+      ...fields,
+      id: "reply-b",
+      kind: "agent-message" as const,
+      turn_id: "turn-b",
+      content: "Old reply",
+    };
+    const backgroundTool = { ...nativeTool, id: "background-tool", tool_name: "Bash" };
+    const newInput = { ...previousInput, id: "turn-c", turn_id: "turn-c" };
+    const preview = {
+      ...previousReply,
+      id: "preview-c",
+      turn_id: "turn-c",
+      content: "Reply in progress",
+      ephemeral: true,
+    };
+    const history = { events: [previousInput, nativeTool, previousReply], warnings: [] };
+    const events = vi.spyOn(host.client, "events").mockResolvedValueOnce(history);
+    const ids = () => host.result.current.page?.events.map(({ id }) => id);
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", {
+      live: live(),
+      items: [...history.events, backgroundTool],
+      preserveItemsOutsideCoverage: true,
+    });
+    host.emit(1, "snapshot", {
+      live: live(),
+      items: history.events,
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    });
+    expect(ids()).toEqual(["turn-b", "main-tool", "reply-b", "background-tool"]);
+
+    const started = deferred<void>();
+    const pending = deferred<ConversationEventPage>();
+    events.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    let refreshing!: Promise<void>;
+    act(() => {
+      refreshing = host.result.current.refresh();
+    });
+    await act(async () => started.promise);
+    host.emit(2, "item-upsert", { ...nativeTool, tool_status: "completed" });
+    host.emit(3, "item-upsert", preview);
+    await act(async () => {
+      pending.resolve({ ...history, events: [...history.events, newInput] });
+      await refreshing;
+    });
+
+    expect(ids()).toEqual([
+      "turn-b",
+      "main-tool",
+      "reply-b",
+      "background-tool",
+      "turn-c",
+      "preview-c",
+    ]);
+    expect(host.result.current.page?.events[1]).toMatchObject({ tool_status: "completed" });
+  });
+
   it("does not replace the new session with a late history response", async () => {
     const host = await fixture();
     const pending = deferred<ConversationEventPage>();

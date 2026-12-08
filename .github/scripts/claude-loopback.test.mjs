@@ -340,6 +340,20 @@ test("only runs inside a canonical temporary sandbox", async (t) => {
 });
 
 test(
+  "accepts a sandbox under /private/tmp on macOS",
+  { skip: process.platform !== "darwin" && "Only macOS sandboxes use /private/tmp" },
+  async (t) => {
+    const root = mkdtempSync("/private/tmp/agentkib-loopback-test-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    assert.equal(assertSandboxRoot(root), root);
+    const server = await startClaudeLoopback({ root });
+    t.after(() => server.close());
+    const response = await request(server, "hello", { stream: false });
+    assert.equal(response.status, 200);
+  },
+);
+
+test(
   "never writes or reads through a file link in the sandbox",
   { skip: process.platform === "win32" && "File links need extra rights on Windows" },
   async (t) => {
@@ -351,12 +365,21 @@ test(
       symlinkSync(target, path.join(root, name));
       await assert.rejects(startClaudeLoopback({ root }), /must not be links/, name);
     }
-    // A link made after start is still refused, by the read and by the log append.
+    // A link made after start is still refused, by the read and by the log append. The append
+    // runs after the reply, so its refusal may close the socket before the reply arrives.
     const { root, server } = await loopback(t);
     symlinkSync(target, path.join(root, "loopback.json"));
     const response = await request(server, "hello", { stream: false });
     assert.equal(response.status, 500);
     assert.doesNotMatch(await response.text(), /FROM-OUTSIDE/);
+    assert.equal(readFileSync(target, "utf8"), JSON.stringify({ reply: "FROM-OUTSIDE" }));
+    rmSync(path.join(root, "loopback.json"));
+    const log = path.join(root, "loopback-requests.jsonl");
+    rmSync(log, { force: true });
+    symlinkSync(target, log);
+    await request(server, "hello", { stream: false })
+      .then((reply) => reply.text())
+      .catch(() => undefined);
     assert.equal(readFileSync(target, "utf8"), JSON.stringify({ reply: "FROM-OUTSIDE" }));
     assert.deepEqual(readdirSync(outside), ["target"]);
   },

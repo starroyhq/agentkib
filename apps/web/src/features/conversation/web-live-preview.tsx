@@ -1,32 +1,91 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { ArrowLeft, Check, Copy, ExternalLink } from "lucide-react";
 import {
   ApiError,
   localPreviewLabel,
+  parseLocalPreviewTarget,
   type LivePreviewTicket,
   type LocalPreviewTarget,
 } from "@agentkib/web-client";
 import { Button, buttonVariants } from "@agentkib/ui/button";
+import { Input } from "@agentkib/ui/input";
 import {
   LivePreviewFrame,
   LivePreviewPicker,
   LoadingSkeleton,
+  isTranscriptLoopback,
+  transcriptWebUrl,
   livePreviewCopy,
   type LivePreviewProps,
 } from "@agentkib/session-ui";
 
 const ICON_BUTTON = "size-8 shrink-0 rounded-md text-muted-foreground";
 
+function transcriptTarget(address: string): LocalPreviewTarget | null {
+  const url = transcriptWebUrl(address);
+  if (!url || !isTranscriptLoopback(url)) return null;
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return parseLocalPreviewTarget(
+    `${url.protocol}//localhost:${port}${url.pathname}${url.search}${url.hash}`,
+  );
+}
+
+function RefusedAddress({ url, copy }: { url: string; copy: ReturnType<typeof livePreviewCopy> }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [copied, setCopied] = useState(false);
+  const label = copied ? copy.addressCopied : copy.copyAddress;
+  async function copyAddress() {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+      input.current?.focus();
+    }
+  }
+  return (
+    <>
+      <Input
+        ref={input}
+        surface="web"
+        type="text"
+        readOnly
+        value={url}
+        aria-label={copy.address}
+        className="h-8 min-w-0 flex-1 font-mono text-xs"
+        onFocus={(event) => event.currentTarget.select()}
+      />
+      {typeof navigator.clipboard?.writeText === "function" && (
+        <Button
+          surface="web"
+          variant="ghost"
+          size="icon"
+          className={ICON_BUTTON}
+          aria-label={label}
+          title={label}
+          onClick={() => void copyAddress()}
+        >
+          {copied ? (
+            <Check className="size-4" aria-hidden="true" />
+          ) : (
+            <Copy className="size-4" aria-hidden="true" />
+          )}
+        </Button>
+      )}
+    </>
+  );
+}
+
 /**
  * Pages served on the computer running AgentKib. Each opened page gets a ticket from the host,
  * which shows it through the isolated preview origin; reloading asks for a new one.
  */
-export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
+export function LivePreview({ client, page, live, locale, linkRequest }: LivePreviewProps) {
   const copy = livePreviewCopy(locale, "web");
-  const [target, setTarget] = useState<LocalPreviewTarget>();
+  const [selected, setSelected] = useState<{ target: LocalPreviewTarget; sourceUrl?: string }>();
   const [ticket, setTicket] = useState<LivePreviewTicket>();
   const [opening, setOpening] = useState(false);
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<{ text: string; retryable: boolean }>();
   const [address, setAddress] = useState("");
   const [invalid, setInvalid] = useState(false);
   const pending = useRef<AbortController | undefined>(undefined);
@@ -40,13 +99,13 @@ export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
     if (error instanceof ApiError && error.status === 403) return copy.denied;
     return copy.failed;
   }
-  async function open(next: LocalPreviewTarget) {
+  async function open(next: LocalPreviewTarget, sourceUrl?: string) {
     pending.current?.abort();
     const abort = new AbortController();
     pending.current = abort;
-    setTarget(next);
+    setSelected({ target: next, sourceUrl });
     setTicket(undefined);
-    setFailure("");
+    setFailure(undefined);
     setOpening(true);
     try {
       const issued = await client.request<LivePreviewTicket>(
@@ -56,19 +115,44 @@ export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
       );
       if (!abort.signal.aborted) setTicket(issued);
     } catch (error) {
-      if (!abort.signal.aborted) setFailure(reason(error, next.port));
+      if (!abort.signal.aborted) {
+        setFailure({
+          text: reason(error, next.port),
+          retryable: !sourceUrl || !(error instanceof ApiError && error.status === 403),
+        });
+      }
     } finally {
       if (!abort.signal.aborted) setOpening(false);
     }
   }
+  const linkUrl = linkRequest?.url;
+  const linkSequence = linkRequest?.sequence;
+  const openRequestedLink = useEffectEvent((target: LocalPreviewTarget, url: string) => {
+    void open(target, url);
+  });
+  useEffect(() => {
+    if (!linkUrl) return;
+    const target = transcriptTarget(linkUrl);
+    if (!target) return;
+    pending.current?.abort();
+    // Do not ask for a ticket during StrictMode's discarded effect setup.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) openRequestedLink(target, linkUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [linkUrl, linkSequence]);
   function back() {
     pending.current?.abort();
-    setTarget(undefined);
+    setSelected(undefined);
     setTicket(undefined);
-    setFailure("");
+    setFailure(undefined);
     setOpening(false);
   }
-  if (target)
+  if (selected) {
+    const { target, sourceUrl } = selected;
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex shrink-0 items-center gap-1 border-b border-border/60 px-2 py-1">
@@ -82,12 +166,16 @@ export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
           >
             <ArrowLeft className="size-4" aria-hidden="true" />
           </Button>
-          <span
-            className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
-            title={target.url}
-          >
-            {localPreviewLabel(target)}
-          </span>
+          {sourceUrl && failure ? (
+            <RefusedAddress url={sourceUrl} copy={copy} />
+          ) : (
+            <span
+              className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+              title={target.url}
+            >
+              {localPreviewLabel(target)}
+            </span>
+          )}
           {ticket && (
             <a
               href={ticket.url}
@@ -114,7 +202,7 @@ export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
             openingLabel={copy.opening}
             timeoutHint={copy.blank}
             retryLabel={copy.reload}
-            onRetry={() => void open(target)}
+            onRetry={() => void open(target, sourceUrl)}
           />
         ) : (
           <div className="min-h-0 flex-1 p-4">
@@ -122,17 +210,20 @@ export function LivePreview({ client, page, live, locale }: LivePreviewProps) {
             {failure && (
               <div className="flex flex-wrap items-center gap-2">
                 <p role="alert" className="break-words text-sm text-destructive-text">
-                  {failure}
+                  {failure.text}
                 </p>
-                <Button variant="outline" size="sm" onClick={() => void open(target)}>
-                  {copy.reload}
-                </Button>
+                {failure.retryable && (
+                  <Button variant="outline" size="sm" onClick={() => void open(target, sourceUrl)}>
+                    {copy.reload}
+                  </Button>
+                )}
               </div>
             )}
           </div>
         )}
       </div>
     );
+  }
   return (
     <LivePreviewPicker
       locale={locale}

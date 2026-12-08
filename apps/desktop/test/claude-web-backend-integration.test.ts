@@ -27,6 +27,7 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_PROTOCOL,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  PROJECT_AGENT_MAX_WORKERS,
   PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -1204,6 +1205,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(opaque).toMatch(/^[a-f0-9]{64}$/);
       expect(JSON.stringify(listing.body)).not.toContain(childDirectory);
       expect(JSON.stringify(listing.body)).not.toContain(childId);
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      try {
+        const snapshot = subscription.events.find(
+          ({ type }: { type: string }) => type === "snapshot",
+        );
+        expect(snapshot?.payload.live.activities).toMatchObject([
+          {
+            kind: "subagent",
+            title: "Offline child review",
+            status: "completed",
+            childId: opaque,
+            startedAt: stamp,
+            endedAt: stamp,
+          },
+        ]);
+        expect(JSON.stringify(snapshot?.payload.live.activities)).not.toContain(childId);
+      } finally {
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
       const history = await http(`/subagent/events?sessionId=${sessionId}&subagentId=${opaque}`);
       expect(history.status, JSON.stringify(history.body)).toBe(200);
       expect(history.body).toMatchObject({
@@ -2934,7 +2954,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             scope,
           })
         ).lead;
-      expect(await update({ maxLanes: 2 })).toMatchObject({ scope: { maxLanes: 10 } });
+      expect(await update({ maxLanes: 2 })).toMatchObject({
+        scope: { maxLanes: PROJECT_AGENT_MAX_WORKERS },
+      });
       expect((await send(sessionId)).status).toBe(200);
       await idle(sessionId);
       expect(launches()).toHaveLength(1);
@@ -4283,9 +4305,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["approve", "answer", "settings"])(
-      "keeps %s not dispatched when its native state changes inside the write queue",
-      async (operation) => {
+    it.each([
+      ["approve", "native"],
+      ["answer", "native"],
+      ["settings", "native"],
+      ["approve", "delegation"],
+      ["answer", "delegation"],
+    ] as const)(
+      "keeps %s not dispatched when its %s state changes inside the write queue",
+      async (operation, changed) => {
         const status =
           operation === "settings"
             ? "idle"
@@ -4331,7 +4359,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         try {
           expect((await send(sessionId)).status).toBe(200);
           await waiting.promise;
+          const routedRead = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
           const state = await live(sessionId);
+          const provider = routedRead.mock.contexts.at(-1) as ClaudeSessionProvider;
           const initialFrames = frames();
           const worker = child!;
           const ready = worker.ready;
@@ -4357,7 +4387,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           } else gateWrite();
           const requestId = randomUUID();
           const requestDevice = "desktop-local";
-          const pending = rpc("claude.managed", {
+          let occupied = false;
+          const beforeDecisionDispatch = vi.fn(() => {
+            if (occupied) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+          });
+          const fields = {
             sessionId,
             requestId,
             operation,
@@ -4376,7 +4410,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                         answers: { "Choose fixture?": ["A"] },
                       }),
                 }),
-          });
+          };
+          const pending =
+            changed === "delegation"
+              ? provider.native(fields, beforeDecisionDispatch)
+              : rpc("claude.managed", fields);
           try {
             await Promise.race([
               entered.promise,
@@ -4384,7 +4422,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 throw new Error("Control completed before the write barrier");
               }),
             ]);
-            runner!.state.revision++;
+            if (changed === "delegation") occupied = true;
+            else runner!.state.revision++;
           } finally {
             Object.defineProperty(worker, "ready", {
               configurable: true,
@@ -4393,11 +4432,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             });
             release.resolve();
           }
-          expect(await pending).toMatchObject({
+          const result = await pending;
+          expect(result).toMatchObject({
             accepted: false,
             requestId,
             controlOutcome: "not-dispatched",
+            ...(changed === "delegation" ? { error: REMOTE_ERROR_CODES.delegationPaused } : {}),
           });
+          if (changed === "delegation") {
+            expect(await provider.native(fields)).toEqual(result);
+            expect(beforeDecisionDispatch).toHaveBeenCalledOnce();
+          }
           expect(
             await rpc("control.receipt", { requestId, deviceId: requestDevice }),
           ).toMatchObject({
@@ -4490,6 +4535,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(frames().filter((row) => row.type === "user")).toHaveLength(0);
       const state = await rpc("claude.managed", { operation: "schedule-list", sessionId });
       expect(state.sessions[0].paused).toBe(true);
+    });
+
+    it("keeps a revoked pairing's late queue entry undispatched after resume and re-pairing", async () => {
+      const sessionId = await create();
+      const initial = await live(sessionId);
+      const previousDeviceId = deviceId;
+      const requestId = randomUUID();
+      const enteredRuntime = Promise.withResolvers<void>();
+      const continueRequest = Promise.withResolvers<void>();
+      const runtimeRequest = service.options.runtimeRequest!;
+      vi.spyOn(service.options, "runtimeRequest").mockImplementation(async (value) => {
+        const request = value as { operation: string; requestId?: string };
+        if (request.operation === "queue-add" && request.requestId === requestId) {
+          enteredRuntime.resolve();
+          await continueRequest.promise;
+        }
+        return runtimeRequest(value);
+      });
+      const pending = action(sessionId, "queue-add", { requestId, text: "revoked input" });
+      try {
+        await Promise.race([
+          enteredRuntime.promise,
+          pending.then((result) => {
+            throw new Error(`Queue request did not reach the runtime gate: ${result.status}`);
+          }),
+        ]);
+        await service.request({ operation: "revoke", id: previousDeviceId });
+      } finally {
+        continueRequest.resolve();
+        await pending;
+      }
+
+      const store = new ClaudeHostStateStore(data, initial.runtimeBootId);
+      const scheduler = shared.claudeScheduler!;
+      const scheduling = vi.spyOn(service.options, "claudeManagedRequest");
+      const pauseCount = () =>
+        scheduling.mock.calls.filter(([value]) => {
+          const entry = value as { operation: string; sessionId?: string };
+          return entry.operation === "schedule-pause" && entry.sessionId === sessionId;
+        }).length;
+      const expectPaused = () => {
+        expect(store.peek(sessionId)).toMatchObject({
+          paused: true,
+          reason: "authorization-revoked",
+          work: [
+            { originRequestId: requestId, originDeviceId: previousDeviceId, status: "pending" },
+          ],
+        });
+        expect(nativeUserInputs()).toEqual([]);
+      };
+      const resume = async () => {
+        const previousPauses = pauseCount();
+        const current = await rpc("claude.managed", { operation: "live", sessionId });
+        expect(
+          await service.localRequest("/managed/action", {
+            operation: "queue-resume",
+            agent: "claude-code",
+            sessionId,
+            bootId,
+            expectedRevision: current.revision,
+            requestId: randomUUID(),
+          }),
+        ).toMatchObject({ status: 200, body: { accepted: true } });
+        await scheduler.tick();
+        expect(pauseCount()).toBe(previousPauses + 1);
+        expectPaused();
+      };
+
+      await scheduler.tick();
+      expectPaused();
+      await resume();
+
+      const access = await http("/access", undefined, "");
+      cookie = access.cookies![0]!.split(";")[0]!;
+      csrf = access.body.csrfToken;
+      const code = (await service.request({ operation: "generate-code", access: "full" })).code!
+        .value;
+      const paired = await http("/pair", { code, name: "Offline phone" });
+      expect(paired.status).toBe(200);
+      expect(paired.body.device.id).not.toBe(previousDeviceId);
+      await resume();
     });
 
     it.each([

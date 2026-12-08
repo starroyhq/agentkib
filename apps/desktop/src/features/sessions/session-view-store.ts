@@ -160,6 +160,7 @@ export const useSessionViewStore = create<{
   collections: boolean;
   collapsed: Record<string, boolean>;
   collapsedLeads: Record<string, boolean>;
+  expandedProjects: Record<string, boolean>;
   workspaceOrder: string[];
   sessionOrder: Record<string, string[]>;
   scrollTop: number;
@@ -189,6 +190,7 @@ export const useSessionViewStore = create<{
   setCollections: (collections: boolean) => void;
   toggleWorkspace: (id: string) => void;
   toggleLead: (id: string) => void;
+  toggleProjectSessions: (id: string) => void;
   /** A session the directory still has to reveal; its group may be its repository's. */
   revealedSessionId?: string;
   expandRevealed: (groupId: string) => void;
@@ -205,6 +207,7 @@ export const useSessionViewStore = create<{
   collections: false,
   collapsed: {},
   collapsedLeads: initialLeadCollapse,
+  expandedProjects: {},
   ...initialDirectoryOrder,
   scrollTop: 0,
   creatingConversation: false,
@@ -261,6 +264,10 @@ export const useSessionViewStore = create<{
   setCollections: (collections) => set({ collections }),
   toggleWorkspace: (id) =>
     set((state) => ({ collapsed: { ...state.collapsed, [id]: !state.collapsed[id] } })),
+  toggleProjectSessions: (id) =>
+    set((state) => ({
+      expandedProjects: { ...state.expandedProjects, [id]: !state.expandedProjects[id] },
+    })),
   toggleLead: (id) =>
     set((state) => {
       const collapsedLeads = { ...state.collapsedLeads, [id]: !state.collapsedLeads[id] };

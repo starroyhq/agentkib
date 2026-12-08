@@ -34,7 +34,12 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
   >()),
   localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_MAX_WORKERS,
+  REMOTE_ERROR_CODES as codes,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  sessionProjectAgentPlatformSupported,
+} from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import {
   ClaudeBridgeReportStore,
@@ -50,6 +55,8 @@ import {
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { reportSessionLockEvidence } from "../../../packages/backend/src/session-lock-evidence";
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import {
@@ -61,9 +68,15 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import {
+  assignedWorkersInput,
+  authorizedLeadWorkspaces,
+} from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
+import { leadReportWait } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -210,6 +223,7 @@ function host(overrides: Partial<LaneHost> = {}) {
     questions: [],
   });
   const lanes: LaneHost = {
+    projectAgentPlatform: "darwin",
     control: async (value) => {
       calls.push({ kind: "control", ...value });
       return { accepted: true, controlOutcome: "accepted" };
@@ -346,6 +360,120 @@ it("keeps the batching deadline when a report is sealed for an unreachable Lead"
   expect(hostService.notificationReportWait(LEAD, ["other-workspace"])).toBeUndefined();
   hostService.pause(LEAD, "user-paused");
   expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+const occupiedReport = (sourceLaneId: string, ready: number): ReportDelivery => ({
+  reportId: "outside-writer-report",
+  text: "Worker result",
+  occurredAt: ready - 60_000,
+  batchDeadline: ready,
+  sourceLaneIds: [sourceLaneId],
+  failure: { phase: "route", code: "session-open-elsewhere" },
+});
+
+it("counts occupied Lead reports from their eligibility and keeps the marker out of the overview", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
+  const ready = Date.now() - 5_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      occupiedReport(visible!.id, ready),
+      { ...occupiedReport(hidden!.id, ready - 300_000), reportId: "hidden" },
+    ];
+  });
+
+  expect(subject.notificationReportWait(LEAD, ["w1"])).toEqual({
+    count: 1,
+    since: ready,
+    openElsewhere: true,
+  });
+  const { reportWait } = (await subject.overview(LEAD, "w1", ["w1"]))!;
+  expect(reportWait).toEqual({ count: 1, since: ready });
+  const contract = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.reportWait.value;
+  expect(contract.additionalProperties).toBe(false);
+  expect(Object.keys(reportWait as object).sort()).toEqual([...contract.required].sort());
+});
+
+it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {
+  const { lanes } = host();
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const lane = subject.registry.get(LEAD)!.lanes[0]!;
+  const ready = Date.now();
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        ...occupiedReport(lane.id, ready - 660_000),
+        reportId: "old-unavailable",
+        failure: { phase: "route", code: "session-unavailable" },
+      },
+      { ...occupiedReport(lane.id, ready + 1000), reportId: "later-occupied" },
+      occupiedReport(lane.id, ready),
+    ];
+  });
+
+  expect(subject.notificationReportWait(LEAD)).toEqual({
+    count: 2,
+    since: ready,
+    openElsewhere: true,
+  });
+  expect((await subject.overview(LEAD))?.reportWait).toEqual({ count: 2, since: ready });
+});
+
+it.each(["unreachable", "manual quota"] as const)(
+  "gives an occupied Lead's %s notice priority over the open-elsewhere copy",
+  async (reason) => {
+    const { lanes } = host();
+    const subject = service(lanes);
+    await assignWorker(subject);
+    const lead = subject.registry.get(LEAD)!;
+    const ready = Date.now() - 600_000;
+    lead.reportDeliveries = [occupiedReport(lead.lanes[0]!.id, ready)];
+    const unavailableSince = reason === "unreachable" ? ready + 1000 : undefined;
+    if (reason === "manual quota") {
+      lead.paused = true;
+      lead.reason = "usage-limit";
+    }
+    const wait = leadReportWait(lead, {
+      unavailableSince,
+      manualQuota: () => reason === "manual quota",
+      terminalWait: () => [],
+    });
+    expect(wait).toEqual({ count: 1, since: ready });
+  },
+);
+
+it("reads a persisted unrecognized report failure without dropping the report or sending a reminder", async () => {
+  const { lanes } = host();
+  const root = directory();
+  const subject = service(lanes, root);
+  await assignWorker(subject);
+  const ready = Date.now() - 700_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        ...occupiedReport(lead.lanes[0]!.id, ready),
+        retryAt: ready + 1_000_000,
+        failure: {
+          phase: "route",
+          code: "newer-report-failure" as NonNullable<ReportDelivery["failure"]>["code"],
+        },
+      },
+    ];
+  });
+  await subject.close();
+
+  const reopened = service(lanes, root, "reopened-unknown-report");
+  expect(reopened.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+    {
+      reportId: "outside-writer-report",
+      text: "Worker result",
+      failure: { code: "newer-report-failure" },
+    },
+  ]);
+  expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
 });
 
 it("counts an old terminal queue only from the observed outage and starts a new clock after restart", async () => {
@@ -2691,6 +2819,56 @@ describe("Project Agent notification projection", () => {
 });
 
 describe("Worker control outcomes", () => {
+  it.each(["eligibility", "pre-send", "native"] as const)(
+    "records the Devin %s refusal evidence only in diagnostics",
+    async (stage) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      cleanups.push(() => trace.mockRestore());
+      const facts = {
+        currentWriter: false,
+        localExiting: false,
+        processAlive: true,
+        devinProcess: true,
+        processStartedBeforeLock: true,
+      };
+      const { lanes } = host({
+        control: async () => {
+          reportSessionLockEvidence(stage === "native" ? { stage } : { stage, facts });
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "session-open-elsewhere",
+          };
+        },
+      });
+      const orchestration = service(lanes);
+      await assignWorker(orchestration);
+
+      const result = parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: "private worker prompt",
+        }),
+      );
+      expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(result.requestId).toEqual(expect.any(String));
+      expect(result).not.toHaveProperty("decisionStage");
+      expect(result).not.toHaveProperty("lock");
+      expect(trace).toHaveBeenCalledWith({
+        kind: "request",
+        method: "orchestration.worker",
+        operation: "worker_send",
+        durationMs: expect.any(Number),
+        stage: "worker-control",
+        decisionStage: stage,
+        requestFingerprint: controlRequestFingerprint(result.requestId),
+        outcome: "refused",
+        reason: "session-open-elsewhere",
+        ...(stage !== "native" && { lock: facts }),
+      });
+    },
+  );
+
   it.each(["worker_send", "worker_stop"] as const)(
     "preserves and records the unknown phase without exposing an exception from %s",
     async (name) => {
@@ -7023,46 +7201,72 @@ describe("orchestration service", () => {
     };
     expect(orchestration.designate({ ...OWNER, scope: legacyScope })).toMatchObject({
       paused: false,
-      scope: { workspaceIds: ["w1"], policies: [], maxLanes: 10, maxAutoTurns: 12 },
+      scope: {
+        workspaceIds: ["w1"],
+        policies: [],
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
+        maxAutoTurns: 12,
+      },
     });
   });
 
-  it("rejects Antigravity assignments before checking whether the Worker is reachable", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    cleanups.push(() => vi.useRealTimers());
-    const { lanes } = host();
-    const managed = vi.fn(async () => true);
-    const session: LaneHost["session"] = (id) =>
-      id === "agy-session"
-        ? { agent: "antigravity", workspaceId: "w1", title: null }
-        : lanes.session(id);
-    const orchestration = service(
-      { ...lanes, session, managed },
-      directory(),
-      "boot",
-      undefined,
-      () => true,
-    );
-    expect(await orchestration.assignmentOptions(LEAD, "w1", ["agy-session"])).toMatchObject({
-      capable: true,
-      candidates: [{ sessionId: "agy-session", reason: "antigravity-acp-disabled" }],
-    });
-    expect(await orchestration.assignmentOptions("agy-session", "w1", [])).toMatchObject({
-      capable: false,
-      remaining: 0,
-    });
-    await expect(assignWorker(orchestration, "agy-session")).rejects.toThrow(
-      "antigravity-acp-disabled",
-    );
-    expect(() => orchestration.designate({ ...OWNER, sessionId: "agy-session" })).toThrow(
-      "antigravity-acp-disabled",
-    );
-    await expect(
-      orchestration.assignWorkers({ ...OWNER, sessionId: "agy-session", workers: [WORKER] }),
-    ).rejects.toThrow("antigravity-acp-disabled");
-    expect(managed).not.toHaveBeenCalled();
-    expect(orchestration.registry.list()).toEqual([]);
-  });
+  it.each([
+    ["darwin", false, "antigravity-acp-disabled"],
+    ["win32", false, "platform-unsupported"],
+    ["win32", true, "platform-unsupported"],
+    ["linux", false, "platform-unsupported"],
+    ["linux", true, "platform-unsupported"],
+  ] as const)(
+    "rejects Antigravity assignments on %s with ACP enabled=%s",
+    async (platform, enabled, reason) => {
+      expect(sessionProjectAgentPlatformSupported("antigravity", platform)).toBe(
+        reason !== codes.platformUnsupported,
+      );
+      expect(sessionProjectAgentPlatformSupported("codex", platform)).toBe(true);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      cleanups.push(() => vi.useRealTimers());
+      const { lanes } = host();
+      const managed = vi.fn(async () => true);
+      const projectAgentRole = vi.fn<NonNullable<LaneHost["projectAgentRole"]>>(async () => ({
+        executionSide: null,
+      }));
+      const session: LaneHost["session"] = (id) =>
+        id === "agy-session"
+          ? { agent: "antigravity", workspaceId: "w1", title: null }
+          : lanes.session(id);
+      const orchestration = service(
+        {
+          ...lanes,
+          session,
+          managed,
+          projectAgentRole,
+          projectAgentPlatform: platform,
+          antigravityAcpEnabled: enabled,
+        },
+        directory(),
+        "boot",
+        undefined,
+        () => true,
+      );
+      expect(await orchestration.assignmentOptions(LEAD, "w1", ["agy-session"])).toMatchObject({
+        capable: true,
+        candidates: [{ sessionId: "agy-session", reason }],
+      });
+      expect(await orchestration.assignmentOptions("agy-session", "w1", [])).toMatchObject({
+        capable: false,
+        remaining: 0,
+        eligibility: { availability: { available: false, reason } },
+      });
+      await expect(assignWorker(orchestration, "agy-session")).rejects.toThrow(reason);
+      expect(() => orchestration.designate({ ...OWNER, sessionId: "agy-session" })).toThrow(reason);
+      await expect(
+        orchestration.assignWorkers({ ...OWNER, sessionId: "agy-session", workers: [WORKER] }),
+      ).rejects.toThrow(reason);
+      expect(projectAgentRole.mock.calls.map(([id]) => id)).toEqual([LEAD]);
+      expect(managed).not.toHaveBeenCalled();
+      expect(orchestration.registry.list()).toEqual([]);
+    },
+  );
 
   it("reports an observed final turn only once after the Worker Provider is disabled", async () => {
     let enabled = true;
@@ -7111,6 +7315,69 @@ describe("orchestration service", () => {
     expect(
       parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "never" })),
     ).toMatchObject({ accepted: false, reason: "worker-agent-unsupported" });
+  });
+
+  it("can release an existing Antigravity lead and remove an existing Antigravity Worker on Linux", async () => {
+    const root = directory();
+    const agyLead = "agy-lead";
+    const agyWorker = "agy-worker";
+    const { lanes } = host();
+    const agy = { agent: "antigravity", workspaceId: "w1", title: null };
+    const hostWithAntigravity: LaneHost = {
+      ...lanes,
+      session: (id) => (id === agyLead || id === agyWorker ? agy : lanes.session(id)),
+      managed: async () => true,
+      antigravityAcpEnabled: true,
+    };
+    const before = service(
+      { ...hostWithAntigravity, projectAgentPlatform: "darwin" },
+      root,
+      "before",
+      undefined,
+      () => true,
+    );
+    await before.assignWorkers({ ...OWNER, sessionId: agyLead, workers: ["codex-branch"] });
+    await before.assignWorkers({ ...OWNER, workers: [agyWorker, WORKER] });
+    const parkedReport = {
+      reportId: "parked-agy-report",
+      text: "Parked Antigravity report",
+      sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
+    };
+    before.registry.update(LEAD, (lead) => {
+      lead.providerParkedReports = [parkedReport];
+    });
+    await before.close();
+
+    const deliver = vi.fn<OrchestrationService["sendReport"]>(() => true);
+    const linux = service(
+      { ...hostWithAntigravity, projectAgentPlatform: "linux" },
+      root,
+      "linux",
+      deliver,
+      () => true,
+    );
+    expect(linux.registry.get(agyLead)?.lanes.map(({ sessionId }) => sessionId)).toEqual([
+      "codex-branch",
+    ]);
+    expect(linux.registry.get(LEAD)?.lanes.map(({ sessionId }) => sessionId)).toEqual([
+      agyWorker,
+      WORKER,
+    ]);
+    expect(await linux.overview(agyLead)).toMatchObject({ paused: true });
+    expect(await linux.assignmentOptions(agyLead, "w1", [])).toMatchObject({
+      capable: false,
+      eligibility: { availability: { available: false, reason: "platform-unsupported" } },
+    });
+
+    linux.resume(LEAD, DEVICE);
+    await linux.catchUp();
+    expect(linux.registry.get(LEAD)?.providerParkedReports).toEqual([parkedReport]);
+    expect(deliver).not.toHaveBeenCalled();
+
+    expect(await linux.release(agyLead)).toBe(true);
+    expect(linux.registry.get(agyLead)).toBeNull();
+    linux.removeWorker(LEAD, agyWorker);
+    expect(linux.registry.get(LEAD)?.lanes.map(({ sessionId }) => sessionId)).toEqual([WORKER]);
   });
 
   it("keeps Antigravity assignments dormant and does not dispatch their saved reports after restart", async () => {
@@ -7489,10 +7756,33 @@ describe("orchestration service", () => {
       const saved = database
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(LEAD) as { record: string };
-      expect(JSON.parse(saved.record).lanes.at(-1)).toMatchObject({
+      const persisted = JSON.parse(saved.record);
+      const future = persisted.lanes.at(-1);
+      expect(future).toMatchObject({
         agent: "future-agent",
         id: "future",
       });
+      const firstNumber = persisted.lanes.length + 1;
+      for (let number = firstNumber; number <= PROJECT_AGENT_MAX_WORKERS; number++)
+        persisted.lanes.push({
+          ...future,
+          id: `future-${number}`,
+          sessionId: `future-${number}`,
+          name: `worker-${number}`,
+        });
+      database
+        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+        .run(JSON.stringify(persisted), LEAD);
+      const candidate = "unassigned-codex";
+      agents.set(candidate, "codex");
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [candidate])).toMatchObject({
+        capable: true,
+        remaining: 0,
+        candidates: [{ sessionId: candidate, reason: null }],
+      });
+      await expect(orchestration.assignWorkers({ ...OWNER, workers: [candidate] })).rejects.toThrow(
+        codes.workerLimitReached,
+      );
     } finally {
       database.close();
     }
@@ -7555,7 +7845,7 @@ describe("orchestration service", () => {
       scope: {
         workspaceIds: ["w1", "w2"],
         policies: [],
-        maxLanes: 10,
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
         maxAutoTurns: 14,
         approvals: ["file-change"],
         answers: true,
@@ -7578,7 +7868,7 @@ describe("orchestration service", () => {
       scope: { maxAutoTurns: 14 },
     });
     restored.resume(LEAD, "other-device", ["w1", "w2"]);
-    expect(await restored.assignmentOptions(LEAD, "w1", [])).toMatchObject({ remaining: 9 });
+    expect(await restored.assignmentOptions(LEAD, "w1", [])).toMatchObject({ remaining: 10 });
   });
 
   it.each([true, false])(
@@ -8047,7 +8337,7 @@ describe("orchestration service", () => {
         ]),
       ).toMatchObject({
         capable: true,
-        remaining: 8,
+        remaining: 10,
         candidates: [
           { sessionId: "existing-api", reason: "session-is-a-worker", assigned: true },
           { sessionId: "elsewhere", reason: null },
@@ -8068,36 +8358,95 @@ describe("orchestration service", () => {
       expect(calls).toEqual([]);
     });
 
-    it("allows ten workers in one assignment and refuses an eleventh without partial changes", async () => {
-      const sessions = Array.from({ length: 11 }, (_, index) => `existing-${index + 1}`);
+    it("limits each assignment to ten and fills the Worker capacity in batches", async () => {
+      const sessions = Array.from({ length: 33 }, (_, index) => `existing-${index + 1}`);
       const { lanes, calls } = host({
         session: (id) =>
           sessions.includes(id) ? { agent: "codex", workspaceId: "w1", title: null } : null,
       });
       const orchestration = service(lanes);
-      expect(await orchestration.assignmentOptions(LEAD, "w1", [])).toMatchObject({
-        capable: true,
-        remaining: 10,
-      });
-      await expect(orchestration.assignWorkers({ ...OWNER, workers: sessions })).rejects.toThrow(
-        "worker-limit-reached",
+      const remaining = async () =>
+        (await orchestration.assignmentOptions(LEAD, "w1", [])).remaining;
+      const assign = (start: number, end: number) =>
+        orchestration.assignWorkers({ ...OWNER, workers: sessions.slice(start, end) });
+      expect(await remaining()).toBe(10);
+      const scope = { sessionId: LEAD, deviceId: DEVICE };
+      expect(assignedWorkersInput({ workers: sessions.slice(0, 10) }, scope, "w1").workers).toEqual(
+        sessions.slice(0, 10),
       );
+      expect(() => assignedWorkersInput({ workers: sessions.slice(0, 11) }, scope, "w1")).toThrow(
+        codes.invalidLeadRequest,
+      );
+      await expect(assign(0, 11)).rejects.toThrow(codes.workerLimitReached);
       expect(orchestration.status(LEAD)).toBeNull();
 
-      const workers = sessions.slice(0, 10);
-      await expect(orchestration.assignWorkers({ ...OWNER, workers })).resolves.toEqual({
-        designated: true,
-      });
-      const lead = orchestration.status(LEAD);
-      expect(lead?.lanes.map((lane) => lane.sessionId)).toEqual(workers);
-      expect(await orchestration.assignmentOptions(LEAD, "w1", [])).toMatchObject({
-        remaining: 0,
-      });
-      await expect(
-        orchestration.assignWorkers({ ...OWNER, workers: sessions.slice(10) }),
-      ).rejects.toThrow("worker-limit-reached");
-      expect(orchestration.status(LEAD)).toEqual(lead);
+      await expect(assign(0, 5)).resolves.toEqual({ designated: true });
+      expect(await remaining()).toBe(10);
+      await expect(assign(5, 10)).resolves.toEqual({ designated: false });
+      expect(await remaining()).toBe(10);
+      await expect(assign(10, 20)).resolves.toEqual({ designated: false });
+      await expect(assign(20, 25)).resolves.toEqual({ designated: false });
+      expect(await remaining()).toBe(7);
+      await expect(assign(25, 31)).resolves.toEqual({ designated: false });
+      const beforeOverflow = orchestration.status(LEAD);
+      await expect(assign(31, 33)).rejects.toThrow(codes.workerLimitReached);
+      expect(orchestration.status(LEAD)).toEqual(beforeOverflow);
+      expect(await remaining()).toBe(1);
+
+      await expect(assign(31, 32)).resolves.toEqual({ designated: false });
+      expect(orchestration.status(LEAD)?.lanes.map((lane) => lane.sessionId)).toEqual(
+        sessions.slice(0, 32),
+      );
+      expect(await remaining()).toBe(0);
+      await expect(assign(32, 33)).rejects.toThrow(codes.workerLimitReached);
+      expect(orchestration.status(LEAD)?.lanes).toHaveLength(32);
+      orchestration.removeWorker(LEAD, sessions[31]!);
+      expect(await remaining()).toBe(1);
+      await expect(assign(32, 33)).resolves.toEqual({ designated: false });
       expect(calls).toEqual([]);
+    });
+
+    it("accepts a restricted device's full scope when Workers span twelve workspaces", async () => {
+      const authorizedWorkspaceIds = Array.from({ length: 12 }, (_, index) => `w${index + 1}`);
+      const workers = authorizedWorkspaceIds.map((id) => `worker-in-${id}`);
+      const { lanes } = host({
+        workspaces: () => authorizedWorkspaceIds.map((id) => ({ id, name: id })),
+        session: (id) => {
+          const workspaceId = authorizedWorkspaceIds[workers.indexOf(id)];
+          return workspaceId ? { agent: "codex", workspaceId, title: null } : null;
+        },
+      });
+      const orchestration = service(lanes);
+      await orchestration.assignWorkers({ ...OWNER, workers: workers.slice(0, 10) });
+      await orchestration.assignWorkers({ ...OWNER, workers: workers.slice(10) });
+      expect(orchestration.status(LEAD)?.scope.workspaceIds).toEqual(authorizedWorkspaceIds);
+
+      const update = (ids: string[]) =>
+        orchestration.update({
+          ...OWNER,
+          deviceId: "restricted-device",
+          scope: { maxAutoTurns: 20 },
+          authorizedWorkspaceIds: authorizedLeadWorkspaces({
+            operation: "lead-update",
+            authorizedWorkspaceIds: ids,
+          }),
+        });
+      await expect(update(authorizedWorkspaceIds.slice(0, -1))).rejects.toThrow(
+        codes.workspaceNotAuthorized,
+      );
+      await expect(update(authorizedWorkspaceIds)).resolves.toBe(false);
+      expect(orchestration.status(LEAD)).toMatchObject({
+        deviceId: "restricted-device",
+        scope: { maxAutoTurns: 20 },
+      });
+      const maxScope = Array.from(
+        { length: PROJECT_AGENT_MAX_WORKERS + 1 },
+        (_, index) => `w${index + 1}`,
+      );
+      const parseScope = (ids: string[]) =>
+        authorizedLeadWorkspaces({ operation: "lead-update", authorizedWorkspaceIds: ids });
+      expect(parseScope(maxScope)).toEqual(maxScope);
+      expect(() => parseScope([...maxScope, "another"])).toThrow(codes.invalidLeadRequest);
     });
 
     it("rolls back the entire first assignment if a selected session already leads", async () => {
@@ -8405,6 +8754,7 @@ describe("orchestration service", () => {
       revision: 4,
       sendEnabled: false,
       queueEnabled: true,
+      queueAppendScope: "a".repeat(64),
       workerQueue,
     };
     lives.set(session, running);
@@ -8458,6 +8808,7 @@ describe("orchestration service", () => {
       accepted: true,
       operation: "queue-add",
     });
+    expect(controls().at(-1)).toMatchObject({ expectedQueueAppendScope: running.queueAppendScope });
   });
 
   it("keeps the current task title until the exact queued Claude request starts", async () => {
@@ -9324,10 +9675,12 @@ describe("orchestration service", () => {
   });
 
   describe("workers the person manages", () => {
-    it("only lets the person remove an assigned worker and free its place", async () => {
+    it("only lets the person remove a Worker and make it eligible for assignment again", async () => {
       const orchestration = service(host().lanes);
       const session = await assignWorker(orchestration);
-      const before = await orchestration.assignmentOptions(LEAD, "w1", []);
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [session])).toMatchObject({
+        candidates: [{ sessionId: session, reason: codes.sessionIsAWorker, assigned: true }],
+      });
       const refused = await orchestration.call(LEAD, "worker_close", { worker: "worker-1" });
       expect(refused.isError).toBe(true);
       expect(parse(refused)).toEqual({
@@ -9340,9 +9693,10 @@ describe("orchestration service", () => {
       orchestration.removeWorker(LEAD, session);
       expect(orchestration.roles().get(session)).toBeUndefined();
       expect((await orchestration.overview(LEAD))!.workers).toEqual([]);
-      expect((await orchestration.assignmentOptions(LEAD, "w1", [])).remaining).toBe(
-        before.remaining + 1,
-      );
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [session])).toMatchObject({
+        remaining: 10,
+        candidates: [{ sessionId: session, reason: null }],
+      });
       expect(() => orchestration.removeWorker(LEAD, session)).toThrow("worker-not-assigned");
       expect(orchestration.status(LEAD)!.records.at(-1)).toMatchObject({
         kind: "close",
@@ -9433,7 +9787,12 @@ describe("orchestration service", () => {
       expect(await orchestration.leadTools(LEAD)).toEqual(before);
       expect(orchestration.status(LEAD)).toMatchObject({
         deviceId: DEVICE,
-        scope: { workspaceIds: ["w1", "w2"], maxLanes: 10, maxAutoTurns: 10, approvals: [] },
+        scope: {
+          workspaceIds: ["w1", "w2"],
+          maxLanes: PROJECT_AGENT_MAX_WORKERS,
+          maxAutoTurns: 10,
+          approvals: [],
+        },
       });
       // Deciding approvals changes its tools. The CLI running now keeps its endpoint until the
       // next one asks for its tools.
@@ -9472,7 +9831,7 @@ describe("orchestration service", () => {
       expect(orchestration.status(LEAD)?.scope).toMatchObject({
         workspaceIds: ["w1", "w2"],
         policies: [],
-        maxLanes: 10,
+        maxLanes: PROJECT_AGENT_MAX_WORKERS,
         maxAutoTurns: 10,
         approvals: ["command"],
       });
@@ -9677,6 +10036,186 @@ describe("orchestration service", () => {
       resolve(live);
       expect(await pending).toEqual({ worker: true, delegated: false });
       expect(await status("question")).toEqual({ worker: true, delegated: false });
+    });
+
+    it.each(["approval", "question"] as const)(
+      "notifies an occupied Lead's Worker directly for %s and restores delegation after one delivery",
+      async (kind) => {
+        let now = Date.now();
+        const time = vi.spyOn(Date, "now").mockImplementation(() => now);
+        cleanups.push(() => time.mockRestore());
+        const { lanes, lives, calls } = host();
+        const first = Promise.withResolvers<boolean>();
+        const delivered: string[] = [];
+        const send = vi
+          .fn<OrchestrationService["sendReport"]>((_, __, text) => {
+            delivered.push(text);
+            // A report merged into an existing turn does not increment automatic turns.
+            return true;
+          })
+          .mockReturnValueOnce(first.promise);
+        let subject: OrchestrationService;
+        const show = vi.fn(async () => true);
+        const desktop = new DesktopSessionNotifier({
+          platform: { show, dismiss: vi.fn(async () => {}) },
+          enabled: () => true,
+          permitted: () => true,
+          delivery: () => true,
+          workerResults: () => false,
+          workerStatus: (ids, notificationKind) =>
+            subject.workerNotificationStatus(ids, notificationKind),
+          isViewing: () => false,
+          silent: () => false,
+          locale: () => "zh-CN",
+        });
+        cleanups.push(() => desktop.stop());
+        const changed = vi.fn(() => desktop.refresh());
+        subject = new OrchestrationService(
+          directory(),
+          "occupied-notification",
+          lanes,
+          (id) => id === LEAD,
+          send,
+          undefined,
+          undefined,
+          () => void changed(),
+        );
+        cleanups.push(
+          () => subject.close(),
+          () => first.resolve(true),
+        );
+        subject.designate({ ...OWNER, scope: { approvals: ["command"], answers: true } });
+        const id = await assignWorker(subject);
+        const waiting = kind === "approval" ? "awaiting-approval" : "waiting-input";
+        lives.set(id, {
+          sessionId: id,
+          status: waiting,
+          approvals: kind === "approval" ? [approval(7)] : [],
+          questions: kind === "question" ? [question] : [],
+          turnId: "t5",
+        });
+        const status = () => subject.workerNotificationStatus([id], kind);
+        const decide = () =>
+          subject.call(
+            LEAD,
+            kind === "approval" ? "worker_approve" : "worker_answer",
+            kind === "approval"
+              ? { worker: "worker-1", approval: "7", decision: "accept" }
+              : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+          );
+        await desktop.update([
+          {
+            id,
+            title: "Worker",
+            workspace_id: "w1",
+            agent: "codex",
+            availability: "readable",
+            updated_at: new Date(now).toISOString(),
+            continuation: { status: waiting },
+          },
+        ]);
+        await desktop.observeInteractions(id, { [kind]: ["pending"] });
+        expect(await status()).toEqual({ worker: true, delegated: true });
+        expect(show).not.toHaveBeenCalled();
+
+        await subject.laneWaiting(id, "t5", waiting);
+        await Promise.all(changed.mock.results.map(({ value }) => value));
+        expect(send).toHaveBeenCalledOnce();
+        expect(show).not.toHaveBeenCalled();
+        changed.mockClear();
+
+        first.reject(new LeadReportNotDispatched("session-open-elsewhere"));
+        await first.promise.catch(() => undefined);
+        expect(changed).toHaveBeenCalledOnce();
+        await changed.mock.results[0]?.value;
+        expect(await status()).toEqual({ worker: true, delegated: false });
+        expect(show).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            sessionId: id,
+            body: kind === "approval" ? "等待审批" : "等待回答",
+          }),
+          expect.any(Function),
+        );
+        expect(parse(await decide())).toMatchObject({
+          accepted: false,
+          reason: "delegation-paused",
+          controlOutcome: "not-dispatched",
+        });
+        expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
+        await subject.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+
+        changed.mockClear();
+        now += 20_000;
+        await subject.catchUp();
+        await subject.catchUp();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(delivered).toEqual([send.mock.calls[0]?.[2]]);
+        expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+        expect(changed).toHaveBeenCalledOnce();
+        await changed.mock.results[0]?.value;
+        expect(await status()).toEqual({ worker: true, delegated: true });
+        expect(parse(await decide())).toMatchObject({ accepted: true });
+        expect(calls.filter(({ kind }) => kind === "control")).toMatchObject([
+          { sessionId: id, operation: kind === "approval" ? "approve" : "answer" },
+        ]);
+        await desktop.observeInteractions(id, { [kind]: [] });
+        await desktop.observeInteractions(id, { [kind]: ["next"] });
+        expect(show).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([
+      ["approval", "approve"],
+      ["question", "answer"],
+    ] as const)("rechecks the Lead's occupancy at the native %s write", async (kind, operation) => {
+      const { orchestration, session, waiting } = await deciding({
+        approvals: ["command"],
+        answers: true,
+      });
+      if (kind === "approval") waiting([approval(7)]);
+      else waiting([], [question]);
+      const write = vi.fn();
+      const control = vi
+        .spyOn(orchestration.lanes, "control")
+        .mockImplementation(async (request, _intent, _interaction, beforeDispatch) => {
+          expect(request.operation).toBe(operation);
+          const lane = orchestration.registry.get(LEAD)!.lanes[0]!;
+          orchestration.registry.update(LEAD, (lead) => {
+            lead.reportDeliveries = [occupiedReport(lane.id, Date.now())];
+          });
+          try {
+            beforeDispatch?.();
+          } catch (error) {
+            return {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: (error as Error).message,
+            };
+          }
+          write();
+          return { accepted: true, controlOutcome: "accepted" };
+        });
+      const decide = () =>
+        orchestration.call(
+          LEAD,
+          kind === "approval" ? "worker_approve" : "worker_answer",
+          kind === "approval"
+            ? { worker: "worker-1", approval: "7", decision: "accept" }
+            : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+        );
+
+      expect(await orchestration.workerNotificationStatus([session], kind)).toEqual({
+        worker: true,
+        delegated: true,
+      });
+      expect(parse(await decide())).toMatchObject({
+        accepted: false,
+        reason: "delegation-paused",
+        controlOutcome: "not-dispatched",
+      });
+      expect(control).toHaveBeenCalledOnce();
+      expect(write).not.toHaveBeenCalled();
     });
 
     it("lets a lead decide only the plain approvals and the answers the user allowed", async () => {

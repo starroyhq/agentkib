@@ -128,9 +128,16 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
       return this.hostQueue?.(value, delegated);
   }
 
-  orchestrationRequest(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
+  orchestrationRequest(
+    value: Record<string, unknown> & { sessionId: string },
+    delegated = false,
+    beforeDecisionDispatch?: () => void,
+  ) {
     if (!this.bridge) throw new Error("dsh-bridge-unavailable");
-    return this.#requestHostQueue(value, delegated) ?? this.bridge.request(value);
+    return (
+      this.#requestHostQueue(value, delegated) ??
+      this.bridge.request(value, undefined, beforeDecisionDispatch)
+    );
   }
 
   legacy(operation: string, value: Record<string, unknown>): Promise<unknown> | undefined {

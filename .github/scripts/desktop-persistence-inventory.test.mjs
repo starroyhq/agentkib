@@ -27,29 +27,63 @@ test("accepts registered filenames, exact dynamic IDs, and fixed Chromium famili
   await file(roots.dataDir, `claude-managed/${"a".repeat(64)}.json`);
   await file(roots.profileDir, "web/notification-policy.json");
   await file(roots.profileDir, "Local Storage/leveldb/000003.log");
+  await file(roots.profileDir, "artifact-open/open-1234ab/preview.pdf");
   await file(roots.profileDir, "Code Cache/js/third-party-entry");
   assert.deepEqual(await verifyDesktopPersistenceInventory(roots), {
     runtime: { files: 3, opaqueDirectories: 0, engineEntries: 0 },
-    profile: { files: 1, opaqueDirectories: 1, engineEntries: 1 },
+    profile: { files: 1, opaqueDirectories: 2, engineEntries: 1 },
   });
 });
 
-test("counts only the Chromium network atomic-write file at the profile root", async (t) => {
+test("counts only known Chromium atomic-write files at the profile root", async (t) => {
   const roots = await fixture(t);
-  const temporary = ".ai.agentkib.Network Persistent State.X2nae4";
-  await file(roots.profileDir, temporary);
+  const temporaryFiles = [
+    ".ai.agentkib.Network Persistent State.X2nae4",
+    ".ai.agentkib.Local State.OiKDhK",
+  ];
+  for (const temporary of temporaryFiles) await file(roots.profileDir, temporary);
   assert.deepEqual((await verifyDesktopPersistenceInventory(roots)).profile, {
     files: 0,
     opaqueDirectories: 0,
-    engineEntries: 1,
+    engineEntries: 2,
   });
-  await file(roots.profileDir, "web/" + temporary);
-  await assert.rejects(verifyDesktopPersistenceInventory(roots), /web\/\.ai\.agentkib/);
-  await rm(path.join(roots.profileDir, "web"), { recursive: true });
-  await rm(path.join(roots.profileDir, temporary));
-  await symlink(path.join(roots.profileDir, "missing"), path.join(roots.profileDir, temporary));
-  await assert.rejects(verifyDesktopPersistenceInventory(roots), /Network Persistent State/);
+  for (const temporary of temporaryFiles) {
+    const nested = "web/" + temporary;
+    await file(roots.profileDir, nested);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry profile/${JSON.stringify(nested)}`,
+    });
+    await rm(path.join(roots.profileDir, nested));
+  }
+  for (const temporary of temporaryFiles) {
+    const link = path.join(roots.profileDir, temporary);
+    await rm(link);
+    await symlink(path.join(roots.profileDir, "missing"), link);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry profile/${JSON.stringify(temporary)}`,
+    });
+    await rm(link);
+  }
 });
+
+for (const name of [
+  ".ai.agentkib.Local State.OiKDh",
+  ".ai.agentkib.Local State.OiKDhKz",
+  ".ai.agentkib.Local State.OiK-hK",
+  ".ai.agentkib.Local State.OiKDhK.bak",
+  ".other.app.Local State.OiKDhK",
+  "Local State.OiKDhK",
+  ".ai.agentkib.Local Statex.OiKDhK",
+  ".ai.agentkib.Preferences.OiKDhK",
+]) {
+  test(`rejects the unregistered Chromium lookalike ${name}`, async (t) => {
+    const roots = await fixture(t);
+    await file(roots.profileDir, name);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry profile/${JSON.stringify(name)}`,
+    });
+  });
+}
 
 test("rejects a new file in the registered profile web family", async (t) => {
   const roots = await fixture(t);

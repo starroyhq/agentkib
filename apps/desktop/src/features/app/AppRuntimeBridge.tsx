@@ -307,7 +307,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   return (
     <div
       role="alert"
-      className="fixed left-1/2 top-16 z-50 flex max-w-[min(560px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-xl border border-destructive/30 bg-background/95 px-4 py-3 text-sm shadow-lg backdrop-blur"
+      className="fixed left-1/2 top-16 z-50 flex max-w-[min(560px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-xl border border-destructive bg-popover px-4 py-3 text-sm shadow-lg"
     >
       <AlertTriangle className="shrink-0 text-destructive-icon" size={18} aria-hidden="true" />
       <div className="min-w-0 flex-1">

@@ -18,7 +18,7 @@ type Platform = Pick<ReturnType<typeof createDesktopNotificationPlatform>, "show
 const interactionKinds = ["approval", "question"] as const;
 const notificationCopy = {
   "zh-CN": ["未命名会话", "等待审批", "等待回答", "已完成", "失败"],
-  "zh-Hant": ["未命名會話", "等待審批", "等待回答", "已完成", "失敗"],
+  "zh-Hant": ["未命名對話", "等待核准", "等待回答", "已完成", "失敗"],
   "en-US": [
     "Untitled session",
     "Waiting for approval",

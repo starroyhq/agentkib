@@ -62,8 +62,9 @@ function session(
 function setup(
   device: { send: boolean; manage: boolean } = { send: true, manage: true },
   overrides?: {
-    sessions: ConversationSessionSummary[];
+    sessions?: ConversationSessionSummary[];
     pendingSessions?: Record<string, boolean>;
+    indexEnabled?: boolean;
   },
 ) {
   const leaveSession = vi.fn();
@@ -90,7 +91,7 @@ function setup(
     excludedSessionIds: new Set(),
     workspaces: [{ id: "north", name: "northstar-api", path: "/demo/northstar-api" }],
     pendingSessions: overrides?.pendingSessions ?? {},
-    indexEnabled: true,
+    indexEnabled: overrides?.indexEnabled ?? true,
     setModal: vi.fn(),
     refresh: vi.fn(),
     post: vi.fn(),
@@ -209,10 +210,20 @@ describe("Web home in the workspace", () => {
 
   it("opens a full new-session page from the phone-width +", () => {
     const { leaveSession } = setup();
-    fireEvent.click(screen.getByRole("button", { name: newSessionCopy("en-US").newSession }));
+    const plus = screen.getByRole("button", { name: newSessionCopy("en-US").newSession });
+    expect(plus).toBeEnabled();
+    expect(plus).not.toHaveAttribute("data-session-disabled-icon");
+    expect(plus).not.toHaveAttribute("data-session-disabled-action");
+    fireEvent.click(plus);
     expect(leaveSession).toHaveBeenCalledOnce();
     expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/sessions/new" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    cleanup();
+    setup(undefined, { indexEnabled: false });
+    const disabledPlus = screen.getByRole("button", { name: newSessionCopy("en-US").newSession });
+    expect(disabledPlus).toBeDisabled();
+    expect(disabledPlus).toHaveAttribute("data-session-disabled-icon", "true");
+    expect(disabledPlus).not.toHaveAttribute("data-session-disabled-action");
     cleanup();
     setup({ send: false, manage: true });
     expect(
@@ -227,6 +238,8 @@ describe("Web home in the workspace", () => {
     const entry = screen.getByRole("button", { name });
     expect(within(screen.getByRole("complementary")).getByRole("button", { name })).toBe(entry);
     expect(entry).not.toHaveAttribute("aria-keyshortcuts");
+    expect(entry).not.toHaveAttribute("data-session-disabled-action");
+    expect(entry).not.toHaveAttribute("data-session-disabled-icon");
     fireEvent.keyDown(window, { key: "n", metaKey: true });
     expect(fixture.navigate).not.toHaveBeenCalled();
     fireEvent.click(entry);
@@ -238,6 +251,9 @@ describe("Web home in the workspace", () => {
     expect(screen.getByRole("heading", { name })).toBeInTheDocument();
     cleanup();
     setup({ send: false, manage: true });
-    expect(screen.getByRole("button", { name })).toBeDisabled();
+    const disabledEntry = screen.getByRole("button", { name });
+    expect(disabledEntry).toBeDisabled();
+    expect(disabledEntry).toHaveAttribute("data-session-disabled-action", "true");
+    expect(disabledEntry).not.toHaveAttribute("data-session-disabled-icon");
   });
 });

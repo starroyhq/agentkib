@@ -44,7 +44,7 @@ export const webLayoutCopy: Record<Locale, Copy> = {
     streamReconnecting: "重新連線中…",
     uncertain: "結果未確認",
     uncertainShort: "結果未確認",
-    approval: "待審批",
+    approval: "待核准",
     question: "需要回答",
     running: "執行中",
     cancelled: "已取消",

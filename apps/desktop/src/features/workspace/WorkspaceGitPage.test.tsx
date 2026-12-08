@@ -265,9 +265,9 @@ describe("WorkspaceGitPage data loading", () => {
       target: { value: "someone" },
     });
     await waitFor(() => expect(screen.queryByRole("option", { name: /Viewed commit/ })).toBeNull());
-    expect(screen.getByRole("option", { name: /First commit/ }).getAttribute("aria-selected")).toBe(
-      "false",
-    );
+    const firstAfterFilter = await screen.findByRole("option", { name: /First commit/ });
+    expect(screen.queryByRole("option", { name: /Viewed commit/ })).toBeNull();
+    expect(firstAfterFilter.getAttribute("aria-selected")).toBe("false");
   });
 
   it("keeps the chosen commit when paging: the new page highlights nothing, the old one restores it (U167)", async () => {

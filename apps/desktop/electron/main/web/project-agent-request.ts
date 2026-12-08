@@ -1,5 +1,5 @@
 import {
-  PROJECT_AGENT_MAX_WORKERS,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES as codes,
   REMOTE_ERROR_CONTRACT as errors,
@@ -153,7 +153,7 @@ function assignmentWorkers(selected: unknown, field: ProjectAgentRequests["field
   if (
     !Array.isArray(selected) ||
     selected.length < 1 ||
-    selected.length > PROJECT_AGENT_MAX_WORKERS
+    selected.length > PROJECT_AGENT_ASSIGN_BATCH_MAX
   )
     throw HttpError.fromContract(errors.invalidInput);
   const workers = selected.map((value) => field(value));

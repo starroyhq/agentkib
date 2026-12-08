@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+import { fileReferencePath } from "@agentkib/conversation-state";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import {
   REMOTE_ERROR_CODES,
@@ -7,7 +9,7 @@ import {
 import { ArtifactError, type ArtifactScope, type ArtifactService } from "./artifacts";
 import { HttpError } from "./http-error";
 import { LivePreviewError, LivePreviewService } from "./live-preview";
-import { fileReferencePath, fileReferenceTargets } from "./markdown-links";
+import { fileReferenceTargets } from "./markdown-links";
 import type { HostScopeReplica } from "./scope-replica";
 
 export async function readScopeRegistry(replica: HostScopeReplica, verified = false) {
@@ -113,7 +115,7 @@ export async function resolveArtifactReference(
   lease?: WorkspaceFileLease,
 ) {
   // A missing or inaccessible reference deliberately returns the same answer.
-  const reference = fileReferencePath(value);
+  const reference = fileReferencePath(value, fileURLToPath);
   const [artifact] = reference
     ? await artifacts.resolveReferences(scope, [reference], directory, lease)
     : [];

@@ -148,6 +148,25 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it("negotiates v2 without changing the persisted v1 subscription flag", async () => {
+  await pairBoundPhone();
+  expect((await access()).data.push).toMatchObject({ activityEnvelopeVersion: 2 });
+  expect(
+    (await request("push/subscribe", { ...subscription, activityEnvelopeVersion: 2 })).status,
+  ).toBe(400);
+  const fields = { ...subscription, activityDetails: 1, activityEnvelopeVersion: 2 };
+  expect((await request("push/subscribe", fields)).status).toBe(200);
+  const [modern] = service.pushTargets();
+  expect(modern).toMatchObject({ activityDetails: 1, activityEnvelopeVersion: 2 });
+  expect((await request("push/subscribe", fields)).status).toBe(200);
+  expect(service.pushTargets()[0]?.updatedAt).toBe(modern?.updatedAt);
+  expect((await request("push/subscribe", { ...subscription, activityDetails: 1 })).status).toBe(
+    200,
+  );
+  expect(service.pushTargets()[0]?.activityEnvelopeVersion).toBeUndefined();
+  expect(service.pushTargets()[0]?.updatedAt).toBeGreaterThan(modern!.updatedAt);
+});
+
 it("projects only registered workspaces and primary sessions for a legacy activity subscriber", async () => {
   await pairBoundPhone();
   expect((await request("push/subscribe", subscription)).status).toBe(200);
@@ -212,6 +231,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: false,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
   });
   expect(service.pushTargets()).toEqual([]);
   const changed = vi.fn();
@@ -233,6 +253,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: true,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
     alerts: true,
     liveActivity: true,
   });
@@ -264,6 +285,7 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
     version: 1,
     subscribed: false,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
   });
 });
 
@@ -586,49 +608,54 @@ describe("notification approval action admission", () => {
   });
 });
 
-it("rechecks eligibility and includes the paired reader's workspace filter for a Lead alert", async () => {
-  const { workspace_id: workspaceId } = waitingSession;
-  const workspace = { id: workspaceId, name: "Fixture", path: directory };
-  let since = Date.now() - 9 * 60_000;
-  nativeCalls.mockImplementation(async ({ operation }) =>
-    operation === "notification-lead-report-wait"
-      ? { count: 2, since }
-      : { workspaces: [workspace], sessions: [waitingSession] },
-  );
-  await service.request({
-    operation: "configure",
-    enabled: true,
-    port: Number(new URL(origin).port),
-    externalOrigin: "",
-    allowedWorkspaceIds: [workspaceId],
-    experimentalEnabled: true,
-  });
-  await pairBoundPhone("read", binding, true);
-  expect((await request("push/subscribe", subscription)).status).toBe(200);
-  const [target] = service.pushTargets();
-  expect(target).toBeDefined();
-  const row = { ...waitingSession, indexedSessionId: "indexed-lead" };
-  expect(await service.notificationAlertContext(target!, row, "lead-unreachable")).toBeUndefined();
-  since = Date.now() - 11 * 60_000;
-  expect(await service.notificationAlertContext(target!, row, "lead-unreachable")).toMatchObject({
-    summary: "2 reports pending",
-  });
-  expect(
-    nativeCalls.mock.calls
-      .map(([input]) => input)
-      .filter(({ operation }) => operation === "notification-lead-report-wait"),
-  ).toEqual(
-    Array.from({ length: 2 }, () => ({
-      operation: "notification-lead-report-wait",
-      sessionId: "indexed-lead",
-      workspaceIds: [workspaceId],
-    })),
-  );
-  expect(
-    await service.notificationAlertContext(
-      target!,
-      { ...row, workspace_id: "outside-the-grant" },
-      "lead-unreachable",
-    ),
-  ).toBeUndefined();
-});
+it.each([false, true])(
+  "rechecks eligibility and includes the paired reader's workspace filter for a Lead alert (occupied: %s)",
+  async (occupied) => {
+    const { workspace_id: workspaceId } = waitingSession;
+    const workspace = { id: workspaceId, name: "Fixture", path: directory };
+    let since = Date.now() - 9 * 60_000;
+    nativeCalls.mockImplementation(async ({ operation }) =>
+      operation === "notification-lead-report-wait"
+        ? { count: 2, since, ...(occupied && { openElsewhere: true }) }
+        : { workspaces: [workspace], sessions: [waitingSession] },
+    );
+    await service.request({
+      operation: "configure",
+      enabled: true,
+      port: Number(new URL(origin).port),
+      externalOrigin: "",
+      allowedWorkspaceIds: [workspaceId],
+      experimentalEnabled: true,
+    });
+    await pairBoundPhone("read", binding, true);
+    expect((await request("push/subscribe", subscription)).status).toBe(200);
+    const [target] = service.pushTargets();
+    expect(target).toBeDefined();
+    const row = { ...waitingSession, indexedSessionId: "indexed-lead" };
+    expect(
+      await service.notificationAlertContext(target!, row, "lead-unreachable"),
+    ).toBeUndefined();
+    since = Date.now() - 11 * 60_000;
+    expect(await service.notificationAlertContext(target!, row, "lead-unreachable")).toMatchObject({
+      summary: occupied ? "Lead open elsewhere · 2 reports pending" : "2 reports pending",
+    });
+    expect(
+      nativeCalls.mock.calls
+        .map(([input]) => input)
+        .filter(({ operation }) => operation === "notification-lead-report-wait"),
+    ).toEqual(
+      Array.from({ length: 2 }, () => ({
+        operation: "notification-lead-report-wait",
+        sessionId: "indexed-lead",
+        workspaceIds: [workspaceId],
+      })),
+    );
+    expect(
+      await service.notificationAlertContext(
+        target!,
+        { ...row, workspace_id: "outside-the-grant" },
+        "lead-unreachable",
+      ),
+    ).toBeUndefined();
+  },
+);

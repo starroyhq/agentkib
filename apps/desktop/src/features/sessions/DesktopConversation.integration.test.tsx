@@ -2914,7 +2914,7 @@ describe("desktop embedded conversation", () => {
     );
 
     const forbiddenNotice =
-      /auto[:：]|dontAsk[:：]|don't-ask|分类器审批|分類器審批|classifier approves|不弹出审批|不彈出審批|no approval prompts|权限模式未确认|權限模式未確認|Mode unconfirmed|権限モード未確認|権限チェックを省略/i;
+      /auto[:：]|dontAsk[:：]|don't-ask|分类器审批|分類器審批|分類器核准|classifier approves|不弹出审批|不彈出審批|不彈出核准|no approval prompts|权限模式未确认|權限模式未確認|Mode unconfirmed|権限モード未確認|権限チェックを省略/i;
 
     function expectNoPermissionNotice() {
       for (const status of screen.queryAllByRole("status")) {

@@ -3,7 +3,6 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   sessionProviderCapabilities,
-  sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
   type SessionAction,
@@ -19,11 +18,12 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
+import type { SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { artifactCopy } from "../../artifact-copy";
 import { loadInlineFileImage } from "../../inline-file-image";
-import { SessionActivities } from "../../session-activities";
+import { useSessionActivitySelection } from "../../session-activities";
+import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
@@ -43,6 +43,7 @@ import {
 import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
+import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import {
@@ -173,7 +174,8 @@ export function SessionReader({
   Composer,
   ContextUsage,
 }: SessionReaderProps) {
-  const { kind, preview, desktop, notifications } = useSessionPlatform();
+  const platform = useSessionPlatform();
+  const { kind, preview, desktop, notifications } = platform;
   const {
     historyReferences = [],
     t,
@@ -199,13 +201,10 @@ export function SessionReader({
     liveContentVersion,
     client,
   } = session;
-  const [fileReference, setFileReference] = useState<{
-    scope: string;
-    path: string;
-    serial: number;
-  }>();
   const filesOpen = panels?.filesOpen ?? false;
   const setFilesOpen = panels?.setFilesOpen;
+  const { selected: selectedActivity, select: selectActivity } =
+    useSessionActivitySelection() ?? {};
   const fileScope = JSON.stringify([
     session.origin,
     access?.bootId,
@@ -220,13 +219,23 @@ export function SessionReader({
     online &&
     current?.id === selected &&
     !!current.workspace_id;
-  const openFile = useCallback(
-    (path: string) => {
-      setFileReference((entry) => ({ scope: fileScope, path, serial: (entry?.serial ?? 0) + 1 }));
-      setFilesOpen?.(true);
+  const setTranscriptPanelOpen = useCallback(
+    (open: boolean) => {
+      if (open) selectActivity?.(undefined);
+      setFilesOpen?.(open);
     },
-    [fileScope, setFilesOpen],
+    [selectActivity, setFilesOpen],
   );
+  const { openFile, openWeb, fileReference, linkRequest, canPreviewWeb } = useTranscriptPanelLinks({
+    platform,
+    access,
+    locale,
+    scope: fileScope,
+    online,
+    canOpenFile,
+    filesOpen,
+    setFilesOpen: setFilesOpen ? setTranscriptPanelOpen : undefined,
+  });
   const inlineArtifactScope = imageLoader?.inlineArtifactScope;
   const fileLinks = useMemo(() => {
     if (!canOpenFile) return;
@@ -273,10 +282,6 @@ export function SessionReader({
     inlineArtifactScope,
     client,
   ]);
-  useEffect(() => {
-    if (!canOpenFile || !filesOpen || fileReference?.scope !== fileScope)
-      setFileReference(undefined);
-  }, [canOpenFile, filesOpen, fileScope, fileReference?.scope]);
   const selectedLive = live?.sessionId === selected ? live : undefined;
   const selectedSettings =
     selectedLive?.settings?.sessionId === selected ? selectedLive.settings : undefined;
@@ -501,14 +506,17 @@ export function SessionReader({
   return (
     <ArtifactWorkspace
       onOpenFile={fileLinks}
+      onOpenWeb={openWeb}
+      canPreviewWeb={canPreviewWeb}
+      webPreviewOpen={Boolean(linkRequest && !selectedActivity)}
       browser={
-        <SessionArtifactBrowser
+        <SessionActivitySidebar
           session={session}
           key={selected}
           open={filesOpen}
           onOpenChange={setFilesOpen}
-          reference={filesOpen && fileReference?.scope === fileScope ? fileReference : undefined}
-          showTrigger={false}
+          reference={fileReference}
+          linkRequest={linkRequest}
         />
       }
     >
@@ -553,18 +561,6 @@ export function SessionReader({
             key={`operations-${selected}`}
             open={panels?.actionsOpen ?? false}
             onOpenChange={(open) => panels?.setActionsOpen(open)}
-          />
-        }
-        activityPanel={
-          <SessionActivities
-            sessionId={selected}
-            locale={locale}
-            capabilities={
-              sessionProviderDeclaration(current?.id === selected ? current.agent : undefined)
-                ?.activities
-            }
-            live={selectedLive}
-            client={client}
           />
         }
         statusBar={

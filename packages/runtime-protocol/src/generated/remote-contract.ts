@@ -39,6 +39,7 @@ export const REMOTE_VERSIONS = {
     answerNotesVersion: 1,
     push: 1,
     approvalActionsVersion: 1,
+    activityEnvelopeVersion: 2,
     accountLoginProofVersion: 1,
     directConnection: 1,
   },
@@ -61,6 +62,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   answerNotesVersion: 1,
   push: 1,
   approvalActionsVersion: 1,
+  activityEnvelopeVersion: 2,
   accountLoginProofVersion: 1,
   directConnection: 1,
 } as const;
@@ -3919,6 +3921,7 @@ export const REMOTE_ERROR_CODES = {
   incompatibleProtocol: "incompatible_protocol",
   interactionDecisionUnavailable: "interaction_decision_unavailable",
   interactionExpired: "interaction_expired",
+  interactionHandledElsewhere: "interaction-handled-elsewhere",
   interactionNoLongerPending: "interaction-no-longer-pending",
   interactionNotActionable: "interaction-not-actionable",
   interactionStateChanged: "interaction-state-changed",
@@ -6820,6 +6823,17 @@ export const REMOTE_ERROR_CONTRACT = {
     retry: "after-refresh",
     http: {
       status: 409,
+    },
+    ipc: {
+      kind: "none",
+    },
+  },
+  interactionHandledElsewhere: {
+    code: "interaction-handled-elsewhere",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+      reasonFor: "interaction_expired",
     },
     ipc: {
       kind: "none",

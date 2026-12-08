@@ -188,7 +188,7 @@ import {
 import { ClaudeHandoverModelObservation } from "./claude-handover-model-observation";
 import {
   assertStagedSettingsRevision,
-  commitClaudeSettings,
+  commitManagedClaudeSettings,
   isExplainedClaudeSettingsError,
   projectNativeHandoverModel,
   projectStagedClaudeSettings,
@@ -336,6 +336,7 @@ import {
   resumeClaudeScheduleQueue,
   resumeClaudeScheduleControl,
   scheduledWorkerStart,
+  withClaudeScheduleActionPause,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
 import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
@@ -728,7 +729,7 @@ export class ClaudeManagedReadOwner {
   readonly #sessionControl = this.#sessionOperation(({ value, id }) => this.#control(value, id));
   readonly #hostOperation = this.#sessionOperation(({ value, id }) => this.#hostControl(value, id));
   readonly #scheduleOperation = this.#sessionOperation(({ value, id }) =>
-    this.#schedule(value, id),
+    withClaudeScheduleActionPause(this.#hostState, id, value, () => this.#schedule(value, id)),
   );
   readonly #subagentOperation = this.#sessionOperation(({ value, id }) =>
     this.subagents(id, value),
@@ -820,6 +821,7 @@ export class ClaudeManagedReadOwner {
     ["schedule-dispatch", this.#scheduleOperation],
     ["schedule-recover", this.#scheduleOperation],
     ["schedule-pause", this.#scheduleOperation],
+    ["schedule-pause-refusal", this.#scheduleOperation],
     ["schedule-resume", this.#scheduleOperation],
     ["schedule-continue", this.#sessionOperation(({ id }) => this.#continueAfterLimit(id))],
     ["settings", this.#hostOperation],
@@ -2442,7 +2444,7 @@ export class ClaudeManagedReadOwner {
         switch (operation) {
           case "settings":
             if (stageSettings) assertStagedSettingsRevision(state, host, resumeNativeDefaults);
-            commitClaudeSettings(host, nextSettings!, live.turnId, value.resetDefaults);
+            commitManagedClaudeSettings(host, nextSettings!, live.turnId, value.resetDefaults);
             return {
               settings: host.settings,
               ...(stageSettings && { appliesTo: "next-turn" }),
@@ -2711,7 +2713,6 @@ export class ClaudeManagedReadOwner {
     () => this.environment,
     () => this.store.sessions.identitySalt(),
   );
-
   async #schedule(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {
     assertClaudeScheduleInput(value, this.bootId);
     const record = this.#load(id);
@@ -2726,13 +2727,12 @@ export class ClaudeManagedReadOwner {
       // This operation shares the dispatch's per-session lane. A host deadline did not cancel it.
       if (!fenceClaudeSchedulePermit(this.#permits, id, this.bootId, value))
         return { status: "unavailable" };
-      const status = this.#hostState.recoverScheduleDispatch(id, {
-        itemId: value.itemId,
-        requestId: value.requestId,
-        deviceId: value.deviceId,
-      });
+      const { itemId, requestId, deviceId } = value;
+      const status = this.#hostState.recoverScheduleDispatch(id, { itemId, requestId, deviceId });
       return { status };
     }
+    if (value.operation === "schedule-pause-refusal")
+      return { accepted: this.#hostState.pauseScheduleForWorkspaceRefusal(id, value) };
     if (value.operation === "schedule-pause") {
       this.invalidateSchedulePermits(id);
       const current = this.#hostState
@@ -5245,7 +5245,6 @@ export class ClaudeManagedReadOwner {
       record,
       tasks: backgroundTasks,
       observations,
-      bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
     });
     if (live.turnOrigin !== "self") live.turnOrigin = "host";
@@ -5362,7 +5361,6 @@ export class ClaudeManagedReadOwner {
     const recovering = this.automaticReconciliationNeeded(id, record);
     live.reconciliation = this.#reconciliation.project(id, record, live, recovering);
     projectClaudeManagedActivities(live, {
-      bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
       id,
       record,
@@ -6853,7 +6851,7 @@ export class ClaudeManagedReadOwner {
       // The public revision also includes the persisted native snapshot. The transaction
       // compares only the host baseline captured before the asynchronous catalog read.
       if (host.revision !== state.revision) throw new Error("stale-Claude-revision");
-      commitClaudeSettings(host, next, live.turnId, value.resetDefaults);
+      commitManagedClaudeSettings(host, next, live.turnId, value.resetDefaults);
       return {
         settings: next,
         appliesTo: "next-turn",

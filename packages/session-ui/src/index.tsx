@@ -513,6 +513,7 @@ export {
   type SessionArtifactBrowserProps,
 } from "./artifact-browser";
 export { ArtifactPanel, ArtifactWorkspace, type ArtifactPanelsUI } from "./artifact-panel";
+export { isTranscriptLoopback, transcriptWebUrl } from "./transcript-file-links";
 export {
   LivePreviewPicker,
   LivePreviewFrame,
@@ -532,7 +533,8 @@ export {
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
 } from "./session-detail-composer";
-export { SessionActivities, SessionActivityButton } from "./session-activities";
+export { SessionActivitiesProvider, SessionActivityButton } from "./session-activities";
+export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
 export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";

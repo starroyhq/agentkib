@@ -1,4 +1,5 @@
 import type { SubagentCatalog, SubagentStatus, SubagentSummary } from "@agentkib/runtime-protocol";
+import { activityEvidence, type ActivityChildEvidence } from "./session-activity-evidence";
 
 type Json = Record<string, unknown>;
 export type SubagentSnapshot = SubagentCatalog & { available?: false; partial?: true };
@@ -73,7 +74,7 @@ function project(
         : {}),
     });
   }
-  return {
+  const snapshot: SubagentSnapshot = {
     version: 1,
     sessionId,
     agents,
@@ -81,6 +82,16 @@ function project(
     ...(input.available === false ? { available: false as const } : {}),
     ...(input.partial === true ? { partial: true as const } : {}),
   };
+  const evidence = activityEvidence.get(input as unknown as SubagentCatalog);
+  if (evidence) activityEvidence.set(snapshot, evidence);
+  return snapshot;
+}
+
+function copySnapshot(value: SubagentSnapshot): SubagentSnapshot {
+  const copy = structuredClone(value);
+  const evidence = activityEvidence.get(value);
+  if (evidence) activityEvidence.set(copy, evidence);
+  return copy;
 }
 
 function overlay(base: SubagentSnapshot | undefined, patch: SubagentSnapshot): SubagentSnapshot {
@@ -89,12 +100,28 @@ function overlay(base: SubagentSnapshot | undefined, patch: SubagentSnapshot): S
     ...patch.agents,
     ...(base?.agents.filter((child) => !incoming.has(child.id)) ?? []),
   ];
-  return {
+  const snapshot: SubagentSnapshot = {
     ...patch,
     agents: agents.slice(0, 128),
     truncated: patch.truncated || base?.truncated === true || agents.length > 128,
     partial: true,
   };
+  const previous = base ? activityEvidence.get(base) : undefined;
+  const incomingEvidence = activityEvidence.get(patch);
+  if (previous || incomingEvidence) {
+    const children = new Map<string, ActivityChildEvidence>();
+    for (const { id } of snapshot.agents) {
+      const older = previous?.children.get(id);
+      const newer = incomingEvidence?.children.get(id);
+      if (older || newer)
+        children.set(id, { ...older, ...newer, title: newer?.title || older?.title || "" });
+    }
+    activityEvidence.set(snapshot, {
+      children,
+      background: incomingEvidence?.background ?? previous?.background,
+    });
+  }
+  return snapshot;
 }
 
 /** Short read cache fenced by synchronous native publications, independently of parent control revision. */
@@ -174,13 +201,13 @@ export class SessionSubagentSnapshots {
     const token = generation.token;
     const cached = this.#entries.get(sessionId);
     if (cached?.scope === identity && Date.now() - cached.at < this.ttlMs)
-      return structuredClone(cached.value);
+      return copySnapshot(cached.value);
     const previous = this.#flights.get(sessionId);
     if (previous?.scope === identity && previous.token === token)
-      return structuredClone(await previous.promise);
+      return copySnapshot(await previous.promise);
     const latest = () => {
       const entry = this.#entries.get(sessionId);
-      return structuredClone(entry?.scope === identity ? entry.value : unavailable(sessionId));
+      return copySnapshot(entry?.scope === identity ? entry.value : unavailable(sessionId));
     };
     const promise = Promise.resolve().then(async () => {
       try {
@@ -197,13 +224,13 @@ export class SessionSubagentSnapshots {
           ) {
             const value = overlay(baseline, published.publication);
             this.#entries.set(sessionId, { ...published, at: Date.now(), value });
-            return structuredClone(value);
+            return copySnapshot(value);
           }
           return latest();
         }
         const value = project(sessionId, input, this.agentsAllowed) ?? unavailable(sessionId);
         this.#entries.set(sessionId, { scope: identity, at: Date.now(), value });
-        return structuredClone(value);
+        return copySnapshot(value);
       } catch {
         if (this.#tokens.get(sessionId)?.token !== token) return latest();
         this.#entries.delete(sessionId);

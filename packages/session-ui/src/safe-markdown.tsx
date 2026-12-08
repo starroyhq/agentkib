@@ -1,13 +1,20 @@
 import { Check, Copy } from "lucide-react";
-import { fileReferencePath, looksLikeFilePath } from "@agentkib/conversation-state";
-import { createContext, useContext, type ReactNode } from "react";
+import { ContextMenu } from "@base-ui/react/context-menu";
+import {
+  fileReferenceLines,
+  fileReferencePath,
+  looksLikeFilePath,
+  type FileReferenceLines,
+} from "@agentkib/conversation-state";
+import { createContext, useContext, type MouseEvent, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
 import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
-import { TranscriptFileLinks } from "./transcript-file-links";
+import { TranscriptFileLinks, transcriptWebUrl } from "./transcript-file-links";
+import { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
 import { InlineFileImageView, isInlineImageReference } from "./inline-file-image";
 
 const TranscriptLocale = createContext<string | undefined>(undefined);
@@ -65,10 +72,12 @@ function pathToCopy(reference: string): string {
 function LocalPathChip({
   path,
   reference,
+  lines,
   children,
 }: {
   path: string;
   reference: string;
+  lines?: FileReferenceLines;
   children: ReactNode;
 }) {
   const locale = useContext(TranscriptLocale);
@@ -106,6 +115,7 @@ function LocalPathChip({
           title={displayedPath}
           onClick={(event) => {
             if (reveal && (event.metaKey || event.ctrlKey)) reveal(path);
+            else if (lines) open(path, lines);
             else open(path);
           }}
         >
@@ -124,8 +134,70 @@ function LocalPathChip({
   );
 }
 
+function WebLink({ url, children }: { url: URL; children: ReactNode }) {
+  const actions = useContext(TranscriptFileLinks);
+  const open = actions?.openWeb;
+  const locale = useContext(TranscriptLocale);
+  const platform = useOptionalSessionPlatform();
+  const click = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!event.nativeEvent.isTrusted || event.defaultPrevented) return;
+    if (event.button !== 0 && event.button !== 1) return;
+    const alternate =
+      typeof document !== "undefined" && document.documentElement.dataset.platform === "macos"
+        ? event.metaKey
+        : event.ctrlKey;
+    if (open?.(url, event.button === 1 ? "external" : alternate ? "alternate" : "default"))
+      event.preventDefault();
+  };
+  const anchor = (
+    <a href={url.href} target="_blank" rel="noreferrer noopener" onClick={click} onAuxClick={click}>
+      {children}
+    </a>
+  );
+  if (platform?.kind !== "desktop" || !open) return anchor;
+  const copy = livePreviewCopy(normalizeLocale(locale));
+  const item = "cursor-default rounded px-2 py-1.5 outline-none data-highlighted:bg-accent";
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger render={anchor} />
+      <ContextMenu.Portal>
+        <ContextMenu.Positioner className="z-[70]">
+          <ContextMenu.Popup className="min-w-44 rounded-md border bg-popover p-1 text-xs shadow-md">
+            {actions?.canPreviewWeb && (
+              <ContextMenu.Item className={item} onClick={() => open(url, "panel")}>
+                {copy.openInPanel}
+              </ContextMenu.Item>
+            )}
+            <ContextMenu.Item className={item} onClick={() => open(url, "external")}>
+              {copy.external}
+            </ContextMenu.Item>
+            {navigator.clipboard?.writeText && (
+              <ContextMenu.Item
+                className={item}
+                onClick={() => void navigator.clipboard.writeText(url.href).catch(() => undefined)}
+              >
+                {copy.copyAddress}
+              </ContextMenu.Item>
+            )}
+          </ContextMenu.Popup>
+        </ContextMenu.Positioner>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}
+
 const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, ...props }) => {
   const inline = useContext(InlineFileLinks);
+  if (inline && typeof children === "string" && !children.includes("\n")) {
+    const local = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#].*)?$/i.test(children);
+    const url = transcriptWebUrl(local ? `http://${children}` : children);
+    if (url)
+      return (
+        <WebLink url={url}>
+          <code {...props}>{children}</code>
+        </WebLink>
+      );
+  }
   if (
     inline &&
     typeof children === "string" &&
@@ -135,7 +207,7 @@ const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, 
     const path = fileReferencePath(children);
     if (path)
       return (
-        <LocalPathChip path={path} reference={children}>
+        <LocalPathChip path={path} reference={children} lines={fileReferenceLines(children)}>
           {children}
         </LocalPathChip>
       );
@@ -144,8 +216,7 @@ const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, 
 };
 
 const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src, node }) => {
-  const links = useContext(TranscriptFileLinks);
-  const inlineImage = links?.inlineImage;
+  const { open, inlineImage } = useContext(TranscriptFileLinks) ?? {};
   const locale = useContext(TranscriptLocale);
   const label = alt || localPathCopy[normalizeLocale(locale)].image;
   const path = src && fileReferencePath(src);
@@ -156,6 +227,7 @@ const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src, node }) => {
       </LocalPathChip>
     );
     if (
+      open &&
       inlineImage &&
       node?.properties.inlineArtifactImage === true &&
       isInlineImageReference(path)
@@ -167,7 +239,7 @@ const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src, node }) => {
           path={path}
           alt={label}
           chip={chip}
-          onOpen={() => links?.open(path)}
+          onOpen={() => open(path)}
         />
       );
     return chip;
@@ -229,17 +301,12 @@ const markdownComponents: Components = {
   img: MarkdownImage,
   a: ({ href, children }) => {
     const label = <InlineFileLinks value={false}>{children}</InlineFileLinks>;
-    if (href && /^https?:\/\//i.test(href)) {
-      return (
-        <a href={href} target="_blank" rel="noreferrer noopener">
-          {label}
-        </a>
-      );
-    }
+    const url = href && transcriptWebUrl(href);
+    if (url) return <WebLink url={url}>{label}</WebLink>;
     const path = href && fileReferencePath(href);
     if (href && path)
       return (
-        <LocalPathChip path={path} reference={href}>
+        <LocalPathChip path={path} reference={href} lines={fileReferenceLines(href)}>
           {label}
         </LocalPathChip>
       );

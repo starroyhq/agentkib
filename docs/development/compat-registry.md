@@ -227,6 +227,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |
 | `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit input correlation.` | 历史 `clientUserMessageId` 和回执 `nativeMessageId` 均可选。旧客户端忽略；字段缺失时没有跨 UUID 的证据，旧插件也可省略原生消息 ID。显式空值结束预览等待并保留原回执的派发结果。 | 0.37.3 及较早宿主，未声明 `input-message-ids` 的桥接插件，及读取既有事件与回执形状的受支持客户端 | 所有受支持的宿主和桥接插件都能表达原生消息对应关系，并且混合版本验收通过后，才可删除旧端对字段缺失的处理。 |
 | `packages/session-ui/src/session-control.ts` | `Compatibility: Omit queue opt-in unless the host advertises it.` | 缺少发送入队公告时省略声明，沿用现有发送与回执路径。 | 未公告 `sendQueueVersion: 1` 的受支持宿主。 | 所有受支持宿主都公告该能力并验证运行时握手兼容后移除。 |
+| `apps/desktop/src/core/theme.ts` | `LEGACY_ACCENT_THEMES` | 桌面 D22 主题统一保留旧缓存键（`black`/`sky`/`violet`/`emerald` 等，其中旧 `violet` 恢复为樱粉 `sakura`）到新主题的映射，按自身键校验并避免老用户升级丢偏好。 | 桌面旧本地缓存升级至 0.38.0（含）。 | 0.38.0 之后，确认受支持的升级起点均已由宿主写入现行主题 ID 且不再存在旧缓存键，核对升级往返后移除旧别名映射。 |
+| `apps/desktop/src/core/theme.ts` | `Distinguish explicit D22 Iris (marked in RENDERER_ACCENT_STORAGE_KEY) from legacy Desktop violet -> sakura.` | 用 `agentkib.accent-theme.local` 显式标记区分新选靛紫（`violet`）与旧桌面 `violet`（恢复为樱粉 `sakura`），避免老用户樱粉被覆盖或回退成石墨。 | 桌面旧本地缓存升级至 0.38.0（含）。 | 0.38.0 之后，确认受支持的升级起点均已不再存在无本地标记的旧 `violet` 缓存且新靛紫已由宿主直接持久化后移除分支。 |
+| `packages/session-ui/src/conversation/preferences/web-accent.ts` | `Compatibility: Map retired Web and Desktop accent IDs to the unified D22 six-theme set.` | 配对 Web 浏览器 `localStorage` 里可能留有旧主题键（如 `green` -> `teal`、`minimal-neutral`/`vtron`/`ocean-breeze`/`rose` 等），按自身键映射并兜底回默认石墨中性，避免老用户升级被强切。 | 已配对外部浏览器升级前的本地主题缓存。 | 确认受支持的 Web 缓存均已迁至现行六套主题 ID 后，按需评估移除旧别名映射，保留自身键校验与默认兜底。 |
 
 ## 已停发的错误码
 

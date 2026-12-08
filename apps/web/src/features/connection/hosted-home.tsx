@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { Monitor, Smartphone, ShieldCheck, ArrowRight } from "lucide-react";
 import { ConnectionPreferences } from "./connection-preferences";
-import { useAppearance } from "@agentkib/session-ui";
+import { readWebAccent, useAppearance } from "@agentkib/session-ui";
 import { useEnvironment } from "@/providers/environment";
 import type { Locale } from "@/features/conversation/i18n";
 
@@ -90,7 +90,7 @@ export const hostedCopy: Record<
 export function HostedHome() {
   const env = useEnvironment();
   const copy = hostedCopy[env.locale];
-  useAppearance(env.locale, env.theme);
+  useAppearance(env.locale, env.theme, readWebAccent());
   const icons = [Monitor, Smartphone, ShieldCheck];
   return (
     <div className="min-h-dvh bg-background text-foreground">

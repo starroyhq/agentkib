@@ -2,7 +2,7 @@ import { ConnectionPreferences } from "./connection-preferences";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
 import { useState, type FormEvent } from "react";
-import { useAppearance } from "@agentkib/session-ui";
+import { readWebAccent, useAppearance } from "@agentkib/session-ui";
 import { parseLanOrigin } from "@agentkib/web-client";
 import { useNavigate } from "@tanstack/react-router";
 import { useEnvironment } from "@/providers/environment";
@@ -45,7 +45,7 @@ export function ConnectionScreen({
   const [theme, setTheme] = useState(initialTheme);
   const t = dictionaries[locale];
   const copy = connectionCopy[locale];
-  useAppearance(locale, theme);
+  useAppearance(locale, theme, readWebAccent());
   function connect(event: FormEvent) {
     event.preventDefault();
     if (!acknowledged) return;

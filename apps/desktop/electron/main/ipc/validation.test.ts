@@ -1,3 +1,9 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/react-router";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -146,4 +152,41 @@ describe("main window requests from the menu bar popover", () => {
     ).toBeUndefined();
     expect(initialMainWindowHash(undefined)).toBeUndefined();
   });
+
+  it.each(["turn-9", "0001", "123", "true", "false", "null", "[1]", '{"a":1}', "1e3", '"quoted"'])(
+    "round-trips opaque turn_id %j through the real TanStack Router search parser",
+    async (turnId) => {
+      const hash = initialMainWindowHash({
+        page: "sessions",
+        session_id: "123",
+        turn_id: turnId,
+        configure_popover: false,
+      });
+      expect(hash).toBeDefined();
+
+      // Mirror Electron main's URL hash assignment before handing off to TanStack Router.
+      const url = new URL("app://local/index.html");
+      url.hash = hash!;
+      const initialEntry = url.hash.slice(1);
+
+      const rootRoute = createRootRoute({
+        validateSearch: (search: Record<string, unknown>) => ({
+          sessionId: typeof search.sessionId === "string" ? search.sessionId : undefined,
+          turnId: typeof search.turnId === "string" ? search.turnId : undefined,
+        }),
+      });
+      const sessionsRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/sessions",
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([sessionsRoute]),
+        history: createMemoryHistory({ initialEntries: [initialEntry] }),
+      });
+      await router.load();
+      expect(router.state.location.pathname).toBe("/sessions");
+      expect(router.state.location.search.sessionId).toBe("123");
+      expect(router.state.location.search.turnId).toBe(turnId);
+    },
+  );
 });

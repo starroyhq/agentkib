@@ -157,10 +157,22 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
   };
 }
 
+/** Matches TanStack Router's defaultSearch stringification so JSON-like opaque IDs survive parseSearch. */
+function serializeRouterSearchString(value: string): string {
+  try {
+    JSON.parse(value);
+    return JSON.stringify(value);
+  } catch {
+    return value;
+  }
+}
+
 /** Builds the initial renderer hash when recreating a destroyed main window for a session request. */
 export function initialMainWindowHash(navigation?: AppNavigationRequest): string | undefined {
   if (!navigation?.session_id) return undefined;
-  const params = new URLSearchParams({ sessionId: navigation.session_id });
-  if (navigation.turn_id) params.set("turnId", navigation.turn_id);
+  const params = new URLSearchParams({
+    sessionId: serializeRouterSearchString(navigation.session_id),
+  });
+  if (navigation.turn_id) params.set("turnId", serializeRouterSearchString(navigation.turn_id));
   return `/sessions?${params}`;
 }

@@ -11,7 +11,12 @@ import { Button } from "@agentkib/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, MoreHorizontal, Plus, Power, Settings } from "lucide-react";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
-import { homeSessionCopy, publishUserTodoUpdate, useUserTodos } from "@agentkib/session-ui";
+import {
+  homeSessionCopy,
+  publishUserTodoUpdate,
+  useUserTodos,
+  type HomeListGroups,
+} from "@agentkib/session-ui";
 import type { UserTodoEntry } from "@agentkib/web-client";
 import { cn } from "cn";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -53,6 +58,13 @@ import {
 import "./menubar-popover.css";
 
 type Session = ConversationSessionSummary;
+
+const EMPTY_SESSION_GROUPS: HomeListGroups<Session> = {
+  needsYou: [],
+  running: [],
+  review: [],
+  recent: [],
+};
 
 const openMain = (request?: AppNavigationRequest) =>
   void desktopApi()
@@ -162,8 +174,8 @@ export function MenuBarPopover() {
     if (!open) return;
     void queryClient.invalidateQueries({ queryKey: homeKeys.workspaces() });
     void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() });
-    if (indexEnabled && windowClient) publishUserTodoUpdate(windowClient, "refresh");
-  }, [indexEnabled, open, queryClient, windowClient]);
+    if (windowClient) publishUserTodoUpdate(windowClient, "refresh");
+  }, [open, queryClient, windowClient]);
 
   // Escape closes nested overlays (`⋯` menu, then quota panel) before hiding the popover.
   useEffect(() => {
@@ -226,8 +238,8 @@ export function MenuBarPopover() {
 
   const filteredReview = useMemo(() => filterMenuBarReview(groups.review), [groups.review]);
   const activeTodos = useMemo(
-    () => (indexEnabled ? selectMenuBarTodos(userTodos?.summary?.entries ?? []) : []),
-    [indexEnabled, userTodos?.summary?.entries],
+    () => selectMenuBarTodos(userTodos?.summary?.entries ?? []),
+    [userTodos?.summary?.entries],
   );
 
   const labels = useMemo(
@@ -242,12 +254,23 @@ export function MenuBarPopover() {
       ]),
     [catalog.sessions, workspaces, tr],
   );
+  const sessionNotice: ReactNode = !indexEnabled ? (
+    <Notice text={tr("menubar.indexOff")} />
+  ) : !catalog.usable ? (
+    catalog.error !== undefined && !catalog.refreshing ? (
+      <Notice text={localizeMessage(catalog.error) || tr("home.continuationsError")} />
+    ) : (
+      <Placeholder />
+    )
+  ) : undefined;
+
   // The first approval opens as a card each time the popover opens, until the person folds it or
   // opens another; a choice holds for the opening it was made in.
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
-  const firstApproval = groups.needsYou
-    .slice(0, MAX_POPOVER_PRIORITY_ITEMS)
-    .find(({ need }) => need === "approval")?.session.id;
+  const firstApproval = sessionNotice
+    ? undefined
+    : groups.needsYou.slice(0, MAX_POPOVER_PRIORITY_ITEMS).find(({ need }) => need === "approval")
+        ?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const describe = (session: Session) => ({
     title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
@@ -306,15 +329,8 @@ export function MenuBarPopover() {
 
   let content: ReactNode;
   if (!runtime) content = <Placeholder />;
-  else if (!indexEnabled) content = <Notice text={tr("menubar.indexOff")} />;
-  else if (!catalog.usable)
-    content =
-      catalog.error !== undefined && !catalog.refreshing ? (
-        <Notice text={localizeMessage(catalog.error) || tr("home.continuationsError")} />
-      ) : (
-        <Placeholder />
-      );
-  else if (!attention)
+  else if (sessionNotice && !todosModel) content = sessionNotice;
+  else if (!sessionNotice && !attention)
     content = (
       <div className="grid justify-items-center gap-2 px-6 py-5 text-center">
         <span className="menubar-badge-success grid size-9 place-items-center rounded-full">
@@ -325,19 +341,24 @@ export function MenuBarPopover() {
     );
   else
     content = (
-      <MenuBarSessions
-        groups={groups}
-        todos={todosModel}
-        describe={describe}
-        replies={controlled ? replies : undefined}
-        workspacePath={(session) => workspaces.find(({ id }) => id === session.workspace_id)?.path}
-        expanded={shownExpanded}
-        runningExpanded={runningExpanded}
-        onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
-        onExpand={(id) => setExpanded({ opened, id })}
-        onOpen={openSession}
-        onOpenHome={() => openMain({ page: "home", configure_popover: false })}
-      />
+      <>
+        <MenuBarSessions
+          groups={sessionNotice ? EMPTY_SESSION_GROUPS : groups}
+          todos={todosModel}
+          describe={describe}
+          replies={controlled ? replies : undefined}
+          workspacePath={(session) =>
+            workspaces.find(({ id }) => id === session.workspace_id)?.path
+          }
+          expanded={shownExpanded}
+          runningExpanded={runningExpanded}
+          onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
+          onExpand={(id) => setExpanded({ opened, id })}
+          onOpen={openSession}
+          onOpenHome={() => openMain({ page: "home", configure_popover: false })}
+        />
+        {sessionNotice}
+      </>
     );
 
   const canCreateNewSession = indexEnabled && controlled;

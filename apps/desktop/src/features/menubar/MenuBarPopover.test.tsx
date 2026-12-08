@@ -803,8 +803,61 @@ describe("popover material hook", () => {
     }
     expect(contrastLight).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
     expect(contrastDark).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
-    expect(contrastLight).toMatch(/--mb-disabled-fg:\s*#334155;/);
-    expect(contrastDark).toMatch(/--mb-disabled-fg:\s*#cbd5e1;/);
+
+    // Design calibration (D26 §2.1 / 2026-12-08 real-device audit): waiting & danger text tokens.
+    const baseLight = css.match(/\n\.menubar-popover\s*\{([\s\S]*?)\}/)?.[1];
+    const baseDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(baseLight).toMatch(/--mb-waiting:\s*#92400e;/);
+    expect(baseLight).toMatch(/--mb-danger:\s*#b91c1c;/);
+    expect(baseDark).toMatch(/--mb-danger:\s*#fca5a5;/);
+
+    // U273 §4 / §6: high-contrast disabled ink targets ~4.2-4.8:1 on actual solid disabled
+    // surfaces and keeps clear luminance separation from enabled titles and detail lines.
+    const hexColor = (value: string) =>
+      [1, 3, 5].map((offset) => Number.parseInt(value.slice(offset, offset + 2), 16) / 255);
+    const luminance = (rgb: number[]) =>
+      [0.2126, 0.7152, 0.0722].reduce(
+        (sum, weight, index) =>
+          sum +
+          weight *
+            (rgb[index]! <= 0.04045 ? rgb[index]! / 12.92 : ((rgb[index]! + 0.055) / 1.055) ** 2.4),
+        0,
+      );
+    const ratio = (firstHex: string, secondHex: string) => {
+      const [low, high] = [luminance(hexColor(firstHex)), luminance(hexColor(secondHex))].sort(
+        (a, b) => a - b,
+      );
+      return (high + 0.05) / (low + 0.05);
+    };
+    const tokenHex = (block: string | undefined, name: string) => {
+      const value = block?.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6});`))?.[1];
+      expect(value, `${name} hex`).toBeTruthy();
+      return value!;
+    };
+    for (const [mode, baseBlock, solidBlock, contrastBlockSlice] of [
+      ["light", baseLight, solidLight, contrastLight],
+      ["dark", baseDark, solidDark, contrastDark],
+    ] as const) {
+      const disabledFg = tokenHex(contrastBlockSlice, "--mb-disabled-fg");
+      const disabledRowBg = tokenHex(baseBlock, "--mb-disabled-row-bg");
+      const disabledBtnBg = tokenHex(baseBlock, "--mb-disabled-bg");
+      const enabledTitle = tokenHex(solidBlock, "--mb-ink");
+      const enabledDetail = tokenHex(solidBlock, "--mb-ink-muted");
+
+      const vsRow = ratio(disabledFg, disabledRowBg);
+      const vsBtn = ratio(disabledFg, disabledBtnBg);
+      const vsTitle = ratio(disabledFg, enabledTitle);
+      const vsDetail = ratio(disabledFg, enabledDetail);
+
+      expect(vsRow, `${mode} disabled vs option row`).toBeGreaterThanOrEqual(4.2);
+      expect(vsRow, `${mode} disabled vs option row`).toBeLessThanOrEqual(4.8);
+      expect(vsBtn, `${mode} disabled vs button`).toBeGreaterThanOrEqual(4.2);
+      expect(vsBtn, `${mode} disabled vs button`).toBeLessThanOrEqual(4.8);
+      expect(vsTitle, `${mode} disabled vs enabled title`).toBeGreaterThanOrEqual(3);
+      expect(vsDetail, `${mode} disabled vs enabled detail`).toBeGreaterThanOrEqual(1.9);
+    }
 
     // MB-2 / MB-3 / MB-4: near-solid content cards (88% light / 86% dark), lightly translucent
     // header pills, and 100% solid overflow menu in glass mode.

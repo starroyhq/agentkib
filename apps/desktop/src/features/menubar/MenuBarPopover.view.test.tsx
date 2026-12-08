@@ -22,7 +22,11 @@ import type { WebAdminStatus } from "../../../electron/main/web/service";
 import { MenuBarPopover } from "./MenuBarPopover";
 
 const state = vi.hoisted(() => ({
+  runtime: true,
   indexEnabled: true,
+  usable: true,
+  refreshing: false,
+  error: undefined as unknown,
   material: "vibrancy" as PopoverMaterial,
   sessions: [] as ConversationSessionSummary[],
   snapshot: undefined as QuotaSnapshot | undefined,
@@ -31,7 +35,8 @@ const state = vi.hoisted(() => ({
 
 vi.mock("./use-popover", () => ({
   usePopoverOpen: () => ({ open: true, opened: 1 }),
-  usePopoverRuntime: () => ({ session_index_enabled: state.indexEnabled }),
+  usePopoverRuntime: () =>
+    state.runtime ? { session_index_enabled: state.indexEnabled } : undefined,
   usePopoverMaterial: () => state.material,
   usePopoverHeight: () => undefined,
 }));
@@ -42,9 +47,10 @@ vi.mock("@/core/conversation-bridge", async (original) => ({
 vi.mock("@/features/sessions/conversation-catalog", () => ({
   useConversationCatalog: () => ({
     sessions: state.sessions,
-    usable: true,
-    ready: true,
-    refreshing: false,
+    usable: state.usable,
+    ready: state.usable,
+    refreshing: state.refreshing,
+    error: state.error,
     accessDenied: false,
   }),
 }));
@@ -115,7 +121,11 @@ const home = homeSessionCopy("en-US");
 describe("menu bar popover", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
+    state.runtime = true;
     state.indexEnabled = true;
+    state.usable = true;
+    state.refreshing = false;
+    state.error = undefined;
     state.material = "vibrancy";
     state.sessions = [];
     state.snapshot = undefined;
@@ -477,8 +487,9 @@ async function renderPopoverWithTodos(
   });
   const client = new WebClient(transport);
   await client.access();
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+  const queryClient = new QueryClient();
+  const view = render(
+    <QueryClientProvider client={queryClient}>
       <UserTodoProvider client={client} access={access}>
         <MenuBarPopover />
       </UserTodoProvider>
@@ -486,6 +497,15 @@ async function renderPopoverWithTodos(
   );
   return {
     mutations,
+    rerenderPopover() {
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <UserTodoProvider client={client} access={access}>
+            <MenuBarPopover />
+          </UserTodoProvider>
+        </QueryClientProvider>,
+      );
+    },
     setEntries(entries: UserTodoEntry[], version: string) {
       snapshot = todoProjection(entries, version);
     },
@@ -495,7 +515,11 @@ async function renderPopoverWithTodos(
 describe("menu bar popover P13 user todos", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
+    state.runtime = true;
     state.indexEnabled = true;
+    state.usable = true;
+    state.refreshing = false;
+    state.error = undefined;
     state.material = "vibrancy";
     state.sessions = [];
     state.snapshot = undefined;
@@ -1041,5 +1065,114 @@ describe("menu bar popover P13 user todos", () => {
     await waitFor(() =>
       expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument(),
     );
+  });
+
+  it("shows active P13 todos ahead of catalog loading, error, or index-off notice without unmounting when catalog becomes ready", async () => {
+    // 1) Catalog still scanning while active todos are already available.
+    state.usable = false;
+    state.refreshing = true;
+    state.sessions = [];
+    const { rerenderPopover } = await renderPopoverWithTodos([todoEntry()]);
+
+    const todoToggle = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
+    expect(todoToggle).toBeVisible();
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    // Placeholder sits below the todo section while catalog loads.
+    expect(document.querySelector(".animate-pulse")).not.toBeNull();
+
+    // User expands the todo and drafts an option before catalog loads.
+    fireEvent.click(todoToggle);
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Catalog finishes loading with a running session: todo keeps its expansion & draft without jumping.
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [
+      {
+        id: "running-1",
+        workspace_id: "workspace",
+        agent: "codex",
+        title: "Build pipeline",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        continuation: { status: "running", executionLocation: "agentkib" },
+      },
+    ];
+    rerenderPopover();
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText(/Build pipeline|1 running|1 session/i)).toBeVisible();
+
+    // 2) Catalog read error: active todos stay visible above the error notice and remain jumpable.
+    cleanup();
+    state.usable = false;
+    state.refreshing = false;
+    state.error = new Error("catalog failed");
+    state.sessions = [];
+    await renderPopoverWithTodos([todoEntry()]);
+    const erroredTodo = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
+    expect(erroredTodo).toBeVisible();
+    expect(screen.getByText(/catalog failed/)).toBeVisible();
+    fireEvent.click(erroredTodo);
+    fireEvent.click(screen.getByRole("button", { name: todoCopy.viewSource }));
+    expect(shell.openMain).toHaveBeenCalledWith({
+      page: "sessions",
+      session_id: "lead-1",
+      turn_id: "turn-42",
+      configure_popover: false,
+    });
+
+    // 3) Session index disabled: active todos stay visible above index-off notice.
+    cleanup();
+    state.indexEnabled = false;
+    state.usable = true;
+    state.error = undefined;
+    await renderPopoverWithTodos([todoEntry()]);
+    expect(await screen.findByRole("button", { name: /#12 Offline merge strategy/ })).toBeVisible();
+    expect(screen.getByText(tr("menubar.indexOff"))).toBeVisible();
+
+    // 4) No active todos + catalog loading / error / index-off: keeps placeholder/notice, never shows allClear.
+    cleanup();
+    state.indexEnabled = true;
+    state.usable = false;
+    state.refreshing = true;
+    await renderPopoverWithTodos([]);
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    expect(document.querySelector(".animate-pulse")).not.toBeNull();
+
+    cleanup();
+    state.usable = false;
+    state.refreshing = false;
+    state.error = new Error("catalog failed");
+    await renderPopoverWithTodos([]);
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    expect(screen.getByText(/catalog failed/)).toBeVisible();
+
+    cleanup();
+    state.indexEnabled = false;
+    state.usable = true;
+    state.error = undefined;
+    await renderPopoverWithTodos([]);
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    expect(screen.getByText(tr("menubar.indexOff"))).toBeVisible();
+
+    // 5) No runtime at all: still shows whole placeholder even if todos exist.
+    cleanup();
+    state.runtime = false;
+    state.indexEnabled = true;
+    state.usable = true;
+    state.refreshing = false;
+    await renderPopoverWithTodos([todoEntry()]);
+    expect(
+      screen.queryByRole("button", { name: /#12 Offline merge strategy/ }),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector(".animate-pulse")).not.toBeNull();
   });
 });

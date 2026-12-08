@@ -58,12 +58,141 @@ it.each([
     expect(projectCatalogForClient({ sessions: [row] }, true, platform)).toEqual({
       sessions: [projected],
     });
+    expect(
+      projectCatalogForClient(
+        { sessions: [{ ...row, orchestrationDeleteProtected: true }] },
+        false,
+        platform,
+      ),
+    ).toEqual({
+      sessions: [{ ...projected, orchestrationDeleteProtected: true }],
+    });
     const update = { sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false, row };
     expect(
       scopeCatalogPatch({ updates: [update] }, [row.workspace_id], false, 2, platform),
     ).toEqual({
       updates: [{ ...update, row: projected }],
     });
+    expect(scopeCatalogPatch({ updates: [update] }, [row.workspace_id], true, 2, platform)).toEqual(
+      {
+        updates: [{ ...update, row: projected }],
+      },
+    );
+  },
+);
+
+it.each([
+  ["darwin", true],
+  ["linux", false],
+  ["win32", false],
+] as const)(
+  "projects Antigravity project roles in localSubscribe catalog patch events on %s",
+  async (platform, supported) => {
+    const row = {
+      id: "agy",
+      workspace_id: "project",
+      agent: "antigravity",
+      title: "Antigravity",
+      origin: "interactive",
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+      orchestrationDeleteProtected: true,
+    } as const;
+    const expectedRow = {
+      ...row,
+      projectAgent: { lead: supported, worker: supported },
+    };
+    const subId = "local-sub-1";
+    const tempDir = await mkdtemp(join(tmpdir(), "agentkib-local-sub-"));
+    const localHub = new ConversationHub(async (method) => {
+      if (method === RUNTIME_METHODS.sessionsUnsubscribe) return { ok: true };
+      return {
+        subscriptionId: subId,
+        cursor: "epoch-one:1",
+        events: [
+          {
+            protocolVersion: 2,
+            subscriptionId: subId,
+            sessionId: "",
+            runtimeBootId: "runtime-one",
+            epoch: "epoch-one",
+            seq: 1,
+            cursor: "epoch-one:1",
+            type: "invalidate",
+            payload: {
+              domains: ["catalog"],
+              catalogPatch: {
+                updates: [
+                  { sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false, row },
+                ],
+              },
+            },
+          },
+        ],
+      };
+    });
+    const localService = new WebAccessService({
+      conversationHub: localHub,
+      sharedControl: createWebControlState(),
+      dataDir: tempDir,
+      staticDir: tempDir,
+      projectAgentPlatform: platform,
+      runtimeRequest: async () => ({}),
+    });
+    const pushed: SessionStreamEvent[] = [];
+    try {
+      const subscription = await localService.localSubscribe("", undefined, (event) =>
+        pushed.push(event),
+      );
+      expect(subscription.events[0]?.payload).toEqual({
+        domains: ["catalog"],
+        catalogPatch: {
+          updates: [
+            {
+              sessionId: row.id,
+              workspaceId: row.workspace_id,
+              auxiliary: false,
+              row: expectedRow,
+            },
+          ],
+        },
+      });
+      localHub.notification("sessions.event", {
+        protocolVersion: 2,
+        subscriptionId: subId,
+        sessionId: "",
+        runtimeBootId: "runtime-one",
+        epoch: "epoch-one",
+        seq: 2,
+        cursor: "epoch-one:2",
+        type: "invalidate",
+        payload: {
+          domains: ["catalog"],
+          catalogPatch: {
+            updates: [{ sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false, row }],
+          },
+        },
+      });
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]?.payload).toEqual({
+        domains: ["catalog"],
+        catalogPatch: {
+          updates: [
+            {
+              sessionId: row.id,
+              workspaceId: row.workspace_id,
+              auxiliary: false,
+              row: expectedRow,
+            },
+          ],
+        },
+      });
+      await localHub.unsubscribe(subscription.subscriptionId);
+    } finally {
+      await localService.dispose();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   },
 );
 

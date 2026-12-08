@@ -582,6 +582,7 @@ export function SessionManagementRowMenu({
       {copy.cancel}
     </Button>
   );
+  const extraItems = canManage ? extraMenuItems?.(features) : null;
   const renameActions = (
     <>
       {cancel}
@@ -691,10 +692,10 @@ export function SessionManagementRowMenu({
               {readStateLabel}
             </DropdownMenuItem>
           )}
-          {canManage && extraMenuItems?.(features)}
+          {extraItems}
           {sidebar && (
             <>
-              {(offers("rename") || showPin || showReadStateMark || extraMenuItems) && (
+              {(offers("rename") || showPin || showReadStateMark || Boolean(extraItems)) && (
                 <DropdownMenuSeparator />
               )}
               {offers("fork") && (

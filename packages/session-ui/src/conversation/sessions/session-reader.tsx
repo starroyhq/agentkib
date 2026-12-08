@@ -380,7 +380,12 @@ export function SessionReader({
         update({ busy: false, failure: extractProjectAgentFailure(error, locale).phrase }),
     );
   };
-  const delegationPaused = isDelegationPaused(current);
+  const sessionProvider = resolveSessionProvider(
+    current?.id === selected ? current : undefined,
+    session.capabilities,
+  );
+  const delegationPaused =
+    sessionProvider?.projectAgent?.lead === true && isDelegationPaused(current);
   const composerSurface = sessionComposerSurface(current, access);
   const writerRestart = writerCleanupRestartRequired(
     selected,

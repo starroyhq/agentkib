@@ -327,6 +327,115 @@ describe("a session row's menu on the desktop", () => {
     expect(claudeRequest).toHaveBeenCalledTimes(1);
   });
 
+  it("reads host-projected projectAgent on desktop without checking platform and keeps release-only for an existing Lead", async () => {
+    features({});
+    // Normal Antigravity session with host-projected projectAgent.lead === false: hides Assign Workers and release.
+    open({
+      ...summary("antigravity"),
+      id: "agy-regular",
+      projectAgent: { lead: false, worker: false },
+    });
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+
+    // Existing Antigravity Lead with host-projected projectAgent.lead === false: hides Assign Workers, keeps release-only.
+    cleanup();
+    features({});
+    const onChanged = vi.fn();
+    claudeRequest.mockResolvedValue({ lead: null });
+    open(
+      {
+        ...summary("antigravity"),
+        id: "agy-lead",
+        projectAgent: { lead: false, worker: false },
+        orchestration: { role: "lead", workers: 1, paused: true },
+      },
+      { onChanged },
+    );
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    const releaseItem = screen.getByRole("menuitem", { name: "Stop being a Project Agent" });
+    fireEvent.click(releaseItem);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("The workers stay as ordinary sessions.");
+    // Cancel leaves the lead untouched.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(claudeRequest).not.toHaveBeenCalled();
+
+    // Confirm sends lead-release and refreshes.
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Stop being a Project Agent" }));
+    const confirmDialog = await screen.findByRole("alertdialog");
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Stop being a Project Agent" }),
+    );
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledExactlyOnceWith({
+        operation: "lead-release",
+        sessionId: "agy-lead",
+      }),
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+
+    // Host capabilities provider.projectAgent also overrides static declaration when row omits projectAgent.
+    cleanup();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "agy-cap-lead",
+      features: {},
+      provider: { projectAgent: { lead: false, worker: false } },
+    });
+    open({
+      ...summary("antigravity"),
+      id: "agy-cap-lead",
+      orchestration: { role: "lead", workers: 1, paused: true },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).toBeInTheDocument();
+
+    // Worker assignment dialog excludes candidates whose host-projected projectAgent.worker is false.
+    cleanup();
+    features({});
+    const codexLead = {
+      ...summary("codex"),
+      id: "codex-lead",
+      projectAgent: { lead: true, worker: true },
+    };
+    const agyUnsupported = {
+      ...summary("antigravity"),
+      id: "agy-worker",
+      title: "Antigravity Worker",
+      projectAgent: { lead: false, worker: false },
+    };
+    const devinWorker = {
+      ...summary("devin"),
+      id: "devin-worker",
+      title: "Devin Worker",
+      projectAgent: { lead: true, worker: true },
+    };
+    claudeRequest.mockReset().mockResolvedValue({
+      capable: true,
+      remaining: 2,
+      candidates: [{ sessionId: "devin-worker", reason: null }],
+    });
+    open(codexLead, { sessions: [codexLead, agyUnsupported, devinWorker] });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Assign Workers" }));
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledExactlyOnceWith({
+        operation: "lead-assignment-options",
+        sessionId: "codex-lead",
+        candidateIds: ["devin-worker"],
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Antigravity Worker" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Devin Worker" })).toBeVisible();
+  });
+
   it("names an untitled session as its row does", () => {
     render(
       <AppDialogProvider>

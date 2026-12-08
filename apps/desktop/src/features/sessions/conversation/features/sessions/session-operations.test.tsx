@@ -266,4 +266,80 @@ describe("registered host settings", () => {
     expect(screen.getByRole("switch", { name: backgroundLabel })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
   });
+
+  it("hides Project Agent panel when host projectAgent.lead is false, but keeps a release-only entry for an existing Lead", async () => {
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = {
+      ...session.current!,
+      agent: "antigravity",
+      projectAgent: { lead: false, worker: false },
+    };
+    session.capabilities = {
+      sessionId: session.selected,
+      features: {},
+      provider: {
+        ...sessionProviderDeclaration("antigravity")!,
+        projectAgent: { lead: false, worker: false },
+      },
+    } as SessionController["capabilities"];
+
+    const regularView = render(<View />);
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
+    );
+    regularView.unmount();
+
+    // Existing Lead on unsupported platform: release-only panel, hiding all other Project Agent controls.
+    session.current = {
+      ...session.current!,
+      orchestration: { role: "lead", workers: 1, paused: true },
+    };
+    requestBridge.mockImplementation(async ({ operation }: { operation: string }) => {
+      if (operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: session.selected,
+            paused: true,
+            reason: "platform-unsupported",
+            scope: { approvals: [], answers: false, maxAutoTurns: 25 },
+            workers: [
+              {
+                name: "w1",
+                sessionId: "worker-1",
+                status: "unavailable",
+                title: "Worker One",
+                lastReportAt: null,
+              },
+            ],
+            pendingReports: 1,
+          },
+        };
+      }
+      if (operation === "lead-release") return { lead: null };
+      return {};
+    });
+
+    render(<View />);
+    const releaseBtn = await screen.findByRole("button", { name: "Stop being a Project Agent" });
+    expect(releaseBtn).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause delegation" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Change settings…" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Worker One")).not.toBeInTheDocument();
+
+    fireEvent.click(releaseBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
+    await waitFor(() =>
+      expect(requestBridge).toHaveBeenCalledWith({
+        operation: "lead-release",
+        sessionId: session.selected,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("button", { name: "Make Project Agent" })).not.toBeInTheDocument();
+  });
 });

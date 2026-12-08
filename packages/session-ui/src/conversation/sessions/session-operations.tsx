@@ -5,6 +5,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -36,6 +37,10 @@ export function SessionOperations({
   session: SessionReceiptRecoveryProps["session"] &
     SessionTerminalPanelProps["session"] &
     Pick<ComponentProps<typeof ProjectAgentPanel>, "choose" | "formatCatalogTime"> & {
+      current?: Pick<
+        ConversationSessionSummary,
+        "id" | "agent" | "title" | "orchestration" | "projectAgent"
+      >;
       t: ComponentProps<typeof SessionDetailOperations>["labels"];
       embedded?: boolean;
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
@@ -59,6 +64,8 @@ export function SessionOperations({
     current?.id === selected ? current : undefined,
     capabilities,
   );
+  const existingLead = current?.id === selected && current.orchestration?.role === "lead";
+  const releaseOnlyLead = existingLead && provider?.projectAgent?.lead !== true;
   const hasExecutionControls = provider?.operations.execution === true;
   const providerDisabled = sessionProviderControlsDisabled(
     access,
@@ -96,30 +103,32 @@ export function SessionOperations({
                 unavailableReason={managementUnavailable}
               />
             )}
-            {provider?.projectAgent?.lead && (kind === "web" || access?.device?.manage) && (
-              <ProjectAgentPanel
-                key={selected}
-                locale={locale}
-                selected={selected}
-                choose={(sessionId) => {
-                  onOpenChange(false);
-                  return (onOpenProjectAgentSession ?? session.choose)(sessionId);
-                }}
-                formatCatalogTime={session.formatCatalogTime}
-                client={projectAgentClient}
-                device={access?.device}
-                providerDisabled={providerDisabled}
-                todoSource={
-                  current?.id === selected &&
-                  !(kind === "desktop" && "remote" in current && current.remote)
-                    ? current
-                    : undefined
-                }
-                onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
-                onOpenIntegrations={onOpenIntegrations}
-                onOpenWorkspaces={onOpenWorkspaces}
-              />
-            )}
+            {(provider?.projectAgent?.lead || releaseOnlyLead) &&
+              (kind === "web" || access?.device?.manage) && (
+                <ProjectAgentPanel
+                  key={selected}
+                  locale={locale}
+                  selected={selected}
+                  choose={(sessionId) => {
+                    onOpenChange(false);
+                    return (onOpenProjectAgentSession ?? session.choose)(sessionId);
+                  }}
+                  formatCatalogTime={session.formatCatalogTime}
+                  client={projectAgentClient}
+                  device={access?.device}
+                  providerDisabled={providerDisabled}
+                  releaseOnly={releaseOnlyLead}
+                  todoSource={
+                    current?.id === selected &&
+                    !(kind === "desktop" && "remote" in current && current.remote)
+                      ? current
+                      : undefined
+                  }
+                  onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
+                  onOpenIntegrations={onOpenIntegrations}
+                  onOpenWorkspaces={onOpenWorkspaces}
+                />
+              )}
           </>
         }
         controls={

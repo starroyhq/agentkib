@@ -1776,7 +1776,7 @@ export class WebClient {
 export type SessionManagementAction = "rename" | "archive" | "unarchive" | "delete" | "fork";
 export type SessionManagementFeatures = Partial<
   Record<SessionManagementAction, { available: boolean; reason?: string }>
-> & { sessionReason?: string };
+> & { sessionReason?: string; projectAgent?: SessionProjectAgentCapabilities };
 
 /**
  * The management actions the host reports for a session, read as its own view would. Only the
@@ -1790,9 +1790,10 @@ export async function sessionManagementFeatures(
   const agent = managedAgentOf(session.agent);
   if (!agent) return {};
   const capabilities = await client.sessionCapabilities(session.id, agent, signal);
-  const features: SessionManagementFeatures = capabilities.reason
-    ? { sessionReason: capabilities.reason }
-    : {};
+  const features: SessionManagementFeatures = {};
+  if (capabilities.reason) features.sessionReason = capabilities.reason;
+  if (capabilities.provider?.projectAgent)
+    features.projectAgent = capabilities.provider.projectAgent;
   for (const action of sessionManagementCapabilities(agent, capabilities)) {
     const feature = capabilities.features[action];
     if (feature) features[action] = feature;

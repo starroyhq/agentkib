@@ -52,10 +52,12 @@ function WebPanel({
   device,
   panelClient = client,
   todoSource,
+  releaseOnly,
 }: {
   device: DeviceGrants;
   panelClient?: ProjectAgentPanelClient;
   todoSource?: { id: string; title?: string };
+  releaseOnly?: boolean;
 }) {
   return (
     <SessionPlatformProvider platform={{ kind: "web", components } as SessionPlatform}>
@@ -67,6 +69,7 @@ function WebPanel({
         client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
         todoSource={todoSource}
+        releaseOnly={releaseOnly}
       />
     </SessionPlatformProvider>
   );
@@ -1208,5 +1211,39 @@ describe("Project Agent panel on Web", () => {
     expect(manageProjectAgent).toHaveBeenCalledTimes(1);
     expect(projectAgent).toHaveBeenCalledTimes(2);
     expect(screen.getByText("Outcome unconfirmed")).toBeInTheDocument();
+  });
+
+  it("renders only the release control in releaseOnly mode and hides panel without manage permission or when already released", async () => {
+    const worker = {
+      name: "api",
+      sessionId: "codex-1",
+      status: "idle",
+      title: "Legacy Worker",
+      lastReportAt: null,
+    };
+    // Without manage permission, releaseOnly renders nothing and skips reading.
+    const noManage = render(<WebPanel device={{ accessMode: "full", send: true }} releaseOnly />);
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(projectAgent).not.toHaveBeenCalled();
+    noManage.unmount();
+
+    // With manage permission on an existing Lead, only release is offered.
+    projectAgent.mockResolvedValueOnce(agent({ paused: true, workers: [worker] }));
+    render(<WebPanel device={full} releaseOnly />);
+    const release = await screen.findByRole("button", { name: "Stop being a Project Agent" });
+    expect(release).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Change settings…" })).toBeNull();
+    expect(screen.queryByText("Legacy Worker")).toBeNull();
+    manageProjectAgent.mockResolvedValueOnce({ lead: null });
+    fireEvent.click(release);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
+    });
+    expect(manageProjectAgent).toHaveBeenCalledExactlyOnceWith({
+      operation: "release",
+      sessionId: "lead-1",
+    });
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
   });
 });

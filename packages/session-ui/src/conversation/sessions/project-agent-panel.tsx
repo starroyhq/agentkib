@@ -290,6 +290,7 @@ export function ProjectAgentPanel({
   client,
   device,
   providerDisabled = false,
+  releaseOnly = false,
   todoSource,
   onConnectTerminal,
   onOpenIntegrations,
@@ -302,6 +303,8 @@ export function ProjectAgentPanel({
   client: ProjectAgentPanelClient;
   device?: Access["device"];
   providerDisabled?: boolean;
+  /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
+  releaseOnly?: boolean;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
   onConnectTerminal?: () => void;
@@ -361,6 +364,7 @@ export function ProjectAgentPanel({
   const confirmWorkspaceResume = desktopOperations?.confirmWorkspaceResume;
   const full = device?.accessMode === "full";
   const mayLead = full && !!device?.send && !!device.manage && !!device.advancedControl;
+  const mayRelease = desktop || (full && !!device?.manage);
   const leadUnavailableReason =
     leadEligibility && !leadEligibility.availability.available
       ? leadEligibility.availability.reason
@@ -435,7 +439,7 @@ export function ProjectAgentPanel({
   }
 
   useEffect(() => {
-    if (!selected) return;
+    if (!selected || (releaseOnly && !mayRelease)) return;
     let live = true;
     const read = () => refreshStatus(() => live);
     read();
@@ -445,7 +449,7 @@ export function ProjectAgentPanel({
       live = false;
       clearInterval(timer);
     };
-  }, [selected, refreshStatus]);
+  }, [selected, releaseOnly, mayRelease, refreshStatus]);
 
   // Desktop only mounts this panel for a user with local manage access.
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
@@ -465,7 +469,7 @@ export function ProjectAgentPanel({
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
-      agent?.paused && (mayTakeOver || desktop)
+      !releaseOnly && agent?.paused && (mayTakeOver || desktop)
         ? () => void run({ operation: "resume" })
         : undefined;
     return (
@@ -497,6 +501,39 @@ export function ProjectAgentPanel({
     maxAutoTurns: desktop && scope ? scope.maxAutoTurns : (scope?.maxAutoTurns ?? 25),
     stallMinutes: String(scope?.stallMinutes ?? DEFAULT_STALL_MINUTES),
   });
+
+  if (releaseOnly) {
+    if (!mayRelease || agent === null) return null;
+    return (
+      <OperationGroup title={text.title}>
+        <OperationRow className="flex-wrap gap-2">
+          {releasing ? (
+            <>
+              <p className="min-w-0 flex-1 basis-full text-xs leading-5">{text.releaseConfirm}</p>
+              <Button
+                variant="destructive"
+                className={touchTarget}
+                disabled={busy}
+                onClick={() =>
+                  void run({ operation: "release" }).then((done) => done && setReleasing(false))
+                }
+              >
+                {text.release}
+              </Button>
+              <Button variant="outline" className={touchTarget} onClick={() => setReleasing(false)}>
+                {text.cancel}
+              </Button>
+            </>
+          ) : (
+            <Button variant="ghost" className={mutedButtonClass} onClick={() => setReleasing(true)}>
+              {text.release}
+            </Button>
+          )}
+          {failure && <div className="basis-full">{renderFailure(failure)}</div>}
+        </OperationRow>
+      </OperationGroup>
+    );
+  }
 
   if (editingRoleWorker && supportsRoleEditing) {
     const canEditRole = !providerDisabled && mayTakeOver;
@@ -680,7 +717,6 @@ export function ProjectAgentPanel({
   ];
   const recovering = agent.paused && agent.recovering === true;
   const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
-  const mayRelease = desktop || (full && !!device?.manage);
   const mayStop = desktop || (full && !!device?.send);
   const workerNames = new Map(agent.workers.map((worker) => [worker.sessionId, worker.name]));
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];

@@ -3,6 +3,7 @@ import type {
   ConversationCompactionTrigger,
   ConversationEventKind,
   ConversationReadState,
+  SessionProjectAgentCapabilities,
 } from "@agentkib/runtime-protocol";
 import type { AppUpdateAvailability } from "../../electron/api/app-updates";
 export type {
@@ -1275,6 +1276,8 @@ export interface ConversationSessionSummary {
   forked_from_session_id?: string;
   availability: SessionAvailability;
   worktree?: SessionWorktree;
+  /** Host-projected Project Agent lead/worker capabilities for the current host platform. */
+  projectAgent?: SessionProjectAgentCapabilities;
   /** A Project Agent, or a Worker one directs; absent otherwise and on older hosts. */
   orchestration?: SessionOrchestration;
 }

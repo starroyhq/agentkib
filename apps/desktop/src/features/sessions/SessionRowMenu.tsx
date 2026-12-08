@@ -1,6 +1,8 @@
 import { useState, type ComponentProps } from "react";
-import { Users } from "lucide-react";
+import { UserMinus, Users } from "lucide-react";
 import {
+  extractProjectAgentFailure,
+  projectAgentCopy,
   SessionManagementRowMenu,
   useKeepWindowedSessionRow,
   type SessionManagementRowMenuProps,
@@ -44,6 +46,7 @@ import { remoteReadStateClient } from "@/features/remote/remote-read-state";
 import { applyDesktopReadState } from "./conversation-catalog";
 import { desktopReadScope, useDesktopReadScope } from "./read-state-scope";
 import { Dialog as SessionDialog } from "./conversation/components/dialog";
+import { desktopProjectAgentClient } from "./conversation/features/sessions/project-agent-adapter";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
@@ -129,14 +132,37 @@ export function SessionRowMenu({
   const dialogs = useAppDialogs();
   const [client] = useState(createDesktopConversationClient);
   const [assigningWorkers, setAssigningWorkers] = useState(false);
-  useKeepWindowedSessionRow(assigningWorkers);
+  const [releasingLead, setReleasingLead] = useState(false);
+  const [releaseBusy, setReleaseBusy] = useState(false);
+  const [releaseError, setReleaseError] = useState("");
+  useKeepWindowedSessionRow(assigningWorkers || releasingLead);
   const assignment = workerAssignmentCopy[locale];
-  const offersAssignment = sessionProviderDeclaration(session.agent)?.projectAgent?.lead === true;
+  const projectAgentText = projectAgentCopy(locale);
+  const isExistingLead = session.orchestration?.role === "lead" && !session.remote;
+  const rowProjectAgent =
+    session.projectAgent ?? sessionProviderDeclaration(session.agent)?.projectAgent;
   const assignmentUnavailable =
     session.orchestration?.role === "worker" ||
     session.availability !== "readable" ||
     session.archived ||
     session.sidechain;
+  const confirmReleaseLead = async () => {
+    if (releaseBusy) return;
+    setReleaseBusy(true);
+    setReleaseError("");
+    try {
+      await desktopProjectAgentClient.manageProjectAgent({
+        sessionId: session.id,
+        operation: "release",
+      });
+      setReleasingLead(false);
+      onChanged?.();
+    } catch (error) {
+      setReleaseError(extractProjectAgentFailure(error, locale).phrase);
+    } finally {
+      setReleaseBusy(false);
+    }
+  };
   const currentScope = useDesktopReadScope();
   const readStateMark: SessionManagementRowMenuProps["readStateMark"] = session.remote
     ? {
@@ -206,25 +232,38 @@ export function SessionRowMenu({
         triggerClassName="session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
         triggerSize="sm"
         iconSize={15}
-        extraMenuItems={
-          offersAssignment
-            ? (features) => {
-                const providerDisabled =
-                  session.agent === "antigravity" &&
-                  (!features || features.sessionReason === "antigravity-acp-disabled");
-                const disabled = assignmentUnavailable || providerDisabled;
-                return (
-                  <DropdownMenuItem
-                    disabled={disabled}
-                    onClick={() => !disabled && setAssigningWorkers(true)}
-                  >
-                    <Users aria-hidden="true" />
-                    {assignment.menu}
-                  </DropdownMenuItem>
-                );
-              }
-            : undefined
-        }
+        extraMenuItems={(features) => {
+          const projectAgent = features?.projectAgent ?? rowProjectAgent;
+          if (projectAgent?.lead === true) {
+            const providerDisabled =
+              session.agent === "antigravity" &&
+              (!features || features.sessionReason === "antigravity-acp-disabled");
+            const disabled = assignmentUnavailable || providerDisabled;
+            return (
+              <DropdownMenuItem
+                disabled={disabled}
+                onClick={() => !disabled && setAssigningWorkers(true)}
+              >
+                <Users aria-hidden="true" />
+                {assignment.menu}
+              </DropdownMenuItem>
+            );
+          }
+          if (isExistingLead) {
+            return (
+              <DropdownMenuItem
+                onClick={() => {
+                  setReleaseError("");
+                  setReleasingLead(true);
+                }}
+              >
+                <UserMinus aria-hidden="true" />
+                {projectAgentText.release}
+              </DropdownMenuItem>
+            );
+          }
+          return null;
+        }}
         RenameDialog={RenameDialog}
         RenameFooter={DialogFooter}
         DeleteDialog={DeleteDialog}
@@ -245,6 +284,46 @@ export function SessionRowMenu({
           onOpenWorkspaces={onOpenWorkspaces}
           onOpenLeadPanel={onOpenLeadPanel}
         />
+      )}
+      {releasingLead && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !releaseBusy) setReleasingLead(false);
+          }}
+        >
+          <AlertDialogContent className="w-[calc(100%-2rem)] rounded-2xl p-6 shadow-xl data-[size=default]:sm:max-w-lg">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-lg font-semibold">
+                {projectAgentText.release}
+              </AlertDialogTitle>
+              <AlertDialogDescription>{projectAgentText.releaseConfirm}</AlertDialogDescription>
+            </AlertDialogHeader>
+            {releaseError && (
+              <p role="alert" className="text-sm text-destructive-text">
+                {releaseError}
+              </p>
+            )}
+            <AlertDialogFooter className="m-0 flex-row justify-end gap-2 border-0 bg-transparent p-0">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={releaseBusy}
+                onClick={() => setReleasingLead(false)}
+              >
+                {projectAgentText.cancel}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={releaseBusy}
+                onClick={() => void confirmReleaseLead()}
+              >
+                {projectAgentText.release}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       )}
     </>
   );

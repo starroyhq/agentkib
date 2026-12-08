@@ -302,24 +302,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               kind: "subagent",
               childId: pairedChild?.id,
               title: "Paired child",
-              startedAt: pairedTask?.startedAt,
             }),
             expect.objectContaining({ kind: "subagent", title: "Other child" }),
-            expect.objectContaining({ kind: "background-task", title: "Only tool matches" }),
-            expect.objectContaining({ kind: "background-task", title: "Only task matches" }),
+            expect.objectContaining({ kind: "subagent", title: "Only tool matches" }),
+            expect.objectContaining({ kind: "subagent", title: "Only task matches" }),
           ]),
         );
-        const complete = withSessionActivities(
-          live as unknown as Record<string, unknown>,
-          catalog,
-        ).activities;
+        const complete = withSessionActivities(live as unknown as Record<string, unknown>, catalog)
+          .activities as NonNullable<Live["activities"]>;
         expect(complete).toHaveLength(5);
         expect(complete).toEqual(
           expect.arrayContaining([
-            expect.objectContaining({ id: pairedChild?.id, startedAt: pairedTask?.startedAt }),
+            expect.objectContaining({ id: pairedChild?.id, childId: pairedChild?.id }),
             expect.objectContaining({ id: historicChild?.id, childId: historicChild?.id }),
           ]),
         );
+        for (const activities of [live.activities!, complete]) {
+          expect(new Set(activities.map(({ id }) => id)).size).toBe(activities.length);
+          expect(activities.find(({ id }) => id === pairedChild?.id)).not.toHaveProperty(
+            "startedAt",
+          );
+          for (const title of ["Only tool matches", "Only task matches"]) {
+            const unverified = activities.find((activity) => activity.title === title);
+            expect(unverified).toMatchObject({ kind: "subagent", title });
+            expect(unverified?.id).not.toBe(pairedChild?.id);
+            expect(unverified).not.toHaveProperty("childId");
+          }
+        }
         const wire = JSON.stringify([live, complete]);
         for (const native of [paired, taskOnly, mismatchedTool, mismatchedTask, nativeAgentId])
           expect(wire).not.toContain(native);

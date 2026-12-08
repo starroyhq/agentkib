@@ -86,7 +86,32 @@ export type PendingSendPreview = PendingSend & {
   nativeMessageId?: string;
 };
 
-export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
+export type ControlNotice =
+  | "accepted"
+  | "uncertain"
+  | "notDispatched"
+  | "interactionExpired"
+  | "interactionHandledElsewhere";
+/** Expected client card state for a rejected interaction submission without automatic replay. */
+export type InteractionRefusalCardState =
+  | "expired"
+  | "handled-elsewhere"
+  | "not-delivered"
+  | "checking";
+
+export function classifyInteractionRefusal(error: unknown): InteractionRefusalCardState {
+  if (error instanceof ApiError) {
+    if (error.code === REMOTE_ERROR_CODES.interactionExpired) {
+      return error.reason === REMOTE_ERROR_CODES.interactionHandledElsewhere
+        ? "handled-elsewhere"
+        : "expired";
+    }
+    if (error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
+      return "not-delivered";
+    }
+  }
+  return "checking";
+}
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
 type CodexSettingsRecoveryReason =
@@ -1356,14 +1381,25 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);
-      const refused = e instanceof ApiError && e.controlOutcome === "not-dispatched";
+      const interactionRefusal =
+        card && !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded)
+          ? classifyInteractionRefusal(e)
+          : undefined;
+      const interactionStale =
+        interactionRefusal === "expired" || interactionRefusal === "handled-elsewhere"
+          ? interactionRefusal
+          : undefined;
+      const refused =
+        (e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) ||
+        interactionStale !== undefined;
       if (refused) sendPreviews.drop(requestId, scope, id);
       else {
         const uncertainPreview = previewForRequest(false);
         if (scope && uncertainPreview && canRetainPreview)
           sendPreviews.put(scope, id, uncertainPreview);
       }
-      if (refused && e.code !== "access_ended") handleRefusal?.();
+      if (refused && !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded))
+        handleRefusal?.();
       if (scope && refused) {
         try {
           forgetPending(scope, requestId);
@@ -1373,18 +1409,28 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       if (g === generation.current) {
-        if (e instanceof ApiError && e.code === "access_ended") {
+        if (e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded) {
           fail(e, g);
         } else {
           setControlReady(false);
           refreshRequired.current = true;
-          if (refused) {
+          if (interactionStale) {
+            setNotice(
+              interactionStale === "handled-elsewhere"
+                ? "interactionHandledElsewhere"
+                : "interactionExpired",
+              undefined,
+              kind,
+            );
+            if (enteredTransport) await refresh();
+            else void refresh().catch((error) => fail(error, g));
+          } else if (refused) {
             setNotice(
               "notDispatched",
               sessionControlRefusalReason(
                 catalogSessions.current.find((session) => session.id === id)?.agent,
-                e.reason,
-                e.code,
+                e instanceof ApiError ? e.reason : undefined,
+                e instanceof ApiError ? e.code : undefined,
               ),
               kind,
             );

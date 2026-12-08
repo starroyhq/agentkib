@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useDelayedBusy } from "./delayed-busy";
 import type { SessionSurface } from "./session-surface-copy";
 import type { InteractionOutcome } from "./interaction-outcomes";
@@ -73,6 +73,8 @@ export interface InteractionDockProps {
   busy: boolean;
   /** Why the host refused the last decision sent from a card; shown on that card. */
   failure?: string;
+  /** Terminal stale state reported by the host when a card's submission was refused as expired or handled elsewhere. */
+  refusedStale?: "expired" | "handled-elsewhere";
   /**
    * Said for a few seconds on a card whose request went away without this card answering it,
    * such as one answered in the agent's own client.
@@ -395,6 +397,7 @@ export function InteractionDock({
   items,
   busy,
   failure,
+  refusedStale,
   vanished,
   terminalAction,
   focusKey,
@@ -412,42 +415,65 @@ export function InteractionDock({
   const [pending, setPending] = useState<{ itemKey: string; choiceKey?: string }>();
   const [failedKey, setFailedKey] = useState<string>();
   const [lastChoices, setLastChoices] = useState<Record<string, string | undefined>>({});
-  const [ghosts, setGhosts] = useState<InteractionDockItem[]>([]);
+  const [ghosts, setGhosts] = useState<Array<InteractionDockItem & { fromRefusal?: true }>>([]);
+  const [dismissedRefusals, setDismissedRefusals] = useState<string[]>([]);
   const attempting = useRef(false);
+  const lastAttempted = useRef<InteractionDockItem | undefined>(undefined);
   const previous = useRef<InteractionDockItem[]>([]);
   const answered = useRef(new Set<string>());
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const scheduleGhosts = useCallback(
+    (entries: InteractionDockItem[], stale: InteractionStaleState, fromRefusal?: true) => {
+      if (!entries.length) return;
+      const entryKeys = new Set(entries.map((item) => item.key));
+      setGhosts((list) => [
+        ...list.filter((ghost) => !entryKeys.has(ghost.key)),
+        ...entries.map((item) => ({
+          ...item,
+          enabled: false,
+          stale,
+          notice: undefined,
+          ...(fromRefusal ? { fromRefusal: true as const } : {}),
+        })),
+      ]);
+      for (const key of entryKeys) {
+        clearTimeout(timers.current.get(key));
+        timers.current.set(
+          key,
+          setTimeout(() => {
+            timers.current.delete(key);
+            setGhosts((list) => list.filter((ghost) => ghost.key !== key));
+            if (fromRefusal) {
+              setDismissedRefusals((list) => (list.includes(key) ? list : [...list, key]));
+            }
+          }, 5000),
+        );
+      }
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!refusedStale) return;
+    const target = lastAttempted.current;
+    if (!target) return;
+    lastAttempted.current = undefined;
+    setFailedKey((current) => (current === target.key ? undefined : current));
+    setCurrentKey(target.key);
+    scheduleGhosts([target], refusedStale, true);
+  }, [refusedStale, scheduleGhosts]);
   useEffect(() => {
     const present = new Set(items.map((item) => item.key));
     const gone = previous.current.filter(
       (item) =>
         !present.has(item.key) &&
         !answered.current.has(item.key) &&
+        !timers.current.has(item.key) &&
         !(item.kind === "question" && item.readOnly),
     );
     previous.current = items;
     if (!vanished || !gone.length) return;
-    const goneKeys = new Set(gone.map((item) => item.key));
-    setGhosts((list) => [
-      ...list.filter((ghost) => !goneKeys.has(ghost.key)),
-      ...gone.map((item) => ({
-        ...item,
-        enabled: false,
-        stale: vanished.text,
-        notice: undefined,
-      })),
-    ]);
-    for (const key of goneKeys) {
-      clearTimeout(timers.current.get(key));
-      timers.current.set(
-        key,
-        setTimeout(() => {
-          timers.current.delete(key);
-          setGhosts((list) => list.filter((ghost) => ghost.key !== key));
-        }, 5000),
-      );
-    }
-  }, [items, vanished]);
+    scheduleGhosts(gone, vanished.text);
+  }, [items, vanished, scheduleGhosts]);
   useEffect(() => {
     const pendingTimers = timers.current;
     return () => pendingTimers.forEach((timer) => clearTimeout(timer));
@@ -469,9 +495,15 @@ export function InteractionDock({
     // Another control action started, so an earlier refusal no longer describes this card.
     if (busy && !attempting.current) setFailedKey(undefined);
   }, [busy]);
+  const refusedGhostByKey = new Map(
+    ghosts.filter((ghost) => ghost.fromRefusal).map((ghost) => [ghost.key, ghost]),
+  );
+  const visibleItems = items
+    .filter((item) => !dismissedRefusals.includes(item.key))
+    .map((item) => refusedGhostByKey.get(item.key) ?? item);
   const shown = [
-    ...items,
-    ...ghosts.filter((ghost) => !items.some((item) => item.key === ghost.key)),
+    ...visibleItems,
+    ...ghosts.filter((ghost) => !visibleItems.some((item) => item.key === ghost.key)),
   ];
   if (!shown.length) return null;
   const found = shown.findIndex((item) => item.key === currentKey);
@@ -482,15 +514,26 @@ export function InteractionDock({
     count: shown.length,
     go: (next: number) => setCurrentKey(shown[next]?.key),
   };
-  const run = async (itemKey: string, choiceKey: string | undefined, action: () => unknown) => {
+  const run = async (
+    item: InteractionDockItem,
+    choiceKey: string | undefined,
+    action: () => unknown,
+  ) => {
     if (pending) return;
+    const itemKey = item.key;
     answered.current.add(itemKey);
+    lastAttempted.current = item;
     attempting.current = true;
     setFailedKey(undefined);
     setLastChoices((prev) => ({ ...prev, [itemKey]: choiceKey }));
     setPending({ itemKey, choiceKey });
     try {
-      if ((await action()) !== true) setFailedKey(itemKey);
+      const ok = (await action()) === true;
+      if (ok) {
+        if (lastAttempted.current?.key === itemKey) lastAttempted.current = undefined;
+      } else if (!timers.current.has(itemKey)) {
+        setFailedKey(itemKey);
+      }
     } finally {
       attempting.current = false;
       setPending(undefined);
@@ -539,7 +582,7 @@ export function InteractionDock({
             terminalAction={item.terminalOwned ? terminalAction : undefined}
             pager={pager}
             onCollapse={onDismiss ?? (() => setCollapsedWith(keys))}
-            onChoose={(choice) => void run(item.key, choice.key, () => onChoose(item, choice))}
+            onChoose={(choice) => void run(item, choice.key, () => onChoose(item, choice))}
           />
         ) : (
           <QuestionCard
@@ -559,7 +602,7 @@ export function InteractionDock({
             pager={pager}
             onCollapse={onDismiss ?? (() => setCollapsedWith(keys))}
             onAnswer={(answers, answerNotes) =>
-              void run(item.key, undefined, () =>
+              void run(item, undefined, () =>
                 answerNotes ? onAnswer(item, answers, answerNotes) : onAnswer(item, answers),
               )
             }

@@ -177,8 +177,15 @@ export function SessionInteractionDock({
       }
     />
   );
+  const refusedStale =
+    fromCard && notice === "interactionExpired"
+      ? ("expired" as const)
+      : fromCard && notice === "interactionHandledElsewhere"
+        ? ("handled-elsewhere" as const)
+        : undefined;
   return (
     <InteractionDock
+      key={selected}
       locale={locale}
       surface={surface}
       terminalAction={terminalAction}
@@ -196,6 +203,7 @@ export function SessionInteractionDock({
       )}
       busy={busy}
       failure={fromCard && notice === "notDispatched" ? t.sendFailed : undefined}
+      refusedStale={refusedStale}
       vanished={vanished}
       focusKey={isInteraction(modal) ? interactionKey(modal) : undefined}
       onFocused={focused}

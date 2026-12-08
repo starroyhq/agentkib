@@ -477,10 +477,12 @@ export {
 } from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
+  classifyInteractionRefusal,
   sessionControlRefusalReason,
   createSessionControl,
   type ControlKind,
   type ControlNotice,
+  type InteractionRefusalCardState,
   type NotDispatchedReason,
 } from "./session-control";
 export {

@@ -1,9 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Approval, UserQuestionRequest } from "@agentkib/web-client";
+import { ApiError, type Approval, type UserQuestionRequest } from "@agentkib/web-client";
 import {
   answerRequestBody,
   approvalCardModel,
+  classifyInteractionRefusal,
   displayCommand,
   interactionCardCopy,
   InteractionDock,
@@ -13,6 +14,7 @@ import {
   type InteractionLocale,
   type InteractionNotice,
 } from "@agentkib/session-ui";
+import interactionRefusalFixture from "../../../../../packages/runtime-protocol/test/fixtures/interaction-refusals.json";
 
 afterEach(cleanup);
 
@@ -1276,6 +1278,143 @@ describe("approval card", () => {
       expect(onChoose).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("classifies every host response in interaction-refusals.json identically to the shared contract", () => {
+    for (const scenario of interactionRefusalFixture.scenarios) {
+      const error = new ApiError(
+        scenario.response.httpStatus,
+        scenario.response.error,
+        scenario.response.controlOutcome as ConstructorParameters<typeof ApiError>[2],
+        (scenario.response.reason ?? undefined) as ConstructorParameters<typeof ApiError>[3],
+      );
+      expect(classifyInteractionRefusal(error), scenario.id).toBe(scenario.expected.cardState);
+    }
+  });
+
+  it("keeps a clicked card visible for 5 seconds as a dimmed ghost when refusedStale is reported", async () => {
+    vi.useFakeTimers();
+    try {
+      const onAnswer = vi.fn().mockResolvedValue(undefined);
+      const item: InteractionDockItem = {
+        kind: "question",
+        key: "q-refused-expired",
+        request: single,
+        enabled: true,
+      };
+      const view = render(
+        <InteractionDock
+          locale="zh-CN"
+          items={[item]}
+          busy={false}
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+      await vi.waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+
+      // Host drops item on refresh and reports interaction_expired via refusedStale.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[]}
+          busy={false}
+          refusedStale="expired"
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      const stalePill = screen.getByText("已失效");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "方案 A" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("已失效")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByRole("region", { name: "有问题待回答" })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never renders '未送达' on approval or question cards whose outcome is unknown even when failure text is supplied", async () => {
+    const onChoose = vi.fn().mockResolvedValue(undefined);
+    const approvalItem: InteractionDockItem = {
+      kind: "approval",
+      key: "a-unknown-no-fail",
+      model: model(command, "zh-CN"),
+      enabled: true,
+    };
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[approvalItem]}
+        busy={false}
+        failure="未送达"
+        onChoose={onChoose}
+        onAnswer={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "允许一次" }));
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(1));
+
+    for (const outcome of ["checking", "unconfirmed"] as const) {
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...approvalItem, enabled: false, outcome }]}
+          busy={false}
+          failure="未送达"
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(document.querySelector("[data-interaction-failure]")).toBeNull();
+    }
+    view.unmount();
+
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    const questionItem: InteractionDockItem = {
+      kind: "question",
+      key: "q-unknown-no-fail",
+      request: single,
+      enabled: true,
+    };
+    const qView = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[questionItem]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+
+    for (const outcome of ["checking", "unconfirmed"] as const) {
+      qView.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...questionItem, enabled: false, outcome }]}
+          busy={false}
+          failure="未送达"
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(document.querySelector("[data-interaction-failure]")).toBeNull();
     }
   });
 });

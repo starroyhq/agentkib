@@ -47,10 +47,6 @@ import {
   type CodexQuestionnaireOutput,
 } from "./agents/codex/codex-question-history";
 import {
-  codexWorkerDispatchOutput,
-  codexWorkerDispatchTool,
-} from "./agents/codex/codex-worker-dispatch-history";
-import {
   compatibleEvents,
   hasText,
   messageText,
@@ -86,10 +82,30 @@ interface ToolResult {
   claude?: ClaudeToolResult;
   questionnaire?: ReturnType<typeof claudeQuestionHistoryResult>;
   codexAnswers?: CodexQuestionnaireOutput;
-  codexDispatch?: string | null;
+  /** Undefined until an output is seen, null when the evidence cannot be verified. */
+  nativeOutput?: { text: string; turn: string | null } | null;
   /** Codex items recorded inside this call, such as code-mode `exec`. */
   children?: number;
   bytes?: number;
+}
+
+export interface TranscriptToolOutput {
+  readOutput(output: unknown): string | undefined;
+  detail(name: string, namespace: unknown, output: string): NormalizedToolCall | undefined;
+}
+
+function rememberNativeOutput(entry: ToolResult, text: string | undefined, turn: string | null) {
+  const previous = entry.nativeOutput;
+  if (
+    text === undefined ||
+    previous === null ||
+    (previous && (previous.text !== text || (previous.turn && turn && previous.turn !== turn)))
+  ) {
+    entry.nativeOutput = null;
+    return;
+  }
+  if (!previous) entry.bytes = (entry.bytes ?? 0) + Buffer.byteLength(text);
+  entry.nativeOutput = { text, turn: previous?.turn ?? turn };
 }
 
 type ToolQuestionHistory = (
@@ -820,11 +836,12 @@ export function parseEventRecord(
   page: ConversationEvent[],
   images: ConversationImage[] = [],
   endOffset?: number,
+  toolOutput?: TranscriptToolOutput,
 ): string | number | undefined {
   const rules = nativeHistoryRules[state.format];
   const start = rules?.turnStart(row, offset);
   const from = state.pending.length;
-  parseRecord(state, offset, row, page, images, endOffset);
+  parseRecord(state, offset, row, page, images, endOffset, toolOutput);
   if (rules?.groupByOpeningRecord && row.isSidechain === true) {
     // A visible branch in the same file cannot borrow a main-thread opener.
     if (state.pending.length > from) state.turnRangeStart = page.length + state.pending.length;
@@ -857,6 +874,7 @@ function parseRecord(
   page: ConversationEvent[],
   images: ConversationImage[],
   endOffset: number | undefined,
+  toolOutput: TranscriptToolOutput | undefined,
 ): void {
   if (state.format !== "codex" && state.format !== "claude-code") {
     for (const event of compatibleEvents(state.format, offset, row)) state.pending.push(event);
@@ -1316,12 +1334,15 @@ function parseRecord(
     const name = stringValue(payload.name) ?? "tool";
     const functionCall = payload.type === "function_call";
     const matched = functionCall && id ? state.tools.get(hash(id)) : undefined;
+    const output = matched?.nativeOutput;
     if (
-      matched?.codexDispatch &&
+      matched &&
+      output &&
+      toolOutput &&
       !matched.detail &&
-      (turn === null || matched.turn === null || turn === matched.turn)
+      (turn === null || output.turn === null || turn === output.turn)
     ) {
-      matched.detail = codexWorkerDispatchTool(name, payload.namespace, matched.codexDispatch);
+      matched.detail = toolOutput.detail(name, payload.namespace, output.text);
     }
     tool(
       state,
@@ -1348,13 +1369,11 @@ function parseRecord(
         entry.codexAnswers = answers;
         entry.bytes = (entry.bytes ?? 0) + jsonBytes(answers);
       }
-      const dispatch = codexWorkerDispatchOutput(payload.output);
-      if (dispatch && entry.codexDispatch === undefined) {
-        entry.codexDispatch = dispatch;
-        entry.bytes = (entry.bytes ?? 0) + Buffer.byteLength(dispatch);
-      } else if (dispatch && entry.codexDispatch !== dispatch) {
-        entry.codexDispatch = null;
-      }
+    }
+    if (entry && toolOutput && entry.nativeOutput !== null) {
+      const output =
+        payload.type === "function_call_output" ? toolOutput.readOutput(payload.output) : undefined;
+      rememberNativeOutput(entry, output, turn);
     }
     if (id) openCall(state, hash(id), turn);
   } else if (

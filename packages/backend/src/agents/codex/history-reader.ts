@@ -11,6 +11,7 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
 
 async function withPlainRollout<T>(
   file: string,
@@ -146,7 +147,7 @@ export function createCodexHistoryReader({
           offset,
           count,
           "codex",
-          { workspace, cwd: native.cwd ?? workspace },
+          { workspace, cwd: native.cwd ?? workspace, toolOutput: codexWorkerDispatchOutput },
           retain,
           imageScope(native, workspace),
           imageScanBudget,

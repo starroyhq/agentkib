@@ -9,7 +9,7 @@ const antigravityNames = new Set([
 const uuid = z.string().uuid();
 const outputByteLimit = 16 * 1024;
 
-function parseOutput(value: unknown): Record<string, unknown> | undefined {
+export function parseWorkerDispatchOutput(value: unknown): Record<string, unknown> | undefined {
   if (
     typeof value !== "string" ||
     value.length > outputByteLimit ||
@@ -25,14 +25,14 @@ function parseOutput(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function workerDispatchRequestIdFromOutput(output: unknown): string | undefined {
-  const value = typeof output === "string" ? parseOutput(output) : output;
+  const value = typeof output === "string" ? parseWorkerDispatchOutput(output) : output;
   if (!isObject(value) || !Object.hasOwn(value, "requestId")) return undefined;
   const result = uuid.safeParse(value.requestId);
   return result.success ? result.data : undefined;
 }
 
 function antigravityRequestId(output: unknown): string | undefined {
-  const result = parseOutput(output);
+  const result = parseWorkerDispatchOutput(output);
   if (!result) return undefined;
   // ACP replay combines its two output representations in this envelope.
   if (

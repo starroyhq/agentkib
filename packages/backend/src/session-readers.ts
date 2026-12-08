@@ -414,6 +414,15 @@ export class SessionReaders {
       ? this.nativeHistory.read("devin-model", [this.#devin.database(), nativeRef])
       : this.#devin.model(nativeRef);
   }
+  devinManagementSnapshot(nativeRef: string, workspace: string) {
+    return this.nativeHistory
+      ? this.nativeHistory.read("devin-managementSnapshot", [
+          this.#devin.database(),
+          nativeRef,
+          workspace,
+        ])
+      : this.#devin.managementSnapshot(nativeRef, workspace);
+  }
   devinLastContextInput(nativeRef: string, workspace: string, model: string) {
     return this.nativeHistory
       ? this.nativeHistory.read("devin-lastContextInput", [

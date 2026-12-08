@@ -43,6 +43,7 @@ import {
 import { requestProjectAgent } from "./project-agent-request";
 import { traceHostControlReceived, traceHostQueueAdmission } from "./request-trace";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
+import { captureDeletedSessionUploads } from "./deleted-session-uploads";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
   canDeleteOwnerWait,
@@ -237,6 +238,30 @@ export async function admitSessionAction(
       else svc.grant(hash, permission);
     }
   }
+  let removeDeletedUploads: ActionAdmission["removeDeletedUploads"];
+  if (operation === "delete") {
+    // The upload store can wait on a streaming upload. Reserve Web admission only afterwards.
+    const grantStamp = svc.grantStamp(hash);
+    const captured = await captureDeletedSessionUploads(svc.attachmentStore, sessionId);
+    if (captured === "timed-out") {
+      control.priorUncertain ||= svc.requests.has(requestId);
+      throw HttpError.fromContract(
+        control.priorUncertain
+          ? REMOTE_ERROR_CONTRACT.outcomeUnknown
+          : REMOTE_ERROR_CONTRACT.operationBusy,
+      );
+    }
+    removeDeletedUploads = captured;
+    if ((await codexScope(svc, sessionId, hash, !generic)) !== workspaceId)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const current = svc.grant(hash, permission);
+    if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (grantStamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (!svc.controlsEnabled(sessionId, current))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
+  }
   if (svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
@@ -253,6 +278,7 @@ export async function admitSessionAction(
     sessionId,
     requestId,
     workspaceId,
+    removeDeletedUploads,
     legacyCodex: !generic,
     opensPicker,
     settingsControl,
@@ -809,6 +835,7 @@ async function dispatchSessionAction(
     sessionId,
     requestId,
     workspaceId,
+    removeDeletedUploads,
     opensPicker,
     settingsControl,
   } = admission;
@@ -853,6 +880,9 @@ async function dispatchSessionAction(
     operation,
     deviceId: current.id,
     workspaceId,
+    ...(removeDeletedUploads && {
+      deletedUploads: { runtimeBootId: params.runtimeBootId, remove: removeDeletedUploads },
+    }),
   });
   dispatch.dispatched = true;
   control.dispatched = true;
@@ -934,7 +964,7 @@ async function dispatchSessionAction(
       REMOTE_ERROR_CODES.outcomeUnknown,
     );
   }
-  if (operation === "delete") await forgetDeletedSession(svc, sessionId);
+  if (removeDeletedUploads) await removeDeletedUploads();
   if (opensPicker && !settingsConfirmed)
     throw new HttpError(
       REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
@@ -945,15 +975,6 @@ async function dispatchSessionAction(
       if (!res.destroyed && res.statusCode === 200) settleOutcome(svc, sessionId, requestId);
     });
   return svc.json(res, 200, projectQueueActionAck(result));
-}
-
-/** A deleted conversation takes its uploads with it, sent or not. */
-async function forgetDeletedSession(svc: WebAccessService, sessionId: string) {
-  try {
-    await svc.attachmentStore.removeSession(sessionId);
-  } catch {
-    // The conversation is already gone. Files left behind name no conversation anyone can open.
-  }
 }
 
 export async function projectAgent(

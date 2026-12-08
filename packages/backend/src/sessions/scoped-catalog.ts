@@ -14,6 +14,7 @@ import { withinIdentity } from "../files";
 import { lexicalPathIdentity } from "../paths";
 import { invalidParams } from "../rpc";
 import { catalogRequestParams, isCatalogRecord } from "../session-catalog-stream";
+import type { BackendStore } from "../store";
 
 export interface CatalogSelection {
   workspaces: ReadonlySet<string>;
@@ -193,4 +194,19 @@ function scopedSessionLinks(
   if (isCatalogRecord(scoped.worktree) && !visiblePath(scoped.worktree.path))
     delete scoped.worktree;
   return scoped;
+}
+
+export function scopedCatalogWorkspaces(store: BackendStore, workspaces: ReadonlySet<string>) {
+  return store.sql
+    .rows(
+      `SELECT id, name, canonical_path FROM workspaces
+       WHERE id IN (SELECT value FROM json_each(?))
+       ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`,
+      JSON.stringify([...workspaces]),
+    )
+    .map(({ id, name, canonical_path }) => ({
+      id: String(id),
+      name: String(name),
+      path: String(canonical_path),
+    }));
 }

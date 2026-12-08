@@ -1575,7 +1575,6 @@
     "packages/backend/src/session-readers.ts -> agents/devin": 1,
     "packages/backend/src/session-source-reasons.ts -> agents/antigravity": 2,
     "packages/backend/src/session-store.ts -> agents/antigravity": 1,
-    "packages/backend/src/session-subagents.ts -> agents/claude": 2,
     "packages/backend/src/session-subagents.ts -> agents/codex": 4,
     "packages/backend/src/sessions/approval-rule-providers.ts -> agents/antigravity": 1,
     "packages/backend/src/sessions/approval-rule-providers.ts -> agents/claude": 1,

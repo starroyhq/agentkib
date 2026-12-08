@@ -1500,6 +1500,145 @@ describe("WebAccessService loopback security boundary", () => {
     expect(runtime).toHaveBeenCalledTimes(calls);
   });
 
+  describe("catalog relationship scope", () => {
+    const workspaceRows = () => [
+      {
+        id: "workspace",
+        name: "Visible workspace",
+        path: join(dir, "workspace"),
+        checkout: { primary_path: join(dir, "workspace", "private") },
+      },
+      { id: "private", name: "Private workspace", path: join(dir, "workspace", "private") },
+    ];
+    const row = (id: string, workspace_id = "workspace", origin = "interactive") => ({
+      id,
+      workspace_id,
+      agent: "codex",
+      title: id,
+      origin,
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+    });
+    const worktree = (name: string) => ({
+      repository_group_id: null,
+      name,
+      path: join(dir, "workspace", name),
+      branch: name,
+      status: "present",
+    });
+    const relatedRow = () => ({
+      ...row("visible-worker"),
+      forked_from_session_id: "private-parent",
+      spawned_by_session_id: "auxiliary-parent",
+      sourceSessionId: "private-parent",
+      orchestration: { role: "worker", leadId: "private-parent", name: "private-slot" },
+      worktree: worktree("private"),
+    });
+    const visibleRelations = () => ({
+      ...row("visible-related"),
+      forked_from_session_id: "visible-parent",
+      sourceSessionId: "visible-parent",
+      indexedSessionIds: ["visible-native-id"],
+      orchestration: { role: "worker", leadId: "visible-parent", name: "worker-1" },
+      worktree: worktree("visible-tree"),
+    });
+
+    beforeEach(async () => {
+      await bootstrap();
+    });
+
+    function catalogFixture() {
+      runtime.mockImplementation(async (input) =>
+        (input as { operation: string }).operation === "catalog"
+          ? {
+              workspaces: workspaceRows(),
+              sessions: [
+                relatedRow(),
+                visibleRelations(),
+                row("visible-parent"),
+                row("auxiliary-parent", "workspace", "auxiliary"),
+                { ...row("private-parent", "private"), title: "private-title" },
+              ],
+            }
+          : { events: [] },
+      );
+    }
+
+    it("scopes relationships, nested worktrees and checkout paths for a workspace-limited device", async () => {
+      await pair();
+      catalogFixture();
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      const { sessions, workspaces } = result.json();
+      expect(sessions.map(({ id }: { id: string }) => id)).toEqual([
+        "visible-worker",
+        "visible-related",
+        "visible-parent",
+      ]);
+      expect.soft(sessions[0]).toMatchObject({
+        forked_from_session_id: null,
+        spawned_by_session_id: null,
+        sourceSessionId: null,
+      });
+      expect.soft(sessions[0]).not.toHaveProperty("orchestration");
+      expect.soft(sessions[0]).not.toHaveProperty("worktree");
+      expect.soft(sessions[1]).toMatchObject(visibleRelations());
+      expect
+        .soft(workspaces)
+        .toMatchObject([{ id: "workspace", checkout: { primary_path: null } }]);
+      expect((await http("/api/web/v1/events?sessionId=private-parent")).status).toBe(403);
+    });
+
+    it("keeps registered cross-workspace links on a full-scope device, even with send disabled", async () => {
+      const id = await pairWithCode();
+      await service.request({ operation: "set-access", id, access: "read" });
+      catalogFixture();
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json().sessions[0]).toMatchObject({
+        ...relatedRow(),
+        spawned_by_session_id: null,
+      });
+      expect(result.json().workspaces).toMatchObject(workspaceRows());
+    });
+
+    it.each([
+      "forked_from_session_id",
+      "spawned_by_session_id",
+      "orchestration",
+      "worktree",
+    ] as const)(
+      "invalidates rather than emitting an unverified %s in a catalog patch",
+      async (field) => {
+        await pair();
+        catalogFixture();
+        const stream = openStream(cookie, "", undefined, false, 2);
+        try {
+          await stream.nextFrame("session-ready");
+          const changed = stream.nextFrame("catalog-invalidated");
+          const target = { ...row("visible-worker"), [field]: relatedRow()[field] };
+          pushEvent("invalidate", {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [
+                {
+                  sessionId: target.id,
+                  workspaceId: target.workspace_id,
+                  auxiliary: false,
+                  row: target,
+                },
+              ],
+            },
+          });
+          expect(await changed).toEqual({});
+        } finally {
+          stream.close();
+        }
+      },
+    );
+  });
+
   it("omits unregistered workspaces from an in-flight scoped catalog", async () => {
     await service.shutdown();
     const workspace = { id: "workspace", name: "Workspace", path: dir };

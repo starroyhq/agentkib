@@ -43,6 +43,7 @@
     "./schedule-decision-trace": "./src/schedule-decision-trace.ts",
     "./schedule-rejection": "./src/schedule-rejection.ts",
     "./session-stream": "./src/session-stream.ts",
+    "./catalog-link-scope": "./src/sessions/catalog-link-scope.ts",
     "./native-files": "./src/native-files.ts",
     "./private-data-path": "./src/private-data-path.ts",
     "./remote-tls": "./src/remote-tls.ts",

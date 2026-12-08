@@ -199,6 +199,48 @@ describe("hosted LAN transport", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it("scopes catalog links for paired LAN reads across all registered workspaces", async () => {
+    const workspaces = [
+      { id: "workspace", name: "Workspace", path: join(dir, "workspace") },
+      { id: "another", name: "Another", path: join(dir, "another") },
+    ];
+    const worker = {
+      id: "worker",
+      workspace_id: "workspace",
+      agent: "codex",
+      origin: "interactive",
+      forked_from_session_id: "registered-parent",
+      spawned_by_session_id: "auxiliary-parent",
+      worktree: { path: join(dir, "outside") },
+    };
+    const snapshot = {
+      events: [],
+      workspaces,
+      sessions: [
+        worker,
+        { id: "registered-parent", workspace_id: "another", agent: "codex" },
+        {
+          id: "auxiliary-parent",
+          workspace_id: "workspace",
+          agent: "codex",
+          origin: "auxiliary",
+        },
+      ],
+    };
+    runtime.mockResolvedValue(snapshot);
+    await bootstrap();
+    await pair();
+
+    const result = await http("/catalog");
+    expect(result.status).toBe(200);
+    const { sessions } = result.data;
+    expect(sessions).toMatchObject([
+      { id: "worker", forked_from_session_id: "registered-parent", spawned_by_session_id: null },
+      { id: "registered-parent" },
+    ]);
+    expect(sessions[0]).not.toHaveProperty("worktree");
+  });
+
   it("exposes the remaining anonymous window to an allowed LAN origin", async () => {
     const startedAt = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);

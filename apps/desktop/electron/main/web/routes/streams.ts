@@ -648,12 +648,17 @@ export async function handleStreams(
   if (
     readCatalog &&
     !wantsTaskSummary &&
-    catalogNeedsRegistration(result, lan, catalogProjection?.shared)
+    (!trustedLocal || catalogNeedsRegistration(result, lan, catalogProjection?.shared))
   ) {
-    const { workspaces } = await readCatalog(() =>
+    const { workspaces, registrations } = await readCatalog(() =>
       historyAccessScope(svc, hash, catalogProjection?.workspaces),
     );
-    result = projectCatalogReadScope(result, workspaces, !lan);
+    result = projectCatalogReadScope(
+      result,
+      workspaces,
+      !lan,
+      trustedLocal ? undefined : registrations,
+    );
   }
   if (liveRead) {
     const projection = projectLive(svc, sessionId, result, device, proof?.binding.workspaceId);

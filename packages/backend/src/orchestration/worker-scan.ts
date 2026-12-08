@@ -32,18 +32,19 @@ export const CATCH_UP_GRACE_MS = 15_000;
 const FRESH_END_MS = CATCH_UP_GRACE_MS + CATCH_UP_MS;
 
 type WorkerLive = Record<string, unknown> | null;
+export type WorkerSample = { current: boolean; quotaEnded?: boolean };
 export type WorkerObservation = {
   lane: Lane;
   live: WorkerLive;
   observedAt: number;
-  sample: { current: boolean };
+  sample: WorkerSample;
 };
 type WorkerScan = {
   registry: LeadRegistry;
   lanes: LaneHost;
   watch: Map<string, WorkerWatch>;
   quota: WorkerQuotaReports;
-  samples: Map<string, { current: boolean }>;
+  samples: Map<string, WorkerSample>;
   missingTerminalSamples: Map<string, number>;
   closed(): boolean;
   restarting(id: string): boolean;
@@ -264,6 +265,7 @@ export async function scanWorkers(
         if (!allowed.has(lane.id)) continue;
         const observe = (state: WorkerLive, at: number) =>
           scan.quota.reconcile(
+            scan.lanes,
             lane,
             state,
             quotaEnds.get(lane.id) ?? [],
@@ -295,7 +297,13 @@ export async function scanWorkers(
         scan.watch.set(lane.id, check.watch);
         reports.push(...check.reports);
       }
-      const eligible = reports.filter(({ laneId }) => allowed.has(laneId));
+      // Recovery invalidates quota observations already in flight. Leave their terminal
+      // keys unsettled until the next scan can use a sample from after the recovery.
+      const eligible = reports.filter(
+        ({ laneId, quotaEnd, key }) =>
+          allowed.has(laneId) &&
+          !(scan.samples.get(laneId)?.quotaEnded && (quotaEnd || key?.startsWith("limit:"))),
+      );
       scan.report(lead.sessionId, eligible, now);
       scan.quota.settled(eligible);
       for (const { lane, reports } of recoveries) {

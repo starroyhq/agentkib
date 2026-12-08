@@ -92,6 +92,7 @@ import {
   lateWorkerTurn,
   scanWorkers,
   type WorkerObservation,
+  type WorkerSample,
 } from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
@@ -335,7 +336,7 @@ export class OrchestrationService {
   #workerWatch = new Map<string, WorkerWatch>();
   #quotaReports = new WorkerQuotaReports();
   #settingsReads = new WorkerSettingsReads();
-  #workerSamples = new Map<string, { current: boolean }>();
+  #workerSamples = new Map<string, WorkerSample>();
   #reportWake = new ReportWakeTimers((leadId) => this.#kickReports(leadId));
   #notifications: OrchestrationNotifications;
   #reportPumps = new LeadReportPumps();
@@ -872,7 +873,13 @@ export class OrchestrationService {
 
   /** Release eligible reports and resume collaboration after a native quota update. */
   limitEnded(sessionId: string): Promise<void> | void {
-    if (this.registry.leadOfLane(sessionId)) this.#kickReviews();
+    const owner = this.registry.leadOfLane(sessionId);
+    if (owner) {
+      const sample = this.#workerSamples.get(owner.lane.id);
+      if (sample) sample.quotaEnded = true;
+      this.#quotaReports.end(this.registry, owner);
+      this.#kickReviews();
+    }
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
@@ -1095,7 +1102,6 @@ export class OrchestrationService {
       if (!this.#matchesAssignedWorkspace(owner.lane)) return;
       this.#clearStall(owner.lane.id, turnId, historyTurnId);
       this.#quotaReports.observe(
-        this.lanes,
         this.registry,
         owner,
         turnId,

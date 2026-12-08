@@ -26,6 +26,7 @@ import {
 } from "./managed-ledger";
 import {
   importReportKeys,
+  latestWorkerQuotaHoldKey,
   readReportKeys,
   readWorkerQuotaTurns,
   REPORT_KEYS_TABLE,
@@ -289,17 +290,11 @@ function retainReportedTurns(turns: string[], now: number): string[] {
       limitKey = key;
     }
   }
-  const lastQuotaKey = [...turns].reverse().find((key) => key.startsWith("limit:"));
-  const pendingUnknown =
-    lastQuotaKey &&
-    /^limit:(unknown:|turn:)/.test(lastQuotaKey) &&
-    !lastQuotaKey.endsWith(":cleared")
-      ? lastQuotaKey
-      : undefined;
-  let retained = 0;
-  for (const key of [limitKey, pendingUnknown]) {
-    if (key && !recent.includes(key)) recent[retained++] = key;
-  }
+  const lastQuotaKey = latestWorkerQuotaHoldKey(turns);
+  const quotaKeys = [limitKey, lastQuotaKey];
+  const missing = quotaKeys.filter((key): key is string => !!key && !recent.includes(key));
+  for (let slot = 0; missing.length; slot++)
+    if (!quotaKeys.includes(recent[slot])) recent[slot] = missing.shift()!;
   return recent;
 }
 

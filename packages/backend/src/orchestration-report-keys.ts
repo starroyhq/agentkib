@@ -21,6 +21,9 @@ export const REPORT_KEYS_TABLE = `
 const QUOTA_TURN_PREFIX = "quota-turn:";
 export const workerQuotaTurnKey = (turnId: string) => QUOTA_TURN_PREFIX + turnId;
 
+export const latestWorkerQuotaHoldKey = (turns: readonly string[]) =>
+  [...turns].reverse().find((key) => /^limit:(?:unknown:\d+(?::cleared)?|turn:.+)$/.test(key));
+
 export function readWorkerQuotaTurns(database: DatabaseSync, leadId: string, laneId: string) {
   return database
     .prepare(

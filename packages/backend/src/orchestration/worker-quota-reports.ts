@@ -1,7 +1,12 @@
 import { turnReport, workerReport, type LaneReport } from "../orchestration-report-content";
-import { workerQuotaTurnKey } from "../orchestration-report-keys";
+import { latestWorkerQuotaHoldKey, workerQuotaTurnKey } from "../orchestration-report-keys";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
-import { limitReport, workerLimit, type WorkerWatch } from "../orchestration-worker-state";
+import {
+  limitReport,
+  workerLimit,
+  workerStatus,
+  type WorkerWatch,
+} from "../orchestration-worker-state";
 import type { LaneHost } from "../orchestration-service";
 import type { WorkerReportDetails } from "../worker-report-parts";
 
@@ -11,13 +16,14 @@ const MAX_RESIDENT_TERMINALS = 64;
 const unknownLimit = { kind: null, resetsAt: null, continueAt: null, manual: null };
 
 type StateCheck = { watch: WorkerWatch; reports: LaneReport[] };
+type HistoryReader = Pick<LaneHost, "events">;
+type ReadTerminal = (read: HistoryReader) => Promise<LaneReport | null>;
 
 /** Hold the live reply until supervision can pair it with the account quota notice. */
 export class WorkerQuotaReports {
-  #live = new Map<string, Map<string, Promise<LaneReport | null>>>();
+  #live = new Map<string, Map<string, ReadTerminal>>();
 
   observe(
-    lanes: Pick<LaneHost, "events">,
     registry: LeadRegistry,
     owner: { lead: Lead; lane: Lane },
     turnId: string,
@@ -37,19 +43,20 @@ export class WorkerQuotaReports {
     this.#live.set(lane.id, ends);
     // The bounded native reply is already available for the live completion. Supplement
     // scans can recover a reply from history when the terminal arrived without one.
-    ends.set(
-      turnId,
-      turnReport(
-        lanes,
-        lane,
-        turnId,
-        "failed",
-        durationMs,
-        historyTurnId,
-        replyText ?? null,
-        endedAt,
-      ),
+    ends.set(turnId, (read: HistoryReader) =>
+      turnReport(read, lane, turnId, "failed", durationMs, historyTurnId, replyText, endedAt),
     );
+  }
+
+  end(registry: LeadRegistry, owner: { lead: Lead; lane: Lane }): void {
+    const now = Date.now();
+    if (!clearedQuotaHoldKey(owner.lane, now)) return;
+    registry.updateReports(owner.lead.sessionId, (lead, keys) => {
+      const lane = lead.lanes.find(({ id }) => id === owner.lane.id);
+      if (!lane) return;
+      const key = clearedQuotaHoldKey(lane, now);
+      if (key) keys.remember(lane, key);
+    });
   }
 
   prune(assigned: ReadonlySet<string>): void {
@@ -57,6 +64,7 @@ export class WorkerQuotaReports {
   }
 
   async reconcile(
+    lanes: HistoryReader,
     lane: Lane,
     live: Record<string, unknown> | null,
     history: readonly LaneReport[],
@@ -66,10 +74,14 @@ export class WorkerQuotaReports {
     supervise: (sample: Record<string, unknown> | null) => StateCheck,
   ): Promise<StateCheck> {
     if (live?.usageLimitPending === true || !live) return supervise(live);
+    let events: ReturnType<LaneHost["events"]> | undefined;
+    const read: HistoryReader = {
+      events: async (sessionId, limit) => (events ??= lanes.events(sessionId, limit)),
+    };
     const pending = this.#live.get(lane.id);
     const candidates = new Map(history.map((report) => [report.key, report]));
     for (const [id, completion] of [...(pending ?? [])]) {
-      const report = await completion;
+      const report = await completion(read);
       const history = candidates.get(id);
       if (!report) continue;
       if (!history) candidates.set(id, report);
@@ -79,14 +91,11 @@ export class WorkerQuotaReports {
     const knownTurns = new Set([...candidates.values()].flatMap(({ turnKeys }) => turnKeys ?? []));
     for (const id of unsettled()) {
       if (knownTurns.has(id)) continue;
-      candidates.set(id, {
-        laneId: lane.id,
-        key: id,
-        turnKeys: [id],
-        occurredAt: observedAt,
-        reply: null,
-        text: null,
-      });
+      const completion = this.#live.get(lane.id)?.get(id);
+      const report = await (completion
+        ? completion(read)
+        : turnReport(read, lane, id, "failed", null, undefined, undefined, observedAt));
+      if (report) candidates.set(id, report);
     }
     if (!candidates.size) return supervise(live);
     // The terminal observer may have recorded a quota while the scan was reading history.
@@ -132,11 +141,16 @@ export class WorkerQuotaReports {
   }
 }
 
-function recordedUnknownLimit(lane: Lane): string | undefined {
-  const key = [...lane.reportedTurns].reverse().find((item) => item.startsWith("limit:"));
-  return key && /^limit:(?:unknown:\d+|turn:.+)$/.test(key) && !key.endsWith(":cleared")
-    ? key
-    : undefined;
+function quotaHoldKey(now: number, previous?: string): string {
+  const since = /^limit:unknown:(\d+)/.exec(previous ?? "")?.[1];
+  return `limit:unknown:${since === undefined ? now : Math.max(now, Number(since) + 1)}`;
+}
+
+function clearedQuotaHoldKey(lane: Lane, now: number): string | undefined {
+  const key = latestWorkerQuotaHoldKey(lane.reportedTurns);
+  if (key) return key.endsWith(":cleared") ? undefined : `${key}:cleared`;
+  if (lane.reportedTurns.some((id) => /^limit:\d+$/.test(id)))
+    return `${quotaHoldKey(now)}:cleared`;
 }
 
 export function observeWorkerQuota(
@@ -148,21 +162,24 @@ export function observeWorkerQuota(
   add: (key: string, event: string | null, details?: WorkerReportDetails) => void,
 ): void {
   const previous = before?.limit;
-  const priorUnknown = previous ? undefined : recordedUnknownLimit(lane);
-  const previousKey = previous?.key ?? priorUnknown;
+  // Compatibility: Reuse older quota hold and reset keys.
+  const holdKey = latestWorkerQuotaHoldKey(lane.reportedTurns);
+  const active = holdKey && !holdKey.endsWith(":cleared") ? holdKey : undefined;
   const limit = workerLimit(live);
-  if (limit && live?.usageLimitPending !== true) {
-    const key =
-      limit.resetsAt !== null ? `limit:${limit.resetsAt}` : (previousKey ?? `limit:unknown:${now}`);
+  // A running turn can omit or echo the last quota sample, including during continuation.
+  if (
+    !live ||
+    live.usageLimitPending === true ||
+    (watch.offline && !limit) ||
+    (workerStatus(live) !== "idle" && (!limit || limit.manual === "stale"))
+  ) {
+    watch.limit = previous;
+  } else if (limit) {
+    const key = active ?? quotaHoldKey(now, holdKey);
     watch.limit = { value: limit, key };
-    // A provider can learn the reset time after first publishing the limit. Save the new key
-    // without waking the lead again.
-    const same =
-      previousKey !== undefined &&
-      lane.reportedTurns.includes(previousKey) &&
-      (previousKey === key ||
-        ((previous?.value.resetsAt === null || priorUnknown) && limit.resetsAt !== null));
-    if (same) add(key, null);
+    if (active) return;
+    // Keep the previously reported reset quiet when adopting it as the current hold.
+    if (!holdKey && lane.reportedTurns.includes(`limit:${limit.resetsAt}`)) add(key, null);
     else
       add(key, limitReport(limit), {
         kind: "usage-limit",
@@ -177,10 +194,8 @@ export function observeWorkerQuota(
             reasonCode: limit.manual,
           }),
       });
-  } else if (watch.offline || live?.usageLimitPending === true) {
-    watch.limit = previous;
   } else {
-    if (previousKey && /^(limit:unknown:|limit:turn:)/.test(previousKey))
-      add(`${previousKey}:cleared`, null);
+    const key = clearedQuotaHoldKey(lane, now);
+    if (key) add(key, null);
   }
 }

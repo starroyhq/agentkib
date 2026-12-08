@@ -62,18 +62,21 @@ export function restoreDevinUsageLimit(dataDir: string, sessionId: string, bootI
 }
 
 /** An unattended check reads the recorded quota without allocating an ACP runner. */
-export function observeDevinWorkerUsage(dataDir: string, sessionId: string, startedAt: number) {
+export function observeDevinWorkerUsage(
+  dataDir: string,
+  sessionId: string,
+  startedAt: number,
+  usageLimitPending: boolean,
+) {
   const now = Date.now();
   const kept = readManagedUsageLimit(dataDir, sessionId);
   if (!kept || now - kept.savedAt >= 7 * DAY_MS)
-    return { status: "idle", usageLimit: null, usageLimitPending: false };
+    return { status: "idle", usageLimit: null, usageLimitPending };
   const limit = parseUsageLimit(kept.limit, "devin");
   return {
     status: "idle",
     usageLimit: limit && usageLimitView(limit, kept.savedAt >= startedAt ? limit.bootId : ""),
-    // /usage can spend one check interval looking up the reset after a fresh hit.
-    usageLimitPending:
-      !!limit && limit.manual === "reset-unknown" && now - kept.savedAt < DEVIN_USAGE_TIMEOUT_MS,
+    usageLimitPending,
   };
 }
 
@@ -84,6 +87,25 @@ export interface DevinUsageWindow {
   usedPercent: number;
   /** ms since the epoch. */
   resetsAt: number;
+}
+
+/** Sessions hitting the account limit together share one `/usage` probe. */
+export class DevinUsageReads {
+  #recent?: { at: number; read: Promise<DevinUsageWindow[] | null>; known: boolean };
+
+  read(open: () => Promise<DevinUsageWindow[] | null>): Promise<DevinUsageWindow[] | null> {
+    const recent = this.#recent;
+    if (recent?.known && Date.now() - recent.at < 60_000) return recent.read;
+    const read = Promise.resolve()
+      .then(open)
+      .catch(() => null);
+    const entry = { at: Date.now(), read, known: true };
+    void read.then((windows) => {
+      entry.known = !!windows?.length;
+    });
+    this.#recent = entry;
+    return read;
+  }
 }
 
 // Devin formats the time as `%b %-d, %-I:%M %p` and adds its UTC offset in parentheses.

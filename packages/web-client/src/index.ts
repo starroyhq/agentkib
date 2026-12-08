@@ -409,16 +409,14 @@ export interface Access extends SessionStateAccessFields {
   historySearch?: true;
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };
   historySearchScope?: string;
-  /**
-   * Notifications from this computer (`/push/subscribe`): present when this pairing can get
-   * them, which needs an account-bound phone on the relay. Additive; absent on older hosts.
-   */
+  /** Additive `/push/subscribe` capability for an account-bound phone on the relay. */
   push?: {
     version: typeof REMOTE_FEATURE_VERSIONS.push;
     subscribed: boolean;
     alerts?: boolean;
     liveActivity?: boolean;
     approvalActionsVersion?: typeof REMOTE_FEATURE_VERSIONS.approvalActionsVersion;
+    activityEnvelopeVersion?: typeof REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion;
   };
   /** Missing on legacy hosts: history and receipts remain readable. */
   protocolVersion?: number;

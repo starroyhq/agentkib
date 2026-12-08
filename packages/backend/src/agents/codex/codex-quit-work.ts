@@ -9,6 +9,7 @@ import {
 } from "../../sessions/quit-work-result";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import { managedTurnMode, managedTurnSettings } from "./managed-policy";
+import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
 import { CODEX_AUTH_UNAVAILABLE } from "./codex-send-auth";
 import { readCodexRecoveryQueue } from "./codex-worker-restart";
 import type { ManagedRecord } from "./managed-records";
@@ -92,6 +93,7 @@ export async function dispatchCodexQuitContinuation(
   params: Record<string, unknown>,
   claimDispatch: () => void,
   assertDispatchable: () => void,
+  assertSameTarget: () => void,
   auth: () => Promise<void>,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
@@ -149,7 +151,7 @@ export async function dispatchCodexQuitContinuation(
     await session.request(
       "thread/queue/delete",
       { threadId, queuedSubmissionId: id },
-      assertDispatchable,
+      assertSameTarget,
     );
     const after = await queue();
     if (
@@ -167,6 +169,7 @@ export async function dispatchCodexQuitContinuation(
       assertDispatchable,
     );
   } catch (error) {
+    if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();
     throw error;
   }
@@ -183,6 +186,7 @@ export async function dispatchCodexQuitContinuation(
       assertDispatchable,
     );
   } catch (error) {
+    if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();
     throw error;
   }

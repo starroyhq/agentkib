@@ -217,6 +217,67 @@ describe("Claude host control boundary", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  it.each([
+    { operation: "approve", correlated: true },
+    { operation: "answer", correlated: true },
+    { operation: "approve", correlated: false },
+  ])(
+    "uses only correlated desktop $operation acknowledgements for paired refusals ($correlated)",
+    async ({ operation, correlated }) => {
+      const implementation = managed.getMockImplementation()!;
+      managed.mockImplementation(async (input) => {
+        const params = input as Record<string, unknown>;
+        if (params.operation !== operation) return implementation(input);
+        revision = 5;
+        return {
+          accepted: true,
+          requestId: params.requestId,
+          sessionId: correlated ? params.sessionId : "other-claude",
+          runtimeBootId: "runtime-one",
+        };
+      });
+      const decision =
+        operation === "approve"
+          ? { approvalId: "permission" }
+          : { questionId: "question", answers: { q: ["A"] } };
+      const input = {
+        sessionId: "claude-session",
+        expectedRevision: 4,
+        turnId: "turn",
+        ...decision,
+      };
+      expect(
+        await service.localClaude({
+          ...input,
+          operation,
+          requestId: randomUUID(),
+          ...(operation === "approve" && { decision: "allow" }),
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(service.interactionDecisions).toBe(control.interactionDecisions);
+      const result = await http(`/${operation}`, {
+        ...input,
+        bootId,
+        requestId: randomUUID(),
+        interactionDecisionId: operation === "approve" ? "choice:allow" : "answer",
+        interactionRuntimeBootId: "runtime-one",
+      });
+      expect(result).toMatchObject({
+        status: 409,
+        body: {
+          error: "interaction_expired",
+          reason: correlated ? "interaction-handled-elsewhere" : "interaction-state-changed",
+          controlOutcome: "not-dispatched",
+        },
+      });
+      expect(
+        managed.mock.calls.filter(
+          ([params]) => (params as { operation: string }).operation === operation,
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
   it("projects readonly follower settings and workspace browsing without granting native writes", async () => {
     await writeFile(join(directory, "workspace", "readme.md"), "workspace-only fixture");
     const implementation = runtime.getMockImplementation()!;

@@ -20,6 +20,7 @@ import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime"
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
+import { registerArtifactActions } from "./ipc/artifact-actions";
 import { readClipboardAttachments } from "./clipboard-attachments";
 import { requireRemoteRequest } from "./ipc/remote-validation";
 import {
@@ -97,6 +98,7 @@ import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
 import { installDesktopPermissions } from "./desktop-permissions";
 import { DesktopLivePreview } from "./desktop-live-preview";
+import { DesktopWebLinkPreview } from "./web-link-preview";
 import {
   desktopArtifactScheme,
   registerDesktopArtifactProtocol,
@@ -590,6 +592,7 @@ async function startApplication(): Promise<void> {
   if (usesSharedRuntime) lanWebAccess.setSharedRuntimePrimary(false);
   await lanWebAccess.initialize();
   registerConversationIpc({ service: webAccess, hub: conversationHub, assertTrustedRenderer });
+  registerArtifactActions(handle, () => mainWindow, webAccess);
   sessionSource = traySessionSource(
     webAccess,
     conversationHub,
@@ -666,7 +669,6 @@ async function startApplication(): Promise<void> {
     onState: (state) => sendRendererEvent("agentkib:skills:sync-state-changed", state),
   });
   applyRuntimeClientRole();
-
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
@@ -699,7 +701,6 @@ async function startApplication(): Promise<void> {
     screenLocked = false;
     updatePowerActivity();
   });
-
   startupBenchmark.mark("runtime-spawn");
   void selectedRuntimeHost.start().catch((error: unknown) => {
     if (!startupBenchmark.enabled) return;
@@ -919,6 +920,14 @@ function sendRendererEvent(channel: string, payload: unknown): void {
 }
 
 function registerShellIpc(): void {
+  new DesktopWebLinkPreview(() =>
+    (webAccess?.previewPorts() ?? []).concat(lanWebAccess?.previewPorts() ?? []),
+  ).register(handle, () => mainWindow);
+  desktopLivePreview.register(
+    handle,
+    () => mainWindow,
+    (port) => webAccess?.previewPorts().includes(port) === false,
+  );
   handle("agentkib:paths:display-context", () => ({ homeDirectory: homedir() }));
   handle("agentkib:shell:open-directory", async (_event, title: unknown) => {
     const window = mainWindow;
@@ -931,18 +940,9 @@ function registerShellIpc(): void {
   });
   handle("agentkib:shell:open-external", async (_event, value: unknown) => {
     const target = new URL(requireText(value, "url"));
-    if (target.protocol !== "https:" && target.protocol !== "http:") {
+    if (target.protocol !== "https:" && target.protocol !== "http:")
       throw new Error("Only HTTP(S) external URLs are supported");
-    }
     await shell.openExternal(target.toString());
-  });
-  handle("agentkib:shell:prepare-live-preview", (event, value: unknown) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame)
-      throw new Error("Local preview requires the main renderer");
-    return desktopLivePreview.open(
-      requireText(value, "url"),
-      (port) => webAccess?.previewPorts().includes(port) === false,
-    );
   });
   handle("agentkib:shell:open-files-and-folders-settings", () => {
     const settingsUrl =

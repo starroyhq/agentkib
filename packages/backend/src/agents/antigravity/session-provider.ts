@@ -68,6 +68,7 @@ import { AntigravityListRecovery } from "./list-recovery";
 type AntigravityExecutor = SessionProviders["antigravity"];
 
 type AntigravitySessionHost = {
+  projectAgentPlatform?: NodeJS.Platform;
   store: BackendStore;
   sessions: SessionReaders;
   dataDir: string;
@@ -651,7 +652,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const raw = await this.#request(request);
     return {
       operation,
-      result: sessionResultProjectors[operation](this.agent, raw),
+      result: sessionResultProjectors[operation](this.agent, raw, this.host.projectAgentPlatform),
     } as SessionProviderResponse;
   }
 

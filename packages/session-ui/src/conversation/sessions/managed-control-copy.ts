@@ -31,7 +31,7 @@ export const managedControlCopy: Record<Locale, Record<ManagedControlBlockReason
   },
   "zh-Hant": {
     tool: "執行工具暫不可用。請在這台電腦檢查安裝和連線，再重新整理對話。",
-    access: "存取尚未獲准。請重新連線，並在這台電腦上的 AgentKib 批准存取。",
+    access: "存取尚未獲准。請重新連線，並在這台電腦上的 AgentKib 核准存取。",
     protocol: "連線協定不相容。請更新這台電腦上的 AgentKib 並重新連線。",
     experimental: "尚未啟用執行管理。請在這台電腦上的 AgentKib 的 Web 設定中啟用，再重新整理。",
     management: "此裝置沒有管理權限。請在這台電腦上的 AgentKib 的 Web 設定中授權，再重新連線。",

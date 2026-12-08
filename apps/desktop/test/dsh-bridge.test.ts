@@ -3190,7 +3190,14 @@ describe("DeepSeek Harness bridge", () => {
     f.dsh.nativeAnswers[0]!.resolve({ answers: [{ id: "q1", selected: ["A"] }] });
     await expect(pending).resolves.toEqual({ answers: [{ id: "q1", selected: ["A"] }] });
     await until(() => (f.bridge.live("ak-session-a", true).questions as unknown[]).length === 0);
-    // Refused before reaching DSH, and said so: the answer was not sent, not of unknown outcome.
+    await expect(
+      f.plugin.run({
+        type: "answer",
+        interactionId: question.requestId,
+        value: { answers: [{ id: "q1", selected: ["B"] }] },
+      }),
+    ).rejects.toThrow("interaction-answered-elsewhere");
+    // The pending snapshot alone cannot tell an answer from a cancellation.
     await expect(
       f.control("answer", {
         turnId: question.turnId,
@@ -3200,7 +3207,7 @@ describe("DeepSeek Harness bridge", () => {
     ).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "interaction-answered-elsewhere",
+      reason: "question-unavailable",
     });
   });
 
@@ -3244,9 +3251,95 @@ describe("DeepSeek Harness bridge", () => {
     await expect(f.control("answer", answer)).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "interaction-answered-elsewhere",
+      reason: "question-unavailable",
     });
   });
+
+  it.each([
+    { settlement: "native question answer", reason: "interaction-handled-elsewhere" },
+    {
+      settlement: "native approval decision",
+      reason: "interaction-handled-elsewhere",
+      approval: "rejected",
+    },
+    {
+      settlement: "native approval cancellation",
+      reason: "approval-unavailable",
+      approval: "cancelled",
+    },
+    { settlement: "cancelled wait", reason: "question-unavailable" },
+    { settlement: "unsettled reply", reason: "question-unavailable" },
+  ])(
+    "keeps the DSH refusal evidence distinct for $settlement",
+    async ({ settlement, reason, approval }) => {
+      const f = await fixture({ dshVersion: "0.2.2-rc.5" });
+      const agent = f.dsh.sessions.get("session-a")!.agent;
+      const controller = new AbortController();
+      const nativeAnswer = approval ?? { answers: [{ id: "q1", selected: ["A"] }] };
+      const pending = f.dsh.ctx.waterfall(
+        { scoped: agent },
+        approval ? "approval/request" : "user-questions/request",
+        {
+          agent,
+          signal: controller.signal,
+          ...(approval
+            ? { toolName: "bash" }
+            : {
+                questions: [
+                  { id: "q1", question: "Which?", options: [{ label: "A" }, { label: "B" }] },
+                ],
+              }),
+        },
+        () => Promise.reject(new Error("no answerer")),
+      );
+      const waitEnded = new Error("The original wait timed out");
+      const nativeSettlement =
+        settlement === "cancelled wait"
+          ? expect(pending).rejects.toBe(waitEnded)
+          : expect(pending).resolves.toEqual(nativeAnswer);
+      const sessionId = "ak-session-a";
+      const live = await until(() => {
+        const snapshot = f.bridge.live(sessionId, true);
+        return (snapshot[approval ? "approvals" : "questions"] as unknown[]).length > 0 && snapshot;
+      });
+      const [interaction] = live[approval ? "approvals" : "questions"] as Record<string, unknown>[];
+      const request = {
+        operation: approval ? "approve" : "answer",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "device-1",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: interaction!.turnId,
+        ...(approval
+          ? { approvalId: interaction!.requestId, decision: "accept" }
+          : { questionId: interaction!.requestId, answers: { q1: ["B"] } }),
+      };
+      const beforeDelivery = vi.fn(() => {
+        if (settlement === "cancelled wait") controller.abort(waitEnded);
+        else if (settlement === "unsettled reply")
+          f.plugin.interactions.get(String(interaction!.requestId))!.settle = () => false;
+        else f.dsh.nativeAnswers[0]!.resolve(nativeAnswer);
+      });
+      const refusal = { accepted: false, controlOutcome: "not-dispatched", reason };
+      const result = await new DshSessionProvider(f.bridge).orchestrationRequest(
+        request,
+        true,
+        beforeDelivery,
+      );
+      if (settlement === "unsettled reply") f.dsh.nativeAnswers[0]!.resolve(nativeAnswer);
+      await nativeSettlement;
+      expect(beforeDelivery).toHaveBeenCalledOnce();
+      expect(result).toMatchObject(refusal);
+      expect(
+        readControlReceipt(f.bridge.options.dataDir, {
+          deviceId: request.deviceId,
+          requestId: request.requestId,
+        }),
+      ).toMatchObject({ status: "not-dispatched", ack: refusal });
+    },
+  );
 
   it("keeps a delegated answer undispatched when the lead loses authorization before poll delivery", async () => {
     const f = await fixture();

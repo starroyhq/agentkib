@@ -231,6 +231,7 @@ function WorkerReplyBody({
         {collapsed && (
           <div
             aria-hidden="true"
+            data-content-fade=""
             className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card via-card/85 to-transparent"
           />
         )}

@@ -4,6 +4,7 @@ import {
   type ProviderPolicyRow,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { PROJECT_AGENT_HOST_PLATFORM } from "../project-agent-platform";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
@@ -60,6 +61,7 @@ export class ProviderPolicy {
   constructor(
     readonly dataDir: string,
     environment: NodeJS.ProcessEnv,
+    readonly projectAgentPlatform = PROJECT_AGENT_HOST_PLATFORM,
   ) {
     this.#forced = new Set(environment[ENVIRONMENT_KEY]?.split(",").map((id) => id.trim()));
     this.#refresh();

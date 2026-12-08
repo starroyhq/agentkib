@@ -1,6 +1,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import type { ClaudeHostState, ClaudeSettings } from "./claude-host-state";
+import { resumeClaudeScheduleAfterSettingsChange } from "./claude-schedule-recovery";
 
 export type NativeHandoverModelState = {
   generation: number;
@@ -49,6 +50,16 @@ export function commitClaudeSettings(
   if (host.nativeHandoverModel && (next.model !== host.settings.model || resetDefaults === true))
     beginNativeHandoverModel(host, turnId);
   host.settings = next;
+}
+
+export function commitManagedClaudeSettings(
+  host: ClaudeHostState,
+  next: ClaudeSettings,
+  turnId: unknown,
+  resetDefaults: unknown,
+): void {
+  if (stableJson(host.settings) !== stableJson(next)) resumeClaudeScheduleAfterSettingsChange(host);
+  commitClaudeSettings(host, next, turnId, resetDefaults);
 }
 
 /** Undefined uses normal settings display; null means native resume has no model proof yet. */

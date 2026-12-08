@@ -687,9 +687,318 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(await f.owner.request({ operation: "schedule-list", sessionId })).toMatchObject({
           sessions: [{ next: null }],
         });
-      expect(userSent).not.toHaveBeenCalled();
+      expect(userSent.mock.calls).toEqual([
+        [second],
+        ...(scenario === "scope hold" ? [[second]] : []),
+        [first],
+      ]);
       expect(f.frames()).toEqual([]);
     });
+
+    function takeoverFixture() {
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      let orchestration: OrchestrationService | undefined;
+      const userSent = vi.fn((sessionId: string) => orchestration?.userSpoke(sessionId));
+      const f = fixture({
+        userSent,
+        login: {
+          loginHold: (key) => {
+            scope = key;
+            return hold;
+          },
+          observeLogin: () => {},
+        },
+      });
+      const { id } = f.create();
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const reportQueued = Promise.withResolvers<void>();
+
+      return {
+        f,
+        id,
+        store,
+        userSent,
+        reportQueued: reportQueued.promise,
+        holdLogin() {
+          hold = {
+            generation: "signed-out",
+            state: "held",
+            sessions: [{ sessionId: id, workspaceId: "workspace" }],
+          };
+        },
+        async resumeLogin() {
+          hold = { ...hold!, state: "resuming" };
+          expect(await f.owner.applyLoginRecovery(scope, hold.generation, id)).toBe(true);
+          hold = null;
+        },
+        async prepare() {
+          const { sessions } = (await f.owner.request({
+            operation: "schedule-list",
+            sessionId: id,
+          })) as {
+            sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+          };
+          const { next, revision } = sessions[0]!;
+          const permit = (await f.owner.request({
+            operation: "schedule-prepare",
+            sessionId: id,
+            ...next,
+            expectedRevision: revision,
+            runtimeBootId: f.owner.bootId,
+          })) as Record<string, unknown>;
+          expect(permit.accepted).toBe(true);
+          return permit;
+        },
+        pauseLeadWithReport(report: string) {
+          const lead = new OrchestrationService(
+            f.root,
+            f.owner.bootId,
+            {
+              control: (request) => f.owner.request(request),
+              live: (sessionId) => f.owner.live(sessionId, true),
+              events: async () => [],
+              session: (sessionId) =>
+                sessionId === id
+                  ? { agent: "claude-code", workspaceId: "workspace", title: null }
+                  : null,
+              managed: async () => true,
+              workspaces: () => [{ id: "workspace", name: "Synthetic workspace" }],
+            },
+            (sessionId) => sessionId === id,
+            (sessionId, deviceId, text, canSend, reportId, _timing, options) => {
+              expect(canSend?.()).toBe(true);
+              const merged = f.owner.queueReport(sessionId, deviceId, text, reportId, options);
+              reportQueued.resolve();
+              return merged;
+            },
+          );
+          orchestration = lead;
+          cleanups.push(() => lead.close());
+          lead.designate({
+            sessionId: id,
+            deviceId: "agentkib-local-owner",
+            workspaceId: "workspace",
+          });
+          lead.registry.update(id, (record) => {
+            record.scope.maxAutoTurns = 2;
+            record.autoTurns = 2;
+            record.paused = true;
+            record.reason = "auto-turn-limit";
+            record.pendingReports.push(report);
+          });
+          return lead.registry;
+        },
+      };
+    }
+
+    it("pauses the active goal on a queued personal send and keeps the login and quota pauses", async () => {
+      const { f, id, store, holdLogin } = takeoverFixture();
+      await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+      store.update(id, (state) => {
+        state.paused = true;
+        state.reason = "usage-limit";
+      });
+      expect(store.read(id).goal?.status).toBe("active");
+      holdLogin();
+      await expect(f.control(id, "send", { allowQueue: true })).resolves.toMatchObject({
+        status: "queued",
+      });
+      expect(store.read(id)).toMatchObject({
+        paused: true,
+        reason: "usage-limit",
+        goal: { status: "paused", reason: "user-message" },
+      });
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: id })).toMatchObject({
+        sessions: [{ next: null }],
+      });
+      expect(f.frames()).toEqual([]);
+    });
+
+    it.each([true, false])(
+      "does not add a quota continue ahead of stopped personal work: %s",
+      async (personalQueued) => {
+        const { f, id, store, holdLogin, resumeLogin, prepare } = takeoverFixture();
+        const older = "Older queue item";
+        const personal = "Personal input during login hold";
+        await f.control(id, "queue-add", { text: older });
+        store.stopUserSchedule(id);
+        const deadline = Date.now() + 60_000;
+        store.update(id, (state) => {
+          state.paused = true;
+          state.reason = "usage-limit";
+          state.usageLimit = {
+            agent: "claude-code",
+            resetsAt: deadline,
+            continueAt: deadline,
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic quota hold",
+            manual: null,
+            autoContinues: 0,
+            deviceId: "agentkib-local-owner",
+            bootId: f.owner.bootId,
+          };
+        });
+        holdLogin();
+        if (personalQueued)
+          await expect(
+            f.control(id, "send", { text: personal, allowQueue: true }),
+          ).resolves.toMatchObject({
+            status: "queued",
+          });
+        expect(store.read(id).usageLimit?.continueAt).toBe(deadline);
+        expect(f.frames()).toEqual([]);
+        await resumeLogin();
+        store.update(id, (state) => {
+          state.usageLimit!.resetsAt = Date.now() - 1;
+          state.usageLimit!.continueAt = state.usageLimit!.resetsAt;
+        });
+        await expect(
+          f.owner.request({ operation: "schedule-continue", sessionId: id }),
+        ).resolves.toEqual({
+          accepted: true,
+          outcome: "continued",
+        });
+        const after = store.read(id);
+        expect(after).toMatchObject({
+          paused: true,
+          reason: "cancelled",
+          userScheduleStopped: true,
+          usageLimit: { continueAt: null },
+        });
+        expect(after.work.map(({ kind }) => kind)).toEqual(
+          personalQueued ? ["queue", "queue"] : ["queue", "continue"],
+        );
+        expect(f.frames()).toEqual([]);
+        if (!personalQueued) return;
+
+        await f.control(id, "queue-resume");
+        for (const input of [older, personal]) {
+          const permit = await prepare();
+          const finished = f.nextState(
+            id,
+            (state) => state.turnId === permit.requestId && state.lastOutcome === "succeeded",
+          );
+          await expect(
+            f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+          ).resolves.toMatchObject({
+            accepted: true,
+          });
+          await finished;
+          expect(
+            f
+              .frames()
+              .filter(({ type }) => type === "user")
+              .at(-1)?.message.content,
+          ).toBe(input);
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
+      },
+    );
+
+    it("releases a Lead turn-limit hold during login hold and sends the personal input first after recovery", async () => {
+      const { f, id, store, holdLogin, resumeLogin, prepare, pauseLeadWithReport, reportQueued } =
+        takeoverFixture();
+      const personal = "A message sent during login hold";
+      const report = "A report held by the Lead";
+      const registry = pauseLeadWithReport(report);
+      store.pause(id, "claude-auth-failed");
+      holdLogin();
+      await expect(
+        f.control(id, "send", { text: personal, allowQueue: true }),
+      ).resolves.toMatchObject({
+        status: "queued",
+      });
+      expect(registry.get(id)).toMatchObject({ paused: false, reason: null, pendingReports: [] });
+      await reportQueued;
+      expect(store.read(id).work.map(({ input }) => input)).toEqual([personal, report]);
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: id })).toMatchObject({
+        sessions: [{ next: null }],
+      });
+      expect(f.frames()).toEqual([]);
+
+      await resumeLogin();
+      for (const _ of [personal, report]) {
+        const permit = await prepare();
+        const finished = f.nextState(
+          id,
+          (state) => state.turnId === permit.requestId && state.lastOutcome === "succeeded",
+        );
+        await expect(
+          f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+        ).resolves.toMatchObject({
+          accepted: true,
+        });
+        await finished;
+      }
+      expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([
+        { message: { content: personal } },
+        { message: { content: report } },
+      ]);
+    });
+
+    it.each([true, false])(
+      "preserves an armed quota continue and changes takeover state only for allowQueue=%s",
+      async (allowQueue) => {
+        const { f, id, store, userSent, holdLogin, prepare, pauseLeadWithReport } =
+          takeoverFixture();
+        await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+        await f.control(id, "queue-add", { text: "Older input" });
+        const permit = await prepare();
+        const resetsAt = Date.now() + 60_000;
+        store.update(id, (state) => {
+          state.paused = true;
+          state.reason = "usage-limit";
+          state.usageLimit = {
+            agent: "claude-code",
+            resetsAt,
+            continueAt: resetsAt,
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic quota hold",
+            manual: null,
+            autoContinues: 0,
+            deviceId: "agentkib-local-owner",
+            bootId: f.owner.bootId,
+          };
+        });
+        const registry = allowQueue ? undefined : pauseLeadWithReport("Keep this report held");
+        const leadBefore = registry?.get(id);
+        const before = store.read(id);
+        expect(before.usageLimit?.continueAt).toBe(resetsAt);
+        expect(before.work[0]).toMatchObject({ status: "claimed" });
+        holdLogin();
+        const reply = await f.control(id, "send", allowQueue ? { allowQueue: true } : {});
+        const after = store.read(id);
+        expect(after).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          usageLimit: before.usageLimit,
+        });
+        const dispatch = () => f.owner.request({ ...permit, operation: "schedule-dispatch" });
+        if (allowQueue) {
+          expect(reply).toMatchObject({ status: "queued" });
+          expect(after.work[0]).toMatchObject({ status: "pending" });
+          await expect(dispatch()).rejects.toThrow("schedule-permit-unavailable");
+          expect(userSent).toHaveBeenCalledExactlyOnceWith(id);
+        } else {
+          expect(reply).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: codes.accountUnavailable,
+          });
+          expect(after).toEqual(before);
+          expect(registry?.get(id)).toEqual(leadBefore);
+          expect(userSent).not.toHaveBeenCalled();
+          await expect(dispatch()).resolves.toMatchObject({
+            controlOutcome: "not-dispatched",
+            error: codes.accountUnavailable,
+          });
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+      },
+    );
 
     it("projects queue and goal resume as unavailable during a scoped login hold", async () => {
       let hold: ClaudeLoginHold | null = null;

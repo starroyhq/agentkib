@@ -131,6 +131,7 @@ describe("SessionDirectory", () => {
       execution: false,
       collapsed: {},
       collapsedLeads: {},
+      expandedProjects: {},
       workspaceOrder: [],
       sessionOrder: {},
       scrollTop: 0,
@@ -1106,6 +1107,148 @@ describe("SessionDirectory", () => {
       expect(rows()).toHaveLength(4);
     } finally {
       bounds.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("limits project roots, keeps a selected worker's lead, and keeps expansion across remounts", () => {
+    const roots: NamedSession[] = Array.from({ length: 8 }, (_, index) => ({
+      ...first,
+      id: `project-${index + 1}`,
+      title: `Project session ${index + 1}`,
+    }));
+    const lead = roots[6];
+    lead.orchestration = { role: "lead", workers: 2, paused: false };
+    const worker = {
+      ...first,
+      id: "hidden-worker",
+      title: "Eighth worker",
+      orchestration: { role: "worker" as const, leadId: lead.id, name: "review" },
+    };
+    const otherWorker = {
+      ...worker,
+      id: "waiting-worker",
+      title: "Approval worker",
+      continuation: {
+        status: "awaiting-approval" as const,
+        executionLocation: "agentkib" as const,
+      },
+    };
+    hub.sessions = [...roots, worker, otherWorker, second];
+    hub.selected = roots[0];
+    useSessionViewStore.setState({ collapsedLeads: { [lead.id]: true } });
+    const { rerender, unmount } = render(<SessionDirectory />);
+    const more = () => screen.getByRole("button", { name: /^Show more/ });
+    expect(screen.getAllByRole("button", { name: /^Project session/ })).toHaveLength(5);
+    expect(more()).toHaveAccessibleName(
+      `Show more, ${sessionContinuationCopy("en-US").groupWaiting(1)}`,
+    );
+
+    hub.selected = worker;
+    act(() => useSessionViewStore.getState().revealSession(worker));
+    rerender(<SessionDirectory />);
+    expect(screen.getByRole("button", { name: /^Project session 7/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Eighth worker/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.queryByRole("button", { name: /^Project session 6/ })).not.toBeInTheDocument();
+
+    fireEvent.click(more());
+    expect(screen.getAllByRole("button", { name: /^Project session/ })).toHaveLength(8);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    unmount();
+    hub.selected = second;
+    render(<SessionDirectory />);
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(screen.getAllByRole("button", { name: /^Project session/ })).toHaveLength(5);
+  });
+
+  it("keeps collapsed reordering inside the visible prefix and lists every unread result", () => {
+    const rows = Array.from({ length: 8 }, (_, index) => ({
+      ...first,
+      id: `root-${index + 1}`,
+      title: `Root ${index + 1}`,
+      readState: unreadState,
+    }));
+    hub.sessions = rows;
+    hub.selected = rows[7];
+    const { container } = render(<SessionDirectory />);
+    const fifth = screen.getByRole("button", { name: /^Root 5/ });
+    const selected = screen.getByRole("button", { name: /^Root 8/ });
+    expect(selected).toHaveAttribute("draggable", "false");
+    fireEvent.keyDown(fifth, { altKey: true, key: "ArrowDown" });
+    dragEntry(fifth, selected, true);
+    expect(useSessionViewStore.getState().sessionOrder).toEqual({});
+    fireEvent.keyDown(fifth, { altKey: true, key: "ArrowUp" });
+    expect(useSessionViewStore.getState().sessionOrder["workspace-a"]).toEqual([
+      "root-1",
+      "root-2",
+      "root-3",
+      "root-5",
+      "root-4",
+      "root-6",
+      "root-7",
+      "root-8",
+    ]);
+    act(() => useSessionViewStore.getState().setUnreadOnly(true));
+    expect(container.querySelectorAll(".session-directory-row")).toHaveLength(8);
+    expect(screen.queryByRole("button", { name: /^Show more/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps a focused row visible when an incoming session pushes it past five", () => {
+    hub.sessions = Array.from({ length: 5 }, (_, index) => ({
+      ...first,
+      id: `row-${index + 1}`,
+      title: `Focus row ${index + 1}`,
+    }));
+    const { rerender } = render(<SessionDirectory />);
+    const focused = screen.getByRole("button", { name: /^Focus row 5/ });
+    act(() => focused.focus());
+    hub.sessions = [{ ...first, id: "incoming", title: "Incoming row" }, ...hub.sessions];
+    rerender(<SessionDirectory />);
+    expect(focused).toHaveFocus();
+    const more = screen.getByRole("button", { name: "Show more" });
+    act(() => more.focus());
+    expect(screen.queryByRole("button", { name: /^Focus row 5/ })).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+  });
+
+  it("animates only rows visible on either side of the project limit", async () => {
+    hub.sessions = Array.from({ length: 8 }, (_, index) => ({
+      ...first,
+      id: `entry-${index + 1}`,
+      title: `Entry ${index + 1}`,
+      agent: index === 6 ? second.agent : first.agent,
+    }));
+    hub.selected = undefined;
+    vi.stubGlobal("CSS", { supports: () => true });
+    try {
+      const { container } = render(<SessionDirectory />);
+      const tree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+      let finish!: () => void;
+      Object.defineProperty(tree, "animate", {
+        value: () => ({
+          finished: new Promise<void>((resolve) => (finish = resolve)),
+          cancel: vi.fn(),
+        }),
+      });
+      const ids = () =>
+        Array.from(tree.querySelectorAll<HTMLElement>(".session-directory-row")).map(
+          (row) => row.dataset.directoryAnchor,
+        );
+
+      expect(ids()).toEqual([1, 2, 3, 4, 5].map((id) => `session:entry-${id}`));
+      fireEvent.click(screen.getByRole("button", { name: "Claude Code" }));
+      expect(tree).toHaveAttribute("data-directory-agent-motion");
+      expect(ids()).toEqual([1, 2, 3, 4, 5, 7].map((id) => `session:entry-${id}`));
+      expect(screen.getByRole("button", { name: /^Entry 7/ })).toBeVisible();
+      await act(async () => finish());
+      expect(ids()).toEqual(["session:entry-7"]);
+    } finally {
       vi.unstubAllGlobals();
     }
   });

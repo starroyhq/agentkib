@@ -1,5 +1,6 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
+import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -258,6 +259,8 @@ export class WebAccessService {
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
   /** @internal */
+  interactionDecisions = new InteractionDecisionEvidence();
+  /** @internal */
   requests = new Set<string>();
   /** @internal */
   controlEvents = new EventEmitter().setMaxListeners(64);
@@ -360,6 +363,7 @@ export class WebAccessService {
     if (options.sharedControl) {
       this.active = options.sharedControl.active;
       this.receiptObservation = options.sharedControl.receiptObservation;
+      this.interactionDecisions = options.sharedControl.interactionDecisions;
       this.requests = options.sharedControl.requests;
       this.controlEvents = options.sharedControl.events;
     }
@@ -567,6 +571,7 @@ export class WebAccessService {
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
+        hasWaitingUsers: () => (this.options.sharedControl?.waitingUserAdmissions ?? 0) > 0,
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
           const holder = webControlLock("schedule-dispatch");
@@ -739,8 +744,8 @@ export class WebAccessService {
     return save(this, config, remotePairingInitialized, credentials, revoking);
   }
   /** @internal */
-  start(connectRelay?: boolean, wakeScheduledDevices?: boolean) {
-    return start(this, connectRelay, wakeScheduledDevices);
+  start(connectRelay?: boolean, wakeSchedules?: boolean) {
+    return start(this, connectRelay, wakeSchedules);
   }
   /** Also called on OS resume and when settings request their current status. */
   checkLanAddress(): Promise<void> {
@@ -1016,7 +1021,7 @@ export class WebAccessService {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src ${this.previewOrigin || "'none'"}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src ${this.previewOrigin || "'none'"}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self' ${this.previewOrigin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
     this.expire();
     this.checkCredentialExpiry();

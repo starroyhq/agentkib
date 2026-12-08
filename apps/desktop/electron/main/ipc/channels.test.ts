@@ -15,11 +15,14 @@ const main = [
   "main/index.ts",
   "main/app-updates.ts",
   "main/quit-work-preview.ts",
+  "main/web-link-preview.ts",
+  "main/desktop-live-preview.ts",
   "main/startup-benchmark.ts",
   "main/ipc/runtime.ts",
   "main/ipc/conversation.ts",
   "main/ipc/diagnostics.ts",
   "main/ipc/desktop-notifications.ts",
+  "main/ipc/artifact-actions.ts",
 ]
   .map(read)
   .join("\n");

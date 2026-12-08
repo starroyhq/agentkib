@@ -96,6 +96,7 @@ const sessionWrites = new Set([
   "schedule-continue",
   "schedule-dispatch",
   "schedule-pause",
+  "schedule-pause-refusal",
   "schedule-prepare",
   "schedule-recover",
   "schedule-resume",

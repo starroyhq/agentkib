@@ -38,6 +38,7 @@ import type { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import { artifactCopy } from "./artifact-copy";
 import { LoadingSkeleton } from "./loading-feedback";
 import { ArtifactPanel, type ArtifactPanelProps } from "./artifact-panel";
+import type { TranscriptPreviewRequest } from "./transcript-file-links";
 import type { InteractionLocale } from "./interaction-model";
 import { useSessionPlatform } from "./session-platform";
 import type { SessionSurface } from "./session-surface-copy";
@@ -88,6 +89,7 @@ export interface ArtifactBrowserControls {
   alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
   reference?: { serial: number; path: string };
+  linkRequest?: TranscriptPreviewRequest;
 }
 
 export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
@@ -100,7 +102,7 @@ export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
 };
 
 export function SessionArtifactBrowser({ session, ...controls }: SessionArtifactBrowserProps) {
-  const { components, kind, preview } = useSessionPlatform();
+  const { components, kind, preview, desktop, notifications } = useSessionPlatform();
   const { access, client, locale, page, live } = session;
   const scope = JSON.stringify([
     session.origin,
@@ -118,9 +120,31 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
       session={session}
       surface={kind}
       components={{ ...components, ArtifactPanel }}
+      nativeFileAction={
+        desktop?.artifactAction && !session.origin
+          ? (action, entry) => {
+              const target = { sessionId: session.selected, artifactId: entry.id };
+              const request =
+                action === "open"
+                  ? { ...target, action, revision: entry.revision }
+                  : { ...target, action };
+              void desktop
+                .artifactAction?.(request)
+                .catch(() => notifications.error(artifactCopy(locale, kind).unavailable));
+            }
+          : undefined
+      }
+      isMacOS={desktop?.isMacOS}
       livePreview={
         preview.canOpen(access) ? (
-          <preview.Panel client={client} locale={locale} page={page} live={live} />
+          <preview.Panel
+            client={client}
+            locale={locale}
+            page={page}
+            live={live}
+            linkRequest={controls.linkRequest}
+            onClose={() => controls.onOpenChange?.(false)}
+          />
         ) : undefined
       }
     />
@@ -147,10 +171,13 @@ export function ArtifactBrowser({
   alternate,
   previewOnly,
   reference,
+  linkRequest,
   session,
   surface,
   components,
   livePreview,
+  nativeFileAction,
+  isMacOS,
 }: ArtifactBrowserControls & {
   session: {
     client: WebClient;
@@ -163,6 +190,8 @@ export function ArtifactBrowser({
   surface: SessionSurface;
   components: ArtifactBrowserUI;
   livePreview?: ReactNode;
+  nativeFileAction?: (action: "open" | "reveal", entry: ArtifactEntry) => void;
+  isMacOS?: boolean;
 }) {
   const { client, access, current, selected, locale, embedded } = session;
   const {
@@ -197,7 +226,13 @@ export function ArtifactBrowser({
   const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
-  const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>("artifacts");
+  const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>(
+    linkRequest ? "preview" : "artifacts",
+  );
+  const linkSequence = linkRequest?.sequence;
+  useEffect(() => {
+    if (linkSequence !== undefined) setTab("preview");
+  }, [linkSequence]);
   const tab = selectedTab === "preview" && !previewAllowed ? "artifacts" : selectedTab;
   const fileView = tab === "artifacts" || tab === "files";
   const [listing, setListing] = useState<ArtifactListing>();
@@ -538,6 +573,7 @@ export function ArtifactBrowser({
   }
   function previewContent(listBack: boolean) {
     if (!entry) return null;
+    const fileAction = listBack && entry.kind === "file" ? nativeFileAction : undefined;
     return (
       <div className="min-w-0 space-y-3 [&_audio]:max-w-full">
         {listBack && (
@@ -555,6 +591,25 @@ export function ArtifactBrowser({
           <span className="block text-xs text-muted-foreground">
             {entry.mime} · {formatFileSize(entry.size, locale)}
           </span>
+          {fileAction && /\.(png|jpe?g|webp|gif|pdf)$/i.test(entry.name) && (
+            <Button
+              className="min-h-11"
+              variant="outline"
+              disabled={loading}
+              onClick={() => fileAction("open", entry)}
+            >
+              {copy.openDefault}
+            </Button>
+          )}
+          {fileAction && (
+            <Button
+              className="min-h-11"
+              variant="outline"
+              onClick={() => fileAction("reveal", entry)}
+            >
+              {isMacOS ? copy.revealFinder : copy.revealFile}
+            </Button>
+          )}
           <Button
             className="min-h-11"
             variant="outline"

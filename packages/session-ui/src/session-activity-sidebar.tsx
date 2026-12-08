@@ -8,6 +8,7 @@ export function SessionActivitySidebar({
   open,
   onOpenChange,
   reference,
+  linkRequest,
 }: SessionArtifactBrowserProps) {
   const titleId = useId();
   const activity = useSessionActivitySelection();
@@ -48,6 +49,7 @@ export function SessionActivitySidebar({
       onOpenChange={onOpenChange}
       showTrigger={false}
       reference={reference}
+      linkRequest={linkRequest}
       alternate={content ? { content, labelledBy: titleId, onClose: close } : undefined}
     />
   );

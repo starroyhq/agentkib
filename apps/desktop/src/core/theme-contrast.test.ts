@@ -1103,31 +1103,49 @@ function rulesMap(css: string) {
   }));
 }
 
-function resolveSolidActionMenuDisabled(
+function resolveSolidActionMenuColors(
   css: string,
   basePalette: Palette,
-  selectors: readonly string[],
-): { color: string; opacity?: string; palette: Palette } {
+  menuSelectors: readonly string[],
+  disabledSelectors: readonly string[],
+): {
+  enabledColor?: string;
+  disabledColor: string;
+  disabledOpacity?: string;
+  palette: Palette;
+} {
   const contrastCss = mediaBlocksContaining(css, "(prefers-contrast: more)");
   const entries = rulesMap(contrastCss);
   const palette: Palette = { ...basePalette };
-  let resolvedColor: string | undefined;
-  let resolvedOpacity: string | undefined;
+  let enabledColor: string | undefined;
+  let disabledColor: string | undefined;
+  let disabledOpacity: string | undefined;
 
-  for (const selector of selectors) {
+  for (const selector of menuSelectors) {
     for (const entry of entries) {
       if (!entry.selectors.includes(selector)) continue;
       for (const [key, value] of Object.entries(entry.values)) {
         if (key.startsWith("--")) palette[key] = value;
-        if (key === "color") resolvedColor = value;
-        if (key === "opacity") resolvedOpacity = value;
+        if (key === "color") enabledColor = value;
       }
     }
   }
-  if (!resolvedColor) {
-    throw new Error(`Missing high-contrast disabled menu color for ${selectors.join(" | ")}`);
+  for (const selector of disabledSelectors) {
+    for (const entry of entries) {
+      if (!entry.selectors.includes(selector)) continue;
+      for (const [key, value] of Object.entries(entry.values)) {
+        if (key.startsWith("--")) palette[key] = value;
+        if (key === "color") disabledColor = value;
+        if (key === "opacity") disabledOpacity = value;
+      }
+    }
   }
-  return { color: resolvedColor, opacity: resolvedOpacity, palette };
+  if (!disabledColor) {
+    throw new Error(
+      `Missing high-contrast disabled menu color for ${disabledSelectors.join(" | ")}`,
+    );
+  }
+  return { enabledColor, disabledColor, disabledOpacity, palette };
 }
 
 describe("solid action menu disabled items in high contrast", () => {
@@ -1137,42 +1155,49 @@ describe("solid action menu disabled items in high contrast", () => {
   ] as const;
 
   it.each(desktopPalettes)(
-    "$name keeps disabled menu ink in 4.2-4.8:1 against the actual menu surface and clearly separated from enabled items",
+    "$name strengthens enabled menu ink, keeps disabled ink in 4.2-4.8:1 against the actual menu surface, and separates both by >= 3:1",
     ({ name, palette }) => {
       const [, accent, mode] = name.split("/");
       const surface = color(palette["--popover"], palette);
-      const enabled = color(palette["--popover-foreground"], palette);
-      expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
+      const menuSelectors = [
+        "[data-solid-action-menu]",
+        ...(mode === "dark"
+          ? [
+              ':root[data-theme="dark"] [data-solid-action-menu]',
+              `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu]`,
+            ]
+          : [
+              ':root[data-theme="light"] [data-solid-action-menu]',
+              `:root[data-theme="light"][data-accent-theme="${accent}"] [data-solid-action-menu]`,
+            ]),
+      ];
 
       for (const itemState of itemStates) {
-        const selectors = [
-          "[data-solid-action-menu]",
-          ...(mode === "dark"
-            ? [
-                ':root[data-theme="dark"] [data-solid-action-menu]',
-                ...(accent !== "vtron"
-                  ? [
-                      `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu]`,
-                    ]
-                  : []),
-              ]
-            : []),
+        const disabledSelectors = [
           `[data-solid-action-menu] ${itemState}`,
           ...(mode === "dark"
             ? [
                 `:root[data-theme="dark"] [data-solid-action-menu] ${itemState}`,
-                ...(accent !== "vtron"
-                  ? [
-                      `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu] ${itemState}`,
-                    ]
-                  : []),
+                `:root[data-theme="dark"][data-accent-theme="${accent}"] [data-solid-action-menu] ${itemState}`,
               ]
-            : []),
+            : [
+                `:root[data-theme="light"] [data-solid-action-menu] ${itemState}`,
+                `:root[data-theme="light"][data-accent-theme="${accent}"] [data-solid-action-menu] ${itemState}`,
+              ]),
         ];
-        const disabled = resolveSolidActionMenuDisabled(conversationCss, palette, selectors);
-        expect(disabled.opacity, `${name} ${itemState} opacity`).toBe("1");
+        const resolved = resolveSolidActionMenuColors(
+          conversationCss,
+          palette,
+          menuSelectors,
+          disabledSelectors,
+        );
+        expect(resolved.enabledColor, `${name} explicit high-contrast enabled ink`).toBeDefined();
+        const enabled = color(resolved.enabledColor!, resolved.palette);
+        expect(enabled[3], `${name} solid enabled ink`).toBe(1);
+        expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
 
-        const ink = color(disabled.color, disabled.palette);
+        expect(resolved.disabledOpacity, `${name} ${itemState} opacity`).toBe("1");
+        const ink = color(resolved.disabledColor, resolved.palette);
         expect(ink[3], `${name} ${itemState} solid ink`).toBe(1);
 
         const vsMenu = contrast(ink, surface);
@@ -1180,36 +1205,39 @@ describe("solid action menu disabled items in high contrast", () => {
         expect(vsMenu, `${name} ${itemState} vs menu`).toBeLessThanOrEqual(4.8);
 
         const vsEnabled = contrast(ink, enabled);
-        const minSeparation =
-          accent === "vtron" ||
-          accent === "minimal-neutral" ||
-          (accent === "claude" && mode === "light")
-            ? 3
-            : 1.7;
-        expect(vsEnabled, `${name} ${itemState} vs enabled`).toBeGreaterThanOrEqual(minSeparation);
+        expect(vsEnabled, `${name} ${itemState} vs enabled`).toBeGreaterThanOrEqual(3);
       }
     },
   );
 
   it.each(webPalettes)(
-    "$name keeps disabled menu ink in 4.2-4.8:1 against the actual menu surface and >= 3:1 separated from enabled items",
+    "$name strengthens enabled menu ink, keeps disabled ink in 4.2-4.8:1 against the actual menu surface, and separates both by >= 3:1",
     ({ name, palette }) => {
       const mode = name.endsWith("/dark") ? "dark" : "light";
-      const surface = color(palette["--background"], palette);
-      const enabled = color(palette["--foreground"], palette);
-      expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
+      const surface = color(palette["--popover"], palette);
+      const menuSelectors = [
+        "[data-solid-action-menu]",
+        ...(mode === "dark" ? [".dark [data-solid-action-menu]"] : []),
+      ];
 
       for (const itemState of itemStates) {
-        const selectors = [
-          "[data-solid-action-menu]",
-          ...(mode === "dark" ? [".dark [data-solid-action-menu]"] : []),
+        const disabledSelectors = [
           `[data-solid-action-menu] ${itemState}`,
           ...(mode === "dark" ? [`.dark [data-solid-action-menu] ${itemState}`] : []),
         ];
-        const disabled = resolveSolidActionMenuDisabled(webCss, palette, selectors);
-        expect(disabled.opacity, `${name} ${itemState} opacity`).toBe("1");
+        const resolved = resolveSolidActionMenuColors(
+          webCss,
+          palette,
+          menuSelectors,
+          disabledSelectors,
+        );
+        expect(resolved.enabledColor, `${name} explicit high-contrast enabled ink`).toBeDefined();
+        const enabled = color(resolved.enabledColor!, resolved.palette);
+        expect(enabled[3], `${name} solid enabled ink`).toBe(1);
+        expect(contrast(enabled, surface), `${name} enabled on popover`).toBeGreaterThanOrEqual(7);
 
-        const ink = color(disabled.color, disabled.palette);
+        expect(resolved.disabledOpacity, `${name} ${itemState} opacity`).toBe("1");
+        const ink = color(resolved.disabledColor, resolved.palette);
         expect(ink[3], `${name} ${itemState} solid ink`).toBe(1);
 
         const vsMenu = contrast(ink, surface);

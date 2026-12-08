@@ -572,10 +572,13 @@
 
 @media (prefers-contrast: more) {
   [data-solid-action-menu] {
+    --solid-action-menu-foreground: #111318;
     --solid-action-menu-disabled-foreground: #64748b;
+    color: var(--solid-action-menu-foreground);
   }
   .dark [data-solid-action-menu] {
-    --solid-action-menu-disabled-foreground: #738195;
+    --solid-action-menu-foreground: #ffffff;
+    --solid-action-menu-disabled-foreground: #7c8a9e;
   }
   [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
   [data-solid-action-menu] [role="menuitem"][data-disabled] {

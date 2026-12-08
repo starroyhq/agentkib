@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import {
   chmodSync,
   copyFileSync,
@@ -26,6 +27,7 @@ import {
   type HomeSession,
 } from "@agentkib/session-catalog";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { devinAcpProcess } from "../../../packages/backend/src/agents/devin/devin-acp-processes";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import { DEVIN_USAGE_TIMEOUT_MS } from "../../../packages/backend/src/agents/devin/devin-usage";
@@ -40,6 +42,10 @@ import * as runtimeDiagnostics from "../../../packages/backend/src/local-runtime
 import type { LocalRuntimeTraceEvent } from "../../../packages/backend/src/local-runtime-trace";
 import {
   acknowledgeDispatchedManagedCommand,
+  claimManagedCommand,
+  dispatchManagedCommand,
+  managedSessionHasUnknownCommands,
+  observeManagedCommandResolutions,
   readManagedUsageLimit,
   readUnknownManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
@@ -100,9 +106,13 @@ function usageLine(label: string, used: number, resetsAt: number) {
 function fixture(
   userDelegationPaused?: (sessionId: string) => boolean,
   {
+    sessionGone,
+    catalogChanged,
     observeEvent,
     serialLeadReports,
   }: {
+    sessionGone?: (sessionId: string) => Promise<void>;
+    catalogChanged?: () => void;
     observeEvent?: (event: Event) => void;
     serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
   } = {},
@@ -198,8 +208,35 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     const promptCapabilities = JSON.parse(read("prompt-capabilities") ?? "null");
     return send({ jsonrpc: "2.0", id, result: {
       protocolVersion: 1,
-      agentCapabilities: { loadSession: true, ...(promptCapabilities && { promptCapabilities }) },
+      agentCapabilities: { loadSession: true, ...(promptCapabilities && { promptCapabilities }),
+        ...(read("delete-capability") && { sessionCapabilities: { delete: {} } }) },
     } });
+  }
+  if (method === "session/delete" || method === "_cognition.ai/session/rename") {
+    append("management.log", JSON.stringify({ method, params }));
+    const mode = read("management-result");
+    if (mode === "unsupported" || mode === "locked") return send({ jsonrpc: "2.0", id, error: {
+      code: mode === "unsupported" ? -32601 : -32603,
+      message: mode === "unsupported" ? "Method not found" : "This session is open in another client; close it there first",
+    } });
+    if (mode === "lost-before-write") return process.exit(0);
+    if (mode === "wait" || mode === "wait-after-reply") {
+      const gate = require("node:net").connect(Number(read("management-gate")), "127.0.0.1");
+      gate.once("end", () => process.exit(0));
+      if (mode === "wait-after-reply") {
+        gate.once("connect", () => gate.write(String(process.pid)));
+        gate.once("data", () => send({ jsonrpc: "2.0", id, result: {} }));
+      }
+      gate.resume();
+      return;
+    }
+    const db = new (require("node:sqlite").DatabaseSync)(path.join(process.env.DEVIN_SESSIONS_DIR, "cli", "sessions.db"));
+    if (method === "session/delete") db.prepare("DELETE FROM sessions WHERE id=?").run(params.sessionId);
+    else db.prepare("UPDATE sessions SET title=? WHERE id=?").run(params.title, params.sessionId);
+    db.close();
+    if (mode === "lost-response") return process.exit(0);
+    if (mode === "reply-error") return send({ jsonrpc: "2.0", id, error: { code: -32603, message: "failed to wrap response" } });
+    return send({ jsonrpc: "2.0", id, result: {} });
   }
   if ((method === "session/new" || method === "session/load") && read("refuse-attach")) {
     return send({ jsonrpc: "2.0", id, error: { code: -32603, message: read("refuse-attach") } });
@@ -365,7 +402,7 @@ process.on("SIGHUP", () => process.exit(0));
       },
       undefined,
       undefined,
-      undefined,
+      catalogChanged,
       undefined,
       undefined,
       undefined,
@@ -376,6 +413,9 @@ process.on("SIGHUP", () => process.exit(0));
         userDelegationPaused,
         serialLeadReports,
       },
+      undefined,
+      undefined,
+      sessionGone,
     );
     cleanups.push(() => web.closeAsync());
     return web;
@@ -469,6 +509,430 @@ process.on("SIGHUP", () => process.exit(0));
   };
   return f;
 }
+
+function managementFixture(
+  sessionGone?: (sessionId: string) => Promise<void>,
+  catalogChanged?: () => void,
+) {
+  const f = fixture(undefined, { sessionGone, catalogChanged });
+  f.version("devin 3000.16.11");
+  const sessionHome = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli");
+  mkdirSync(sessionHome, { recursive: true });
+  const db = new DatabaseSync(path.join(sessionHome, "sessions.db"));
+  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, title TEXT,
+    created_at TEXT, last_activity_at TEXT, hidden INTEGER, main_chain_id INTEGER);
+    CREATE TABLE message_nodes (session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, metadata TEXT);`);
+  db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, 0, 1)").run(
+    "brisk-otter",
+    f.workspace,
+    "Fix the build",
+    "2026-11-16T00:00:00Z",
+    "2026-11-16T00:00:00Z",
+  );
+  db.close();
+  const mode = (name: string, value: string) =>
+    writeFileSync(path.join(f.root, "bin", name), value);
+  const holdManagement = async (result = "wait") => {
+    const server = createServer();
+    const dispatched = once(server, "connection").then(([socket]) => socket as Socket);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    mode("management-gate", String((server.address() as { port: number }).port));
+    mode("management-result", result);
+    return { dispatched, close: () => server.close() };
+  };
+  return { ...f, mode, holdManagement };
+}
+
+describe.runIf(process.platform !== "win32")("Devin native session management", () => {
+  it("disables management for an explicitly selected file store even if SQLite still exists", async () => {
+    const f = managementFixture();
+    Object.assign(f.environment, { DEVIN_SESSION_STORE: "files" });
+    expect((await f.features()).rename).toEqual({
+      available: false,
+      reason: "session-unavailable",
+    });
+    expect(await f.control("rename", { name: "Do not target the old store" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    });
+    expect(f.log("management.log")).toBe("");
+  });
+
+  it("returns a local resume command without starting ACP or probing login", async () => {
+    const f = fixture();
+    expect(await f.web.request({ operation: "resume-command", sessionId: f.id })).toMatchObject({
+      available: true,
+      shell: "posix",
+      runOn: "host",
+      command: expect.stringContaining("--resume 'brisk-otter'"),
+    });
+    for (const log of ["acp-argv.log", "version.log", "auth.log"]) expect(f.log(log)).toBe("");
+  });
+  it("declares rename per session, requires native delete capability, and caches method-not-found", async () => {
+    const f = managementFixture();
+    expect(await f.features()).toMatchObject({
+      rename: { available: true },
+      delete: { available: false, reason: "unsupported-operation" },
+    });
+    f.mode("management-result", "unsupported");
+    expect(await f.control("rename", { name: "Renamed" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "unsupported-operation",
+    });
+    expect((await f.features()).rename).toEqual({
+      available: false,
+      reason: "unsupported-operation",
+    });
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+    expect(f.log("resume.log")).toBe("");
+  });
+
+  it("reconciles a lost native reply by reading the session store without sending again", async () => {
+    const f = managementFixture();
+    f.mode("delete-capability", "1");
+    f.mode("management-result", "lost-response");
+    expect((await f.features()).delete).toEqual({ available: true });
+    expect(await f.control("rename", { name: "Renamed" })).toMatchObject({
+      accepted: true,
+      completed: true,
+    });
+    expect(f.store.sessions.get(f.id)?.title).toBe("Renamed");
+    const live = await f.live();
+    f.store.sql.run("INSERT INTO conversation_pins(session_id) VALUES(?)", f.id);
+    const deleteRequest = {
+      operation: "delete",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "phone",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    };
+    const deleted = await f.web.managedDelete(deleteRequest);
+    expect(deleted).toMatchObject({ accepted: true, completed: true, deleted: true });
+    expect(await f.web.managedDelete(deleteRequest)).toEqual(deleted);
+    expect(f.store.sessions.get(f.id)).toBeNull();
+    expect(
+      f.store.sql.rows("SELECT session_id FROM conversation_pins WHERE session_id=?", f.id),
+    ).toEqual([]);
+    expect(
+      f
+        .log("management.log")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+    ).toEqual([
+      {
+        method: "_cognition.ai/session/rename",
+        params: { sessionId: "brisk-otter", title: "Renamed" },
+      },
+      { method: "session/delete", params: { sessionId: "brisk-otter" } },
+    ]);
+    expect(f.log("resume.log")).toBe("");
+  });
+
+  it("gives a definitive refusal when ACP sees a competing owner", async () => {
+    const f = managementFixture();
+    f.mode("management-result", "locked");
+    expect(await f.control("rename", { name: "Renamed" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-open-elsewhere",
+    });
+    expect(f.store.sessions.get(f.id)?.title).toBe("Fix the build");
+  });
+
+  it("reconciles a late delete from the original store and cleans up the original assignment", async () => {
+    const sessionGone = vi.fn(async (_id: string) => {});
+    const f = managementFixture(sessionGone);
+    f.mode("delete-capability", "1");
+    f.mode("management-result", "lost-response");
+    const { runtimeBootId, revision } = await f.live();
+    const request = {
+      operation: "delete",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "phone",
+      runtimeBootId,
+      expectedRevision: revision,
+      experimentalEnabled: true,
+    };
+    f.store.sql.run("INSERT INTO conversation_pins(session_id) VALUES(?)", f.id);
+    const read = f.readers.devinManagementSnapshot.bind(f.readers);
+    let readAfterDeletion = 0;
+    vi.spyOn(f.readers, "devinManagementSnapshot").mockImplementation(async (...args) => {
+      const snapshot = await read(...args);
+      if (snapshot?.state !== "absent") return snapshot;
+      readAfterDeletion++;
+      if (readAfterDeletion === 1) return null;
+      if (readAfterDeletion === 2) return { ...snapshot, source: "replacement-store" };
+      return snapshot;
+    });
+    const receipt = (deviceId = request.deviceId) => {
+      const recorded = readControlReceipt(f.root, { requestId: request.requestId, deviceId });
+      return f.web.sessionProviders.reconcileReceipt(recorded, deviceId);
+    };
+    expect(await f.web.managedDelete(request)).toMatchObject({ controlOutcome: "unknown" });
+    expect(await receipt("other-phone")).toMatchObject({ found: false });
+    expect(await receipt()).toMatchObject({ status: "unknown" });
+    const replacementWorkspace = path.join(f.root, "replacement-workspace");
+    mkdirSync(replacementWorkspace);
+    f.store.sql.run(
+      "UPDATE workspaces SET canonical_path=? WHERE id='workspace'",
+      replacementWorkspace,
+    );
+    expect(await receipt()).toMatchObject({ status: "unknown" });
+    f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id='workspace'", f.workspace);
+    expect(sessionGone).not.toHaveBeenCalled();
+    expect(f.store.sessions.get(f.id)).not.toBeNull();
+    const reconciled = await receipt();
+    expect(reconciled).toMatchObject({
+      status: "accepted",
+      completionObserved: true,
+      ack: { accepted: true, completed: true, deleted: true },
+    });
+    expect(await receipt()).toEqual(reconciled);
+    expect(sessionGone).toHaveBeenCalledExactlyOnceWith(f.id);
+    expect(f.store.sessions.get(f.id)).toBeNull();
+    expect(
+      f.store.sql.rows("SELECT session_id FROM conversation_pins WHERE session_id=?", f.id),
+    ).toEqual([]);
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("checks the native store when ACP reports an error that can follow a write", async () => {
+    const f = managementFixture();
+    f.mode("management-result", "reply-error");
+    expect(await f.control("rename", { name: "Stored before the error" })).toMatchObject({
+      accepted: true,
+      completed: true,
+    });
+    expect(f.store.sessions.get(f.id)?.title).toBe("Stored before the error");
+  });
+
+  it("releases a delete whose writer exited and whose original session is still present", async () => {
+    const sessionGone = vi.fn(async (_id: string) => {});
+    const f = managementFixture(sessionGone);
+    f.mode("delete-capability", "1");
+    f.mode("management-result", "lost-before-write");
+    const live = await f.live();
+    const request = {
+      operation: "delete",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "phone",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    };
+    expect(await f.web.managedDelete(request)).toMatchObject({ controlOutcome: "unknown" });
+    expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(false);
+    expect(
+      readControlReceipt(f.root, { requestId: request.requestId, deviceId: request.deviceId }),
+    ).toMatchObject({
+      status: "unknown",
+      ack: { controlOutcome: "unknown", reason: "control-outcome-unconfirmed" },
+    });
+    expect(await f.web.managedDelete(request)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+    expect(sessionGone).not.toHaveBeenCalled();
+    expect(f.store.sessions.get(f.id)?.title).toBe("Fix the build");
+    expect(await f.send("New message after uncertain deletion")).toMatchObject({ accepted: true });
+    const next = await f.ended();
+    f.mode("management-result", "lost-response");
+    expect(
+      await f.web.managedDelete({
+        ...request,
+        requestId: randomUUID(),
+        expectedRevision: next.revision,
+      }),
+    ).toMatchObject({ accepted: true, deleted: true });
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(2);
+  });
+
+  it("releases an unconfirmed rename and refreshes the catalog when the original title remains", async () => {
+    const catalogChanged = vi.fn();
+    const f = managementFixture(undefined, catalogChanged);
+    f.mode("management-result", "lost-before-write");
+    const requestId = randomUUID();
+    expect(await f.control("rename", { requestId, name: "Not written" })).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(false);
+    expect(f.store.sessions.get(f.id)?.title).toBe("Fix the build");
+    expect(catalogChanged).toHaveBeenCalledTimes(1);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "phone" })).toMatchObject({
+      status: "unknown",
+      ack: { controlOutcome: "unknown" },
+    });
+  });
+
+  it("keeps the durable fence until its writer actually exits, then releases it without a receipt read", async () => {
+    const f = managementFixture();
+    const gate = await f.holdManagement("wait-after-reply");
+    const shutdown = AntigravityAcp.prototype.shutdown;
+    let pid: number | undefined;
+    vi.spyOn(AntigravityAcp.prototype, "shutdown").mockImplementation(
+      function (this: AntigravityAcp) {
+        if (pid === undefined || this.childPid !== pid) shutdown.call(this);
+      },
+    );
+    const requestId = randomUUID();
+    const rename = f.control("rename", { requestId, name: "Observed after exit" });
+    const connection = await Promise.race([
+      gate.dispatched,
+      rename.then(() => {
+        throw new Error("Management settled before dispatch");
+      }),
+    ]);
+    const [writer] = await once(connection, "data");
+    pid = Number(writer);
+    const child = devinAcpProcess(pid)!;
+    const wait = vi.spyOn(child, "waitForExit").mockResolvedValue(false);
+    const released = Promise.withResolvers<void>();
+    const unsubscribe = observeManagedCommandResolutions(f.root, (id) => {
+      if (id === requestId) released.resolve();
+    });
+    try {
+      connection.write("reply");
+      expect(await rename).toMatchObject({ controlOutcome: "unknown" });
+      expect(child.isAlive()).toBe(true);
+      expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(true);
+      await expect(f.send("Blocked by the writer")).rejects.toThrow("control-outcome-unconfirmed");
+      await expect(f.control("rename", { name: "Also blocked" })).resolves.toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
+      expect(f.log("prompts.log")).not.toContain("Blocked by the writer");
+      wait.mockRestore();
+      connection.end();
+      await released.promise;
+      expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(false);
+      expect((await f.features()).rename).toEqual({ available: true });
+      expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      wait.mockRestore();
+      connection.end();
+      gate.close();
+    }
+  });
+
+  it("can settle an unreadable result on the next control without the original device checking", async () => {
+    const f = managementFixture();
+    f.mode("management-result", "lost-before-write");
+    const read = f.readers.devinManagementSnapshot.bind(f.readers);
+    let reads = 0;
+    vi.spyOn(f.readers, "devinManagementSnapshot").mockImplementation((...args) =>
+      ++reads === 3 ? Promise.resolve(null) : read(...args),
+    );
+    expect(await f.control("rename", { name: "Not written" })).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(true);
+    expect(await f.control("settings", { deviceId: "other-phone", model: "opus" })).toMatchObject({
+      accepted: true,
+    });
+    expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(false);
+    expect(f.log("management.log").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("releases only prior-boot Devin management, send and settings fences on initialization", async () => {
+    const f = fixture();
+    const { runtimeBootId } = await f.live();
+    const pending = [
+      ["rename", "devin-print", true],
+      ["delete", "devin-print", true],
+      ["send", "devin-print", true],
+      ["settings", "devin-print", true],
+      ["worker-restart", "devin-print", false],
+      ["send", "codex-managed", false],
+      ["delete", "claude-managed", false],
+    ] as const;
+    const deviceId = "phone";
+    const seeded = pending.map(([operation, executionMode, recovered]) => {
+      const requestId = randomUUID();
+      const sessionId = recovered ? f.id : randomUUID();
+      claimManagedCommand(f.root, requestId, sessionId, requestId, deviceId, {
+        operation,
+        executionMode,
+        runtimeBootId,
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(f.root, requestId);
+      return { requestId, sessionId, recovered };
+    });
+    await f.restart();
+    expect((await f.live()).runtimeBootId).not.toBe(runtimeBootId);
+    for (const { requestId, sessionId, recovered } of seeded) {
+      expect(managedSessionHasUnknownCommands(f.root, sessionId)).toBe(!recovered);
+      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: recovered
+          ? { controlOutcome: "unknown", reason: "control-outcome-unconfirmed" }
+          : null,
+      });
+    }
+    expect(f.log("management.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+    expect(await f.send("New message after provider restart")).toMatchObject({ accepted: true });
+  });
+
+  it("disables both management operations while queue work is pending", async () => {
+    const f = managementFixture();
+    f.mode("delete-capability", "1");
+    await f.control("queue-pause");
+    await f.control("queue-add", { text: "This is queued" });
+    expect(await f.features()).toMatchObject({
+      rename: { available: false, reason: "session-busy" },
+      delete: { available: false, reason: "session-busy" },
+    });
+    expect(await f.control("rename", { name: "Blocked" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+    });
+    expect(f.log("management.log")).toBe("");
+  });
+
+  it("does not start management during a send", async () => {
+    const f = managementFixture();
+    f.requireApproval();
+    await f.send("Keep this turn running");
+    await expect(f.control("rename", { name: "Blocked" })).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+    });
+    expect(f.log("management.log")).toBe("");
+  });
+
+  it("does not start a send during management", async () => {
+    const f = managementFixture();
+    const gate = await f.holdManagement();
+    const rename = f.control("rename", { name: "Waiting" });
+    try {
+      const connection = await Promise.race([
+        gate.dispatched,
+        rename.then(() => {
+          throw new Error("Management settled before its dispatch signal");
+        }),
+      ]);
+      try {
+        expect(await f.send("Do not start this turn")).toMatchObject({
+          controlOutcome: "not-dispatched",
+          reason: "session-busy",
+        });
+        expect(f.log("prompts.log")).not.toContain("Do not start this turn");
+      } finally {
+        connection.end();
+      }
+      expect(await rename).toMatchObject({ controlOutcome: "unknown" });
+    } finally {
+      gate.close();
+    }
+  });
+});
 
 it("blocks disabled Devin at registered runtime and scheduler entry points", async () => {
   const f = fixture();

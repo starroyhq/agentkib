@@ -1315,7 +1315,7 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    record.snapshot = snapshotBeforeClaudeSend(live);
+    record.snapshot = snapshotBeforeClaudeSend(live, existingRunner ? undefined : previousSnapshot);
     measureClaudeSendStage("receiptMs", () => this.#save(record));
     let dispatched = false;
     let nativeAccepted = false;
@@ -1822,6 +1822,7 @@ export class ClaudeManagedReadOwner {
           ),
         onTaskStarted: scheduledWorkerStart(this.#hostState, id, () => this.#workerObserver),
         beforeStart: () => this.#beforeRunnerStart(id),
+        usageSnapshot: record.snapshot,
         blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#hostState.peek(id)?.nativeHandoverModel && { requireExplicitEffortModel: true }),
@@ -4958,10 +4959,11 @@ export class ClaudeManagedReadOwner {
   #save(record: ClaudeRecord, attributionChanged = false): void {
     if (record.released) delete record.reconcileFailure;
     if (!claudeOwnedWriterUnconfirmed(record)) delete record.writerCleanup;
+    const runner = this.#runners.get(record.id);
     this.#privateDirectory(true);
     writeClaudeRecord(
       this.#path(record.id),
-      record,
+      runner?.state.contextReading?.forStorage(record, runner) ?? record,
       attributionChanged ? this.#attributionChanged : undefined,
     );
     if (

@@ -1016,6 +1016,15 @@ describe("Devin sessions", () => {
       expect(await work.read("devin-events", [file, "long", project, null, 100])).toEqual(
         reference,
       );
+      const source = await work.read("devin-managementSnapshot", [file, "long", project]);
+      expect(source).toMatchObject({ state: "readable", source: expect.any(String) });
+      expect(await work.read("devin-managementSnapshot", [file, "missing", project])).toEqual({
+        state: "absent",
+        source: source?.source,
+      });
+      expect(
+        await work.read("devin-managementSnapshot", [file, "long", path.join(home, "elsewhere")]),
+      ).toBeNull();
       await setTimeout(5);
       if (process.env.AGENTKIB_READ_BENCHMARK)
         console.info({

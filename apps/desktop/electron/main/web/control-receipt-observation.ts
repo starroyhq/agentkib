@@ -1,4 +1,5 @@
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { confirmsSessionDeletion } from "./deleted-session-uploads";
 
 export type ObservedControlReceipt = {
   requestId: string;
@@ -7,6 +8,7 @@ export type ObservedControlReceipt = {
   deviceId: string;
   workspaceId?: string;
   createdAt: number;
+  deletedUploads?: { runtimeBootId: string; remove: () => Promise<void> };
 };
 
 export type OutcomeReceipt = {
@@ -17,6 +19,7 @@ export type OutcomeReceipt = {
   workspaceId?: string;
   status?: string;
   executionMode?: string;
+  runtimeBootId?: unknown;
   completionObserved?: unknown;
   ack?: unknown;
 };
@@ -36,7 +39,7 @@ type Observation = {
   due: number;
 };
 
-/** Holds only identities for bounded receipt reads, never admission or execution state. */
+/** Holds identities and deletion cleanup for bounded receipt reads, never admission state. */
 export class ControlReceiptObservation {
   readonly #pending = new Map<string, Observation>();
   #timer?: ReturnType<typeof setTimeout>;
@@ -155,8 +158,9 @@ export function isFinishedReceipt(
   )
     return false;
 
-  if (receipt.status === "accepted" || receipt.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
-    return true;
+  if (receipt.status === "accepted")
+    return !observation.deletedUploads || confirmsSessionDeletion(receipt, observation);
+  if (receipt.status === REMOTE_CONTROL_OUTCOMES.notDispatched) return true;
   if (receipt.status !== REMOTE_CONTROL_OUTCOMES.unknown) return false;
 
   // A precise retirement marker is terminal; it does not certify a successful input.

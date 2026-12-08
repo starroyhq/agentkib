@@ -8,6 +8,7 @@ import {
   type WorkerDispatchStatus,
 } from "@agentkib/runtime-protocol";
 import {
+  beginManagedLedgerWrite,
   observeManagedCommandResolutions,
   openManagedLedger,
   withManagedLedgerReader,
@@ -71,6 +72,7 @@ function receiptQuery(queueItems: boolean): string {
       OR (${steer} IS NOT NULL AND command.phase='dispatched'))`;
 }
 const READ_BATCH = 32;
+const MAX_DISPATCHES_PER_LEAD = 2_000;
 
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
   if (result === null)
@@ -244,26 +246,43 @@ export class WorkerDispatchLedger {
     source: "worker-send" | "host-forwarded",
   ): void {
     this.#write((db) => {
-      db.exec(TABLE);
-      db.prepare(
-        `INSERT OR IGNORE INTO worker_dispatches(
-          request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
-          body_start,body_fingerprint,status
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
-      ).run(
-        request.requestId,
-        lead.sessionId,
-        worker.sessionId,
-        worker.workspaceId,
-        lead.deviceId,
-        request.operation,
-        source,
-        worker.name,
-        worker.role?.label ?? null,
-        title ?? null,
-        request.text.length - bodyLength,
-        createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
-      );
+      beginManagedLedgerWrite(db);
+      try {
+        db.exec(TABLE);
+        db.prepare(
+          `INSERT OR IGNORE INTO worker_dispatches(
+            request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
+            body_start,body_fingerprint,status
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
+        ).run(
+          request.requestId,
+          lead.sessionId,
+          worker.sessionId,
+          worker.workspaceId,
+          lead.deviceId,
+          request.operation,
+          source,
+          worker.name,
+          worker.role?.label ?? null,
+          title ?? null,
+          request.text.length - bodyLength,
+          createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
+        );
+        // This table's rowid orders inserts even when several dispatches share a clock tick.
+        const pruned = db
+          .prepare(
+            `DELETE FROM worker_dispatches WHERE rowid IN (
+              SELECT rowid FROM worker_dispatches WHERE lead_id=?
+              ORDER BY rowid DESC LIMIT -1 OFFSET ?
+            )`,
+          )
+          .run(lead.sessionId, MAX_DISPATCHES_PER_LEAD);
+        db.exec("COMMIT");
+        if (pruned.changes) return { lead_id: lead.sessionId };
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     }, true);
   }
 

@@ -1340,3 +1340,85 @@ describe("conversation reading position", () => {
     await waitFor(() => expect(node.scrollTop).toBe(900));
   });
 });
+
+it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
+  "renders Claude visible updates as ordinary replies without a summary label in %s",
+  (locale) => {
+    const turnId = "claude-turn";
+    state = {
+      ...state,
+      locale,
+      t: dictionaries[locale],
+      current: { ...state.current!, agent: "claude-code" },
+      page: {
+        events: [
+          {
+            id: "prompt",
+            kind: "user-message",
+            content: "Check the workspace",
+            turn_id: turnId,
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "first-tool",
+            kind: "tool-summary",
+            content: "",
+            turn_id: turnId,
+            tool_name: "Read",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "claude-update",
+            kind: "agent-message",
+            content: "Checked the configuration files and moving to tests.",
+            turn_id: turnId,
+            message_phase: "commentary",
+            claude_update_summary: true,
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "second-tool",
+            kind: "tool-summary",
+            content: "",
+            turn_id: turnId,
+            tool_name: "Write",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "final-answer",
+            kind: "agent-message",
+            content: "All checks are complete.",
+            turn_id: turnId,
+            message_phase: "final_answer",
+            turn_meta: { outcome: "completed" },
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: undefined,
+      },
+    };
+    const { container } = render(<SessionReader />);
+    const update = container.querySelector<HTMLElement>('[data-event-id="claude-update"]')!;
+    const answer = container.querySelector<HTMLElement>('[data-event-id="final-answer"]')!;
+    expect(update).toHaveTextContent("Checked the configuration files and moving to tests.");
+    expect(container.querySelector("[data-claude-update-summary]")).toBeNull();
+    expect(update.className).toBe(answer.className);
+    expect(update.className).not.toContain("text-muted-foreground");
+    expect(screen.queryByText(/·\s*(Summary|摘要|要約)/)).not.toBeInTheDocument();
+    expect(
+      update.parentElement?.querySelector('[data-message-actions="true"]'),
+    ).toBeInTheDocument();
+    const order = Array.from(container.querySelectorAll("[data-process-tools], [data-event-id]"));
+    expect(
+      order.map(
+        (node) => node.getAttribute("data-process-tools") ?? node.getAttribute("data-event-id"),
+      ),
+    ).toEqual(["prompt", "Read", "claude-update", "Write", "final-answer"]);
+  },
+);

@@ -133,6 +133,7 @@ import {
   type TypedSessionProvider,
 } from "../../session-provider";
 import { validateCodexControl } from "../../sessions/validate/codex";
+import { settingsRevisionMatches } from "../../sessions/validate/settings";
 import {
   quitWorkBlocked,
   quitWorkReason,
@@ -2921,7 +2922,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (!runner.session.connected) throw error;
       }
     }
-    const live = await runner.bridge.snapshot(this.host.runtimeBootId, false);
+    const live = await runner.bridge.settingsSnapshot(this.host.runtimeBootId);
     if (
       this.#managedRunners.get(request.sessionId) !== runner ||
       !runner.session.connected ||
@@ -2951,8 +2952,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       models,
       collaborationModes,
       policies: managedPolicyCatalog(),
-      revision: live.revision,
-      runtimeBootId: this.host.runtimeBootId,
+      sessionId: record.id,
+      workspaceId: record.workspace_id,
+      ...live.revisionEvidence,
     };
   }
 
@@ -4177,14 +4179,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("worker-restart-unsupported");
     }
     let resumedControlState: string | undefined;
-    // Observation-only updates may advance revision, but every control change advances
-    // mutationRevision. Keep the original observation and the same native turn at both checks.
+    // Settings and same-turn Worker controls may cross observations, never mutations.
     const matchesObservedControl = (state: ManagedCodexState, live: Record<string, unknown>) =>
-      workerTurn || workerRestart
-        ? Boolean(request.turnId) &&
-          request.turnId === live.turnId &&
-          request.expectedRevision >= state.mutationRevision &&
-          request.expectedRevision <= Number(live.revision)
+      request.operation === "settings" || workerTurn || workerRestart
+        ? (request.operation === "settings" ||
+            (!!request.turnId && request.turnId === live.turnId)) &&
+          settingsRevisionMatches(request.expectedRevision, live.revision, state.mutationRevision)
         : live.revision === request.expectedRevision;
     const checkAuth =
       quitResume ||

@@ -32,7 +32,6 @@
 | Agent 自己的目录中发现的资产 | Agent 目录中的资产 | Agent 目錄中的資產 | Agent フォルダー内のアセット | Assets in Agent folders |
 | 共用的资产来源 | 共用资产 | 共用資產 | 共有アセット | Shared assets |
 | 会话有可读取的历史 | 有历史内容 | 有歷史內容 | 履歴あり | History available |
-| Claude Code 在一轮中公开的中途摘要 | 摘要 | 摘要 | 要約 | Summary |
 | 只有会话信息，没有历史正文 | 无历史内容 | 無歷史內容 | 履歴なし | No history content |
 | 没有归属工作区的会话分组 | 未归属工作区 | 未歸屬工作區 | プロジェクトなし | No project |
 | 按 Agent 展示诊断结果 | 各 Agent 的检查结果 | 各 Agent 的檢查結果 | Agent ごとの検査結果 | Checks by Agent |

@@ -6,7 +6,8 @@ import { render } from "@/features/sessions/conversation/desktop-reader-test-uti
 import { SessionTools } from "./desktop-session-operations";
 import { sessionCopy, sessionReason } from "../../session-copy";
 import { useSession } from "../../desktop-session-context";
-import { webLayoutCopy } from "@agentkib/session-ui";
+import { sessionDeleteDetail, webLayoutCopy } from "@agentkib/session-ui";
+import { sessionProviderDeclaration } from "@agentkib/web-client";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
 vi.mock("../../desktop-session-context", () => ({ useSession: vi.fn() }));
@@ -15,9 +16,10 @@ const copy = sessionCopy["en-US"];
 let state: ReturnType<typeof useSession>;
 function prepare(
   features: Record<string, { available: boolean; reason?: string }>,
-  agent: "codex" | "claude-code" = "codex",
+  agent: "codex" | "claude-code" | "devin" | "deepseek-harness" = "codex",
   full = true,
 ) {
+  const declaredProvider = sessionProviderDeclaration(agent);
   state = {
     selected: "s",
     locale: "en-US",
@@ -45,7 +47,20 @@ function prepare(
       },
     },
     live: { sessionId: "s", status: "idle", revision: 1 },
-    capabilities: { sessionId: "s", executionMode: "codex-managed", status: "idle", features },
+    capabilities: {
+      sessionId: "s",
+      executionMode: "codex-managed",
+      status: "idle",
+      features,
+      ...(declaredProvider && !declaredProvider.operations.execution
+        ? {
+            provider: {
+              ...declaredProvider,
+              operations: { execution: true },
+            },
+          }
+        : {}),
+    },
     client: {
       codexQueue: vi.fn().mockResolvedValue({ data: [] }),
       sessionQueue: vi.fn().mockResolvedValue({ data: [] }),
@@ -98,6 +113,48 @@ describe("deleting a session from its actions on the desktop", () => {
       copy.deleteClaudeDetail,
     );
   });
+
+  it.each(["devin", "deepseek-harness"] as const)(
+    "uses the AgentKib-only fallback copy instead of Codex for %s in SessionTools",
+    (agent) => {
+      prepare({ delete: { available: true } }, agent);
+      render(<SessionTools open />);
+      fireEvent.click(screen.getByRole("button", { name: copy.delete }));
+      const group = screen.getByRole("group", { name: copy.deleteTitle });
+      expect(group).toHaveAccessibleDescription(
+        "AgentKib's records and this session's uploads are deleted. This can't be undone.",
+      );
+      expect(group).not.toHaveAccessibleDescription(
+        expect.stringMatching(/Codex|Devin|DeepSeek Harness/i),
+      );
+    },
+  );
+
+  it.each([
+    ["zh-CN", "会删除 AgentKib 里的记录和这个会话的上传文件，不能恢复。"],
+    ["zh-Hant", "會刪除 AgentKib 裡的紀錄和這段對話的上傳檔案，無法復原。"],
+    ["en-US", "AgentKib's records and this session's uploads are deleted. This can't be undone."],
+    ["ja-JP", "AgentKib の記録とこの会話のアップロードが削除され、元に戻せません。"],
+  ] as const)(
+    "uses dedicated Codex/Claude delete copy and AgentKib-only generic copy for Devin and other agents in %s",
+    (locale, expectedGeneric) => {
+      expect(sessionDeleteDetail("codex", locale)).toBe(sessionCopy[locale].deleteCodexDetail);
+      expect(sessionDeleteDetail("claude-code", locale)).toBe(
+        sessionCopy[locale].deleteClaudeDetail,
+      );
+      for (const agent of [
+        "devin",
+        "deepseek-harness",
+        "antigravity",
+        "custom-agent",
+        undefined,
+      ] as const) {
+        const text = sessionDeleteDetail(agent, locale);
+        expect(text).toBe(expectedGeneric);
+        expect(text).not.toMatch(/Codex|Claude|Devin|DeepSeek|Antigravity/i);
+      }
+    },
+  );
 
   it("includes the Project Agent consequences in the inline confirmation description", () => {
     prepare({ delete: { available: true } });

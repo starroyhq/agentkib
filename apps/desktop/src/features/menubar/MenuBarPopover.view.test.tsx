@@ -574,9 +574,9 @@ describe("menu bar popover P13 user todos", () => {
     );
     const items = within(prioritySection).getAllByRole("listitem");
     expect(items).toHaveLength(3);
-    expect(items[0]).toHaveTextContent("Fix CSV timezone export");
-    expect(items[1]).toHaveTextContent("#12 Offline merge strategy");
-    expect(items[2]).toHaveTextContent("#13 Review release notes");
+    expect(items[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(items[1]).toHaveTextContent("#13 Review release notes");
+    expect(items[2]).toHaveTextContent("Fix CSV timezone export");
 
     cleanup();
     await renderPopoverWithTodos([]);
@@ -605,6 +605,17 @@ describe("menu bar popover P13 user todos", () => {
         availability: "readable",
         continuation: { status: "awaiting-approval" },
       },
+      {
+        id: "approval-2",
+        workspace_id: "workspace",
+        agent: "codex",
+        title: "Hidden fifth priority item",
+        updated_at: "2026-12-06T08:59:00.000Z",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        continuation: { status: "awaiting-approval" },
+      },
     ];
     await renderPopoverWithTodos([
       todoEntry({
@@ -627,13 +638,6 @@ describe("menu bar popover P13 user todos", () => {
         title: "Archive old snapshots",
         urgency: "normal",
         updatedAt: "2026-12-06T09:10:00.000Z",
-      }),
-      todoEntry({
-        id: "todo-4",
-        number: 15,
-        title: "Hidden fifth priority item",
-        urgency: "normal",
-        updatedAt: "2026-12-06T09:00:00.000Z",
       }),
     ]);
 
@@ -976,10 +980,10 @@ describe("menu bar popover P13 user todos", () => {
     );
     const rows = within(mixedSection).getAllByRole("listitem");
     expect(rows).toHaveLength(4);
-    expect(rows[0]).toHaveTextContent("Fix CSV timezone export");
-    expect(rows[1]).toHaveTextContent("#22 Select migration window");
-    expect(rows[2]).toHaveTextContent("#23 Receipt A");
-    expect(rows[3]).toHaveTextContent("#24 Receipt B");
+    expect(rows[0]).toHaveTextContent("#22 Select migration window");
+    expect(rows[1]).toHaveTextContent("#23 Receipt A");
+    expect(rows[2]).toHaveTextContent("#24 Receipt B");
+    expect(rows[3]).toHaveTextContent("#25 Receipt C");
     expect(
       within(mixedSection).getByRole("button", {
         name: tr("menubar.priorityOverflow", { count: 1 }),
@@ -1174,5 +1178,128 @@ describe("menu bar popover P13 user todos", () => {
       screen.queryByRole("button", { name: /#12 Offline merge strategy/ }),
     ).not.toBeInTheDocument();
     expect(document.querySelector(".animate-pulse")).not.toBeNull();
+  });
+
+  it("keeps already-shown P13 todos pinned first with expansion and draft intact when catalog finishes with 1 or 4 approvals", async () => {
+    const makeApprovalSession = (id: string, title: string) => ({
+      id,
+      workspace_id: "workspace",
+      agent: "codex" as const,
+      title,
+      updated_at: "2026-12-06T09:00:00.000Z",
+      availability: "readable" as const,
+      archived: false,
+      sidechain: false,
+      continuation: { status: "awaiting-approval" as const },
+    });
+
+    // Case 1: Catalog finishes with 1 approval after user expanded todo and selected a draft option.
+    state.runtime = true;
+    state.indexEnabled = true;
+    state.usable = false;
+    state.refreshing = true;
+    state.error = undefined;
+    state.sessions = [];
+    const oneApproval = await renderPopoverWithTodos([todoEntry()]);
+
+    const todoButton = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
+    fireEvent.click(todoButton);
+    expect(todoButton).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [makeApprovalSession("approval-1", "Approve deploy")];
+    oneApproval.rerenderPopover();
+
+    const oneApprovalSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const oneApprovalItems = within(oneApprovalSection).getAllByRole("listitem");
+    expect(oneApprovalItems).toHaveLength(2);
+    expect(oneApprovalItems[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(oneApprovalItems[1]).toHaveTextContent("Approve deploy");
+    expect(
+      within(oneApprovalItems[0]!).getByRole("button", { name: /#12 Offline merge strategy/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(oneApprovalItems[0]!).getByRole("button", { name: /Merge changes/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // Case 2: Untouched todo stays first even when 1 approval arrives and auto-expands below it.
+    cleanup();
+    state.usable = false;
+    state.refreshing = true;
+    state.sessions = [];
+    const untouched = await renderPopoverWithTodos([todoEntry()]);
+    expect(await screen.findByRole("button", { name: /#12 Offline merge strategy/ })).toBeVisible();
+
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [makeApprovalSession("approval-auto", "Approve release")];
+    untouched.rerenderPopover();
+
+    const untouchedSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const untouchedItems = within(untouchedSection).getAllByRole("listitem");
+    expect(untouchedItems).toHaveLength(2);
+    expect(untouchedItems[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(untouchedItems[1]).toHaveTextContent("Approve release");
+    expect(
+      within(untouchedItems[1]!).getByRole("button", { name: /Approve release/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+
+    // Case 3: Catalog finishes with 4 approvals after user expanded todo and selected a draft option.
+    cleanup();
+    state.usable = false;
+    state.refreshing = true;
+    state.sessions = [];
+    const fourApprovals = await renderPopoverWithTodos([todoEntry()]);
+
+    const todoForFour = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
+    fireEvent.click(todoForFour);
+    expect(todoForFour).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [1, 2, 3, 4].map((index) =>
+      makeApprovalSession(`approval-${index}`, `Approval ${index}`),
+    );
+    fourApprovals.rerenderPopover();
+
+    const fourSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(fourSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}5`,
+    );
+    const fourItems = within(fourSection).getAllByRole("listitem");
+    expect(fourItems).toHaveLength(4);
+    expect(fourItems[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(fourItems[1]).toHaveTextContent("Approval 1");
+    expect(fourItems[2]).toHaveTextContent("Approval 2");
+    expect(fourItems[3]).toHaveTextContent("Approval 3");
+    expect(
+      within(fourItems[0]!).getByRole("button", { name: /#12 Offline merge strategy/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(fourItems[0]!).getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      within(fourSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
   });
 });

@@ -166,12 +166,12 @@ export function MenuBarSessions({
       : hasTodos
         ? todoCopy.groupTitle
         : t.needsYou;
-  const visibleNeedsYou = groups.needsYou.slice(0, MAX_POPOVER_PRIORITY_ITEMS);
-  const visibleTodos = todoEntries.slice(
+  const visibleTodos = todoEntries.slice(0, MAX_POPOVER_PRIORITY_ITEMS);
+  const visibleNeedsYou = groups.needsYou.slice(
     0,
-    Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleNeedsYou.length),
+    Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleTodos.length),
   );
-  const overflowPriorityCount = priorityRowCount - visibleNeedsYou.length - visibleTodos.length;
+  const overflowPriorityCount = priorityRowCount - visibleTodos.length - visibleNeedsYou.length;
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);
@@ -182,6 +182,17 @@ export function MenuBarSessions({
       {priorityRowCount > 0 && (
         <Group title={priorityTitle} count={priorityBadgeCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
+            {todos &&
+              visibleTodos.map((todo) => (
+                <li key={todoExpansionKey(todo.id)}>
+                  <MenuBarTodoItem
+                    todo={todo}
+                    model={todos}
+                    expanded={expanded === todoExpansionKey(todo.id)}
+                    onExpand={onExpand}
+                  />
+                </li>
+              ))}
             {visibleNeedsYou.map(({ session, need }) => {
               const text = describe(session);
               const open = need === "approval" && !!replies && expanded === session.id;
@@ -220,17 +231,6 @@ export function MenuBarSessions({
                 </li>
               );
             })}
-            {todos &&
-              visibleTodos.map((todo) => (
-                <li key={todoExpansionKey(todo.id)}>
-                  <MenuBarTodoItem
-                    todo={todo}
-                    model={todos}
-                    expanded={expanded === todoExpansionKey(todo.id)}
-                    onExpand={onExpand}
-                  />
-                </li>
-              ))}
           </ul>
           {overflowPriorityCount > 0 && (
             <Button

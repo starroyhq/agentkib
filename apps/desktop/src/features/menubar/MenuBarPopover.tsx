@@ -264,12 +264,16 @@ export function MenuBarPopover() {
     )
   ) : undefined;
 
-  // The first approval opens as a card each time the popover opens, until the person folds it or
-  // opens another; a choice holds for the opening it was made in.
+  // The first visible approval (below pinned todos) opens as a card each time the popover opens,
+  // until the person folds it or opens another; a choice holds for the opening it was made in.
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
+  const visibleNeedsYouSlots = Math.max(
+    0,
+    MAX_POPOVER_PRIORITY_ITEMS - Math.min(activeTodos.length, MAX_POPOVER_PRIORITY_ITEMS),
+  );
   const firstApproval = sessionNotice
     ? undefined
-    : groups.needsYou.slice(0, MAX_POPOVER_PRIORITY_ITEMS).find(({ need }) => need === "approval")
+    : groups.needsYou.slice(0, visibleNeedsYouSlots).find(({ need }) => need === "approval")
         ?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const describe = (session: Session) => ({

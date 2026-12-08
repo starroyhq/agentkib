@@ -1006,14 +1006,14 @@ describe("menu bar P13 todos selector and priority group", () => {
     );
     const items = within(prioritySection).getAllByRole("listitem");
     expect(items).toHaveLength(3);
-    expect(items[0]).toHaveTextContent("Fix the login timeout");
-    expect(items[1]).toHaveTextContent("#12 Offline merge strategy");
-    expect(items[2]).toHaveTextContent("#13 Run database migration");
+    expect(items[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(items[1]).toHaveTextContent("#13 Run database migration");
+    expect(items[2]).toHaveTextContent("Fix the login timeout");
   });
 
-  it("caps the priority group at 4 items with approvals/questions first, keeps real total count, and opens home on overflow click", () => {
+  it("caps the priority group at 4 items with P13 todos first, keeps real total count, and opens home on overflow click", () => {
     const onOpenHome = vi.fn();
-    const todos = [1, 2, 3, 4].map((index) =>
+    const todos = [1, 2].map((index) =>
       makeTodo(`t-${index}`, 10 + index, {
         title: `Todo item ${index}`,
         urgency: index === 1 ? "blocking" : "normal",
@@ -1030,7 +1030,16 @@ describe("menu bar P13 todos selector and priority group", () => {
       onChoose: vi.fn(),
       onOpenSource: vi.fn(),
     };
-    const groups = homeSessionGroups([approvalSession, questionSession], { recent: 0 });
+    const extraApprovalA = session("approval-extra-a", "Approve release build", {
+      continuation: { status: "awaiting-approval" },
+    });
+    const extraApprovalB = session("approval-extra-b", "Approve deploy script", {
+      continuation: { status: "awaiting-approval" },
+    });
+    const groups = homeSessionGroups(
+      [approvalSession, questionSession, extraApprovalA, extraApprovalB],
+      { recent: 0 },
+    );
     render(
       <MenuBarSessions
         groups={groups}
@@ -1051,10 +1060,10 @@ describe("menu bar P13 todos selector and priority group", () => {
     );
     const items = within(prioritySection).getAllByRole("listitem");
     expect(items).toHaveLength(4);
-    expect(items[0]).toHaveTextContent("Fix the login timeout");
-    expect(items[1]).toHaveTextContent("Write the API docs");
-    expect(items[2]).toHaveTextContent("#11 Todo item 1");
-    expect(items[3]).toHaveTextContent("#14 Todo item 4");
+    expect(items[0]).toHaveTextContent("#11 Todo item 1");
+    expect(items[1]).toHaveTextContent("#12 Todo item 2");
+    expect(items[2]).toHaveTextContent("Fix the login timeout");
+    expect(items[3]).toHaveTextContent("Write the API docs");
 
     const overflowButton = within(prioritySection).getByRole("button", {
       name: tr("menubar.priorityOverflow", { count: 2 }),
@@ -1127,7 +1136,7 @@ describe("menu bar P13 todos selector and priority group", () => {
       within(exactFourSection).queryByRole("button", { name: /View in main window/i }),
     ).not.toBeInTheDocument();
 
-    // 5 approvals + 1 todo -> approvals take all 4 slots, title stays combined, real count is 6, overflow is 2.
+    // 1 todo + 5 approvals -> todo keeps slot 0, approvals take remaining 3 slots, real count is 6, overflow is 2.
     cleanup();
     const fiveApprovals = [1, 2, 3, 4, 5].map((index) =>
       session(`app-${index}`, `Approval ${index}`, {
@@ -1150,7 +1159,12 @@ describe("menu bar P13 todos selector and priority group", () => {
     expect(within(heavyApprovalSection).getByRole("heading")).toHaveTextContent(
       `${tr("menubar.needsYouWithTodos")}6`,
     );
-    expect(within(heavyApprovalSection).getAllByRole("listitem")).toHaveLength(4);
+    const heavyItems = within(heavyApprovalSection).getAllByRole("listitem");
+    expect(heavyItems).toHaveLength(4);
+    expect(heavyItems[0]).toHaveTextContent("#21 Only todo 1");
+    expect(heavyItems[1]).toHaveTextContent("Approval 1");
+    expect(heavyItems[2]).toHaveTextContent("Approval 2");
+    expect(heavyItems[3]).toHaveTextContent("Approval 3");
     expect(
       within(heavyApprovalSection).getByRole("button", {
         name: tr("menubar.priorityOverflow", { count: 2 }),
@@ -1217,10 +1231,10 @@ describe("menu bar P13 todos selector and priority group", () => {
     );
     const mixedItems = within(mixedSection).getAllByRole("listitem");
     expect(mixedItems).toHaveLength(4);
-    expect(mixedItems[0]).toHaveTextContent("Fix the login timeout");
-    expect(mixedItems[1]).toHaveTextContent("#31 Approve release branch");
-    expect(mixedItems[2]).toHaveTextContent("#32 Pick staging region");
-    expect(mixedItems[3]).toHaveTextContent("#33 Unconfirmed cache flush");
+    expect(mixedItems[0]).toHaveTextContent("#31 Approve release branch");
+    expect(mixedItems[1]).toHaveTextContent("#32 Pick staging region");
+    expect(mixedItems[2]).toHaveTextContent("#33 Unconfirmed cache flush");
+    expect(mixedItems[3]).toHaveTextContent("#34 Unconfirmed index rebuild");
     expect(
       within(mixedSection).getByRole("button", {
         name: tr("menubar.priorityOverflow", { count: 1 }),

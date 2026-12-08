@@ -14,7 +14,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES as codes, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
-import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import {
+  CodexAppServerReader,
+  CodexAppServerSession,
+} from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
@@ -26,6 +29,8 @@ import { CodexFollowerState } from "../../../packages/backend/src/agents/codex/c
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { withCodexWorkspaceResume } from "../../../packages/backend/src/agents/codex/workspace-resume";
+import { confirmCodexWorkspaceRoles } from "../../../packages/backend/src/agents/codex/workspace-role-resume";
 import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
@@ -79,6 +84,8 @@ class ReleasedWorkerServer extends EventEmitter {
         return { data: [], nextCursor: null };
       case "thread/goal/get":
         return { goal: null };
+      case "account/read":
+        return { account: { type: "chatgpt" } };
       case "thread/resume":
         return {
           thread: {
@@ -319,6 +326,11 @@ async function fixture(
     reason: null,
   });
   const fakeDesktop = owner === "no-desktop-owner" || owner === "old-desktop";
+  const nativeRead = CodexAppServerReader.prototype.request;
+  vi.spyOn(CodexAppServerReader.prototype, "request").mockImplementation(function (...args) {
+    if (args[3] === "account/read") return Promise.resolve({ account: { type: "chatgpt" } });
+    return nativeRead.call(this, ...args);
+  });
   vi.spyOn(CodexDesktopApp.prototype, "running").mockResolvedValue(fakeDesktop);
   const openThread = vi.spyOn(CodexDesktopApp.prototype, "openThread").mockResolvedValue(false);
   vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(owner !== "missing");
@@ -704,6 +716,39 @@ function autoWorkspacePolicy(cwd: string) {
   };
 }
 const workspaceResumeIntent = "a".repeat(64);
+
+it("confirms Codex workspace takeover for a ten-Worker assignment only", async () => {
+  const workers = Array.from({ length: 11 }, (_, index) => `worker-${index + 1}`);
+  const confirmedWorker = workers[9]!;
+  const adopt = vi.fn(
+    async (_id: string, _workspace: undefined, _remote: false, register: () => Promise<unknown>) =>
+      register(),
+  );
+  const provider = { adoptCodexLead: adopt } as unknown as CodexSessionProvider;
+  const register = vi.fn(async () => ({ designated: false }));
+  const confirm = (selected: string[]) =>
+    withCodexWorkspaceResume(
+      { intent: workspaceResumeIntent, tickets: { [confirmedWorker]: randomUUID() } },
+      () =>
+        confirmCodexWorkspaceRoles(
+          provider,
+          { operation: "lead-assign-workers", sessionId: leadId, workers: selected },
+          register,
+        ),
+    );
+
+  expect(() => confirm(workers)).toThrow(/array to have <=10 items/);
+  expect(adopt).not.toHaveBeenCalled();
+  expect(register).not.toHaveBeenCalled();
+  await expect(confirm(workers.slice(0, 10))).resolves.toEqual({ designated: false });
+  expect(adopt).toHaveBeenCalledExactlyOnceWith(
+    confirmedWorker,
+    undefined,
+    false,
+    expect.any(Function),
+  );
+  expect(register).toHaveBeenCalledOnce();
+});
 
 async function previewWorkspaceResume(f: Awaited<ReturnType<typeof fixture>>) {
   return (await f.request(
@@ -1615,6 +1660,30 @@ it("opens an ownerless desktop thread only for the admitted Worker send", async 
     },
     "fixture-owner",
   );
+  expect(f.writer).not.toHaveBeenCalled();
+});
+
+it("leaves an attached Worker untouched when the official account read reports logged out", async () => {
+  const f = await fixture("no-desktop-owner", false);
+  f.desktop!.exposeOwner();
+  const reader = vi.mocked(CodexAppServerReader.prototype.request);
+  reader.mockResolvedValueOnce({ account: null });
+
+  await expect(
+    f.call("worker_send", { ...worker, text: "Do not dispatch" }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "account_unavailable",
+  });
+  expect(reader).toHaveBeenCalledWith(
+    expect.any(String),
+    f.workspace,
+    expect.any(String),
+    "account/read",
+    { refreshToken: false },
+  );
+  expect(f.desktop!.startTurn).not.toHaveBeenCalled();
   expect(f.writer).not.toHaveBeenCalled();
 });
 

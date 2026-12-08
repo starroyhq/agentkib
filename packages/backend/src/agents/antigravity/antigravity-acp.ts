@@ -205,6 +205,8 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
+type AcpTransportOptions = { timeout?: number; deadline?: number; version?: string };
+
 /** Pull-based framed I/O applies stream backpressure while commands remain independently writable. */
 export class AntigravityAcp {
   #closed = false;
@@ -229,7 +231,7 @@ export class AntigravityAcp {
   constructor(
     readonly reader: Readable,
     readonly writer: Writable,
-    readonly options: { timeout?: number; deadline?: number; version?: string } = {},
+    readonly options: AcpTransportOptions = {},
   ) {
     if (
       !(options.timeout === undefined || (Number.isFinite(options.timeout) && options.timeout > 0))
@@ -245,7 +247,9 @@ export class AntigravityAcp {
     args: string[],
     cwd: string,
     env: NodeJS.ProcessEnv = process.env,
-    options: { timeout?: number; deadline?: number; version?: string } = {},
+    options: AcpTransportOptions & {
+      onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
+    } = {},
   ): AntigravityAcp {
     if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
     if (
@@ -259,6 +263,7 @@ export class AntigravityAcp {
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
     child.on("error", (error) => client.#poison(error));
+    options.onSpawn?.(client, child);
     if (process.platform === "win32" && child.pid) {
       try {
         client.#tree = windowsProcessTree(child.pid);
@@ -270,6 +275,15 @@ export class AntigravityAcp {
   }
   get compatibility(): AcpCompatibility | null {
     return this.#compatibility;
+  }
+  get transportOpen(): boolean {
+    return (
+      !this.#closed &&
+      !this.reader.destroyed &&
+      !this.reader.readableEnded &&
+      !this.writer.destroyed &&
+      !this.writer.writableEnded
+    );
   }
   get childPid(): number | undefined {
     return this.#child?.pid;
@@ -306,8 +320,13 @@ export class AntigravityAcp {
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null);
     });
   }
-  loadSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers);
+  loadSession(
+    value: string,
+    cwd: string,
+    mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
+    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
   }
   resumeSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
     return this.#attach("session/resume", value, cwd, mcpServers);
@@ -317,6 +336,7 @@ export class AntigravityAcp {
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -324,7 +344,12 @@ export class AntigravityAcp {
         throw new Error(`ACP capability is not supported: ${method}`);
       sessionId(value);
       if (this.#active.has(value)) throw new Error("ACP session has an active turn");
-      return this.#request(method, { sessionId: value, cwd: absolute(cwd), mcpServers }, value);
+      return this.#request(
+        method,
+        { sessionId: value, cwd: absolute(cwd), mcpServers },
+        value,
+        beforeDispatch,
+      );
     });
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */

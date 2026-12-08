@@ -9,6 +9,7 @@ import {
   PendingCenter,
   requestReadStateRefresh,
   SessionActivityButton,
+  SessionActivitiesProvider,
   SessionHeaderStatus,
   subscribeSessionForegroundRefresh,
   useUserTodos,
@@ -200,7 +201,7 @@ function WorkspaceShell() {
     session.current?.id === selected
       ? sessionProviderDeclaration(session.current.agent)?.activities
       : undefined;
-  return (
+  const content = (
     <SessionPanelsContext
       value={{
         filesOpen: filesOpen && !session.modal,
@@ -392,7 +393,7 @@ function WorkspaceShell() {
                 className="ml-auto size-11 rounded-full p-0"
                 aria-label={newLabel}
                 disabled={newEntryDisabled}
-                data-session-disabled-action={newEntryDisabled || undefined}
+                data-session-disabled-icon={newEntryDisabled || undefined}
                 onClick={goNew}
               >
                 <Plus className="size-5" />
@@ -588,4 +589,5 @@ function WorkspaceShell() {
       </Dialog>
     </SessionPanelsContext>
   );
+  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
 }

@@ -35,7 +35,7 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 - **权限和模型**：四档对应 Devin 的 ACP 模式，整轮生效：`accept-edits`（默认，Devin 的 Code 模式：自动批准工作区内的文件修改，其他操作先问你）、`auto`（显示为“只读”，Devin 的 Ask 模式：只回答和阅读，不修改代码）、`smart`（快速模型判断安全的操作自动执行，其余先问你）、`dangerous`（Bypass，自动批准所有工具）。Devin 发来的审批进入“等待你”，只提供“允许一次”和“拒绝”，不提供会写入 Devin 配置的“始终允许”。`smart` 和 `dangerous` 只接受完全访问的设备。
   用 3000.14.30833 和 swe-2 在临时工作区实测，`auto` 下没有写入文件，`accept-edits` 下运行 shell 命令会请求一次性审批。
 - **工作区信任。** 在该目录里运行 `devin`，由你在 Devin 中确认信任。指派 Worker 时，AgentKib 只读核对原生信任记录中的工作区路径，因此重启后也可直接指派已经信任的工作区。清单无法核验时，仍可使用当前进程中已由 Devin 证实、且文件身份未变的记录。派发和直接发送仍由 Devin 核对信任。如果原生拒绝，回执标明「未派发」和「工作区未信任」。
-- **会话锁**：Devin 在 `session_locks/<会话 ID>.lock` 里记下持有者的 PID，退出后文件仍可能留着。指派和发送都会核对这个会话的锁。macOS 和 Linux 用进程启动时间识别明显的 PID 复用。锁仍被持有或证据无法核实时，发送保持不可用，原生加载会话时还会复核。
+- **会话锁**：指派和发送都会核对 Devin 记录的持有者，macOS 和 Linux 用进程启动时间识别明显的 PID 复用。AgentKib 等自己的 CLI 退出再公布空闲，最多等 2 秒。锁仍由自己的 CLI 持有时，指派和发送会限时等它退出，再核对一次锁。证据不足时返回 `session-unavailable`。确认是外部 Devin 进程，或 Devin 原生明确拒绝时，返回 `session-open-elsewhere`。
 - **模型**：桌面首页和已有会话使用 `devin models list --format json` 提供的家族、名称和规格。每轮以 ACP `configOptions` 核对实际模型和档位。只选家族时沿用该家族的 ACP 默认配置（例如 SWE-2 的 `swe-2-high`），推理强度用独立的 `thought_level`，速度用 ACP 的 `speed`。旧保存项里的组合值按目录识别并拆成 ACP 实际提供的模型和档位。已有会话的改动从下一轮生效。没有登录时列表为空，沿用 Devin 的默认配置。列表缓存 10 分钟。
 - **环境**：Devin 给 ACP 宿主（例如 Devin Desktop）下的进程设置 `ACP_BACKEND`，继承了它的 CLI 会不用自己的登录。AgentKib 启动 `devin` 时去掉这个变量。
 - **上下文用量**：已有会话复用上下文圆环。详情中的模型上限取自目录的 `max_context_tokens`。如果当前会话主链保存了同一模型变体的最近一次请求用量，可以显示该次请求的输入 token 和比例，并标明是历史记录。未找到匹配记录时，详情只显示已知的模型上限。日／周账户额度独立计算。

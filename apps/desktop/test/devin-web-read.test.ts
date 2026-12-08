@@ -25,6 +25,7 @@ import {
   workStoppedByQuit,
   type HomeSession,
 } from "@agentkib/session-catalog";
+import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import { DevinWorkspaceTrust } from "../../../packages/backend/src/agents/devin/devin-workspace-trust";
@@ -41,6 +42,12 @@ import {
   readManagedUsageLimit,
   readUnknownManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import {
+  leadReportReceiptReader,
+  LeadReportNotDispatched,
+  MessageLeadReports,
+} from "../../../packages/backend/src/message-lead-reports";
+import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
@@ -481,6 +488,96 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("version.log")).toBe("probe\n");
     expect(f.log("auth.log")).toBe("");
     expect(f.log("acp-argv.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it.each(["authorization", "external lock"] as const)(
+    "settles a Devin report refused at %s without native input",
+    async (refusal) => {
+      const f = fixture();
+      const send = DevinManagedRunner.prototype.send;
+      let authorized = true;
+      if (refusal === "authorization")
+        vi.spyOn(DevinManagedRunner.prototype, "send").mockImplementationOnce(function (
+          this: DevinManagedRunner,
+          ...args
+        ) {
+          authorized = false;
+          return send.apply(this, args);
+        });
+      let releaseWriter: (() => Promise<void>) | undefined;
+      if (refusal === "external lock") {
+        const fake = path.join(f.root, "desktop", "Devin");
+        mkdirSync(path.dirname(fake));
+        copyFileSync("/bin/sleep", fake);
+        chmodSync(fake, 0o755);
+        const writer = spawn(fake, ["30"], { stdio: "ignore" });
+        const exited = once(writer, "exit");
+        releaseWriter = async () => {
+          if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+          await exited;
+        };
+        await once(writer, "spawn");
+        const locks = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli", "session_locks");
+        mkdirSync(locks, { recursive: true });
+        writeFileSync(path.join(locks, "brisk-otter.lock"), String(writer.pid));
+      }
+      try {
+        const reports = new MessageLeadReports({
+          live: f.live,
+          queue: async () => null,
+          receipt: leadReportReceiptReader(() => f.root),
+          control: (value, report?: { beforeDispatch(): void }) =>
+            f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+        });
+        const reportId = randomUUID();
+        const deviceId = "lead-device";
+        const error = await reports
+          .send(f.id, deviceId, "Report", () => authorized, reportId)
+          .catch((failure: unknown) => failure);
+        expect(f.log("prompts.log")).toBe("");
+        expect(error).toBeInstanceOf(LeadReportNotDispatched);
+        expect(reportFailure(error)).toMatchObject({
+          code:
+            refusal === "authorization" ? "report-authorization-changed" : "session-open-elsewhere",
+        });
+        expect(readControlReceipt(f.root, { requestId: reportId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+          ack: {
+            reason: refusal === "authorization" ? "access_changed" : "session-open-elsewhere",
+          },
+        });
+      } finally {
+        await releaseWriter?.();
+      }
+    },
+  );
+
+  it("keeps a direct Devin Provider dispatch refusal in the receipt", async () => {
+    const f = fixture();
+    const state = await f.live();
+    const identity = { requestId: randomUUID(), deviceId: "lead-device" };
+    const request = {
+      operation: "send",
+      sessionId: f.id,
+      ...identity,
+      runtimeBootId: state.runtimeBootId,
+      expectedRevision: state.revision,
+      experimentalEnabled: true,
+      text: "Report",
+    };
+    const refused = { accepted: false, controlOutcome: "not-dispatched", reason: "access_changed" };
+    const provider = f.web.devinSessionProvider();
+    await expect(
+      provider.control(request, () => {
+        throw new Error("access_changed");
+      }),
+    ).resolves.toMatchObject(refused);
+    expect(readControlReceipt(f.root, identity)).toMatchObject({
+      status: "not-dispatched",
+      ack: refused,
+    });
+    await expect(provider.control(request)).resolves.toMatchObject(refused);
     expect(f.log("prompts.log")).toBe("");
   });
 
@@ -1162,6 +1259,61 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     ).toMatchObject({ accepted: true });
     await f.ended();
     expect(homeTaskGroups([await f.row()]).pendingApproval).toEqual([]);
+  });
+
+  it("refuses a delegated Devin approval when authorization changes at the ACP write", async () => {
+    const f = fixture();
+    f.requireApproval();
+    expect(await f.send("Read the notes")).toMatchObject({ accepted: true });
+    await expect.poll(async () => (await f.live()).status).toBe("waiting-approval");
+    const state = await f.live();
+    let authorized = true;
+    const respond = AntigravityAcp.prototype.respondPermission;
+    vi.spyOn(AntigravityAcp.prototype, "respondPermission").mockImplementationOnce(function (
+      this: AntigravityAcp,
+      ...args
+    ) {
+      authorized = false;
+      return respond.apply(this, args);
+    });
+    const identity = { requestId: randomUUID(), deviceId: "lead-device" };
+    const request = {
+      operation: "approve",
+      sessionId: f.id,
+      ...identity,
+      runtimeBootId: state.runtimeBootId,
+      expectedRevision: state.revision,
+      experimentalEnabled: true,
+      approvalId: "devin-approval",
+      decision: "allow-once",
+      turnId: state.turnId,
+    };
+    const refused = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "delegation-paused",
+    };
+    await expect(
+      f.web.managedControl(request, false, {
+        delegated: true,
+        beforeWorkerDispatch() {
+          if (!authorized) throw new Error("delegation-paused");
+        },
+      }),
+    ).resolves.toMatchObject(refused);
+    expect(readControlReceipt(f.root, identity)).toMatchObject({
+      status: "not-dispatched",
+      ack: refused,
+    });
+    expect(await f.live()).toMatchObject({ status: "waiting-approval" });
+    await expect(
+      f.control("approve", {
+        approvalId: "devin-approval",
+        decision: "allow-once",
+        turnId: state.turnId,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    await f.ended();
   });
 
   it("explains a usage limit whose reset Devin's /usage does not tell, with no continue", async () => {

@@ -1,5 +1,6 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
+import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -258,6 +259,8 @@ export class WebAccessService {
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
   /** @internal */
+  interactionDecisions = new InteractionDecisionEvidence();
+  /** @internal */
   requests = new Set<string>();
   /** @internal */
   controlEvents = new EventEmitter().setMaxListeners(64);
@@ -360,6 +363,7 @@ export class WebAccessService {
     if (options.sharedControl) {
       this.active = options.sharedControl.active;
       this.receiptObservation = options.sharedControl.receiptObservation;
+      this.interactionDecisions = options.sharedControl.interactionDecisions;
       this.requests = options.sharedControl.requests;
       this.controlEvents = options.sharedControl.events;
     }
@@ -567,6 +571,8 @@ export class WebAccessService {
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
+        trace: this.options.traceRequest,
+        hasWaitingUsers: () => (this.options.sharedControl?.waitingUserAdmissions ?? 0) > 0,
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
           const holder = webControlLock("schedule-dispatch");
@@ -599,6 +605,13 @@ export class WebAccessService {
   /** Called only after the Electron sender check; shares all command admission and receipts. */
   localRequest(path: string, body?: unknown, upload?: Uint8Array, readSignal?: AbortSignal) {
     return localRequest(this, path, body, upload, readSignal);
+  }
+
+  sendQueueVersion() {
+    if (this.options.acceptanceSessionId) return;
+    const scope = this.options.scopeRuntime;
+    if (!scope || scope()?.capabilities.includes(REMOTE_CAPABILITIES.access.sendQueueVersion))
+      return REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   }
 
   localSubscribe(
@@ -645,15 +658,17 @@ export class WebAccessService {
     target: PushTarget,
     session: NotificationActivitySession,
     kind: PushAlertKind,
+    forActivity = false,
   ): Promise<PushAlertContext | undefined> {
-    return notificationAlertContext(this, target, session, kind);
+    return notificationAlertContext(this, target, session, kind, forActivity);
   }
 
   notificationActivityForTarget(
     target: PushTarget,
     sessions: readonly NotificationActivitySession[],
+    observedStart?: (id: string) => number | undefined,
   ) {
-    return notificationActivityForTarget(this, target, sessions);
+    return notificationActivityForTarget(this, target, sessions, observedStart);
   }
 
   /** Native preview data follows the receiving phone's read scope. */
@@ -661,8 +676,9 @@ export class WebAccessService {
     target: PushTarget,
     sessionId: string,
     kind: Parameters<typeof terminalInteractionPushSummary>[3],
+    forActivity = false,
   ): Promise<string | undefined> {
-    return terminalInteractionPushSummary(this, target, sessionId, kind);
+    return terminalInteractionPushSummary(this, target, sessionId, kind, forActivity);
   }
 
   /** A subscription or its transport availability changed. */
@@ -732,8 +748,8 @@ export class WebAccessService {
     return save(this, config, remotePairingInitialized, credentials, revoking);
   }
   /** @internal */
-  start(connectRelay?: boolean, wakeScheduledDevices?: boolean) {
-    return start(this, connectRelay, wakeScheduledDevices);
+  start(connectRelay?: boolean, wakeSchedules?: boolean) {
+    return start(this, connectRelay, wakeSchedules);
   }
   /** Also called on OS resume and when settings request their current status. */
   checkLanAddress(): Promise<void> {
@@ -1009,7 +1025,7 @@ export class WebAccessService {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src ${this.previewOrigin || "'none'"}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src ${this.previewOrigin || "'none'"}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self' ${this.previewOrigin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
     this.expire();
     this.checkCredentialExpiry();
@@ -1228,6 +1244,10 @@ export class WebAccessService {
         ...(device && !browser.ended
           ? { [REMOTE_CAPABILITIES.access.messageTextLimitBytes]: SESSION_MESSAGE_LIMITS.bytes }
           : {}),
+        ...(device &&
+          !browser.ended && {
+            [REMOTE_CAPABILITIES.access.sendQueueVersion]: this.sendQueueVersion(),
+          }),
         [REMOTE_CAPABILITIES.access.readStateVersion]: REMOTE_FEATURE_VERSIONS.readStateVersion,
         ...(device && !browser.ended && !this.options.acceptanceSessionId
           ? {
@@ -1326,6 +1346,7 @@ export class WebAccessService {
           ? {
               [REMOTE_CAPABILITIES.access.push]: {
                 version: REMOTE_FEATURE_VERSIONS.push,
+                activityEnvelopeVersion: REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion,
                 subscribed: !!credential.push,
                 ...(this.options.notificationPolicy && !this.options.acceptanceSessionId
                   ? { approvalActionsVersion: REMOTE_FEATURE_VERSIONS.approvalActionsVersion }

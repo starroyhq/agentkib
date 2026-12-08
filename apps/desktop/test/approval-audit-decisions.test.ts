@@ -337,17 +337,15 @@ describe("audited decision dispatch", () => {
     expect(
       approvalAuditReceipt({ ...receipt, status: "not-dispatched", ack: null }),
     ).toBeUndefined();
-    expect(
-      approvalAuditReceipt({
-        ...receipt,
-        status: "not-dispatched",
-        ack: {
-          requestId: request.requestId,
-          controlOutcome: "not-dispatched",
-          reason: "stale-state",
-        },
-      }),
-    ).toMatchObject({ ...request, result: "expired" });
+    for (const reason of ["stale-state", "interaction-handled-elsewhere"]) {
+      expect(
+        approvalAuditReceipt({
+          ...receipt,
+          status: "not-dispatched",
+          ack: { requestId: request.requestId, controlOutcome: "not-dispatched", reason },
+        }),
+      ).toMatchObject({ ...request, result: "expired" });
+    }
     expect(
       approvalAuditReceipt({ ...receipt, status: "accepted", operation: "send" }),
     ).toBeUndefined();

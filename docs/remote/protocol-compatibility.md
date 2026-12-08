@@ -14,7 +14,11 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 - **最低版本**记录各协议仍支持的下界。当前本机运行时握手和会话控制都要求双方的版本一致。主机探测分开处理，旧托管 Web 可以从 `GET /info` 读到 `protocolVersion: 1`，会话协商读取 `conversationProtocolVersion`。
 - **能力标志**用来启用单项功能。客户端应先确认主版本，再读取 `/access` 的能力及版本，例如 `readStateVersion`、`pendingInteractions.version` 和 `taskSummaryVersion`。字段缺失时按该能力不可用处理。设备权限仍由主机检查。
 
+会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
+
+D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
 
 ## 错误与回执
 
@@ -43,9 +47,19 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 
 失败响应可以附带登记过的 `reason`。契约里的 `http.reasonFor` 指明这个原因所配对的旧 `error`；桌面桥和 Web API 通过 `ApiError.reason` 读取。主机运行时读取到达时限时，响应为 504、`error=outcome_unknown`、`reason=runtime_read_timeout`。历史索引到达时限时，响应为 408、`error=history_request_cancelled`、`reason=history_read_timeout`。切换界面中止历史读取时，响应只有 `history_request_cancelled`。新的客户端先判断 `controlOutcome`，再按 `reason` 或 `error` 选择恢复条件。
 
+审批或回答已失效时，宿主继续返回 HTTP 409 和 `interaction_expired`。只有 Provider 明确报告这项已在别处处理，或宿主已接受同会话、同轮次、同等待项的另一份决定，才附带 `interaction-handled-elsewhere`。通用失效仍沿用现有原因。客户端可刷新等待项状态，原决定不自动重发。旧客户端沿用 `interaction_expired` 的处理，旧宿主省略新原因。共享样例见 [interaction-refusals.json](../../packages/runtime-protocol/test/fixtures/interaction-refusals.json)。
+
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。分页游标陈旧仍返回 409 `stale_cursor`。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
 
 CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分类的既有条目可以保留 `unclassified`，因此它的总数只能减少。新增或修改的条目需要已核实的恢复条件，已分类条目不能改回 `unclassified`。
+
+### 发送可入队
+
+获授权设备在 `/access` 读到 `sendQueueVersion: 1` 后，可在 `send` 携带 `allowQueue: true`。桌面和 Web 每次发送都按该标志声明能力。具备能力的运行时按会话状态决定直接派发或原子地追加队尾。字段缺失则照常发送。无法确认运行时支持时，宿主省略能力标志，并沿用现有发送路径。
+
+`queue-add` 也接受 `allowQueue: true`。第一阶段 Web 主机在转交运行时前丢弃该字段，操作沿用原有回执。两条路由都只接受字面值 `true` 或省略该字段。
+
+直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
 ### 流重连和限流
 
@@ -121,6 +135,35 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
 
+## 会话活动
+
+详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时，可以只用同一父会话中可用的旧 `live.subagents` 目录。只呈现目录已有的状态，有 `readable: true` 才提供该子代理的历史入口。旧目录可保留已报告的时序，客户端不从历史猜测终态。显式 `[]` 即便同时带了旧目录也保持为空。有 `activities` 时不把旧目录拼进去。旧宿主也可能发同形状的 `activities`，字段存在不保证主机已归并历史或补齐标题。
+
+宿主数组分两类：
+
+- 进行中（`starting`、`running`、`waiting-input`、`waiting-approval`）在前；
+- 其他（`completed`、`failed`、`stopped`、`unknown`）在后。
+
+同类内按活动时间倒序。活动时间取 `endedAt`，没有时取 `startedAt`。
+
+时间只用可核验的原生记录，不得用最后更新时间、观察时间或读取时间代替。没有可核验时间的活动排在本类最后；时间相同的保持宿主顺序。客户端不按时间重排。
+
+子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略，旧宿主的 `null` 同样视为缺少时间。
+
+桌面、Web 和手机按同一规则展示活动面板。产物来自原有产物接口，有产物时先展示「输出内容」。随后在「子代理」区域先展示 `subagent`，再展示 `background-task` 和 `terminal`。后两种共用一个顺序。客户端只做稳定分组，各组保持主机数组的相对顺序。共享样例中的 `panelOrder` 是分组后的预期活动 ID，仅用于验证展示顺序。
+
+`childId` 只在该子代理记录可读时给出，客户端以有无 `childId` 决定是否提供历史入口。它不必等于活动 `id`。
+
+同一次宿主启动内，一个活动从出现到结束只用一个 `id`：实时与历史之间、转录写入前后都不变。
+
+宿主重启后，同样的原生证据得出同样的 `id`。只有缺少调用 ID 的兜底情形，允许重启后变化一次。
+
+终端跟随的 `id` 只在一次绑定内稳定，不带 `childId`。
+
+选中项的 `id` 消失时，客户端关闭对应视图，不按名称或时间猜测对应关系。
+
+`actions.stop.available` 表示该项当前可请求停止，执行时仍由主机核权。终端事件沿用既有形状，产物继续走原有的产物读取接口。会话协议版本、旧子代理接口和活动字段形状均沿用原值。 [Claude Code、Codex 与 DeepSeek Harness 样例](../../packages/runtime-protocol/test/fixtures/session-activities.json)
+
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。
@@ -136,6 +179,8 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 手机 App 上 TestFlight 前，只要求兼容 0.35.0 及更新主机。五个仅当前手机客户端调用的旧 POST 别名已移除，分别是 `delete`、`compact`、`terminals-clean`、`usage-limit-cancel` 和 `usage-limit-continue`。手机改用 `POST /managed/action`，在原请求体上带 `agent: "codex"` 和对应的 `operation`。仍发送旧路径的手机开发包会收到 404。
 
 ## 电脑间配对
+
+目录行的 `pinned`、`pinningAvailable` 只在这条读取路径能写置顶时出现：`pinningAvailable` 为 `true` 表示可用，`false` 表示暂时不可用。不带这两个字段，表示这一行在这条路径上没有置顶。电脑间配对的目录行不带这两个字段（对端协议没有置顶写入），接收端收到也会丢掉。主机自己的目录里，子代理、辅助、执行类和已归档的行也不带；旧主机会在这些行上带 `false`。
 
 已授权的电脑继续使用 TLS 1.3、帧版本 1 和原设备证书。新配对在同一个 TLS 帧版本上增加两个操作。
 

@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
-import { join } from "node:path";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { z } from "zod";
 import {
@@ -28,6 +26,7 @@ import {
 import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
+import { codexCredentialVersion } from "./codex-send-auth";
 import type { ManagedCodexState } from "./managed-codex-state";
 import type { ManagedRecord } from "./managed-records";
 import { isLocalCodexSender } from "./owner-wait";
@@ -105,7 +104,7 @@ export class CodexUsageLimits {
   #runnerCredentials = new WeakMap<
     Pick<CodexAppServerSession, "request">,
     {
-      version: string;
+      version: string | undefined;
       account?: Promise<string | null>;
     }
   >();
@@ -271,7 +270,6 @@ export class CodexUsageLimits {
 
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
     const version = this.#credentials();
-    if (version === undefined || !this.dependencies.accountSalt) return;
     this.#runnerCredentials.set(session, { version });
   }
 
@@ -290,22 +288,26 @@ export class CodexUsageLimits {
   async prepareQueueAdmission(
     sessionId: string,
     session: Pick<CodexAppServerSession, "request">,
-  ): Promise<string | undefined> {
+  ): Promise<() => void> {
     const runner = this.#runnerCredentials.get(session);
     const version = this.#credentials();
-    if (!runner || version === undefined || version === runner.version) return;
-    const previous = await runner.account;
-    if (!previous || version !== this.#credentials()) return;
-    const current = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
-    if (!current || version !== this.#credentials()) return;
-    if (current !== previous) return version;
-    runner.version = version;
+    if (runner && version !== undefined && version !== runner.version) {
+      const previous = await runner.account;
+      if (previous && version === this.#credentials()) {
+        const current = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
+        if (current === previous && version === this.#credentials()) runner.version = version;
+      }
+    }
+    return () => {
+      this.assertQueueAdmission(sessionId);
+      // Only positive account evidence may reuse a runner after the credentials change.
+      if (version !== this.#credentials() || (runner && runner.version !== version))
+        throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+    };
   }
 
-  assertQueueAdmission(sessionId: string, changedAccountVersion?: string): void {
+  assertQueueAdmission(sessionId: string): void {
     if (this.isLimited(sessionId)) throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
-    if (changedAccountVersion !== undefined && changedAccountVersion === this.#credentials())
-      throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
   }
 
   isAutomaticContinue(sessionId: string, requestId: string): boolean {
@@ -326,10 +328,7 @@ export class CodexUsageLimits {
 
   #credentials(): string | undefined {
     try {
-      const home = this.dependencies.home();
-      const file = statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false });
-      // Metadata is an invalidation signal. No login material is read or kept.
-      return [home, file?.dev, file?.ino, file?.mtimeNs, file?.ctimeNs, file?.size].join("\0");
+      return codexCredentialVersion(this.dependencies.home());
     } catch {
       return undefined;
     }

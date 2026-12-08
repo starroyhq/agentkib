@@ -1,3 +1,5 @@
+import { scheduleRejectionReason } from "./schedule-rejection";
+import { withSessionLockEvidence } from "./session-lock-evidence";
 import {
   prepareCodexWorkspaceResume,
   confirmCodexWorkspaceRoles,
@@ -44,6 +46,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
+import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
@@ -271,6 +274,7 @@ export class WebReadRequests {
       compactingRejection,
     });
     this.#antigravity = new AntigravitySessionProvider({
+      projectAgentPlatform: providerPolicy.projectAgentPlatform,
       store,
       sessions,
       dataDir,
@@ -701,7 +705,20 @@ export class WebReadRequests {
   }
 
   serialSchedule(request: Record<string, unknown>) {
-    return this.#runOperation(() => this.#serialQueue.schedule(request));
+    return this.#runOperation(() =>
+      withSessionLockEvidence(async (read) => {
+        const result = await this.#serialQueue.schedule(request).catch((error: unknown) => {
+          if (request.operation !== "schedule-prepare" || !read()) throw error;
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
+          };
+        });
+        const evidence = result.accepted === false ? read() : undefined;
+        return evidence ? { ...result, scheduleLock: evidence } : result;
+      }),
+    );
   }
 
   invalidateSerialSchedule(deviceId: string, quitting: boolean) {
@@ -795,17 +812,25 @@ export class WebReadRequests {
     restrictNativePolicy = false,
     {
       delegated = false,
-      beforeAcpDispatch,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+      beforeWorkerDispatch,
+      report,
+    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
+      if (report && (delegated || beforeWorkerDispatch))
+        throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      if (provider === this.dshProvider) return this.dshProvider.control(value);
+      const sessionId = value.sessionId;
+      const observeSettings = (reply: Promise<unknown>) =>
+        value.operation === "settings"
+          ? this.#serialQueue.observeSettings(sessionId, reply)
+          : reply;
+      if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [
@@ -821,15 +846,18 @@ export class WebReadRequests {
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
-        return delegated && value.operation === "send" && beforeAcpDispatch
-          ? antigravityWorkerDispatch(control, beforeAcpDispatch)
-          : control(beforeAcpDispatch);
+        return delegated && value.operation === "send" && beforeWorkerDispatch
+          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
+          : observeSettings(control(report?.beforeDispatch ?? beforeWorkerDispatch));
       }
       if (value.operation === "settings" && "updateSettings" in provider)
-        return provider.updateSettings(value);
-      return provider === this.#codex
-        ? this.#codex.control(value, restrictNativePolicy)
-        : provider.control(value);
+        return observeSettings(provider.updateSettings(value));
+      if (provider === this.#codex)
+        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeDispatch)
+        return observeSettings(this.#devin.control(value, beforeDispatch));
+      return observeSettings(provider.control(value));
     });
   }
 

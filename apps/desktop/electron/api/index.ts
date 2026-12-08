@@ -147,6 +147,23 @@ import type {
 
 export type DesktopEventUnsubscribe = () => void;
 
+export type WebLinkPreviewRequest =
+  | { kind: "open"; url: string }
+  | { kind: "back" | "forward" | "reload" | "close" | "focus" }
+  | {
+      kind: "bounds";
+      bounds: { x: number; y: number; width: number; height: number } | null;
+      url?: string;
+    };
+
+export interface WebLinkPreviewState {
+  url?: string;
+  loading: boolean;
+  failed: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
 export interface DesktopConversationApi {
   request(
     path: string,
@@ -215,7 +232,10 @@ export interface QuitRequest {
   resumeByDefault?: boolean;
 }
 
-export type PopoverMaterial = "vibrancy" | "acrylic" | "solid";
+export type PopoverMaterial = "glass" | "vibrancy" | "acrylic" | "solid";
+
+/** Continuous corner radius shared by macOS 26 NSGlassEffectView and Tier 1 popover CSS. */
+export const POPOVER_GLASS_CORNER_RADIUS = 24;
 
 export interface DesktopApi {
   paths: { displayContext(): Promise<{ homeDirectory: string }> };
@@ -237,6 +257,9 @@ export interface DesktopApi {
   };
   platform: NodeJS.Platform;
   events: {
+    onWebLinkPreviewChanged(
+      listener: (state: WebLinkPreviewState | undefined) => void,
+    ): DesktopEventUnsubscribe;
     onWindowActivity(listener: (active: boolean) => void): DesktopEventUnsubscribe;
     onQuitRequested(listener: (request: QuitRequest) => void): DesktopEventUnsubscribe;
     onQuitWorkResultsChanged(listener: () => void): DesktopEventUnsubscribe;
@@ -471,6 +494,15 @@ export interface DesktopApi {
     >;
     openDirectory(title?: string): Promise<string | undefined>;
     openExternal(url: string): Promise<void>;
+    artifactAction(
+      request: {
+        sessionId: string;
+      } & (
+        | ({ action: "reveal" } & ({ reference: string } | { artifactId: string }))
+        | { action: "open"; artifactId: string; revision: string }
+      ),
+    ): Promise<void>;
+    webLinkPreview(request: WebLinkPreviewRequest): Promise<WebLinkPreviewState | undefined>;
     prepareLivePreview(url: string): Promise<string>;
     openFilesAndFoldersSettings(): Promise<void>;
     /** Shows the main window, at the page or session named; from the menu bar popover. */

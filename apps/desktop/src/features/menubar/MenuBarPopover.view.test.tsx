@@ -199,10 +199,11 @@ describe("menu bar popover", () => {
     } as unknown as QuotaSnapshot;
     renderPopover();
 
-    // 0% (exhausted) keeps the solid red danger capsule.
+    // 0% (exhausted) keeps the solid red danger capsule without double-coloring the digits.
     const cursorPill = screen.getByRole("button", { name: "Cursor, 0% left" });
     expect(cursorPill).toHaveTextContent("0%");
     expect(cursorPill).toHaveClass("menubar-pill-danger");
+    expect(within(cursorPill).getByText("0%")).not.toHaveClass("text-[var(--mb-danger)]");
 
     // 1–10% (danger, not exhausted) uses neutral capsule with red ring and red digits.
     const claudePill = screen.getByRole("button", { name: "Claude Code, 8% left" });
@@ -228,6 +229,70 @@ describe("menu bar popover", () => {
       provider: "codex",
       configure_popover: false,
     });
+  });
+
+  it("leaves an exhausted Claude source red and stale while the aggregate snapshot is fresh", () => {
+    const at = new Date().toISOString();
+    state.snapshot = {
+      schema_version: 1,
+      backend: "codex-bar-cli",
+      generated_at: at,
+      fetched_at: at,
+      stale_after_seconds: 300,
+      freshness: "fresh",
+      providers: [
+        {
+          id: "claude-code",
+          name: "Claude Code",
+          enabled: true,
+          updated_at: "2026-11-11T09:00:00Z",
+          refresh_state: "failed",
+          accounts: [],
+          windows: [
+            {
+              kind: "session",
+              label: "Session",
+              used_percent: 104,
+              remaining_percent: 0,
+              usage_known: true,
+            },
+          ],
+        },
+      ],
+    };
+    renderPopover();
+    const ring = screen.getByRole("button", { name: "Claude Code, 0% left" });
+    expect(ring).toHaveClass("menubar-pill-danger");
+    fireEvent.click(ring);
+    const panel = screen.getByRole("region", { name: "Claude Code" });
+    expect(panel).toHaveTextContent("0% remaining · Stale data");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+  });
+
+  it("treats rounded 0% remaining quota as exhausted", () => {
+    state.snapshot = {
+      schema_version: 1,
+      backend: "codexbar",
+      generated_at: "2026-11-11T10:00:00.000Z",
+      fetched_at: "2026-11-11T09:58:00.000Z",
+      stale_after_seconds: 3_600,
+      freshness: "fresh",
+      providers: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          enabled: true,
+          accounts: [],
+          windows: [{ kind: "session", label: "", used_percent: 99.6, remaining_percent: 0.4 }],
+        },
+      ],
+    } as unknown as QuotaSnapshot;
+    renderPopover();
+
+    const pill = screen.getByRole("button", { name: "Claude Code, 0% left" });
+    expect(pill).toHaveTextContent("0%");
+    expect(pill).toHaveClass("menubar-pill-danger");
+    expect(within(pill).getByText("0%")).not.toHaveClass("text-[var(--mb-danger)]");
   });
 
   it("tucks settings, remote access switch, and quit inside the top-right overflow menu", () => {

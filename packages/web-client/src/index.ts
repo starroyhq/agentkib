@@ -49,20 +49,20 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
-export {
-  antigravityPermissionRequiresFullAccess,
-  requestClaudeUpdateSummaries,
-  SESSION_MESSAGE_LIMITS,
-} from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
+  antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
+  requestClaudeUpdateSummaries,
+  PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
+  PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";
@@ -394,6 +394,7 @@ export interface Access extends SessionStateAccessFields {
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
   projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
   sendAdmissionVersion?: number;
+  sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;
@@ -405,21 +406,17 @@ export interface Access extends SessionStateAccessFields {
     bound: boolean;
     accountId?: string;
   };
-  /** Additive capability; absent on older hosts. */
   historySearch?: true;
-  /** Additive descriptions and bound decisions for paired clients. */
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };
   historySearchScope?: string;
-  /**
-   * Notifications from this computer (`/push/subscribe`): present when this pairing can get
-   * them, which needs an account-bound phone on the relay. Additive; absent on older hosts.
-   */
+  /** Additive `/push/subscribe` capability for an account-bound phone on the relay. */
   push?: {
     version: typeof REMOTE_FEATURE_VERSIONS.push;
     subscribed: boolean;
     alerts?: boolean;
     liveActivity?: boolean;
     approvalActionsVersion?: typeof REMOTE_FEATURE_VERSIONS.approvalActionsVersion;
+    activityEnvelopeVersion?: typeof REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion;
   };
   /** Missing on legacy hosts: history and receipts remain readable. */
   protocolVersion?: number;
@@ -682,6 +679,7 @@ export type ControlReceipt =
         recovery?: "orphaned-claude-command";
         /** Verified replacement row, or null when the preview must stop waiting for one. */
         nativeMessageId?: string | null;
+        queuedSubmission?: import("@agentkib/runtime-protocol").QueuedSendAck["queuedSubmission"];
         status?: string;
         reason?: string;
         error?: string;

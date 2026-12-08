@@ -6,9 +6,9 @@ import { homedir } from "node:os";
 import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
-import { sanitizeSessionText } from "../../session-handoff";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
 import { TurnSummaryProjection } from "../../session-turn-summary";
+import { rememberClaudeTaskTitle, trackedClaudeTask } from "./claude-activity-history";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
 import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
 import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
@@ -48,7 +48,7 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
-import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
+import { claudeUsageLimitHit, isAutoContinueText, type UsageLimitHit } from "../../usage-limit";
 import {
   claudeResultDetails,
   claudeResultError,
@@ -88,6 +88,7 @@ import {
   MAX_LINE,
   MAX_TEXT,
   claudeAssistantSnapshot,
+  claudeSubmittedUserItem,
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
@@ -118,7 +119,6 @@ const MAX_SCHEDULED = 64;
 export const CLAUDE_SELF_TURN_LIMIT = 25;
 const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
-const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -253,6 +253,7 @@ export type ClaudeBackgroundTask = {
   /** The tool call that started it, when the CLI named one. */
   toolUseId: string | null;
   description: string | null;
+  commandTitle?: string;
   startedAt: string;
 };
 export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
@@ -321,6 +322,7 @@ export class ClaudeRunnerState {
   exitedForegroundTurnId?: string;
   foregroundBashContract = false;
   bashToolIds = new Set<string>();
+  readonly #backgroundCommandTitles = new Map<string, string>();
   foregroundTasks = new Map<string, string>();
   // What sub-agents did, observed only: Bash tool ID -> spawning Agent call, task ID -> Bash tool
   // ID. They never feed bashToolIds or foregroundTasks, which gate `result` and the stop
@@ -549,6 +551,7 @@ export class ClaudeRunnerState {
     this.turnContent = false;
     this.workerProgress = 0;
     this.workerTools.clear();
+    this.#backgroundCommandTitles.clear();
     this.workerToolsComplete = true;
     this.selfTurns = origin === "self" ? this.selfTurns + 1 : 0;
     this.streamText = "";
@@ -668,6 +671,7 @@ export class ClaudeRunnerState {
     this.subagentBashToolIds.clear();
     this.subagentTasks.clear();
     this.backgroundTasks.clear();
+    this.#backgroundCommandTitles.clear();
     this.backgroundTaskIds.clear();
     this.scheduled.clear();
     this.schedulingCalls.clear();
@@ -1454,16 +1458,18 @@ export class ClaudeRunnerState {
       (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.length)
     )
       this.workerProgress++;
-    if (block?.type !== "tool_use" || this.workerTools.has(block.id)) return;
+    if (block?.type !== "tool_use") return;
     if (
       typeof block.id !== "string" ||
       !block.id ||
       block.id.length > 256 ||
-      this.workerTools.size >= 4096
+      (!this.workerTools.has(block.id) && this.workerTools.size >= 4096)
     ) {
       this.workerToolsComplete = false;
       return;
     }
+    rememberClaudeTaskTitle(block, this.#backgroundCommandTitles, this.backgroundTasks);
+    if (this.workerTools.has(block.id)) return;
     // Other tools may themselves run commands. Hold off on a silence report for those tools too,
     // but a tool request can precede approval and does not establish the command's start time.
     this.workerTools.set(block.id, undefined);
@@ -1680,22 +1686,15 @@ export class ClaudeRunnerState {
     if (!this.backgroundTasks.has(task) && this.backgroundTasks.size >= MAX_BACKGROUND_TASKS)
       throw new ClaudeProtocolError("claude-background-task", "too many Claude background tasks");
     this.backgroundTaskIds.add(task);
-    this.backgroundTasks.set(task, {
-      id: task,
-      kind: this.backgroundTasks.get(task)?.kind ?? kind,
-      toolUseId:
-        typeof tool === "string" && tool && Buffer.byteLength(tool) <= 256
-          ? tool
-          : (this.backgroundTasks.get(task)?.toolUseId ?? null),
-      description:
-        typeof description === "string" && description.trim()
-          ? truncateUtf8(
-              sanitizeSessionText(description.replace(/\s+/g, " ").trim(), { value: 0 }),
-              MAX_BACKGROUND_DESCRIPTION,
-            ).content
-          : (this.backgroundTasks.get(task)?.description ?? null),
-      startedAt: this.backgroundTasks.get(task)?.startedAt ?? new Date().toISOString(),
-    });
+    const tracked = trackedClaudeTask(
+      task,
+      kind,
+      tool,
+      description,
+      this.backgroundTasks.get(task),
+      this.#backgroundCommandTitles,
+    );
+    this.backgroundTasks.set(task, tracked);
   }
 
   /**
@@ -1952,6 +1951,7 @@ export class ClaudeManagedRunnerProcess {
   #firstTurnId?: string;
   #firstUserItem?: Record<string, unknown>;
   #firstReplyItem?: Record<string, unknown>;
+  #publishedUserInput?: ConversationEvent & Record<string, unknown>;
   #subagentEpoch = randomUUID();
   readonly #blockEvidence = new ClaudeStreamBlocks();
 
@@ -2283,6 +2283,12 @@ export class ClaudeManagedRunnerProcess {
   /** What was ignored or refused so far, by category. Counts only; for diagnostics and tests. */
   get protocolDiagnostics() {
     return this.state.diagnostics.snapshot();
+  }
+
+  get publishedUserInput() {
+    return this.#publishedUserInput?.id === this.state.turnId
+      ? this.#publishedUserInput
+      : undefined;
   }
 
   /** The first prompt and latest reply, available only while this worker is retained. */
@@ -3277,23 +3283,15 @@ export class ClaudeManagedRunnerProcess {
       // The turn already ended; its duration is presentation only.
     }
   }
-
   #conversationItems(frame: JsonObject): Array<{ index: number; item: Record<string, unknown> }> {
     const items: Array<{ index: number; item: Record<string, unknown> }> = [];
-    const origin = frameOrigin(frame);
-    // State ignores these frames; projecting their tools would still mutate the conversation.
-    if (origin.kind === "unattributed") return items;
+    // The activity projection already processes child frames before this parent-only view.
+    if (frameOrigin(frame).kind !== "main") return items;
     const blocks = Array.isArray(frame.message?.content) ? frame.message.content : [];
     if (frame.type === "user") {
-      // A sub-agent's first user frame is the prompt that drives it; it is not the user's message.
-      const mainThread = origin.kind === "main";
       const id =
-        (mainThread &&
-          typeof frame.uuid === "string" &&
-          uuidPattern.test(frame.uuid) &&
-          frame.uuid) ||
-        (mainThread &&
-          typeof frame.message?.id === "string" &&
+        (typeof frame.uuid === "string" && uuidPattern.test(frame.uuid) && frame.uuid) ||
+        (typeof frame.message?.id === "string" &&
           uuidPattern.test(frame.message.id) &&
           frame.message.id) ||
         "";
@@ -3357,10 +3355,9 @@ export class ClaudeManagedRunnerProcess {
           item.tool_status = block.is_error === true ? "failed" : "completed";
           const toolInput = this.#toolInputs.get(toolId);
           const plan = toolInput?.plan;
-          // A failed, sub-agent or late result cannot replace this turn's progress.
+          // A failed or late result cannot replace this turn's progress.
           if (
             plan &&
-            mainThread &&
             this.state.status !== "idle" &&
             plan.turnId === this.state.turnId &&
             block.is_error !== true &&
@@ -3422,7 +3419,6 @@ export class ClaudeManagedRunnerProcess {
             this.#toolInputs.delete(oldest);
           }
         const plan =
-          origin.kind === "main" &&
           block.name === "TodoWrite" &&
           this.state.status !== "idle" &&
           Array.isArray(block.input?.todos)
@@ -3434,7 +3430,6 @@ export class ClaudeManagedRunnerProcess {
     }
     return items;
   }
-
   async #write(input: JsonObject | (() => JsonObject), beforeWrite?: () => void): Promise<void> {
     const child = this.#child;
     if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
@@ -3484,6 +3479,7 @@ export class ClaudeManagedRunnerProcess {
               : "create-permission-unconfirmed",
         );
       beforeWrite?.();
+      const opensTurn = submitsUserMessage && this.#pendingDispatch !== undefined;
       if (submitsUserMessage) {
         this.#pendingDispatch?.();
         this.#pendingDispatch = undefined;
@@ -3491,7 +3487,7 @@ export class ClaudeManagedRunnerProcess {
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
       await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
       if (submitsUserMessage) this.#wroteUserMessage = true;
-      if (firstTurn) {
+      if (opensTurn) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
         // replaces this event instead of showing a second bubble.
         try {
@@ -3501,14 +3497,20 @@ export class ClaudeManagedRunnerProcess {
           const content = item?.item.content;
           // Claude supplies the authoritative invocation for slash commands, which can use
           // a different UUID from the submitted frame.
-          if (item && typeof content === "string" && !parseClaudeSlashCommand(content)) {
-            const clipped = truncateUtf8(content);
-            this.#firstUserItem = {
-              ...item.item,
-              content: clipped.content,
-              truncated: clipped.truncated,
-            };
-            this.#emit("item-upsert", this.#firstUserItem, this.state.snapshot());
+          if (
+            item &&
+            typeof content === "string" &&
+            !parseClaudeSlashCommand(content) &&
+            !isAutoContinueText(content)
+          ) {
+            const userItem = claudeSubmittedUserItem(
+              String(frame.uuid),
+              content,
+              Number(item.item.attachment_count),
+            );
+            if (firstTurn) this.#firstUserItem = userItem;
+            this.#emit("item-upsert", userItem, this.state.snapshot());
+            this.#publishedUserInput = userItem;
           }
         } catch {
           // Presentation cannot fail a write that has already reached stdin.
@@ -3519,7 +3521,6 @@ export class ClaudeManagedRunnerProcess {
       release();
     }
   }
-
   async #writeInteraction(
     prepare: (deferCommit: (commit: () => void) => void) => JsonObject,
     beforeDispatch?: () => void,
@@ -3540,7 +3541,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   /**
    * Record the mode the CLI runs in. A mode that cannot be selected clears the effective
    * selection, so `settings.current` never shows a stale plan or default beside an observed
@@ -3550,7 +3550,6 @@ export class ClaudeManagedRunnerProcess {
     this.#observedPermissionMode = mode;
     this.#effectiveSettings.permissionMode = isClaudePermissionMode(mode) ? mode : null;
   }
-
   /**
    * Sends a control request and waits for its acknowledgement. Without its own `timeoutMs` a
    * request that goes unanswered ends the worker; with one, the caller decides what follows.
@@ -3590,7 +3589,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   #controlResponse(frame: JsonObject): void {
     const response = frame.response;
     const requestId = response?.request_id;
@@ -3608,7 +3606,6 @@ export class ClaudeManagedRunnerProcess {
     }
     pending.resolve(response.response ?? {});
   }
-
   #rejectControls(error: Error): void {
     for (const pending of this.#controls.values()) {
       clearTimeout(pending.timer);
@@ -3616,7 +3613,6 @@ export class ClaudeManagedRunnerProcess {
     }
     this.#controls.clear();
   }
-
   #notify(deferPublish?: boolean): void {
     this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
       this.#fail("claude-steering-start-unconfirmed"),
@@ -3631,7 +3627,6 @@ export class ClaudeManagedRunnerProcess {
       }
     }
   }
-
   /**
    * `code` marks a reason AgentKib can explain to the user; the stored reason is then
    * `<code>: <detail>` and the UI shows the explanation. Other failures keep their plain text.
@@ -3668,7 +3663,6 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error(reason));
     void this.#killOnFailure();
   }
-
   async #killOnFailure(): Promise<void> {
     if (!this.#child || this.#stopping || this.#cleanupError) return;
     try {
@@ -3680,7 +3674,6 @@ export class ClaudeManagedRunnerProcess {
       this.#notify();
     }
   }
-
   async #terminate(): Promise<void> {
     // Failure cleanup and host shutdown can arrive together for the same owned process tree.
     if (this.#terminating) return this.#terminating;
@@ -3692,7 +3685,6 @@ export class ClaudeManagedRunnerProcess {
       if (this.#terminating === terminating) this.#terminating = undefined;
     }
   }
-
   /** Call only after the owned tree has been proved exited. */
   dropExitedWorker(): void {
     this.#child = undefined;
@@ -3705,7 +3697,6 @@ export class ClaudeManagedRunnerProcess {
     this.#initializing = undefined;
     this.#cleanupError = null;
   }
-
   async #terminateWorker(): Promise<void> {
     this.#steeringDeadline.clear();
     const child = this.#child;

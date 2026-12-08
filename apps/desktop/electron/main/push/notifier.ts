@@ -4,10 +4,11 @@ import {
   type LocalPushTraceEvent,
   type PushSkipReason,
 } from "@agentkib/backend/local-runtime-trace";
-import type {
-  NotificationActivitySnapshot,
-  PushApprovalAction,
-  SessionPendingInteraction,
+import {
+  NOTIFICATION_ACTIVITY_LIMITS,
+  type NotificationActivitySnapshot,
+  type PushApprovalAction,
+  type SessionPendingInteraction,
 } from "@agentkib/runtime-protocol";
 import {
   homeSessionGroups,
@@ -22,6 +23,12 @@ import {
   type NotificationActivityObservation,
 } from "./activity";
 import { sealPushEnvelope } from "./envelope";
+import {
+  activityDetailWithin,
+  activitySummary,
+  activityV2,
+  fitActivityV2,
+} from "./activity-envelope";
 import { LEAD_REPORT_TIMEOUT_MS, leadReportSummary, leadReportWait } from "./lead-report-wait";
 import { notificationTitle } from "./notification-title";
 import {
@@ -43,6 +50,7 @@ export interface PushTarget {
   liveActivity: boolean;
   approvalActions?: 1;
   activityDetails?: 1;
+  activityEnvelopeVersion?: 2;
   /** Changes when the phone changes its subscription; refusals remembered for the old one are dropped. */
   updatedAt: number;
 }
@@ -83,12 +91,12 @@ export interface PushAlertMessage {
 export interface PushActivityContent {
   running: number;
   waiting: number;
-  /** What the only waiting session waits for. */
+  /** The highest-priority waiting category, if any. */
   need?: HomeNeed;
   startedAt: number;
   endedAt?: number;
   version?: string;
-  /** Sealed {v: 1, activity: NotificationActivitySnapshot}; the relay cannot read its priority. */
+  /** Sealed detail JSON for the version explicitly advertised by the phone. */
   activityEnvelope?: string;
 }
 
@@ -105,16 +113,19 @@ export interface PushNotifierOptions {
     target: PushTarget,
     sessionId: string,
     kind: "approval" | "question",
+    forActivity?: boolean,
   ): Promise<string | undefined>;
   /** Resolve current workspace access and any interaction details for this recipient. */
   alertContext?(
     target: PushTarget,
     session: HomeSession,
     kind: PushAlertKind,
+    forActivity?: boolean,
   ): Promise<PushAlertContext | undefined>;
   activitySnapshot?(
     target: PushTarget,
     sessions: readonly HomeSession[],
+    observedStart?: (id: string) => number | undefined,
   ): Promise<NotificationActivityObservation | undefined>;
   workerResults?(): boolean;
   /** The runtime's current assignment and delegation decision, independent of catalog timing. */
@@ -176,7 +187,6 @@ const STOP_TIMEOUT_MS = 3_000;
 const SNAPSHOT_FRESH_MS = 5 * MINUTE;
 const COMPUTER_NAME_LIMIT = 64;
 const ALERT_ENVELOPE_LIMIT = 3_000;
-const ACTIVITY_CONTENT_LIMIT = 2_048;
 
 function isResult(kind: PushAlertKind): kind is "completed" | "failed" {
   return kind === "completed" || kind === "failed";
@@ -197,7 +207,9 @@ interface PendingAlert {
 const alertKey = (alert: PendingAlert): string =>
   alert.kind === "lead-unreachable" ? `lead-unreachable:${alert.session.id}` : alert.session.id;
 
-function terminalWaitKind(alert: PendingAlert): "approval" | "question" | undefined {
+function terminalWaitKind(
+  alert: Pick<PendingAlert, "kind" | "session">,
+): "approval" | "question" | undefined {
   if (
     alert.session.agent === "claude-code" &&
     alert.session.continuation?.executionLocation === "terminal" &&
@@ -270,6 +282,7 @@ function sameSubscription(current: PushTarget | undefined, target: PushTarget): 
     current.publicKey === target.publicKey &&
     current.ref === target.ref &&
     current.activityDetails === target.activityDetails &&
+    current.activityEnvelopeVersion === target.activityEnvelopeVersion &&
     current.approvalActions === target.approvalActions &&
     current.alerts === target.alerts &&
     current.liveActivity === target.liveActivity
@@ -923,7 +936,13 @@ export class PushNotifier {
     this.#track(async () => {
       let observation: NotificationActivityObservation | undefined;
       try {
-        observation = await read(target, sessions);
+        observation = await read(
+          target,
+          sessions,
+          target.activityEnvelopeVersion === 2
+            ? (id) => this.#activityWork.observedStart(id)
+            : undefined,
+        );
       } catch {
         return this.#skipStart("snapshot_unavailable");
       } finally {
@@ -969,14 +988,14 @@ export class PushNotifier {
         {
           running: snapshot.running,
           waiting: snapshot.waiting,
-          ...(snapshot.waiting === 1 && snapshot.priority
+          ...(snapshot.waiting >= 1 && snapshot.priority
             ? { need: snapshot.priority.category }
             : {}),
           startedAt: seconds(state.scopedSince),
           ...(details ? { version: details.version } : {}),
         },
         now,
-        details,
+        observation,
       );
     });
   }
@@ -986,7 +1005,7 @@ export class PushNotifier {
     state: TargetState,
     content: PushActivityContent,
     now: number,
-    snapshot?: NotificationActivitySnapshot,
+    observation: NotificationActivityObservation,
   ): void {
     const nextAllowedAt = Math.max(this.#blockedUntil, state.blockedUntil);
     if (nextAllowedAt > now) return this.#skipStart("activity_cooldown", nextAllowedAt);
@@ -998,7 +1017,7 @@ export class PushNotifier {
         return this.#skipStart("activity_cooldown", state.activityOffUntil);
       if (!(this.#options.activityStartAllowed?.(now) ?? true))
         return this.#skipStart("quiet_hours");
-      this.#start(target, state, content, now, snapshot);
+      this.#start(target, state, content, now, observation);
     } else if (now - state.activity.startedAt >= ACTIVITY_LIFETIME_MS)
       this.#end(target.session, state, now, true);
     else if (
@@ -1008,27 +1027,80 @@ export class PushNotifier {
           ? UPDATE_INTERVAL_MS
           : HEARTBEAT_MS)
     )
-      this.#update(target, state, content, now, snapshot);
+      this.#update(target, state, content, now, observation);
   }
 
-  #activityPayload(
+  async #activityPrioritySummary(
+    target: PushTarget,
+    priority: NotificationActivitySnapshot["priority"],
+  ) {
+    if (!priority || (priority.category !== "approval" && priority.category !== "question")) return;
+    const session = this.#sessionsById.get(priority.sessionId);
+    const read = this.#options.alertContext;
+    if (!session || !read) return;
+    const kind = priority.category;
+    const context = await read(target, session, kind, true);
+    if (!context || context.isCurrent?.() === false) return;
+    const terminalSummary = this.#options.terminalSummary;
+    const terminal = terminalWaitKind({ session, kind });
+    const summary =
+      !context.summary && terminal && terminalSummary
+        ? await terminalSummary(target, session.id, kind, true)
+        : undefined;
+    if (context.isCurrent?.() === false) return;
+    return activitySummary(kind, summary ? { summary } : context);
+  }
+
+  async #activityPayload(
     target: PushTarget,
     content: PushActivityContent,
     snapshot?: NotificationActivitySnapshot,
-  ): PushActivityContent {
+  ): Promise<PushActivityContent> {
     const deviceId = this.#options.deviceId();
-    if (!snapshot || !deviceId) return content;
+    if (target.activityDetails !== 1 || !deviceId) return content;
+    if (target.activityEnvelopeVersion === 2) {
+      const { version: _version, ...plain } = content;
+      const [computer, summary] = await Promise.all([
+        activityDetailWithin(async () => this.#options.computerName?.()),
+        activityDetailWithin(() => this.#activityPrioritySummary(target, snapshot?.priority)),
+      ]);
+      if (!this.#currentTarget(target) || deviceId !== this.#options.deviceId()) return plain;
+      const priority = snapshot?.priority;
+      return fitActivityV2(
+        plain,
+        activityV2({
+          ...snapshot,
+          computer,
+          ...(priority && { priority: { ...priority, summary } }),
+        }),
+        (message) => sealPushEnvelope(target.publicKey, deviceId, message),
+      );
+    }
+    if (!snapshot) return content;
     try {
+      // Legacy activity details keep the original plaintext version and inner v1 shape.
       const activityEnvelope = sealPushEnvelope(target.publicKey, deviceId, {
         v: 1,
         activity: snapshot,
       });
       const payload = { ...content, activityEnvelope };
-      if (Buffer.byteLength(JSON.stringify(payload)) <= ACTIVITY_CONTENT_LIMIT) return payload;
+      if (
+        Buffer.byteLength(JSON.stringify(payload)) <= NOTIFICATION_ACTIVITY_LIMITS.contentStateBytes
+      )
+        return payload;
     } catch {
       // The relay can still deliver the scoped counters alone.
     }
     return content;
+  }
+
+  #activityStillCurrent(target: PushTarget, observation: NotificationActivityObservation) {
+    return (
+      !this.#stopped &&
+      (this.#options.enabled?.() ?? true) &&
+      this.#currentTarget(target) &&
+      observation.isCurrent?.() !== false
+    );
   }
 
   #start(
@@ -1036,19 +1108,28 @@ export class PushNotifier {
     state: TargetState,
     content: PushActivityContent,
     now: number,
-    snapshot?: NotificationActivitySnapshot,
+    observation: NotificationActivityObservation,
   ): void {
     state.busy = true;
+    const sessions = this.#sessions;
+    const deviceId = this.#options.deviceId();
     const workBoundary = this.#activityWork.sequence;
     const attempts = state.unavailableAttempts;
     this.#track(async () => {
       try {
+        const payload = await this.#activityPayload(target, content, observation.snapshot);
+        if (
+          sessions !== this.#sessions ||
+          deviceId !== this.#options.deviceId() ||
+          !this.#activityStillCurrent(target, observation)
+        )
+          return;
         const result = await this.#send(
           {
             session: target.session,
             kind: "activity",
             event: "start",
-            contentState: { ...this.#activityPayload(target, content, snapshot) },
+            contentState: { ...payload },
             // Once per stretch of work, and it should appear while the work is fresh.
             priority: 10,
             staleDate: seconds(now + STALE_AFTER_MS),
@@ -1086,21 +1167,30 @@ export class PushNotifier {
     state: TargetState,
     content: PushActivityContent,
     now: number,
-    snapshot?: NotificationActivitySnapshot,
+    observation: NotificationActivityObservation,
   ): void {
     const activity = state.activity!;
     state.busy = true;
+    const sessions = this.#sessions;
+    const deviceId = this.#options.deviceId();
     const workBoundary = this.#activityWork.sequence;
     const attempts = state.unavailableAttempts;
     const text = JSON.stringify(content);
     this.#track(async () => {
       try {
+        const payload = await this.#activityPayload(target, content, observation.snapshot);
+        if (
+          sessions !== this.#sessions ||
+          deviceId !== this.#options.deviceId() ||
+          !this.#activityStillCurrent(target, observation)
+        )
+          return;
         const result = await this.#send(
           {
             session: target.session,
             kind: "activity",
             event: "update",
-            contentState: { ...this.#activityPayload(target, content, snapshot) },
+            contentState: { ...payload },
             // Someone waiting is worth showing at once; the rest waits for a good moment.
             priority: content.waiting > activity.waiting ? 10 : 5,
             staleDate: seconds(now + STALE_AFTER_MS),
@@ -1174,12 +1264,17 @@ export class PushNotifier {
     this.#track(async () => {
       let kept = false;
       try {
+        const target = this.#options.targets().find((entry) => entry.session === session);
+        const payload =
+          target?.activityEnvelopeVersion === 2 && target.liveActivity
+            ? await this.#activityPayload(target, pending.content)
+            : pending.content;
         await this.#send(
           {
             session,
             kind: "activity",
             event: "end",
-            contentState: { ...pending.content },
+            contentState: { ...payload },
             priority: 10,
             dismissalDate: pending.dismissalDate,
           },

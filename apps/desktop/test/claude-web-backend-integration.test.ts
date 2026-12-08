@@ -27,6 +27,7 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_PROTOCOL,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  PROJECT_AGENT_MAX_WORKERS,
   PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -1204,6 +1205,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(opaque).toMatch(/^[a-f0-9]{64}$/);
       expect(JSON.stringify(listing.body)).not.toContain(childDirectory);
       expect(JSON.stringify(listing.body)).not.toContain(childId);
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      try {
+        const snapshot = subscription.events.find(
+          ({ type }: { type: string }) => type === "snapshot",
+        );
+        expect(snapshot?.payload.live.activities).toMatchObject([
+          {
+            kind: "subagent",
+            title: "Offline child review",
+            status: "completed",
+            childId: opaque,
+            startedAt: stamp,
+            endedAt: stamp,
+          },
+        ]);
+        expect(JSON.stringify(snapshot?.payload.live.activities)).not.toContain(childId);
+      } finally {
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
       const history = await http(`/subagent/events?sessionId=${sessionId}&subagentId=${opaque}`);
       expect(history.status, JSON.stringify(history.body)).toBe(200);
       expect(history.body).toMatchObject({
@@ -2934,7 +2954,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             scope,
           })
         ).lead;
-      expect(await update({ maxLanes: 2 })).toMatchObject({ scope: { maxLanes: 10 } });
+      expect(await update({ maxLanes: 2 })).toMatchObject({
+        scope: { maxLanes: PROJECT_AGENT_MAX_WORKERS },
+      });
       expect((await send(sessionId)).status).toBe(200);
       await idle(sessionId);
       expect(launches()).toHaveLength(1);

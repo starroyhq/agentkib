@@ -859,7 +859,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await control("queue-pause", { requestId: pauseRequest })).toEqual(paused);
     f.send.mockImplementationOnce(async (_request, beforeNativeDispatch) => {
       beforeNativeDispatch();
-      return { accepted: false, controlOutcome: "not-dispatched", reason: "session-busy" };
+      return { accepted: false, controlOutcome: "not-dispatched", reason: "unsupported-model" };
     });
     expect(await f.queue.schedule(initial)).toMatchObject({
       accepted: false,
@@ -867,7 +867,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     });
     expect(f.queue.list(f.sessionId)).toMatchObject({
       paused: true,
-      reason: "scheduled-dispatch-refused",
+      reason: "unsupported-model",
       data: [{ status: "pending" }],
     });
     await control("queue-resume");
@@ -876,6 +876,62 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await f.queue.schedule(retry)).toMatchObject({ accepted: true });
     expect(f.requests).toHaveLength(1);
   });
+
+  it("leaves a transient refusal pending for the next host attempt", async () => {
+    const f = await fixture();
+    await f.control()("queue-add", { text: "Try again when idle" });
+    const initial = await f.prepare();
+    f.send.mockResolvedValueOnce({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+    });
+    await expect(f.queue.schedule(initial)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      data: [{ status: "pending" }],
+    });
+    const retry = await f.prepare();
+    expect(retry.requestId).not.toBe(initial.requestId);
+    await expect(f.queue.schedule(retry)).resolves.toMatchObject({ accepted: true });
+    expect(f.requests).toHaveLength(1);
+  });
+
+  it.each(["edit", "settings"])(
+    "holds a refused item across restart until a confirmed %s",
+    async (change) => {
+      const f = await fixture();
+      await f.control()("queue-add", { text: "Unsupported settings" });
+      const initial = await f.prepare();
+      f.send.mockResolvedValueOnce({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "unsupported-effort",
+      });
+      await f.queue.schedule(initial);
+      const restarted = f.open("new-boot");
+      const [first] = restarted.list(f.sessionId).data;
+      expect(restarted.list(f.sessionId)).toMatchObject({
+        paused: true,
+        reason: "unsupported-effort",
+      });
+      expect((await restarted.scheduleList())[0]?.next).toBeNull();
+      if (change === "edit")
+        await f.control(restarted)("queue-update", {
+          queuedSubmissionId: first!.id,
+          text: "Changed",
+        });
+      else {
+        await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: false }));
+        expect(restarted.list(f.sessionId).paused).toBe(true);
+        await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
+      }
+      expect(restarted.list(f.sessionId).paused).toBe(false);
+    },
+  );
 
   it.each(["lost response after dispatch", "unknown earlier receipt"])(
     "retains %s across restart and only deletes the item explicitly",

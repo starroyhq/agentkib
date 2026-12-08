@@ -14,7 +14,7 @@ import { SessionTranscript } from "./session-transcript";
 
 const historyCopy = {
   "zh-CN": {
-    back: "返回活动列表",
+    back: "返回",
     loading: "正在加载记录…",
     empty: "暂无记录",
     unavailable: "无法读取记录",
@@ -29,7 +29,7 @@ const historyCopy = {
     unknownTool: "工具",
   },
   "zh-Hant": {
-    back: "返回活動列表",
+    back: "返回",
     loading: "正在載入記錄…",
     empty: "暫無記錄",
     unavailable: "無法讀取記錄",
@@ -44,7 +44,7 @@ const historyCopy = {
     unknownTool: "工具",
   },
   "ja-JP": {
-    back: "アクティビティ一覧に戻る",
+    back: "戻る",
     loading: "記録を読み込み中…",
     empty: "記録はありません",
     unavailable: "記録を読み込めませんでした",
@@ -59,7 +59,7 @@ const historyCopy = {
     unknownTool: "ツール",
   },
   "en-US": {
-    back: "Back to activities",
+    back: "Back",
     loading: "Loading history…",
     empty: "No records yet",
     unavailable: "History could not be loaded",
@@ -86,16 +86,47 @@ type ActivityPage = Omit<ConversationEventPage, "next_cursor"> & {
 type HistoryScope = { client: WebClient; sessionId: string; childId: string };
 type HistoryView = HistoryScope & { page?: ActivityPage; loading?: boolean; error?: boolean };
 
+export function SessionActivityHeading({
+  id,
+  title,
+  locale,
+  onBack,
+}: {
+  id: string;
+  title: string;
+  locale: InteractionLocale;
+  onBack: () => void;
+}) {
+  const back = useRef<HTMLButtonElement>(null);
+  useEffect(() => back.current?.focus(), []);
+  const copy = historyCopy[locale];
+  return (
+    <header className="sticky top-0 z-10 flex shrink-0 min-w-0 items-center gap-2 bg-background px-2 py-1">
+      <Button
+        ref={back}
+        type="button"
+        aria-label={copy.back}
+        title={copy.back}
+        className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:size-11"
+        onClick={onBack}
+      >
+        <ArrowLeft aria-hidden="true" className="size-4" />
+      </Button>
+      <h3 id={id} title={title} className="truncate text-sm font-medium">
+        {title}
+      </h3>
+    </header>
+  );
+}
+
 export function SessionActivityHistory({
   client,
   sessionId,
   childId,
   title,
   locale,
-  onClose,
-}: HistoryScope & { title: string; locale: InteractionLocale; onClose: () => void }) {
+}: HistoryScope & { title: string; locale: InteractionLocale }) {
   const copy = historyCopy[locale];
-  const back = useRef<HTMLButtonElement>(null);
   const pending = useRef<AbortController | undefined>(undefined);
   const [view, setView] = useState<HistoryView>();
   const current =
@@ -167,7 +198,6 @@ export function SessionActivityHistory({
   );
 
   useEffect(() => {
-    back.current?.focus();
     void read();
     return () => {
       pending.current?.abort();
@@ -176,22 +206,7 @@ export function SessionActivityHistory({
   }, [read]);
 
   return (
-    <section aria-label={title} className="min-w-0">
-      <header className="sticky top-0 z-10 flex min-w-0 items-center gap-2 border-b border-border/60 bg-background px-2 py-1">
-        <Button
-          ref={back}
-          type="button"
-          aria-label={copy.back}
-          title={copy.back}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:size-11"
-          onClick={onClose}
-        >
-          <ArrowLeft aria-hidden="true" className="size-4" />
-        </Button>
-        <h3 title={title} className="truncate text-sm font-medium">
-          {title}
-        </h3>
-      </header>
+    <section aria-label={title} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
       <div className="min-w-0 space-y-3 px-3 py-3">
         {loading && !page && <LoadingSkeleton label={copy.loading} />}
         {current?.error && (

@@ -3,6 +3,8 @@ import { surfaceCopy, type SessionSurface } from "./session-surface-copy";
 
 export const catalogCopy = {
   "zh-CN": {
+    showMoreSessions: "显示更多",
+    showFewerSessions: "收起",
     options: "目录选项",
     retry: "重试",
     catalogNotUpdated: "目录未更新",
@@ -43,6 +45,8 @@ export const catalogCopy = {
     auxiliarySource: "辅助会话",
   },
   "zh-Hant": {
+    showMoreSessions: "顯示更多",
+    showFewerSessions: "收合",
     options: "目錄選項",
     retry: "重試",
     catalogNotUpdated: "目錄未更新",
@@ -83,6 +87,8 @@ export const catalogCopy = {
     auxiliarySource: "輔助對話",
   },
   "en-US": {
+    showMoreSessions: "Show more",
+    showFewerSessions: "Show less",
     options: "Catalog options",
     retry: "Retry",
     catalogNotUpdated: "Catalog not updated",
@@ -123,6 +129,8 @@ export const catalogCopy = {
     auxiliarySource: "Auxiliary session",
   },
   "ja-JP": {
+    showMoreSessions: "さらに表示",
+    showFewerSessions: "折りたたむ",
     options: "一覧の設定",
     retry: "再試行",
     catalogNotUpdated: "一覧が未更新",

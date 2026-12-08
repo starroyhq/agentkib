@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES as codes,
   REMOTE_ERROR_CONTRACT,
   REMOTE_CONTROL_OUTCOMES as outcomes,
@@ -27,6 +28,7 @@ describe("Project Agent from a paired device", () => {
   let indexedWorkerId: string | undefined;
   let workerWorkspace: string;
   let detachedAlias: string | undefined;
+  let extraWorkerIds: string[];
   const deferred = () => {
     let release!: () => void;
     const ready = new Promise<void>((resolve) => {
@@ -41,7 +43,7 @@ describe("Project Agent from a paired device", () => {
     scope: {
       workspaceIds: ["first"],
       policies: [] as string[],
-      maxLanes: 10,
+      maxLanes: PROJECT_AGENT_MAX_WORKERS,
       approvals: [] as string[],
     },
     workers: [] as { sessionId: string }[],
@@ -76,6 +78,7 @@ describe("Project Agent from a paired device", () => {
       { id: "other-worker", agent: "codex", workspace_id: "other" },
       { id: "archived-worker", agent: "codex", workspace_id: "first", archived: true },
       ...(detachedAlias ? [{ id: detachedAlias, agent: "codex", workspace_id: "other" }] : []),
+      ...extraWorkerIds.map((id) => ({ id, agent: "codex", workspace_id: "first" })),
     ];
     if (params.operation === "assignment-reply-scope") {
       const requested = new Set(params.sessionIds);
@@ -157,7 +160,7 @@ describe("Project Agent from a paired device", () => {
     verifiedClaudeManaged = true,
     options?: Pick<
       ConstructorParameters<typeof WebAccessService>[0],
-      "disabledSessionProviders" | "historyRequest"
+      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform"
     >,
   ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
@@ -201,34 +204,42 @@ describe("Project Agent from a paired device", () => {
     indexedWorkerId = undefined;
     detachedAlias = undefined;
     workerWorkspace = "first";
+    extraWorkerIds = [];
   });
   afterEach(async () => {
     await service.shutdown();
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("publishes independent Project Agent and Worker declarations in the paired catalog", async () => {
-    await startService(false);
-    const device = await phone();
-    const result = await device.api("catalog");
-    expect(result.status).toBe(200);
-    expect(result.data.sessions).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "devin-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "antigravity-session",
-          projectAgent: { lead: true, worker: true },
-        }),
-        expect.objectContaining({
-          id: "cursor-session",
-          projectAgent: { lead: false, worker: false },
-        }),
-      ]),
-    );
-  });
+  it.each([
+    ["darwin", true],
+    ["linux", false],
+    ["win32", false],
+  ] as const)(
+    "publishes independent project roles in the paired catalog on %s",
+    async (platform, supported) => {
+      await startService(false, { projectAgentPlatform: platform });
+      const device = await phone();
+      const result = await device.api("catalog");
+      expect(result.status).toBe(200);
+      expect(result.data.sessions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "devin-session",
+            projectAgent: { lead: true, worker: true },
+          }),
+          expect.objectContaining({
+            id: "antigravity-session",
+            projectAgent: { lead: supported, worker: supported },
+          }),
+          expect.objectContaining({
+            id: "cursor-session",
+            projectAgent: { lead: false, worker: false },
+          }),
+        ]),
+      );
+    },
+  );
 
   const assignmentPath = `managed/project-agent?sessionId=claude-session&operation=${assignment.optionsOperation}`;
   const assignWorkers = (workers: string[]) => ({
@@ -429,6 +440,29 @@ describe("Project Agent from a paired device", () => {
         mayDelegateApprovals: true,
       },
     ]);
+  });
+
+  it("rejects a batch of eleven eligible Workers before dispatch and accepts a batch of ten", async () => {
+    extraWorkerIds = Array.from({ length: 11 }, (_, index) => `batch-worker-${index + 1}`);
+    await startService();
+    const device = await phone();
+    const endpoint = "managed/project-agent";
+    expect(await device.api(endpoint, assignWorkers(extraWorkerIds))).toMatchObject({
+      status: 400,
+      data: { error: codes.invalidInput, controlOutcome: outcomes.notDispatched },
+    });
+    expect(leadCalls()).toEqual([]);
+
+    const workers = extraWorkerIds.slice(0, 10);
+    const assigned = { ...lead, workers: workers.map((sessionId) => ({ sessionId })) };
+    managed
+      .mockResolvedValueOnce({ lead: null })
+      .mockResolvedValueOnce({ lead: assigned, capable: true, eligibility });
+    expect(await device.api(endpoint, assignWorkers(workers))).toMatchObject({
+      status: 200,
+      data: { lead: assigned, controlOutcome: assignment.assignSuccessOutcome },
+    });
+    expect(leadCalls().at(-1)).toMatchObject({ ...assignWorkers(workers), deviceId: device.id });
   });
 
   it("rejects injected scopes, wrong methods, and Workers outside the authorized project", async () => {
@@ -1144,7 +1178,10 @@ describe("Project Agent from a paired device", () => {
         operation: "update",
         scope: { maxLanes: 3, workspaceIds: ["elsewhere"], maxAutoTurns: 15, stallMinutes: 18 },
       }),
-    ).toMatchObject({ status: 200, data: { lead: { scope: { maxLanes: 10 } } } });
+    ).toMatchObject({
+      status: 200,
+      data: { lead: { scope: { maxLanes: PROJECT_AGENT_MAX_WORKERS } } },
+    });
     for (const operation of ["stop-worker", "remove-worker"])
       expect((await call({ operation, worker: "codex-worker" })).status).toBe(200);
     // A session this device cannot reach is no worker it acts on.

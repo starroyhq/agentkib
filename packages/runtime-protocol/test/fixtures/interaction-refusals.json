@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "description": "Synthetic host refusal responses for pending interaction submissions (approvals and questions) mapped to expected client card state without automatic replay.",
+  "scenarios": [
+    {
+      "id": "expired-state-changed",
+      "description": "Host rejects an expired or withdrawn interaction, or has no positive evidence that it was handled elsewhere. Error code takes precedence over controlOutcome.",
+      "response": {
+        "httpStatus": 409,
+        "error": "interaction_expired",
+        "reason": "interaction-state-changed",
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "expired",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "expired-handled-elsewhere",
+      "description": "Host has positive evidence that a different decision was accepted for this pending interaction, or the provider explicitly reports it was handled elsewhere. Refresh the card and do not replay the rejected decision.",
+      "response": {
+        "httpStatus": 409,
+        "error": "interaction_expired",
+        "reason": "interaction-handled-elsewhere",
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "handled-elsewhere",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "expired-no-longer-pending",
+      "description": "Preflight or host check finds the pending interaction is already gone.",
+      "response": {
+        "httpStatus": 409,
+        "error": "interaction_expired",
+        "reason": "interaction-no-longer-pending",
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "expired",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "expired-not-actionable",
+      "description": "Host refuses an interaction that is no longer actionable.",
+      "response": {
+        "httpStatus": 409,
+        "error": "interaction_expired",
+        "reason": "interaction-not-actionable",
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "expired",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "expired-replay-no-reason",
+      "description": "Host replays an expired interaction refusal with only the error code and no reason field.",
+      "response": {
+        "httpStatus": 409,
+        "error": "interaction_expired",
+        "reason": null,
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "expired",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "operation-busy-not-dispatched",
+      "description": "Host confirms the decision was not dispatched because another control operation is busy.",
+      "response": {
+        "httpStatus": 409,
+        "error": "operation_busy",
+        "reason": null,
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "not-delivered",
+        "automaticRetries": 0,
+        "retryable": true,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "question-unavailable-not-dispatched",
+      "description": "Host confirms the question answer was not dispatched because question preflight refused it.",
+      "response": {
+        "httpStatus": 409,
+        "error": "question_unavailable",
+        "reason": "interaction-not-actionable",
+        "controlOutcome": "not-dispatched"
+      },
+      "expected": {
+        "cardState": "not-delivered",
+        "automaticRetries": 0,
+        "retryable": true,
+        "reconcileOnly": false
+      }
+    },
+    {
+      "id": "outcome-unknown",
+      "description": "Host finds an unresolved receipt for the same interaction submission and returns outcome_unknown without a reason field. Reconcile only, with no automatic replay.",
+      "response": {
+        "httpStatus": 409,
+        "error": "outcome_unknown",
+        "reason": null,
+        "controlOutcome": "unknown"
+      },
+      "expected": {
+        "cardState": "checking",
+        "automaticRetries": 0,
+        "retryable": false,
+        "reconcileOnly": true
+      }
+    }
+  ]
+}

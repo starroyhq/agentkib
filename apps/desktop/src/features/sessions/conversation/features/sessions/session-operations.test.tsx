@@ -9,6 +9,7 @@ import { SessionPanelsContext } from "@agentkib/session-ui";
 import { claudeConnectionCopy } from "@agentkib/session-ui";
 import { sessionProviderDeclaration } from "@agentkib/web-client";
 import { conversationWords } from "@/core/i18n";
+import { useSessionViewStore } from "../../../session-view-store";
 import type { SessionController } from "../../desktop-session-controller";
 let session: SessionController;
 vi.mock("../../desktop-session-context", () => ({ useSession: () => session }));
@@ -57,6 +58,12 @@ function setManage(manage: boolean) {
 }
 beforeEach(() => {
   document.documentElement.dataset.platform = "macos";
+  useSessionViewStore.setState({
+    workerDrawerOpen: false,
+    workerDrawerFocusTick: 0,
+    workerDrawerAvailability: undefined,
+    activeSessionProjectAgent: undefined,
+  });
   vi.stubGlobal("agentkibDesktop", { claude: { request: requestBridge } });
   requestBridge.mockReset();
   navigate.mockReset();
@@ -265,5 +272,80 @@ describe("registered host settings", () => {
     view.rerender(<View revision={1} />);
     expect(screen.getByRole("switch", { name: backgroundLabel })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
+  });
+});
+
+describe("P28 compactDrawerMode drawer-visibility gate (P29 Row E / U140)", () => {
+  const leadWithWorker = {
+    lead: {
+      sessionId: "session",
+      paused: true,
+      reason: "user-paused",
+      scope: { approvals: [], answers: false, maxAutoTurns: 25, stallMinutes: 10 },
+      pendingReports: 0,
+      workers: [
+        {
+          sessionId: "w-1",
+          name: "worker-1",
+          title: "存量 Worker 任务",
+          status: "idle",
+        },
+      ],
+    },
+  };
+
+  it("enables compactDrawerMode and shows drawer jump row only when the bottom drawer is visible", async () => {
+    requestBridge.mockResolvedValue(leadWithWorker);
+    render(<View />);
+    const jump = await screen.findByRole("button", { name: /左侧抽屉查看/ });
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).not.toBeNull();
+    expect(screen.queryByText("worker-1 · 空闲")).toBeNull();
+
+    fireEvent.click(jump);
+    expect(useSessionViewStore.getState().workerDrawerOpen).toBe(true);
+    expect(useSessionViewStore.getState().workerDrawerFocusTick).toBe(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("omits compactDrawerMode and drawer jump row when current session projects projectAgent.lead === false (P29 Row E)", async () => {
+    requestBridge.mockResolvedValue(leadWithWorker);
+    session.current = {
+      ...session.current!,
+      agent: "antigravity",
+      projectAgent: { lead: false, worker: false },
+    } as SessionController["current"];
+
+    render(<View />);
+    expect(await screen.findByText("worker-1 · 空闲")).toBeVisible();
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "移出" })).toBeVisible();
+  });
+
+  it("omits compactDrawerMode and drawer jump row when activeSessionProjectAgent reports lead === false", async () => {
+    requestBridge.mockResolvedValue(leadWithWorker);
+    session.current = { ...session.current!, agent: "antigravity" };
+    useSessionViewStore.setState({
+      activeSessionProjectAgent: { sessionId: session.selected, lead: false, worker: false },
+    });
+
+    render(<View />);
+    expect(await screen.findByText("worker-1 · 空闲")).toBeVisible();
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "移出" })).toBeVisible();
+  });
+
+  it("omits compactDrawerMode and drawer jump row when SessionDirectory reports drawer is hidden", async () => {
+    requestBridge.mockResolvedValue(leadWithWorker);
+    useSessionViewStore.setState({
+      workerDrawerAvailability: { sessionId: session.selected, visible: false },
+    });
+
+    render(<View />);
+    expect(await screen.findByText("worker-1 · 空闲")).toBeVisible();
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "移出" })).toBeVisible();
   });
 });

@@ -98,6 +98,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       workerDrawerOpen: false,
       workerDrawerHeight: undefined,
       workerDrawerFocusTick: 0,
+      workerDrawerAvailability: undefined,
       activeSessionProjectAgent: undefined,
     });
     hub = {
@@ -231,6 +232,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     hub.selected = undefined;
     const { container, rerender } = renderDirectory();
     expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    expect(useSessionViewStore.getState().workerDrawerAvailability).toBeUndefined();
 
     // Row E: read-only Cursor -> drawer hidden (U140).
     hub.selected = readOnlyCursor;
@@ -1023,6 +1025,10 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
 
     const { container, rerender } = renderDirectory();
     expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    expect(useSessionViewStore.getState().workerDrawerAvailability).toEqual({
+      sessionId: unsupportedLead.id,
+      visible: false,
+    });
     const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
     expect(within(upperTree).getByText("存量不支持平台主控")).toBeVisible();
     expect(within(upperTree).getByText("存量未读 Worker")).toBeVisible();

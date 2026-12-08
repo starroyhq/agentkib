@@ -113,8 +113,12 @@ export function SessionOperations({
                 client={projectAgentClient}
                 device={access?.device}
                 providerDisabled={providerDisabled}
-                compactDrawerMode={compactDrawerMode}
-                onOpenWorkerDrawer={onOpenWorkerDrawer}
+                compactDrawerMode={compactDrawerMode && provider.projectAgent.lead === true}
+                onOpenWorkerDrawer={
+                  compactDrawerMode && provider.projectAgent.lead === true
+                    ? onOpenWorkerDrawer
+                    : undefined
+                }
                 onOpenTodos={() => onOpenChange(false)}
                 todoSource={
                   current?.id === selected &&

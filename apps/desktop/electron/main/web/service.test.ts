@@ -582,10 +582,50 @@ describe("WebAccessService loopback security boundary", () => {
       cwd: "/workspace",
       branchAtCreation: "main",
     });
-    expect(runtime).toHaveBeenLastCalledWith({ operation: "context", sessionId: "codex-session" });
     expect((await http("/api/web/v1/managed/context?sessionId=other-agent")).status).toBe(200);
-    expect(runtime).toHaveBeenLastCalledWith({ operation: "context", sessionId: "other-agent" });
     expect((await http("/api/web/v1/managed/context?sessionId=unknown")).status).toBe(403);
+    expect(
+      runtime.mock.calls
+        .flat()
+        .filter((params) => (params as { operation?: string }).operation === "context"),
+    ).toEqual([
+      { operation: "context", sessionId: "codex-session" },
+      { operation: "context", sessionId: "other-agent" },
+    ]);
+  });
+
+  it("withholds session context if the session moves outside the paired workspace scope during the read", async () => {
+    await bootstrap();
+    await pair();
+    detailScope.mockResolvedValue({ handled: false });
+    const workspaces = [
+      { id: "workspace", name: "Workspace", path: join(dir, "workspace") },
+      { id: "private", name: "Private", path: join(dir, "private") },
+    ];
+    let workspaceId = "workspace";
+    const started = deferred<void>();
+    const context = deferred<unknown>();
+    runtime.mockImplementation(async (value) => {
+      const { operation } = value as { operation: string };
+      if (operation === "catalog")
+        return {
+          workspaces,
+          sessions: [{ id: "context-session", workspace_id: workspaceId, agent: "codex" }],
+        };
+      if (operation === "context") {
+        started.resolve();
+        return context.promise;
+      }
+      return {};
+    });
+
+    const reading = http("/api/web/v1/managed/context?sessionId=context-session");
+    await started.promise;
+    workspaceId = "private";
+    context.resolve({ available: true, cwd: workspaces[1]!.path });
+    const result = await reading;
+    expect(result.status).toBe(403);
+    expect(result.json()).toEqual({ error: REMOTE_ERROR_CODES.workspaceNotAuthorized });
   });
 
   it.each(["revoke", "expire"])(

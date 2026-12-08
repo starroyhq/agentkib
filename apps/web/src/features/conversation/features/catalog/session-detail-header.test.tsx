@@ -38,6 +38,17 @@ describe("paused delegation on the session page", () => {
     expect(screen.getByText("操作未完成")).toBeVisible();
   });
 
+  it("shows a Worker relationship only when its source can be resolved", () => {
+    const worker = session({ role: "worker", leadId: "private-parent", name: "worker-fixture" });
+    const header = (sourceTitle: () => string | undefined) => (
+      <SessionDetailHeader session={worker} locale="en-US" sourceTitle={sourceTitle} />
+    );
+    const { rerender } = render(header(() => undefined));
+    expect(screen.queryByText(/worker-fixture/)).not.toBeInTheDocument();
+    rerender(header(() => "Visible Lead"));
+    expect(screen.getByText(/worker-fixture.*Visible Lead/)).toBeVisible();
+  });
+
   it("is paused only while not recovering by itself, and the header then drops its line", () => {
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: true }))).toBe(true);
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: false }))).toBe(false);

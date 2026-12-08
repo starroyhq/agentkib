@@ -28,7 +28,7 @@ type SessionDetails = {
   current?: ConversationSessionSummary;
   currentWorkspace?: ConversationWorkspaceSummary;
   formatCatalogTime(value?: string | null): string;
-  sourceTitle(id: string): string;
+  sourceTitle(id: string): string | undefined;
   online: boolean;
   liveText: string;
   live?: Live;
@@ -62,6 +62,8 @@ export function SessionDetailsDialog({
     client,
     access,
   } = session;
+  const forkTitle = current?.forked_from_session_id && sourceTitle(current.forked_from_session_id);
+  const parentTitle = current?.spawned_by_session_id && sourceTitle(current.spawned_by_session_id);
   const currentLive = current?.id && live?.sessionId === current.id ? live : undefined;
   const [context, setContext] = useState<{ key: string; value?: NativeContext }>();
   const isCodex = current?.agent === "codex";
@@ -159,16 +161,16 @@ export function SessionDetailsDialog({
               ? c.interactive
               : c.unknown}
         </dd>
-        {current?.forked_from_session_id && (
+        {forkTitle && (
           <>
             <dt>{c.fork}</dt>
-            <dd>{sourceTitle(current.forked_from_session_id)}</dd>
+            <dd>{forkTitle}</dd>
           </>
         )}
-        {current?.spawned_by_session_id && (
+        {parentTitle && (
           <>
             <dt>{c.spawned}</dt>
-            <dd>{sourceTitle(current.spawned_by_session_id)}</dd>
+            <dd>{parentTitle}</dd>
           </>
         )}
         <dt>{t.workspaceId}</dt>

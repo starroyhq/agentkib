@@ -26,7 +26,9 @@ import {
 } from "./managed-ledger";
 import {
   importReportKeys,
+  latestWorkerQuotaHoldKey,
   readReportKeys,
+  readWorkerQuotaTurns,
   REPORT_KEYS_TABLE,
   reportKeyWriter,
 } from "./orchestration-report-keys";
@@ -288,7 +290,11 @@ function retainReportedTurns(turns: string[], now: number): string[] {
       limitKey = key;
     }
   }
-  if (limitKey && !recent.includes(limitKey)) recent[0] = limitKey;
+  const lastQuotaKey = latestWorkerQuotaHoldKey(turns);
+  const quotaKeys = [limitKey, lastQuotaKey];
+  const missing = quotaKeys.filter((key): key is string => !!key && !recent.includes(key));
+  for (let slot = 0; missing.length; slot++)
+    if (!quotaKeys.includes(recent[slot])) recent[slot] = missing.shift()!;
   return recent;
 }
 
@@ -495,6 +501,14 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  /** Read the lead at the serial queue's existing write boundary without opening another writer. */
+  readReportLead(database: DatabaseSync, sessionId: string): Lead | null {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
+    return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
   }
 
   userDelegationPaused(sessionId: string): boolean {
@@ -797,6 +811,14 @@ export class LeadRegistry {
       withManagedLedgerReader(this.dataDir, (database) =>
         readReportKeys(database, lead, lane, candidates),
       ) ?? new Set()
+    );
+  }
+
+  unresolvedWorkerQuotaTurns(leadId: string, laneId: string): string[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        readWorkerQuotaTurns(database, leadId, laneId),
+      ) ?? []
     );
   }
 

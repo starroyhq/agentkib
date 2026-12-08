@@ -237,7 +237,9 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">> & {
+        serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+      },
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
@@ -325,8 +327,8 @@ export class WebReadRequests {
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
       taskStarted: (sessionId, requestId, turnId, continuation) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId, continuation),
-      turnEnded: (...args) =>
-        this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
+      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args, true)),
+      limitEnded: (id) => this.#observeLane((observer) => observer.limitEnded?.(id)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
@@ -377,6 +379,7 @@ export class WebReadRequests {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
+      deferredCodex?.serialLeadReports,
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -842,7 +845,7 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value, delegated);
+        return this.#serialQueue.control(value, delegated, report);
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);

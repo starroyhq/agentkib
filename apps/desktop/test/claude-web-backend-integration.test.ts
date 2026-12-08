@@ -4537,6 +4537,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(state.sessions[0].paused).toBe(true);
     });
 
+    it("keeps a revoked pairing's late queue entry undispatched after resume and re-pairing", async () => {
+      const sessionId = await create();
+      const initial = await live(sessionId);
+      const previousDeviceId = deviceId;
+      const requestId = randomUUID();
+      const enteredRuntime = Promise.withResolvers<void>();
+      const continueRequest = Promise.withResolvers<void>();
+      const runtimeRequest = service.options.runtimeRequest!;
+      vi.spyOn(service.options, "runtimeRequest").mockImplementation(async (value) => {
+        const request = value as { operation: string; requestId?: string };
+        if (request.operation === "queue-add" && request.requestId === requestId) {
+          enteredRuntime.resolve();
+          await continueRequest.promise;
+        }
+        return runtimeRequest(value);
+      });
+      const pending = action(sessionId, "queue-add", { requestId, text: "revoked input" });
+      try {
+        await Promise.race([
+          enteredRuntime.promise,
+          pending.then((result) => {
+            throw new Error(`Queue request did not reach the runtime gate: ${result.status}`);
+          }),
+        ]);
+        await service.request({ operation: "revoke", id: previousDeviceId });
+      } finally {
+        continueRequest.resolve();
+        await pending;
+      }
+
+      const store = new ClaudeHostStateStore(data, initial.runtimeBootId);
+      const scheduler = shared.claudeScheduler!;
+      const scheduling = vi.spyOn(service.options, "claudeManagedRequest");
+      const pauseCount = () =>
+        scheduling.mock.calls.filter(([value]) => {
+          const entry = value as { operation: string; sessionId?: string };
+          return entry.operation === "schedule-pause" && entry.sessionId === sessionId;
+        }).length;
+      const expectPaused = () => {
+        expect(store.peek(sessionId)).toMatchObject({
+          paused: true,
+          reason: "authorization-revoked",
+          work: [
+            { originRequestId: requestId, originDeviceId: previousDeviceId, status: "pending" },
+          ],
+        });
+        expect(nativeUserInputs()).toEqual([]);
+      };
+      const resume = async () => {
+        const previousPauses = pauseCount();
+        const current = await rpc("claude.managed", { operation: "live", sessionId });
+        expect(
+          await service.localRequest("/managed/action", {
+            operation: "queue-resume",
+            agent: "claude-code",
+            sessionId,
+            bootId,
+            expectedRevision: current.revision,
+            requestId: randomUUID(),
+          }),
+        ).toMatchObject({ status: 200, body: { accepted: true } });
+        await scheduler.tick();
+        expect(pauseCount()).toBe(previousPauses + 1);
+        expectPaused();
+      };
+
+      await scheduler.tick();
+      expectPaused();
+      await resume();
+
+      const access = await http("/access", undefined, "");
+      cookie = access.cookies![0]!.split(";")[0]!;
+      csrf = access.body.csrfToken;
+      const code = (await service.request({ operation: "generate-code", access: "full" })).code!
+        .value;
+      const paired = await http("/pair", { code, name: "Offline phone" });
+      expect(paired.status).toBe(200);
+      expect(paired.body.device.id).not.toBe(previousDeviceId);
+      await resume();
+    });
+
     it.each([
       { channel: "desktop", mode: "approval", decision: "deny" },
       { channel: "desktop", mode: "question", note: "Desktop preview note" },

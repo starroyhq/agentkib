@@ -314,6 +314,13 @@ export {
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
 export {
+  TERMINAL_GONE_DURATION_MS,
+  useTerminalGoneInteractions,
+  type TerminalGoneInteractions,
+  type TerminalGoneInteractionsOptions,
+  type TerminalGoneState,
+} from "./interaction-terminal-gone";
+export {
   answerProblem,
   answerRequestBody,
   approvalCardModel,

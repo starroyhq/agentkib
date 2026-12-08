@@ -480,6 +480,119 @@ describe("menu bar sessions", () => {
     renderSessions([appRunSession], { value, runningExpanded: true });
     expect(screen.queryByRole("button", { name: tr("menubar.stop") })).not.toBeInTheDocument();
   });
+
+  it("locks submitted approval A for 5s in menu bar without retry when refresh still contains A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const stalePill = screen.getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      const allow = screen.getByRole("button", { name: card.allowOnce });
+      const deny = screen.getByRole("button", { name: card.deny });
+      expect(allow).toBeDisabled();
+      expect(deny).toBeDisabled();
+      fireEvent.click(allow);
+      expect(value.reply).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(screen.queryByText("pnpm test --filter auth")).not.toBeInTheDocument();
+      expect(props.onExpand).toHaveBeenCalledWith(undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps vanished approval A locked for 5s in menu bar before revealing clean approval B", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint --filter web",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approval, approvalB] })
+        .mockResolvedValueOnce({ ...waiting, revision: 4, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 5, approvals: [] });
+      vi.mocked(value.reply)
+        .mockResolvedValueOnce({ status: "gone", stale: "expired" })
+        .mockResolvedValueOnce({ status: "accepted", requestId: "r-b" });
+
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // A stays visible and locked for 5s; B does not inherit A's refusal as a retryable error.
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+      const stalePill = screen.getByText("Expired");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: card.allowOnce })).toBeDisabled();
+      expect(screen.getByRole("button", { name: card.deny })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Expired")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(props.onExpand).not.toHaveBeenCalled();
+      expect(screen.getByText("pnpm lint --filter web")).toBeVisible();
+      const allowB = screen.getByRole("button", { name: card.allowOnce });
+      expect(allowB).toBeEnabled();
+      fireEvent.click(allowB);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(value.reply).toHaveBeenCalledTimes(2);
+      expect(value.reply).toHaveBeenLastCalledWith(approvalSession, {
+        kind: "approve",
+        approval: approvalB,
+        decision: "accept",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 function remoteStatus(

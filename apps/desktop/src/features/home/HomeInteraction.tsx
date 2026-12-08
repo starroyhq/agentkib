@@ -6,8 +6,11 @@ import {
   homeSessionCopy,
   interactionCardCopy,
   InteractionDock,
+  interactionKey,
   LoadingSkeleton,
   sessionInteractionItems,
+  useTerminalGoneInteractions,
+  type InteractionDockItem,
 } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import type { HomeReplies } from "./home-replies";
@@ -32,9 +35,7 @@ export function HomeInteraction({
   const copy = homeSessionCopy(locale);
   const t = interactionCardCopy(locale);
   const [live, setLive] = useState<Live>();
-  const [state, setState] = useState<"loading" | "ready" | "gone" | "handled-elsewhere" | "failed">(
-    "loading",
-  );
+  const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const { client, access } = replies;
@@ -65,38 +66,51 @@ export function HomeInteraction({
     return () => controller.abort();
   }, [client, session.id]);
 
+  const built =
+    live && access
+      ? sessionInteractionItems(live, access, {
+          locale,
+          sessionId: session.id,
+          agent: agentName(session.agent),
+          workspacePath,
+          connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
+          // Stopping the turn stays in the session view's composer.
+          canStop: false,
+          ready: !busy,
+          uncertain: false,
+        })
+      : undefined;
+  const terminalGone = useTerminalGoneInteractions(built?.items ?? [], {
+    resetKey: session.id,
+    onEmpty: onClose,
+  });
+
   if (state === "loading" || (state === "ready" && !access))
     return <LoadingSkeleton label={copy.loadingRequest} />;
-  if (state !== "ready" || !live || !access)
+  if (!terminalGone.items.length) {
+    if (terminalGone.hadGone) return null;
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        {state === "failed"
-          ? copy.readFailed
-          : state === "handled-elsewhere"
-            ? copy.requestHandledElsewhere
-            : copy.requestGone}
+        {state === "failed" ? copy.readFailed : copy.requestGone}
       </p>
     );
+  }
+  if (!access || !built) return null;
 
-  const { items, approvals, questions } = sessionInteractionItems(live, access, {
-    locale,
-    sessionId: session.id,
-    agent: agentName(session.agent),
-    workspacePath,
-    connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
-    // Stopping the turn stays in the session view's composer.
-    canStop: false,
-    ready: !busy,
-    uncertain: false,
-  });
-  const send = async (reply: InteractionReply) => {
+  const { approvals, questions } = built;
+  const send = async (item: InteractionDockItem, reply: InteractionReply) => {
+    if (terminalGone.isGone(item.key)) return false;
     setBusy(true);
     setFailure(undefined);
     try {
       const result = await replies.reply(session, reply);
       if (result.status === "accepted") {
         const next = await load();
-        if (!next?.approvals.length && !next?.questions?.length) {
+        const remaining = [
+          ...(next?.approvals ?? []).map((approval) => interactionKey(approval)),
+          ...(next?.questions ?? []).map((question) => interactionKey(question)),
+        ].filter((key) => !terminalGone.isGone(key));
+        if (!remaining.length) {
           replies.markAnswered(session.id);
           onClose();
         }
@@ -107,15 +121,9 @@ export function HomeInteraction({
         return false;
       }
       if (result.status === "gone") {
-        const goneLabel =
-          result.stale === "handled-elsewhere" ? copy.requestHandledElsewhere : copy.requestGone;
-        const next = await load();
-        if (next && (next.approvals.length || next.questions?.length)) {
-          setFailure(goneLabel);
-        } else {
-          setState(result.stale === "handled-elsewhere" ? "handled-elsewhere" : "gone");
-        }
-        return false;
+        terminalGone.markGone(item, result.stale ?? "expired");
+        await load();
+        return true;
       }
       setFailure(t.sendFailed);
       return false;
@@ -127,7 +135,8 @@ export function HomeInteraction({
     <InteractionDock
       embedded
       locale={locale}
-      items={items}
+      items={terminalGone.items}
+      focusKey={terminalGone.focusKey}
       busy={busy}
       failure={failure}
       onDismiss={onClose}
@@ -135,15 +144,15 @@ export function HomeInteraction({
         const approval = approvals.get(item.key);
         if (!approval) return false;
         if (choice.nativeDecision !== undefined)
-          return send({ kind: "approve", approval, nativeDecision: choice.nativeDecision });
+          return send(item, { kind: "approve", approval, nativeDecision: choice.nativeDecision });
         return choice.decision === undefined
           ? false
-          : send({ kind: "approve", approval, decision: choice.decision });
+          : send(item, { kind: "approve", approval, decision: choice.decision });
       }}
       onAnswer={(item, answers, answerNotes) => {
         const question = questions.get(item.key);
         if (!question) return false;
-        return send({
+        return send(item, {
           kind: "answer",
           question,
           body: (context, requestId) =>

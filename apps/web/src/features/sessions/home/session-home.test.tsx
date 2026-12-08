@@ -476,4 +476,153 @@ describe("Web home", () => {
     expect(await screen.findByText("Expired")).toBeVisible();
     expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
   });
+
+  it("locks submitted Web question A for 5s without retry when refresh still contains A", async () => {
+    vi.useFakeTimers();
+    try {
+      const questionLive: Live = {
+        ...waiting,
+        status: "waiting-input",
+        approvals: [],
+        questions: [
+          {
+            requestId: "q-stale",
+            turnId: "turn",
+            supported: true,
+            questions: [
+              {
+                id: "grouping",
+                question: "How should entries be grouped?",
+                options: [{ label: "By status" }, { label: "By date" }],
+                multiSelect: false,
+                allowCustom: false,
+              },
+            ],
+          },
+        ],
+      };
+      const { fake } = setup({
+        list: [
+          session("login", "Fix the login timeout", {
+            updated_at: minutesAgo(2),
+            continuation: { status: "waiting-input" },
+          }),
+        ],
+      });
+      // Initial load, replyToInteraction pre-check, and post-refusal refresh all still contain A.
+      fake.live.mockResolvedValue(questionLive);
+      fake.request.mockRejectedValueOnce(
+        new ApiError(409, "interaction_expired", "not-dispatched", "interaction-handled-elsewhere"),
+      );
+
+      const sessionRow = row(/Fix the login timeout/);
+      fireEvent.click(sessionRow);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const region = screen.getByRole("region", { name: card.waitingAnswer });
+      fireEvent.click(within(region).getByRole("button", { name: "By status" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const stalePill = within(region).getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(within(region).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(region.querySelector("[data-interaction-failure]")).toBeNull();
+      const optionButton = within(region).getByRole("button", { name: "By status" });
+      expect(optionButton).toBeDisabled();
+      fireEvent.click(optionButton);
+      expect(fake.request).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(sessionRow).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps vanished request A locked for 5s on Web Home while request B stays clean and actionable", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint",
+      };
+      const bothWaiting: Live = { ...waiting, approvals: [approval, approvalB] };
+      const onlyBWaiting: Live = { ...waiting, revision: 6, approvals: [approvalB] };
+      const emptyLive: Live = { ...waiting, revision: 7, approvals: [] };
+      const { fake } = setup();
+      fake.live
+        .mockResolvedValueOnce(bothWaiting) // initial load
+        .mockResolvedValueOnce(bothWaiting) // pre-check for A
+        .mockResolvedValueOnce(onlyBWaiting) // refresh after A gone -> only B remains
+        .mockResolvedValueOnce(onlyBWaiting) // pre-check for B
+        .mockResolvedValue(emptyLive); // refresh after B accepted
+      fake.request
+        .mockRejectedValueOnce(
+          new ApiError(409, "interaction_expired", "not-dispatched", "interaction-state-changed"),
+        )
+        .mockResolvedValueOnce({ accepted: true });
+
+      fireEvent.click(row(/Fix the login timeout/));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const regionA = screen.getByRole("region", { name: card.waitingApproval });
+      expect(regionA).toHaveTextContent("pnpm test");
+      fireEvent.click(within(regionA).getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const lockedA = screen.getByRole("region", { name: card.waitingApproval });
+      expect(lockedA).toHaveTextContent("pnpm test");
+      const stalePill = within(lockedA).getByText("Expired");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(within(lockedA).getByRole("button", { name: /Allow once/ })).toBeDisabled();
+      expect(within(lockedA).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(lockedA.querySelector("[data-interaction-failure]")).toBeNull();
+
+      fireEvent.click(within(lockedA).getByRole("button", { name: card.next }));
+      const regionB = screen.getByRole("region", { name: card.waitingApproval });
+      expect(regionB).toHaveTextContent("pnpm lint");
+      expect(within(regionB).queryByText("Expired")).not.toBeInTheDocument();
+      expect(within(regionB).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(within(regionB).getByRole("button", { name: /Allow once/ })).toBeEnabled();
+
+      fireEvent.click(within(regionB).getByRole("button", { name: card.previous }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Expired")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+      const remainingB = screen.getByRole("region", { name: card.waitingApproval });
+      expect(remainingB).toHaveTextContent("pnpm lint");
+      fireEvent.click(within(remainingB).getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fake.request).toHaveBeenCalledTimes(2);
+      expect(fake.request).toHaveBeenLastCalledWith(
+        "approve",
+        expect.objectContaining({ approvalId: 43, decision: "accept" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

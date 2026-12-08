@@ -5,6 +5,7 @@ import {
   answerRequestBody,
   approvalCardModel,
   classifyInteractionRefusal,
+  CompactApprovalCard,
   displayCommand,
   interactionCardCopy,
   InteractionDock,
@@ -1610,5 +1611,47 @@ describe("approval card model", () => {
     const allow = screen.getByRole("button", { name: "允许一次" });
     expect(allow).toBeDisabled();
     expect(allow).toHaveClass("disabled:opacity-50");
+  });
+
+  it("renders stale pill, suppresses failure alert, and disables decisions on CompactApprovalCard", () => {
+    const approvalModel = model({
+      requestId: "compact-stale",
+      turnId: "t",
+      method: "item/commandExecution/requestApproval",
+      command: "pnpm test",
+      availableDecisions: ["accept", "decline"],
+      supported: true,
+    });
+    const onChoose = vi.fn();
+    const onMore = vi.fn();
+    render(
+      <CompactApprovalCard
+        locale="zh-CN"
+        item={{
+          kind: "approval",
+          key: "a-compact-stale",
+          model: approvalModel,
+          enabled: false,
+          stale: "handled-elsewhere",
+        }}
+        busy={false}
+        failure="未送达"
+        onChoose={onChoose}
+        onMore={onMore}
+      />,
+    );
+    const pill = screen.getByText("已在别处处理");
+    expect(pill).toHaveAttribute("data-interaction-stale");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+    const allow = screen.getByRole("button", { name: "允许一次" });
+    const deny = screen.getByRole("button", { name: "拒绝" });
+    expect(allow).toBeDisabled();
+    expect(deny).toBeDisabled();
+    fireEvent.click(allow);
+    fireEvent.click(deny);
+    expect(onChoose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "更多选项" }));
+    expect(onMore).toHaveBeenCalledOnce();
   });
 });

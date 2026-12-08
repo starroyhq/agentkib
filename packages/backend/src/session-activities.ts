@@ -45,23 +45,30 @@ function claudeTasks({
         ? task.toolUseId
         : undefined;
     const title = isAgent ? activityTitle(description) : activityTitle(command);
-    const childId =
-      isAgent && toolId && taskIdsByTool.get(toolId) === task.id
+    const observedTask = toolId ? taskIdsByTool.get(toolId) : undefined;
+    // A conflicting task ID cannot share the observed child's call identity.
+    const callActivityId =
+      isAgent && toolId && (observedTask === undefined || observedTask === task.id)
         ? subagentObservationId(parent, salt, toolId)
         : undefined;
+    const commandToolId = isAgent ? undefined : toolId;
     return [
       {
         activity: {
           id:
-            isAgent && toolId
-              ? subagentObservationId(parent, salt, toolId)
-              : backgroundActivityId(parent, salt, toolId ?? task.id, toolId === undefined),
+            callActivityId ??
+            backgroundActivityId(
+              parent,
+              salt,
+              commandToolId ?? task.id,
+              commandToolId === undefined,
+            ),
           kind: isAgent ? "subagent" : "background-task",
           title,
           status: "running",
         },
-        childId,
-        toolId: isAgent ? undefined : toolId,
+        childId: observedTask === task.id ? callActivityId : undefined,
+        toolId: commandToolId,
       },
     ];
   });

@@ -52,8 +52,9 @@ input.on("line", (line) => {
         ] },
       }),
     } });
-    if (value.request.subtype === "initialize" && fs.existsSync(path.join(process.env.CLAUDE_CONFIG_DIR, "native-init"))) {
-      send({ type: "system", subtype: "init", model: "synthetic-model" });
+    const initModel = path.join(process.env.CLAUDE_CONFIG_DIR, "native-init");
+    if (value.request.subtype === "initialize" && fs.existsSync(initModel)) {
+      send({ type: "system", subtype: "init", model: fs.readFileSync(initModel, "utf8") });
     }
   } else if (value.type === "user") {
     const append = row => require('node:fs').appendFileSync(process.env.CLAUDE_CONFIG_DIR+'/'+value.session_id+'.jsonl', JSON.stringify({sessionId:value.session_id,cwd:process.cwd(),...row})+'\n');
@@ -61,6 +62,12 @@ input.on("line", (line) => {
     append({type:'assistant',uuid:require('node:crypto').randomUUID(),parentUuid:value.uuid,message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}});
     const control = path.join(process.env.CLAUDE_CONFIG_DIR, 'usage-mode');
     const mode = fs.existsSync(control) ? fs.readFileSync(control, 'utf8') : 'full';
+    if (mode === 'post-compaction') {
+      send({ type: "system", subtype: "status", status: "compacting" });
+      send({ type: "system", subtype: "compact_boundary", compact_metadata: { post_tokens: 2 } });
+      send({ type: "result", subtype: "success", modelUsage: {} });
+      return;
+    }
     const model = mode === 'new-model' ? 'new-model' : 'synthetic-model';
     const count = mode === 'full' ? 10 : 25;
     if (mode === 'compacting') send({ type: "system", subtype: "status", status: "compacting" });
@@ -226,7 +233,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         usedTokens: 10,
       });
       writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "usage-mode"), "missing");
-      writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "native-init"), "1");
+      writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "native-init"), "synthetic-model");
       await runner.send(
         f.executable,
         "synthetic request",
@@ -240,6 +247,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         state: "stale",
         usedTokens: 10,
         contextWindow: 100,
+      });
+    });
+
+    it("persists a confirmed settings model with its post-compaction count across restart", async () => {
+      const f = fixture();
+      const { open, create, dispatch } = managedFixture(f);
+      const { sessionId } = create();
+      const record = path.join(f.directory, "claude-managed", `${sessionId}.json`);
+      const mode = path.join(f.environment.CLAUDE_CONFIG_DIR, "usage-mode");
+      const owner = open();
+      await dispatch(owner, sessionId);
+      const original = await owner.live(sessionId, true);
+      expect(original.usage).toMatchObject({ state: "ready", usedTokens: 10, contextWindow: 100 });
+
+      await expect(
+        owner.request({
+          operation: "settings",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: owner.bootId,
+          expectedRevision: original.revision,
+          experimentalEnabled: true,
+          model: "selected-b",
+        }),
+      ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      writeFileSync(mode, "post-compaction");
+      await dispatch(owner, sessionId);
+      const compacted = (await owner.live(sessionId, true)).usage;
+      const reading = {
+        available: true,
+        state: "stale",
+        reason: "claude-post-compaction-usage",
+        usedTokens: 2,
+        updatedAt: (compacted as { updatedAt: string }).updatedAt,
+      };
+      expect(compacted).toMatchObject(reading);
+      expect(compacted).not.toHaveProperty("contextWindow");
+      await owner.shutdown();
+
+      const saved = JSON.parse(readFileSync(record, "utf8")).snapshot;
+      const restarted = open();
+      writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "native-init"), "new-model");
+      writeFileSync(mode, "new-model");
+      await dispatch(restarted, sessionId);
+      expect({ saved, restarted: await restarted.live(sessionId, true) }).toMatchObject({
+        saved: { model: "new-model", usage: reading },
+        restarted: { usage: reading },
       });
     });
 

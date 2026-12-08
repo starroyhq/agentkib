@@ -144,10 +144,15 @@ export class ClaudeManagedContextUsage {
       !last ||
       record.released ||
       record.nativeId !== owner.sessionId ||
-      record.workspace !== owner.workspace ||
-      (snapshot.model && snapshot.model !== last.model)
+      record.workspace !== owner.workspace
     )
       return record;
+    // Settings can confirm a new model before the next ordinary frame updates snapshot.model.
+    const confirmedCompaction =
+      last.usage.reason === postCompactionReport &&
+      last.model === this.#model &&
+      !this.#awaitingModel;
+    if (snapshot.model && snapshot.model !== last.model && !confirmedCompaction) return record;
     const usage = projectContextUsage(snapshot.usage);
     if (
       usage?.state !== "stale" ||

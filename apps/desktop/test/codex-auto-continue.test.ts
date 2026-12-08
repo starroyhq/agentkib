@@ -8927,13 +8927,13 @@ describe("a managed Codex turn that meets the usage limit", () => {
   const message =
     "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again at 3:05 PM.";
   const limitError = { message, codexErrorInfo: "usageLimitExceeded" };
-  function meetLimit(f: ReturnType<typeof fixture>) {
+  function meetLimit(f: ReturnType<typeof fixture>, turnId = "new-turn") {
     const server = f.servers.at(-1)!;
     server.emit("notification", {
       method: "error",
-      params: { threadId: nativeId, turnId: "new-turn", willRetry: false, error: limitError },
+      params: { threadId: nativeId, turnId, willRetry: false, error: limitError },
     });
-    server.complete({ status: "failed", error: limitError });
+    server.complete({ id: turnId, status: "failed", error: limitError });
   }
   const windows = (resetsAt: number) => ({
     rateLimits: {
@@ -9013,6 +9013,116 @@ describe("a managed Codex turn that meets the usage limit", () => {
       owner === "host" ? 0 : 1,
     );
   });
+
+  it.each(["native queue", "legacy start"] as const)(
+    "charges a hosted Codex turn to the actual permit device via %s",
+    async (mode) => {
+      const quotaPublished = Promise.withResolvers<void>();
+      const f = fixture(false, undefined, {}, (_id, type, live) => {
+        if (type === "state" && live.usageLimit) quotaPublished.resolve();
+      });
+      f.setServerUserAgent(`agentkib/${mode === "native queue" ? "0.167.0" : "0.147.0"}`);
+      if (mode === "legacy start") f.withoutQueue();
+      f.setRateLimits(windows(Math.floor(Date.now() / 1000) + 3600));
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send({ deviceId: "device-a", text: "First" })).toMatchObject({
+        accepted: true,
+      });
+      expect(
+        await f.send({ operation: "queue-add", deviceId: "device-b", text: "Hosted input" }),
+      ).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { deviceId: "device-b" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      const turn = { id: "hosted-turn", status: "inProgress" };
+      const reply = Promise.withResolvers<{ turn: typeof turn }>();
+      f.intercept((method, _params, server) => {
+        if (mode === "legacy start" && method === "turn/start") return { turn };
+        if (mode === "native queue" && method === "thread/queue/start") {
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn },
+          });
+          server.emit("notification", {
+            method: "item/started",
+            params: {
+              threadId: nativeId,
+              turnId: turn.id,
+              item: { id: requestId, type: "userMessage", clientId: requestId },
+            },
+          });
+          meetLimit(f, turn.id);
+          return reply.promise;
+        }
+      });
+
+      const dispatch = provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: true,
+      });
+      try {
+        if (mode === "native queue") {
+          // Native can send its terminal before it acknowledges the queue/start RPC.
+          await Promise.race([
+            quotaPublished.promise,
+            dispatch.then((result) => {
+              throw new Error(JSON.stringify(result));
+            }),
+          ]);
+        } else {
+          expect(await dispatch).toMatchObject({ accepted: true });
+          meetLimit(f, turn.id);
+          await quotaPublished.promise;
+        }
+        const held = () => readManagedUsageLimit(f.root, f.summary.id)?.limit;
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: null,
+          continueAt: expect.any(Number),
+        });
+        f.web.invalidateUsageLimitDevice("device-a");
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: null,
+          continueAt: expect.any(Number),
+        });
+        f.web.invalidateUsageLimitDevice("device-b");
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: "cancelled",
+          continueAt: null,
+        });
+      } finally {
+        reply.resolve({ turn });
+        await dispatch;
+      }
+      expect(f.methods.filter((method) => method === "thread/queue/start")).toHaveLength(
+        mode === "native queue" ? 1 : 0,
+      );
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
+        mode === "native queue" ? 1 : 2,
+      );
+    },
+  );
 
   it("keeps the Worker on quota hold while the native account limit is being read", async () => {
     const f = fixture();

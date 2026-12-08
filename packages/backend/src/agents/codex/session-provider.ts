@@ -737,7 +737,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     );
     await runner.bridge.flush();
     guard();
-    const result = await this.#hostQueue.dispatch({
+    return this.#hostQueue.dispatch({
       session,
       nativeId,
       id,
@@ -747,7 +747,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       input,
       hasNativeQueue: hostQueueMode(runner) === "native-atomic",
       guard,
-      beforeAdd,
+      attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
       flush: () => runner.bridge.flush(),
       currentRecord: () => runner.state.record as ManagedRecord,
       onTurn: (turn) => {
@@ -765,7 +765,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       idle: () => runner.state.status === "idle",
     });
-    return result;
   }
 
   async #recoverHostQueue(id: string, requestId: string) {

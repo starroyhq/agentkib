@@ -42,7 +42,7 @@ export function codexStartedTask(value: unknown, threadId: string | null) {
 
 export function observeCodexStart(
   host: { observeLane(notify: (observer: LaneObserver) => void): void },
-  limits: Pick<CodexUsageLimits, "isAutomaticContinue">,
+  limits: Pick<CodexUsageLimits, "isAutomaticContinue" | "observeHostQueueStart">,
   sessionId: string,
   threadId: string | null,
   value: unknown,
@@ -50,6 +50,7 @@ export function observeCodexStart(
 ) {
   const task = codexStartedTask(value, threadId);
   if (!task) return;
+  if (task.turnId) limits.observeHostQueueStart(sessionId, task.requestId, task.turnId);
   resolve(task.requestId, (origin) =>
     host.observeLane((observer) => {
       if (limits.isAutomaticContinue(sessionId, task.requestId))

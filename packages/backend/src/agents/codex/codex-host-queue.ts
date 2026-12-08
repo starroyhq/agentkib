@@ -13,6 +13,7 @@ import {
 } from "./codex-host-queue-settings";
 import { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
+import type { CodexUsageLimits } from "./usage-limits";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -234,7 +235,7 @@ export class CodexHostQueue {
     input,
     hasNativeQueue,
     guard,
-    beforeAdd,
+    attempt,
     flush,
     currentRecord,
     onTurn,
@@ -249,7 +250,7 @@ export class CodexHostQueue {
     input: unknown;
     hasNativeQueue: boolean;
     guard: () => void;
-    beforeAdd: () => void;
+    attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
     onTurn: (turn: { id: string; status: unknown }) => void;
@@ -267,11 +268,12 @@ export class CodexHostQueue {
         () => {
           guard();
           if (!idle()) throw new Error("session-busy");
-          beforeAdd();
+          attempt.beforeWrite();
         },
       );
       if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
         throw new Error("control-outcome-unconfirmed");
+      attempt.started(response.turn.id);
       onTurn({ id: response.turn.id, status: response.turn.status });
       return { accepted: true, controlOutcome: "accepted" };
     }
@@ -292,15 +294,19 @@ export class CodexHostQueue {
     const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
       beforeAdd: () => {
         checkSettings();
-        beforeAdd();
+        attempt.beforeWrite();
       },
       beforeStart: checkSettings,
     });
     if (result.outcome === "accepted") {
+      attempt.started(result.turnId);
       onTurn({ id: result.turnId, status: result.turn.status });
       return { accepted: true, controlOutcome: "accepted" };
     }
-    if (result.outcome === "not-dispatched" && !result.reason) this.waitForIdle(id, generation);
+    if (result.outcome === "not-dispatched") {
+      attempt.refused();
+      if (!result.reason) this.waitForIdle(id, generation);
+    }
     return {
       accepted: false,
       controlOutcome: result.outcome,

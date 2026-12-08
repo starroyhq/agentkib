@@ -9,6 +9,9 @@ import { truncateUtf8 } from "../../session-events";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
 import {
   ClaudeManagedContextUsage,
+  claudePostCompactionUsage,
+  countClaudeInputUsage,
+  ordinaryClaudeInputUsage,
   reportClaudeContextWindow,
 } from "./claude-managed-context-usage";
 import { TurnSummaryProjection } from "../../session-turn-summary";
@@ -324,7 +327,6 @@ export class ClaudeRunnerState {
   usageModel: string | null = null;
   usageReportId = 0;
   readonly #usageGeneration = createContextUsageGeneration();
-  modelWindows = new Map<string, number>();
   lastOutcome: string | null = null;
   exitedForegroundTurnId?: string;
   foregroundBashContract = false;
@@ -425,7 +427,6 @@ export class ClaudeRunnerState {
       activity: this.activity,
       usageModel: this.usageModel,
       usageReportId: this.usageReportId,
-      modelWindows: new Map(this.modelWindows),
       lastOutcome: this.lastOutcome,
       exitedForegroundTurnId: this.exitedForegroundTurnId,
       foregroundBashContract: this.foregroundBashContract,
@@ -466,7 +467,6 @@ export class ClaudeRunnerState {
       usageModel: this.usageModel,
       usageReportId: this.usageReportId,
       model: this.model,
-      modelWindows: this.modelWindows,
       initialized: this.initialized,
       initId: this.initId,
       rateLimitInfo: this.rateLimitInfo,
@@ -944,8 +944,7 @@ export class ClaudeRunnerState {
         const event = frame.event;
         if (event?.type === "message_start") {
           if (object(event.message)) this.workerProgress++;
-          if (this.activity !== "compacting") this.#pendingUsage();
-          this.#observeUsage(event.message);
+          this.#observeUsage(event.message, true);
           this.streamItemId = "";
           this.streamItemText = "";
           this.streamMessageId =
@@ -1064,7 +1063,6 @@ export class ClaudeRunnerState {
           this.contextUsage,
           this.usageModel,
           frame.modelUsage,
-          this.modelWindows,
         );
         if (!this.initialized) throw new Error("Claude resume failed before initialization");
         if (!this.turnId || this.status === "idle")
@@ -1174,9 +1172,14 @@ export class ClaudeRunnerState {
             this.activity = null;
           }
         }
-        if (frame.subtype === "compact_boundary") {
+        if (frame.subtype === "compact_boundary" && frameOrigin(frame).kind === "main") {
           this.activity = null;
-          this.#staleUsage();
+          const post = claudePostCompactionUsage(frame.compact_metadata, this.usageReportId + 1);
+          if (post) {
+            this.contextUsage = post;
+            this.usageReportId++;
+            this.contextReading?.observeCompaction(post);
+          } else this.#staleUsage();
         }
         if (
           [
@@ -1249,55 +1252,33 @@ export class ClaudeRunnerState {
     };
   }
 
-  #observeUsage(message: unknown): void {
-    if (!object(message) || message.model === "<synthetic>") return;
-    this.contextReading?.observeModel(message.model);
-    if (!object(message.usage)) return;
-    if (typeof message.model !== "string" || !message.model) {
+  #observeUsage(message: unknown, requestStarted = false): void {
+    if (this.activity === "compacting") return;
+    const model = object(message) ? message.model : undefined;
+    if (model === "<synthetic>") return;
+    const usage = ordinaryClaudeInputUsage(object(message) ? message.usage : undefined);
+    if (usage === null) return;
+    if (requestStarted || (typeof model === "string" && model && model !== this.usageModel))
+      this.#pendingUsage();
+    this.contextReading?.observeModel(model);
+    if (!usage) return;
+    if (typeof model !== "string" || !model) {
       this.#staleUsage("model-context-window-unavailable");
       return;
     }
-    let usage = message.usage;
-    if (Array.isArray(usage.iterations)) {
-      const iteration = [...usage.iterations]
-        .reverse()
-        .find((item) => object(item) && !["advisor_message", "compaction"].includes(item.type));
-      if (object(iteration) && ["message", "fallback_message"].includes(iteration.type))
-        usage = iteration;
-      else if (usage.iterations.length) return;
-    }
-    const input = usage.input_tokens;
-    const cacheRead = usage.cache_read_input_tokens ?? 0;
-    const cacheCreation = usage.cache_creation_input_tokens ?? 0;
-    if (
-      ![input, cacheRead, cacheCreation].every((value) => Number.isSafeInteger(value) && value >= 0)
-    ) {
-      this.#staleUsage("invalid-context-report");
-      return;
-    }
-    const usedTokens = input + cacheRead + cacheCreation;
-    if (!Number.isSafeInteger(usedTokens)) {
+    const usedTokens = countClaudeInputUsage(usage);
+    if (usedTokens === undefined) {
       this.#staleUsage("invalid-context-report");
       return;
     }
     this.usage = structuredClone(usage);
-    this.usageModel = message.model;
-    this.model = message.model;
-    const contextWindow = this.modelWindows.get(message.model);
-    // A report received during compaction is a candidate, not proof that the
-    // ordinary request now uses the compacted context. A later normal report
-    // must restore its current qualification, even if the native limit is known.
-    const compacting = this.activity === "compacting";
+    this.usageModel = model;
+    this.model = model;
     this.contextUsage = {
       available: true,
-      state: compacting || contextWindow === undefined ? "pending" : "ready",
-      ...(compacting
-        ? { reason: "context-report-pending" }
-        : contextWindow === undefined
-          ? { reason: "model-context-window-unavailable" }
-          : {}),
+      state: "pending",
+      reason: "model-context-window-unavailable",
       usedTokens,
-      ...(contextWindow !== undefined ? { contextWindow } : {}),
       reportId: ++this.usageReportId,
       updatedAt: new Date().toISOString(),
     };

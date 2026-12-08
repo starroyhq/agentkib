@@ -1,3 +1,4 @@
+import { ClaudeManagedContextUsage } from "../../../packages/backend/src/agents/claude/claude-managed-context-usage";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,6 +81,133 @@ const chunk = (id: string, text: string) => ({
 });
 
 describe("Claude native context and lifecycle", () => {
+  it("U307 keeps the whole last complete sample through an incomplete same-runner sample", () => {
+    const state = claude();
+    state.contextReading = new ClaudeManagedContextUsage();
+    assistant(state, { input_tokens: 400 });
+    result(state);
+    const last = state.snapshot().usage;
+    state.begin("next", randomUUID());
+    assistant(state, { input_tokens: 120 });
+    result(state, {});
+    expect(state.snapshot().usage).toMatchObject({
+      state: "stale",
+      usedTokens: 400,
+      contextWindow: 1000,
+      updatedAt: last.updatedAt,
+    });
+    expect(state.snapshot().usage).not.toHaveProperty("percent");
+  });
+
+  it("U307 does not borrow a window across a compaction boundary", () => {
+    const state = claude();
+    state.contextReading = new ClaudeManagedContextUsage();
+    assistant(state, { input_tokens: 400 });
+    result(state);
+    const last = state.snapshot().usage;
+    expect(last).toMatchObject({ state: "ready", usedTokens: 400, contextWindow: 1000 });
+    state.begin("next", randomUUID());
+    state.frame({ type: "system", subtype: "status", status: "compacting" });
+    state.frame({ type: "system", subtype: "compact_boundary" });
+    assistant(state, { input_tokens: 120 });
+    result(state, {});
+    expect(state.snapshot().usage).toMatchObject({
+      state: "stale",
+      usedTokens: 400,
+      contextWindow: 1000,
+      updatedAt: last.updatedAt,
+    });
+    expect(state.snapshot().usage).not.toHaveProperty("percent");
+  });
+
+  it("U307 retains the last ordinary report during an advisor-only report", () => {
+    const state = claude();
+    state.contextReading = new ClaudeManagedContextUsage();
+    assistant(state, { input_tokens: 400 });
+    result(state);
+    const last = state.snapshot().usage;
+    state.begin("next", randomUUID());
+    assistant(
+      state,
+      { iterations: [{ type: "advisor_message", input_tokens: 5 }] },
+      "advisor-model",
+    );
+    result(state, {});
+    expect(state.snapshot().usage).toMatchObject({
+      state: "stale",
+      usedTokens: 400,
+      contextWindow: 1000,
+      updatedAt: last.updatedAt,
+    });
+  });
+
+  it("U307 retains the last ordinary report during a different compaction model", () => {
+    const state = claude();
+    state.contextReading = new ClaudeManagedContextUsage();
+    assistant(state, { input_tokens: 400 });
+    result(state);
+    const last = state.snapshot().usage;
+    state.begin("next", randomUUID());
+    state.frame({ type: "system", subtype: "status", status: "compacting" });
+    assistant(state, { input_tokens: 17 }, "compactor-model");
+    result(state, { "compactor-model": { contextWindow: 500 } });
+    expect(state.snapshot().usage).toMatchObject({
+      state: "stale",
+      usedTokens: 400,
+      contextWindow: 1000,
+      updatedAt: last.updatedAt,
+    });
+  });
+
+  it.each([0, 2])(
+    "U307 presents explicit post-compaction used tokens %i before the next complete report",
+    (postTokens) => {
+      const state = claude();
+      state.contextReading = new ClaudeManagedContextUsage();
+      assistant(state, { input_tokens: 400 });
+      result(state);
+      state.snapshot();
+      state.begin("next", randomUUID());
+      state.frame({ type: "system", subtype: "status", status: "compacting" });
+      state.frame({
+        type: "system",
+        subtype: "compact_boundary",
+        parent_tool_use_id: "child",
+        compact_metadata: { post_tokens: 17 },
+      });
+      expect(state.snapshot()).toMatchObject({
+        activity: "compacting",
+        usage: { usedTokens: 400 },
+      });
+      state.frame({
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: { pre_tokens: 400, post_tokens: postTokens },
+      });
+      const expectCompactedUsage = () => {
+        const { usage } = state.snapshot();
+        expect(usage).toMatchObject({
+          state: "stale",
+          reason: "claude-post-compaction-usage",
+          usedTokens: postTokens,
+        });
+        expect(usage).not.toHaveProperty("contextWindow");
+        expect(usage).not.toHaveProperty("percent");
+      };
+      expectCompactedUsage();
+      assistant(state, { input_tokens: 120 });
+      result(state, {});
+      expectCompactedUsage();
+      state.begin("another ordinary request", randomUUID());
+      assistant(state, { input_tokens: 200 });
+      result(state, { "native-model": { contextWindow: 500 } });
+      expect(state.snapshot().usage).toMatchObject({
+        state: "ready",
+        usedTokens: 200,
+        contextWindow: 500,
+      });
+    },
+  );
   it("tracks real Worker activity separately from heartbeats and tool wait updates", () => {
     const state = claude();
     const initial = state.workerObservation();
@@ -264,8 +392,8 @@ describe("Claude native context and lifecycle", () => {
     expect(state.snapshot().usage).toMatchObject({
       state: "pending",
       reason: "context-report-pending",
-      usedTokens: 1,
-      reportId: 2,
+      usedTokens: 400,
+      reportId: 1,
     });
     expect(state.snapshot().usage.percent).toBeUndefined();
     state.frame({ type: "system", subtype: "status", status: null, compact_result: "success" });
@@ -277,17 +405,20 @@ describe("Claude native context and lifecycle", () => {
     expect(state.snapshot()).toMatchObject({
       activity: null,
       status: "running",
-      usage: { state: "stale", usedTokens: 1, reportId: 2 },
+      usage: { state: "stale", usedTokens: 2, reportId: 2 },
     });
     expect(state.snapshot().usage.percent).toBeUndefined();
     assistant(state, { input_tokens: 120 });
+    expect(state.snapshot().usage).toMatchObject({ state: "pending", usedTokens: 120 });
+    expect(state.snapshot().usage).not.toHaveProperty("contextWindow");
+    result(state);
     expect(state.snapshot().usage).toMatchObject({ state: "ready", usedTokens: 120, percent: 12 });
     state.fail("offline");
     expect(state.snapshot().usage).toMatchObject({ state: "stale", usedTokens: 120 });
     expect(state.snapshot().usage.percent).toBeUndefined();
   });
   it.each(["status", "boundary", "result"])(
-    "retains a candidate without promoting it when compaction ends through %s",
+    "retains the ordinary reading without accepting compaction usage when it ends through %s",
     (terminal) => {
       const state = claude();
       assistant(state, { input_tokens: 400 });
@@ -301,9 +432,9 @@ describe("Claude native context and lifecycle", () => {
       });
       expect(state.snapshot().usage).toMatchObject({
         state: "pending",
-        usedTokens: 31,
+        usedTokens: 400,
         contextWindow: 1000,
-        reportId: 2,
+        reportId: 1,
       });
       expect(state.snapshot().usage.percent).toBeUndefined();
       if (terminal === "result") result(state);
@@ -316,52 +447,50 @@ describe("Claude native context and lifecycle", () => {
       expect(state.snapshot().usage).toMatchObject({
         state: "stale",
         reason: "compaction-completed",
-        usedTokens: 31,
-        reportId: 2,
+        usedTokens: 400,
+        reportId: 1,
       });
       expect(state.snapshot().usage.percent).toBeUndefined();
     },
   );
-  it("does not promote a candidate from a newly supplied window or a turn without a report", () => {
+  it("does not use a window without an ordinary report and accepts a confirmed zero", () => {
     const state = claude();
     state.frame({ type: "system", subtype: "status", status: "compacting" });
     assistant(state, { input_tokens: 30 });
     expect(state.snapshot().usage).toMatchObject({
-      state: "pending",
+      state: "unavailable",
       reason: "context-report-pending",
-      usedTokens: 30,
-      reportId: 1,
     });
+    expect(state.snapshot().usage).not.toHaveProperty("usedTokens");
     expect(state.snapshot().usage.contextWindow).toBeUndefined();
     result(state);
-    expect(state.snapshot().usage).toMatchObject({
-      state: "stale",
-      usedTokens: 30,
-      contextWindow: 1000,
-      reportId: 1,
-    });
+    expect(state.snapshot().usage).toMatchObject({ state: "unavailable" });
+    expect(state.snapshot().usage).not.toHaveProperty("contextWindow");
     expect(state.snapshot().usage.percent).toBeUndefined();
     state.begin("without a report", randomUUID());
     result(state);
-    expect(state.snapshot().usage.state).toBe("pending");
-    expect(state.snapshot().usage.reportId).toBe(1);
+    expect(state.snapshot().usage.state).toBe("unavailable");
     expect(state.snapshot().usage.percent).toBeUndefined();
     state.begin("ordinary request", randomUUID());
     assistant(state, { input_tokens: 0 });
+    expect(state.snapshot().usage).toMatchObject({ state: "pending", usedTokens: 0 });
+    expect(state.snapshot().usage).not.toHaveProperty("contextWindow");
+    result(state);
     expect(state.snapshot().usage).toMatchObject({
       state: "ready",
       usedTokens: 0,
       percent: 0,
-      reportId: 2,
+      reportId: 1,
     });
   });
-  it("excludes auxiliary reports while preserving the latest main compaction candidate", () => {
+  it("excludes auxiliary reports and uses the last ordinary iteration after compaction", () => {
     const state = claude();
     assistant(state, { input_tokens: 100 });
     result(state);
     state.begin("next", randomUUID());
     state.frame({ type: "system", subtype: "status", status: "compacting" });
     assistant(state, { input_tokens: 25 });
+    state.frame({ type: "system", subtype: "compact_boundary" });
     assistant(state, { input_tokens: 999 }, "native-model", "subagent");
     assistant(state, { input_tokens: 999 }, "<synthetic>");
     state.frame({
@@ -376,7 +505,7 @@ describe("Claude native context and lifecycle", () => {
         { type: "compaction", input_tokens: 99 },
       ],
     });
-    expect(state.snapshot().usage).toMatchObject({ state: "pending", usedTokens: 25, reportId: 2 });
+    expect(state.snapshot().usage).toMatchObject({ state: "stale", usedTokens: 100, reportId: 1 });
     assistant(state, {
       input_tokens: 999,
       iterations: [
@@ -386,9 +515,10 @@ describe("Claude native context and lifecycle", () => {
         { type: "advisor_message", input_tokens: 99 },
       ],
     });
+    expect(state.snapshot().usage).toMatchObject({ state: "pending", usedTokens: 30, reportId: 2 });
+    expect(state.snapshot().usage).not.toHaveProperty("contextWindow");
     result(state);
-    expect(state.snapshot().usage).toMatchObject({ state: "stale", usedTokens: 30, reportId: 3 });
-    expect(state.snapshot().usage.percent).toBeUndefined();
+    expect(state.snapshot().usage).toMatchObject({ state: "ready", usedTokens: 30, reportId: 2 });
   });
   it("preserves valid approval and stop during compaction", () => {
     const state = claude();
@@ -424,7 +554,7 @@ describe("Claude native context and lifecycle", () => {
       turnId: checkpoint.turnId,
       activity: "compacting",
       sendEnabled: false,
-      usage: { state: "pending", usedTokens: 150, reportId: 2 },
+      usage: { state: "pending", usedTokens: 200, reportId: 1 },
     });
     expect(state.revision).toBeGreaterThan(revision);
   });

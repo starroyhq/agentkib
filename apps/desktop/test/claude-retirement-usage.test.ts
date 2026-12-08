@@ -47,11 +47,14 @@ input.on("line", (line) => {
       subtype: "success", request_id: value.request_id,
       ...(value.request.subtype === "initialize" && {
         response: { models: [
-          { value: "selected-a", resolvedModel: "synthetic-model", displayName: "A" },
+          { value: "selected-a", displayName: "A" },
           { value: "selected-b", resolvedModel: "new-model", displayName: "B" },
         ] },
       }),
     } });
+    if (value.request.subtype === "initialize" && fs.existsSync(path.join(process.env.CLAUDE_CONFIG_DIR, "native-init"))) {
+      send({ type: "system", subtype: "init", model: "synthetic-model" });
+    }
   } else if (value.type === "user") {
     const append = row => require('node:fs').appendFileSync(process.env.CLAUDE_CONFIG_DIR+'/'+value.session_id+'.jsonl', JSON.stringify({sessionId:value.session_id,cwd:process.cwd(),...row})+'\n');
     append({type:'user',uuid:value.uuid,message:value.message});
@@ -194,6 +197,52 @@ function expectStaleUsage(value: unknown, reportId: number | undefined) {
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "Claude worker retirement context usage",
   () => {
+    it("retains the persisted reading after a cold startup with an unresolved alias and the same native init model", async () => {
+      const f = fixture();
+      const ended = Promise.withResolvers<void>();
+      const runner = new ClaudeManagedRunnerProcess(
+        f.workspace,
+        randomUUID(),
+        false,
+        20,
+        f.environment,
+        (live) => {
+          if (live.status === "idle" && live.lastOutcome === "succeeded") ended.resolve();
+        },
+        false,
+        undefined,
+        {
+          model: "selected-a",
+          usageSnapshot: {
+            model: "synthetic-model",
+            usage: { available: true, state: "ready", usedTokens: 10, contextWindow: 100 },
+          },
+        },
+      );
+      cleanups.push(() => runner.shutdown());
+      expect(runner.snapshot().usage).toMatchObject({
+        available: true,
+        state: "stale",
+        usedTokens: 10,
+      });
+      writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "usage-mode"), "missing");
+      writeFileSync(path.join(f.environment.CLAUDE_CONFIG_DIR, "native-init"), "1");
+      await runner.send(
+        f.executable,
+        "synthetic request",
+        randomUUID(),
+        runner.snapshot().revision,
+      );
+      await ended.promise;
+      expect(runner.snapshot().model).toBe("synthetic-model");
+      expect(runner.snapshot().usage).toMatchObject({
+        available: true,
+        state: "stale",
+        usedTokens: 10,
+        contextWindow: 100,
+      });
+    });
+
     it.each(["send", "prepare"] as const)(
       "checks ownership before every %s restart of the same retired runner",
       async (operation) => {

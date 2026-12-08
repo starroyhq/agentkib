@@ -1,4 +1,5 @@
-import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
+import { SessionHeaderStatus, SessionPanelsContext, SessionSendQueue } from "@agentkib/session-ui";
+import { useState } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,6 +42,92 @@ beforeEach(() => {
   vi.mocked(useSession).mockImplementation(() => state);
 });
 afterEach(cleanup);
+
+it("clears a transcript line range when the file panel closes or changes scope", async () => {
+  const artifact = {
+    id: "report",
+    name: "report.txt",
+    kind: "file",
+    mime: "text/plain",
+    previewKind: "text",
+    revision: "revision",
+    size: 13,
+  };
+  const request = vi.fn(async (path: string) => {
+    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
+    if (path.startsWith("artifacts/resolve?")) return { artifact };
+    if (path.startsWith("artifacts?")) return { artifacts: [artifact] };
+    if (path.startsWith("files/text?")) return { text: "first\nsecond\n" };
+    throw new Error(`unexpected path ${path}`);
+  });
+  state = {
+    ...state,
+    online: true,
+    access: {
+      ...state.access!,
+      status: "approved",
+      bootId: "boot-1",
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        files: true,
+        send: false,
+        approve: false,
+        attachments: false,
+      },
+    },
+    current: { ...state.current!, workspace_id: "workspace" },
+    client: { request } as never,
+    page: {
+      ...state.page!,
+      events: [message("tail", "[Referenced line](file:///project/report.txt#L2)")],
+    },
+  };
+  function Conversation() {
+    const [filesOpen, setFilesOpen] = useState(false);
+    return (
+      <SessionPanelsContext
+        value={{ filesOpen, setFilesOpen, actionsOpen: false, setActionsOpen: () => {} }}
+      >
+        <button onClick={() => setFilesOpen(true)}>Open file list</button>
+        <SessionReader />
+      </SessionPanelsContext>
+    );
+  }
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
+  try {
+    const view = render(<Conversation />);
+    const link = () => screen.getByRole("button", { name: "Referenced line" });
+    fireEvent.click(link());
+    expect(await screen.findByText("second", { selector: "mark" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件面板" }));
+    expect(await screen.findByRole("button", { name: "Referenced line" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open file list" }));
+    expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
+    expect(screen.queryByText("second", { selector: "mark" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件面板" }));
+
+    fireEvent.click(link());
+    expect(await screen.findByText("second", { selector: "mark" })).toBeVisible();
+    state.access = { ...state.access!, bootId: "boot-2" };
+    view.rerender(<Conversation />);
+    fireEvent.click(await screen.findByRole("button", { name: "report.txt" }));
+    expect(await screen.findByText("first second", { selector: "pre" })).toBeVisible();
+    expect(screen.queryByText("second", { selector: "mark" })).toBeNull();
+    expect(
+      request.mock.calls.filter(([path]) => path.startsWith("artifacts/resolve?")),
+    ).toHaveLength(2);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("replaces the Web composer during a verified restart and restores text and attachments", async () => {
   state = {

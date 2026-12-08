@@ -1074,6 +1074,45 @@ export class ClaudeHostStateStore {
     });
   }
 
+  pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
+    const { itemId, requestId, deviceId, reason } = value;
+    return (
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
+      typeof itemId === "string" &&
+      typeof requestId === "string" &&
+      typeof deviceId === "string" &&
+      this.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason)
+    );
+  }
+
+  pauseAfterScheduleRefusal(
+    sessionId: string,
+    identity: ScheduleIdentity,
+    reason: string,
+  ): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
+        if (state.paused && state.reason !== "cancelled") return false;
+        if (
+          !state.work.some(
+            (item) =>
+              item.status === "pending" &&
+              item.id === identity.itemId &&
+              item.requestId === identity.requestId &&
+              item.deviceId === identity.deviceId,
+          )
+        )
+          return false;
+        setClaudeSchedulePause(state, reason);
+        state.revision++;
+        return true;
+      },
+      (changed) => changed,
+    );
+  }
+
   pause(sessionId: string, reason: string): void {
     this.update(sessionId, (state) => {
       const pauseReason =

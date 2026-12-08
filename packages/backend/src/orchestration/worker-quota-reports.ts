@@ -89,13 +89,17 @@ export class WorkerQuotaReports {
         candidates.set(id, { ...history, reply: report.reply, meta: report.meta });
     }
     const knownTurns = new Set([...candidates.values()].flatMap(({ turnKeys }) => turnKeys ?? []));
+    const unverifiedTimes = new Set<string>();
     for (const id of unsettled()) {
       if (knownTurns.has(id)) continue;
       const completion = this.#live.get(lane.id)?.get(id);
       const report = await (completion
         ? completion(read)
         : turnReport(read, lane, id, "failed", null, undefined, undefined, observedAt));
-      if (report) candidates.set(id, report);
+      if (report) {
+        candidates.set(id, report);
+        if (!completion) unverifiedTimes.add(id);
+      }
     }
     if (!candidates.size) return supervise(live);
     // The terminal observer may have recorded a quota while the scan was reading history.
@@ -103,22 +107,36 @@ export class WorkerQuotaReports {
     if (!latest || latest.usageLimitPending === true) return supervise(latest);
     const liveLimit = workerLimit(latest);
     if (!liveLimit && latest.status !== "idle") return supervise(latest);
-    const limit = liveLimit ?? unknownLimit;
-    const result = supervise({ ...latest, usageLimit: limit });
-    const notice = result.reports.find((part) => part.meta?.kind === "usage-limit");
-    const reports = result.reports.filter((part) => part !== notice);
+    const recovery = lane.reportedTurns.findLast((id) => /^limit:unknown:\d+:cleared$/.test(id));
+    const recoveredAt = recovery === undefined ? undefined : Number(recovery.split(":")[2]);
     const ordered = [...candidates.values()].sort((a, b) => a.occurredAt - b.occurredAt);
-    for (const [index, report] of ordered.entries()) {
-      const summary = index === 0 ? notice : undefined;
+    // After a confirmed recovery, only a native terminal after the boundary can stand
+    // in for a live quota sample. A recovered turn key alone proves no terminal time.
+    const verified = (report: LaneReport) =>
+      report.key !== null && !unverifiedTimes.has(report.key);
+    const primary =
+      recoveredAt === undefined
+        ? ordered[0]
+        : ordered.find((report) => verified(report) && report.occurredAt > recoveredAt);
+    const limit = liveLimit ?? (primary ? unknownLimit : undefined);
+    const result = supervise(limit ? { ...latest, usageLimit: limit } : latest);
+    const notice = primary
+      ? result.reports.find((part) => part.meta?.kind === "usage-limit")
+      : undefined;
+    const reports = result.reports.filter((part) => part !== notice);
+    for (const report of ordered) {
+      if (recoveredAt !== undefined && !liveLimit && !verified(report)) continue;
+      const summary = report === primary ? notice : undefined;
       const meta = summary?.meta;
       reports.push({
         ...report,
         quotaEnd: true,
         reviewLimit: true,
         quotaKey: summary?.key ?? undefined,
-        text: summary
-          ? workerReport(lane, limitReport(limit), report.reply ?? undefined, false)
-          : null,
+        text:
+          summary && limit
+            ? workerReport(lane, limitReport(limit), report.reply ?? undefined, false)
+            : null,
         meta: meta && {
           ...meta,
           ...(report.meta?.reply !== undefined && { reply: report.meta.reply }),
@@ -148,7 +166,7 @@ function quotaHoldKey(now: number, previous?: string): string {
 
 function clearedQuotaHoldKey(lane: Lane, now: number): string | undefined {
   const key = latestWorkerQuotaHoldKey(lane.reportedTurns);
-  if (key) return key.endsWith(":cleared") ? undefined : `${key}:cleared`;
+  if (key) return key.endsWith(":cleared") ? undefined : `${quotaHoldKey(now, key)}:cleared`;
   if (lane.reportedTurns.some((id) => /^limit:\d+$/.test(id)))
     return `${quotaHoldKey(now)}:cleared`;
 }

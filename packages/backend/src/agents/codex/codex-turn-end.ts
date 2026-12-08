@@ -22,6 +22,11 @@ export function codexTurnMeta(turn: Record<string, unknown>): ConversationTurnMe
   };
 }
 
+/** A matched quota result is stronger evidence than the generic failed turn status. */
+export function codexObservedTurnOutcome(turn: Record<string, unknown>, limitedTurnId?: string) {
+  return limitedTurnId && limitedTurnId === turn.id ? "usage-limit" : codexTurnMeta(turn)?.outcome;
+}
+
 /** An explicit end whose producer has no suitable conversation item to carry the status. */
 export function codexTurnEndEvent(
   turnId: string,

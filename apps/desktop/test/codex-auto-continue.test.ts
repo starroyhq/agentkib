@@ -8670,7 +8670,12 @@ describe("a managed Codex turn that meets the usage limit", () => {
     );
     await lead.catchUp();
     expect(reports).toHaveLength(1);
-    expect(reports[0]).toContain("AgentKib will continue at");
+    expect(reports[0]).toContain(
+      `AgentKib will continue at ${new Date(usageLimit.continueAt).toISOString()}`,
+    );
+    const quotaKeys = () => lead.status(leadId)?.lanes[0]?.reportedTurns;
+    const initialKeys = quotaKeys();
+    expect(initialKeys).toEqual(["new-turn", expect.stringMatching(/^limit:unknown:\d+$/)]);
     expect(reports[0]).toContain("Partial reply before quota.");
     expect(reports[0]).not.toContain("turn ended: failed");
 
@@ -8694,7 +8699,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       await lead.catchUp();
     }
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
-    expect(lead.status(leadId)?.lanes[0]?.reportedTurns).toEqual(["new-turn", `limit:${resetsAt}`]);
+    expect(quotaKeys()).toEqual(initialKeys);
     expect(reports).toHaveLength(1);
   });
 

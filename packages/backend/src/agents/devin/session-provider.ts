@@ -292,7 +292,9 @@ type DevinSessionHost = {
     durationMs: number,
     historyTurnId: string | undefined,
     replyText: string | null,
+    occurredAt: number,
   ): void;
+  limitEnded?(sessionId: string): void;
   taskStarted?(sessionId: string, requestId: string, turnId?: string, continuation?: boolean): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
@@ -646,8 +648,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       Math.max(0, Date.parse(end.endedAt) - Date.parse(end.startedAt)),
       end.observedHistoryTurnId,
       end.observedReplyText ?? null,
+      Date.parse(end.endedAt),
     );
-    if (!end.usageLimit && this.#limits.has(sessionId)) this.#armUsageLimit(sessionId, null);
+    if (!end.usageLimit) {
+      if (this.#limits.has(sessionId)) this.#armUsageLimit(sessionId, null);
+      if (end.outcome !== "cancelled") this.host.limitEnded?.(sessionId);
+    }
   }
 
   /** Devin's native history has no terminal markers. Only AgentKib-observed results can catch up. */

@@ -94,6 +94,7 @@ import {
   mergeMcpConfigs,
   OrchestrationService,
   workerReport,
+  type LaneEndedTurn,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
@@ -5104,6 +5105,50 @@ describe("Project Agent supervision", () => {
     expect(delivered).toHaveLength(2);
     expect(delivered[1]).toContain("usage limit (quota)");
   });
+
+  it.each(["live terminal", "history"] as const)(
+    "settles a quota terminal from before confirmed recovery without reopening the hold (%s)",
+    async (source) => {
+      let ends: LaneEndedTurn[] = [];
+      const { orchestration, delivered, lives, tick } = await supervised({
+        agent: "devin",
+        endedTurns: async () => ends,
+      });
+      lives.set(WORKER, { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } });
+      await tick(1_000);
+      expect(delivered).toHaveLength(1);
+
+      lives.set(WORKER, { status: "idle" });
+      vi.setSystemTime(now + 10_000);
+      await orchestration.limitEnded(WORKER);
+      vi.setSystemTime(now + 12_000);
+      const endedAt = now + 5_000;
+      if (source === "live terminal") {
+        await orchestration.laneTurnEnded(
+          WORKER,
+          "late-quota",
+          "usage-limit",
+          100,
+          undefined,
+          null,
+          endedAt,
+        );
+      } else {
+        ends = [
+          {
+            turnId: "late-quota",
+            outcome: "usage-limit",
+            startedAt: new Date(endedAt - 100).toISOString(),
+            endedAt: new Date(endedAt).toISOString(),
+            replyText: null,
+          },
+        ];
+      }
+      await tick(20_000);
+      expect(delivered).toHaveLength(1);
+      expect(orchestration.status(LEAD)?.lanes[0]?.reportedTurns).toContain("late-quota");
+    },
+  );
 
   it("does not reopen a recovered quota hold from a sample taken before recovery", async () => {
     const scanning = Promise.withResolvers<void>();

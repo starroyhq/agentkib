@@ -1,0 +1,39 @@
+{
+  "description": "Sanitized native Codex rollout rows; first user message and completed or errored child turn are independent evidence.",
+  "success": [
+    {
+      "timestamp": "2026-01-01T12:00:03Z",
+      "type": "event_msg",
+      "payload": { "type": "task_started", "turn_id": "child-ok" }
+    },
+    {
+      "timestamp": "2026-01-01T12:00:04Z",
+      "type": "event_msg",
+      "payload": {
+        "type": "user_message",
+        "message": "Review the synthetic change. Another sentence is private to the child view."
+      }
+    },
+    {
+      "timestamp": "2026-01-01T12:01:00Z",
+      "type": "event_msg",
+      "payload": { "type": "task_complete", "turn_id": "child-ok" }
+    }
+  ],
+  "failure": [
+    {
+      "timestamp": "2026-01-01T12:00:40Z",
+      "type": "event_msg",
+      "payload": { "type": "task_started", "turn_id": "child-err" }
+    },
+    {
+      "timestamp": "2026-01-01T12:02:00Z",
+      "type": "event_msg",
+      "payload": {
+        "type": "task_complete",
+        "turn_id": "child-err",
+        "error": { "message": "Synthetic failure", "codexErrorInfo": "other" }
+      }
+    }
+  ]
+}

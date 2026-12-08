@@ -533,7 +533,8 @@ export {
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
 } from "./session-detail-composer";
-export { SessionActivities, SessionActivityButton } from "./session-activities";
+export { SessionActivitiesProvider, SessionActivityButton } from "./session-activities";
+export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
 export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";

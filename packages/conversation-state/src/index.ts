@@ -23,7 +23,12 @@ export { nativeIdOfClaudeFollowerTool };
 export { conversationBlockSourceScope };
 export { duplicateConversationBlocks } from "@agentkib/runtime-protocol";
 export { mergeConversationItems, rememberNativeBlockScopes } from "./block-overlays";
-export { fileReferencePath, looksLikeFilePath } from "./file-references";
+export {
+  fileReferenceLines,
+  fileReferencePath,
+  looksLikeFilePath,
+  type FileReferenceLines,
+} from "./file-references";
 
 /** Transport-independent conversation state shared by desktop and Remote. */
 export interface ConversationItem {

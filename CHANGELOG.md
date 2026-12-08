@@ -1,22 +1,58 @@
 # Changelog
 
-## Unreleased
+## 0.38.0
 
 ### English
 
 - You can assign up to 32 Workers to a Project Agent, up to 10 at a time.
+- On desktop and paired Web, links in a conversation open authorized files in the side panel. Line references open the source at the cited lines and highlight the range. Desktop opens web links in the side panel or your browser, depending on your preference. Paired Web previews services running on the host and opens public links in a new tab.
+- The **Session activity** panel groups subagents, background tasks, and outputs. Open a subagent’s record or an output from the panel. Subagent tool calls stay in the activity record so the parent conversation keeps its own steps.
+- Follow-up queues on desktop and paired Web keep dispatched Claude Code items out of the pending list. A running Claude Code Worker can accept a queued task even if its current turn ends while the same queue is moving forward. A scheduled item blocked by a permission change stays paused across restart until you resolve the issue and resume it.
+- You can hand a managed Codex Project Agent’s conversation back after its idle process has retired. Worker reports wait when the Project Agent’s conversation is open for writing elsewhere. Fixes conversation turns appearing out of order after a report or history refresh.
+- Managed Codex loads the new account’s models after a file-backed login change and lets work already accepted by the old process finish. Claude Code keeps an explicitly paused personal queue paused around a usage-limit continuation.
+- When an approval or answer is confirmed on another surface, the losing request can show **Handled elsewhere**. Compatible phones show more detail in Live Activities. Older devices continue to receive the activity details or counts they support.
+- The macOS menu bar popover uses native Liquid Glass on supported systems. Disabled and historical cards are easier to read, and usage readings indicate when their data are stale.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavior and known limits.
 
 ### 简体中文
 
 - 每个项目 Agent 最多可指派 32 个 Worker，每次最多指派 10 个。
+- 桌面和配对 Web 可以从会话打开有权查看的文件。链接带行号时，侧栏跳到文件源码并高亮引用范围。桌面可选择用侧栏或默认浏览器打开网页；配对 Web 可预览宿主机上的本地网页，公网链接在新标签页打开。
+- 「会话活动」面板归拢子代理、后台任务和输出内容，可直接打开子代理记录或产物。子代理的工具调用留在活动记录里，主会话保留自己的执行过程。
+- 桌面和配对 Web 的待发区会移除已派发的 Claude Code 条目。给运行中的 Claude Code Worker 排队派活时，只要还是同一个队列，当前轮次刚结束也可入队。排程遇到需要处理的权限变化会跨重启保持暂停，处理后可手动恢复。
+- 托管 Codex 项目 Agent 的空闲进程回收后仍可交还会话。主控会话在别处被打开写入时，Worker 汇报会等待。修复汇报到达或读取刷新后会话轮次错序的问题。
+- 托管 Codex 检测到文件登录状态变更后会加载新账号的模型，已由旧进程接受的任务仍交给它结清。Claude Code 的额度续跑会保留用户主动暂停的个人队列。
+- 审批或提问已在另一端确认时，后到的请求可显示「已在别处处理」。支持新版实时活动的手机可查看更多详情，旧设备继续收到它支持的详情或计数。
+- 支持的 macOS 上，菜单栏弹窗使用系统原生液态玻璃。禁用和历史卡片的文字更易读，过期的额度读数会标明状态。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-0380)。
 
 ### 繁體中文
 
 - 每個專案 Agent 最多可指派 32 個 Worker，每次最多指派 10 個。
+- 桌面和配對 Web 可以從對話開啟有權查看的檔案。連結帶行號時，側欄會跳到檔案原始碼並標示引用範圍。桌面可選擇在側欄或預設瀏覽器開啟網頁；配對 Web 可預覽主機上的本機網頁，公網連結會在新分頁開啟。
+- 「對話活動」面板集中顯示子代理、背景工作和輸出，可直接開啟子代理記錄或產物。子代理的工具呼叫留在活動記錄，主對話保留自己的執行過程。
+- 桌面和配對 Web 的待發區會移除已派發的 Claude Code 項目。為執行中的 Claude Code Worker 排入任務時，只要仍是同一個佇列，即使目前輪次剛結束也可排入。排程遇到需要處理的權限變更會在重新啟動後維持暫停，處理後可手動恢復。
+- 託管 Codex 專案 Agent 的閒置程序回收後仍可交還對話。主控對話在別處開啟寫入時，Worker 回報會等待。修正收到回報或重新讀取後對話輪次順序錯亂的問題。
+- 託管 Codex 偵測到檔案登入狀態變更後會載入新帳號的模型，已由舊程序接受的任務仍由它完成。Claude Code 的額度續跑會保留使用者主動暫停的個人佇列。
+- 核准或提問已在另一端確認時，稍後送達的請求可顯示「已在別處處理」。支援新版即時動態的手機可查看更多詳情，舊裝置仍會收到它支援的詳情或計數。
+- 支援的 macOS 上，選單列彈出視窗使用系統原生液態玻璃。停用和歷史卡片的文字更容易閱讀，過期的額度讀數會標示狀態。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-0380)。
 
 ### 日本語
 
 - 1 つのプロジェクト Agent に最大 32 件の Worker を割り当てられます。一度に割り当てられるのは最大 10 件です。
+- デスクトップとペアリング済みの Web では、会話から閲覧権限のあるファイルを開けます。行番号付きのリンクでは、サイドパネルがソースの該当行まで移動し、引用範囲を強調します。デスクトップではサイドパネルと既定のブラウザを選べます。ペアリング済みの Web ではホストのローカルページをプレビューし、公開リンクは新しいタブで開きます。
+- 「セッションのアクティビティ」パネルに、サブエージェント、バックグラウンドタスク、出力をまとめました。サブエージェントの記録や出力をパネルから開けます。サブエージェントのツール呼び出しはアクティビティの記録に表示され、親の会話には親自身の処理が残ります。
+- デスクトップとペアリング済みの Web の送信待ち一覧から、送信済みの Claude Code 項目が消えます。同じキューであれば、実行中の Claude Code Worker のターンが終わる直前に割り当てたタスクもキューに入ります。対処が必要な権限変更で止まった項目は再起動後も一時停止し、対処後に手動で再開できます。
+- 管理中の Codex プロジェクト Agent は、アイドル時にプロセスが終了した後も会話を引き渡せます。プロジェクト Agent の会話が別の場所で書き込み中なら、Worker の報告は配信を待ちます。報告の受信や再読み込みで会話のターン順が乱れる問題を修正しました。
+- ファイルで管理される Codex のログインが変わると、新しいアカウントのモデルが読み込まれます。旧プロセスが受け付け済みの作業は、そのプロセスで完了します。Claude Code が利用上限の解除後に再開しても、手動で一時停止した個人キューは一時停止したままです。
+- 承認や回答が別の端末で確定している場合、後から届いたリクエストに「別の場所で処理済み」が表示されることがあります。対応するスマートフォンではライブアクティビティの詳細が増え、旧端末には対応している詳細や件数が引き続き届きます。
+- 対応する macOS では、メニューバーのポップオーバーがシステム標準の Liquid Glass を使います。無効なカードと履歴カードの文字を読みやすくし、利用上限の情報が古い場合は状態を表示します。
+
+ダウングレード時の動作と既知の制約は[アップグレードガイド](docs/UPGRADING.md#updating-to-0380)をご覧ください。
 
 ## 0.37.10
 

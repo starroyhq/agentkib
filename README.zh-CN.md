@@ -30,14 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.37.10 更新
+## 0.38.0 更新
 
-- macOS 上可以新建或打开归属已核实的 Antigravity CLI 会话，并指派为 Worker。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。
-- 桌面和配对 Web 可从首页、会话顶栏和项目 Agent 面板打开待办。
-- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。
-- Claude Code 和 Codex 的额度改由官方 CLI 读取。桌面菜单栏弹窗改为紧凑布局。
+- 桌面和配对 Web 可从会话打开带行号的文件链接，也能预览网页链接。
+- 从新版「会话活动」面板打开子代理记录和输出内容。
+- 每个项目 Agent 最多可指派 32 个 Worker，每次最多 10 个。Claude Code Worker 在指派期间刚结束当前轮次，任务仍可排队。
+- 托管 Codex 在登录变更后刷新模型列表。需要处理的 Claude Code 排程项会跨重启保持暂停。
 
-详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-03710)。
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0380)。
 
 ## 第一次使用
 

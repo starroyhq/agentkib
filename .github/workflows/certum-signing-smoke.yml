@@ -243,7 +243,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            apps/desktop/scripts
           persist-credentials: false
       - name: Download signed ARM64 candidate
         uses: actions/download-artifact@v8

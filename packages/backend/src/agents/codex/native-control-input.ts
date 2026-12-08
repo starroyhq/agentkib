@@ -145,6 +145,17 @@ export function normalizeManagedTier(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 && value !== "default" ? value : null;
 }
 
+export function assertCodexSessionName(name: string | undefined): asserts name is string {
+  if (
+    !name?.trim() ||
+    Array.from(name).some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127;
+    })
+  )
+    throw new Error("invalid-session-name");
+}
+
 export function boundedText(value: unknown, maxBytes: number): string | null {
   return typeof value === "string" &&
     value.length > 0 &&

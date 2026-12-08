@@ -1,4 +1,4 @@
-import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
+import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
 import type { Lead } from "../orchestration-registry";
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
@@ -14,7 +14,7 @@ export type SendLeadReport = (
   leadSessionId: string,
   deviceId: string,
   text: string,
-  canSend?: () => boolean,
+  canSend?: LeadReportCanSend,
   reportId?: string,
   timing?: ReportDeliveryTiming,
   options?: LeadReportOptions,
@@ -34,7 +34,16 @@ export function leadReportDeliveryArgs(
   options?: LeadReportOptions,
 ): Parameters<SendLeadReport> {
   const timing = reportDeliveryTiming(report);
-  const args = [sessionId, deviceId, report.text, canSend, report.reportId] as const;
+  const guard = Object.assign(canSend, {
+    queueRouting: {
+      kind: report.kind,
+      quitLaneId: report.quitLaneId,
+      sourceLaneIds: report.sourceLaneIds,
+      occurredAt: report.occurredAt,
+      batchDeadline: report.batchDeadline,
+    },
+  });
+  const args = [sessionId, deviceId, report.text, guard, report.reportId] as const;
   return options ? [...args, timing, options] : timing ? [...args, timing] : [...args];
 }
 

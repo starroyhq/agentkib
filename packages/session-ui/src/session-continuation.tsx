@@ -353,7 +353,7 @@ export function SessionContinuationStatus({
       role="status"
       title={title}
       aria-busy={loading || undefined}
-      className={`inline-flex max-w-full items-center gap-1.5 text-xs ${waiting ? waitingText : active || loading || running ? "text-primary-text" : "text-muted-foreground"} ${className ?? ""}`}
+      className={`inline-flex max-w-full items-center gap-1.5 text-xs ${waiting ? waitingText : active || loading || running ? "text-status-running-text" : "text-muted-foreground"} ${className ?? ""}`}
     >
       <span
         aria-hidden="true"
@@ -745,9 +745,9 @@ export function SessionContinuationDot({
   const toneClass = waiting
     ? "inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
     : active
-      ? `${runningMark} text-primary`
+      ? `${runningMark} text-status-running`
       : unread
-        ? "inline-block size-1.5 shrink-0 rounded-full bg-primary"
+        ? "inline-block size-1.5 shrink-0 rounded-full bg-status-running"
         : terminal
           ? "inline-block size-2 shrink-0 rounded-full border-[1.5px] border-emerald-600/80 bg-transparent dark:border-emerald-400/80"
           : "inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground";
@@ -821,7 +821,7 @@ export function SessionGroupActivity({
       {running > 0 && (
         <i
           aria-hidden="true"
-          className="inline-flex items-center gap-1 not-italic text-primary-text"
+          className="inline-flex items-center gap-1 not-italic text-status-running-text"
         >
           <i className={runningMark} />
           {running}

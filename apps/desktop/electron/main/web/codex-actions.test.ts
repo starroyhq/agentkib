@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -122,6 +122,22 @@ async function http(path: string, data?: unknown, raw = false) {
 async function pair(flags: Partial<Extract<WebAdminRequest, { operation: "approve" }>> = {}) {
   return approveLegacyBrowser(service, cookie, { send: true, ...flags });
 }
+function createService() {
+  return new WebAccessService({
+    dataDir: dir,
+    staticDir: dir,
+    runtimeRequest: runtime,
+    receiptRequest,
+    managedRequest: async () => ({ available: true, models: [{ id: "model", efforts: ["high"] }] }),
+    claudeManagedRequest: runtime,
+    verifiedCodex: true,
+    verifiedClaudeManaged: true,
+    verifiedDevinManaged: true,
+    verifiedAntigravityManaged: true,
+    verifiedExperimental: true,
+    workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: workspacePath }],
+  });
+}
 beforeEach(async () => {
   runtime.mockClear();
   runtime.mockImplementation(runtimeHandler);
@@ -137,20 +153,7 @@ beforeEach(async () => {
   await new Promise<void>((r) => listener.listen(0, "127.0.0.1", r));
   port = (listener.address() as { port: number }).port;
   await new Promise<void>((r) => listener.close(() => r()));
-  service = new WebAccessService({
-    dataDir: dir,
-    staticDir: dir,
-    runtimeRequest: runtime,
-    receiptRequest,
-    managedRequest: async () => ({ available: true, models: [{ id: "model", efforts: ["high"] }] }),
-    claudeManagedRequest: runtime,
-    verifiedCodex: true,
-    verifiedClaudeManaged: true,
-    verifiedDevinManaged: true,
-    verifiedAntigravityManaged: true,
-    verifiedExperimental: true,
-    workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: workspacePath }],
-  });
+  service = createService();
   await service.initialize();
   await service.request({
     operation: "configure",
@@ -166,6 +169,7 @@ beforeEach(async () => {
   bootId = access.data.bootId;
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await service.shutdown();
   await rm(dir, { recursive: true, force: true });
 });
@@ -671,6 +675,352 @@ it("deletes with organize permission and takes the conversation's uploads with i
   ]);
   expect((await http("/attachments?sessionId=session")).data.attachments).toEqual([]);
 });
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+it.each(["rename", "timeout", "revoke"])("prepares delete outside admission: %s", async (event) => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const otherSession = "other-session";
+  runtime.mockImplementation(async (input) => {
+    const result = await runtimeHandler(input);
+    if ((input as { operation: string }).operation !== "catalog") return result;
+    const catalog = result as { sessions: Array<{ id: string }> };
+    return { sessions: [...catalog.sessions, { ...catalog.sessions[0], id: otherSession }] };
+  });
+
+  const streaming = deferred();
+  const finishUpload = deferred();
+  async function* bytes() {
+    streaming.resolve();
+    await finishUpload.promise;
+    yield Buffer.from("test");
+  }
+  const store = service.attachmentStore;
+  const deviceId = (await http("/access")).data.device.id as string;
+  const upload = store.upload(
+    bytes(),
+    { deviceId, sessionId: otherSession },
+    "fixture.txt",
+    "text/plain",
+    () => {},
+  );
+  const capture = store.captureSessionRemoval.bind(store);
+  const capturing = deferred();
+  const captureSpy = vi
+    .spyOn(store, "captureSessionRemoval")
+    .mockImplementation((sessionId, signal) => {
+      capturing.resolve();
+      return capture(sessionId, signal);
+    });
+  await streaming.promise;
+  const removing = http("/managed/action", deletion());
+  try {
+    await Promise.race([capturing.promise, removing]);
+    expect(captureSpy.mock.calls[0]?.[0]).toBe("session");
+    if (event === "rename") {
+      const renamed = await http("/managed/action", {
+        ...action(),
+        operation: "rename",
+        sessionId: otherSession,
+        name: "Renamed",
+      });
+      expect(renamed).toMatchObject({ status: 200, data: { accepted: true } });
+      expect(runtime).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: "rename", sessionId: otherSession }),
+      );
+    } else if (event === "timeout") {
+      expect(await removing).toMatchObject({
+        status: 409,
+        data: { error: REMOTE_ERROR_CODES.operationBusy, controlOutcome: "not-dispatched" },
+      });
+    } else {
+      await service.request({ operation: "revoke", id: deviceId });
+    }
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+  } finally {
+    finishUpload.resolve();
+    await Promise.all([upload, removing]);
+    captureSpy.mockRestore();
+  }
+  expect((await removing).status).toBe(event === "rename" ? 200 : event === "timeout" ? 409 : 401);
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(event === "rename" ? 1 : 0);
+  expect(await store.list(deviceId, otherSession)).toMatchObject([{ id: (await upload).id }]);
+});
+
+it("reports a timed-out duplicate as unknown once the original delete reaches the runtime", async () => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const captured = deferred();
+  const dispatchOriginal = deferred();
+  const dispatched = deferred();
+  const finishDelete = deferred();
+  const streaming = deferred();
+  const finishUpload = deferred();
+  const store = service.attachmentStore;
+  const capture = store.captureSessionRemoval.bind(store);
+  const captureSpy = vi
+    .spyOn(store, "captureSessionRemoval")
+    .mockImplementationOnce(async (...args) => {
+      const snapshot = await capture(...args);
+      captured.resolve();
+      await dispatchOriginal.promise;
+      return snapshot;
+    });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "delete") {
+      dispatched.resolve();
+      await finishDelete.promise;
+    }
+    return runtimeHandler(input);
+  });
+  async function* bytes() {
+    streaming.resolve();
+    await finishUpload.promise;
+    yield Buffer.from("test");
+  }
+  const deviceId = (await http("/access")).data.device.id as string;
+  const body = deletion();
+  const original = http("/managed/action", body);
+  let upload: Promise<unknown> | undefined;
+  let duplicate: ReturnType<typeof http> | undefined;
+  try {
+    await Promise.race([captured.promise, original]);
+    upload = store.upload(
+      bytes(),
+      { deviceId, sessionId: "other" },
+      "other.txt",
+      "text/plain",
+      () => {},
+    );
+    await streaming.promise;
+    const duplicateWaiting = deferred();
+    captureSpy.mockImplementationOnce((...args) => {
+      duplicateWaiting.resolve();
+      return capture(...args);
+    });
+    duplicate = http("/managed/action", body);
+    await Promise.race([duplicateWaiting.promise, duplicate]);
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    dispatchOriginal.resolve();
+    await Promise.race([dispatched.promise, original]);
+    expect(await duplicate).toMatchObject({
+      status: 409,
+      data: { error: REMOTE_ERROR_CODES.outcomeUnknown, controlOutcome: "unknown" },
+    });
+  } finally {
+    dispatchOriginal.resolve();
+    finishDelete.resolve();
+    finishUpload.resolve();
+    await Promise.all([original, upload, duplicate]);
+    captureSpy.mockRestore();
+  }
+  expect((await original).status).toBe(200);
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(1);
+});
+
+it("deletes with a damaged attachment index and leaves the uploads in place", async () => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const upload = await http(
+    "/attachments?sessionId=session&name=kept.txt&mime=text%2Fplain",
+    "bytes",
+    true,
+  );
+  expect(upload.status).toBe(201);
+  const index = join(dir, "attachments", "index.json");
+  await writeFile(index, "{");
+
+  expect(await http("/managed/action", deletion())).toMatchObject({
+    status: 200,
+    data: { accepted: true },
+  });
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(1);
+  expect(await readFile(index, "utf8")).toBe("{");
+  expect(await readFile(join(dir, "attachments", upload.data.id), "utf8")).toBe("bytes");
+});
+
+it.each(["receipt request", "background observation"])(
+  "clears uploads on a delayed deletion confirmed through a %s",
+  async (confirmation) => {
+    await pair({ organize: true, attachments: true });
+    const deviceId = (await http("/access")).data.device.id as string;
+    const store = service.attachmentStore;
+    async function* bytes() {
+      yield Buffer.from("test");
+    }
+    const upload = (owner: string, sessionId: string) =>
+      store.upload(bytes(), { deviceId: owner, sessionId }, "fixture.txt", "text/plain", () => {});
+    const same = await upload(deviceId, "session");
+    const fromAnotherDevice = await upload("other-phone", "session");
+    const other = await upload(deviceId, "other-session");
+    const pinned = randomUUID();
+    const otherPinned = randomUUID();
+    await store.inputForAgent(deviceId, "session", [same.id], "", "codex", pinned);
+    await store.inputForAgent(deviceId, "other-session", [other.id], "", "codex", otherPinned);
+    const request = deletion("devin");
+    const { requestId, sessionId } = request;
+    const receipt = {
+      found: true,
+      requestId,
+      sessionId,
+      workspaceId: "workspace",
+      operation: "delete",
+      executionMode: "devin-print",
+      runtimeBootId: "runtime",
+      status: "accepted",
+      completionObserved: true,
+      ack: {
+        accepted: true,
+        completed: true,
+        deleted: true,
+        sessionId,
+        requestId,
+        runtimeBootId: "runtime",
+        controlOutcome: "accepted",
+      },
+    };
+    agent = "devin";
+    executionMode = "devin-print";
+    runtime.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "delete"
+        ? {
+            ...receipt.ack,
+            accepted: false,
+            completed: false,
+            deleted: false,
+            controlOutcome: "unknown",
+          }
+        : runtimeHandler(input),
+    );
+    if (confirmation === "background observation")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    expect((await http("/managed/action", request)).data).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(service.receiptObservation.get(requestId)).toBeDefined();
+    // The same native session ID can be restored before the deletion receipt arrives.
+    const newUpload = await upload(deviceId, sessionId);
+    const newRequestId = randomUUID();
+    await store.inputForAgent(deviceId, sessionId, [newUpload.id], "", "codex", newRequestId);
+    if (confirmation === "receipt request") {
+      const url = `/requests/${requestId}`;
+      for (const unconfirmed of [
+        { ...receipt, status: "unknown" },
+        { ...receipt, completionObserved: false },
+        { ...receipt, operation: "rename" },
+        { ...receipt, requestId: randomUUID() },
+        { ...receipt, workspaceId: undefined },
+        { ...receipt, ack: { ...receipt.ack, sessionId: "other-session" } },
+        { ...receipt, ack: { ...receipt.ack, runtimeBootId: "previous-runtime" } },
+        {
+          ...receipt,
+          runtimeBootId: "previous-runtime",
+          ack: { ...receipt.ack, runtimeBootId: "previous-runtime" },
+        },
+        { ...receipt, ack: { ...receipt.ack, deleted: false } },
+      ]) {
+        receiptRequest.mockResolvedValueOnce(unconfirmed);
+        expect((await http(url)).status).toBe(200);
+        expect(await store.list(deviceId, sessionId)).toMatchObject([
+          { id: same.id },
+          { id: newUpload.id },
+        ]);
+      }
+      receiptRequest.mockResolvedValueOnce({ ...receipt, workspaceId: "not-authorized" });
+      expect((await http(url)).status).toBe(403);
+      expect(await store.list(deviceId, sessionId)).toMatchObject([
+        { id: same.id },
+        { id: newUpload.id },
+      ]);
+      receiptRequest.mockResolvedValueOnce(receipt);
+      expect(await http(url)).toMatchObject({ status: 200, data: receipt });
+    } else {
+      let stop = () => {};
+      const finished = new Promise<void>((resolve) => {
+        stop = service.onControlChanged((id) => {
+          if (id === sessionId && !service.receiptObservation.get(requestId)) resolve();
+        });
+      });
+      try {
+        receiptRequest.mockResolvedValueOnce(receipt);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await finished;
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    }
+    receiptRequest.mockResolvedValueOnce(receipt);
+    expect(await http(`/requests/${requestId}`)).toMatchObject({ status: 200, data: receipt });
+    expect(await store.list(deviceId, sessionId)).toMatchObject([{ id: newUpload.id }]);
+    expect(await store.list("other-phone", sessionId)).toEqual([]);
+    expect(await store.pendingRequests(sessionId)).toEqual([{ deviceId, requestId: newRequestId }]);
+    await expect(readFile(join(dir, "attachments", newUpload.id), "utf8")).resolves.toBe("test");
+    for (const id of [same.id, fromAnotherDevice.id])
+      await expect(readFile(join(dir, "attachments", id))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    expect(await store.list(deviceId, "other-session")).toMatchObject([{ id: other.id }]);
+    expect(await store.pendingRequests("other-session")).toEqual([
+      { deviceId, requestId: otherPinned },
+    ]);
+    await expect(readFile(join(dir, "attachments", other.id), "utf8")).resolves.toBe("test");
+
+    await service.shutdown();
+    service = createService();
+    await service.initialize();
+    const restoredAccess = (await http("/access")).data;
+    expect(restoredAccess.bootId).not.toBe(bootId);
+    expect(restoredAccess.device.id).toBe(deviceId);
+    const restoredStore = service.attachmentStore;
+    const restored = await restoredStore.upload(
+      bytes(),
+      { deviceId, sessionId },
+      "restored.txt",
+      "text/plain",
+      () => {},
+    );
+    const restoredRequest = randomUUID();
+    await restoredStore.inputForAgent(
+      deviceId,
+      sessionId,
+      [restored.id],
+      "",
+      "codex",
+      restoredRequest,
+    );
+    receiptRequest.mockResolvedValueOnce(receipt);
+    expect(await http(`/requests/${requestId}`)).toMatchObject({ status: 200, data: receipt });
+    expect(await restoredStore.list(deviceId, sessionId)).toMatchObject([
+      { id: newUpload.id },
+      { id: restored.id },
+    ]);
+    expect(await restoredStore.pendingRequests(sessionId)).toEqual([
+      { deviceId, requestId: newRequestId },
+      { deviceId, requestId: restoredRequest },
+    ]);
+    await expect(readFile(join(dir, "attachments", restored.id), "utf8")).resolves.toBe("test");
+    expect(
+      runtime.mock.calls.filter(
+        ([input]) => (input as { operation: string }).operation === "delete",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
 it("keeps uploads when the backend did not delete", async () => {
   await pair({ organize: true, attachments: true });
   await http("/attachments?sessionId=session&name=a.txt&mime=text%2Fplain", "bytes", true);
@@ -1306,7 +1656,7 @@ describe("Devin's usage-limit choices", () => {
     ).toBe(false);
   });
 
-  it("offers no other Codex action for Devin", async () => {
+  it("allows registered Devin rename and refuses unregistered archive", async () => {
     await pair({ organize: true });
     executionMode = "devin-print";
     runtime.mockImplementation(async (input) => {
@@ -1314,17 +1664,21 @@ describe("Devin's usage-limit choices", () => {
       return (input as { operation: string }).operation === "capabilities"
         ? {
             ...(result as { features: object }),
-            features: { rename: { available: true } },
+            features: { rename: { available: true }, archive: { available: true } },
           }
         : result;
     });
-    const result = await http("/managed/action", {
+    const renamed = await http("/managed/action", {
       ...request("rename"),
       name: "New name",
     });
-    expect(result.status).toBe(409);
+    expect(renamed.status).toBe(200);
     expect(
-      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
+      runtime.mock.calls.filter(([p]) => (p as { operation: string }).operation === "rename"),
+    ).toHaveLength(1);
+    expect((await http("/managed/action", request("archive"))).status).toBe(409);
+    expect(
+      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "archive"),
     ).toBe(false);
   });
 });
@@ -1433,14 +1787,82 @@ it("projects follower capabilities like managed ones", async () => {
   expect(capabilities.data.executionMode).toBe("codex-follower");
   expect(capabilities.data.features.send).toEqual({ available: true });
 });
-it("allows fork for a followed Codex session but no other codex action", async () => {
+it("allows fork and verified rename for a followed Codex session while denying archive and delete", async () => {
   await pair({ manage: true, advancedControl: true, organize: true });
   executionMode = "codex-follower";
+  status = "idle";
   expect((await http("/codex/fork", action())).status).toBe(200);
-  const renamed = await http("/codex/rename", action());
-  expect(renamed.status).toBe(409);
-  expect(renamed.data.error).toBe("capability_unavailable");
-  expect(
-    runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
-  ).toBe(false);
+  expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
+    status: 200,
+    data: { features: { rename: { available: true } } },
+  });
+  for (const route of ["/managed/action", "/codex/rename"]) {
+    const command = { ...action(), operation: "rename", name: "Follower title" };
+    expect(await http(route, command)).toMatchObject({
+      status: 200,
+      data: { accepted: true, requestId: command.requestId },
+    });
+    expect(runtime).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "rename",
+        sessionId: "session",
+        name: command.name,
+        requestId: command.requestId,
+        expectedRevision: 1,
+        runtimeBootId: "runtime",
+      }),
+    );
+  }
+  const command = { ...action(), operation: "rename", name: "Desktop follower title" };
+  expect(await service.localRequest("/managed/action", command)).toMatchObject({
+    status: 200,
+    body: { accepted: true, requestId: command.requestId },
+  });
+  // The validator denies native writes even if a provider advertises these features.
+  runtime.mockImplementation(async (input) =>
+    (input as { operation: string }).operation === "capabilities"
+      ? {
+          executionMode,
+          features: {
+            archive: { available: true },
+            unarchive: { available: true },
+            delete: { available: true },
+          },
+        }
+      : runtimeHandler(input),
+  );
+  for (const operation of ["archive", "unarchive", "delete"]) {
+    expect(await http("/managed/action", { ...deletion(), operation })).toMatchObject({
+      status: 409,
+      data: { error: "capability_unavailable" },
+    });
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+  }
 });
+
+it.each([
+  { organize: false, available: true, refusal: 403 },
+  { organize: true, available: false, refusal: 409 },
+])(
+  "refuses a followed rename with organize=$organize and available=$available",
+  async (testCase) => {
+    await pair({ organize: testCase.organize });
+    executionMode = "codex-follower";
+    runtime.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "capabilities"
+        ? { executionMode, features: { rename: { available: testCase.available } } }
+        : runtimeHandler(input),
+    );
+    expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
+      status: 200,
+      data: { features: { rename: { available: false } } },
+    });
+    for (const route of ["/managed/action", "/codex/rename"])
+      expect(
+        await http(route, { ...action(), operation: "rename", name: "Follower title" }),
+      ).toMatchObject({ status: testCase.refusal });
+    expect(
+      runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "rename"),
+    ).toBe(false);
+  },
+);

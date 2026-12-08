@@ -205,6 +205,16 @@ export {
 export { PreferencesDialog } from "./conversation/preferences/preferences-dialog";
 export { useAppearance } from "./conversation/preferences/use-appearance";
 export {
+  DEFAULT_WEB_ACCENT,
+  normalizeWebAccent,
+  readWebAccent,
+  useWebAccent,
+  WEB_ACCENT_STORAGE_KEY,
+  WEB_ACCENT_THEME_IDS,
+  writeWebAccent,
+  type WebAccentThemeId,
+} from "./conversation/preferences/web-accent";
+export {
   alternateFollowUpShortcut,
   useSendWhileRunning,
   setSendWhileRunning,

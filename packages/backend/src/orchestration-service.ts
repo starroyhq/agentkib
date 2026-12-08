@@ -250,6 +250,7 @@ export interface WorkerObserver {
     turnId?: string,
     updateTitle?: boolean,
     continuation?: boolean,
+    queueItemId?: string,
   ): void;
   turnEnded(
     sessionId: string,
@@ -1248,8 +1249,9 @@ export class OrchestrationService {
     turnId?: string,
     updateTitle?: boolean,
     continuation?: boolean,
+    queueItemId?: string,
   ): void {
-    if (turnId) this.#dispatches.started(sessionId, requestId);
+    if (turnId) this.#dispatches.started(sessionId, requestId, queueItemId);
     if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
       return;
     const owner = this.registry.leadOfLane(sessionId);

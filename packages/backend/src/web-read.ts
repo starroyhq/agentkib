@@ -695,9 +695,11 @@ export class WebReadRequests {
     turnId?: string,
     continuation?: boolean,
   ) {
-    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
+    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin, queueItemId) =>
       this.#observeLane((observer) => {
-        if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
+        if (queueItemId)
+          observer.taskStarted?.(sessionId, origin, turnId, undefined, continuation, queueItemId);
+        else if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
         else observer.taskStarted?.(sessionId, origin, turnId);
       }),
     );

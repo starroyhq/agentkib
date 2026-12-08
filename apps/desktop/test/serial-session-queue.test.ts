@@ -10,6 +10,7 @@ import {
   retainReturnedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../../../packages/backend/src/orchestration/queued-lead-report";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   initializeProviderWork,
@@ -19,6 +20,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
   readManagedUsageLimit,
   saveManagedUsageLimit,
 } from "../../../packages/backend/src/managed-ledger";
@@ -89,7 +91,11 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
   const queue = open("boot");
   const control =
     (owner = queue) =>
-    (operation: string, fields = {}, report?: Parameters<SerialSessionQueue["control"]>[2]) =>
+    (
+      operation: string,
+      fields = {},
+      delegatedOrReport?: boolean | Parameters<SerialSessionQueue["control"]>[2],
+    ) =>
       owner.control(
         {
           operation,
@@ -101,8 +107,8 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
           experimentalEnabled: true,
           ...fields,
         },
-        false,
-        report,
+        delegatedOrReport === true,
+        typeof delegatedOrReport === "object" ? delegatedOrReport : undefined,
       );
   const prepare = async (owner = queue) => {
     const [session] = await owner.scheduleList();
@@ -179,6 +185,99 @@ function reportPump(f: Awaited<ReturnType<typeof fixture>>, workspace: () => str
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  it.each([
+    ["devin", "retry", "sent"],
+    ["antigravity", "delete", "not-dispatched"],
+    ["deepseek-harness", "forget unknown", "queued"],
+  ] as const)(
+    "projects a %s queue item's verified outcome after an edit (%s)",
+    async (agent, delivery, expectedStatus) => {
+      const f = await fixture(agent);
+      const registry = new LeadRegistry(f.directory, f.queue.bootId);
+      const changed = vi.fn();
+      const ledger = new WorkerDispatchLedger(registry, changed);
+      try {
+        const lead = registry.create({
+          sessionId: randomUUID(),
+          deviceId: "device-a",
+          createdAt: new Date().toISOString(),
+          paused: false,
+          reason: null,
+          scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+        });
+        const worker = {
+          id: randomUUID(),
+          sessionId: f.sessionId,
+          name: "worker-1",
+          agent,
+          workspaceId: "workspace",
+          policyId: null,
+          title: null,
+          createdAt: lead.createdAt,
+          reportedTurns: [],
+          lastReport: null,
+        };
+        registry.registerWorkers(lead.sessionId, () => [worker], null);
+        const request = {
+          requestId: randomUUID(),
+          operation: "queue-add" as const,
+          text: "Assigned task",
+        };
+        ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+        const control = f.control();
+        const added = await control(request.operation, request, true);
+        expect(added).toMatchObject({ accepted: true });
+        ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+        const [{ id: queuedSubmissionId }] = f.queue.list(f.sessionId).data;
+        const status = () => {
+          const db = openManagedLedger(f.directory)!;
+          try {
+            return db
+              .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+              .get(request.requestId)?.status;
+          } finally {
+            db.close();
+          }
+        };
+        expect(status()).toBe("queued");
+        changed.mockClear();
+        const updated = await control("queue-update", { queuedSubmissionId, text: "Edited task" });
+        expect(updated).toMatchObject({ accepted: true });
+        if (delivery === "retry") {
+          const first = await f.prepare();
+          f.send.mockRejectedValueOnce(new Error("synthetic pre-dispatch rejection"));
+          expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "not-dispatched" });
+          expect(status()).toBe("queued");
+          await control("queue-resume");
+          const next = await f.prepare();
+          expect(next).toMatchObject({ itemId: first.itemId });
+          expect(next.requestId).not.toBe(first.requestId);
+          expect(await f.queue.schedule(next)).toMatchObject({ accepted: true });
+          expect(f.requests).toMatchObject([{ text: "Edited task", requestId: next.requestId }]);
+        } else {
+          if (delivery === "forget unknown") {
+            f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+              beforeDispatch();
+              throw new Error("synthetic missing ack after dispatch");
+            });
+            expect(await f.queue.schedule(await f.prepare())).toMatchObject({
+              controlOutcome: "unknown",
+            });
+          }
+          expect(await control("queue-delete", { queuedSubmissionId })).toMatchObject({
+            accepted: true,
+          });
+          expect(f.queue.list(f.sessionId).data).toEqual([]);
+        }
+        expect(status()).toBe(expectedStatus);
+        if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
+        else expect(changed).toHaveBeenCalledExactlyOnceWith(lead.sessionId);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
+
   it.each([
     ["antigravity", "release"],
     ["devin", "replace"],
@@ -876,7 +975,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await f.queue.schedule(dispatch)).toMatchObject({ accepted: true });
     expect(started).not.toHaveBeenCalled();
     f.queue.observeTaskStart(f.sessionId, dispatch.requestId, started);
-    expect(started).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(started).toHaveBeenCalledExactlyOnceWith(requestId, dispatch.itemId);
   });
 
   it.each([

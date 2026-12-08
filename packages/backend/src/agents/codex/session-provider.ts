@@ -40,6 +40,7 @@ import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason } from "./control-reasons";
 import {
+  CodexColdQueueReads,
   listManagedCodexNativeQueue,
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
@@ -533,7 +534,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   >();
   #startingRunners = new Map<string, ManagedRunner>();
   #transientSessions = new Set<CodexAppServerSession>();
-  #coldQueueReads = new Map<string, ReturnType<typeof readManagedQueue>>();
+  #coldQueueReads = new CodexColdQueueReads();
   #subagentObservers = new WeakMap<object, { identity: string; id: string }>();
   readonly #desktopFollower: CodexDesktopFollower;
   readonly #followerRename: CodexFollowerRename;

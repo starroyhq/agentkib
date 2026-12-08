@@ -2712,6 +2712,54 @@ describe("Codex queued messages", () => {
     expect(f.methods).not.toContain("thread/queue/reorder");
   });
 
+  it("requires fresh native queue evidence for a reorder during a cold observation", async () => {
+    const { f, native, queue, ids } = await mixedQueue();
+    const [nativeItem, first, second] = ids;
+    const managed = f.servers.at(-1)!;
+    managed.complete();
+    await managed.close();
+    const record = readManagedRecord(f.root, f.summary.id)!;
+    saveManagedRecord(f.root, { ...record, released: false });
+    const live = await f.live();
+    const reachedList = Promise.withResolvers<void>();
+    const view = Promise.withResolvers<{ data: typeof native; nextCursor: null }>();
+    let nativeReads = 0;
+    f.intercept((method) => {
+      if (method !== "thread/queue/list") return;
+      if (++nativeReads === 1) {
+        reachedList.resolve();
+        return view.promise;
+      }
+      return { data: [{ id: "different-native-item" }], nextCursor: null };
+    });
+    const observed = queue();
+    await reachedList.promise;
+    const reordered = (f.web.codexSessionProvider() as CodexSessionProvider).control({
+      operation: "queue-reorder",
+      sessionId: f.summary.id,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      queuedSubmissionIds: [nativeItem, second, first],
+    });
+    const reordering = Promise.resolve(reordered).catch((error: Error) => {
+      expect(error.message).toBe("stale-or-disabled-control");
+      return { accepted: false };
+    });
+    view.resolve({ data: native, nextCursor: null });
+    const [shown, result] = await Promise.all([observed, reordering]);
+    expect(shown.data.map(({ id }) => id)).toEqual(ids);
+    expect(nativeReads).toBe(2);
+    expect(result).toMatchObject({ accepted: false });
+    expect((await queue()).data.map(({ id }) => id)).toEqual([
+      "different-native-item",
+      first,
+      second,
+    ]);
+  });
+
   it("projects a truncated mixed queue as incomplete", async () => {
     const { native, queue, ids } = await mixedQueue();
     expect(await queue()).toMatchObject({ complete: true });
@@ -6618,6 +6666,39 @@ describe("Codex automatic CLI continuation", () => {
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
     },
   );
+
+  it("waits for a closing cold Codex queue reader before opening its successor", async () => {
+    const f = fixture();
+    await f.send();
+    const managed = f.servers.at(-1)!;
+    managed.complete();
+    await managed.close();
+    const record = readManagedRecord(f.root, f.summary.id)!;
+    saveManagedRecord(f.root, { ...record, released: false });
+    const closing = Promise.withResolvers<void>();
+    const allowClose = Promise.withResolvers<void>();
+    let reads = 0;
+    f.intercept((method, _params, server) => {
+      if (method !== "thread/queue/list") return;
+      if (++reads === 1) {
+        const close = server.close.bind(server);
+        server.close = async () => {
+          closing.resolve();
+          await allowClose.promise;
+          await close();
+        };
+      }
+      return { data: [{ id: `item-${reads}` }], nextCursor: null };
+    });
+    const request = { operation: "queue-list", sessionId: f.summary.id };
+    const first = f.web.managedQueueList(request);
+    await closing.promise;
+    const second = f.web.managedQueueList(request);
+    const both = Promise.all([first, second]);
+    allowClose.resolve();
+    expect(await both).toMatchObject([{ data: [{ id: "item-1" }] }, { data: [{ id: "item-2" }] }]);
+    expect(f.servers).toHaveLength(3);
+  });
 
   it("does not cache a failed cold Codex queue read", async () => {
     const f = fixture();

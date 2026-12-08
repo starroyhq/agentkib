@@ -17,6 +17,14 @@ import {
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
+import type { LeadReportDispatch } from "../message-lead-reports";
+import {
+  mergeQueuedReportRouting,
+  retainedLeadGeneration,
+  queuedLeadReportOrigin,
+  type QueuedLeadReport,
+  type QueuedLeadReportAuthority,
+} from "../orchestration/queued-lead-report";
 import { bindWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
@@ -185,6 +193,7 @@ export class SerialSessionQueue {
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
+    private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -320,8 +329,14 @@ export class SerialSessionQueue {
     };
   }
 
-  async control(value: unknown, delegated = false): Promise<Record<string, unknown>> {
+  async control(
+    value: unknown,
+    delegated = false,
+    report?: LeadReportDispatch,
+  ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
+    if (request.operation !== "queue-add" && request.operation !== "queue-update")
+      report = undefined;
     const scope = this.#requireScope(request.sessionId);
     if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
       throw new Error("stale-or-disabled-control");
@@ -331,6 +346,22 @@ export class SerialSessionQueue {
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
+    const leadGeneration = report
+      ? withManagedLedgerReader(this.#store.dataDir, (database) =>
+          retainedLeadGeneration(database, scope.sessionId),
+        )
+      : undefined;
+    let refused = false;
+    try {
+      report?.beforeDispatch();
+    } catch {
+      refused = true;
+    }
+    const receipt: NonNullable<Parameters<ClaudeHostStateStore["command"]>[5]> = {
+      sessionId: scope.sessionId,
+      executionMode: executionModes[scope.agent],
+      runtimeBootId: request.runtimeBootId,
+    };
     let mutated = false;
     const result = this.#store.command(
       scope.key,
@@ -339,6 +370,13 @@ export class SerialSessionQueue {
       (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (
+          report &&
+          (refused ||
+            !leadGeneration ||
+            retainedLeadGeneration(database, scope.sessionId) !== leadGeneration)
+        )
+          return refusal(REMOTE_ERROR_CODES.accessChanged);
         if (
           request.operation === "queue-add" &&
           delegated &&
@@ -369,6 +407,10 @@ export class SerialSessionQueue {
             report: null,
             usage: null,
           };
+          if (leadGeneration) {
+            receipt.projectAgentLeadCreatedAt = leadGeneration;
+            receipt.projectAgentReportRouting = report?.queueRouting;
+          }
           state.work.push(item);
           if (delegated)
             bindWorkerDispatchQueueItem(
@@ -421,6 +463,22 @@ export class SerialSessionQueue {
             !(item.status === "unknown" && request.operation === "queue-delete"))
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
+        if (!structured && request.operation === "queue-update") {
+          const origin = queuedLeadReportOrigin(
+            database,
+            scope.sessionId,
+            item.id,
+            item.originRequestId,
+          );
+          if (report && origin?.generation !== leadGeneration)
+            return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
+          // An edit can replace the origin request ID, but cannot change report ownership.
+          receipt.projectAgentLeadCreatedAt = origin === null ? null : origin?.generation;
+          if (origin)
+            receipt.projectAgentReportRouting = report?.queueRouting
+              ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
+              : origin.routing;
+        }
         if (item.originRequestId && (request.operation === "queue-delete" || !structured)) {
           state.settledRequests.push(item.originRequestId);
           state.settledRequests = state.settledRequests.slice(-200);
@@ -452,11 +510,7 @@ export class SerialSessionQueue {
         return { completed: false, queuedSubmission: submission(item) };
       },
       false,
-      {
-        sessionId: scope.sessionId,
-        executionMode: executionModes[scope.agent],
-        runtimeBootId: request.runtimeBootId,
-      },
+      receipt,
     );
     if (mutated && request.operation === "queue-pause" && result.accepted === true)
       this.#releasePermits(scope);
@@ -662,6 +716,8 @@ export class SerialSessionQueue {
 
     permit.sending = true;
     let dispatched = false;
+    let reportRefused = false;
+    let reportToReturn: QueuedLeadReport | undefined;
     const beforeNativeDispatch = () => {
       if (
         this.#permits.get(request.permitId) !== permit ||
@@ -669,7 +725,34 @@ export class SerialSessionQueue {
         this.scope(scope.sessionId)?.key !== scope.key
       )
         throw new Error("schedule-permit-unavailable");
-      this.#store.dispatched(scope.key, permit.item.id);
+      this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
+        if (structuredQueueOptions[scope.agent]) return;
+        const origin = queuedLeadReportOrigin(
+          database,
+          scope.sessionId,
+          item.id,
+          item.originRequestId,
+        );
+        if (origin === undefined) return;
+        if (
+          origin &&
+          retainedLeadGeneration(database, scope.sessionId) === origin.generation &&
+          typeof item.input === "string"
+        ) {
+          const candidate = {
+            sessionId: scope.sessionId,
+            deviceId: item.deviceId,
+            itemId: item.id,
+            text: item.input,
+            ...origin,
+          };
+          const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
+          if (decision === "send") return;
+          if (decision === "return") reportToReturn = candidate;
+        }
+        reportRefused = true;
+        throw new Error(REMOTE_ERROR_CODES.accessChanged);
+      });
       this.#permits.delete(request.permitId);
       dispatched = true;
     };
@@ -711,6 +794,28 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
+    if (!dispatched && reportRefused) {
+      let wake: (() => void) | void = undefined;
+      if (reportToReturn) {
+        try {
+          const authority = this.queuedReports?.();
+          if (!authority) throw new Error("report-pump-unavailable");
+          wake = authority.return(reportToReturn);
+        } catch {
+          this.#store.releaseClaim(scope.key, permit.item.id);
+          return refusal(REMOTE_ERROR_CODES.workerBusy);
+        }
+      }
+      this.#store.update(scope.key, (state) => {
+        state.work = state.work.filter(({ id }) => id !== permit.item.id);
+        if (permit.item.originRequestId)
+          state.settledRequests = [...state.settledRequests, permit.item.originRequestId].slice(
+            -200,
+          );
+      });
+      wake?.();
+      return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
+    }
     if (
       !dispatched &&
       this.#store

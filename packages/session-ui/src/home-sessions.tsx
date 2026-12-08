@@ -158,17 +158,17 @@ type IconName =
   | "arrow";
 
 const TONES: Record<Tone, string> = {
-  waiting: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
-  success: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  failed: "bg-destructive/10 text-destructive-text",
-  running: "bg-primary/8 text-primary-text",
+  waiting: "bg-status-waiting-soft text-status-waiting-text",
+  success: "bg-status-completed-soft text-status-completed-text",
+  failed: "bg-status-failed-soft text-status-failed-text",
+  running: "bg-status-running-soft text-status-running-text",
   neutral: "bg-muted text-muted-foreground",
 };
 const TEXT_TONES: Record<Tone, string> = {
-  waiting: "text-amber-700 dark:text-amber-300",
-  success: "text-emerald-700 dark:text-emerald-300",
-  failed: "text-destructive-text",
-  running: "text-primary-text",
+  waiting: "text-status-waiting-text",
+  success: "text-status-completed-text",
+  failed: "text-status-failed-text",
+  running: "text-status-running-text",
   neutral: "text-muted-foreground",
 };
 const NEED_ICONS: Record<HomeListNeed, IconName> = {
@@ -475,7 +475,7 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
         </div>
       ) : (
         <div className="grid justify-items-center gap-2 rounded-xl border border-border bg-card px-6 py-9 text-center">
-          <span className="mb-1 grid size-10 place-items-center rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+          <span className={`mb-1 grid size-10 place-items-center rounded-full ${TONES.success}`}>
             <Icon name="check" className="size-5" />
           </span>
           <h2 className="text-sm font-semibold">{t.allClear}</h2>
@@ -538,7 +538,7 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
                           {join([text.agent, text.workspace, text.time])}
                         </span>
                         {unread ? (
-                          <span className="size-1.5 rounded-full bg-primary">
+                          <span className="size-1.5 rounded-full bg-status-running">
                             <span className="sr-only">{read.unread}</span>
                           </span>
                         ) : (

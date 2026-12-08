@@ -9,7 +9,7 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import type { LeadReportOptions } from "../../report-delivery";
+import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -645,6 +645,8 @@ export class ClaudeHostStateStore {
       sessionId: string;
       executionMode: string;
       runtimeBootId?: string;
+      projectAgentLeadCreatedAt?: string | null;
+      projectAgentReportRouting?: QueuedReportRouting;
     },
   ): Record<string, unknown> {
     const requestId = value.requestId;
@@ -706,6 +708,10 @@ export class ClaudeHostStateStore {
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
           runtimeBootId,
+          ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
+            projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
+            projectAgentReportRouting: receipt.projectAgentReportRouting,
+          }),
           ...(typeof value.publicInputHash === "string"
             ? { publicInputHash: value.publicInputHash }
             : {}),
@@ -1043,7 +1049,11 @@ export class ClaudeHostStateStore {
     });
   }
 
-  dispatched(sessionId: string, itemId: string): void {
+  dispatched(
+    sessionId: string,
+    itemId: string,
+    authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
+  ): void {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
@@ -1063,6 +1073,7 @@ export class ClaudeHostStateStore {
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
+      authorize?.(database, item);
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
     });

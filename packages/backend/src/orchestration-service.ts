@@ -6,6 +6,7 @@ export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
 import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
+import { queuedLeadReportAuthority } from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -78,6 +79,7 @@ import {
   appendReportPart,
   canAppendReportPart,
   leadStatusReportTexts,
+  leadReportPauseAllows,
   openReportBatch,
   orderUsageBacklog,
   selectLeadReportForDispatch,
@@ -87,6 +89,7 @@ import {
   reportFailure,
   sealReportBatch,
   traceReportDelivery,
+  type QueuedReportRouting,
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
@@ -97,9 +100,11 @@ import {
   lateWorkerTurn,
   scanWorkers,
   type WorkerObservation,
+  type WorkerSample,
 } from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import { readyReportKeysByLane, type reportKeyWriter } from "./orchestration-report-keys";
+import { observeWorkerQuota, WorkerQuotaReports } from "./orchestration/worker-quota-reports";
 import {
   attributeTurnReport,
   MAX_REPLY,
@@ -193,7 +198,6 @@ import {
   codexExternalTurn,
   dateField,
   elapsed,
-  limitReport,
   stringField,
   isObject,
   progressSignal,
@@ -338,8 +342,9 @@ export class OrchestrationService {
   #endpoints = new LeadEndpointRegistry();
   #interventions = new Map<string, number>();
   #workerWatch = new Map<string, WorkerWatch>();
+  #quotaReports = new WorkerQuotaReports();
   #settingsReads = new WorkerSettingsReads();
-  #workerSamples = new Map<string, { current: boolean }>();
+  #workerSamples = new Map<string, WorkerSample>();
   #reportWake = new ReportWakeTimers((leadId) => this.#kickReports(leadId));
   #notifications: OrchestrationNotifications;
   #reportPumps = new LeadReportPumps();
@@ -886,7 +891,13 @@ export class OrchestrationService {
 
   /** Release eligible reports and resume collaboration after a native quota update. */
   limitEnded(sessionId: string): Promise<void> | void {
-    if (this.registry.leadOfLane(sessionId)) this.#kickReviews();
+    const owner = this.registry.leadOfLane(sessionId);
+    if (owner) {
+      const sample = this.#workerSamples.get(owner.lane.id);
+      if (sample) sample.quotaEnded = true;
+      this.#quotaReports.end(this.registry, owner);
+      this.#kickReviews();
+    }
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
@@ -1105,6 +1116,20 @@ export class OrchestrationService {
     // Compatibility: Use receipt time when a bridge completion has no native timestamp.
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
+    if (outcome === "usage-limit") {
+      if (!this.#matchesAssignedWorkspace(owner.lane)) return;
+      this.#clearStall(owner.lane.id, turnId, historyTurnId);
+      this.#quotaReports.observe(
+        this.registry,
+        owner,
+        turnId,
+        durationMs,
+        historyTurnId,
+        replyText,
+        endedAt,
+      );
+      return;
+    }
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
         ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
@@ -1243,6 +1268,7 @@ export class OrchestrationService {
         registry: this.registry,
         lanes: this.lanes,
         watch: this.#workerWatch,
+        quota: this.#quotaReports,
         samples: this.#workerSamples,
         missingTerminalSamples: this.#missingTerminalSamples,
         closed: () => this.#closed,
@@ -1369,44 +1395,8 @@ export class OrchestrationService {
       add(`online:${lastOffline.since}`, "connection recovered.", { kind: "recovered" });
     }
 
-    const previous = before?.limit;
     const limit = workerLimit(live);
-    if (limit && live?.usageLimitPending !== true) {
-      const turnId = typeof live?.completedTurnId === "string" ? live.completedTurnId : null;
-      const key =
-        limit.resetsAt !== null
-          ? `limit:${limit.resetsAt}`
-          : turnId
-            ? `limit:turn:${turnId}`
-            : (previous?.key ??
-              (!before ? this.#recordedUnknownLimit(lane) : undefined) ??
-              `limit:unknown:${now}`);
-      watch.limit = { value: limit, key };
-      // A provider can learn the reset time after first publishing the limit. Save the new key
-      // without waking the lead again.
-      const same =
-        previous?.key === key || (previous?.value.resetsAt === null && limit.resetsAt !== null);
-      if (same) add(key, null);
-      else
-        add(key, limitReport(limit), {
-          kind: "usage-limit",
-          ...(limit.kind && { meta: { limitKind: limit.kind } }),
-          ...(limit.resetsAt !== null && { resetAt: new Date(limit.resetsAt).toISOString() }),
-          ...(limit.continueAt !== null && {
-            autoContinueAt: new Date(limit.continueAt).toISOString(),
-          }),
-          ...(limit.continueAt === null &&
-            limit.manual && {
-              requiresUser: true,
-              reasonCode: limit.manual,
-            }),
-        });
-    } else if (offline || limit) {
-      watch.limit = previous;
-    } else {
-      const lastKey = previous?.key ?? (!before ? this.#recordedUnknownLimit(lane) : undefined);
-      if (lastKey?.startsWith("limit:unknown:")) add(`${lastKey}:cleared`, null);
-    }
+    observeWorkerQuota(lane, live, now, before, watch, add);
 
     if (before?.longCommands)
       watch.longCommands = before.longCommands.filter(
@@ -1485,11 +1475,6 @@ export class OrchestrationService {
     if (!lane.reportedTurns.includes(`online:${since}`))
       return { since, reported: true, reason: "live-unavailable", userOnly: false };
     return undefined;
-  }
-
-  #recordedUnknownLimit(lane: Lane): string | undefined {
-    const key = [...lane.reportedTurns].reverse().find((item) => item.startsWith("limit:"));
-    return key && /^limit:unknown:\d+$/.test(key) ? key : undefined;
   }
 
   #clearStall(laneId: string, turnId: string | null, historyTurnId?: string): void {
@@ -1623,9 +1608,11 @@ export class OrchestrationService {
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
+            keys.forgetQuotaTurns(lane, turnKeys);
             continue;
           }
-          if (keys.has(lane, report.key)) continue;
+          if (keys.has(lane, report.key) || (!report.quotaEnd && keys.hasQuotaTurn(lane, turnKeys)))
+            continue;
           ready.push({ ...report, turnKeys });
         }
         const parts: ReportPart[] = [];
@@ -1666,21 +1653,27 @@ export class OrchestrationService {
               : key !== null && !keys.remember(lane, key)
           )
             continue;
+          if (report.quotaEnd) keys.forgetQuotaTurns(lane, turnKeys);
           const review =
-            turnId && meta?.kind === "turn-ended"
+            turnId && (meta?.kind === "turn-ended" || report.quotaEnd)
               ? this.#reviews.observeEnd(
                   database,
                   lead,
                   lane,
                   turnId,
                   sources,
-                  meta.outcome ?? "",
-                  report.reviewReply,
+                  report.quotaEnd ? "failed" : (meta?.outcome ?? ""),
+                  report.quotaEnd ? undefined : report.reviewReply,
                   report.reviewLimit,
                 )
               : this.#reviews.observeLimit(database, lead, lane, meta);
           reviewChanged ||= review?.changed === true;
-          if (text === null || review?.suppress) continue;
+          if (text === null || (!report.quotaEnd && review?.suppress)) continue;
+          if (report.quotaKey) {
+            if (!keys.remember(lane, report.quotaKey)) continue;
+            const limit = this.#reviews.observeLimit(database, lead, lane, meta);
+            reviewChanged ||= limit?.changed === true;
+          }
           const content =
             turnId && meta
               ? attributeTurnReport(lane, text, meta, turnId, taskRequests)
@@ -1689,7 +1682,7 @@ export class OrchestrationService {
             at: new Date().toISOString(),
             preview: (reply ?? text).slice(0, 200),
           };
-          const recordKey = missingTerminalTask ? key : (turnId ?? key);
+          const recordKey = report.quotaKey ?? (missingTerminalTask ? key : (turnId ?? key));
           records.push({ laneId, key: recordKey ?? "notice" });
           parts.push({
             ...content,
@@ -1760,7 +1753,9 @@ export class OrchestrationService {
     );
   }
 
-  #assignedReport(lead: Lead, { sourceLaneIds }: ReportDelivery): boolean {
+  #assignedReport(lead: Lead, { quitLaneId, sourceLaneIds }: QueuedReportRouting): boolean {
+    if (quitLaneId)
+      return lead.lanes.some((lane) => lane.id === quitLaneId && this.#inAssignedWorkspace(lane));
     return (
       sourceLaneIds?.every((id) =>
         lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
@@ -1793,6 +1788,14 @@ export class OrchestrationService {
       reportAllowedWithoutProviderControl(lead, report, "antigravity")
     );
   }
+
+  serialLeadReports = queuedLeadReportAuthority({
+    registry: (id) => (!this.#closed && this.#enabledLead(id) ? this.registry : undefined),
+    enabled: (lead, report) =>
+      this.#enabledReport(lead, report) && this.#assignedReport(lead, report),
+    ready: (id) => this.#readyUsageHolds.has(id),
+    wake: (id) => this.#kickReports(id),
+  });
 
   #kickReports(
     leadId: string,
@@ -1831,13 +1834,10 @@ export class OrchestrationService {
           continue;
         }
         this.#reportWake.schedule(leadId, open?.notBefore);
-        const canUseHeldReport = (current: Lead) =>
-          !current.paused ||
-          (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),
-          regular: canUseHeldReport(lead),
+          regular: leadReportPauseAllows(lead, {}, this.#readyUsageHolds.has(leadId)),
           enabled: (entry) => this.#enabledReport(lead, entry),
           upgrading: (lane) =>
             this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
@@ -1846,13 +1846,8 @@ export class OrchestrationService {
         const started = performance.now();
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          briefing ||
-          (report.quitLaneId
-            ? current.reason !== "user-paused" &&
-              current.lanes.some(
-                (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
-              )
-            : canUseHeldReport(current) && this.#assignedReport(current, report));
+          leadReportPauseAllows(current, report, this.#readyUsageHolds.has(leadId)) &&
+          (briefing || this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             if (this.registry.pruneDepartedReportSources(lead, report)) {

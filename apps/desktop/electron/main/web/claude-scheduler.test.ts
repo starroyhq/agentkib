@@ -1453,6 +1453,37 @@ describe("shared Claude host scheduler", () => {
     },
   );
 
+  it("does not ask the host to pause a Codex queue for one held delegation", async () => {
+    useScheduleClock();
+    const f = fixture("codex");
+    f.session.hostQueue = true;
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) => {
+      const { operation, itemId } = input as { operation: string; itemId?: string };
+      if (operation !== "schedule-dispatch" || itemId !== "work") return invoke(input);
+      f.session.next = { ...f.session.next!, itemId: "personal", requestId: "personal-request" };
+      return {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "delegation-paused",
+        schedulePaused: false,
+      };
+    });
+    await f.scheduler.tick();
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    expect(f.invoke).toHaveBeenLastCalledWith(
+      expect.objectContaining({ operation: "schedule-dispatch", requestId: "personal-request" }),
+    );
+  });
+
   it("backs off a definitely unsent serial queue item while retaining the same head", async () => {
     useScheduleClock();
     const f = fixture("deepseek-harness");

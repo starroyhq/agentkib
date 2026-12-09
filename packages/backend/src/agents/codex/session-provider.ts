@@ -7,15 +7,13 @@ import { z } from "zod";
 import {
   REMOTE_ERROR_CODES,
   SESSION_COLLECTIONS,
-  SESSION_MESSAGE_LIMITS,
-  sessionMessageFits,
   sessionRouteMessageLimit,
   sessionCollection,
 } from "@agentkib/runtime-protocol";
 import {
   stableJson,
   type ApplyManagedControl,
-  type managedControlSchema,
+  managedControlSchema,
 } from "../../sessions/control-admission";
 import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
@@ -42,6 +40,11 @@ import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason } from "./control-reasons";
 import {
+  listManagedCodexNativeQueue,
+  prepareManagedCodexQueueMutation,
+} from "./codex-native-queue-control";
+import { CodexHostQueue, hostQueueMode, readCodexHostQueueRecord } from "./codex-host-queue";
+import {
   managedCommandReconciles,
   managedSettingsEvidenceMatches,
   retireClosedCodexReceipts,
@@ -63,6 +66,7 @@ import {
   codexReleaseSupportsWriterLock,
   codexServerVersion,
 } from "./codex-runtime-preflight";
+import { managedCodexInput } from "./codex-managed-input";
 import { CodexCatalogCache, codexCatalogKey } from "./codex-catalog-cache";
 import {
   codexCanSetNextTurn,
@@ -202,7 +206,7 @@ import {
   saveManagedSettingsReceipt,
 } from "../../managed-ledger";
 import { CodexLeadTurns } from "../../lead-turn-origin";
-import { observeCodexStart } from "./codex-worker-command";
+import { notifyCodexTaskStart, observeCodexStart } from "./codex-worker-command";
 import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
@@ -436,6 +440,7 @@ type CodexSessionHost = {
   isShuttingDown(): boolean;
   isClosing(): boolean;
   userDelegationPaused?(sessionId: string): boolean;
+  serialLeadReports?: ConstructorParameters<typeof CodexHostQueue>[8];
   assertOpen(): void;
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -532,11 +537,36 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #desktopFollower: CodexDesktopFollower;
   readonly #followerRename: CodexFollowerRename;
   readonly #ownerWait: CodexOwnerWait;
+  readonly #hostQueue: CodexHostQueue;
 
   constructor(private readonly host: CodexSessionHost) {
     retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(host.environment);
     this.#preflight = new CodexRuntimePreflight(host.environment);
+    this.#hostQueue = new CodexHostQueue(
+      host.dataDir,
+      host.runtimeBootId,
+      (id) => this.#hostQueueTarget(id),
+      async (id) => {
+        const live = await this.#managedLive(id, true);
+        return this.#usageLimits.blocksHostQueue(id) ? { ...live, sendEnabled: false } : live;
+      },
+      (value, beforeAdd, restricted, _item, beforeStart) =>
+        host.admitControl(value, (request) =>
+          this.#dispatchHostQueue(request, restricted, beforeAdd, beforeStart),
+        ),
+      (id) =>
+        host.publishConversationEvent?.(id, "invalidate", {
+          domains: ["queue", "receipts", "capabilities"],
+        }),
+      {
+        reconcile: (id, requestId) => this.#recoverHostQueue(id, requestId),
+        observedStart: (id, _attempt, origin, turnId, itemId) =>
+          notifyCodexTaskStart(host, id, origin, turnId, itemId),
+      },
+      (sessionId) => this.#nativeQueue({ operation: "queue-list", sessionId }),
+      host.serialLeadReports,
+    );
     this.#desktopFollower = new CodexDesktopFollower({
       dataDir: host.dataDir,
       store: host.store,
@@ -619,6 +649,155 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       home = this.#assertManagedHome(record);
     return this.#codex.request(executable, cwd, home, method, params);
   }
+
+  #hostQueueTarget(id: string) {
+    const record = readCodexHostQueueRecord(this.host.dataDir, id);
+    if (!record?.native_id) return;
+    const runner = this.#managedRunners.get(id);
+    return {
+      agent: "codex" as const,
+      workspaceId: record.workspace_id,
+      nativeId: record.native_id,
+      enabled: !!runner?.session.connected && !!hostQueueMode(runner),
+    };
+  }
+
+  #assertHostQueueEnqueue(id: string, restricted: boolean) {
+    if (this.#restartingWorkers.has(id)) throw new Error("worker-restart-in-progress");
+    const current = readCodexHostQueueRecord(this.host.dataDir, id);
+    if (restricted && current?.adopted) requireFullAccessForNativePolicy(current.policy_id);
+  }
+
+  async #hostQueueRunner(
+    record: ManagedRecord,
+    request: SettingsControl,
+    check?: () => void,
+    restricted = true,
+  ) {
+    const current = this.#managedRunners.get(record.id);
+    const runner = current?.session.connected
+      ? current
+      : await this.#connectCodexForControl(
+          record,
+          { ...request, operation: "settings" },
+          restricted,
+          false,
+          undefined,
+          undefined,
+          check ? { beforeDispatch: check } : undefined,
+        );
+    if (runner.state.nativeId !== record.native_id || runner.retiring || !hostQueueMode(runner))
+      throw new Error("unsupported-codex-cli-version");
+    return runner;
+  }
+
+  async #dispatchHostQueue(
+    request: SettingsControl,
+    restricted: boolean,
+    beforeAdd: () => void,
+    beforeStart: () => void,
+  ) {
+    const id = request.sessionId;
+    const record = readCodexHostQueueRecord(this.host.dataDir, id);
+    if (!record?.native_id) throw new Error("session-unavailable");
+    const nativeId = record.native_id;
+    const home = this.#assertManagedHome(record);
+    const cwd = this.#managedCwd(record);
+    const blocked = () => {
+      beforeStart();
+      this.host.assertOpen();
+      if (this.#usageLimits.blocksHostQueue(id))
+        throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
+    };
+    blocked();
+    const runner = await this.#hostQueueRunner(record, request, blocked, restricted);
+    const selected = runner.state.record as ManagedRecord;
+    const settings = stableJson(managedTurnSettings(selected, cwd));
+    const guard = () => {
+      blocked();
+      const current = readCodexHostQueueRecord(this.host.dataDir, id);
+      if (
+        !current ||
+        current.native_id !== nativeId ||
+        current.workspace_id !== record.workspace_id ||
+        this.#managedRunners.get(id) !== runner ||
+        !runner.session.connected ||
+        runner.retiring ||
+        runner.leaseReleased ||
+        this.#assertManagedHome(current) !== home ||
+        pathIdentity(this.#managedCwd(current)) !== pathIdentity(cwd) ||
+        managedSessionHasUnknownCommands(this.host.dataDir, id) ||
+        (this.host.controlSessions.get(id)?.count ?? 0) > 1
+      )
+        throw new Error("stale-or-disabled-control");
+      if (stableJson(managedTurnSettings(runner.state.record as ManagedRecord, cwd)) !== settings)
+        throw new Error("stale-or-disabled-control");
+      if (restricted && current.adopted) requireFullAccessForNativePolicy(current.policy_id);
+      runner.credentials.assertCurrent();
+    };
+    const payload = request.input?.at(-1);
+    if (isObject(payload) && payload.type === "codexResourceRefs") {
+      request = managedControlSchema.parse({
+        ...request,
+        input: request.input?.slice(0, -1),
+        resourceRefs: payload.refs,
+      });
+    }
+    const input = await this.#managedInput(request, selected, runner);
+    const session = runner.session;
+    await assertCodexSendAccount(session, home, () =>
+      session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, 2_500),
+    );
+    await runner.bridge.flush();
+    guard();
+    return this.#hostQueue.dispatch({
+      session,
+      nativeId,
+      id,
+      record: selected,
+      cwd,
+      requestId: request.requestId,
+      input,
+      hasNativeQueue: hostQueueMode(runner) === "native-atomic",
+      guard,
+      attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
+      flush: () => runner.bridge.flush(),
+      currentRecord: () => runner.state.record as ManagedRecord,
+      onTurn: (turn) => {
+        if (
+          runner.state.status === "idle" &&
+          runner.state.lastTurnId !== turn.id &&
+          turn.status === "inProgress"
+        )
+          runner.state.acceptStartedTurn(turn.id, runner.state.revision);
+        this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
+          notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
+        );
+        runner.written = true;
+        runner.persist(runner.state);
+      },
+      idle: () => runner.state.status === "idle",
+    });
+  }
+
+  async #recoverHostQueue(id: string, requestId: string) {
+    const record = readCodexHostQueueRecord(this.host.dataDir, id);
+    if (!record?.native_id || this.#restartingWorkers.has(id))
+      return { outcome: "unknown" as const };
+    const observed = await this.#managedLive(id, true);
+    if (observed.reason || typeof observed.revision !== "number")
+      return { outcome: "unknown" as const };
+    const request = {
+      operation: "settings" as const,
+      sessionId: id,
+      requestId,
+      experimentalEnabled: true,
+      runtimeBootId: this.host.runtimeBootId,
+      expectedRevision: observed.revision,
+    };
+    await this.#hostQueueRunner(record, request);
+    return this.#hostQueue.recover(() => this.#managedRunners.get(id), record.native_id, requestId);
+  }
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);
   }
@@ -632,13 +811,20 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: { beforeDispatch(): void },
     beforeDecisionDispatch?: () => void,
   ) {
-    return this.host.admitControl(value, (request, fingerprint) =>
+    const enqueue = () =>
+      this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
+    const queued = this.#hostQueue.control(value, false, enqueue, report);
+    if (queued) return queued;
+    const result = this.host.admitControl(value, (request, fingerprint) =>
       this.#codexControl(request, fingerprint, {
         restrictNativePolicy,
         report,
         beforeDecisionDispatch,
       }),
     );
+    return value.operation === "settings" && typeof value.sessionId === "string"
+      ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
+      : result;
   }
   deferCodexSend(
     value: Record<string, unknown>,
@@ -665,13 +851,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   suspendOwnerWaitDevice(deviceId: string): void {
     this.#ownerWait.suspendDevice(deviceId);
+    this.#hostQueue.serial.invalidate(deviceId, true);
   }
 
   ownerWaitScheduleList() {
-    return this.#ownerWait.scheduleList();
+    return this.#hostQueue.scheduleList(() => this.#ownerWait.scheduleList());
   }
 
   ownerWaitSchedule(value: unknown) {
+    if (isObject(value) && value.hostQueue === true) {
+      const { agent: _agent, hostQueue: _hostQueue, ...request } = value;
+      return this.host.runOperation(() => this.#hostQueue.serial.schedule(request));
+    }
     return this.host.runOperation(() => this.#ownerWait.schedule(ownerWaitSchedule.parse(value)));
   }
 
@@ -700,6 +891,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   workerTurnSend(value: Record<string, unknown>) {
     if (value.operation !== "steer" && value.operation !== "queue-add")
       throw new Error("stale-or-disabled-control");
+    const queued = this.#hostQueue.control(value, true, () =>
+      this.#assertHostQueueEnqueue(String(value.sessionId), false),
+    );
+    if (queued) return queued;
     return this.host.runOperation(() =>
       this.host.admitControl(value, (request, fingerprint) =>
         this.#codexControl(request, fingerprint, { workerTurn: true }),
@@ -2239,122 +2434,28 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   async queue(value: unknown) {
     const request = managedQueueSchema.parse(value);
-    const waiting = this.#ownerWait.read(request.sessionId);
-    if (waiting && !waiting.worker) {
-      const source = await this.#inactiveRecord(request.sessionId);
-      if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
-        throw new Error("session-unavailable");
-      const paused = this.#ownerWait.paused(waiting);
-      const runner = this.#managedRunners.get(request.sessionId);
-      const native =
-        !request.ownerWaitOnly && runner?.session.connected && runner.queueVerified === true
-          ? await readManagedQueue(
-              runner.session,
-              waiting.nativeId,
-              Math.max(1, (request.limit ?? 100) - 1),
-            )
-          : undefined;
-      return {
-        complete: native?.complete ?? true,
-        nextCursor: null,
-        data: [
-          {
-            id: waiting.request.requestId,
-            ownerWait: true,
-            ownerWaitDeviceId: waiting.request.deviceId ?? "desktop-local",
-            ownerWaitWorkspaceId: waiting.workspaceId,
-            status: waiting.delivering ? "unknown" : "pending",
-            reason: waiting.delivering
-              ? "control-outcome-unconfirmed"
-              : paused
-                ? OWNER_WAIT_PAUSED
-                : OWNER_WAIT_REASON,
-            input: waiting.request.input ?? [{ type: "text", text: waiting.request.text ?? "" }],
-            actions: {
-              update: { available: false, reason: OWNER_WAIT_REASON },
-              delete: {
-                available: !waiting.delivering || waiting.bootId !== this.host.runtimeBootId,
-              },
-            },
-          },
-          ...(request.limit === 1 ? [] : (native?.data ?? [])),
-        ],
-      };
-    }
-    if (request.ownerWaitOnly) return { data: [], complete: true, nextCursor: null };
-    const record = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (item) => item.id === request.sessionId,
+    if (request.ownerWaitOnly || !this.#hostQueue.serial.scope(request.sessionId))
+      return this.#nativeQueue(request);
+    const runner = this.#managedRunners.get(request.sessionId);
+    return this.#hostQueue.list(
+      request.sessionId,
+      request.limit,
+      !!runner && hostQueueMode(runner) === "no-native-queue",
+      () => this.#usageLimits.blocksHostQueue(request.sessionId),
     );
-    if (!record) throw new Error("session-unavailable");
-    if (record.released) throw new Error("session-released");
-    if (record.archived) throw new Error("session-archived");
-    const workspace = canonicalize(this.host.store.workspacePath(record.workspace_id));
-    if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
-      throw new Error("session-workspace-mismatch");
-    this.#assertManagedHome(record);
-    const cwd = this.#managedCwd(record);
-    if (!record.native_id) throw new Error("native-session-unconfirmed");
-    let runner = this.#managedRunners.get(request.sessionId);
-    if (runner && !runner.session.connected) {
-      await this.#closeManagedRunner(request.sessionId, runner);
-      runner = undefined;
-    }
-    if (runner?.session.connected) {
-      if (record.native_id !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
-      if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
-      return readManagedQueue(runner.session, record.native_id, request.limit ?? 100);
-    }
+  }
 
-    let release: (() => void) | undefined;
-    let session: CodexAppServerSession | undefined;
-    try {
-      release = acquireManagedSessionLease(this.host.dataDir, request.sessionId);
-      const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
-        (item) => item.id === request.sessionId,
-      );
-      if (
-        !latest ||
-        latest.released ||
-        latest.archived ||
-        latest.native_id !== record.native_id ||
-        latest.workspace_id !== record.workspace_id
-      )
-        throw new Error("session-unavailable");
-      if (pathIdentity(workspace) !== pathIdentity(canonicalize(latest.workspace)))
-        throw new Error("session-workspace-mismatch");
-      const executable = this.#codexReader();
-      if (!executable) throw new Error("codex-cli-unavailable");
-      const home = this.#assertManagedHome(latest);
-      this.host.assertOpen();
-      session = await CodexAppServerSession.start(
-        executable,
-        cwd,
-        home,
-        { ...process.env, ...this.host.environment },
-        undefined,
-        (started) => {
-          session = started;
-          this.#trackTransientSession(started, release);
-        },
-      );
-      this.host.assertOpen();
-      const response = await session.request("thread/read", {
-        threadId: latest.native_id,
-        includeTurns: false,
-      });
-      const thread = isObject(response) ? response.thread : null;
-      if (!isObject(thread) || thread.id !== latest.native_id)
-        throw new Error("thread-identity-mismatch");
-      if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
-        throw new Error("codex-context-outside-workspace");
-      return await readManagedQueue(session, latest.native_id, request.limit ?? 100);
-    } finally {
-      try {
-        await session?.close();
-      } finally {
-        if (!session || session.closed) release?.();
-      }
-    }
+  async #nativeQueue(request: z.infer<typeof managedQueueSchema>) {
+    return listManagedCodexNativeQueue(request, this.host, {
+      ownerWait: this.#ownerWait,
+      inactiveRecord: (id) => this.#inactiveRecord(id),
+      runner: (id) => this.#managedRunners.get(id),
+      closeRunner: (id, runner) => this.#closeManagedRunner(id, runner),
+      assertHome: (record) => this.#assertManagedHome(record),
+      cwd: (record) => this.#managedCwd(record),
+      executable: () => this.#codexReader(),
+      trackSession: (session, release) => this.#trackTransientSession(session, release),
+    });
   }
 
   managedUnarchive(value: unknown) {
@@ -2752,6 +2853,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     for (const id of ids) {
       this.#usageLimits.forget(id);
       this.#ownership.delete(id);
+      this.#hostQueue.forget(id);
       this.#catalogObservations.delete(id);
     }
     this.host.catalogChanged?.();
@@ -3510,6 +3612,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         );
       for (const operation of ["queue-start", "worktree-create", "branch-switch"])
         set(operation, false, "native-operation-not-integrated");
+      if (this.#hostQueue.serial.scope(request.sessionId))
+        Object.assign(features, this.#hostQueue.serial.features(request.sessionId, live, controls));
       set(
         "usage-limit-cancel",
         managed && this.#usageLimits.canCancel(record.id),
@@ -3733,6 +3837,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   invalidateUsageLimitDevice(deviceId: string): void {
     this.#usageLimits.invalidateDevice(deviceId);
     this.#ownerWait.invalidateDevice(deviceId);
+    this.#hostQueue.serial.invalidate(deviceId);
   }
 
   /** A short-lived subscription must be recorded even between retirement timer ticks. */
@@ -4487,45 +4592,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         method = request.operation === "steer" ? "turn/steer" : "thread/queue/add";
       } else if (["queue-update", "queue-delete", "queue-reorder"].includes(request.operation)) {
         if (!runner.queueVerified) throw new Error("unsupported-codex-cli-version");
-        const queue = await readManagedQueue(runner.session, record.native_id!, 100);
-        const rows = queue.data.filter(isObject);
-        if (!queue.complete) throw new Error("queue-too-large");
-        if (request.operation === "queue-update") {
-          const target = rows.find((row) => row.id === request.queuedSubmissionId);
-          if (!target) throw new Error("queued-submission-unavailable");
-          if (
-            !Array.isArray(target.input) ||
-            target.input.length !== 1 ||
-            !isObject(target.input[0]) ||
-            target.input[0].type !== "text" ||
-            String(target.input[0].text ?? "").startsWith("User attached file ")
-          )
-            throw new Error("queue-attachments-edit-unsupported");
-          params = {
-            threadId: record.native_id,
-            queuedSubmissionId: request.queuedSubmissionId,
-            input: await this.#managedInput(request, record, runner),
-          };
-          method = "thread/queue/update";
-        } else if (request.operation === "queue-delete") {
-          if (!rows.some((row) => row.id === request.queuedSubmissionId))
-            throw new Error("queued-submission-unavailable");
-          params = { threadId: record.native_id, queuedSubmissionId: request.queuedSubmissionId };
-          method = "thread/queue/delete";
-        } else {
-          const current = rows
-            .map((row) => row.id)
-            .filter((id): id is string => typeof id === "string");
-          const desired = request.queuedSubmissionIds ?? [];
-          if (
-            current.length !== desired.length ||
-            new Set(desired).size !== desired.length ||
-            current.some((id) => !desired.includes(id))
-          )
-            throw new Error("stale-queue-order");
-          params = { threadId: record.native_id, queuedSubmissionIds: desired };
-          method = "thread/queue/reorder";
-        }
+        ({ method, params } = await prepareManagedCodexQueueMutation(
+          request,
+          record.native_id!,
+          runner.session,
+          () => this.#managedInput(request, record, runner),
+        ));
       } else if (request.operation === "rename") {
         if (snapshot.status !== "idle") throw new Error("session-busy");
         assertCodexSessionName(request.name);
@@ -5757,111 +5829,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  async #managedInput(
+  #managedInput(
     request: z.infer<typeof managedControlSchema>,
     record: ManagedRecord,
     runner: ManagedRunner,
   ): Promise<Record<string, unknown>[]> {
-    const rows = request.input
-      ? [...request.input]
-      : request.text !== undefined
-        ? [{ type: "text", text: request.text }]
-        : [];
-    if (request.input && request.text !== undefined) throw new Error("ambiguous-input");
-    if (rows.length === 0 || rows.length > 11) throw new Error("invalid-input-count");
-    for (const reference of request.resourceRefs ?? []) {
-      if (reference.kind === "skill" && reference.id)
-        rows.push({ type: "skill", id: reference.id });
-      else if (
-        (reference.kind === "file" || reference.kind === "directory") &&
-        reference.relativePath
-      )
-        rows.push({
-          type: "computerPath",
-          kind: reference.kind,
-          workspaceRelativePath: reference.relativePath,
-        });
-      else throw new Error("invalid-resource-reference");
-    }
-    if (rows.length > 43) throw new Error("invalid-input-count");
-
-    let textBytes = 0;
-    const result: Record<string, unknown>[] = [];
-    const workspace = canonicalize(record.workspace);
-    const cwd = this.#managedCwd(record);
-    for (const value of rows) {
-      if (!isObject(value)) throw new Error("unsupported-input-type");
-      if (value.type === "text") {
-        if (
-          typeof value.text !== "string" ||
-          !value.text.trim() ||
-          !sessionMessageFits(value.text, SESSION_MESSAGE_LIMITS.bytes)
-        )
-          throw new Error("invalid-text-input");
-        textBytes += Buffer.byteLength(value.text);
-        result.push({ type: "text", text: value.text });
-      } else if (value.type === "localImage") {
-        if (
-          typeof value.path !== "string" ||
-          !path.isAbsolute(value.path) ||
-          value.path.split(path.sep).includes("..")
-        )
-          throw new Error("invalid-image-path");
-        const imagePath = canonicalize(value.path);
-        const image = statSync(imagePath);
-        if (!image.isFile()) throw new Error("attachment-unavailable");
-        if (image.size > 25 * 1024 * 1024) throw new Error("attachment-too-large");
-        result.push({ type: "localImage", path: imagePath });
-      } else if (value.type === "computerPath") {
-        if (typeof value.workspaceRelativePath !== "string")
-          throw new Error("invalid-resource-path");
-        const relative = value.workspaceRelativePath;
-        if (
-          !relative ||
-          Buffer.byteLength(relative, "utf8") > 4096 ||
-          path.isAbsolute(relative) ||
-          relative.includes("\0") ||
-          relative.split(/[\\/]/).some((part) => part === "..")
-        )
-          throw new Error("invalid-resource-path");
-        const resource = canonicalize(path.join(workspace, relative));
-        if (!within(resource, workspace)) throw new Error("resource-outside-workspace");
-        const info = statSync(resource);
-        if (
-          (value.kind === "file" && !info.isFile()) ||
-          (value.kind === "directory" && !info.isDirectory()) ||
-          !["file", "directory"].includes(String(value.kind))
-        )
-          throw new Error("resource-kind-mismatch");
-        const name = path.basename(resource);
-        if (!name) throw new Error("invalid-resource-name");
-        result.push({ type: "mention", name, path: resource });
-      } else if (value.type === "skill") {
-        if (typeof value.id !== "string") throw new Error("invalid-skill-id");
-        const listed = await runner.session.request("skills/list", {
-          cwds: [cwd],
-          forceReload: false,
-        });
-        const data = isObject(listed) && Array.isArray(listed.data) ? listed.data : [];
-        let match: { name: string; path: string } | undefined;
-        for (const entry of data) {
-          if (!isObject(entry) || typeof entry.cwd !== "string") continue;
-          if (pathIdentity(canonicalize(entry.cwd)) !== pathIdentity(cwd)) continue;
-          if (!Array.isArray(entry.skills)) continue;
-          for (const skill of entry.skills) {
-            if (!isObject(skill) || typeof skill.path !== "string") continue;
-            const skillPath = canonicalize(skill.path);
-            const id = createHash("sha256").update(Buffer.from(skillPath, "utf8")).digest("hex");
-            if (id === value.id && skill.enabled === true && typeof skill.name === "string")
-              match = { name: skill.name, path: skillPath };
-          }
-        }
-        if (!match) throw new Error("skill-unavailable");
-        result.push({ type: "skill", ...match });
-      } else throw new Error("unsupported-input-type");
-    }
-    if (textBytes > SESSION_MESSAGE_LIMITS.bytes) throw new Error("input-too-large");
-    return result;
+    return managedCodexInput(request, record, () => this.#managedCwd(record), runner.session);
   }
 
   #recordStartupFailure(
@@ -6036,7 +6009,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         persist,
         (value, result, current) => {
           if (leadAdoption && !verifiedLeadAdoption) return;
-          observeCodexStart(this.host, this.#usageLimits, record.id, current.nativeId, value);
+          observeCodexStart(
+            this.host,
+            this.#usageLimits,
+            record.id,
+            current.nativeId,
+            value,
+            (id, notify) => this.#hostQueue.serial.observeTaskStart(record.id, id, notify),
+          );
           const live = current.snapshot(this.host.runtimeBootId, session.connected);
           const envelope = isObject(value) ? value : {};
           const method = typeof envelope.method === "string" ? envelope.method : "";
@@ -6068,8 +6048,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             );
             this.host.catalogChanged?.();
           }
-          if (method === "turn/completed" && isObject(params.turn))
+          if (method === "turn/completed" && isObject(params.turn)) {
             this.#usageLimits.onTurnCompleted(record.id, session, current.limitedTurn, params.turn);
+            this.#hostQueue.idle(record.id);
+          }
           // A new worker reports its first turn before its native ID is stored.
           if (
             method === "turn/completed" &&
@@ -6158,6 +6140,21 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         captureRunner,
       );
       captureRunner(session);
+      session.on("notification", (value: unknown) => {
+        if (!isObject(value) || value.method !== "thread/status/changed" || !isObject(value.params))
+          return;
+        const { threadId, status } = value.params;
+        if (
+          !startingRunner ||
+          startingRunner !== this.#managedRunners.get(record.id) ||
+          threadId !== startingRunner.state.nativeId ||
+          !isObject(status) ||
+          status.type !== "idle"
+        )
+          return;
+        this.#hostQueue.idle(record.id);
+        this.host.publishConversationEvent?.(record.id, "invalidate", { domains: ["queue"] });
+      });
       this.#usageLimits.trackRunnerAccount(session);
       // The version check above may have tried a CLI whose `--version` it could not read;
       // the release the server reports settles it before the first turn.

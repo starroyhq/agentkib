@@ -58,6 +58,7 @@ export interface ClaudeScheduledSession {
   /** Durable work can be waiting behind a running turn and have no dispatchable next item. */
   pending?: boolean;
   ownershipBlocked?: boolean;
+  hostQueue?: true;
   /**
    * When a continue armed after a usage limit is due (ms since the epoch). The backend resumes
    * the session then, and its continue goes out as scheduled work like any other.
@@ -313,6 +314,7 @@ export class ClaudeHostScheduler {
     return this.invoke({
       operation: "schedule-pause",
       ...(session.agent === "codex" ? { agent: "codex", itemId: session.next.itemId } : {}),
+      ...(session.hostQueue && { hostQueue: true }),
       ...(onlyCurrentItem && {
         itemId: session.next.itemId,
         scheduledRequestId: session.next.requestId,
@@ -469,7 +471,7 @@ export class ClaudeHostScheduler {
       }
       const work = session.next;
       const claude = session.agent === undefined;
-      const codex = session.agent === "codex";
+      const codex = session.agent === "codex" && !session.hostQueue;
       const serial = !claude && !codex;
       const invalidation = this.invalidations.get(work.deviceId);
       // While the pairing-end RPC is outstanding, skip that device and service other queues.
@@ -565,6 +567,7 @@ export class ClaudeHostScheduler {
         const prepared = (await this.invoke({
           operation: "schedule-prepare",
           ...(session.agent === "codex" ? { agent: "codex" } : {}),
+          ...(session.hostQueue && { hostQueue: true }),
           sessionId: session.sessionId,
           itemId: work.itemId,
           deviceId: work.deviceId,
@@ -602,6 +605,7 @@ export class ClaudeHostScheduler {
         const dispatch = this.invoke({
           operation: "schedule-dispatch",
           ...(session.agent === "codex" ? { agent: "codex" } : {}),
+          ...(session.hostQueue && { hostQueue: true }),
           sessionId: session.sessionId,
           itemId: work.itemId,
           deviceId: work.deviceId,
@@ -625,8 +629,8 @@ export class ClaudeHostScheduler {
             rejection !== "unknown" &&
             (reason === REMOTE_ERROR_CODES.workerRemoved ||
               (serial &&
-                reason === REMOTE_ERROR_CODES.accessChanged &&
-                outcome?.completed === true))
+                ((reason === REMOTE_ERROR_CODES.accessChanged && outcome?.completed === true) ||
+                  (reason === REMOTE_ERROR_CODES.delegationPaused && paused === false))))
           ) {
             trace(rejection, reason, paused, outcome);
             continue;

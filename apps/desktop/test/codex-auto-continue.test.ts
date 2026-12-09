@@ -2667,6 +2667,100 @@ describe("Codex start probes", () => {
 });
 
 describe("Codex queued messages", () => {
+  async function mixedQueue() {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    for (const text of ["First hosted", "Second hosted"])
+      expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+    const native = [{ id: "legacy-native-item" }];
+    f.intercept((method) => {
+      if (method === "thread/queue/list") return { data: native, nextCursor: null };
+    });
+    const queue = (limit?: number) =>
+      (f.web.codexSessionProvider() as CodexSessionProvider).queue({
+        operation: "queue-list",
+        sessionId: f.summary.id,
+        ...(limit !== undefined && { limit }),
+      });
+    const { data } = await queue();
+    return { f, native, queue, ids: data.map(({ id }) => id as string) };
+  }
+
+  it("reorders the hosted suffix without touching the native prefix", async () => {
+    const { f, native, queue, ids } = await mixedQueue();
+    const [nativeItem, first, second] = ids;
+    expect(nativeItem).toBe("legacy-native-item");
+    const state = await f.live();
+    const requestId = randomUUID();
+    const reorder = (queuedSubmissionIds: Array<string | undefined>) =>
+      f.sendWithState(state, {
+        operation: "queue-reorder",
+        text: undefined,
+        requestId,
+        queuedSubmissionIds,
+      });
+    const accepted = await reorder([nativeItem, second, first]);
+    expect(accepted).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect((await queue()).data.map(({ id }) => id)).toEqual([nativeItem, second, first]);
+
+    native.splice(0);
+    expect(await reorder([nativeItem, second, first])).toEqual(accepted);
+    await expect(reorder(["changed-legacy-item", second, first])).rejects.toThrow(
+      "request-id-reused-with-different-input",
+    );
+    expect(f.methods).not.toContain("thread/queue/reorder");
+  });
+
+  it("projects a truncated mixed queue as incomplete", async () => {
+    const { native, queue, ids } = await mixedQueue();
+    expect(await queue()).toMatchObject({ complete: true });
+    expect(await queue(2)).toMatchObject({
+      complete: false,
+      data: [{ id: ids[0] }, { id: ids[1] }],
+    });
+
+    native.push({ id: "second-legacy-item" });
+    expect(await queue(1)).toMatchObject({
+      complete: false,
+      data: [{ id: ids[0] }],
+    });
+  });
+
+  it.each(["cross-source move", "truncated desired", "duplicate", "incomplete evidence"])(
+    "rejects a mixed reorder with %s before any write",
+    async (scenario) => {
+      const { f, queue, ids } = await mixedQueue();
+      const [nativeItem, first, second] = ids;
+      let order = [nativeItem, second, first];
+      if (scenario === "cross-source move") order = [second, nativeItem, first];
+      if (scenario === "truncated desired") order = [nativeItem, second];
+      if (scenario === "duplicate") order = [nativeItem, second, second];
+      if (scenario === "incomplete evidence")
+        f.intercept((method) => {
+          if (method === "thread/queue/list")
+            return {
+              data: Array.from({ length: 101 }, (_, index) => ({ id: `legacy-${index}` })),
+              nextCursor: null,
+            };
+        });
+      expect(
+        await f.send({
+          operation: "queue-reorder",
+          text: undefined,
+          queuedSubmissionIds: order,
+        }),
+      ).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "stale-queue-order",
+      });
+      expect(f.methods).not.toContain("thread/queue/reorder");
+      if (scenario !== "incomplete evidence")
+        expect((await queue()).data.map(({ id }) => id)).toEqual(ids);
+    },
+  );
+
   it("are not offered by a CLI without thread/queue, such as 0.147.0", async () => {
     const f = fixture();
     f.withoutQueue();
@@ -3351,6 +3445,82 @@ describe("Codex indexed native execution policy", () => {
     ).toMatchObject({ controlOutcome: "not-dispatched", reason });
     expect(f.methods).not.toContain("thread/resume");
     expect(f.methods).not.toContain("turn/start");
+  });
+
+  it("returns a busy item to the head and waits for a native idle event before a second add", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "Host task" })).toMatchObject({
+      accepted: true,
+    });
+    f.servers.at(-1)!.complete({ status: "completed" });
+    let busy = true;
+    f.intercept((method) => {
+      if (method === "thread/queue/start") {
+        if (busy)
+          return new CodexAppServerError({
+            code: -32600,
+            message: "thread already has an active or pending turn",
+          });
+        return { turn: { id: "host-turn", status: "inProgress" } };
+      }
+      if (method === "thread/queue/delete") return { deleted: true };
+    });
+    const dispatch = async () => {
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: expect.anything() });
+      const { itemId, deviceId, requestId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        itemId,
+        deviceId,
+        requestId,
+        expectedRevision: row!.revision,
+        runtimeBootId: row!.runtimeBootId,
+      };
+      const prepared = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(prepared).toMatchObject({ accepted: true, permitId: expect.any(String) });
+      return provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      });
+    };
+    expect(await dispatch()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(await provider.ownerWaitScheduleList()).toMatchObject([{ pending: true, next: null }]);
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+
+    busy = false;
+    const server = f.servers.at(-1)!;
+    server.emit("notification", {
+      method: "thread/status/changed",
+      params: { threadId: nativeId, status: { type: "idle" } },
+    });
+    expect(await dispatch()).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(
+      f.methods.filter((method) => /^thread\/queue\/(add|start|delete)$/.test(method)),
+    ).toEqual([
+      "thread/queue/add",
+      "thread/queue/start",
+      "thread/queue/delete",
+      "thread/queue/add",
+      "thread/queue/start",
+    ]);
+    const adds = f.requests.filter(({ method }) => method === "thread/queue/add");
+    expect(adds[0]!.params).toMatchObject({ input: [{ type: "text", text: "Host task" }] });
+    expect(adds[1]!.params).toMatchObject({ input: [{ type: "text", text: "Host task" }] });
+    expect(adds[0]!.params).not.toHaveProperty(
+      "clientUserMessageId",
+      (adds[1]!.params as Record<string, unknown>).clientUserMessageId,
+    );
   });
 
   it("requires an explicit next-turn policy when history cannot confirm it", async () => {
@@ -9272,13 +9442,13 @@ describe("a managed Codex turn that meets the usage limit", () => {
   const message =
     "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again at 3:05 PM.";
   const limitError = { message, codexErrorInfo: "usageLimitExceeded" };
-  function meetLimit(f: ReturnType<typeof fixture>) {
+  function meetLimit(f: ReturnType<typeof fixture>, turnId = "new-turn") {
     const server = f.servers.at(-1)!;
     server.emit("notification", {
       method: "error",
-      params: { threadId: nativeId, turnId: "new-turn", willRetry: false, error: limitError },
+      params: { threadId: nativeId, turnId, willRetry: false, error: limitError },
     });
-    server.complete({ status: "failed", error: limitError });
+    server.complete({ id: turnId, status: "failed", error: limitError });
   }
   const windows = (resetsAt: number) => ({
     rateLimits: {
@@ -9298,6 +9468,231 @@ describe("a managed Codex turn that meets the usage limit", () => {
         experimentalEnabled: true,
       })) as { features: Record<string, { available: boolean; reason?: string }> }
     ).features;
+
+  it("keeps three queued inputs in the host while waiting for the quota read", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const reading = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<ReturnType<typeof windows>>();
+    f.intercept((method) => {
+      if (method !== "account/rateLimits/read") return;
+      reading.resolve();
+      return reply.promise;
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    for (const text of ["P", "Q", "R"]) {
+      expect(await f.sendWithState(await f.live(), { operation: "queue-add", text })).toMatchObject(
+        {
+          accepted: true,
+        },
+      );
+    }
+    meetLimit(f);
+    try {
+      await reading.promise;
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimitPending: true,
+      });
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toEqual([]);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      expect(await provider.ownerWaitScheduleList()).toMatchObject([
+        { hostQueue: true, pending: true, next: null },
+      ]);
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id }),
+      ).toMatchObject({
+        data: [{ text: "P" }, { text: "Q" }, { text: "R" }],
+      });
+    } finally {
+      reply.resolve(windows(Math.floor(Date.now() / 1000) + 86_400));
+    }
+  });
+
+  it.each([
+    ["0.147.0", false, "host"],
+    ["0.148.0", true, "host"],
+    ["0.167.0", true, "host"],
+    ["0.167.0-alpha.1", true, "native"],
+    ["0.167.1", true, "native"],
+    ["0.168.0", true, "native"],
+  ])("takes queue ownership on verified Codex %s only", async (version, native, owner) => {
+    const f = fixture();
+    f.setServerUserAgent(`agentkib/${version}`);
+    if (!native) f.withoutQueue();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "host ownership" })).toMatchObject({
+      accepted: true,
+    });
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(
+      owner === "host" ? 0 : 1,
+    );
+  });
+
+  it("keeps a lost native add fenced until a new writer can read the same thread", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    f.setReadTurns([{ id: "finished-turn", status: "completed", itemsView: "full", items: [] }]);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const writer = f.servers.at(-1)!;
+    for (const text of ["Unconfirmed add", "Next"])
+      expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+    writer.complete();
+    const [row] = await provider.ownerWaitScheduleList();
+    expect(row).toMatchObject({ hostQueue: true, paused: false, next: { kind: "queue" } });
+    const { itemId, requestId, deviceId } = row!.next!;
+    const request = {
+      agent: "codex",
+      hostQueue: true,
+      sessionId: row!.sessionId,
+      runtimeBootId: row!.runtimeBootId,
+      expectedRevision: row!.revision,
+      itemId,
+      requestId,
+      deviceId,
+    };
+    const permit = await provider.ownerWaitSchedule({ ...request, operation: "schedule-prepare" });
+    f.intercept((method) => {
+      if (method === "thread/queue/add") return new Error("lost add reply");
+    });
+    expect(
+      await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      }),
+    ).toMatchObject({ controlOutcome: "unknown" });
+    expect(await provider.ownerWaitScheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: row!.sessionId }),
+    ).toMatchObject({ data: [{ id: itemId, requestId, status: "unknown" }, { text: "Next" }] });
+
+    await writer.close();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 5_000);
+    try {
+      expect(await provider.ownerWaitScheduleList()).toMatchObject([{ paused: true, next: null }]);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(f.servers.at(-1)).not.toBe(writer);
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: row!.sessionId }),
+    ).toMatchObject({ paused: true, data: [{ text: "Next" }] });
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+    expect(f.methods).not.toContain("thread/queue/start");
+  });
+
+  it.each(["native queue", "legacy start"] as const)(
+    "charges a hosted Codex turn to the actual permit device via %s",
+    async (mode) => {
+      const quotaPublished = Promise.withResolvers<void>();
+      const f = fixture(false, undefined, {}, (_id, type, live) => {
+        if (type === "state" && live.usageLimit) quotaPublished.resolve();
+      });
+      f.setServerUserAgent(`agentkib/${mode === "native queue" ? "0.167.0" : "0.147.0"}`);
+      if (mode === "legacy start") f.withoutQueue();
+      f.setRateLimits(windows(Math.floor(Date.now() / 1000) + 3600));
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send({ deviceId: "device-a", text: "First" })).toMatchObject({
+        accepted: true,
+      });
+      expect(
+        await f.send({ operation: "queue-add", deviceId: "device-b", text: "Hosted input" }),
+      ).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { deviceId: "device-b" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      const turn = { id: "hosted-turn", status: "inProgress" };
+      const reply = Promise.withResolvers<{ turn: typeof turn }>();
+      f.intercept((method, _params, server) => {
+        if (mode === "legacy start" && method === "turn/start") return { turn };
+        if (mode === "native queue" && method === "thread/queue/start") {
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn },
+          });
+          server.emit("notification", {
+            method: "item/started",
+            params: {
+              threadId: nativeId,
+              turnId: turn.id,
+              item: { id: requestId, type: "userMessage", clientId: requestId },
+            },
+          });
+          meetLimit(f, turn.id);
+          return reply.promise;
+        }
+      });
+
+      const dispatch = provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: true,
+      });
+      try {
+        if (mode === "native queue") {
+          // Native can send its terminal before it acknowledges the queue/start RPC.
+          await Promise.race([
+            quotaPublished.promise,
+            dispatch.then((result) => {
+              throw new Error(JSON.stringify(result));
+            }),
+          ]);
+        } else {
+          expect(await dispatch).toMatchObject({ accepted: true });
+          meetLimit(f, turn.id);
+          await quotaPublished.promise;
+        }
+        const held = () => readManagedUsageLimit(f.root, f.summary.id)?.limit;
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: null,
+          continueAt: expect.any(Number),
+        });
+        f.web.invalidateUsageLimitDevice("device-a");
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: null,
+          continueAt: expect.any(Number),
+        });
+        f.web.invalidateUsageLimitDevice("device-b");
+        expect(held()).toMatchObject({
+          deviceId: "device-b",
+          manual: "cancelled",
+          continueAt: null,
+        });
+      } finally {
+        reply.resolve({ turn });
+        await dispatch;
+      }
+      expect(f.methods.filter((method) => method === "thread/queue/start")).toHaveLength(
+        mode === "native queue" ? 1 : 0,
+      );
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
+        mode === "native queue" ? 1 : 2,
+      );
+    },
+  );
 
   it("keeps the Worker on quota hold while the native account limit is being read", async () => {
     const f = fixture();

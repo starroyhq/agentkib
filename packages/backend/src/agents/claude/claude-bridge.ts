@@ -2034,6 +2034,7 @@ export class ClaudeBridge {
 
   /** Whether this session's terminal can take a Project Agent's tools now. */
   leadCapable(sessionId: string): boolean {
+    if (this.options.strictManagedOwnership) return false;
     const connection = this.#connections.get(sessionId);
     return connection?.leadTools === true && this.#leadConnected(sessionId, connection);
   }

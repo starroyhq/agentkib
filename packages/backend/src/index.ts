@@ -1035,8 +1035,7 @@ export class TypeScriptBackend {
           this.#laneHost(store, dataDir, leadOwner.bootId),
           (sessionId) =>
             (claudeExecution(sessionId) === "terminal"
-              ? !leadOwner.strictManagedOwnership &&
-                this.#claudeBridge?.leadCapable(sessionId) === true
+              ? this.#claudeBridge?.leadCapable(sessionId) === true
               : claudeExecution(sessionId) === "agentkib") ||
             codex(sessionId) ||
             dsh(sessionId) ||

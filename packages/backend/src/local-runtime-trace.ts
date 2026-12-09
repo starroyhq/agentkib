@@ -94,6 +94,7 @@ const traceStages = [
   "quit-work-prepare",
   "quit-work-candidate",
   "quit-work-check",
+  "quit-work-account-timeout",
   "quit-work-dispatch",
   "quit-work-reconcile",
   "quit-work-bookkeeping",

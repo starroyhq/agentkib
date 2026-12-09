@@ -154,6 +154,7 @@ import {
   type CodexQuitEvidence,
 } from "./codex-quit-work";
 import {
+  assertCodexRunnerAccount,
   assertCodexSendAccount,
   CODEX_ACCOUNT_READ,
   CODEX_ACCOUNT_READ_PARAMS,
@@ -4878,10 +4879,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         try {
           const session = runner.session;
-          const verify = () =>
-            assertCodexSendAccount(session, this.#assertManagedHome(record), () =>
-              session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, 2_500),
-            );
+          const verify = (retryTimeout?: boolean) =>
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), retryTimeout);
           if (
             checkAuth &&
             !quitResume &&

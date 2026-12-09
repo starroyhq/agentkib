@@ -263,6 +263,7 @@ export function rebaseHistoryPagination(
   expired: HistoryPaginationTicket,
   latest: ConversationEventPage,
   readOrder: number,
+  normalize?: (page: ConversationEventPage) => ConversationEventPage,
 ): boolean {
   const active = state.ranges.at(-1);
   if (
@@ -275,7 +276,7 @@ export function rebaseHistoryPagination(
     return false;
   observeHistorySource(state, latest);
   resetRanges(state);
-  recordLatestHistoryPage(state, latest, readOrder, false);
+  recordLatestHistoryPage(state, normalize?.(latest) ?? latest, readOrder, false);
   return true;
 }
 
@@ -284,6 +285,7 @@ export function applyHistoryPagination(
   state: HistoryPagination,
   ticket: HistoryPaginationTicket,
   page: ConversationEventPage,
+  normalize?: (page: ConversationEventPage) => ConversationEventPage,
 ): boolean {
   const source = conversationBlockSourceScope(page.block_source_scope);
   if (
@@ -294,6 +296,7 @@ export function applyHistoryPagination(
   const index = state.ranges.findIndex((range) => range.id === ticket.rangeId);
   const range = state.ranges[index];
   if (!range || range.cursor !== ticket.cursor || range.version !== ticket.version) return false;
+  page = normalize?.(page) ?? page;
   const stopAt = range.stopAt;
   const connected =
     stopAt !== undefined &&

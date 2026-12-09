@@ -19,6 +19,7 @@ import {
   visibleConversationBlock,
   type NativeBlockScopes,
 } from "./block-overlays";
+import type { ConversationAddresses } from "./conversation-addresses";
 
 export { nativeIdOfClaudeFollowerTool };
 export { conversationBlockSourceScope };
@@ -206,6 +207,7 @@ export function reduceSessionStreamEvent<Live extends object>(
   event: SessionStreamEvent<Live>,
   nativeBlockScopes?: NativeBlockScopes,
   blockSourceScope?: string,
+  addresses?: ConversationAddresses,
 ): ConversationState<Live> {
   if (event.sessionId !== state.sessionId) return state;
   if (event.protocolVersion !== 2) return resync(state, "incompatible-protocol");
@@ -236,19 +238,24 @@ export function reduceSessionStreamEvent<Live extends object>(
     const keepSettled = sameEpoch && blockHistoryEpoch === state.blockHistoryEpoch;
     const settled = keepSettled ? state.settledBlocks : undefined;
     const sameBlockSource = sameRuntime && blockHistoryEpoch === state.blockHistoryEpoch;
+    if (!foreignSource && addresses) {
+      if (!sameRuntime) addresses.reset();
+      addresses.acceptSource(existingSource ?? snapshotSource);
+    }
+    const observed = removeForeignConversationStreamRows(
+      event.payload.items ?? [],
+      sameBlockSource ? nativeBlockScopes : undefined,
+      sameBlockSource ? existingSource : undefined,
+    );
     const items = foreignSource
       ? state.items
       : mergeStreamItems(
           [],
           reconcileConversationSnapshot(
             state.items,
-            removeForeignConversationStreamRows(
-              event.payload.items ?? [],
-              sameBlockSource ? nativeBlockScopes : undefined,
-              sameBlockSource ? existingSource : undefined,
-            ),
+            addresses?.rows(observed) ?? observed,
             settled,
-            event.payload.removedItemIds,
+            addresses?.removed(event.payload.removedItemIds) ?? event.payload.removedItemIds,
             event.payload.removedTurnIds,
           ),
         );
@@ -308,11 +315,14 @@ export function reduceSessionStreamEvent<Live extends object>(
             : state.streamText,
       };
     case "item-upsert": {
-      const item = event.payload;
+      let item = event.payload;
       if (foreignStream && conversationBlockIdentity(item.block_identity)?.scope !== currentSource)
         return next;
       if (item.ephemeral === true && item.block_identity === null)
-        return { ...next, items: withdrawUnprovedBlock(state.items, item.id) };
+        return {
+          ...next,
+          items: withdrawUnprovedBlock(state.items, addresses?.address(item.id) ?? item.id),
+        };
       if (
         foreignConversationBlock(
           nativeBlockScopes,
@@ -325,6 +335,7 @@ export function reduceSessionStreamEvent<Live extends object>(
       const key = conversationBlockKey(item);
       if (item.ephemeral === true && key !== undefined && state.settledBlocks?.has(key))
         return next;
+      item = addresses?.row(item) ?? item;
       const settledBlocks = rememberSettledBlocks(state.settledBlocks, [item]);
       return {
         ...next,
@@ -338,17 +349,22 @@ export function reduceSessionStreamEvent<Live extends object>(
         invalidatedDomains: [...new Set([...state.invalidatedDomains, ...event.payload.domains])],
       };
     case "text-delta": {
-      const { text, offset, itemId, turnId, ephemeral, block_identity } = event.payload;
+      const { text, offset, turnId, ephemeral, block_identity } = event.payload;
+      let { itemId } = event.payload;
       const identity = conversationBlockIdentity(block_identity);
       if (foreignStream && identity?.scope !== currentSource) return next;
       if (block_identity === null && itemId)
-        return { ...next, items: withdrawUnprovedBlock(state.items, itemId) };
+        return {
+          ...next,
+          items: withdrawUnprovedBlock(state.items, addresses?.address(itemId) ?? itemId),
+        };
       if (foreignConversationBlock(nativeBlockScopes, turnId, identity, currentSource)) return next;
       if (block_identity !== undefined && (identity?.kind !== "text" || !itemId)) return next;
       const key = identity
         ? conversationBlockKey({ kind: "agent-message", block_identity: identity })
         : undefined;
       if (key !== undefined && state.settledBlocks?.has(key)) return next;
+      itemId = addresses?.delta(event.payload).itemId ?? itemId;
       const identified =
         key === undefined
           ? undefined
@@ -436,8 +452,11 @@ export function createConversationStore<Live extends object = Record<string, unk
       event: SessionStreamEvent<Live>,
       nativeBlockScopes?: NativeBlockScopes,
       blockSourceScope?: string,
+      addresses?: ConversationAddresses,
     ) {
-      publish(reduceSessionStreamEvent(state, event, nativeBlockScopes, blockSourceScope));
+      publish(
+        reduceSessionStreamEvent(state, event, nativeBlockScopes, blockSourceScope, addresses),
+      );
       return state;
     },
     /** A verified HTTP page can settle display identities without advancing the stream. */

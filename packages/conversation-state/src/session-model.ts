@@ -15,6 +15,7 @@ import {
   type NativeBlockScopes,
 } from "./block-overlays";
 import type { ConversationItem } from "./index";
+import { ConversationAddresses } from "./conversation-addresses";
 import {
   createHistoryPagination,
   observeHistorySource,
@@ -148,6 +149,7 @@ export function retainHistoryForSource(
 
 export interface NativeCoverage {
   items: ConversationEvent[];
+  addresses?: ConversationAddresses;
   authoritativeTurnIds: string[];
   /** Witnesses carried by the snapshot that declared this coverage. */
   authoritativeBlockScopes?: NativeBlockScopes;
@@ -162,6 +164,19 @@ export interface NativeCoverage {
   historyRecoveryFailed?: boolean;
   historyReads?: { issued: number; applied: number; failed: number };
   historyPagination?: HistoryPagination;
+}
+
+export function conversationAddresses(coverage: NativeCoverage): ConversationAddresses {
+  return (coverage.addresses ??= new ConversationAddresses());
+}
+
+export function normalizeHistoryPage(
+  coverage: NativeCoverage,
+  page: ConversationEventPage,
+): ConversationEventPage {
+  const addresses = conversationAddresses(coverage);
+  addresses.acceptSource(coverage.historyPagination?.blockSourceScope);
+  return { ...page, events: addresses.rows(page.events) };
 }
 
 /** Accept the source of a verified latest read without carrying old snapshot deletions across files. */

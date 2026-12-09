@@ -24,6 +24,8 @@ import {
   snapshotRowKeys,
   type NativeCoverage,
   createHistoryPagination,
+  conversationAddresses,
+  normalizeHistoryPage,
   recordLatestHistoryPage,
   observeNativeHistorySource,
   rememberNativeBlockScopes,
@@ -223,7 +225,7 @@ export function useSessionLive({
       const duringSettings = isSettingsWriteActive?.(id);
       void client
         .events(id)
-        .then((page) => {
+        .then((rawPage) => {
           if (!current()) return;
           // Completion can publish coverage after its history invalidation.
           // Preserve the newer native state and finish that read after it.
@@ -242,7 +244,8 @@ export function useSessionLive({
           // Snapshot raw identities before registering this response. Rollback
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
-          const replacedSource = observeNativeHistorySource(nativeCoverage.current, page);
+          const replacedSource = observeNativeHistorySource(nativeCoverage.current, rawPage);
+          const page = normalizeHistoryPage(nativeCoverage.current, rawPage);
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
           const previousItems = store.getSnapshot().items;
           const projected = store.reconcileNativeBlockScopes(
@@ -639,10 +642,12 @@ export function useSessionLive({
               sourceItems = previous.items;
               nativeCoverage.current.items = previous.items;
             }
+            const addresses = conversationAddresses(nativeCoverage.current);
             const next = store.dispatch(
               event,
               pagination?.nativeBlockScopes,
               pagination?.blockSourceScope,
+              addresses,
             );
             if (next.resyncRequired) {
               resync();
@@ -690,6 +695,7 @@ export function useSessionLive({
               // A new boot's explicit source or a cache epoch reset invalidates the old pages.
               nativeCoverage.current = {
                 items: [],
+                addresses,
                 authoritativeTurnIds: [],
                 removedTurnIds: [],
                 historyCacheEpoch,
@@ -795,7 +801,7 @@ export function useSessionLive({
                 );
               };
               const removedIds =
-                event.type === "snapshot" ? (event.payload.removedItemIds ?? []) : [];
+                event.type === "snapshot" ? addresses.removed(event.payload.removedItemIds) : [];
               const retiredPreviews = new Set(removedIds.map(nativeIdOfClaudeFollowerTool));
               const withdrawn =
                 event.type === "item-upsert" &&
@@ -808,6 +814,7 @@ export function useSessionLive({
               sourceItems = next.items;
               nativeCoverage.current = {
                 items: next.items,
+                addresses,
                 authoritativeTurnIds:
                   event.type === "snapshot"
                     ? (event.payload.authoritativeTurnIds ?? [])
@@ -848,7 +855,9 @@ export function useSessionLive({
                     (page?.events ?? []).filter(
                       (item) =>
                         (!item.turn_id || !removedTurns.has(item.turn_id)) &&
-                        (!item.ephemeral || item.id !== withdrawn) &&
+                        (!item.ephemeral ||
+                          !withdrawn ||
+                          item.id !== addresses.address(withdrawn)) &&
                         (!item.ephemeral ||
                           item.kind !== "tool-summary" ||
                           !retiredPreviews.has(item.id)) &&

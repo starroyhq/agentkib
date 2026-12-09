@@ -19,6 +19,7 @@ import {
   loadEarlierHistoryBatch,
   mergeConversationItems,
   mergeLatestHistoryWarnings,
+  normalizeHistoryPage,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   oldestIncompleteHistoryTurn,
@@ -48,14 +49,16 @@ export function historyBeforeRefresh(
   sameDelivery: boolean,
 ) {
   const changedSource = observeNativeHistorySource(coverage, incoming);
+  const page = normalizeHistoryPage(coverage, incoming);
   const items = removeSupersededHistoryRows(
     previous?.events ?? [],
-    sameDelivery ? incoming.events : [],
+    sameDelivery ? page.events : [],
   );
   const pagination = coverage.historyPagination;
   const previousItems = changedSource ? [] : retainHistoryForSource(items, pagination);
   const anchored = previousItems.some(({ id }) => pagination?.rawHistoryIds?.has(id));
   return {
+    page,
     changedSource,
     previousItems,
     direction: pagination?.persisted.size || anchored ? ("latest" as const) : ("older" as const),
@@ -335,15 +338,24 @@ export function createEarlierSessionHistory({
             const delivered = liveDelivery.current;
             const latest = await history.read(id, g, historyCacheEpoch);
             const sourceBeforeRebase = pagination.blockSourceScope;
+            const coverage = nativeCoverage.current;
+            let normalized: ConversationEventPage | undefined;
             if (stillCurrent() && latest?.type === "busy")
               history.failed(latest.error, latest.attempt, g);
             if (
               !stillCurrent() ||
               latest?.type !== "page" ||
-              !rebaseHistoryPagination(pagination, ticket, latest.page, latest.attempt.id)
+              !rebaseHistoryPagination(
+                pagination,
+                ticket,
+                latest.page,
+                latest.attempt.id,
+                (page) => (normalized = normalizeHistoryPage(coverage, page)),
+              ) ||
+              !normalized
             )
               return;
-            const coverage = nativeCoverage.current;
+            const page = normalized;
             const replacedSource = reconcileHistoryCoverage(coverage, sourceBeforeRebase);
             const hadHistoryError = coverage.historyRecoveryFailed;
             history.complete(coverage, latest.attempt);
@@ -356,12 +368,12 @@ export function createEarlierSessionHistory({
                 ? []
                 : retainHistoryForSource(previous?.events ?? [], pagination);
               return {
-                ...latest.page,
+                ...page,
                 events: mergeNativeCoverage(
                   mergeConversationItems(
                     mergeOrderedPersistedHistory(
                       retained,
-                      latest.page.events,
+                      page.events,
                       "latest",
                       coverage.preserveItemsOutsideCoverage,
                     ),
@@ -369,7 +381,7 @@ export function createEarlierSessionHistory({
                       retained.filter(
                         (item) => delivered !== liveDelivery.current || item.ephemeral,
                       ),
-                      latest.page.events,
+                      page.events,
                       coverage.preserveItemsOutsideCoverage,
                     ),
                   ),
@@ -378,7 +390,7 @@ export function createEarlierSessionHistory({
                 next_cursor: nextCursor,
                 warnings: mergeLatestHistoryWarnings(
                   previous?.warnings.filter((warning) => warning !== "TRANSCRIPT_SCAN_BUDGET"),
-                  latest.page.warnings,
+                  page.warnings,
                 ),
               };
             });
@@ -391,9 +403,18 @@ export function createEarlierSessionHistory({
             return;
           }
           if (historyRead?.type !== "page") return;
-          const { page: older, attempt } = historyRead;
+          let { page: older } = historyRead;
+          const { attempt } = historyRead;
           const wasActiveCursor = historyPaginationCursor(pagination) === cursor;
-          if (!applyHistoryPagination(pagination, ticket, older)) return;
+          if (
+            !applyHistoryPagination(
+              pagination,
+              ticket,
+              older,
+              (page) => (older = normalizeHistoryPage(nativeCoverage.current, page)),
+            )
+          )
+            return;
           const nextCursor = historyPaginationCursor(pagination);
           const hadHistoryError = nativeCoverage.current.historyRecoveryFailed;
           history.complete(nativeCoverage.current, attempt);

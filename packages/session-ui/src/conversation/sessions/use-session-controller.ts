@@ -111,6 +111,7 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
+  normalizeHistoryPage,
   publishSessionInvalidation,
   subscribeSessionInvalidation,
 } from "@agentkib/conversation-state";
@@ -1282,7 +1283,7 @@ export function useSessionController<Words extends ControllerWords>(
               historyRead?.type !== "page"
             )
               return historyRead;
-            const { page: history, attempt } = historyRead;
+            const { page: rawHistory, attempt } = historyRead;
             const coverage = nativeCoverage.current;
             completeHistoryRead(nativeCoverage.current, attempt);
             if (epoch === readinessEpoch.current)
@@ -1292,12 +1293,12 @@ export function useSessionController<Words extends ControllerWords>(
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
               const sameDelivery = delivered === liveDelivery.current;
-              const { changedSource, previousItems, direction } = historyBeforeRefresh(
-                coverage,
-                previous,
-                history,
-                sameDelivery,
-              );
+              const {
+                page: history,
+                changedSource,
+                previousItems,
+                direction,
+              } = historyBeforeRefresh(coverage, previous, rawHistory, sameDelivery);
               // Admission contention does not invalidate loaded history. A
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
@@ -1898,7 +1899,7 @@ export function useSessionController<Words extends ControllerWords>(
         cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
           ? warmStreams.peek(scope, id)
           : undefined;
-      setPage(cachedPage);
+      setPage(cachedPage && normalizeHistoryPage(nativeCoverage.current, cachedPage));
       setLive(warm?.state.live, warm ? warmStreams.peekParkedLive(id) : undefined);
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
@@ -1938,14 +1939,15 @@ export function useSessionController<Words extends ControllerWords>(
               historyRead?.type !== "page"
             )
               return historyRead;
-            const { page: history, attempt } = historyRead;
+            const { page: rawHistory, attempt } = historyRead;
             if (historyCacheEpoch === nativeCoverage.current.historyCacheEpoch) {
               const pagination = (nativeCoverage.current.historyPagination ??=
                 createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
-              if (isOlderSourcePage(pagination, history, attempt)) return historyRead;
+              if (isOlderSourcePage(pagination, rawHistory, attempt)) return historyRead;
               const replacedSource =
-                !newerHistory && observeNativeHistorySource(nativeCoverage.current, history);
+                !newerHistory && observeNativeHistorySource(nativeCoverage.current, rawHistory);
+              const history = normalizeHistoryPage(nativeCoverage.current, rawHistory);
               const nextCursor = recordLatestHistoryPage(
                 pagination,
                 history,

@@ -647,56 +647,60 @@ describe("independent history display", () => {
     ]);
   });
 
-  it("reconciles a Codex wire ID change without interrupting older history", async () => {
-    const host = await fixture(false, "codex");
-    const original = {
-      ...page("Synthetic user input", "event-offset").events[0],
-      kind: "user-message" as const,
-      turn_id: "turn",
-      block_identity: {
-        scope: "a".repeat(22),
-        message: "b".repeat(22),
-        index: 0,
-        kind: "text" as const,
-      },
-    };
-    const pending = page("Live and not yet recorded", "pending").events[0];
-    const older = deferred<ConversationEventPage>();
-    const events = vi
-      .spyOn(host.client, "events")
-      .mockResolvedValueOnce({ events: [original], warnings: [], next_cursor: "older" })
-      .mockReturnValueOnce(older.promise);
-    await act(async () => host.result.current.choose("first"));
-    host.emit(0, "snapshot", {
-      live: { ...live(), executionMode: "codex-managed" },
-      items: [],
-      preserveItemsOutsideCoverage: true,
-    });
-    host.emit(1, "item-upsert", pending);
+  it.each(["event-offset", "native-item"])(
+    "keeps display address %s while the Codex wire changes during an earlier read",
+    async (firstAddress) => {
+      const replacement = firstAddress === "event-offset" ? "native-item" : "event-offset";
+      const host = await fixture(false, "codex");
+      const original = {
+        ...page("Synthetic user input", firstAddress).events[0],
+        kind: "user-message" as const,
+        turn_id: "turn",
+        block_identity: {
+          scope: "a".repeat(22),
+          message: "b".repeat(22),
+          index: 0,
+          kind: "text" as const,
+        },
+      };
+      const pending = page("Live and not yet recorded", "pending").events[0];
+      const older = deferred<ConversationEventPage>();
+      const events = vi
+        .spyOn(host.client, "events")
+        .mockResolvedValueOnce({ events: [original], warnings: [], next_cursor: "older" })
+        .mockReturnValueOnce(older.promise);
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", {
+        live: { ...live(), executionMode: "codex-managed" },
+        items: [],
+        preserveItemsOutsideCoverage: true,
+      });
+      host.emit(1, "item-upsert", pending);
 
-    let loadOlder!: Promise<void>;
-    act(() => {
-      loadOlder = host.result.current.earlier();
-    });
-    await waitFor(() => expect(events).toHaveBeenLastCalledWith("first", "older"));
-    host.emit(2, "item-upsert", { ...original, id: "native-item" });
-    expect(host.result.current.page?.next_cursor).toBe("older");
-    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
-      "native-item",
-      "pending",
-    ]);
+      let loadOlder!: Promise<void>;
+      act(() => {
+        loadOlder = host.result.current.earlier();
+      });
+      await waitFor(() => expect(events).toHaveBeenLastCalledWith("first", "older"));
+      host.emit(2, "item-upsert", { ...original, id: replacement });
+      expect(host.result.current.page?.next_cursor).toBe("older");
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        firstAddress,
+        "pending",
+      ]);
 
-    await act(async () => {
-      older.resolve({ ...page("Previous page", "previous"), next_cursor: "even-older" });
-      await loadOlder;
-    });
-    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
-      "previous",
-      "native-item",
-      "pending",
-    ]);
-    expect(host.result.current.page?.next_cursor).toBe("even-older");
-  });
+      await act(async () => {
+        older.resolve({ ...page("Previous page", "previous"), next_cursor: "even-older" });
+        await loadOlder;
+      });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        "previous",
+        firstAddress,
+        "pending",
+      ]);
+      expect(host.result.current.page?.next_cursor).toBe("even-older");
+    },
+  );
 
   it("keeps a newly recovered older tool before a retained later reply during a Codex ID switch", async () => {
     const host = await fixture(false, "codex");
@@ -739,9 +743,10 @@ describe("independent history display", () => {
     host.emit(2, "snapshot", {
       ...snapshot,
       items: [{ ...original, id: "native-item" }, recovered],
+      removedItemIds: [original.id],
     });
     expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
-      "native-item",
+      "event-offset",
       "recovered",
       "pending",
     ]);
@@ -756,10 +761,50 @@ describe("independent history display", () => {
     };
     host.emit(3, "item-upsert", later);
     expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
-      "native-item",
+      "event-offset",
       "recovered",
       "pending",
       "subsequent",
     ]);
+  });
+
+  it("keeps two verified messages when the stream reuses a wire address", async () => {
+    const host = await fixture(false, "codex");
+    const first = {
+      ...page("Same text", "shared-wire").events[0],
+      turn_id: "first",
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    const second = {
+      ...first,
+      turn_id: "second",
+      block_identity: { ...first.block_identity, message: "c".repeat(22) },
+    };
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({ events: [first], warnings: [] });
+    await act(async () => host.result.current.choose("first"));
+    const snapshot = {
+      live: { ...live(), executionMode: "codex-managed" },
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    };
+    host.emit(0, "snapshot", { ...snapshot, items: [first] });
+    host.emit(1, "item-upsert", second);
+    const displayed = host.result.current.page?.events ?? [];
+    expect(displayed).toMatchObject([
+      { ...first, id: "shared-wire" },
+      { ...second, id: expect.not.stringMatching(/^shared-wire$/) },
+    ]);
+    host.emit(2, "snapshot", {
+      ...snapshot,
+      items: [],
+      removedItemIds: ["shared-wire"],
+      removedTurnIds: ["second"],
+    });
+    expect(host.result.current.page?.events).toEqual([first]);
   });
 });

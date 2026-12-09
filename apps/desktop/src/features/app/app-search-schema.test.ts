@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/react-router";
 import { describe, expect, it } from "vitest";
+import { initialMainWindowHash } from "../../../electron/main/ipc/validation";
 import { appSearchSchema } from "./app-search-schema";
 
 describe("appSearchSchema", () => {
@@ -85,4 +92,34 @@ describe("appSearchSchema", () => {
       appSearchSchema.parse({ settingsAgentFilter: "unknown" }).settingsAgentFilter,
     ).toBeUndefined();
   });
+
+  it.each(["turn-9", "0001", "123", "true", "false", "null", "[1]", '{"a":1}', "1e3", '"quoted"'])(
+    "round-trips recreated main-window hash turn_id %j through TanStack Router and appSearchSchema",
+    async (turnId) => {
+      const hash = initialMainWindowHash({
+        page: "sessions",
+        session_id: "123",
+        turn_id: turnId,
+        configure_popover: false,
+      });
+      expect(hash).toBeDefined();
+
+      const url = new URL("app://local/index.html");
+      url.hash = hash!;
+
+      const rootRoute = createRootRoute({ validateSearch: appSearchSchema });
+      const sessionsRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/sessions",
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([sessionsRoute]),
+        history: createMemoryHistory({ initialEntries: [url.hash.slice(1)] }),
+      });
+      await router.load();
+      expect(router.state.location.pathname).toBe("/sessions");
+      expect(router.state.location.search.sessionId).toBe("123");
+      expect(router.state.location.search.turnId).toBe(turnId);
+    },
+  );
 });

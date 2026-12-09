@@ -132,6 +132,9 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
   const sessionId = optionalString(request.session_id, "session_id");
   if (sessionId !== undefined && (page !== "sessions" || sessionId.length > 256))
     throw new Error("session_id is invalid");
+  const turnId = optionalString(request.turn_id, "turn_id");
+  if (turnId !== undefined && (!sessionId || page !== "sessions" || turnId.length > 256))
+    throw new Error("turn_id is invalid");
   const draft = request.draft === undefined ? undefined : requireText(request.draft, "draft");
   if (draft !== undefined && (!sessionId || draft.length > MAX_DRAFT_LENGTH))
     throw new Error("draft is invalid");
@@ -145,10 +148,31 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
     page: page as AppNavigationRequest["page"],
     configure_popover: false,
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
+    ...(turnId === undefined ? {} : { turn_id: turnId }),
     ...(draft === undefined ? {} : { draft }),
     ...(provider === undefined ? {} : { provider }),
     ...(section === undefined
       ? {}
       : { settings_section: section as AppNavigationRequest["settings_section"] }),
   };
+}
+
+/** Matches TanStack Router's defaultSearch stringification so JSON-like opaque IDs survive parseSearch. */
+function serializeRouterSearchString(value: string): string {
+  try {
+    JSON.parse(value);
+    return JSON.stringify(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Builds the initial renderer hash when recreating a destroyed main window for a session request. */
+export function initialMainWindowHash(navigation?: AppNavigationRequest): string | undefined {
+  if (!navigation?.session_id) return undefined;
+  const params = new URLSearchParams({
+    sessionId: serializeRouterSearchString(navigation.session_id),
+  });
+  if (navigation.turn_id) params.set("turnId", serializeRouterSearchString(navigation.turn_id));
+  return `/sessions?${params}`;
 }

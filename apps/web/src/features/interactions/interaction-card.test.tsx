@@ -1710,4 +1710,140 @@ describe("approval card model", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves dismissed request locks past 128 sessions in the same authorization scope", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scope = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --shard ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      store.markGone(scope, "session-0", makeItem(0), "handled-elsewhere", 0, 5000);
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scope, "session-0")).toBe(false);
+      expect(store.isGone(scope, "session-0", "approval:0")).toBe(true);
+
+      for (let i = 1; i <= 130; i += 1) {
+        store.markGone(scope, `session-${i}`, makeItem(i), "expired", 0, 5000);
+      }
+      vi.advanceTimersByTime(5000);
+
+      // Session 0's dismissed lock MUST remain intact so stale snapshots can never re-enable it.
+      expect(store.isGone(scope, "session-0", "approval:0")).toBe(true);
+      expect(store.snapshot(scope, "session-0").dismissedKeys.has("approval:0")).toBe(true);
+      expect(store.snapshot(scope, "session-0").activeGhosts).toHaveLength(0);
+      expect(store.isGone(scope, "session-130", "approval:130")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("never self-evicts a 129th newly created bucket when 128 earlier badges are simultaneously active", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scope = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --active ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      for (let i = 1; i <= 128; i += 1) {
+        store.markGone(scope, `active-${i}`, makeItem(1000 + i), "handled-elsewhere", 0, 5000);
+      }
+      store.markGone(scope, "active-129", makeItem(1129), "handled-elsewhere", 0, 5000);
+
+      expect(store.isGone(scope, "active-129", "approval:1129")).toBe(true);
+      expect(store.hasActiveGone(scope, "active-129")).toBe(true);
+      expect(store.snapshot(scope, "active-129").activeGhosts).toHaveLength(1);
+      expect(store.hasActiveGone(scope, "active-1")).toBe(true);
+
+      // After 5s all badges close independently while every request lock stays blocked.
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scope, "active-129")).toBe(false);
+      expect(store.snapshot(scope, "active-129").activeGhosts).toHaveLength(0);
+      expect(store.isGone(scope, "active-129", "approval:1129")).toBe(true);
+      expect(store.snapshot(scope, "active-129").dismissedKeys.has("approval:1129")).toBe(true);
+      expect(store.isGone(scope, "active-1", "approval:1001")).toBe(true);
+      expect(store.snapshot(scope, "active-1").dismissedKeys.has("approval:1001")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("prunes only idle retired authorization scopes once past the scope limit while preserving active scopes and live badges", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scopeFor = (boot: number) =>
+        terminalGoneAuthScope("http://127.0.0.1:1430", {
+          status: "approved",
+          bootId: `boot-${boot}`,
+          device: { id: "dev-1" },
+        });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --boot ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      // Boot 0 has an expired record; Boot 1 keeps an active 5s badge while Boots 2..18 arrive.
+      store.markGone(scopeFor(0), "session-1", makeItem(0), "expired", 0, 5000);
+      vi.advanceTimersByTime(5000);
+      store.markGone(scopeFor(1), "session-1", makeItem(1), "handled-elsewhere", 0, 5000);
+
+      for (let boot = 2; boot <= 18; boot += 1) {
+        store.markGone(scopeFor(boot), "session-1", makeItem(boot), "expired", 0, 100);
+        vi.advanceTimersByTime(100);
+      }
+
+      // Retired idle Boot 0 was pruned; Boot 1 (still active 5s badge) and latest Boot 18 remain.
+      expect(store.isGone(scopeFor(0), "session-1", "approval:0")).toBe(false);
+      expect(store.hasActiveGone(scopeFor(1), "session-1")).toBe(true);
+      expect(store.isGone(scopeFor(1), "session-1", "approval:1")).toBe(true);
+      expect(store.isGone(scopeFor(18), "session-1", "approval:18")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

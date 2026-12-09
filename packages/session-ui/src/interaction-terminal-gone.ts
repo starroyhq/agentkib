@@ -17,15 +17,13 @@ export const TERMINAL_GONE_DURATION_MS = 5000;
 
 export type TerminalGoneState = Extract<InteractionStaleState, "expired" | "handled-elsewhere">;
 
-const MAX_RETAINED_BUCKETS = 128;
+const MAX_RETAINED_SCOPES = 16;
 
-interface TerminalGoneRecord {
+interface ActiveBadgeRecord {
   item: InteractionDockItem;
   index: number;
   stale: TerminalGoneState;
-  /** False while the 5s badge display window is active; true once the badge collapses. */
-  dismissed: boolean;
-  timer?: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export interface TerminalGoneBucketSnapshot {
@@ -47,13 +45,16 @@ const EMPTY_BUCKET_SNAPSHOT: TerminalGoneBucketSnapshot = Object.freeze({
 });
 
 interface SessionBucket {
-  records: Map<string, TerminalGoneRecord>;
+  authScope: string;
+  /** Active 5-second locked badges; entries and their heavy items are freed as soon as they expire. */
+  activeBadges: Map<string, ActiveBadgeRecord>;
+  /** Lightweight request keys locked for the lifetime of this authorization scope. */
+  dismissedKeys: Set<string>;
   focusKey?: string;
   lastStale?: TerminalGoneState;
   hadGone: boolean;
   deferredAnswered: boolean;
   expirationSeq: number;
-  lastTouched: number;
   cachedSnapshot: TerminalGoneBucketSnapshot;
 }
 
@@ -98,17 +99,12 @@ function bucketKeyOf(authScope: string, sessionId: string): string {
 
 function buildBucketSnapshot(bucket: SessionBucket): TerminalGoneBucketSnapshot {
   const activeGhosts: Array<{ item: InteractionDockItem; index: number }> = [];
-  const dismissedKeys = new Set<string>();
-  for (const [key, record] of bucket.records) {
-    if (record.dismissed) {
-      dismissedKeys.add(key);
-    } else {
-      activeGhosts.push({ item: record.item, index: record.index });
-    }
+  for (const badge of bucket.activeBadges.values()) {
+    activeGhosts.push({ item: badge.item, index: badge.index });
   }
   return {
     activeGhosts,
-    dismissedKeys,
+    dismissedKeys: new Set(bucket.dismissedKeys),
     focusKey: bucket.focusKey,
     lastStale: bucket.lastStale,
     hadGone: bucket.hadGone,
@@ -119,11 +115,13 @@ function buildBucketSnapshot(bucket: SessionBucket): TerminalGoneBucketSnapshot 
 /**
  * Long-lived per-(authScope, sessionId, requestKey) store for terminally refused interactions.
  * Survives card unmounts when rows collapse/reopen or popovers close/reopen.
- * The 5-second timer only governs when the locked badge hides; the terminal record itself
- * stays in the store for the authorization scope so stale snapshots can never re-enable submission.
+ * The 5-second timer only governs when the locked badge hides (freeing the item payload);
+ * the lightweight request key lock stays retained for the authorization scope so stale
+ * snapshots can never re-enable submission.
  */
 export function createTerminalGoneStore(): TerminalGoneStore {
   const buckets = new Map<string, SessionBucket>();
+  const scopeLastTouched = new Map<string, number>();
   const listeners = new Set<() => void>();
   const expireListeners = new Map<string, Set<() => void>>();
   let touchClock = 0;
@@ -138,35 +136,47 @@ export function createTerminalGoneStore(): TerminalGoneStore {
     for (const callback of [...callbacks]) callback();
   };
 
-  const pruneIfNeeded = () => {
-    if (buckets.size <= MAX_RETAINED_BUCKETS) return;
-    let oldestKey: string | undefined;
-    let oldestTouch = Infinity;
-    for (const [key, bucket] of buckets) {
-      const hasTimer = [...bucket.records.values()].some((record) => record.timer !== undefined);
-      if (!hasTimer && bucket.lastTouched < oldestTouch) {
-        oldestTouch = bucket.lastTouched;
-        oldestKey = key;
+  const pruneRetiredScopes = (protectedScope: string) => {
+    while (scopeLastTouched.size > MAX_RETAINED_SCOPES) {
+      let oldestScope: string | undefined;
+      let oldestTouch = Infinity;
+      for (const [scope, touched] of scopeLastTouched) {
+        if (scope === protectedScope || touched >= oldestTouch) continue;
+        let hasActiveBadge = false;
+        for (const bucket of buckets.values()) {
+          if (bucket.authScope === scope && bucket.activeBadges.size > 0) {
+            hasActiveBadge = true;
+            break;
+          }
+        }
+        if (!hasActiveBadge) {
+          oldestTouch = touched;
+          oldestScope = scope;
+        }
+      }
+      if (oldestScope === undefined) break;
+      scopeLastTouched.delete(oldestScope);
+      for (const [key, bucket] of buckets) {
+        if (bucket.authScope === oldestScope) buckets.delete(key);
       }
     }
-    if (oldestKey !== undefined) buckets.delete(oldestKey);
   };
 
-  const getOrCreateBucket = (bucketKey: string): SessionBucket => {
+  const getOrCreateBucket = (authScope: string, bucketKey: string): SessionBucket => {
+    scopeLastTouched.set(authScope, ++touchClock);
     let bucket = buckets.get(bucketKey);
     if (!bucket) {
       bucket = {
-        records: new Map(),
+        authScope,
+        activeBadges: new Map(),
+        dismissedKeys: new Set(),
         hadGone: false,
         deferredAnswered: false,
         expirationSeq: 0,
-        lastTouched: ++touchClock,
         cachedSnapshot: EMPTY_BUCKET_SNAPSHOT,
       };
       buckets.set(bucketKey, bucket);
-      pruneIfNeeded();
-    } else {
-      bucket.lastTouched = ++touchClock;
+      pruneRetiredScopes(authScope);
     }
     return bucket;
   };
@@ -187,32 +197,33 @@ export function createTerminalGoneStore(): TerminalGoneStore {
 
     markGone(authScope, sessionId, item, stale, index, durationMs = TERMINAL_GONE_DURATION_MS) {
       const bucketKey = bucketKeyOf(authScope, sessionId);
-      const bucket = getOrCreateBucket(bucketKey);
-      const existing = bucket.records.get(item.key);
-      if (existing?.timer !== undefined) clearTimeout(existing.timer);
+      const bucket = getOrCreateBucket(authScope, bucketKey);
+      const existingBadge = bucket.activeBadges.get(item.key);
+      if (existingBadge) clearTimeout(existingBadge.timer);
+      bucket.dismissedKeys.delete(item.key);
       const locked: InteractionDockItem = {
         ...item,
         enabled: false,
         stale,
         notice: undefined,
       };
-      const record: TerminalGoneRecord = {
+      const badge: ActiveBadgeRecord = {
         item: locked,
-        index: existing?.index ?? index,
+        index: existingBadge?.index ?? index,
         stale,
-        dismissed: false,
+        timer: setTimeout(() => {
+          if (bucket.activeBadges.get(item.key) !== badge) return;
+          bucket.activeBadges.delete(item.key);
+          bucket.dismissedKeys.add(item.key);
+          if (bucket.focusKey === item.key) bucket.focusKey = undefined;
+          bucket.expirationSeq += 1;
+          scopeLastTouched.set(authScope, ++touchClock);
+          bucket.cachedSnapshot = buildBucketSnapshot(bucket);
+          emit();
+          emitExpire(bucketKey);
+        }, durationMs),
       };
-      record.timer = setTimeout(() => {
-        record.timer = undefined;
-        record.dismissed = true;
-        if (bucket.focusKey === item.key) bucket.focusKey = undefined;
-        bucket.expirationSeq += 1;
-        bucket.lastTouched = ++touchClock;
-        bucket.cachedSnapshot = buildBucketSnapshot(bucket);
-        emit();
-        emitExpire(bucketKey);
-      }, durationMs);
-      bucket.records.set(item.key, record);
+      bucket.activeBadges.set(item.key, badge);
       bucket.focusKey = item.key;
       bucket.lastStale = stale;
       bucket.hadGone = true;
@@ -221,20 +232,19 @@ export function createTerminalGoneStore(): TerminalGoneStore {
     },
 
     isGone(authScope, sessionId, key) {
-      return buckets.get(bucketKeyOf(authScope, sessionId))?.records.has(key) === true;
+      const bucket = buckets.get(bucketKeyOf(authScope, sessionId));
+      return (
+        bucket !== undefined && (bucket.activeBadges.has(key) || bucket.dismissedKeys.has(key))
+      );
     },
 
     hasActiveGone(authScope, sessionId) {
       const bucket = buckets.get(bucketKeyOf(authScope, sessionId));
-      if (!bucket) return false;
-      for (const record of bucket.records.values()) {
-        if (!record.dismissed) return true;
-      }
-      return false;
+      return bucket !== undefined && bucket.activeBadges.size > 0;
     },
 
     deferAnswered(authScope, sessionId) {
-      const bucket = getOrCreateBucket(bucketKeyOf(authScope, sessionId));
+      const bucket = getOrCreateBucket(authScope, bucketKeyOf(authScope, sessionId));
       bucket.deferredAnswered = true;
     },
 
@@ -261,12 +271,10 @@ export function createTerminalGoneStore(): TerminalGoneStore {
 
     dispose() {
       for (const bucket of buckets.values()) {
-        for (const record of bucket.records.values()) {
-          if (record.timer !== undefined) {
-            clearTimeout(record.timer);
-            record.timer = undefined;
-          }
+        for (const badge of bucket.activeBadges.values()) {
+          clearTimeout(badge.timer);
         }
+        bucket.activeBadges.clear();
       }
     },
   };

@@ -38,14 +38,13 @@ export const homeKeys = {
 /** The remote settings' own status, read once per visit; the home does not poll it. */
 export function useHomeRemoteStatus() {
   const queryClient = useOptionalQueryClient();
+  const web = desktopApi().web;
   return useQuery(
     {
       ...queryDefaults,
       queryKey: homeKeys.remoteStatus(),
-      queryFn: () =>
-        desktopApi().web
-          ? desktopApi().web.request({ operation: "status" })
-          : Promise.resolve(undefined),
+      enabled: Boolean(web),
+      queryFn: () => web.request({ operation: "status" }),
     },
     queryClient,
   );

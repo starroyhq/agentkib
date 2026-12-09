@@ -1254,6 +1254,78 @@ describe("Codex conversation identity invariants by delivery order", () => {
     expect(rows.at(-1)?.content).toBe(pending.content);
   });
 
+  it("shows one accepted input when a bounded window replays its native address after an edit", async () => {
+    const host = await fixture(false, "codex");
+    const older = page("Earlier page", "old-page").events[0];
+    const answered = {
+      ...verifiedRow("previous-answer", "A", "previous", "A completed reply"),
+      message_phase: "final_answer" as const,
+    };
+    const edit: ConversationEventPage["events"][number] = {
+      id: "file-edit",
+      kind: "tool-summary",
+      turn_id: answered.turn_id,
+      tool_name: "apply_patch",
+      tool_status: "completed",
+      tool: {
+        kind: "edit",
+        title: "synthetic.txt",
+        content: [{ type: "diff", path: "synthetic.txt", change: "update", added: 1, removed: 0 }],
+      },
+      attachment_count: 0,
+      truncated: false,
+    };
+    const input = {
+      ...verifiedRow("event-input", "B", "current", "Activate this synthetic session"),
+      kind: "user-message" as const,
+      images: matrixImage,
+    };
+    const nativeInput = { ...input, id: "native-input", images: undefined };
+    const pending = verifiedRow("pending", "C", "current", "Live reply still outside history");
+    const events = vi.spyOn(host.client, "events");
+    events.mockResolvedValueOnce({
+      events: [edit, answered, input],
+      next_cursor: "previous",
+      warnings: [],
+      block_source_scope: scope,
+    });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    events.mockResolvedValueOnce({
+      events: [older],
+      next_cursor: "earliest",
+      warnings: [],
+      block_source_scope: scope,
+    });
+    await act(async () => host.result.current.earlier());
+
+    // Only the accepted request creates a native input. The same item reaches
+    // the stream after its rollout row, and a bounded replay uses arrival order.
+    host.emit(1, "item-upsert", nativeInput);
+    host.emit(2, "item-upsert", pending);
+    host.emit(3, "snapshot", {
+      ...bounded,
+      items: [pending, answered, nativeInput, edit],
+      removedItemIds: [input.id],
+    });
+    const rows = host.result.current.page?.events ?? [];
+    expect(rows.map(({ id }) => id)).toEqual([
+      older.id,
+      edit.id,
+      answered.id,
+      input.id,
+      pending.id,
+    ]);
+    expect(duplicateConversationBlocks(rows)).toBe(0);
+    expect(rows.filter(({ kind }) => kind === "user-message")).toEqual([
+      { ...input, attachment_count: 1 },
+    ]);
+    expect(rows[1]).toMatchObject(edit);
+    expect(rows[2]).toMatchObject(answered);
+    expect(rows.at(-1)?.content).toBe(pending.content);
+    expect(host.result.current.page?.next_cursor).toBe("earliest");
+  });
+
   it.each(["complete baseline", "authoritative turn", "removed turn"])(
     "retires a verified row only on identity-level evidence (%s)",
     async (reason) => {

@@ -4,6 +4,7 @@ import {
   type ScopeRegistry,
   type CatalogScopeProof,
 } from "@agentkib/runtime-protocol";
+import type { CatalogLeadSummaries } from "@agentkib/backend/catalog-link-scope";
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import { catalogReadRequest } from "./catalog-stream";
 import { HttpError } from "./http-error";
@@ -62,6 +63,7 @@ export type CatalogHttpProjection = {
   result: unknown;
   shared: boolean;
   workspaces?: ReadCatalogWorkspaces;
+  leadSummaries?: CatalogLeadSummaries;
 };
 
 interface CatalogFlight {
@@ -127,7 +129,9 @@ export class CatalogHttpReads {
 }
 
 function readCatalogProjection(value: unknown, readRegistry: ReadCatalogRegistry) {
-  const reply = value as Partial<CatalogScopeProof> | null;
+  const reply = value as
+    | (Partial<CatalogScopeProof> & { leadSummaries?: CatalogLeadSummaries })
+    | null;
   const scope = reply?.scope;
   if (
     !reply ||
@@ -141,6 +145,7 @@ function readCatalogProjection(value: unknown, readRegistry: ReadCatalogRegistry
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.catalogStale);
   return {
     result: reply.result,
+    leadSummaries: reply.leadSummaries,
     async workspaces() {
       const current = await readRegistry();
       if (

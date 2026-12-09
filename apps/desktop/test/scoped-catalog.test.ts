@@ -128,10 +128,15 @@ describe("catalog scope proofs", () => {
           orchestration: { role: "worker", leadId: "hidden", name: "private-name" },
           worktree: { path: nested.path + "/worktree" },
         },
+        {
+          ...session("unverified-worker", "one"),
+          orchestration: { role: "worker", leadId: "legacy-parent", name: "worker-1" },
+        },
         session("hidden", "two"),
         session("other-agent", "one", "claude-code"),
         {
           ...session("parent", "one"),
+          indexedSessionId: "legacy-parent",
           sourceSessionId: "own-native-id",
           worktree: { path: "/one/linked" },
         },
@@ -158,6 +163,7 @@ describe("catalog scope proofs", () => {
             spawned_by_session_id: "parent",
             sourceSessionId: null,
           },
+          session("unverified-worker", "one"),
           {
             ...session("parent", "one"),
             sourceSessionId: "own-native-id",
@@ -188,6 +194,7 @@ it("keeps only unambiguous aliases from the full peer catalog", () => {
     ...session("lead", "one"),
     indexedSessionId: "old-lead",
     indexedSessionIds: ["old-lead", "shadowed", "claimed-twice"],
+    orchestration: { role: "lead", workers: 3, reports: 5, paused: false },
   };
   const worker = {
     ...session("worker", "one"),
@@ -198,6 +205,10 @@ it("keeps only unambiguous aliases from the full peer catalog", () => {
     ...session("hidden-lead-worker", "one"),
     orchestration: { role: "worker", leadId: "old-hidden-lead", name: "worker-2" },
   };
+  const conflictedWorker = {
+    ...session("conflicted-worker", "one"),
+    orchestration: { role: "worker", leadId: "claimed-twice", name: "worker-3" },
+  };
   const projected = projectCatalog(
     {
       workspaces: registrations,
@@ -206,6 +217,7 @@ it("keeps only unambiguous aliases from the full peer catalog", () => {
         lead,
         worker,
         hiddenWorker,
+        conflictedWorker,
         { ...session("shadowed", "two"), indexedSessionId: "old-hidden-lead" },
       ],
     },
@@ -213,9 +225,20 @@ it("keeps only unambiguous aliases from the full peer catalog", () => {
     registrations,
   );
   expect(projected.sessions).toEqual([
-    { ...lead, indexedSessionIds: ["old-lead"] },
+    {
+      ...lead,
+      indexedSessionIds: ["old-lead"],
+      orchestration: {
+        role: "lead",
+        workers: 1,
+        reports: 0,
+        paused: false,
+        reportsUnavailable: true,
+      },
+    },
     worker,
     session("hidden-lead-worker", "one"),
+    session("conflicted-worker", "one"),
   ]);
 });
 it("withdraws a paired catalog alias when a hidden canonical row appears", () => {

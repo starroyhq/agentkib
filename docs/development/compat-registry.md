@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/sessions/catalog-link-scope.ts` | `Compatibility: Catalogs without scoped report evidence cannot give a report count.` | 没有汇总证明时从可见目录行重算 Worker 人数。待报数标为未知，计数占位兼容仍需要数值的客户端。 | 无作用域汇总的 0.38.0 及以前共享运行时，以及当前不带汇总证明的目录出口。 | 所有受支持的共享运行时及相关出口都能提供按授权重算的汇总后，移除旧目录兜底，并继续守住单次证明丢失时的未知状态。 |
+| `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Persisted terminal timing has no proof of full batch attribution.` | 终端队列现有的扁平来源不证明每个片段的归属。恢复文件时保留本机计时和交付，远端只采用在本次宿主运行内核实的来源。 | 0.38.0 及以前的队列和所有仍采用现有计时形状的读写版本。 | 受支持的读写版本均能保存并辨认整批归因证明，且无未经证明的旧待发条目后移除此恢复兜底。 |
 | `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit the Worker dispatch projection.` | `worker_dispatch` 为可选字段。旧宿主及没有宿主派活证据的事件仍是普通工具行或消息，旧客户端按原事件字段显示。 | U208 前的受支持宿主和现有桌面、Web、手机客户端。 | 所有受支持的宿主和客户端都识别该字段后移除这条版本兼容说明。普通事件仍可缺省。 |
 | `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older ledgers have no dispatch projection table.` | 派活从第一次记录起写入独立的可选表。旧宿主忽略该表，降级期间的派活仍显示普通工具记录，升级后不回填。 | 未创建派活投影表的受支持宿主及新宿主从未派活的账本。 | 保留至 0.38.0（含）。确认所有受支持的升级与回退起点均初始化该表，且往返夹具能读原有派活后再评估。 |
 | `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older queues have no dispatch item mapping.` | v1 队列正文和字段沿用原格式，旧宿主仍可派发。新宿主按 Worker 会话和稳定队列项关联派活，缺少对应时保留主控卡的原状态。 | U208 前的受支持宿主及其队列。 | 至少保留到 0.38.0（含）。有受支持的旧起点时保留缺对应兜底。 |

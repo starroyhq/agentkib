@@ -16,7 +16,7 @@ import {
   type InspectedWorkspace,
   type NativeContext,
 } from "../workspaces";
-import { workspaceRelations } from "./explicit-workspace-relations";
+import { workspaceCanLeaveSidebar, workspaceRelations } from "./explicit-workspace-relations";
 
 export const explicitWorkspaceRuntimeMethods = new Set<string>([
   BACKEND_PREFILL_EXPLICIT_WORKSPACES,
@@ -76,10 +76,7 @@ export function explicitWorkspaceRuntimeRequest(
     }
     case BACKEND_REMOVE_SIDEBAR_WORKSPACE: {
       const { id } = parameters(z.object({ id: z.string().min(1) }).strict(), input);
-      store.workspaces.removeFromSidebar(id, () => {
-        const { pinned, unresolved } = workspaceRelations(dataDir, store);
-        return !unresolved && ![...pinned.values()].includes(id);
-      });
+      store.workspaces.removeFromSidebar(id, () => workspaceCanLeaveSidebar(dataDir, store, id));
       changed();
       return null;
     }

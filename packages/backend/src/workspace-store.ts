@@ -72,6 +72,7 @@ export class WorkspaceStore {
   constructor(
     readonly database: DatabaseSync,
     private readonly onRegistryChanged?: (removed: boolean) => void,
+    private readonly canExclude = (_id: string) => true,
   ) {}
 
   registrations({ unambiguous = false } = {}): ScopeWorkspace[] {
@@ -274,12 +275,15 @@ export class WorkspaceStore {
         id,
       )[0];
       if (!workspace) throw new Error("Workspace does not exist");
+      const explicit = this.explicitCatalog();
+      if (explicit && !this.canExclude(String(workspace.id)))
+        throw new Error(REMOTE_ERROR_CODES.sessionBusy);
       this.#run(
         "INSERT OR REPLACE INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?)",
         String(workspace.canonical_path),
         storedTime(utcNow()),
       );
-      if (this.explicitCatalog()) {
+      if (explicit) {
         this.#run(
           "DELETE FROM workspace_sources WHERE workspace_id=? AND evidence='manual'",
           String(workspace.id),
@@ -436,6 +440,13 @@ export class WorkspaceStore {
         const manual = explicit ? this.#manualPaths() : [];
         const manualPaths = new Set(manual.map(identity));
         const linked = new Map(manual.flatMap((root) => [...(checkouts.get(root)?.linked ?? [])]));
+        const excluded = new Set(
+          explicit
+            ? this.#rows("SELECT canonical_path FROM excluded_workspaces").map(
+                ({ canonical_path }) => identity(String(canonical_path)),
+              )
+            : [],
+        );
         for (const workspace of plan.workspaces) {
           // Plans can outlive a sidebar removal. Only a currently manual or
           // independently verified linked checkout may commit an inspection.
@@ -444,6 +455,7 @@ export class WorkspaceStore {
           if (explicit && !isManual) {
             const currentCheckout = linked.get(location);
             if (
+              excluded.has(location) ||
               !currentCheckout ||
               !workspace.sources.some(
                 ({ repository_group_id }) => repository_group_id === currentCheckout.group,

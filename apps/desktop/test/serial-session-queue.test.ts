@@ -5,12 +5,13 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
   retainReturnedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../../../packages/backend/src/orchestration/queued-lead-report";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   initializeProviderWork,
@@ -23,6 +24,7 @@ import {
   openManagedLedger,
   readManagedUsageLimit,
   saveManagedUsageLimit,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -105,8 +107,7 @@ async function fixture(
     (
       operation: string,
       fields = {},
-      report?: Parameters<SerialSessionQueue["control"]>[2],
-      delegated = false,
+      delegatedOrReport?: boolean | Parameters<SerialSessionQueue["control"]>[2],
     ) =>
       owner.control(
         {
@@ -119,8 +120,8 @@ async function fixture(
           experimentalEnabled: true,
           ...fields,
         },
-        delegated,
-        report,
+        delegatedOrReport === true,
+        typeof delegatedOrReport === "object" ? delegatedOrReport : undefined,
       );
   const prepare = async (owner = queue) => {
     const [session] = await owner.scheduleList();
@@ -200,6 +201,8 @@ function registerWorker(f: Awaited<ReturnType<typeof fixture>>, agent: SerialQue
     null,
   );
   return {
+    registry,
+    leadId,
     register: (requestId: string) => registry.rememberWorkerTask(leadId, laneId, requestId),
     hold: (paused: boolean, deviceId?: string) =>
       registry.update(leadId, (lead) => {
@@ -312,9 +315,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const enqueue = async (text: string, delegated = false) => {
         const requestId = randomUUID();
         if (delegated) lead.register(requestId);
-        expect(
-          await f.control()("queue-add", { text, requestId }, undefined, delegated),
-        ).toMatchObject({
+        expect(await f.control()("queue-add", { text, requestId }, delegated)).toMatchObject({
           accepted: true,
         });
       };
@@ -328,12 +329,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const staleRequest = randomUUID();
       lead.register(staleRequest);
       expect(
-        await f.control()(
-          "queue-add",
-          { text: "New task from A", requestId: staleRequest },
-          undefined,
-          true,
-        ),
+        await f.control()("queue-add", { text: "New task from A", requestId: staleRequest }, true),
       ).toMatchObject({ accepted: false, reason: REMOTE_ERROR_CODES.delegationPaused });
 
       for (const item of [first, personal, second]) {
@@ -356,10 +352,31 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
   it("settles just the removed DSH delegation when admission drops its refusal reason", async () => {
     const f = await fixture("deepseek-harness");
     const lead = registerWorker(f, "deepseek-harness");
+    const dispatchChanged = vi.fn();
+    const ledger = new WorkerDispatchLedger(lead.registry, dispatchChanged);
+    onTestFinished(() => ledger.close());
     const origin = randomUUID();
-    lead.register(origin);
-    await f.control()("queue-add", { text: "Delegated", requestId: origin }, undefined, true);
+    const current = lead.registry.get(lead.leadId)!;
+    const task = { requestId: origin, operation: "queue-add" as const, text: "Delegated" };
+    ledger.registerTask(
+      current,
+      current.lanes[0]!,
+      task,
+      undefined,
+      task.text.length,
+      undefined,
+    )!();
+    ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+    await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
     await f.control()("queue-add", { text: "Personal" });
+    const projected = () =>
+      withManagedLedgerReader(f.directory, (database) =>
+        database
+          .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+          .get(origin),
+      );
+    expect(projected()).toMatchObject({ status: "queued" });
+    dispatchChanged.mockClear();
     const prepared = await f.prepare();
     f.send.mockImplementationOnce(async (_request, dispatch) => {
       lead.forget(origin);
@@ -396,6 +413,11 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       reason: null,
       data: [{ status: "pending", text: "Personal" }],
     });
+    expect(projected()).toMatchObject({
+      status: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.accessChanged,
+    });
+    expect(dispatchChanged).toHaveBeenCalledExactlyOnceWith(lead.leadId);
     expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
   });
@@ -407,7 +429,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const lead = registerWorker(f, "codex");
       const origin = randomUUID();
       lead.register(origin);
-      await f.control()("queue-add", { text: "Delegated", requestId: origin }, undefined, true);
+      await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
       await f.control()("queue-add", { text: "Personal" });
       const prepared = await f.prepare();
       f.send.mockImplementationOnce(async (_request, dispatch, _restrict, _item, assertCurrent) => {
@@ -853,7 +875,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       accepted: true,
       controlOutcome: "accepted",
     });
-    expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId, attempt.itemId);
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
   });
 
@@ -940,6 +962,99 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           ]);
         },
       );
+    },
+  );
+
+  it.each([
+    ["devin", "retry", "sent"],
+    ["antigravity", "delete", "not-dispatched"],
+    ["deepseek-harness", "forget unknown", "queued"],
+  ] as const)(
+    "projects a %s queue item's verified outcome after an edit (%s)",
+    async (agent, delivery, expectedStatus) => {
+      const f = await fixture(agent);
+      const registry = new LeadRegistry(f.directory, f.queue.bootId);
+      const changed = vi.fn();
+      const ledger = new WorkerDispatchLedger(registry, changed);
+      try {
+        const lead = registry.create({
+          sessionId: randomUUID(),
+          deviceId: "device-a",
+          createdAt: new Date().toISOString(),
+          paused: false,
+          reason: null,
+          scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+        });
+        const worker = {
+          id: randomUUID(),
+          sessionId: f.sessionId,
+          name: "worker-1",
+          agent,
+          workspaceId: "workspace",
+          policyId: null,
+          title: null,
+          createdAt: lead.createdAt,
+          reportedTurns: [],
+          lastReport: null,
+        };
+        registry.registerWorkers(lead.sessionId, () => [worker], null);
+        const request = {
+          requestId: randomUUID(),
+          operation: "queue-add" as const,
+          text: "Assigned task",
+        };
+        ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+        const control = f.control();
+        const added = await control(request.operation, request, true);
+        expect(added).toMatchObject({ accepted: true });
+        ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+        const [{ id: queuedSubmissionId }] = f.queue.list(f.sessionId).data;
+        const status = () => {
+          const db = openManagedLedger(f.directory)!;
+          try {
+            return db
+              .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+              .get(request.requestId)?.status;
+          } finally {
+            db.close();
+          }
+        };
+        expect(status()).toBe("queued");
+        changed.mockClear();
+        const updated = await control("queue-update", { queuedSubmissionId, text: "Edited task" });
+        expect(updated).toMatchObject({ accepted: true });
+        if (delivery === "retry") {
+          const first = await f.prepare();
+          f.send.mockRejectedValueOnce(new Error("synthetic pre-dispatch rejection"));
+          expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "not-dispatched" });
+          expect(status()).toBe("queued");
+          await control("queue-resume");
+          const next = await f.prepare();
+          expect(next).toMatchObject({ itemId: first.itemId });
+          expect(next.requestId).not.toBe(first.requestId);
+          expect(await f.queue.schedule(next)).toMatchObject({ accepted: true });
+          expect(f.requests).toMatchObject([{ text: "Edited task", requestId: next.requestId }]);
+        } else {
+          if (delivery === "forget unknown") {
+            f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+              beforeDispatch();
+              throw new Error("synthetic missing ack after dispatch");
+            });
+            expect(await f.queue.schedule(await f.prepare())).toMatchObject({
+              controlOutcome: "unknown",
+            });
+          }
+          expect(await control("queue-delete", { queuedSubmissionId })).toMatchObject({
+            accepted: true,
+          });
+          expect(f.queue.list(f.sessionId).data).toEqual([]);
+        }
+        expect(status()).toBe(expectedStatus);
+        if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
+        else expect(changed).toHaveBeenCalledExactlyOnceWith(lead.sessionId);
+      } finally {
+        ledger.close();
+      }
     },
   );
 
@@ -1640,7 +1755,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await f.queue.schedule(dispatch)).toMatchObject({ accepted: true });
     expect(started).not.toHaveBeenCalled();
     f.queue.observeTaskStart(f.sessionId, dispatch.requestId, started);
-    expect(started).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(started).toHaveBeenCalledExactlyOnceWith(requestId, dispatch.itemId);
   });
 
   it.each([

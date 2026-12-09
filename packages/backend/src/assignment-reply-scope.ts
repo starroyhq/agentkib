@@ -7,6 +7,7 @@ import {
   readManagedCatalog,
 } from "./agents/codex/managed-session-catalog";
 import type { SessionReaders } from "./session-readers";
+import { catalogAliasOwners } from "./sessions/catalog-aliases";
 import type { BackendStore } from "./store";
 
 const request = z.strictObject({
@@ -14,7 +15,7 @@ const request = z.strictObject({
   sessionIds: z.array(z.string().min(1).max(256)).max(21_000),
 });
 
-type Binding = { id: string; workspace_id: string; agent: string; aliases: string[] };
+type Binding = { id: string; workspace_id: string; agent: string; indexedSessionIds: string[] };
 
 export function assignmentReplyScope(
   value: unknown,
@@ -35,7 +36,7 @@ export function assignmentReplyScope(
       id: String(row.id),
       workspace_id: String(row.workspace_id),
       agent: String(row.agent),
-      aliases: typeof row.indexedSessionId === "string" ? [row.indexedSessionId] : [],
+      indexedSessionIds: typeof row.indexedSessionId === "string" ? [row.indexedSessionId] : [],
     })),
     ...codex.records
       .filter((record) => hasManagedCatalogWorkspace(store, record))
@@ -43,7 +44,7 @@ export function assignmentReplyScope(
         id: record.id,
         workspace_id: record.workspace_id,
         agent: "codex",
-        aliases: [...(codexAliases.get(record.id) ?? [])],
+        indexedSessionIds: [...(codexAliases.get(record.id) ?? [])],
       })),
   ];
   const indexed = new Map<string, { workspace: string; agent: string }>();
@@ -52,8 +53,11 @@ export function assignmentReplyScope(
     ...new Set([
       ...wanted,
       ...managed
-        .filter(({ id, aliases }) => wanted.has(id) || aliases.some((alias) => wanted.has(alias)))
-        .flatMap(({ id, aliases }) => [id, ...aliases]),
+        .filter(
+          ({ id, indexedSessionIds }) =>
+            wanted.has(id) || indexedSessionIds.some((alias) => wanted.has(alias)),
+        )
+        .flatMap(({ id, indexedSessionIds }) => [id, ...indexedSessionIds]),
     ]),
   ]);
   const registered = new Set<string>();
@@ -76,14 +80,8 @@ export function assignmentReplyScope(
   }
 
   const canonical = new Map<string, Binding | null>();
-  const aliasOwners = new Map<string, string | null>();
-  for (const row of managed) {
-    canonical.set(row.id, canonical.has(row.id) ? null : row);
-    for (const alias of row.aliases) {
-      const owner = aliasOwners.get(alias);
-      aliasOwners.set(alias, owner === undefined || owner === row.id ? row.id : null);
-    }
-  }
+  for (const row of managed) canonical.set(row.id, canonical.has(row.id) ? null : row);
+  const aliasOwners = catalogAliasOwners(managed);
   const sessions = [];
   for (const [id, row] of canonical) {
     if (!row || !registered.has(row.workspace_id)) continue;
@@ -94,8 +92,8 @@ export function assignmentReplyScope(
         (current.workspace !== row.workspace_id && !sessionCollection(current.workspace)))
     )
       continue;
-    const aliases = row.aliases.filter((alias) => {
-      if (canonical.has(alias) || aliasOwners.get(alias) !== id) return false;
+    const aliases = row.indexedSessionIds.filter((alias) => {
+      if (aliasOwners.get(alias) !== id) return false;
       const native = indexed.get(alias);
       return (
         !native ||

@@ -27,6 +27,11 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
+import {
+  bindWorkerDispatchQueueItem,
+  notifyWorkerDispatchHistory,
+  settleWorkerDispatchQueueItem,
+} from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
@@ -392,14 +397,20 @@ export class SerialSessionQueue {
     });
   }
 
-  observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
+  observeTaskStart(
+    sessionId: string,
+    requestId: string,
+    notify: (id: string, itemId?: string) => void,
+  ) {
     const target = this.receiptTarget(sessionId);
     const scope = target && this.scope(sessionId, target);
     if (!scope) {
       notify(requestId);
       return;
     }
-    this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
+    this.#store.observeTaskStart(scope.key, requestId, (_key, origin, _continuation, itemId) =>
+      notify(origin, itemId),
+    );
     if (this.codex) {
       if (this.#codexDispatches.has(requestId)) this.#codexStarts.add(requestId);
       const unknown = this.#state(scope)?.work.find(
@@ -597,6 +608,14 @@ export class SerialSessionQueue {
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
           state.work.push(item);
+          if (delegated)
+            bindWorkerDispatchQueueItem(
+              database,
+              scope.sessionId,
+              request.deviceId,
+              request.requestId,
+              item.id,
+            );
           recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
         }
@@ -1076,13 +1095,25 @@ export class SerialSessionQueue {
           return refusal(REMOTE_ERROR_CODES.workerBusy);
         }
       }
-      this.#store.update(scope.key, (state) => {
+      const settledLead = this.#store.update(scope.key, (state, database) => {
+        const item = state.work.find(({ id }) => id === permit.item.id);
+        if (
+          workerTaskRefused &&
+          (item?.requestId !== permit.item.requestId || !isPendingWork(item))
+        )
+          return;
         state.work = state.work.filter(({ id }) => id !== permit.item.id);
         if (permit.item.originRequestId)
           state.settledRequests = [...state.settledRequests, permit.item.originRequestId].slice(
             -200,
           );
+        if (workerTaskRefused)
+          return settleWorkerDispatchQueueItem(database, scope.sessionId, permit.item.id, {
+            status: "not-dispatched",
+            reason: REMOTE_ERROR_CODES.accessChanged,
+          })?.lead_id;
       });
+      if (settledLead) notifyWorkerDispatchHistory(this.#store.dataDir, settledLead);
       wake?.();
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
@@ -1140,10 +1171,12 @@ export class SerialSessionQueue {
           reason: "control-outcome-unconfirmed",
         };
     } else {
-      this.#store.complete(scope.key, permit.item.requestId, {
-        success: true,
-        usage: null,
-      });
+      this.#store.complete(
+        scope.key,
+        permit.item.requestId,
+        { success: true, usage: null },
+        scope.sessionId,
+      );
     }
     return {
       ...result,

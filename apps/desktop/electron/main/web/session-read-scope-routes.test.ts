@@ -83,6 +83,8 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     scopeReason: undefined as SessionScopeRefusalReason | undefined,
     nativeUnavailable: false,
   };
+  const peer = { workspaceId: alsoAllowed, registered: true };
+  let events: unknown[] = [];
   const scopeStamp = (): ScopeStamp => ({ boot, registry: 1, attribution: state.attribution });
   const scopeRuntime = () => ({
     boot,
@@ -115,21 +117,33 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
   replica.connect(boot);
   const calls = vi.fn(async ({ host: { request: input, scope } }: HostSessionRequest) => {
     const { operation } = input;
-    const row = !state.denied
-      ? {
-          id: state.alias ? "canonical-session" : sessionId,
-          workspace_id: state.workspaceId,
-          agent: state.agent,
-          workspaceRegistered: state.registered,
-        }
-      : null;
-    if (operation === "catalog-scope")
-      return { handled: true, session: row?.workspaceRegistered && !state.alias ? row : null };
+    const requested = typeof input.sessionId === "string" ? input.sessionId : sessionId;
+    const row =
+      requested === "dispatch-peer"
+        ? {
+            id: requested,
+            workspace_id: peer.workspaceId,
+            agent: "codex",
+            workspaceRegistered: peer.registered,
+          }
+        : !state.denied
+          ? {
+              id: state.alias ? "canonical-session" : sessionId,
+              workspace_id: state.workspaceId,
+              agent: state.agent,
+              workspaceRegistered: state.registered,
+            }
+          : null;
+    const catalog = {
+      handled: true,
+      session: row?.workspaceRegistered && !state.alias ? row : null,
+    };
+    if (operation === "catalog-scope" && !scope) return catalog;
     if (
       scope &&
       (state.scopeReason ||
         !row ||
-        row.id !== sessionId ||
+        row.id !== requested ||
         !row.workspaceRegistered ||
         (scope.workspaces !== "registered" && !scope.workspaces.includes(row.workspace_id)) ||
         (scope.agents && !scope.agents.includes(row.agent)) ||
@@ -154,7 +168,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
             scopeReadUnavailable: true,
           }),
       });
-    const page = { events: [], next_cursor: "older", warnings: [] };
+    const page = { events, next_cursor: "older", warnings: [] };
     const results: Record<string, unknown> = {
       "read-state": { readState: { status: "unread", version: "native:one" } },
       live: {
@@ -169,6 +183,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
         features: { send: { available: true } },
       },
       events: page,
+      "catalog-scope": catalog,
       "desktop-events": state.desktopDirect ? { handled: true, page } : { handled: false },
       "session-image": { mimeType: "image/png", base64: "YWJj" },
     };
@@ -180,8 +195,8 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
       scope: {
         ...scopeStamp(),
         session: {
-          requested: sessionId,
-          canonical: sessionId,
+          requested,
+          canonical: requested,
           agent: row!.agent,
           workspaceId: row!.workspace_id,
           registered: true,
@@ -300,6 +315,10 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     );
   return {
     state,
+    peer,
+    setEvents: (items: unknown[]) => {
+      events = items;
+    },
     calls,
     service,
     get,
@@ -807,3 +826,82 @@ it.each([
     expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
   },
 );
+
+it.each([false, true])(
+  "only includes readable dispatch peer links with scoped reads %s",
+  async (enabled) => {
+    const host = await fixture("restricted", false, [allowed, alsoAllowed]);
+    host.state.enabled = enabled;
+    const peer = { label: "Worker", sessionId: "dispatch-peer", messageId: "first-message" };
+    const card = { dispatchId: "dispatch", direction: "sent", source: "worker-send", peer };
+    const event = { id: "event", kind: "tool-summary", worker_dispatch: card };
+    host.setEvents([event]);
+    const read = async () => {
+      const response = await host.get("events");
+      expect(response.status).toBe(200);
+      return JSON.parse(response.body).events;
+    };
+    expect(await read()).toEqual([event]);
+    host.peer.workspaceId = outside;
+    host.state.attribution++;
+    const hidden = { ...event, worker_dispatch: { ...card, peer: { label: peer.label } } };
+    expect(await read()).toEqual([hidden]);
+    host.peer.workspaceId = alsoAllowed;
+    host.state.attribution++;
+    if (!enabled) await host.replica.verifiedCatalogScope();
+    expect(await read()).toEqual([event]);
+  },
+);
+
+it("allows LAN dispatch jumps only to registered sessions with default reads", async () => {
+  const host = await fixture("lan");
+  const peer = { label: "Worker", sessionId: "dispatch-peer", messageId: "first-message" };
+  const card = { dispatchId: "dispatch", direction: "sent", source: "worker-send", peer };
+  const event = { id: "event", kind: "tool-summary", worker_dispatch: card };
+  host.setEvents([event]);
+  const read = async () => {
+    const response = await host.get("events");
+    expect(response.status).toBe(200);
+    return JSON.parse(response.body).events;
+  };
+  expect(await read()).toEqual([event]);
+  host.peer.registered = false;
+  host.state.attribution++;
+  expect(await read()).toEqual([
+    { ...event, worker_dispatch: { ...card, peer: { label: peer.label } } },
+  ]);
+});
+
+it("keeps an old dispatch jump out of history when its peer moves after the scoped lookup", async () => {
+  const host = await fixture("restricted", false, [allowed, alsoAllowed]);
+  host.state.enabled = true;
+  const card = {
+    dispatchId: "dispatch",
+    direction: "sent",
+    source: "worker-send",
+    peer: { label: "Worker", sessionId: "dispatch-peer", messageId: "first-message" },
+  };
+  const event = { id: "event", kind: "tool-summary", worker_dispatch: card };
+  host.setEvents([event]);
+  const execute = host.calls.getMockImplementation()!;
+  let moved = false;
+  host.calls.mockImplementation(async (request) => {
+    const result = await execute(request);
+    if (!moved && request.host.request.sessionId === "dispatch-peer") {
+      host.peer.workspaceId = outside;
+      host.state.attribution++;
+      moved = true;
+    }
+    return result;
+  });
+  const response = await host.get("events");
+  expect(moved).toBe(true);
+  expect(response.status).toBe(409);
+  expect(response.body).not.toContain("dispatch-peer");
+  expect(response.body).not.toContain("first-message");
+  const retry = await host.get("events");
+  expect(retry.status).toBe(200);
+  expect(JSON.parse(retry.body).events).toEqual([
+    { ...event, worker_dispatch: { ...card, peer: { label: "Worker" } } },
+  ]);
+});

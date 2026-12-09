@@ -1,0 +1,112 @@
+{
+  "events": [
+    {
+      "id": "sent-dispatch",
+      "kind": "tool-summary",
+      "tool_name": "worker_send",
+      "content": "Check the isolated package.",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "e260a27f-b8c3-4193-88db-48100db1f0bd",
+        "direction": "sent",
+        "source": "worker-send",
+        "peer": {
+          "label": "worker-2",
+          "role": "Validation",
+          "sessionId": "worker-session",
+          "messageId": "received-dispatch"
+        },
+        "title": "Verify candidate",
+        "status": "sent"
+      }
+    },
+    {
+      "id": "queued-dispatch",
+      "kind": "tool-summary",
+      "tool_name": "worker_send",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "fab53e61-0751-4999-9229-5b8b404a66dc",
+        "direction": "sent",
+        "source": "worker-send",
+        "peer": { "label": "worker-3" },
+        "status": "queued",
+        "reason": "codex-waiting-for-owner"
+      }
+    },
+    {
+      "id": "refused-dispatch",
+      "kind": "tool-summary",
+      "tool_name": "worker_send",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "eb3679e1-5ad6-48bc-a4a4-230cc253723a",
+        "direction": "sent",
+        "source": "worker-send",
+        "peer": { "label": "worker-2", "sessionId": "worker-session" },
+        "status": "not-dispatched",
+        "reason": "worker-not-controllable"
+      }
+    },
+    {
+      "id": "unconfirmed-dispatch",
+      "kind": "tool-summary",
+      "tool_name": "worker_send",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "ee79387e-0167-4da2-92c2-c9de95edab13",
+        "direction": "sent",
+        "source": "worker-send",
+        "peer": { "label": "worker-2", "sessionId": "worker-session" },
+        "status": "unknown",
+        "reason": "control-outcome-unconfirmed"
+      }
+    },
+    {
+      "id": "received-dispatch",
+      "kind": "user-message",
+      "content": "Worker role: 🧪 Validation\n\nTask from your Project Agent:\nCheck the isolated package.",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "e260a27f-b8c3-4193-88db-48100db1f0bd",
+        "direction": "received",
+        "source": "worker-send",
+        "peer": { "label": "Project Agent", "sessionId": "lead-session" },
+        "title": "Verify candidate",
+        "bodyStart": 58
+      }
+    },
+    {
+      "id": "forwarded-dispatch",
+      "kind": "user-message",
+      "content": "Review the isolated package.",
+      "attachment_count": 0,
+      "truncated": false,
+      "worker_dispatch": {
+        "dispatchId": "e640b56d-ba63-4592-9a3a-df0d07c27f4f",
+        "direction": "received",
+        "source": "host-forwarded",
+        "peer": { "label": "worker-6" }
+      }
+    },
+    {
+      "id": "legacy-tool-result",
+      "kind": "tool-summary",
+      "tool_name": "worker_send",
+      "attachment_count": 0,
+      "truncated": false
+    },
+    {
+      "id": "legacy-user-message",
+      "kind": "user-message",
+      "content": "Worker role: copied text.",
+      "attachment_count": 0,
+      "truncated": false
+    }
+  ]
+}

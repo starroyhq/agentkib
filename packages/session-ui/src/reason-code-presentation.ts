@@ -539,10 +539,10 @@ const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
   operation_busy: {
     action: "retry",
     phrase: {
-      "zh-CN": "会话目录正忙",
-      "zh-Hant": "對話目錄忙碌中",
-      "en-US": "Conversation list busy",
-      "ja-JP": "会話一覧が混み合っています",
+      "zh-CN": "暂时繁忙",
+      "zh-Hant": "暫時忙碌",
+      "en-US": "Temporarily busy",
+      "ja-JP": "一時的に混雑しています",
     },
   },
   rate_limited: {

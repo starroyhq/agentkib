@@ -21,6 +21,7 @@ import {
   mergeNativeCoverage,
   nativeIdOfClaudeFollowerTool,
   sessionStreamItemWireId,
+  snapshotRowKeys,
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
@@ -819,6 +820,12 @@ export function useSessionLive({
                   event.type === "snapshot"
                     ? event.payload.blockSourceScope
                     : nativeCoverage.current.snapshotBlockSourceScope,
+                orderedSnapshotRows:
+                  event.type === "snapshot"
+                    ? preserveOutsideCoverage
+                      ? snapshotRowKeys(event.payload.items ?? [])
+                      : undefined
+                    : nativeCoverage.current.orderedSnapshotRows,
                 removedTurnIds: [
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],

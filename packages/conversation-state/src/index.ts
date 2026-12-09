@@ -6,6 +6,7 @@ import {
   type ConversationBlockIdentity,
   type ConversationCompactionTrigger,
   type ConversationEventKind,
+  type ConversationSentAttachment,
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
@@ -47,6 +48,7 @@ export interface ConversationItem {
   duration_ms?: number | null;
   attachment_count: number;
   images?: { id: string; mimeType?: string; name?: string }[];
+  attachments?: ConversationSentAttachment[];
   truncated: boolean;
   /** Live-only identity that an authoritative native history response may replace. */
   ephemeral?: boolean;

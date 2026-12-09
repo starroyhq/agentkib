@@ -697,4 +697,69 @@ describe("independent history display", () => {
     ]);
     expect(host.result.current.page?.next_cursor).toBe("even-older");
   });
+
+  it("keeps a newly recovered older tool before a retained later reply during a Codex ID switch", async () => {
+    const host = await fixture(false, "codex");
+    const original = {
+      ...page("Synthetic user input", "event-offset").events[0],
+      kind: "user-message" as const,
+      turn_id: "earlier",
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    const pending = {
+      ...page("A newer reply absent from the bounded snapshot", "pending").events[0],
+      turn_id: "later",
+    };
+    const recovered = {
+      ...page("A tool result recovered with the older input", "recovered").events[0],
+      kind: "tool-summary" as const,
+      turn_id: "earlier",
+      tool_name: "shell",
+      tool_status: "completed",
+    };
+    const snapshot = {
+      live: { ...live(), executionMode: "codex-managed" },
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    };
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({ events: [original], warnings: [] });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", snapshot);
+    host.emit(1, "item-upsert", pending);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "event-offset",
+      "pending",
+    ]);
+    host.emit(2, "snapshot", {
+      ...snapshot,
+      items: [{ ...original, id: "native-item" }, recovered],
+    });
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "native-item",
+      "recovered",
+      "pending",
+    ]);
+    expect(host.result.current.page?.events[1]).toMatchObject(recovered);
+    expect(host.result.current.page?.events[2]?.content).toBe(pending.content);
+
+    // The next sparse update must retain the snapshot's old tool and the still
+    // unrecorded reply that was outside the snapshot window.
+    const later = {
+      ...page("A subsequent live reply", "subsequent").events[0],
+      turn_id: "subsequent-turn",
+    };
+    host.emit(3, "item-upsert", later);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "native-item",
+      "recovered",
+      "pending",
+      "subsequent",
+    ]);
+  });
 });

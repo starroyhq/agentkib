@@ -36,6 +36,10 @@ function eventKey(item: ConversationEvent): string {
   return block === undefined ? `wire:${item.id}` : `block:${block}`;
 }
 
+export function snapshotRowKeys(items: readonly ConversationEvent[]): ReadonlySet<string> {
+  return new Set(items.map(eventKey));
+}
+
 function historyLookup(rows: readonly ConversationEvent[]) {
   const byId = new Map(rows.map((item) => [item.id, item]));
   let byBlock: Map<string, ConversationEvent> | undefined;
@@ -53,6 +57,32 @@ function historyLookup(rows: readonly ConversationEvent[]) {
       if (atWireId && (block === undefined || conversationBlockKey(atWireId) === undefined))
         return atWireId;
     },
+  };
+}
+
+function withVerifiedMedia(item: ConversationEvent, previous?: ConversationEvent) {
+  if (
+    !previous ||
+    previous.ephemeral ||
+    item.ephemeral ||
+    item.kind !== previous.kind ||
+    item.turn_id !== previous.turn_id
+  )
+    return item;
+  const images = item.images === undefined ? previous.images : undefined;
+  const attachments = item.attachments === undefined ? previous.attachments : undefined;
+  if (!images?.length && !attachments?.length) return item;
+  const key = conversationBlockKey(item);
+  if (key === undefined || key !== conversationBlockKey(previous)) return item;
+  return {
+    ...item,
+    ...(images && { images }),
+    ...(attachments && { attachments }),
+    attachment_count: Math.max(
+      item.attachment_count,
+      images?.length ?? 0,
+      attachments?.length ?? 0,
+    ),
   };
 }
 
@@ -122,6 +152,8 @@ export interface NativeCoverage {
   /** Witnesses carried by the snapshot that declared this coverage. */
   authoritativeBlockScopes?: NativeBlockScopes;
   snapshotBlockSourceScope?: string;
+  /** Rows whose ordering came from the last partial snapshot. */
+  orderedSnapshotRows?: ReadonlySet<string>;
   removedTurnIds: string[];
   removedItemIds?: string[];
   preserveItemsOutsideCoverage?: boolean;
@@ -162,6 +194,7 @@ export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: st
     coverage.authoritativeTurnIds = [];
     coverage.authoritativeBlockScopes = undefined;
     coverage.snapshotBlockSourceScope = undefined;
+    coverage.orderedSnapshotRows = undefined;
     coverage.removedTurnIds = [];
     coverage.removedItemIds = undefined;
   }
@@ -219,6 +252,38 @@ function replaceVisibleNativeRows(
   return replacements.size
     ? { visible: visible.map((item) => replacements.get(item.id) ?? item), native: remaining }
     : { visible, native };
+}
+
+function mergePartialConversationUpdates(
+  visible: ConversationEvent[],
+  native: ConversationEvent[],
+  coverage: NativeCoverage,
+  match: ReturnType<typeof historyLookup>["match"],
+) {
+  const keys = coverage.orderedSnapshotRows;
+  const snapshot = keys?.size ? native.filter((row) => keys.has(eventKey(row))) : [];
+  // Keep matched blocks as ordered anchors for adjacent snapshot rows. Later
+  // single-item updates carry their own payload but do not order that window.
+  const hasAnchor = snapshot.some((row) => {
+    const key = conversationBlockKey(row);
+    return key !== undefined && key === conversationBlockKey(match(row) ?? {});
+  });
+  const history = hasAnchor
+    ? mergeOrderedPersistedHistory(visible, snapshot, "latest", true)
+    : visible;
+  const sparse = hasAnchor ? native.filter((row) => !keys?.has(eventKey(row))) : native;
+  if (hasAnchor && !sparse.length) return history;
+  const rebound = replaceVisibleNativeRows(
+    history,
+    sparse,
+    hasAnchor ? historyLookup(history).match : match,
+  );
+  const ordered = keepLateStreamToolsInPlace(
+    rebound.visible,
+    rebound.native,
+    coverage.historyPagination,
+  );
+  return mergeOrderedPersistedHistory(ordered.visible, ordered.native, "latest", true);
 }
 
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
@@ -287,6 +352,7 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
       !existing.ephemeral
     )
       return [];
+    const projected = withVerifiedMedia(item, existing);
     // A bounded baseline can verify identity and order without carrying all
     // the text already loaded from history. Keep the fuller agreeing copy.
     if (
@@ -296,20 +362,18 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
       existing.content.length > item.content.length &&
       existing.content.startsWith(item.content)
     )
-      return [{ ...item, content: existing.content, truncated: existing.truncated }];
-    return [item];
+      return [{ ...projected, content: existing.content, truncated: existing.truncated }];
+    return [projected];
   });
   // The native projection is ordered even when its bounded window does not
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
   const nativeIds = pagination?.rawHistoryIds;
-  const rebound =
-    coverage.preserveItemsOutsideCoverage && source === undefined && snapshotSource === undefined
-      ? replaceVisibleNativeRows(visible, native, loaded.match)
-      : { visible, native };
+  if (coverage.preserveItemsOutsideCoverage && source === undefined && snapshotSource === undefined)
+    return mergePartialConversationUpdates(visible, native, coverage, loaded.match);
   const ordered = coverage.preserveItemsOutsideCoverage
-    ? keepLateStreamToolsInPlace(rebound.visible, rebound.native, pagination)
-    : rebound;
+    ? keepLateStreamToolsInPlace(visible, native, pagination)
+    : { visible, native };
   const merged = mergeOrderedPersistedHistory(
     ordered.visible,
     ordered.native,
@@ -516,7 +580,7 @@ export function mergeOrderedPersistedHistory(
   const retained = loaded.filter((item) => retainedIds.has(item.id) || pageItem(item));
   const prefix: ConversationEvent[] = [];
   const gaps = new Map<string, ConversationEvent[]>();
-  const nativeBeforePreview = new Map<string, ConversationEvent>();
+  const preferredRows = new Map<string, ConversationEvent>();
   let anchor: string | undefined;
   for (const item of retained) {
     const overlap = pageItem(item);
@@ -528,8 +592,12 @@ export function mergeOrderedPersistedHistory(
         item.ephemeral !== true &&
         block !== undefined &&
         conversationBlockKey(item) === block
-      )
-        nativeBeforePreview.set(anchor, item);
+      ) {
+        preferredRows.set(anchor, item);
+      } else {
+        const withMedia = withVerifiedMedia(overlap, item);
+        if (withMedia !== overlap) preferredRows.set(anchor, withMedia);
+      }
       gaps.set(anchor, []);
     } else if (anchor === undefined) prefix.push(item);
     else gaps.get(anchor)!.push(item);
@@ -585,7 +653,7 @@ export function mergeOrderedPersistedHistory(
   const merged = prefix;
   for (const item of page) {
     const key = eventKey(item);
-    merged.push(nativeBeforePreview.get(key) ?? item);
+    merged.push(preferredRows.get(key) ?? item);
     for (const retainedItem of gaps.get(key) ?? []) merged.push(retainedItem);
   }
   for (const item of trailing) merged.push(item);
@@ -626,12 +694,12 @@ export function mergeLatestPage(
   if (first < 0) return latestPage;
   let loaded: ReturnType<typeof historyLookup> | undefined;
   const rows = events.map((item) => {
-    const key = item.ephemeral ? conversationBlockKey(item) : undefined;
+    const key = conversationBlockKey(item);
     if (key === undefined) return item;
     const existing = (loaded ??= historyLookup(previous.events)).match(item);
-    return existing && !existing.ephemeral && conversationBlockKey(existing) === key
-      ? existing
-      : item;
+    if (item.ephemeral && existing && !existing.ephemeral && key === conversationBlockKey(existing))
+      return existing;
+    return withVerifiedMedia(item, existing);
   });
   return {
     ...latest,

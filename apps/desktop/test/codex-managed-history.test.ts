@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { mergeNativeCoverage, mergeOrderedPersistedHistory } from "@agentkib/conversation-state";
 import { ManagedCodexHistory } from "../../../packages/backend/src/agents/codex/history-reader";
+import { projectItem } from "../../../packages/backend/src/agents/codex/managed-codex-item";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
 
@@ -99,3 +100,49 @@ it.each(["agent-message", "user-message"])(
     }
   },
 );
+
+it("retains rollout image references when a user message changes wire IDs after alias eviction", () => {
+  const root = mkdtempSync(join(tmpdir(), "ak-cache-image-test-"));
+  try {
+    const history = new ManagedCodexHistory();
+    const scope = { id: "host", workspace_id: "w", native_id: "thread", home: root, cwd: root };
+    const images = [{ id: "opaque-image", mimeType: "image/png" }];
+    const row = {
+      id: "event-offset",
+      kind: "user-message",
+      content: "Synthetic image input",
+      turn_id: "earlier-turn",
+      attachment_count: 1,
+      images,
+      codexManagedMessage: { itemId: "earlier-item", turnId: "earlier-turn" },
+    } as ConversationEvent;
+    const first = history.rows(root, scope, [row]);
+    expect(first[0]).toMatchObject({ id: "event-offset", images });
+    for (let i = 0; i < 4096; i++) addPreview(history, scope, i);
+
+    const native = projectItem(
+      {
+        id: "earlier-item",
+        type: "userMessage",
+        content: [
+          { type: "text", text: row.content },
+          { type: "localImage", path: join(root, "synthetic.png") },
+        ],
+      },
+      row.turn_id!,
+    )!;
+    const liveItem = history.liveItem(scope, native) as unknown as ConversationEvent;
+    expect(liveItem).toMatchObject({ id: "earlier-item", attachment_count: 1 });
+    expect(liveItem).not.toHaveProperty("images");
+    const merged = mergeNativeCoverage(first, {
+      items: [liveItem],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+    });
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ id: "earlier-item", images });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

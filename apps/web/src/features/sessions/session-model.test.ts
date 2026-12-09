@@ -35,6 +35,57 @@ it("protects a proved HTTP row while allowing a matching confirmed update", () =
   expect(mergeNativeCoverage([current], { ...coverage, items: [update] })).toEqual([update]);
 });
 
+it("preserves verified attachment references across a sparse update and a history reread", () => {
+  const attachments = [
+    {
+      name: "synthetic.png",
+      kind: "image" as const,
+      mimeType: "image/png",
+      size: 12,
+      available: true,
+      imageId: "verified-attachment",
+    },
+  ];
+  const update: ConversationEvent = {
+    id: "native-input",
+    kind: "user-message",
+    turn_id: "turn",
+    content: "Same input",
+    attachment_count: 1,
+    truncated: false,
+    block_identity: {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text",
+    },
+  };
+  const loaded = { ...update, id: "event-offset", attachments };
+  const coverage = {
+    authoritativeTurnIds: [],
+    removedTurnIds: [],
+    preserveItemsOutsideCoverage: true,
+  };
+
+  expect(mergeNativeCoverage([loaded], { ...coverage, items: [update] })).toEqual([
+    { ...update, attachments },
+  ]);
+  expect(mergeOrderedPersistedHistory([loaded], [update], "latest")).toEqual([
+    { ...update, attachments },
+  ]);
+  expect(
+    mergeLatestPage({ events: [loaded], warnings: [] }, { events: [update], warnings: [] }).events,
+  ).toEqual([{ ...update, attachments }]);
+  const cleared = { ...update, attachment_count: 0, attachments: [] };
+  expect(mergeNativeCoverage([loaded], { ...coverage, items: [cleared] })).toEqual([cleared]);
+
+  const other = {
+    ...update,
+    block_identity: { ...update.block_identity!, message: "C".repeat(22) },
+  };
+  expect(mergeNativeCoverage([loaded], { ...coverage, items: [other] })).toEqual([loaded, other]);
+});
+
 describe("ordered persisted history", () => {
   const row = (id: string): ConversationEvent => ({
     id,

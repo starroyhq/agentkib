@@ -422,6 +422,39 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
   });
 
+  it("checks the original registration of an edited Devin delegation", async () => {
+    const f = await fixture("devin");
+    const lead = registerWorker(f, "devin");
+    const origin = randomUUID();
+    lead.register(origin);
+    await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
+    await f.control()("queue-add", { text: "Personal" });
+    const [item] = f.queue.list(f.sessionId).data;
+    expect(
+      await f.control()("queue-update", { queuedSubmissionId: item!.id, text: "Edited task" }),
+    ).toMatchObject({ accepted: true });
+
+    const prepared = await f.prepare();
+    f.send.mockImplementationOnce(async (request, dispatch) => {
+      lead.forget(origin);
+      dispatch();
+      f.requests.push(request);
+      return { accepted: true };
+    });
+    expect(await f.queue.schedule(prepared)).toMatchObject({
+      accepted: false,
+      completed: true,
+      reason: REMOTE_ERROR_CODES.accessChanged,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      data: [{ status: "pending", text: "Personal" }],
+    });
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+  });
+
   it.each(["not-dispatched", "unknown"] as const)(
     "settles a removed Codex delegation only on proven withdrawal (%s)",
     async (controlOutcome) => {

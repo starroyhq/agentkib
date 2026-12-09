@@ -18,6 +18,7 @@ import { refreshConversationCatalog } from "@/features/sessions/conversation-cat
 import { offerNewSessionDraft } from "@agentkib/session-ui";
 import { findListedSession } from "@/features/sessions/open-listed-session";
 import { prepareSessionNavigation } from "@/features/sessions/session-view-store";
+import { desktopReadScope } from "@/features/sessions/read-state-scope";
 import { withAsyncCleanup } from "@/lib/utils";
 import { createGlobalNavigation } from "./global-navigation";
 import { useWorkspaceTransitions } from "./useWorkspaceTransitions";
@@ -537,16 +538,24 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
       return;
     }
     if (navigationRequest.page === "sessions" && navigationRequest.session_id) {
-      // A session the menu bar points at, perhaps one it just created with its first message.
-      const { session_id: sessionId, draft } = navigationRequest;
+      // A session the menu bar points at, perhaps one it just created with its first message
+      // or a P13 user todo source turn to scroll to via source-jump.
+      const { session_id: sessionId, draft, turn_id: turnId } = navigationRequest;
       setNavigationRequest(undefined);
       if (draft !== undefined) offerNewSessionDraft(sessionId, { text: draft, files: [] });
+      const scope = desktopReadScope();
+      useAppStore.getState().setTodoSourceJumpRequest({
+        sessionId,
+        turnId,
+        scopeKey: scope.ready ? scope.key : undefined,
+      });
       void findListedSession(sessionId).then((session) => {
         if (session) prepareSessionNavigation(session);
         void navigate({ to: "/sessions", search: { sessionId } as never });
       });
       return;
     }
+    useAppStore.getState().setTodoSourceJumpRequest(undefined);
     if (navigationRequest.page === "quota") {
       navigateGlobal("quota", false, {
         quotaProvider: navigationRequest.provider,
@@ -567,6 +576,22 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     setNavigationRequest,
     setQuotaConfigureRequest,
   ]);
+
+  const onSessionsRoute = route.kind === "global" && route.page === "sessions";
+  useEffect(() => {
+    if (!onSessionsRoute || !search.sessionId || !search.turnId) return;
+    const scope = desktopReadScope();
+    useAppStore.getState().setTodoSourceJumpRequest({
+      sessionId: search.sessionId,
+      turnId: search.turnId,
+      scopeKey: scope.ready ? scope.key : undefined,
+    });
+    void navigate({
+      to: "/sessions",
+      replace: true,
+      search: (current) => ({ ...current, turnId: undefined }) as never,
+    });
+  }, [onSessionsRoute, search.sessionId, search.turnId, navigate]);
 
   const selectProject = async () => {
     if (!(await ensureWorkspaceChangeAllowed())) return;

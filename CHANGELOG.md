@@ -1,22 +1,90 @@
 # Changelog
 
-## Unreleased
+## 0.38.0
 
 ### English
 
 - You can assign up to 32 Workers to a Project Agent, up to 10 at a time.
+- On desktop and paired Web, links in a conversation open authorized files in the side panel. Line references open the source at the cited lines and highlight the range. Desktop opens web links in the side panel or your browser, depending on your preference. Paired Web previews services running on the host and opens public links in a new tab.
+- The **Session activity** panel groups subagents, background tasks, and outputs. Open a subagent’s record or an output from the panel. Subagent tool calls stay in the activity record so the parent conversation keeps its own steps.
+- Follow-up queues on desktop and paired Web keep dispatched Claude Code items out of the pending list. A running Claude Code Worker can accept a queued task even if its current turn ends while the same queue is moving forward. A scheduled item blocked by a permission change stays paused across restart until you resolve the issue and resume it.
+- You can hand a managed Codex Project Agent’s conversation back after its idle process has retired. Worker reports wait when the Project Agent’s conversation is open for writing elsewhere. Fixes conversation turns appearing out of order after a report or history refresh.
+- Managed Codex loads the new account’s models after a file-backed login change and lets work already accepted by the old process finish. Claude Code keeps an explicitly paused personal queue paused around a usage-limit continuation.
+- When an approval or answer is confirmed on another surface, the losing request can show **Handled elsewhere**. Compatible phones show more detail in Live Activities. Older devices continue to receive the activity details or counts they support.
+- The macOS menu bar popover uses native Liquid Glass on supported systems. Disabled and historical cards are easier to read, and usage readings indicate when their data are stale.
+- The macOS menu bar popover keeps active to-dos above live approvals and questions. You can submit eligible decisions there or open the original turn in the main window.
+- Desktop and paired Web share six accent themes. Menus and cards use consistent light and dark surfaces, and session status colors stay distinct when you change the accent.
+- Session menus show when actions are loading and let you retry a failed lookup in place. You can rename a Codex conversation from desktop or paired Web while AgentKib is following it in Codex App.
+- You can rename or delete an idle Devin conversation from its session menu when the installed CLI supports the action.
+- Visible Claude Code progress updates look like regular replies and stay between the tool steps where they appeared.
+- Managed Claude Code keeps the last context usage reading while a complete sample is unavailable. After compaction, the indicator shows the token count until a new context window is known. Confirmed readings can be restored after a restart.
+- Session settings can still be saved after a display-only refresh. Changes to the underlying session or its writable settings still require a fresh view. Claude Code scheduled messages check workspace access again when an earlier rejection arrives after permissions change.
+- Worker reports queued before a Project Agent was paused can continue after delegation resumes. Reports tied to a revoked assignment stay unsent. A Worker reports a given usage-limit interruption once, and Codex keeps your cancellation of automatic continuation if old queued work hits the limit again.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavior and known limits.
 
 ### 简体中文
 
 - 每个项目 Agent 最多可指派 32 个 Worker，每次最多指派 10 个。
+- 桌面和配对 Web 可以从会话打开有权查看的文件。链接带行号时，侧栏跳到文件源码并高亮引用范围。桌面可选择用侧栏或默认浏览器打开网页；配对 Web 可预览宿主机上的本地网页，公网链接在新标签页打开。
+- 「会话活动」面板归拢子代理、后台任务和输出内容，可直接打开子代理记录或产物。子代理的工具调用留在活动记录里，主会话保留自己的执行过程。
+- 桌面和配对 Web 的待发区会移除已派发的 Claude Code 条目。给运行中的 Claude Code Worker 排队派活时，只要还是同一个队列，当前轮次刚结束也可入队。排程遇到需要处理的权限变化会跨重启保持暂停，处理后可手动恢复。
+- 托管 Codex 项目 Agent 的空闲进程回收后仍可交还会话。主控会话在别处被打开写入时，Worker 汇报会等待。修复汇报到达或读取刷新后会话轮次错序的问题。
+- 托管 Codex 检测到文件登录状态变更后会加载新账号的模型，已由旧进程接受的任务仍交给它结清。Claude Code 的额度续跑会保留用户主动暂停的个人队列。
+- 审批或提问已在另一端确认时，后到的请求可显示「已在别处处理」。支持新版实时活动的手机可查看更多详情，旧设备继续收到它支持的详情或计数。
+- 支持的 macOS 上，菜单栏弹窗使用系统原生液态玻璃。禁用和历史卡片的文字更易读，过期的额度读数会标明状态。
+- macOS 菜单栏弹窗将待办固定在实时审批和提问上方。符合条件的待办可就地作答，也可在主窗口查看原轮次。
+- 桌面与配对 Web 统一为六套主题色。菜单和卡片采用一致的浅色、深色底面，切换主题色后，会话状态仍用各自的固定颜色。
+- 会话菜单会提示操作还在读取，读取失败时可就地重试。AgentKib 正在跟随 Codex App 会话时，可以在桌面或配对 Web 为会话改名。
+- Devin CLI 支持相应操作时，可以从会话菜单重命名或删除空闲的 Devin 会话。
+- Claude Code 可见的进度更新按普通回复显示，保留在原来的工具步骤之间。
+- 托管 Claude Code 暂时读不到完整的上下文用量时，会保留上次读数。压缩后会先显示 Token 数，读到新的上下文窗口后再显示百分比。重启后可以恢复已确认的读数。
+- 只有展示信息更新时，会话设置仍可保存。会话或可写设置实质变化后，需要重新读取。权限已变化时，如果 Claude Code 排程收到迟到的拒绝，会按当前工作区授权重新判断。
+- 项目 Agent 暂停前已排队的 Worker 汇报可在恢复委派后继续投递，授权已撤销的旧汇报保持未发送。每个 Worker 对同一次额度中断汇报一次；Codex 的旧待发任务再次撞额度时，仍保留你已取消的自动续跑。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-0380)。
 
 ### 繁體中文
 
 - 每個專案 Agent 最多可指派 32 個 Worker，每次最多指派 10 個。
+- 桌面和配對 Web 可以從對話開啟有權查看的檔案。連結帶行號時，側欄會跳到檔案原始碼並標示引用範圍。桌面可選擇在側欄或預設瀏覽器開啟網頁；配對 Web 可預覽主機上的本機網頁，公網連結會在新分頁開啟。
+- 「對話活動」面板集中顯示子代理、背景工作和輸出，可直接開啟子代理記錄或產物。子代理的工具呼叫留在活動記錄，主對話保留自己的執行過程。
+- 桌面和配對 Web 的待發區會移除已派發的 Claude Code 項目。為執行中的 Claude Code Worker 排入任務時，只要仍是同一個佇列，即使目前輪次剛結束也可排入。排程遇到需要處理的權限變更會在重新啟動後維持暫停，處理後可手動恢復。
+- 託管 Codex 專案 Agent 的閒置程序回收後仍可交還對話。主控對話在別處開啟寫入時，Worker 回報會等待。修正收到回報或重新讀取後對話輪次順序錯亂的問題。
+- 託管 Codex 偵測到檔案登入狀態變更後會載入新帳號的模型，已由舊程序接受的任務仍由它完成。Claude Code 的額度續跑會保留使用者主動暫停的個人佇列。
+- 核准或提問已在另一端確認時，稍後送達的請求可顯示「已在別處處理」。支援新版即時動態的手機可查看更多詳情，舊裝置仍會收到它支援的詳情或計數。
+- 支援的 macOS 上，選單列彈出視窗使用系統原生液態玻璃。停用和歷史卡片的文字更容易閱讀，過期的額度讀數會標示狀態。
+- macOS 選單列彈出視窗將待辦固定在即時核准和提問上方。符合條件的待辦可直接作答，也可在主視窗查看原輪次。
+- 桌面與配對 Web 統一為六套主題色。選單和卡片採用一致的淺色、深色底面，切換主題色後，對話狀態仍使用各自的固定顏色。
+- 對話選單會提示操作仍在讀取，讀取失敗時可就地重試。AgentKib 正在跟隨 Codex App 對話時，可以在桌面或配對 Web 為對話重新命名。
+- Devin CLI 支援相應操作時，可以從對話選單重新命名或刪除閒置的 Devin 對話。
+- Claude Code 可見的進度更新會以一般回覆顯示，保留在原本的工具步驟之間。
+- 託管 Claude Code 暫時無法讀取完整的上下文用量時，會保留上次讀數。壓縮後會先顯示 Token 數，讀到新的上下文視窗後再顯示百分比。重新啟動後可以恢復已確認的讀數。
+- 只有顯示資訊更新時，對話設定仍可儲存。對話或可寫入的設定有實質變更時，需要重新讀取。權限已變更時，如果 Claude Code 排程收到延遲的拒絕，會依目前的工作區授權重新判斷。
+- 專案 Agent 暫停前已排入佇列的 Worker 回報可在恢復委派後繼續投遞，授權已撤銷的舊回報維持未傳送。每個 Worker 對同一次額度中斷回報一次；Codex 的舊待發工作再次達到額度上限時，會保留你已取消的自動續跑。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-0380)。
 
 ### 日本語
 
 - 1 つのプロジェクト Agent に最大 32 件の Worker を割り当てられます。一度に割り当てられるのは最大 10 件です。
+- デスクトップとペアリング済みの Web では、会話から閲覧権限のあるファイルを開けます。行番号付きのリンクでは、サイドパネルがソースの該当行まで移動し、引用範囲を強調します。デスクトップではサイドパネルと既定のブラウザを選べます。ペアリング済みの Web ではホストのローカルページをプレビューし、公開リンクは新しいタブで開きます。
+- 「セッションのアクティビティ」パネルに、サブエージェント、バックグラウンドタスク、出力をまとめました。サブエージェントの記録や出力をパネルから開けます。サブエージェントのツール呼び出しはアクティビティの記録に表示され、親の会話には親自身の処理が残ります。
+- デスクトップとペアリング済みの Web の送信待ち一覧から、送信済みの Claude Code 項目が消えます。同じキューであれば、実行中の Claude Code Worker のターンが終わる直前に割り当てたタスクもキューに入ります。対処が必要な権限変更で止まった項目は再起動後も一時停止し、対処後に手動で再開できます。
+- 管理中の Codex プロジェクト Agent は、アイドル時にプロセスが終了した後も会話を引き渡せます。プロジェクト Agent の会話が別の場所で書き込み中なら、Worker の報告は配信を待ちます。報告の受信や再読み込みで会話のターン順が乱れる問題を修正しました。
+- ファイルで管理される Codex のログインが変わると、新しいアカウントのモデルが読み込まれます。旧プロセスが受け付け済みの作業は、そのプロセスで完了します。Claude Code が利用上限の解除後に再開しても、手動で一時停止した個人キューは一時停止したままです。
+- 承認や回答が別の端末で確定している場合、後から届いたリクエストに「別の場所で処理済み」が表示されることがあります。対応するスマートフォンではライブアクティビティの詳細が増え、旧端末には対応している詳細や件数が引き続き届きます。
+- 対応する macOS では、メニューバーのポップオーバーがシステム標準の Liquid Glass を使います。無効なカードと履歴カードの文字を読みやすくし、利用上限の情報が古い場合は状態を表示します。
+- macOS のメニューバーポップオーバーでは、ToDo が進行中の承認や質問より上に固定されます。対応する ToDo にその場で回答したり、メインウィンドウで元のターンを開いたりできます。
+- デスクトップとペアリング済みの Web で 6 種類のアクセントテーマを使えます。メニューとカードの明暗の配色をそろえ、アクセントを変えてもセッションの状態色は一定です。
+- セッションのメニューに操作の読み込み状態が表示され、失敗したときはその場で再試行できます。AgentKib が Codex App の会話をフォロー中でも、デスクトップやペアリング済みの Web から会話名を変更できます。
+- Devin CLI が対応している場合、アイドル状態の Devin セッションをメニューから名前変更または削除できます。
+- Claude Code の表示対象となる進捗更新を通常の返信と同じように表示し、元のツール処理の間に残します。
+- 管理中の Claude Code は、完全なコンテキスト使用量を取得できない間、直前の値を表示します。圧縮後はトークン数を表示し、新しいコンテキストウィンドウが確認できると割合表示に戻ります。確認済みの値は再起動後に復元できます。
+- 表示情報だけが更新されたときは、開いていたセッション設定をそのまま保存できます。会話や書き込み可能な設定が変わったときは、最新の状態を読み直します。権限変更の後に Claude Code の予定メッセージへ以前の拒否が返った場合は、現在のワークスペース権限を確認します。
+- プロジェクト Agent の一時停止前にキューに入った Worker の報告は、委任を再開すると配信を続けられます。権限が取り消された報告は送信されません。Worker は同じ使用上限による中断を一度だけ報告します。Codex の以前の送信待ちタスクが再び上限に達しても、自動再開の取り消しは維持されます。
+
+ダウングレード時の動作と既知の制約は[アップグレードガイド](docs/UPGRADING.md#updating-to-0380)をご覧ください。
 
 ## 0.37.10
 

@@ -76,15 +76,36 @@ interface ToolResult {
   status: string | null;
   duration: number | null;
   turn: string | null;
-  /** A Codex item with the same identity as the call (MCP, sub-agents, waits). */
+  /** Normalized Codex details tied to the same call (MCP, sub-agents, waits). */
   detail?: NormalizedToolCall;
   /** Claude Code's structured result, bounded and redacted. */
   claude?: ClaudeToolResult;
   questionnaire?: ReturnType<typeof claudeQuestionHistoryResult>;
   codexAnswers?: CodexQuestionnaireOutput;
+  /** Undefined until an output is seen, null when the evidence cannot be verified. */
+  nativeOutput?: { text: string; turn: string | null } | null;
   /** Codex items recorded inside this call, such as code-mode `exec`. */
   children?: number;
   bytes?: number;
+}
+
+export interface TranscriptToolOutput {
+  readOutput(output: unknown): string | undefined;
+  detail(name: string, namespace: unknown, output: string): NormalizedToolCall | undefined;
+}
+
+function rememberNativeOutput(entry: ToolResult, text: string | undefined, turn: string | null) {
+  const previous = entry.nativeOutput;
+  if (
+    text === undefined ||
+    previous === null ||
+    (previous && (previous.text !== text || (previous.turn && turn && previous.turn !== turn)))
+  ) {
+    entry.nativeOutput = null;
+    return;
+  }
+  if (!previous) entry.bytes = (entry.bytes ?? 0) + Buffer.byteLength(text);
+  entry.nativeOutput = { text, turn: previous?.turn ?? turn };
 }
 
 type ToolQuestionHistory = (
@@ -815,11 +836,12 @@ export function parseEventRecord(
   page: ConversationEvent[],
   images: ConversationImage[] = [],
   endOffset?: number,
+  toolOutput?: TranscriptToolOutput,
 ): string | number | undefined {
   const rules = nativeHistoryRules[state.format];
   const start = rules?.turnStart(row, offset);
   const from = state.pending.length;
-  parseRecord(state, offset, row, page, images, endOffset);
+  parseRecord(state, offset, row, page, images, endOffset, toolOutput);
   if (rules?.groupByOpeningRecord && row.isSidechain === true) {
     // A visible branch in the same file cannot borrow a main-thread opener.
     if (state.pending.length > from) state.turnRangeStart = page.length + state.pending.length;
@@ -852,6 +874,7 @@ function parseRecord(
   page: ConversationEvent[],
   images: ConversationImage[],
   endOffset: number | undefined,
+  toolOutput: TranscriptToolOutput | undefined,
 ): void {
   if (state.format !== "codex" && state.format !== "claude-code") {
     for (const event of compatibleEvents(state.format, offset, row)) state.pending.push(event);
@@ -1308,22 +1331,31 @@ function parseRecord(
     row?.type === "response_item" &&
     ["function_call", "custom_tool_call"].includes(payload?.type)
   ) {
+    const name = stringValue(payload.name) ?? "tool";
+    const functionCall = payload.type === "function_call";
+    const matched = functionCall && id ? state.tools.get(hash(id)) : undefined;
+    const output = matched?.nativeOutput;
+    if (
+      matched &&
+      output &&
+      toolOutput &&
+      !matched.detail &&
+      (turn === null || output.turn === null || turn === output.turn)
+    ) {
+      matched.detail = toolOutput.detail(name, payload.namespace, output.text);
+    }
     tool(
       state,
       offset,
       0,
       id,
-      stringValue(payload.name) ?? "tool",
+      name,
       timestamp,
       stringValue(payload.status),
       turn,
       undefined,
-      payload.type === "function_call"
-        ? codexQuestionnaireInput(
-            stringValue(payload.name) ?? "",
-            payload.arguments,
-            payload.namespace,
-          )
+      functionCall
+        ? codexQuestionnaireInput(name, payload.arguments, payload.namespace)
         : undefined,
     );
   } else if (
@@ -1331,12 +1363,17 @@ function parseRecord(
     ["function_call_output", "custom_tool_call_output"].includes(payload?.type)
   ) {
     const entry = result(state, id, "completed", null, turn);
-    if (entry && !entry.codexAnswers && payload.type === "function_call_output") {
-      const answers = codexQuestionnaireOutput(payload.output);
+    if (entry && payload.type === "function_call_output") {
+      const answers = !entry.codexAnswers && codexQuestionnaireOutput(payload.output);
       if (answers) {
         entry.codexAnswers = answers;
         entry.bytes = (entry.bytes ?? 0) + jsonBytes(answers);
       }
+    }
+    if (entry && toolOutput && entry.nativeOutput !== null) {
+      const output =
+        payload.type === "function_call_output" ? toolOutput.readOutput(payload.output) : undefined;
+      rememberNativeOutput(entry, output, turn);
     }
     if (id) openCall(state, hash(id), turn);
   } else if (

@@ -55,6 +55,7 @@ type SessionPlatformComponents = Omit<ArtifactComponents, "ArtifactPanel" | "But
     buttonClassName(style: ButtonStyle): string;
     touchTargetClassName?: string;
     mergeClassNames(base: string, override?: string): string;
+    agentMark?: (agent: string, size?: number) => ReactNode;
     collapsible?: {
       Collapsible: ComponentType<Collapsible.Root.Props>;
       CollapsibleTrigger: ComponentType<Collapsible.Trigger.Props>;

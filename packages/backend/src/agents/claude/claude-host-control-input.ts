@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
 import { validHistoryControl } from "../../history-control-schema";
 import {
@@ -197,21 +198,28 @@ export function appendClaudeQueuedInput(
   validateClaudeContent(input);
   const deviceId = value.deviceId as string;
   assertClaudeCommandAllowed(input, deviceId, commands);
-  return {
-    completed: false,
-    queuedSubmission: appendSessionQueueInput(
-      host,
-      {
-        id: randomUUID(),
-        originRequestId: value.requestId as string,
-        ...(workerReview && { workerReview }),
-        deviceId,
-        input,
-        requiresAttachments: Array.isArray(value.input),
-      },
-      "queue-storage-limit",
-    ),
-  };
+  const originRequestId = value.requestId as string;
+  const queuedSubmission = appendSessionQueueInput(
+    host,
+    {
+      id: randomUUID(),
+      originRequestId,
+      ...(workerReview && { workerReview }),
+      deviceId,
+      input,
+      requiresAttachments: Array.isArray(value.input),
+    },
+    "queue-storage-limit",
+  );
+  if (isClaudeWorkerControl(value))
+    bindWorkerDispatchQueueItem(
+      database,
+      sessionId,
+      deviceId,
+      originRequestId,
+      queuedSubmission.id,
+    );
+  return { completed: false, queuedSubmission };
 }
 
 export function claudeNativeDispatch(

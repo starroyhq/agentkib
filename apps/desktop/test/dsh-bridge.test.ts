@@ -2030,7 +2030,7 @@ describe("DeepSeek Harness bridge", () => {
   );
 
   it.skipIf(process.platform !== "darwin")(
-    "indexes a DSH report under the visible ancestor of a dormant registration",
+    "does not reparent a DSH report from a dormant registration",
     async () => {
       const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-attribution-")));
       cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -2100,7 +2100,7 @@ describe("DeepSeek Harness bridge", () => {
       await until(() => [...plugin.hosts.values()].some((host) => host.watch.has("session-a")));
 
       const sessionId = store.sessions.id("deepseek-harness", "session-a");
-      expect(store.sessions.get(sessionId)).toMatchObject({ workspace_id: "parent" });
+      expect(store.sessions.get(sessionId)).toBeUndefined();
       expect(store.getWorkspace("child")).toMatchObject({ id: "child", path: child });
     },
   );

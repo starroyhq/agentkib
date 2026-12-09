@@ -774,7 +774,7 @@ describe.skipIf(process.platform !== "darwin")(
         reason: "session-not-indexed",
       });
 
-      const dormant = join(directory, "dormant");
+      const dormant = join(workspace, "dormant");
       mkdirSync(dormant);
       const store = new BackendStore(join(directory, "data", "agentkib.db"));
       try {

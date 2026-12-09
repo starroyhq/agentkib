@@ -15,6 +15,7 @@ import {
   afterCatalogMutation,
   nextCatalogActivityVersion,
   SessionCatalogRead,
+  SessionCatalogStream,
 } from "../../../packages/backend/src/session-catalog-stream";
 
 type Snapshot = {
@@ -1272,6 +1273,41 @@ describe("session stream snapshot reads", () => {
         ],
       },
     });
+  });
+
+  it.each(["removed", "moved", "detached"] as const)(
+    "invalidates scoped summaries when a Worker is %s",
+    (change) => {
+      const lead = { id: "lead", workspace_id: "workspace", orchestration: { role: "lead" } };
+      const worker = {
+        id: "worker",
+        workspace_id: "workspace",
+        orchestration: { role: "worker", leadId: "lead" },
+      };
+      const next =
+        change === "removed"
+          ? []
+          : change === "moved"
+            ? [{ ...worker, workspace_id: "other" }]
+            : [{ ...worker, orchestration: undefined }];
+      const before = { sessions: [lead, worker] };
+      expect(
+        new SessionCatalogStream(before).reconcile(before, { sessions: [lead, ...next] }, false),
+      ).toEqual({ domains: ["catalog"] });
+    },
+  );
+
+  it("invalidates scoped summaries when a deletion-protected assignment appears", () => {
+    const lead = { id: "lead", workspace_id: "workspace", orchestration: { role: "lead" } };
+    const before = { sessions: [lead] };
+    const worker = {
+      id: "worker",
+      workspace_id: "workspace",
+      orchestrationDeleteProtected: true,
+    };
+    expect(
+      new SessionCatalogStream(before).reconcile(before, { sessions: [lead, worker] }, false),
+    ).toEqual({ domains: ["catalog"] });
   });
 
   it("audits indexed activity by identity so a newer timestamp and native turn update only one row", async () => {

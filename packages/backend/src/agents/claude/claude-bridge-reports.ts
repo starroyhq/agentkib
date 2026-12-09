@@ -124,8 +124,15 @@ export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalRe
   remaining: boolean;
 };
 
-function mergeReportTiming(previous: ReportDeliveryTiming | undefined, next: ReportDeliveryTiming) {
-  if (!previous) return next;
+function withoutTimingSources({ count, since }: ReportDeliveryTiming): ReportDeliveryTiming {
+  return { count, since };
+}
+
+function mergeReportTiming(previous?: ReportDeliveryTiming, next?: ReportDeliveryTiming) {
+  if (!previous || !next) {
+    const known = previous ?? next;
+    return known && withoutTimingSources(known);
+  }
   return {
     count: previous.count + next.count,
     since: Math.min(previous.since, next.since),
@@ -175,8 +182,15 @@ export class ClaudeBridgeReportStore {
     let queued = this.#queues.get(bindingId);
     if (!queued) {
       const file = this.#queueFile(bindingId);
+      // Compatibility: Persisted terminal timing has no proof of full batch attribution.
       queued = existsSync(file)
-        ? reportQueueSchema.parse(readPrivateBridgeJson(file, MAX_REPORT_FILE_BYTES))
+        ? reportQueueSchema
+            .parse(readPrivateBridgeJson(file, MAX_REPORT_FILE_BYTES))
+            .map((report) =>
+              report.timing?.sourceLaneIds
+                ? { ...report, timing: withoutTimingSources(report.timing) }
+                : report,
+            )
         : [];
       this.#queues.set(bindingId, queued);
     }
@@ -292,10 +306,11 @@ export class ClaudeBridgeReportStore {
         last &&
         aliases.length + (last.mergedIds?.length ?? 0) + (reportId ? 1 : 0) <= MAX_MERGED_REPORT_IDS
       ) {
+        const combinedTiming = mergeReportTiming(last.timing, timing);
         queued[queued.length - 1] = {
           ...last,
           text: combined,
-          ...(timing && { timing: mergeReportTiming(last.timing, timing) }),
+          ...(combinedTiming && { timing: combinedTiming }),
           ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId, ...aliases] } : {}),
         };
       } else {

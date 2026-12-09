@@ -1,0 +1,70 @@
+{
+  "providerQueueActions": {
+    "codex": ["list", "add", "update", "delete", "reorder", "start", "resume"],
+    "deepseek-harness": ["list", "add", "update", "delete", "resume", "steer"]
+  },
+  "runningHostQueue": {
+    "sessionId": "fixture-session",
+    "executionMode": "codex-managed",
+    "status": "running",
+    "features": {
+      "stop": { "available": true },
+      "stop-pauses-queue": { "available": true },
+      "queue-pause": { "available": true },
+      "queue-resume": { "available": false, "reason": "queue-unavailable" }
+    }
+  },
+  "stoppedHostQueue": {
+    "capabilities": {
+      "sessionId": "fixture-session",
+      "executionMode": "codex-managed",
+      "status": "idle",
+      "features": {
+        "stop": { "available": false, "reason": "no-active-turn" },
+        "stop-pauses-queue": { "available": true },
+        "queue-pause": { "available": false, "reason": "queue-unavailable" },
+        "queue-resume": { "available": true }
+      }
+    },
+    "queue": {
+      "sessionId": "fixture-session",
+      "paused": true,
+      "requiresResume": true,
+      "reason": "cancelled"
+    }
+  },
+  "unconfirmedHostQueue": {
+    "capabilities": {
+      "sessionId": "fixture-session",
+      "executionMode": "codex-managed",
+      "status": "idle",
+      "features": {
+        "stop-pauses-queue": { "available": true },
+        "queue-resume": { "available": false, "reason": "control-outcome-unconfirmed" }
+      }
+    },
+    "queue": {
+      "sessionId": "fixture-session",
+      "paused": true,
+      "requiresResume": true,
+      "reason": "control-outcome-unconfirmed"
+    }
+  },
+  "olderHost": {
+    "sessionId": "fixture-session",
+    "executionMode": "devin-print",
+    "status": "running",
+    "features": {
+      "stop": { "available": true },
+      "queue-pause": { "available": true }
+    }
+  },
+  "unsupportedMode": {
+    "sessionId": "fixture-session",
+    "executionMode": "codex-follower",
+    "status": "running",
+    "features": {
+      "stop": { "available": true }
+    }
+  }
+}

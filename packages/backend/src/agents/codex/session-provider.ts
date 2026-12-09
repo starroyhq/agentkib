@@ -243,7 +243,6 @@ import {
   startupUnconfirmed,
   type ManagedRecord,
 } from "./managed-records";
-import { persistIdleCodexRetirement } from "./idle-retirement";
 import {
   claimManagedRelease,
   rejectRetiringRelease,
@@ -667,10 +666,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
   }
 
+  stopUserQueue(id: string) {
+    this.#hostQueue.serial.stopUserQueue(id);
+  }
   #assertHostQueueEnqueue(id: string, restricted: boolean) {
     if (this.#restartingWorkers.has(id)) throw new Error("worker-restart-in-progress");
     const current = readCodexHostQueueRecord(this.host.dataDir, id);
-    if (restricted && current?.adopted) requireFullAccessForNativePolicy(current.policy_id);
+    if (!current || this.#managedRunners.get(id)?.retiring)
+      throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+    if (restricted && current.adopted) requireFullAccessForNativePolicy(current.policy_id);
   }
 
   async #hostQueueRunner(
@@ -2088,6 +2092,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             return !this.#managedRunners.has(current.id) && !this.#startingRunners.has(current.id);
           },
           () => this.#workspaceResume.released(request.sessionId),
+          () => this.#hostQueue.serial.hasWork(request.sessionId),
         );
       if (!runner.session.connected || runner.retiring)
         return rejectRetiringRelease(this.host, request, fingerprint, record);
@@ -2113,6 +2118,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("session-busy");
         if (runner.retiring || this.#managedRunners.get(request.sessionId) !== runner)
           throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+        if (this.#hostQueue.serial.hasWork(request.sessionId))
+          throw new Error(REMOTE_ERROR_CODES.hostQueuePending);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         await this.#closeManagedRunner(request.sessionId, runner, () => {
           const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -3455,6 +3462,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           features.send = { available: true };
           features.attachments = { available: true };
         }
+        if (!waiting) this.#hostQueue.addCapabilities(features, source.id, live, allowed);
         return {
           sessionId: source.id,
           executionMode: "codex-managed",
@@ -3618,8 +3626,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         );
       for (const operation of ["queue-start", "worktree-create", "branch-switch"])
         set(operation, false, "native-operation-not-integrated");
-      if (this.#hostQueue.serial.scope(request.sessionId))
-        Object.assign(features, this.#hostQueue.serial.features(request.sessionId, live, controls));
+      this.#hostQueue.addCapabilities(features, request.sessionId, live, controls);
       set(
         "usage-limit-cancel",
         managed && this.#usageLimits.canCancel(record.id),
@@ -7199,8 +7206,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
               (record) => record.id === id,
             );
-            if (latest)
-              persistIdleCodexRetirement(this.host.dataDir, latest, this.host.hasRegisteredLead);
+            if (latest) this.#hostQueue.retireIdle(latest, this.host.hasRegisteredLead);
           });
         } catch {
           // The closing runner stays fenced until its real process-close event.

@@ -1,4 +1,5 @@
 import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
+import { reportDeliverySources, reportPartsSources } from "./report-sources";
 import type { Lead } from "../orchestration-registry";
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
@@ -23,7 +24,11 @@ export type SendLeadReport = (
 export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTiming | undefined => {
   const start = report.notBefore ?? report.batchDeadline ?? report.occurredAt;
   if (typeof start !== "number" || !Number.isFinite(start)) return;
-  return { since: start, count: report.parts?.length || 1, sourceLaneIds: report.sourceLaneIds };
+  return {
+    since: start,
+    count: report.parts?.length || 1,
+    sourceLaneIds: reportDeliverySources(report),
+  };
 };
 
 export function leadReportDeliveryArgs(
@@ -47,55 +52,88 @@ export function leadReportDeliveryArgs(
   return options ? [...args, timing, options] : timing ? [...args, timing] : [...args];
 }
 
+export type LeadReportWaitTiming = ReportDeliveryTiming & { openElsewhere?: true };
+
+export function summarizeLeadReportWait(
+  timings: readonly LeadReportWaitTiming[],
+  visibleSources?: ReadonlySet<string>,
+): LeadReportWait | undefined {
+  const wait = { count: 0, since: Infinity };
+  const occupied = { ...wait, openElsewhere: true } satisfies LeadReportWait;
+  for (const { sourceLaneIds, count, since, openElsewhere } of timings) {
+    if (
+      visibleSources &&
+      (!sourceLaneIds?.length || !sourceLaneIds.every((id) => visibleSources.has(id)))
+    )
+      continue;
+    const target = openElsewhere ? occupied : wait;
+    target.count += count;
+    target.since = Math.min(target.since, since);
+  }
+  if (occupied.count) return occupied;
+  return wait.count ? wait : undefined;
+}
+
 export function leadReportWait(
+  lead: Lead,
+  availability: Parameters<typeof leadReportWaitTimings>[1],
+  visibleLaneIds?: ReadonlySet<string>,
+): LeadReportWait | undefined {
+  return summarizeLeadReportWait(leadReportWaitTimings(lead, availability), visibleLaneIds);
+}
+
+export function leadReportWaitTimings(
   lead: Lead,
   availability: {
     unavailableSince: number | undefined;
     manualQuota(): boolean;
     terminalWait(): readonly ReportDeliveryTiming[];
   },
-  visibleLaneIds?: ReadonlySet<string>,
-): LeadReportWait | undefined {
-  if (lead.paused && lead.reason !== "usage-limit") return;
-  const visible = (ids?: readonly string[]) =>
-    !visibleLaneIds || (ids?.length && ids.every((id) => visibleLaneIds.has(id)));
-  const reports =
-    lead.reportDeliveries?.filter(
-      (entry) => entry.failure?.code !== "legacy-outcome-unknown" && visible(entry.sourceLaneIds),
-    ) ?? [];
+): LeadReportWaitTiming[] {
+  if (lead.paused && lead.reason !== "usage-limit") return [];
   const manualQuota = lead.reason === "usage-limit" && availability.manualQuota();
-  if (lead.reason === "usage-limit" && !manualQuota) return;
+  if (lead.reason === "usage-limit" && !manualQuota) return [];
   const { unavailableSince } = availability;
-  const wait = { count: 0, since: Infinity };
-  const occupiedWait = { ...wait, openElsewhere: true } satisfies LeadReportWait;
   const showOccupation = unavailableSince === undefined && !manualQuota;
-  const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number, bucket = wait) => {
-    if (!timing || !visible(timing.sourceLaneIds)) return;
-    bucket.since = Math.min(bucket.since, Math.max(timing.since, blockedSince ?? -Infinity));
-    bucket.count += timing.count;
+  const timings: LeadReportWaitTiming[] = [];
+  const add = (
+    timing: ReportDeliveryTiming | undefined,
+    blockedSince?: number,
+    occupied?: boolean,
+  ) => {
+    if (timing)
+      timings.push({
+        ...timing,
+        since: Math.max(timing.since, blockedSince ?? -Infinity),
+        ...(occupied && { openElsewhere: true }),
+      });
   };
-  for (const report of reports) {
+  for (const report of lead.reportDeliveries ?? []) {
+    if (report.failure?.code === "legacy-outcome-unknown") continue;
     const occupied = report.failure?.code === "session-open-elsewhere";
     const blocked =
       manualQuota ||
       occupied ||
       report.failure?.code === "session-unavailable" ||
       (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
-    if (blocked || unavailableSince !== undefined)
+    if (blocked || unavailableSince !== undefined) {
       add(
         reportDeliveryTiming(report),
         blocked ? undefined : unavailableSince,
-        occupied && showOccupation ? occupiedWait : wait,
+        occupied && showOccupation,
       );
+    }
   }
   if (manualQuota)
-    for (const parts of lead.pendingReportParts ?? [])
-      for (const part of parts ?? [])
-        if (typeof part.occurredAt === "number" && Number.isFinite(part.occurredAt))
-          add({ count: 1, since: part.occurredAt, sourceLaneIds: part.sourceLaneIds });
+    for (const parts of lead.pendingReportParts ?? []) {
+      if (!parts?.length) continue;
+      const sourceLaneIds = reportPartsSources(parts);
+      for (const { occurredAt } of parts)
+        if (typeof occurredAt === "number" && Number.isFinite(occurredAt))
+          add({ count: 1, since: occurredAt, sourceLaneIds });
+    }
   if (unavailableSince !== undefined || manualQuota)
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);
-  if (occupiedWait.count) return occupiedWait;
-  return wait.count ? wait : undefined;
+  return timings;
 }

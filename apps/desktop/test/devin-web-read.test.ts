@@ -1242,6 +1242,53 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("prompts.log")).toBe("");
   });
 
+  it.each(["person", "delegated"] as const)(
+    "only pauses the Devin host queue for a person at native stop dispatch (%s)",
+    async (source) => {
+      const f = fixture();
+      const ended = Promise.withResolvers<string>();
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_id, _turn, result) => ended.resolve(result),
+      });
+      f.turn({ hold: true });
+      expect(await f.send("Already running")).toMatchObject({ accepted: true });
+      expect(await f.control("queue-add", { text: "Keep pending" })).toMatchObject({
+        accepted: true,
+      });
+      const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+      expect(await queue()).toMatchObject({ paused: false });
+
+      const live = await f.live();
+      const stop = {
+        operation: "stop" as const,
+        sessionId: f.id,
+        requestId: randomUUID(),
+        deviceId: "phone",
+        turnId: String(live.turnId),
+        runtimeBootId: String(live.runtimeBootId),
+        expectedRevision: Number(live.revision),
+        experimentalEnabled: true,
+      };
+      if (source === "person") {
+        expect(await f.web.devinSessionProvider().request(stop)).toMatchObject({
+          operation: "stop",
+          result: { accepted: true },
+        });
+      } else {
+        expect(await f.web.managedControl(stop, false, { delegated: true })).toMatchObject({
+          accepted: true,
+        });
+      }
+      await expect(ended.promise).resolves.toBe("cancelled");
+      expect(await queue()).toMatchObject({
+        paused: source === "person",
+        reason: source === "person" ? "cancelled" : null,
+        data: [{ text: "Keep pending", status: "pending" }],
+      });
+    },
+  );
+
   it("finishes the resident Devin turn after disabling and holds the queue after reopening", async () => {
     const f = fixture();
     const policy = f.web.providerSettings;

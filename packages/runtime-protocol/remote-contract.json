@@ -2909,6 +2909,9 @@
     "live": {
       "blockIdentityProjection": "blockIdentityProjection"
     },
+    "session": {
+      "stopPausesQueue": "stop-pauses-queue"
+    },
     "device": {
       "send": "send",
       "approve": "approve",
@@ -6258,6 +6261,18 @@
       },
       "ipc": {
         "kind": "none"
+      }
+    },
+    "hostQueuePending": {
+      "code": "host-queue-pending",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "host-queue-pending"
       }
     },
     "interactionNoLongerPending": {

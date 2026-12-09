@@ -643,6 +643,52 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     ]);
   });
 
+  it("binds retained Codex report details to the new native attempt after a refusal", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    const { service } = reportPump(f, () => "workspace");
+    try {
+      const host = codexReports(f, service);
+      const text = "Queued Worker report";
+      const reportId = randomUUID();
+      expect(await host.queue(text, { beforeDispatch() {} })).toMatchObject({ accepted: true });
+      const [queued] = host.serial.list(f.sessionId).data;
+      expect(queued).toBeDefined();
+      rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
+      // Restore the retained report IDs that require a native-message binding after rotation.
+      const scope = host.serial.scope(f.sessionId)!;
+      host.serial.stateStore.update(scope.key, (state) => {
+        state.work.find(({ id }) => id === queued!.id)!.workerReportIds = [reportId];
+      });
+      const proof = (requestId: string) =>
+        withManagedLedgerReader(f.directory, (database) =>
+          database
+            .prepare(
+              "SELECT session_id,proof_type,report_ids FROM worker_report_messages WHERE proof_id=?",
+            )
+            .get(requestId),
+        );
+      expect(proof(queued!.requestId)).toBeUndefined();
+      const attempt = await f.prepare(host.serial);
+      f.send.mockImplementationOnce(async (_request, dispatch) => {
+        dispatch();
+        return { accepted: false, controlOutcome: "not-dispatched", reason: "session-busy" };
+      });
+      expect(await host.serial.schedule(attempt)).toMatchObject({
+        controlOutcome: "not-dispatched",
+      });
+      const [retry] = host.serial.list(f.sessionId).data;
+      expect(retry).toMatchObject({ id: queued!.id, status: "pending", text });
+      expect(retry!.requestId).not.toBe(attempt.requestId);
+      expect(proof(retry!.requestId)).toEqual({
+        session_id: f.sessionId,
+        proof_type: "native-message",
+        report_ids: JSON.stringify([reportId]),
+      });
+    } finally {
+      await service.close();
+    }
+  });
+
   it("withdraws a confirmed prior Codex attempt without clearing a manual pause", async () => {
     const reconcile = vi.fn(async () => ({ outcome: "not-dispatched" as const }));
     const f = await fixture("codex", { reconcile });

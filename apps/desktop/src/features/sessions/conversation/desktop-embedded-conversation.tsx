@@ -357,7 +357,7 @@ function ReturningConversationComposer({
             if (windowConversation?.warmStreams.hasParked(id))
               windowConversation.setDraft(id, event.currentTarget.value);
           },
-          placeholder: sessionContinuationRegistration(agent)
+          placeholder: sessionContinuationRegistration(agent)?.continuationPlaceholder
             ? sessionContinuationCopy(locale).placeholder
             : t.message,
         }}

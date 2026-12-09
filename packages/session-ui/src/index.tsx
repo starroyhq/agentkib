@@ -427,7 +427,12 @@ export {
 } from "./home-sessions";
 export { codexPolicyLabel } from "./agents/codex/permissions";
 export { dshPolicyLabel } from "./agents/deepseek-harness/permissions";
-export { sessionContinuationRegistration } from "./agents/session-continuation";
+export {
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
+  type ResumeCommandScope,
+  type SessionContinuationRegistration,
+} from "./agents/session-continuation";
 export type { PermissionLabel as PolicyLabel } from "./agents/session-permissions";
 export { commandPrompt, type CommandPromptRequest } from "./command-prompts";
 export {

@@ -1,6 +1,7 @@
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
 import {
   chmodSync,
   closeSync,
@@ -53,6 +54,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   managedSessionHasUnknownCommands,
+  observeManagedCommandResolutions,
   openManagedLedger,
   readManagedEvents,
   readManagedRecord,
@@ -79,6 +81,7 @@ import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { createLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
 import * as reportDelivery from "../../../packages/backend/src/report-delivery";
 import {
   leadReportAttemptId,
@@ -607,68 +610,268 @@ function fixture(
 }
 
 describe("cold Codex Worker dispatch account preflight", () => {
-  it.each(["verified", "timed out again", "logged out", "assignment revoked"] as const)(
-    "checks login before any native write when the account is %s",
-    async (outcome) => {
-      const f = fixture(false, undefined, {}, undefined, undefined, () => false);
-      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
-      const state = await provider.workerLive(f.summary.id, true, "send");
-      expect(state).toMatchObject({ status: "idle" });
-      const requests: object[] = [];
-      f.intercept((method, params, server) => {
-        if (method !== "account/read") return;
-        expect(params).toEqual({ refreshToken: false });
-        requests.push(server);
-        if (outcome === "logged out") return { account: null };
-        if (requests.length === 1 || outcome === "timed out again")
-          throw new CodexAppServerTimeout();
-        if (outcome === "assignment revoked") f.revokeWorkerSend();
-        return { account: { type: "chatgpt" } };
+  async function leadWithColdWorker(review = false) {
+    const f = fixture(false, undefined, {}, undefined, undefined, () => false);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const leadId = "fixture-lead";
+    const deviceId = "fixture";
+    const authorId = "fixture-review-author";
+    const service = new OrchestrationService(
+      f.root,
+      "fixture-boot",
+      {
+        control: (value) => f.web.managedControl(value),
+        deferCodexSend: (...args) => provider.deferCodexSend(...args),
+        live: (id, intent) => provider.workerLive(id, true, intent),
+        events: async () => [],
+        session: (id) =>
+          id === f.summary.id || (review && id === authorId)
+            ? { agent: "codex", workspaceId: f.summary.workspace_id, title: null }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: f.summary.workspace_id, name: "Fixture" }],
+      },
+      (id) => id === leadId,
+    );
+    cleanups.push(() => service.close());
+    await service.assignWorkers({
+      sessionId: leadId,
+      deviceId,
+      workspaceId: f.summary.workspace_id,
+      workers: review ? [f.summary.id, authorId] : [f.summary.id],
+    });
+    return { f, service, leadId, deviceId, lane: service.status(leadId)!.lanes[0]! };
+  }
+
+  async function connectLead(service: OrchestrationService, leadId: string) {
+    const requireBackend = createRequire(
+      new URL("../../../packages/backend/package.json", import.meta.url),
+    );
+    const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+    const { StreamableHTTPClientTransport } = requireBackend(
+      "@modelcontextprotocol/sdk/client/streamableHttp.js",
+    );
+    const endpoint = await service.leadEndpoint(leadId);
+    const client = new Client({ name: "cold-worker-timeout-fixture", version: "0" });
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint!.url));
+    cleanups.push(() => client.close());
+    await client.connect(transport);
+    return { client, transport };
+  }
+
+  const sendTask = {
+    name: "worker_send",
+    arguments: { worker: "worker-1", text: "Synthetic task", title: "Task" },
+  };
+
+  it.each(["before native write", "after native write"] as const)(
+    "preserves the native write boundary when the MCP caller stops waiting %s",
+    async (timing) => {
+      const { f, service, leadId, deviceId, lane } = await leadWithColdWorker();
+      const { client, transport } = await connectLead(service, leadId);
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+
+      const notification = Promise.withResolvers<void>();
+      const send = transport.send.bind(transport);
+      vi.spyOn(transport, "send").mockImplementation(async (message: unknown) => {
+        await send(message);
+        if (
+          message &&
+          typeof message === "object" &&
+          "method" in message &&
+          message.method === "notifications/cancelled"
+        )
+          notification.resolve();
       });
-      const requestId = randomUUID();
-      const result = await provider.deferCodexSend(
-        {
-          operation: "send",
-          sessionId: f.summary.id,
-          requestId,
-          deviceId: "fixture",
-          runtimeBootId: state.runtimeBootId,
-          expectedRevision: state.revision,
-          experimentalEnabled: true,
-          text: "Worker task",
-        },
-        {
-          leadId: "lead",
-          laneId: "worker",
-          sessionId: f.summary.id,
-          workspaceId: f.summary.workspace_id,
-          deviceId: "fixture",
-        },
-        false,
-      );
-      expect(requests).toHaveLength(outcome === "logged out" ? 1 : 2);
-      expect(new Set(requests).size).toBe(1);
-      expect(f.methods).toContain("thread/resume");
-      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
-        outcome === "verified" ? 1 : 0,
-      );
-      expect(f.methods).not.toContain("thread/queue/add");
-      if (outcome === "verified") expect(result).toMatchObject({ accepted: true, requestId });
-      else {
+      const finished = Promise.withResolvers<Awaited<ReturnType<typeof service.call>>>();
+      const call = service.call.bind(service);
+      vi.spyOn(service, "call").mockImplementation(async (...args) => {
+        const result = await call(...args);
+        if (args[1] === "worker_send") finished.resolve(result);
+        return result;
+      });
+      const retryEntered = Promise.withResolvers<void>();
+      const retry = Promise.withResolvers<unknown>();
+      const writeEntered = Promise.withResolvers<void>();
+      const nativeReply = Promise.withResolvers<unknown>();
+      let reads = 0;
+      f.intercept((method) => {
+        if (method === "account/read") {
+          if (++reads === 1) throw new CodexAppServerTimeout();
+          retryEntered.resolve();
+          return retry.promise;
+        }
+        if (method === "turn/start") {
+          writeEntered.resolve();
+          return nativeReply.promise;
+        }
+      });
+      const countStarts = () => f.methods.filter((method) => method === "turn/start").length;
+      const controller = new AbortController();
+      const outcome = client
+        .callTool(sendTask, undefined, {
+          timeout: timing === "before native write" ? 1_000 : 10_000,
+          signal: controller.signal,
+        })
+        .then(
+          () => "unexpected MCP success",
+          (error: Error) => error.message,
+        );
+      await retryEntered.promise;
+      expect(countStarts()).toBe(0);
+      if (timing === "after native write") {
+        retry.resolve({ account: { type: "chatgpt" } });
+        await writeEntered.promise;
+        expect(countStarts()).toBe(1);
+        controller.abort(new Error("caller cancelled after native write"));
+      }
+      expect(await outcome).toMatch(/Request timed out|caller cancelled after native write/);
+      await notification.promise;
+      retry.resolve({ account: { type: "chatgpt" } });
+      nativeReply.resolve({ turn: { id: "new-turn", status: "inProgress", items: [] } });
+
+      const result = JSON.parse((await finished.promise).text);
+      const expected = timing === "before native write" ? "not-dispatched" : "accepted";
+      expect(countStarts()).toBe(timing === "before native write" ? 0 : 1);
+      expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+        status: expected,
+      });
+      if (timing === "before native write") {
         expect(result).toMatchObject({
           accepted: false,
-          controlOutcome: "not-dispatched",
-          error:
-            outcome === "assignment revoked"
-              ? REMOTE_ERROR_CODES.accessChanged
-              : "account_unavailable",
+          reason: "lead-unavailable",
+          controlOutcome: expected,
         });
-        expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
-          status: "not-dispatched",
-        });
+        expect(service.registry.pendingWorkerTaskRequestIds(leadId, lane.id)).toEqual([]);
+        expect(service.status(leadId)?.records.at(-1)).toMatchObject({ outcome: "refused" });
+        expect(trace).toHaveBeenCalledWith(
+          expect.objectContaining({
+            stage: "worker-caller-abandoned",
+            reason: "lead-unavailable",
+          }),
+        );
+      } else {
+        expect(trace).not.toHaveBeenCalledWith(
+          expect.objectContaining({
+            stage: "worker-caller-abandoned",
+          }),
+        );
       }
     },
   );
+
+  it("sends an accepted owner wait after the MCP caller disconnects and the owner releases", async () => {
+    const { f, service, leadId, deviceId } = await leadWithColdWorker();
+    vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(false);
+    const locks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(locks, { recursive: true });
+    const release = acquirePortableFileLease(path.join(locks, `${nativeId}.lock`));
+    cleanups.push(release);
+    const { client } = await connectLead(service, leadId);
+    const reply = JSON.parse((await client.callTool(sendTask)).content[0].text);
+    expect(reply).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+    expect(f.methods).not.toContain("turn/start");
+    const delivered = Promise.withResolvers<void>();
+    cleanups.push(
+      observeManagedCommandResolutions(f.root, (id) => {
+        if (id === reply.requestId) delivered.resolve();
+      }),
+    );
+    await client.close();
+    release();
+    await delivered.promise;
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(readControlReceipt(f.root, { requestId: reply.requestId, deviceId })).toMatchObject({
+      status: "accepted",
+      ack: { status: "sent" },
+    });
+  });
+
+  it("retries the account read for an internally delivered review", async () => {
+    const { f, service, leadId, lane } = await leadWithColdWorker(true);
+    let reads = 0;
+    f.intercept((method) => {
+      if (method !== "account/read") return;
+      if (++reads === 1) throw new CodexAppServerTimeout();
+      return { account: { type: "chatgpt" } };
+    });
+    const result = await service.call(leadId, "worker_review", {
+      reviewer: lane.name,
+      author: "worker-2",
+      subject: "Synthetic review",
+      text: "Review the change",
+    });
+    expect(result.isError).toBeFalsy();
+    await service.catchUp();
+    expect(reads).toBe(2);
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
+  it.each([
+    "verified",
+    "timed out again",
+    "logged out",
+    "assignment revoked",
+    "no caller",
+  ] as const)("checks login before any native write when the account is %s", async (outcome) => {
+    const f = fixture(false, undefined, {}, undefined, undefined, () => false);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const state = await provider.workerLive(f.summary.id, true, "send");
+    expect(state).toMatchObject({ status: "idle" });
+    const requests: object[] = [];
+    f.intercept((method, params, server) => {
+      if (method !== "account/read") return;
+      expect(params).toEqual({ refreshToken: false });
+      requests.push(server);
+      if (outcome === "logged out") return { account: null };
+      if (requests.length === 1 || outcome === "timed out again") throw new CodexAppServerTimeout();
+      if (outcome === "assignment revoked") f.revokeWorkerSend();
+      return { account: { type: "chatgpt" } };
+    });
+    const requestId = randomUUID();
+    const result = await provider.deferCodexSend(
+      {
+        operation: "send",
+        sessionId: f.summary.id,
+        requestId,
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        experimentalEnabled: true,
+        text: "Worker task",
+      },
+      {
+        leadId: "lead",
+        laneId: "worker",
+        sessionId: f.summary.id,
+        workspaceId: f.summary.workspace_id,
+        deviceId: "fixture",
+      },
+      false,
+      outcome === "no caller" ? undefined : { callerWait: createLeadCallerWait() },
+    );
+    expect(requests).toHaveLength(outcome === "logged out" || outcome === "no caller" ? 1 : 2);
+    expect(new Set(requests).size).toBe(1);
+    expect(f.methods).toContain("thread/resume");
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
+      outcome === "verified" ? 1 : 0,
+    );
+    expect(f.methods).not.toContain("thread/queue/add");
+    if (outcome === "verified") expect(result).toMatchObject({ accepted: true, requestId });
+    else {
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error:
+          outcome === "assignment revoked"
+            ? REMOTE_ERROR_CODES.accessChanged
+            : "account_unavailable",
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+      });
+    }
+  });
 });
 
 describe("restarting an AgentKib Codex worker", () => {

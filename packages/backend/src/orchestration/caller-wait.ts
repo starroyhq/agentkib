@@ -1,0 +1,77 @@
+import type { ServerResponse } from "node:http";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { recordLocalRuntimeTrace } from "../local-runtime-activity";
+import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../local-runtime-trace";
+
+/** In-process evidence for the synchronous native write fence. */
+export type LeadCallerWait = {
+  abandoned(): boolean;
+  assertWaiting(): void;
+  settle(): void;
+};
+
+export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWait {
+  const started = performance.now();
+  const abandoned = () => isAbandoned?.() === true;
+  return {
+    abandoned,
+    assertWaiting() {
+      if (!abandoned()) return;
+      recordLocalRuntimeTrace({
+        kind: "request",
+        method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+        operation: "worker_send",
+        stage: "worker-caller-abandoned",
+        durationMs: performance.now() - started,
+        outcome: "failed",
+        reason: REMOTE_ERROR_CODES.leadUnavailable,
+      });
+      throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+    },
+    settle() {
+      isAbandoned = undefined;
+    },
+  };
+}
+
+function leadCallerWaitForResponse(response: ServerResponse): LeadCallerWait {
+  let disconnected = response.destroyed && !response.writableFinished;
+  const onClose = () => {
+    if (!response.writableFinished) disconnected = true;
+  };
+  response.once("close", onClose);
+  let detach: (() => void) | undefined = () => response.off("close", onClose);
+  const callerWait = createLeadCallerWait(() => disconnected);
+  return {
+    ...callerWait,
+    settle() {
+      callerWait.settle();
+      detach?.();
+      detach = undefined;
+    },
+  };
+}
+
+async function withLeadCallerWait<T>(
+  callerWait: LeadCallerWait,
+  action: (wait: LeadCallerWait) => Promise<T>,
+): Promise<T> {
+  try {
+    return await action(callerWait);
+  } finally {
+    callerWait.settle();
+  }
+}
+
+export function withLeadCallerWaitForResponse<T>(
+  response: ServerResponse,
+  action: (wait: LeadCallerWait) => Promise<T>,
+): Promise<T> {
+  return withLeadCallerWait(leadCallerWaitForResponse(response), action);
+}
+
+export function withInternalLeadCallerWait<T>(
+  action: (wait: LeadCallerWait) => Promise<T>,
+): Promise<T> {
+  return withLeadCallerWait(createLeadCallerWait(), action);
+}

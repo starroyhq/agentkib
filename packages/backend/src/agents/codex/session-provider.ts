@@ -223,6 +223,7 @@ import {
   type ManagedModelOption,
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
+import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
   DeferredCodexSendResult,
@@ -834,7 +835,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
-    beforeNewSend?: () => void,
+    options: CodexWorkerSendOptions = {},
   ) {
     if (
       value.operation !== "send" ||
@@ -847,7 +848,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#codexControl(request, fingerprint, {
           desktopOwnerHandoff,
           workerOwner: owner,
-          beforeNewSend,
+          ...options,
         }),
       ),
     );
@@ -4095,17 +4096,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerRestart,
       workerOwner,
       beforeNewSend,
+      callerWait,
       ownerWaitDispatch,
       quitResume,
       report,
       beforeDecisionDispatch,
-    }: {
+    }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
       workerTurn?: boolean;
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
-      beforeNewSend?: () => void;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: { beforeDispatch(): void };
@@ -4325,7 +4326,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          beforeDecisionDispatch,
+          callerWait?.assertWaiting ?? beforeDecisionDispatch,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4846,6 +4847,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         assertDispatchable();
         if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
           throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        callerWait?.assertWaiting();
         assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
@@ -4890,7 +4892,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             !quitResume &&
             ["send", "steer", "queue-add"].includes(request.operation)
           )
-            await verify(coldWorker ? "worker-send" : undefined);
+            await verify(coldWorker && callerWait ? "worker-send" : undefined);
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(

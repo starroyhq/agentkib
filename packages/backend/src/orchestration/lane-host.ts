@@ -7,12 +7,19 @@ import type { WorkerRestartLease } from "../orchestration-worker-restart-recover
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
 import type { QueuedReportTiming } from "./lead-report-wait";
+import type { LeadCallerWait } from "./caller-wait";
 import type {
   DeferredCodexSendOwner,
   LaneEndedTurn,
   WorkerRestartRequest,
   WorkerRestartResult,
 } from "../orchestration-service";
+
+export type CodexWorkerSendOptions = {
+  /** Register the dispatch only if this creates a send instead of resuming one. */
+  beforeNewSend?: () => void;
+  callerWait?: LeadCallerWait;
+};
 
 /**
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
@@ -43,8 +50,7 @@ export type LaneHost = {
     request: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
-    /** Register the dispatch only if this creates a send instead of resuming one. */
-    beforeNewSend?: () => void,
+    options?: CodexWorkerSendOptions,
   ): Promise<unknown>;
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,

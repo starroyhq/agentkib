@@ -86,6 +86,7 @@ import { SerialSessionQueue } from "../../../packages/backend/src/sessions/seria
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { projectAgentRpcRefusal } from "../../../packages/backend/src/project-agent-refusal";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
+import type { LeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
 import { observeReadHistory } from "../../../packages/backend/src/read-state-history";
 import {
   conversationReadKey,
@@ -494,7 +495,7 @@ it.each(["withdraw", "resume then withdraw", "withdraw before admission"])(
     cleanups.push(() => waiting.stop());
     const { lanes, lives } = host({
       dispatchHistoryChanged: changed,
-      deferCodexSend: async (request, worker, _handoff, beforeNewSend) => {
+      deferCodexSend: async (request, worker, _handoff, options) => {
         const existing = waiting.read(WORKER);
         if (existing) {
           expect(
@@ -507,7 +508,7 @@ it.each(["withdraw", "resume then withdraw", "withdraw before admission"])(
             requestId: request.requestId,
           };
         }
-        beforeNewSend?.();
+        options?.beforeNewSend?.();
         return waiting.accept(
           {
             request: request as OwnerWaitEntry["request"],
@@ -3249,6 +3250,54 @@ describe("Worker control outcomes", () => {
     });
   });
 
+  it("tracks a real MCP client timeout until the lead tool returns", async () => {
+    const { lanes } = host();
+    const entered = Promise.withResolvers<LeadCallerWait | undefined>();
+    const release = Promise.withResolvers<void>();
+    const notified = Promise.withResolvers<void>();
+    const endpoint = await openLeadEndpoint({
+      serverName: "agentkib_workers",
+      instructions: "Isolated fixture",
+      tools: service(lanes).tools(),
+      call: async (_name, _input, callerWait?: LeadCallerWait) => {
+        entered.resolve(callerWait);
+        await release.promise;
+        return { text: "{}" };
+      },
+    });
+    cleanups.push(() => endpoint.close());
+    const client = new Client({ name: "caller-wait-fixture", version: "0" });
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint.url));
+    const send = transport.send.bind(transport);
+    transport.send = async (message: { method?: string }, options?: unknown) => {
+      await send(message, options);
+      if (message.method === "notifications/cancelled") notified.resolve();
+    };
+    await client.connect(transport);
+    cleanups.push(
+      () => client.close(),
+      () => release.resolve(),
+    );
+    const rejected = expect(
+      client.callTool(
+        { name: "worker_send", arguments: { worker: "worker-1", text: "task" } },
+        undefined,
+        { timeout: 1_000 },
+      ),
+    ).rejects.toThrow("Request timed out");
+    const callerWait = await entered.promise;
+    const initiallyAbandoned = callerWait?.abandoned();
+    await rejected;
+    await notified.promise;
+    expect(initiallyAbandoned).toBe(false);
+    expect(callerWait?.abandoned()).toBe(true);
+    expect(() => callerWait!.assertWaiting()).toThrow("lead-unavailable");
+    release.resolve();
+    await client.ping();
+    expect(callerWait?.abandoned()).toBe(false);
+    expect(() => callerWait!.assertWaiting()).not.toThrow();
+  });
+
   it("records a lost MCP write result separately from a read failure", async () => {
     const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
     cleanups.push(() => trace.mockRestore());
@@ -5001,7 +5050,7 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
       expect.objectContaining({ operation: "send", text: original }),
       expect.objectContaining({ laneId: lane.id, deviceId: DEVICE }),
       false,
-      expect.any(Function),
+      expect.objectContaining({ beforeNewSend: expect.any(Function) }),
     );
   });
 

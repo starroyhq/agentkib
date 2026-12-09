@@ -64,7 +64,8 @@ function isResumeCommandScopeRefusal(error: unknown): boolean {
   return (
     error instanceof ApiError &&
     error.status === 403 &&
-    error.code === REMOTE_ERROR_CODES.workspaceNotAuthorized
+    (error.code === REMOTE_ERROR_CODES.workspaceNotAuthorized ||
+      error.code === REMOTE_ERROR_CODES.accessChanged)
   );
 }
 

@@ -11,6 +11,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -209,6 +210,13 @@ function fixture() {
       const { dev, ino, size } = statSync(rollout);
       writeRollout(threadId, entries);
       expect(statSync(rollout)).toMatchObject({ dev, ino, size });
+    },
+    aliasRolloutDirectory() {
+      const alias = path.join(root, "rollout-alias");
+      symlinkSync(home, alias, "junction");
+      database
+        .prepare("UPDATE threads SET rollout_path=? WHERE id=?")
+        .run(path.join(alias, path.basename(rollout)), threadId);
     },
     compressRollout() {
       writeFileSync(`${rollout}.zst`, zstdCompressSync(readFileSync(rollout)));
@@ -462,64 +470,68 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     },
   );
 
-  it("keeps managed scope and displayed pages after native idle compression", async () => {
-    const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
-    cleanups.push(() => dom.teardown(globalThis));
-    const f = fixture();
-    const sessionId = await f.create();
-    f.writeThread(
-      threadId,
-      Array.from({ length: 7 }, (_, i) => rolloutMessage("Original", i + 1)),
-    );
-    await f.web.closeAsync();
-    const runtime = f.reopen();
-    const req = { operation: "events", sessionId, limit: 1 };
-    const firstPage = (await runtime.request(req)) as ConversationEventPage;
-    const hub = new SessionStreamHub(
-      "same-runtime",
-      async () => ({
-        live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
-        ...snapshotHistoryFromPage(await runtime.request(req), f.root, sessionId),
-      }),
-      () => {},
-    );
-    cleanups.push(() => hub.close());
-    const reader = await selectedReader(sessionId, runtime);
-    const before = await reader.receive(hub);
-    expect(before).toMatchObject({ preserveItemsOutsideCoverage: true });
-    await act(async () => reader.view.result.current.earlier());
-    const loaded = () => reader.view.result.current.page?.events.map(({ content }) => content);
-    expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
+  it.each(["direct path", "directory alias"])(
+    "keeps managed scope and displayed pages after native idle compression via %s",
+    async (source) => {
+      const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+      cleanups.push(() => dom.teardown(globalThis));
+      const f = fixture();
+      const sessionId = await f.create();
+      f.writeThread(
+        threadId,
+        Array.from({ length: 7 }, (_, i) => rolloutMessage("Original", i + 1)),
+      );
+      if (source === "directory alias") f.aliasRolloutDirectory();
+      await f.web.closeAsync();
+      const runtime = f.reopen();
+      const req = { operation: "events", sessionId, limit: 1 };
+      const firstPage = (await runtime.request(req)) as ConversationEventPage;
+      const hub = new SessionStreamHub(
+        "same-runtime",
+        async () => ({
+          live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
+          ...snapshotHistoryFromPage(await runtime.request(req), f.root, sessionId),
+        }),
+        () => {},
+      );
+      cleanups.push(() => hub.close());
+      const reader = await selectedReader(sessionId, runtime);
+      const before = await reader.receive(hub);
+      expect(before).toMatchObject({ preserveItemsOutsideCoverage: true });
+      await act(async () => reader.view.result.current.earlier());
+      const loaded = () => reader.view.result.current.page?.events.map(({ content }) => content);
+      expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
 
-    const cursor = reader.view.result.current.page?.next_cursor;
-    expect(cursor).toEqual(expect.any(String));
-    f.compressRollout();
-    const afterPage = (await runtime.request(req)) as ConversationEventPage;
-    expect.soft(afterPage.block_source_scope).toBe(firstPage.block_source_scope);
-    expect.soft(afterPage.events).toEqual(firstPage.events);
-    const currentRead = Promise.withResolvers<void>();
-    const request = runtime.request.bind(runtime);
-    const reads = vi.spyOn(runtime, "request").mockImplementation(async (input) => {
-      const value = await request(input);
-      if (input.operation === "events" && input.cursor === null) currentRead.resolve();
-      return value;
-    });
-    const after = await reader.receive(hub);
-    if (after.blockSourceScope !== before.blockSourceScope) {
-      await act(async () => currentRead.promise);
-    }
-    expect.soft(after.blockSourceScope).toBe(before.blockSourceScope);
-    expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
-    expect(reader.view.result.current.page?.next_cursor).toBe(cursor);
-    reads.mockClear();
-    await act(async () => reader.view.result.current.earlier());
-    const eventReads = reads.mock.calls.flatMap(([input]) =>
-      input.operation === "events" ? [input.cursor] : [],
-    );
-    expect(eventReads[0]).toBe(cursor);
-    expect(eventReads).not.toContain(null);
-    expect(loaded()).toEqual(Array.from({ length: 7 }, (_, i) => `Original ${i + 1}`));
-  });
+      const cursor = reader.view.result.current.page?.next_cursor;
+      expect(cursor).toEqual(expect.any(String));
+      f.compressRollout();
+      const afterPage = (await runtime.request(req)) as ConversationEventPage;
+      expect.soft(afterPage.block_source_scope).toBe(firstPage.block_source_scope);
+      expect.soft(afterPage.events).toEqual(firstPage.events);
+      const currentRead = Promise.withResolvers<void>();
+      const request = runtime.request.bind(runtime);
+      const reads = vi.spyOn(runtime, "request").mockImplementation(async (input) => {
+        const value = await request(input);
+        if (input.operation === "events" && input.cursor === null) currentRead.resolve();
+        return value;
+      });
+      const after = await reader.receive(hub);
+      if (after.blockSourceScope !== before.blockSourceScope) {
+        await act(async () => currentRead.promise);
+      }
+      expect.soft(after.blockSourceScope).toBe(before.blockSourceScope);
+      expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
+      expect(reader.view.result.current.page?.next_cursor).toBe(cursor);
+      reads.mockClear();
+      await act(async () => reader.view.result.current.earlier());
+      const eventReads = reads.mock.calls.flatMap(([input]) =>
+        input.operation === "events" ? [input.cursor] : [],
+      );
+      expect(eventReads[0]).toBe(cursor);
+      expect(eventReads).not.toContain(null);
+      expect(loaded()).toEqual(Array.from({ length: 7 }, (_, i) => `Original ${i + 1}`));
+    },
+  );
 
   it("fails promptly without retiring a cursor when the native index locks after directory verification", async () => {
     const f = fixture();

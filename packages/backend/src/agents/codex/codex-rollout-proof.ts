@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { isReparseOrSymlink } from "../../native-files";
-import { pathIdentity } from "../../paths";
+import { lexicalPathIdentity, pathIdentity } from "../../paths";
 import { TranscriptPathChangedError, transcriptOpenError } from "../../session-history-errors";
 import {
   isSessionLogVersion,
@@ -17,7 +17,8 @@ import { codexRollouts, COMPRESSED_ROLLOUT, isCompressedRollout } from "./codex-
 export function codexRolloutPath(file: string) {
   const compressed = isCompressedRollout(file);
   const logicalPath = compressed ? file.slice(0, -COMPRESSED_ROLLOUT.length) : file;
-  return { logicalPath: pathIdentity(logicalPath), compressed };
+  // The plain file can vanish on compression, so keep the indexed spelling stable.
+  return { logicalPath: lexicalPathIdentity(logicalPath), compressed };
 }
 
 export interface CodexRolloutProof {

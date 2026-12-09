@@ -588,11 +588,27 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     };
     const varsInBlock = (block: string) =>
       Object.fromEntries(
-        [...block.matchAll(/(--worker-drawer-[\w-]+):\s*(#[0-9a-fA-F]{6});/g)].map((m) => [
+        [...block.matchAll(/(--worker-drawer-[\w-]+):\s*([^;]+);/g)].map((m) => [
           m[1],
-          m[2].toLowerCase(),
+          m[2].trim().toLowerCase(),
         ]),
       );
+
+    const resolveColor = (value: string | undefined, vars: Record<string, string>): string => {
+      let current = value?.trim().toLowerCase() ?? "";
+      for (let depth = 0; depth < 6; depth++) {
+        const ref = current.match(/^var\((--worker-drawer-[\w-]+)\)$/);
+        if (!ref) break;
+        current = vars[ref[1]!]?.trim().toLowerCase() ?? "";
+      }
+      return current;
+    };
+
+    const ruleColor = (source: string, selectorPattern: RegExp) => {
+      const match = source.match(selectorPattern);
+      const body = match?.[1] ?? "";
+      return body.match(/\bcolor:\s*([^;]+);/)?.[1]?.trim();
+    };
 
     const [normalPart, hcSection] = css.split("@media (prefers-contrast: more) {");
     expect(hcSection).toBeDefined();
@@ -665,6 +681,30 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
         hcDark["--worker-drawer-remove-banner-bg"]!,
       ),
     ).toBeGreaterThanOrEqual(7);
+
+    // High-contrast enabled vs disabled icon button separation must be >= 3.5:1 (U273 / README §6).
+    const iconEnabledRaw =
+      ruleColor(hcPart, /\.worker-drawer-icon-btn(?::not\(:disabled\))?\s*\{([^}]+)\}/) ??
+      ruleColor(css, /\.worker-drawer-icon-btn\s*\{([^}]+)\}/);
+    const iconDisabledRaw = ruleColor(css, /\.worker-drawer-icon-btn:disabled\s*\{([^}]+)\}/);
+    expect(iconEnabledRaw).toBeDefined();
+    expect(iconDisabledRaw).toBeDefined();
+
+    const hcLightEnabled = resolveColor(iconEnabledRaw, hcLight);
+    const hcLightDisabled = resolveColor(iconDisabledRaw, hcLight);
+    const hcDarkEnabled = resolveColor(iconEnabledRaw, hcDark);
+    const hcDarkDisabled = resolveColor(iconDisabledRaw, hcDark);
+
+    expect(hexContrast(hcLightEnabled, hcLightDisabled)).toBeGreaterThanOrEqual(3.5);
+    expect(hexContrast(hcDarkEnabled, hcDarkDisabled)).toBeGreaterThanOrEqual(3.5);
+    expect(hexContrast(hcLightDisabled, hcLight["--worker-drawer-bg"]!)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(hexContrast(hcDarkDisabled, hcDark["--worker-drawer-bg"]!)).toBeGreaterThanOrEqual(4.5);
+
+    // Drawer action menu enforces solid disabled items (opacity: 1) rather than whole-item translucency.
+    expect(css).toContain('[data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"]');
+    expect(css).toContain('[data-worker-drawer-menu] [role="menuitem"][data-disabled]');
   });
 
   it("reads host-projected activeSessionProjectAgent without judging platform and saves worker role & drawer height", async () => {
@@ -1261,14 +1301,19 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       name: workerDrawerCopy["zh-CN"].workerMenuLabel("Codex Worker"),
     });
     await user.click(moreBtn);
-    expect(await screen.findByRole("menuitem", { name: "设置职责…" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(await screen.findByRole("menuitem", { name: "停止" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
+    const menu = await screen.findByRole("menu");
+    expect(menu).toHaveAttribute("data-solid-action-menu");
+    expect(menu).toHaveAttribute("data-worker-drawer-menu");
+
+    const roleItem = await screen.findByRole("menuitem", { name: "设置职责…" });
+    const stopItem = await screen.findByRole("menuitem", { name: "停止" });
+    expect(roleItem).toHaveAttribute("aria-disabled", "true");
+    expect(stopItem).toHaveAttribute("aria-disabled", "true");
+    for (const item of [roleItem, stopItem]) {
+      expect(item.classList.contains("data-disabled:opacity-50")).toBe(false);
+      expect(item.classList.contains("data-disabled:opacity-100")).toBe(true);
+      expect(item.classList.contains("data-disabled:text-muted-foreground")).toBe(true);
+    }
   });
 
   it("arch 7.2: disables Stop but keeps Set role and + enabled when only the Worker's provider is disabled in host access", async () => {

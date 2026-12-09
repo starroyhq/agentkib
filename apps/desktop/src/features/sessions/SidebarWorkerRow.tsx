@@ -264,10 +264,13 @@ export function SidebarWorkerRow({
             align="end"
             side="top"
             sideOffset={4}
-            className="z-80 min-w-36 bg-popover"
+            data-solid-action-menu=""
+            data-worker-drawer-menu=""
+            className="z-80 min-w-36 border border-border bg-popover text-popover-foreground shadow-lg"
           >
             <DropdownMenuItem
               disabled={roleEditDisabled}
+              className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
               onClick={() => {
                 setMenuOpen(false);
                 onEditRole();
@@ -278,6 +281,7 @@ export function SidebarWorkerRow({
             {showStop && (
               <DropdownMenuItem
                 disabled={stopDisabled}
+                className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
                 onClick={() => {
                   setMenuOpen(false);
                   onStop();
@@ -290,6 +294,7 @@ export function SidebarWorkerRow({
             <DropdownMenuItem
               variant="destructive"
               disabled={busy}
+              className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
               onClick={() => {
                 setMenuOpen(false);
                 onRemove();

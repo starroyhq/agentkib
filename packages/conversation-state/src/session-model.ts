@@ -267,7 +267,12 @@ export function hasAppliedNewerHistory(
   );
 }
 /** A bounded stream window can update an anchor but cannot move it. */
-function mergeUnorderedCoverage(visible: ConversationEvent[], native: ConversationEvent[]) {
+function mergeUnorderedCoverage(
+  visible: ConversationEvent[],
+  native: ConversationEvent[],
+  persisted: ReadonlySet<string> | undefined,
+  sameNativeSnapshot: boolean,
+) {
   const positions = new Map(visible.map(({ id }, index) => [id, index]));
   const updates = new Map(native.map((item) => [item.id, item]));
   const verifiedTurns = rememberCoverageTurns(visible, native);
@@ -294,12 +299,20 @@ function mergeUnorderedCoverage(visible: ConversationEvent[], native: Conversati
       continue;
     }
     const turn = turnKey(item);
+    const opener = visible[previous + 1];
+    // A raw opener can exist without block proof. Keep the response at its
+    // window anchor unless the snapshot actually associates it with that turn.
+    const unprovedOpener =
+      opener &&
+      isTurnOpening(opener) &&
+      opener.id === opener.turn_id &&
+      persisted?.has(opener.id) &&
+      !conversationBlockKey(opener) &&
+      (item.kind === "agent-message" || item.kind === "tool-summary") &&
+      (!sameNativeSnapshot || item.turn_id !== opener.turn_id);
     const anchor =
-      turn !== undefined
-        ? (turnEnds.get(turn) ?? visible.length - 1)
-        : item.turn_id
-          ? visible.length - 1
-          : previous;
+      (turn === undefined ? undefined : turnEnds.get(turn)) ??
+      (!item.turn_id || unprovedOpener ? previous : visible.length - 1);
     const after = gaps.get(anchor);
     if (after) after.push(item);
     else gaps.set(anchor, [item]);
@@ -439,7 +452,7 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
     coverage.preserveItemsOutsideCoverage &&
     (visible.some(conversationBlockKey) || native.some(conversationBlockKey))
   )
-    return mergeUnorderedCoverage(visible, native);
+    return mergeUnorderedCoverage(visible, native, pagination?.rawHistoryIds, sameNativeSnapshot);
   // Sources without verified rows retain the existing window semantics.
   const nativeIds = pagination?.rawHistoryIds;
   const ordered = coverage.preserveItemsOutsideCoverage

@@ -54,18 +54,44 @@ vi.mock("@/features/sessions/SessionDirectory", () => ({
   },
 }));
 
-function mockDesktopLayout(desktop: boolean) {
+function createControllableDesktopLayout(initialDesktop: boolean) {
   const original = window.matchMedia;
+  let desktop = initialDesktop;
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
     value: (media: string) => ({
       media,
-      matches: desktop,
-      addEventListener() {},
-      removeEventListener() {},
+      get matches() {
+        return desktop;
+      },
+      addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        if (type === "change" && typeof listener === "function") {
+          listeners.add(listener as (event: MediaQueryListEvent) => void);
+        }
+      },
+      removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        if (type === "change" && typeof listener === "function") {
+          listeners.delete(listener as (event: MediaQueryListEvent) => void);
+        }
+      },
     }),
   });
-  return () => Object.defineProperty(window, "matchMedia", { configurable: true, value: original });
+  return {
+    setDesktop(next: boolean) {
+      desktop = next;
+      const event = { matches: next, media: "(min-width: 1024px)" } as MediaQueryListEvent;
+      for (const listener of [...listeners]) listener(event);
+    },
+    restore() {
+      listeners.clear();
+      Object.defineProperty(window, "matchMedia", { configurable: true, value: original });
+    },
+  };
+}
+
+function mockDesktopLayout(desktop: boolean) {
+  return createControllableDesktopLayout(desktop).restore;
 }
 
 describe("AppSidebar v8 navigation", () => {
@@ -849,7 +875,7 @@ describe("AppSidebar v8 navigation", () => {
     }
   });
 
-  it("cancels a pending wide-window drawer focus request when the sidebar collapses before the first frame", async () => {
+  it("cancels a pending wide-window drawer focus request when the sidebar collapses before the first frame", () => {
     const restore = mockDesktopLayout(true);
     const raf = createControllableRaf();
     try {
@@ -875,7 +901,7 @@ describe("AppSidebar v8 navigation", () => {
       act(() => {
         useSessionViewStore.getState().openWorkerDrawer({ focus: true });
       });
-      await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
+      expect(useAppStore.getState().sidebarCollapsed).toBe(false);
       expect(raf.pendingCount).toBeGreaterThan(0);
 
       // Collapse before the first animation frame fires -> cancels pending focus request.
@@ -947,7 +973,7 @@ describe("AppSidebar v8 navigation", () => {
       act(() => {
         useSessionViewStore.getState().openWorkerDrawer({ focus: true });
       });
-      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).not.toBeNull());
+      expect(container.querySelector(".app-sidebar-open")).not.toBeNull();
       expect(raf.pendingCount).toBeGreaterThan(0);
 
       // First frame runs while the dialog is still blocking focus, so request stays waiting.
@@ -957,18 +983,23 @@ describe("AppSidebar v8 navigation", () => {
       expect(raf.pendingCount).toBeGreaterThan(0);
 
       // Close narrow sidebar via Escape while waiting -> cancels pending focus request.
-      fireEvent.keyDown(window, { key: "Escape" });
-      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).toBeNull());
+      act(() => {
+        fireEvent.keyDown(window, { key: "Escape" });
+      });
+      expect(container.querySelector(".app-sidebar-open")).toBeNull();
       expect(raf.pendingCount).toBe(0);
 
-      // Dismiss the dialog via its own Close button, then manually reopen the narrow sidebar.
-      fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      await waitFor(() =>
-        expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull(),
-      );
+      // Dismiss the dialog via its own Close button (await only its microtask), then manually reopen.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        await Promise.resolve();
+      });
+      expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull();
 
-      fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
-      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).not.toBeNull());
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+      });
+      expect(container.querySelector(".app-sidebar-open")).not.toBeNull();
       act(() => {
         raf.flushAll();
       });
@@ -980,6 +1011,68 @@ describe("AppSidebar v8 navigation", () => {
       raf.restore();
       rects.mockRestore();
       restore();
+    }
+  });
+
+  it("cancels a pending wide-window drawer focus request when the viewport narrows below 1024px before the frame fires", () => {
+    const layout = createControllableDesktopLayout(true);
+    const rects = vi
+      .spyOn(HTMLElement.prototype, "getClientRects")
+      .mockReturnValue([new DOMRect(0, 0, 100, 32)] as unknown as DOMRectList);
+    const raf = createControllableRaf();
+    try {
+      useAppStore.getState().setSidebarCollapsed(true);
+      function ResponsiveHarness() {
+        const collapsed = useAppStore((state) => state.sidebarCollapsed);
+        const [mobileOpen, setMobileOpen] = useState(false);
+        return (
+          <div>
+            <button type="button" onClick={() => setMobileOpen(true)}>
+              Open navigation
+            </button>
+            <AppSidebar
+              active="sessions"
+              entries={createGlobalNavigation(0)}
+              onNavigate={() => undefined}
+              onSettings={() => undefined}
+              collapsed={collapsed}
+              mobileDrawer={{ open: mobileOpen, setOpen: setMobileOpen }}
+              context={{ kind: "sessions" }}
+            />
+          </div>
+        );
+      }
+
+      const { container } = render(<ResponsiveHarness />);
+      act(() => {
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      });
+      expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+      expect(raf.pendingCount).toBeGreaterThan(0);
+
+      // Narrow below 1024px while mobile drawer is closed -> sidebar hides, cancelling pending focus.
+      act(() => {
+        layout.setDesktop(false);
+      });
+      expect(container.querySelector(".app-sidebar-open")).toBeNull();
+      expect(raf.pendingCount).toBe(0);
+
+      // Manually opening narrow navigation must focus Home, not replay the cancelled Worker focus.
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+      });
+      expect(container.querySelector(".app-sidebar-open")).not.toBeNull();
+      act(() => {
+        raf.flushAll();
+      });
+
+      const workerButton = screen.getByRole("button", { name: "Worker (2)" });
+      expect(document.activeElement).not.toBe(workerButton);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Home" }));
+    } finally {
+      raf.restore();
+      rects.mockRestore();
+      layout.restore();
     }
   });
 });

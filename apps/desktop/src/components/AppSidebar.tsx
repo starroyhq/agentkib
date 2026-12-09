@@ -102,6 +102,11 @@ export function AppSidebar(props: {
   const [localMobileOpen, setLocalMobileOpen] = useState(false);
   const mobileOpen = props.mobileDrawer?.open ?? localMobileOpen;
   const setMobileOpen = props.mobileDrawer?.setOpen ?? setLocalMobileOpen;
+  const [desktopLayout, setDesktopLayout] = useState(() =>
+    typeof window.matchMedia === "function"
+      ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+      : window.innerWidth >= 1024,
+  );
   const [remoteOpen, setRemoteOpen] = useState(false);
   const sidebarId = useId();
   const panelId = useId();
@@ -128,13 +133,20 @@ export function AppSidebar(props: {
   }, [props.activeWorkspaceId, setWorkspaceExpanded]);
 
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
     const desktop = window.matchMedia(DESKTOP_LAYOUT_QUERY);
-    const closeOnDesktop = () => {
-      if (desktop.matches) setMobileOpen(false);
+    const syncDesktopLayout = (event?: MediaQueryListEvent) => {
+      const matches = event?.matches ?? desktop.matches;
+      setDesktopLayout(matches);
+      if (matches) setMobileOpen(false);
+      const visible = matches ? !collapsed : mobileOpen;
+      if (!visible && pendingDrawerFocusRef.current !== "idle") {
+        pendingDrawerFocusRef.current = "idle";
+      }
     };
-    desktop.addEventListener("change", closeOnDesktop);
-    return () => desktop.removeEventListener("change", closeOnDesktop);
-  }, [setMobileOpen]);
+    desktop.addEventListener("change", syncDesktopLayout);
+    return () => desktop.removeEventListener("change", syncDesktopLayout);
+  }, [collapsed, mobileOpen, setMobileOpen]);
 
   useEffect(() => {
     const aside = asideRef.current;
@@ -237,7 +249,7 @@ export function AppSidebar(props: {
     const isDesktop =
       typeof window.matchMedia === "function"
         ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
-        : window.innerWidth >= 1024;
+        : desktopLayout;
     const sidebarVisible = isDesktop ? !collapsed : mobileOpen;
     if (!sidebarVisible) {
       if (pendingDrawerFocusRef.current === "waiting") {
@@ -283,7 +295,7 @@ export function AppSidebar(props: {
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [workerDrawerFocusTick, collapsed, mobileOpen, active]);
+  }, [workerDrawerFocusTick, collapsed, mobileOpen, active, desktopLayout]);
   const navigate = (page: GlobalPage) => {
     const needsPanel = ["workspaces", "sessions", "agents", "catalog"].includes(page);
     if (needsPanel && active !== "settings") {

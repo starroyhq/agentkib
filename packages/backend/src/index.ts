@@ -220,11 +220,7 @@ import {
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
-import {
-  observeManagedCommandResolutions,
-  retainManagedLedgerReaders,
-  startManagedCommandRetention,
-} from "./managed-ledger";
+import { observeManagedCommandResolutions, startManagedCommandRetention } from "./managed-ledger";
 import { projectCatalogRoles } from "./orchestration-notifications";
 import {
   finishCatalogReadStage,
@@ -270,6 +266,7 @@ import {
   explicitWorkspaceRuntimeMethods,
   explicitWorkspaceRuntimeRequest,
 } from "./workspaces/explicit-workspace-runtime";
+import { retainManualWorkspaceProjection } from "./workspaces/explicit-workspace-manual";
 
 import {
   BACKEND_INITIALIZE,
@@ -745,7 +742,16 @@ export class TypeScriptBackend {
         this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
-        this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
+        const manualWorkspaces = retainManualWorkspaceProjection(dataDir, store, {
+          environment,
+          changed: () => {
+            this.#scope.registryChanged();
+            this.#catalogChanged("registration");
+          },
+          workspaceOfLead: (id) =>
+            this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+        });
+        this.#releaseManagedLedgerReaders = manualWorkspaces.close;
         this.#stopManagedCommandRetention = startManagedCommandRetention(dataDir);
         this.#nativeMemory = new NativeMemoryOwner({
           store,
@@ -816,12 +822,7 @@ export class TypeScriptBackend {
           this.#mcpOAuth,
           network,
         );
-        this.#mcpManagement = new McpManagement(
-          store,
-          { ...process.env, ...this.environment },
-          dataDir,
-          this.#mcp,
-        );
+        this.#mcpManagement = new McpManagement(store, environment, dataDir, this.#mcp);
         this.#mcpConnections = new McpConnectionBatch(
           store,
           dataDir,
@@ -1163,8 +1164,11 @@ export class TypeScriptBackend {
           lead: claudeProjectAgentBridge(claudeOwner, () => this.#orchestration),
           target: (id, nativeId, activeWorkspace, acquiring) =>
             claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
-          acquireTerminal: (target, claim, accept) =>
-            claudeOwner.acquireNativeTerminal(target, claim, accept),
+          acquireTerminal: async (target, claim, accept) => {
+            await claudeOwner.acquireNativeTerminal(target, claim, accept);
+            if (claim.source === "pair")
+              manualWorkspaces.terminalPair(target.workspaceId, target.registeredWorkspace);
+          },
           discoveryFile: path.join(
             this.environment.AGENTKIB_HOME ??
               path.join(
@@ -1309,6 +1313,7 @@ export class TypeScriptBackend {
               reason,
             ),
         });
+        manualWorkspaces.reconcile();
         this.#claudeBridge.observeWorkers(this.#workerObserver);
         this.#claudeBridge.initialize();
         dshBridge.initialize();

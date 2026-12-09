@@ -96,6 +96,12 @@ it("registers verified outside worktrees without granting them to primary-only r
       new Set([manual.id]),
     );
 
+    store.workspaces.excludeWorkspace(derived!.id);
+    expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([manual.id]));
+    expect(store.workspacePath(derived!.id)).toBe(linked);
+    store.workspaces.restoreExcludedWorkspace(linked);
+    expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([manual.id, derived!.id]));
+
     rmSync(linked, { recursive: true });
     const afterRemoval = store.workspaces.prepareDiscovery(snapshot, context);
     store.workspaces.syncDiscovery(

@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspace-store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
@@ -695,6 +696,30 @@ describe.skipIf(process.platform !== "darwin")(
         }
       } finally {
         if (fixture.directory) rmSync(fixture.directory, { recursive: true, force: true });
+      }
+    });
+
+    it("adds the registered workspace to the sidebar after an explicit terminal pairing", async () => {
+      const data = join(directory, "data");
+      const store = new BackendStore(join(data, "agentkib.db"));
+      try {
+        store.sql.run(
+          "INSERT INTO schema_meta(key,value) VALUES (?,'complete')",
+          explicitWorkspacePrefillKey,
+        );
+        const manual = () =>
+          store.sql.one(
+            "SELECT 1 AS manual FROM workspace_sources WHERE workspace_id='workspace' AND evidence='manual'",
+          );
+        expect(manual()).toBeUndefined();
+        await connect();
+        const saved = JSON.parse(
+          readFileSync(join(data, "claude-bridge", "bindings-v1.json"), "utf8"),
+        );
+        expect(saved.bindings[0].bindingId).toBe(binding.bindingId);
+        expect(manual()).toBeDefined();
+      } finally {
+        store.close();
       }
     });
 

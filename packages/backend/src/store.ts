@@ -12,7 +12,10 @@ import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
-import { workspaceRelations } from "./workspaces/explicit-workspace-relations";
+import {
+  workspaceCanLeaveSidebar,
+  workspaceRelations,
+} from "./workspaces/explicit-workspace-relations";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -67,7 +70,13 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
+      this.workspaces = new WorkspaceStore(
+        this.#database,
+        onWorkspaceRegistryChanged,
+        (id) =>
+          databasePath === ":memory:" ||
+          workspaceCanLeaveSidebar(path.dirname(databasePath), this, id),
+      );
       this.sql = new Sql(this.#database);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);

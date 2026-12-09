@@ -475,6 +475,10 @@ export class SessionStore {
     });
     const indexed = storedTime(utcNow());
     const explicit = this.explicitCatalog();
+    const scannedOwner =
+      !explicit && ["open-claw", "hermes", "grok-build"].includes(agent)
+        ? (normalizedOwner ?? this.owner(workspace))
+        : undefined;
     const directories = new Map<string, string>();
     if (explicit && !collection)
       for (const { cwd } of indexedSessions)
@@ -498,17 +502,13 @@ export class SessionStore {
             path: lexicalPathIdentity(path),
           }))
         : undefined;
-      const ownerStillAttributable =
-        !explicit &&
-        normalizedOwner &&
+      const owner =
+        scannedOwner &&
         (!attributableIds ||
-          (attributableIds.has(normalizedOwner.id) &&
-            normalizedOwner.aliases.every((id) => attributableIds.has(id))));
-      const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
-        ? ownerStillAttributable
-          ? normalizedOwner
-          : this.owner(workspace, attributable)
-        : { id: workspace, aliases: [] };
+          (attributableIds.has(scannedOwner.id) &&
+            scannedOwner.aliases.every((id) => attributableIds.has(id))))
+          ? scannedOwner
+          : { id: workspace, aliases: [] };
       // One role snapshot governs every write in this scan, including rows the
       // provider omitted and rows that would otherwise move across tables.
       const pinnedIds = JSON.stringify(pinned ? [...pinned.keys()] : []);
@@ -535,7 +535,7 @@ export class SessionStore {
       const nestedWorkspaces = collection
         ? []
         : registered
-          ? this.#nestedWorkspaces(workspace, owner, registered, lexicalPathIdentity)
+          ? this.#nestedWorkspaces(workspace, owner, registered)
           : (catalog?.nestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner, attributable));
       const nested = JSON.stringify(nestedWorkspaces);
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
@@ -839,11 +839,10 @@ export class SessionStore {
     workspace: string,
     owner: SessionOwner,
     attributable?: readonly AttributableWorkspace[],
-    identity = pathIdentity,
   ): string[] {
     let base: string;
     try {
-      base = identity(this.workspacePath(workspace));
+      base = lexicalPathIdentity(this.workspacePath(workspace));
     } catch {
       return [];
     }
@@ -851,7 +850,7 @@ export class SessionStore {
     return (attributable ?? this.attributableWorkspaces())
       .filter(({ id, path }) => {
         if (merged.has(id)) return false;
-        const candidate = identity(path);
+        const candidate = lexicalPathIdentity(path);
         return candidate !== base && withinLexical(candidate, base);
       })
       .map(({ id }) => id);

@@ -110,6 +110,7 @@ it("keeps filesystem probes out of visibility reads and the discovery write lock
   watch("linked checkouts", linkedWorkspaceCheckouts);
 
   discover(store);
+  store.sessions.sync(id, "claude-code", []);
   reading = true;
   expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([id]));
   expect(phases).toEqual([]);

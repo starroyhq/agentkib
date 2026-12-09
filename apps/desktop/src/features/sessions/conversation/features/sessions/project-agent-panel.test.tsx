@@ -7,10 +7,12 @@ import {
   ProjectAgentPanel,
   SessionPlatformProvider,
   UserTodoProvider,
+  WorkerDisplayNameProvider,
   validateWorkerRoleDraft,
   workerRolePresets,
   type ProjectAgentPanelClient,
   type SessionPlatform,
+  type WorkerDisplaySession,
 } from "@agentkib/session-ui";
 import {
   ApiError,
@@ -1083,6 +1085,242 @@ describe("Project Agent panel on desktop", () => {
     });
     fireEvent.click(screen.getByText("Role changes (1)"));
     expect(screen.getByText("You cleared api's role")).toBeInTheDocument();
+  });
+
+  it("resolves role-change worker names via the 3-step display-name order without suffixes", async () => {
+    const sessions: WorkerDisplaySession[] = [
+      {
+        id: "canon-a",
+        title: "鉴权改造",
+        indexedSessionId: "alias-a",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+      },
+      {
+        id: "canon-b",
+        title: "鉴权改造",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+      },
+      {
+        id: "canon-d",
+        title: "历史排障",
+        indexedSessionIds: ["removed-alias-d"],
+      },
+      {
+        id: "canon-e",
+        title: "",
+        indexedSessionId: "removed-untitled-e",
+      },
+      {
+        id: "new-worker-1",
+        title: "新接手任务",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-4" },
+      },
+    ];
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          { sessionId: "alias-a", name: "worker-1", status: "idle" },
+          { sessionId: "canon-b", name: "worker-2", status: "idle" },
+          { sessionId: "missing-current-9999", name: "worker-3", status: "idle" },
+          { sessionId: "new-worker-1", name: "worker-4", status: "idle" },
+        ],
+        roleChanges: [
+          {
+            workerSessionId: "canon-a",
+            roleLabel: "后端工程师",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:30:00.000Z",
+          },
+          {
+            workerSessionId: "canon-b",
+            roleLabel: "后端工程师",
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:31:00.000Z",
+          },
+          {
+            workerSessionId: "missing-current-9999",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:32:00.000Z",
+          },
+          {
+            workerSessionId: "removed-alias-d",
+            roleLabel: "测试工程师",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:33:00.000Z",
+          },
+          {
+            workerSessionId: "removed-untitled-e",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:34:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    render(
+      <WorkerDisplayNameProvider sessions={sessions} leadId="lead-1" untitled="未命名会话">
+        <DesktopPanel locale="zh-CN" />
+      </WorkerDisplayNameProvider>,
+    );
+
+    const history = await screen.findByText("职责变更记录（5）");
+    fireEvent.click(history);
+    const container = history.closest("[data-role-changes]") as HTMLElement;
+    expect(
+      within(container).getByText("项目 Agent 将 鉴权改造 的职责设为「后端工程师」"),
+    ).toBeInTheDocument();
+    expect(
+      within(container).getByText("你将 鉴权改造 的职责设为「后端工程师」"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("你清除了 worker-3 的职责")).toBeInTheDocument();
+    expect(
+      within(container).getByText("项目 Agent 将 历史排障 的职责设为「测试工程师」"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("你清除了 未命名会话 的职责")).toBeInTheDocument();
+
+    const text = container.textContent ?? "";
+    for (const leaked of [
+      "canon-a",
+      "alias-a",
+      "canon-b",
+      "missing-current-9999",
+      "removed-alias-d",
+      "removed-untitled-e",
+      "canon-d",
+      "canon-e",
+      "worker-1",
+      "worker-2",
+      "已删除",
+      "已移出",
+      "·",
+    ]) {
+      expect(text).not.toContain(leaked);
+    }
+  });
+
+  it.each([
+    [
+      "zh-CN",
+      "职责变更记录（2）",
+      "后端工程师",
+      "项目 Agent 将 Worker 的职责设为「后端工程师」",
+      "你清除了 Worker 的职责",
+    ],
+    [
+      "zh-Hant",
+      "職責變更紀錄（2）",
+      "後端工程師",
+      "專案 Agent 將 Worker 的職責設為「後端工程師」",
+      "你清除了 Worker 的職責",
+    ],
+    [
+      "en-US",
+      "Role changes (2)",
+      "Backend Engineer",
+      "Project Agent set Worker's role to “Backend Engineer”",
+      "You cleared Worker's role",
+    ],
+    [
+      "ja-JP",
+      "役割の変更履歴（2）",
+      "バックエンド",
+      "プロジェクト Agentが ワーカー の役割を「バックエンド」に設定",
+      "あなたが ワーカー の役割をクリア",
+    ],
+  ])(
+    "uses the localized generic Worker label in %s when a removed member is missing or its alias is ambiguous",
+    async (locale, heading, roleLabel, expectedSet, expectedCleared) => {
+      const sessions: WorkerDisplaySession[] = [
+        { id: "row-1", title: "会话甲", indexedSessionId: "ambiguous-alias-9999" },
+        { id: "row-2", title: "会话乙", indexedSessionIds: ["ambiguous-alias-9999"] },
+      ];
+      request.mockResolvedValueOnce(
+        agent({
+          workers: [{ sessionId: "current-slot-1", name: "worker-1", status: "idle" }],
+          roleChanges: [
+            {
+              workerSessionId: "deleted-worker-abcd1234",
+              roleLabel,
+              updatedBy: "project-agent",
+              updatedAt: "2026-11-28T00:30:00.000Z",
+            },
+            {
+              workerSessionId: "ambiguous-alias-9999",
+              roleLabel: null,
+              updatedBy: "user",
+              updatedAt: "2026-11-28T00:31:00.000Z",
+            },
+          ],
+        }),
+      );
+
+      render(
+        <WorkerDisplayNameProvider sessions={sessions} leadId="lead-1" untitled="Untitled">
+          <DesktopPanel locale={locale} />
+        </WorkerDisplayNameProvider>,
+      );
+
+      const history = await screen.findByText(heading);
+      fireEvent.click(history);
+      const container = history.closest("[data-role-changes]") as HTMLElement;
+      expect(within(container).getByText(expectedSet)).toBeInTheDocument();
+      expect(within(container).getByText(expectedCleared)).toBeInTheDocument();
+
+      const text = container.textContent ?? "";
+      for (const forbidden of [
+        "deleted-worker-abcd1234",
+        "ambiguous-alias-9999",
+        "1234",
+        "9999",
+        "worker-1",
+        "会话甲",
+        "会话乙",
+        "已删除",
+        "已移出",
+        "已刪除",
+        "削除",
+        "deleted",
+        "removed",
+      ]) {
+        expect(text.toLowerCase()).not.toContain(forbidden.toLowerCase());
+      }
+    },
+  );
+
+  it("never exposes a raw workerSessionId in role changes even without a catalog provider", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [{ sessionId: "blank-name-worker-7777", name: "   ", status: "idle" }],
+        roleChanges: [
+          {
+            workerSessionId: "removed-raw-deadbeef",
+            roleLabel: "Code Reviewer",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:30:00.000Z",
+          },
+          {
+            workerSessionId: "blank-name-worker-7777",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:31:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    render(<DesktopPanel locale="en-US" />);
+
+    const history = await screen.findByText("Role changes (2)");
+    fireEvent.click(history);
+    const container = history.closest("[data-role-changes]") as HTMLElement;
+    expect(
+      within(container).getByText("Project Agent set Worker's role to “Code Reviewer”"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("You cleared Worker's role")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("removed-raw-deadbeef");
+    expect(container.textContent).not.toContain("blank-name-worker-7777");
   });
 });
 

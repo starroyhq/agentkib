@@ -40,6 +40,7 @@ import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason } from "./control-reasons";
 import {
+  CodexColdQueueReads,
   listManagedCodexNativeQueue,
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
@@ -154,6 +155,7 @@ import {
   type CodexQuitEvidence,
 } from "./codex-quit-work";
 import {
+  assertCodexRunnerAccount,
   assertCodexSendAccount,
   CODEX_ACCOUNT_READ,
   CODEX_ACCOUNT_READ_PARAMS,
@@ -533,6 +535,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   >();
   #startingRunners = new Map<string, ManagedRunner>();
   #transientSessions = new Set<CodexAppServerSession>();
+  #coldQueueReads = new CodexColdQueueReads();
   #subagentObservers = new WeakMap<object, { identity: string; id: string }>();
   readonly #desktopFollower: CodexDesktopFollower;
   readonly #followerRename: CodexFollowerRename;
@@ -2458,6 +2461,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       cwd: (record) => this.#managedCwd(record),
       executable: () => this.#codexReader(),
       trackSession: (session, release) => this.#trackTransientSession(session, release),
+      coldReads: this.#coldQueueReads,
     });
   }
 
@@ -3892,13 +3896,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     ticket?: WorkspaceResumeTicket,
     report?: { beforeDispatch(): void },
   ) {
-    const unlock = acquireManagedSessionLease(this.host.dataDir, source.id);
-    let ownsLease = true;
-    const release = () => {
-      if (!ownsLease) return;
-      ownsLease = false;
-      unlock();
-    };
+    const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
+    const release = lease.release;
     let prior: Record<string, unknown> | null | undefined;
     const restore = (_error: unknown, ownsLease: boolean) => {
       if (prior !== undefined && ownsLease) {
@@ -3981,12 +3980,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     } catch (error) {
       if (!this.#managedRunners.has(source.id)) {
         try {
-          restore(error, ownsLease);
+          restore(error, lease.held);
         } finally {
           release();
         }
       }
       throw error;
+    } finally {
+      lease.finishHandoff();
     }
   }
 
@@ -4881,10 +4882,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         try {
           const session = runner.session;
-          const verify = () =>
-            assertCodexSendAccount(session, this.#assertManagedHome(record), () =>
-              session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, 2_500),
-            );
+          const verify = (retryTimeout?: boolean) =>
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), retryTimeout);
           if (
             checkAuth &&
             !quitResume &&

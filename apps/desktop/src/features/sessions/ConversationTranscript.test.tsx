@@ -4,7 +4,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
-import type { ConversationEvent } from "@/core/types";
+import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
+import { remoteRecordId } from "@/features/remote/remote-catalog-store";
 import { ConversationTranscript } from "./ConversationTranscript";
 
 function event(
@@ -398,5 +399,172 @@ describe("ConversationTranscript", () => {
     expect(body("nested").querySelectorAll("strong > br")).toHaveLength(1);
     // A model's reply is Markdown as before.
     expect(body("reply").querySelectorAll("br")).toHaveLength(0);
+  });
+
+  it("unifies remote host ID namespaces for same-team disambiguation, isolates identical original IDs across hosts, and syncs when sidebar rows are dropped", () => {
+    const remoteMeta = (hostId: string, originalId: string) => ({
+      host_id: hostId,
+      host_name: hostId === "host-a" ? "Studio Mac" : "Office Mac",
+      original_id: originalId,
+      online: true,
+      last_synced_at: "2026-12-08T10:00:00Z",
+    });
+    const makeRemoteSession = (
+      hostId: string,
+      originalId: string,
+      title: string,
+      extra: Partial<ConversationSessionSummary> = {},
+    ): ConversationSessionSummary => ({
+      id: remoteRecordId(hostId, originalId),
+      workspace_id: remoteRecordId(hostId, "ws-1"),
+      agent: "codex",
+      title,
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+      remote: remoteMeta(hostId, originalId),
+      ...extra,
+    });
+    const hostALead = makeRemoteSession("host-a", "lead-1", "A 主控", {
+      orchestration: { role: "lead", workers: 2, paused: false },
+    });
+    const hostBLead = makeRemoteSession("host-b", "lead-1", "B 主控", {
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const localLead: ConversationSessionSummary = {
+      id: "lead-1",
+      workspace_id: "ws-1",
+      agent: "codex",
+      title: "本机主控",
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+      orchestration: { role: "lead", workers: 1, paused: false },
+    };
+    const sessions: ConversationSessionSummary[] = [
+      hostALead,
+      makeRemoteSession("host-a", "worker-82aa", "对接支付", {
+        indexedSessionIds: [remoteRecordId("host-a", "old-worker-82")],
+        orchestration: {
+          role: "worker",
+          leadId: remoteRecordId("host-a", "lead-1"),
+          name: "worker-1",
+        },
+      }),
+      makeRemoteSession("host-a", "worker-41bb", "对接支付", {
+        orchestration: {
+          role: "worker",
+          leadId: remoteRecordId("host-a", "lead-1"),
+          name: "worker-2",
+        },
+      }),
+      hostBLead,
+      // Identical original IDs on host-b and local computer must never leak into host-a.
+      makeRemoteSession("host-b", "worker-82aa", "B 机日志排查", {
+        orchestration: {
+          role: "worker",
+          leadId: remoteRecordId("host-b", "lead-1"),
+          name: "worker-1",
+        },
+      }),
+      localLead,
+      {
+        id: "worker-82aa",
+        workspace_id: "ws-1",
+        agent: "codex",
+        title: "本机独立会话",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+      },
+    ];
+    const reportEvent = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+    ): ConversationEvent => ({
+      id,
+      kind: "user-message",
+      content: "",
+      attachment_count: 0,
+      truncated: false,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            kind: "turn-ended",
+            workerSessionId,
+            workerName,
+            agent: "codex",
+            outcome: "completed",
+            occurredAt: "2026-12-08T10:00:00Z",
+            requiresUser: false,
+          },
+        ],
+      },
+    });
+    const events: ConversationEvent[] = [
+      reportEvent("rep-1", "old-worker-82", "worker-1"),
+      event("mid", "user-message", {}, { content: "下一步" }),
+      reportEvent("rep-2", "worker-41bb", "worker-2"),
+    ];
+
+    // 1. Host A: prefixed orchestration.leadId matches host A's selected lead -> same-team disambiguation works.
+    const { container, rerender } = render(
+      <ConversationTranscript
+        events={events}
+        sessionKey="host-a:lead-1"
+        selected={hostALead}
+        sessions={sessions}
+      />,
+    );
+    expect(
+      screen.getByRole("region", { name: "Worker report: 对接支付 · 82aa" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Worker report: 对接支付 · 41bb" }),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toContain("B 机日志排查");
+    expect(container.textContent).not.toContain("本机独立会话");
+
+    // 2. Host B with the exact same original worker ID "worker-82aa": shows host B's title, never host A or local.
+    rerender(
+      <ConversationTranscript
+        events={[reportEvent("rep-b", "worker-82aa", "worker-1")]}
+        sessionKey="host-b:lead-1"
+        selected={hostBLead}
+        sessions={sessions}
+      />,
+    );
+    expect(screen.getByRole("region", { name: "Worker report: B 机日志排查" })).toBeInTheDocument();
+    expect(container.querySelector("[data-worker-disambiguator]")).toBeNull();
+    expect(container.textContent).not.toContain("对接支付");
+    expect(container.textContent).not.toContain("本机独立会话");
+
+    // 3. Local computer with the exact same ID "worker-82aa": shows local title only.
+    rerender(
+      <ConversationTranscript
+        events={[reportEvent("rep-local", "worker-82aa", "worker-1")]}
+        sessionKey="local:lead-1"
+        selected={localLead}
+        sessions={sessions}
+      />,
+    );
+    expect(screen.getByRole("region", { name: "Worker report: 本机独立会话" })).toBeInTheDocument();
+    expect(container.textContent).not.toContain("对接支付");
+    expect(container.textContent).not.toContain("B 机日志排查");
+
+    // 4. When host-a's rows disappear from sidebar sessions (e.g. authorization narrowed or peer revoked), falls back to worker-N.
+    rerender(
+      <ConversationTranscript
+        events={[reportEvent("rep-revoked", "worker-82aa", "worker-1")]}
+        sessionKey="host-a:lead-1:revoked"
+        selected={hostALead}
+        sessions={sessions.filter((item) => item.remote?.host_id !== "host-a")}
+      />,
+    );
+    expect(screen.getByRole("region", { name: "Worker report: worker-1" })).toBeInTheDocument();
+    expect(container.textContent).not.toContain("对接支付");
   });
 });

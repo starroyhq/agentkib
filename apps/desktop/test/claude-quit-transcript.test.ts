@@ -22,11 +22,11 @@ import {
   quitEvidence,
 } from "../../../packages/backend/src/agents/claude/claude-quit-evidence";
 import {
-  matchesClaudeQuitTranscriptVersion,
+  checkClaudeQuitTranscript,
+  checkClaudeQuitTranscriptVersion,
   observeClaudeQuitStop,
   observeClaudeQuitTurn,
   parseClaudeQuitTranscriptProof,
-  verifyClaudeQuitTranscript,
 } from "../../../packages/backend/src/agents/claude/claude-quit-transcript";
 import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agents/claude/claude-transcript-mark";
 import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
@@ -148,7 +148,7 @@ it("proves an open turn beyond the 4 MiB tail without reading the 1152 MiB prefi
     sessionLogs.SESSION_LOG_BLOCK_BYTES,
   );
   const dispatchReads = vi.mocked(syncFs.readSync).mockClear();
-  expect(matchesClaudeQuitTranscriptVersion(f.file, observation!.proof)).toBe(true);
+  expect(checkClaudeQuitTranscriptVersion(f.file, observation!.proof)).toBeUndefined();
   expect(dispatchReads).toHaveBeenCalledWith(
     expect.any(Number),
     expect.any(Buffer),
@@ -167,8 +167,8 @@ it("anchors a flushed append at the old offset and verifies the new checkpoint",
   expect(parseClaudeQuitTranscriptProof(JSON.parse(JSON.stringify(before.proof)))).toEqual(
     before.proof,
   );
-  expect(await verifyClaudeQuitTranscript(f.file, before.proof)).toBe(true);
-  expect(matchesClaudeQuitTranscriptVersion(f.file, before.proof)).toBe(true);
+  expect(await checkClaudeQuitTranscript(f.file, before.proof)).toBeUndefined();
+  expect(checkClaudeQuitTranscriptVersion(f.file, before.proof)).toBeUndefined();
   const append = f.row({ type: "assistant", message: { content: "Progress during stop" } });
   appendFileSync(f.file, append);
 
@@ -177,10 +177,10 @@ it("anchors a flushed append at the old offset and verifies the new checkpoint",
     state: "open",
     proof: { offset: before.proof.offset + Buffer.byteLength(append) },
   });
-  expect(await verifyClaudeQuitTranscript(f.file, before.proof)).toBe(false);
-  expect(matchesClaudeQuitTranscriptVersion(f.file, before.proof)).toBe(false);
-  expect(await verifyClaudeQuitTranscript(f.file, stopped!.proof)).toBe(true);
-  expect(matchesClaudeQuitTranscriptVersion(f.file, stopped!.proof)).toBe(true);
+  expect(await checkClaudeQuitTranscript(f.file, before.proof)).toBe("transcript-size");
+  expect(checkClaudeQuitTranscriptVersion(f.file, before.proof)).toBe("transcript-size");
+  expect(await checkClaudeQuitTranscript(f.file, stopped!.proof)).toBeUndefined();
+  expect(checkClaudeQuitTranscriptVersion(f.file, stopped!.proof)).toBeUndefined();
 });
 
 it.each(["terminal record", "superseding input"])("sees a %s written during stop", async (kind) => {
@@ -238,8 +238,12 @@ it.each(["replacement", "in-place rewrite"])(
     );
 
     expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before)).toBeUndefined();
-    expect(await verifyClaudeQuitTranscript(f.file, before.proof)).toBe(false);
-    expect(matchesClaudeQuitTranscriptVersion(f.file, before.proof)).toBe(false);
+    const match =
+      kind === "replacement"
+        ? /^(transcript-identity)$/
+        : /^(transcript-timestamps|transcript-tail)$/;
+    expect(await checkClaudeQuitTranscript(f.file, before.proof)).toMatch(match);
+    expect(checkClaudeQuitTranscriptVersion(f.file, before.proof)).toMatch(match);
   },
 );
 
@@ -250,7 +254,7 @@ it("retains only an unknown checkpoint for an admission mark from an old file", 
   writeFileSync(f.file, f.input(f.turnId));
   const observation = await f.observe(old);
   expect(observation?.state).toBe("unknown");
-  expect(await verifyClaudeQuitTranscript(f.file, observation!.proof)).toBe(true);
+  expect(await checkClaudeQuitTranscript(f.file, observation!.proof)).toBeUndefined();
 });
 
 it("rejects a changed tail at dispatch even when the file version fields match", async () => {
@@ -265,8 +269,24 @@ it("rejects a changed tail at dispatch even when the file version fields match",
     mtimeNs: String(file.mtimeNs),
     ctimeNs: String(file.ctimeNs),
   };
-  expect(await verifyClaudeQuitTranscript(f.file, proof)).toBe(false);
-  expect(matchesClaudeQuitTranscriptVersion(f.file, proof)).toBe(false);
+  expect(await checkClaudeQuitTranscript(f.file, proof)).toBe("transcript-tail");
+  expect(checkClaudeQuitTranscriptVersion(f.file, proof)).toBe("transcript-tail");
+});
+
+it("distinguishes a timestamp mismatch with identical file identity, size and tail", async () => {
+  const f = fixture();
+  const { proof } = await f.openTurn();
+  const staleTimestamp = { ...proof, mtimeNs: String(BigInt(proof.mtimeNs) - 1n) };
+  expect(await checkClaudeQuitTranscript(f.file, staleTimestamp)).toBe("transcript-timestamps");
+  expect(checkClaudeQuitTranscriptVersion(f.file, staleTimestamp)).toBe("transcript-timestamps");
+});
+
+it("reports an unavailable transcript when the verified file disappears", async () => {
+  const f = fixture();
+  const { proof } = await f.openTurn();
+  renameSync(f.file, f.file + ".moved");
+  expect(await checkClaudeQuitTranscript(f.file, proof)).toBe("transcript-read");
+  expect(checkClaudeQuitTranscriptVersion(f.file, proof)).toBe("transcript-read");
 });
 
 it("checks the old-offset digest even when the transcript grew on the same inode", async () => {

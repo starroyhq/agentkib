@@ -1,13 +1,14 @@
-import { createHash } from "node:crypto";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { isReparseOrSymlink } from "../../native-files";
 import { lexicalPathIdentity, pathIdentity } from "../../paths";
-import { TranscriptPathChangedError, transcriptOpenError } from "../../session-history-errors";
+import { transcriptOpenError } from "../../session-history-errors";
 import {
+  fingerprintSessionLog,
+  isSessionLogRepacked,
   isSessionLogVersion,
   openSessionLog,
-  sessionLogFingerprintRanges,
   sessionLogIdentity,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
@@ -56,9 +57,11 @@ export function sameRolloutVersion(first: CodexRolloutProof, second: CodexRollou
 }
 
 async function fingerprint(log: SessionLogSnapshot, length: number): Promise<string> {
-  const hash = createHash("sha256");
-  for (const { count, position } of sessionLogFingerprintRanges(length)) {
+  const witness = fingerprintSessionLog(length);
+  let range = witness.next();
+  while (!range.done) {
     currentTask()?.checkpoint();
+    const { count, position } = range.value;
     const sample = Buffer.allocUnsafe(count);
     let offset = 0;
     while (offset < count) {
@@ -68,12 +71,12 @@ async function fingerprint(log: SessionLogSnapshot, length: number): Promise<str
         count - offset,
         position + offset,
       );
-      if (!bytesRead) throw new TranscriptPathChangedError();
+      if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
       offset += bytesRead;
     }
-    hash.update(sample);
+    range = witness.next(sample);
   }
-  return hash.digest("hex");
+  return range.value;
 }
 
 async function readProof<T>(
@@ -87,7 +90,9 @@ async function readProof<T>(
   const log = await openSessionLog(plain);
   try {
     const value = await read(log);
-    if (!(await isSessionLogVersion(file, storage))) throw new TranscriptPathChangedError();
+    // A concurrent write here proves only that this sample did not complete.
+    if (!(await isSessionLogVersion(file, storage)))
+      throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
     task?.checkpoint();
     return value;
   } finally {
@@ -112,20 +117,15 @@ export async function continuesCodexRollout(
   first: CodexRolloutProof,
   next: CodexRolloutProof,
 ): Promise<boolean> {
-  if (sameRolloutStorage(first, next)) {
-    if (first.length === next.length) return first.fingerprint === next.fingerprint;
-    return (
-      first.length < next.length &&
-      first.fingerprint ===
-        (await readProof(next.file, next.storage, (log) => fingerprint(log, first.length)))
-    );
-  }
-  const before = codexRolloutPath(first.file),
-    after = codexRolloutPath(next.file);
-  return (
-    before.logicalPath === after.logicalPath &&
-    before.compressed !== after.compressed &&
-    first.length === next.length &&
-    first.fingerprint === next.fingerprint
-  );
+  if (next.length < first.length) return false;
+  if (
+    !sameRolloutStorage(first, next) &&
+    !isSessionLogRepacked(codexRolloutPath(first.file), codexRolloutPath(next.file))
+  )
+    return false;
+  const prefix =
+    first.length === next.length
+      ? next.fingerprint
+      : await readProof(next.file, next.storage, (log) => fingerprint(log, first.length));
+  return first.fingerprint === prefix;
 }

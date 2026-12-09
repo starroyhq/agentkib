@@ -11,9 +11,11 @@ import {
 } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import {
+  fingerprintSessionLog,
+  isSessionLogRepacked,
   openSessionLog,
-  sessionLogFingerprintRanges,
   SESSION_LOG_BLOCK_BYTES,
+  type SessionLogRollout,
   type SessionLogSnapshot,
 } from "./session-log-reader";
 import { isReparseOrSymlink } from "./native-files";
@@ -46,10 +48,9 @@ import {
   ClaudeBlockSources,
   type ClaudeBlockSource,
 } from "./agents/claude/claude-block-identity";
-type RolloutPath = { logicalPath: string; compressed: boolean };
 type TranscriptReadContext = HistoryScanContext & {
   toolOutput?: TranscriptToolOutput;
-  rollout?: RolloutPath;
+  rollout?: SessionLogRollout;
 };
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
@@ -70,7 +71,7 @@ interface Snapshot {
   changed: bigint;
   identity: string;
   fingerprint: string;
-  rollout?: RolloutPath;
+  rollout?: SessionLogRollout;
 }
 interface State extends EventState {
   snapshot: Snapshot;
@@ -118,14 +119,22 @@ function openHistory(file: string): number {
     throw transcriptOpenError(error);
   }
 }
-function* fingerprint(length: number, fresh = false, rollout?: RolloutPath): ReadSteps<string> {
+function* fingerprint(
+  length: number,
+  fresh = false,
+  rollout?: SessionLogRollout,
+): ReadSteps<string> {
+  if (rollout) {
+    const witness = fingerprintSessionLog(length, fresh);
+    let range = witness.next();
+    while (!range.done) range = witness.next((yield range.value) as Buffer);
+    return range.value;
+  }
   const count = Math.min(length, 4096);
-  const ranges = rollout
-    ? sessionLogFingerprintRanges(length)
-    : [
-        { count, position: 0 },
-        { count, position: Math.max(0, length - count) },
-      ];
+  const ranges = [
+    { count, position: 0 },
+    { count, position: Math.max(0, length - count) },
+  ];
   const hash = createHash("sha256");
   for (const range of ranges) hash.update((yield { ...range, fresh }) as Buffer);
   return hash.digest("hex");
@@ -766,26 +775,22 @@ export class SessionPaging {
     format: HistoryFormat,
     scope: string,
     state: State,
-    rollout?: RolloutPath,
+    rollout?: SessionLogRollout,
   ): ReadSteps<void> {
     const snapshot = state.snapshot;
     if (state.format !== format || snapshot.scope !== scope)
       throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
     // The native idle compressor preserves byte offsets in the same logical rollout.
-    const storageChanged =
-      rollout &&
-      snapshot.rollout?.logicalPath === rollout.logicalPath &&
-      snapshot.rollout.compressed !== rollout.compressed;
+    const storageChanged = isSessionLogRepacked(snapshot.rollout, rollout);
     if (snapshot.path !== file && !storageChanged) throw new TranscriptPathChangedError();
     const metadata = (yield { stat: true }) as BigIntStats;
     const length = BigInt(snapshot.length);
     if (
       metadata.size < length ||
-      (storageChanged
-        ? metadata.size !== length
-        : identity(metadata) !== snapshot.identity ||
+      (!storageChanged &&
+        (identity(metadata) !== snapshot.identity ||
           (metadata.size === length &&
-            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed))) ||
+            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed)))) ||
       (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
         snapshot.fingerprint
     )

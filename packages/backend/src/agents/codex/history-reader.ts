@@ -115,11 +115,11 @@ export class ManagedCodexHistory {
     if (previous && sameRolloutVersion(previous, proof)) return rollout.scope;
     const replaced = previous && !(await continuesCodexRollout(previous, proof));
     if (!(await isSessionLogVersion(proof.file, proof.storage)))
-      throw new TranscriptPathChangedError();
+      throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
     if (this.#rollouts.get(record.id) !== rollout) throw new TranscriptPathChangedError();
     if (rollout.proof !== previous) {
       if (rollout.proof && sameRolloutVersion(rollout.proof, proof)) return rollout.scope;
-      throw new TranscriptPathChangedError();
+      throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
     }
     // An incomplete scan of the same file cannot prove earlier rows are obsolete.
     // Keep the previous proof so a later clean read can still detect a rewrite.

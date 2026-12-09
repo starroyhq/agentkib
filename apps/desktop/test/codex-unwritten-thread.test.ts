@@ -37,6 +37,7 @@ import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { readManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { rpcFailure } from "../../../packages/backend/src/rpc";
 import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
+import * as sessionLogReader from "../../../packages/backend/src/session-log-reader";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
@@ -533,6 +534,85 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     },
   );
 
+  it.each([true, false])(
+    "keeps a cursor and scope across append and compression (append observed: %s)",
+    async (observed) => {
+      const f = fixture();
+      const sessionId = await f.create();
+      f.writeThread(
+        threadId,
+        Array.from({ length: 7 }, (_, i) => rolloutMessage("Original", i + 1)),
+      );
+      await f.web.closeAsync();
+      const runtime = f.reopen();
+      const request = { operation: "events", sessionId, limit: 1 };
+      const firstPage = (await runtime.request(request)) as ConversationEventPage;
+      expect(firstPage.next_cursor).toEqual(expect.any(String));
+      f.appendRollout(rolloutMessage("Original", 8));
+      if (observed) {
+        expect(await runtime.request(request)).toMatchObject({
+          block_source_scope: firstPage.block_source_scope,
+        });
+      }
+      f.compressRollout();
+      expect(await runtime.request(request)).toMatchObject({
+        block_source_scope: firstPage.block_source_scope,
+        events: [{ content: "Original 8" }],
+      });
+      expect(await runtime.request({ ...request, cursor: firstPage.next_cursor })).toMatchObject({
+        events: [{ content: "Original 6" }],
+      });
+    },
+  );
+
+  it("retires an old cursor when a compressed rollout replaces its logical prefix", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const request = { operation: "events", sessionId, limit: 1 };
+    const firstPage = (await runtime.request(request)) as ConversationEventPage;
+    expect(firstPage.next_cursor).toEqual(expect.any(String));
+    f.rewriteRollout([rolloutMessage("New", 1), rolloutMessage("New", 2)]);
+    f.appendRollout(rolloutMessage("New", 3));
+    f.compressRollout();
+    const replaced = (await runtime.request(request)) as ConversationEventPage;
+    expect(replaced.events).toMatchObject([{ content: "New 3" }]);
+    expect(replaced.block_source_scope).not.toBe(firstPage.block_source_scope);
+    await expect(runtime.request({ ...request, cursor: firstPage.next_cursor })).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+  });
+
+  it("uses the selected newer native index when an older index still contains the same thread", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(threadId, [rolloutMessage("Old", 1)]);
+    const home = path.join(f.root, "home");
+    const earlier = path.join(home, "rollout.jsonl");
+    const latest = path.join(home, "new-rollout.jsonl");
+    writeFileSync(latest, readFileSync(earlier, "utf8").replace("Old 1", "New 1"));
+    const latestIndex = new DatabaseSync(path.join(home, "state_2.sqlite"));
+    try {
+      latestIndex.exec(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, source TEXT, thread_source TEXT)",
+      );
+      latestIndex
+        .prepare("INSERT INTO threads VALUES (?,?,?,?,?,?)")
+        .run(threadId, latest, path.join(f.root, "project"), "Fixture", "cli", "user");
+    } finally {
+      latestIndex.close();
+    }
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    await expect(
+      runtime.request({ operation: "events", sessionId, limit: 1 }),
+    ).resolves.toMatchObject({
+      events: [{ content: "New 1" }],
+    });
+  });
+
   it("fails promptly without retiring a cursor when the native index locks after directory verification", async () => {
     const f = fixture();
     const sessionId = await f.create();
@@ -585,6 +665,35 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       events: [{ content: "Old 1" }],
     });
   }, 10_000);
+
+  it("keeps an old cursor when the rollout only appends during proof collection", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const request = { operation: "events", sessionId, limit: 1 };
+    const original = (await runtime.request(request)) as ConversationEventPage;
+    expect(original.next_cursor).toEqual(expect.any(String));
+    const verify = sessionLogReader.isSessionLogVersion;
+    const appended = vi
+      .spyOn(sessionLogReader, "isSessionLogVersion")
+      .mockImplementationOnce((...args) => {
+        f.appendRollout(rolloutMessage("Old", 3));
+        return verify(...args);
+      });
+    const readPreviousPage = () =>
+      readSessionHistory(() => runtime.request({ ...request, cursor: original.next_cursor! }));
+    const result = await readPreviousPage().catch((error: unknown) => rpcFailure("read", error));
+    expect(appended).toHaveBeenCalled();
+    expect(result).toMatchObject({
+      error: { data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
+    });
+    expect(await readPreviousPage()).toMatchObject({
+      block_source_scope: original.block_source_scope,
+      events: [{ content: "Old 1" }],
+    });
+  });
 
   it("does not publish a native page if its indexed rollout changes during the read", async () => {
     const f = fixture();

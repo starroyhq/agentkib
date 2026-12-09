@@ -1700,6 +1700,8 @@ describe("Codex conversation identity invariants by delivery order", () => {
     const staleStarted = deferred<void>();
     const latest = deferred<ConversationEventPage>();
     const latestStarted = deferred<void>();
+    const scoped = deferred<ConversationEventPage>();
+    const scopedStarted = deferred<void>();
     events
       .mockImplementationOnce(() => {
         staleStarted.resolve();
@@ -1709,7 +1711,10 @@ describe("Codex conversation identity invariants by delivery order", () => {
         latestStarted.resolve();
         return latest.promise;
       })
-      .mockResolvedValue(latestPage);
+      .mockImplementationOnce(() => {
+        scopedStarted.resolve();
+        return scoped.promise;
+      });
     let refreshing!: Promise<void>;
     await act(async () => {
       refreshing = host.result.current.refresh(false);
@@ -1752,8 +1757,12 @@ describe("Codex conversation identity invariants by delivery order", () => {
         "second-runtime",
       );
       latest.resolve(latestPage);
+      await scopedStarted.promise;
+      scoped.resolve(latestPage);
+      await scoped.promise;
     });
-    await waitFor(() => expect(shownIds()).toEqual([fresh.id]));
+    expect(events).toHaveBeenCalledTimes(4);
+    expect(shownIds()).toEqual([fresh.id]);
     expect(host.result.current.page?.next_cursor).toBeUndefined();
   });
 

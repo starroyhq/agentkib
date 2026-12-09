@@ -19,7 +19,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type ConversationCatalogSourceIssue,
+  type IncompleteSessionSource,
+} from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_METHODS } from "../electron/generated/runtime-protocol";
 import { ConversationHub } from "../electron/main/conversation-hub";
@@ -99,7 +103,8 @@ vi.mock("../../../packages/backend/src/remote-tls", async (original) => ({
 type Catalog = {
   catalogVersion?: string;
   complete?: boolean;
-  incompleteSources?: Array<{ workspaceId: string; agent: string }>;
+  incompleteSources?: IncompleteSessionSource[];
+  sourceIssues?: ConversationCatalogSourceIssue[];
   codexRuntimeReason?: "codex-cli-version-too-old" | null;
   sessions: Array<
     ReturnType<BackendStore["sessions"]["list"]>[number] & {
@@ -111,6 +116,18 @@ type Catalog = {
   workspaces: Array<{ id: string }>;
 };
 const cleanups: Array<() => void | Promise<void>> = [];
+const coverageExamples = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../packages/runtime-protocol/test/fixtures/catalog-source-coverage.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+) as Record<
+  "providerDeadline" | "providerPartial" | "unknownCoverageWithProviderFailure" | "recovered",
+  Pick<Catalog, "complete" | "incompleteSources" | "sourceIssues">
+>;
 afterEach(async () => {
   vi.restoreAllMocks();
   remote.serve = undefined;
@@ -1897,6 +1914,57 @@ describe("managed directory ownership", () => {
         sourceIssues: [{ workspaceId: "workspace", agent: "devin", reasons: [reason] }],
       });
     }
+  });
+
+  it.each(["providerDeadline", "providerPartial"] as const)(
+    "publishes the %s example and keeps other rows through both catalogs",
+    async (scenario) => {
+      const f = fixture();
+      f.addNative(f.owner.native_id!, "cli");
+      const { sessions } = new CodexSessions(f.readers.env).list(f.workspace);
+      const devin = { ...sessions[0].session, agent: "devin" as const, native_ref: "cached-devin" };
+      const hasCachedDevinRow = scenario === "providerPartial";
+      if (hasCachedDevinRow) f.store.sessions.sync("workspace", "devin", [devin]);
+      let degraded = true;
+      vi.spyOn(f.readers, "list").mockImplementation(async (agent) => {
+        if (agent === "codex")
+          return { sessions: sessions.map(({ session }) => session), incomplete: false };
+        if (agent !== "devin") return { sessions: [], incomplete: false };
+        if (!degraded) return { sessions: [devin], incomplete: false };
+        if (scenario === "providerDeadline") throw new BackendTaskError("deadline-exceeded");
+        return { sessions: [], incomplete: true };
+      });
+      const readPeer = await f.startRemote();
+      await f.index.refresh({ workspaceId: "workspace", force: true });
+      for (const catalog of [await f.localCatalog(), await readPeer()]) {
+        expect(catalog).toMatchObject(coverageExamples[scenario]);
+        expect(catalog.sessions.map(({ agent }) => agent).sort()).toEqual(
+          hasCachedDevinRow ? ["codex", "devin"] : ["codex"],
+        );
+      }
+
+      degraded = false;
+      await f.index.refresh({ workspaceId: "workspace", force: true });
+      for (const catalog of [await f.localCatalog(), await readPeer()]) {
+        expect(catalog).toMatchObject(coverageExamples.recovered);
+        expect(catalog).not.toHaveProperty("sourceIssues");
+        expect(catalog.sessions.map(({ agent }) => agent).sort()).toEqual(["codex", "devin"]);
+      }
+    },
+  );
+
+  it("publishes unknown coverage even with a known source failure", async () => {
+    const f = fixture();
+    f.saveOwners(f.inactiveOwners(20_001));
+    f.store.sessions.failure(
+      "workspace",
+      "devin",
+      JSON.stringify([REMOTE_ERROR_CODES.sourcePartial]),
+    );
+
+    const catalog = await f.localCatalog();
+    expect(catalog).toMatchObject(coverageExamples.unknownCoverageWithProviderFailure);
+    expect(catalog).not.toHaveProperty("incompleteSources");
   });
 
   it("reads pending classifications through SessionIndex for both directories", async () => {

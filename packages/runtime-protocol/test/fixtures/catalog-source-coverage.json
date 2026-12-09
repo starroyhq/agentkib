@@ -1,0 +1,26 @@
+{
+  "providerDeadline": {
+    "complete": false,
+    "incompleteSources": [{ "workspaceId": "workspace", "agent": "devin" }],
+    "sourceIssues": [
+      { "workspaceId": "workspace", "agent": "devin", "reasons": ["deadline-exceeded"] }
+    ]
+  },
+  "providerPartial": {
+    "complete": false,
+    "incompleteSources": [{ "workspaceId": "workspace", "agent": "devin" }],
+    "sourceIssues": [
+      { "workspaceId": "workspace", "agent": "devin", "reasons": ["source-partial"] }
+    ]
+  },
+  "unknownCoverageWithProviderFailure": {
+    "complete": false,
+    "sourceIssues": [
+      { "workspaceId": "workspace", "agent": "devin", "reasons": ["source-partial"] }
+    ]
+  },
+  "recovered": {
+    "complete": true,
+    "incompleteSources": []
+  }
+}

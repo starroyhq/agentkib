@@ -842,7 +842,9 @@ describe("SessionDirectory", () => {
       { ...second, orchestration: { role: "worker", leadId: first.id, name: "api" } },
     ];
     render(<SessionDirectory />);
-    const workerOf = tr("sessions.workerOf", { name: "api", lead: "Release plan" });
+    const workerOf = tr("sessions.workerOf", { lead: "Release plan" });
+    expect(workerOf).not.toContain("api");
+    expect(workerOf).not.toContain("{{");
     // Marks to be seen, not only read out: outside the row's screen-reader-only details.
     expect(
       screen.getByRole("img", { name: tr("sessions.projectAgent") }).closest(".sr-only"),
@@ -861,11 +863,9 @@ describe("SessionDirectory", () => {
     expect(
       screen.getByRole("img", { name: tr("sessions.projectAgentPaused") }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("img", {
-        name: tr("sessions.workerOf", { name: "api", lead: tr("sessions.projectAgent") }),
-      }),
-    ).toBeInTheDocument();
+    const unlistedLeadWorkerOf = tr("sessions.workerOf", { lead: tr("sessions.projectAgent") });
+    expect(unlistedLeadWorkerOf).not.toContain("api");
+    expect(screen.getByRole("img", { name: unlistedLeadWorkerOf })).toBeInTheDocument();
   });
 
   it("moves same-workspace workers into the bottom drawer and removes the upper vertical worker tree", () => {

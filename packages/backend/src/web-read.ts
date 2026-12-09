@@ -260,6 +260,7 @@ export class WebReadRequests {
       publishConversationEvent,
       isSessionObserved,
       hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
+      serialLeadReports: deferredCodex?.serialLeadReports,
       catalogChanged,
       hasLaneObserver: () => this.#laneObserver !== undefined,
       observeLane: (notify) => this.#observeLane(notify),
@@ -388,6 +389,7 @@ export class WebReadRequests {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
+      undefined,
       deferredCodex?.serialLeadReports,
     );
     if (dshProvider.bridge)

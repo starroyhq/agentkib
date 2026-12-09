@@ -1,18 +1,16 @@
-import {
-  sessionProviderDeclaration,
-  type SessionProviderDeclaration,
-  type SessionResumeCommand,
-  type WebClient,
-} from "@agentkib/web-client";
+import type { ManagedAgent, SessionResumeCommand, WebClient } from "@agentkib/web-client";
 import { claudeContinuation } from "./claude-code/continuation";
 import { codexContinuation } from "./codex/continuation";
+import { devinContinuation } from "./devin/continuation";
 
-type ConnectionKind = NonNullable<SessionProviderDeclaration["connection"]>["kind"];
+export type ResumeCommandScope = "workspace" | "desktop-local";
 
 export interface SessionContinuationRegistration {
   busyActor: string;
   refreshOccupancy: boolean;
   forkEntry: boolean;
+  continuationPlaceholder?: boolean;
+  resumeCommandScope?: ResumeCommandScope;
   loadResumeCommand?: (
     client: WebClient,
     sessionId: string,
@@ -20,12 +18,24 @@ export interface SessionContinuationRegistration {
   ) => Promise<SessionResumeCommand>;
 }
 
-const continuations: Partial<Record<ConnectionKind, SessionContinuationRegistration>> = {
-  "native-app": codexContinuation,
-  "terminal-bridge": claudeContinuation,
+const continuations: Partial<Record<ManagedAgent, SessionContinuationRegistration>> = {
+  codex: codexContinuation,
+  "claude-code": claudeContinuation,
+  devin: devinContinuation,
 };
 
 export function sessionContinuationRegistration(agent: string | undefined) {
-  const kind = sessionProviderDeclaration(agent)?.connection?.kind;
-  return kind ? continuations[kind] : undefined;
+  return agent && Object.hasOwn(continuations, agent)
+    ? continuations[agent as ManagedAgent]
+    : undefined;
+}
+
+export function sessionResumeCommandLoader(
+  agent: string | undefined,
+  { local }: { local: boolean },
+) {
+  const registration = sessionContinuationRegistration(agent);
+  if (!registration?.loadResumeCommand) return undefined;
+  if (registration.resumeCommandScope === "desktop-local" && !local) return undefined;
+  return registration.loadResumeCommand;
 }

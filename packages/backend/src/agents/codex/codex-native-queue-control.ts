@@ -1,0 +1,351 @@
+import type { z } from "zod";
+import { within } from "../../files";
+import { acquireManagedSessionLease } from "../../managed-session-lock";
+import { canonicalize, pathIdentity } from "../../paths";
+import type { managedControlSchema } from "../../sessions/control-admission";
+import type { BackendStore } from "../../store";
+import { CodexAppServerSession } from "./codex-app-server";
+import { readManagedQueue } from "./codex-quit-work";
+import { readManagedRecords, type ManagedRecord } from "./managed-records";
+import { OWNER_WAIT_PAUSED, OWNER_WAIT_REASON, type CodexOwnerWait } from "./owner-wait";
+
+type NativeQueueRunner = {
+  session: CodexAppServerSession;
+  queueVerified: boolean | null;
+  state: { nativeId: string | null };
+};
+
+type NativeQueueHost = {
+  dataDir: string;
+  environment: NodeJS.ProcessEnv;
+  runtimeBootId: string;
+  store: BackendStore;
+  assertOpen(): void;
+};
+
+type NativeQueueOptions<Runner extends NativeQueueRunner> = {
+  ownerWait: Pick<CodexOwnerWait, "read" | "paused">;
+  inactiveRecord(sessionId: string): Promise<ManagedRecord>;
+  runner(sessionId: string): Runner | undefined;
+  closeRunner(sessionId: string, runner: Runner): Promise<void>;
+  assertHome(record: ManagedRecord): string;
+  cwd(record: ManagedRecord): string;
+  executable(): string | null;
+  trackSession(session: CodexAppServerSession, release: (() => void) | undefined): void;
+  coldReads: CodexColdQueueReads;
+};
+
+type NativeQueuePage = Awaited<ReturnType<typeof readManagedQueue>>;
+type CloseColdReader = () => Promise<void>;
+
+type ColdQueueReader = {
+  key: string;
+  ready: Promise<CodexAppServerSession>;
+  readers: number;
+  close?: CloseColdReader;
+  closing?: Promise<void>;
+  writer?: Promise<void>;
+};
+
+export class CodexColdQueueReads {
+  #readers = new Map<string, ColdQueueReader>();
+  #writers = new Map<string, Promise<void>>();
+
+  async acquireWriterLease(dataDir: string, sessionId: string) {
+    if (this.#writers.has(sessionId)) throw new Error("session-managed-by-another-runtime");
+    let resumeReads!: () => void;
+    const writer = new Promise<void>((resolve) => {
+      resumeReads = resolve;
+    });
+    this.#writers.set(sessionId, writer);
+    const finishHandoff = () => {
+      this.#writers.delete(sessionId);
+      resumeReads();
+    };
+    try {
+      const reader = this.#readers.get(sessionId);
+      if (reader) {
+        // Close the temporary read-only process, including any in-flight RPC.
+        // Its normal close bound applies even if a read requests more pages.
+        reader.writer = writer;
+        await this.#close(sessionId, reader);
+      }
+      const unlock = acquireManagedSessionLease(dataDir, sessionId);
+      let held = true;
+      return {
+        get held() {
+          return held;
+        },
+        release() {
+          if (!held) return;
+          held = false;
+          unlock();
+        },
+        finishHandoff,
+      };
+    } catch (error) {
+      finishHandoff();
+      throw error;
+    }
+  }
+
+  #close(sessionId: string, reader: ColdQueueReader): Promise<void> {
+    return (reader.closing ??= Promise.resolve()
+      .then(async () => {
+        if (!reader.close) await reader.ready.catch(() => undefined);
+        await reader.close?.();
+      })
+      .finally(() => this.#readers.delete(sessionId)));
+  }
+
+  async read(
+    sessionId: string,
+    key: string,
+    open: (setClose: (close: CloseColdReader) => void) => Promise<CodexAppServerSession>,
+    nativeId: string,
+    limit: number,
+    refresh: () => Promise<NativeQueuePage>,
+  ): Promise<NativeQueuePage> {
+    let reader = this.#readers.get(sessionId);
+    while (reader?.closing && !this.#writers.has(sessionId)) {
+      await reader.closing;
+      reader = this.#readers.get(sessionId);
+    }
+    const writer = this.#writers.get(sessionId);
+    if (writer) {
+      await writer;
+      return refresh();
+    }
+    if (reader && reader.key !== key) throw new Error("session-managed-by-another-runtime");
+    const current: ColdQueueReader = reader ?? {
+      key,
+      readers: 0,
+      ready: Promise.resolve().then(() => {
+        if (current.writer) throw new Error("session-runner-unavailable");
+        return open((close) => {
+          current.close = close;
+        });
+      }),
+    };
+    if (!reader) this.#readers.set(sessionId, current);
+    current.readers++;
+    try {
+      const session = await current.ready;
+      // Reuse the connection, but take an independent snapshot for each caller.
+      return await readManagedQueue(session, nativeId, limit);
+    } catch (error) {
+      if (!current.writer) throw error;
+    } finally {
+      if (--current.readers === 0) await this.#close(sessionId, current);
+    }
+    await current.writer;
+    return refresh();
+  }
+}
+
+/** Compatibility: Keep existing native queue ownership. */
+export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunner>(
+  request: { sessionId: string; limit?: number; ownerWaitOnly?: true },
+  host: NativeQueueHost,
+  options: NativeQueueOptions<Runner>,
+): Promise<NativeQueuePage> {
+  const waiting = options.ownerWait.read(request.sessionId);
+  if (waiting && !waiting.worker) {
+    const source = await options.inactiveRecord(request.sessionId);
+    if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
+      throw new Error("session-unavailable");
+    const paused = options.ownerWait.paused(waiting);
+    const runner = options.runner(request.sessionId);
+    const native =
+      !request.ownerWaitOnly && runner?.session.connected && runner.queueVerified === true
+        ? await readManagedQueue(
+            runner.session,
+            waiting.nativeId,
+            Math.max(1, (request.limit ?? 100) - 1),
+          )
+        : undefined;
+    return {
+      complete: native?.complete ?? true,
+      nextCursor: null,
+      data: [
+        {
+          id: waiting.request.requestId,
+          ownerWait: true,
+          ownerWaitDeviceId: waiting.request.deviceId ?? "desktop-local",
+          ownerWaitWorkspaceId: waiting.workspaceId,
+          status: waiting.delivering ? "unknown" : "pending",
+          reason: waiting.delivering
+            ? "control-outcome-unconfirmed"
+            : paused
+              ? OWNER_WAIT_PAUSED
+              : OWNER_WAIT_REASON,
+          input: waiting.request.input ?? [{ type: "text", text: waiting.request.text ?? "" }],
+          actions: {
+            update: { available: false, reason: OWNER_WAIT_REASON },
+            delete: {
+              available: !waiting.delivering || waiting.bootId !== host.runtimeBootId,
+            },
+          },
+        },
+        ...(request.limit === 1 ? [] : (native?.data ?? [])),
+      ],
+    };
+  }
+  if (request.ownerWaitOnly) return { data: [], complete: true, nextCursor: null };
+  const record = readManagedRecords(host.dataDir, host.store).find(
+    (item) => item.id === request.sessionId,
+  );
+  if (!record) throw new Error("session-unavailable");
+  if (record.released) throw new Error("session-released");
+  if (record.archived) throw new Error("session-archived");
+  const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
+  if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
+    throw new Error("session-workspace-mismatch");
+  const home = options.assertHome(record);
+  const cwd = options.cwd(record);
+  const nativeId = record.native_id;
+  if (!nativeId) throw new Error("native-session-unconfirmed");
+  let runner = options.runner(request.sessionId);
+  if (runner && !runner.session.connected) {
+    await options.closeRunner(request.sessionId, runner);
+    runner = undefined;
+  }
+  if (runner?.session.connected) {
+    if (nativeId !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
+    if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
+    return readManagedQueue(runner.session, nativeId, request.limit ?? 100);
+  }
+
+  // Overlapping cold reads can use one verified reader without racing its lease.
+  const key = JSON.stringify([
+    request.sessionId,
+    nativeId,
+    record.workspace_id,
+    pathIdentity(workspace),
+    pathIdentity(cwd),
+    pathIdentity(home),
+  ]);
+  return options.coldReads.read(
+    request.sessionId,
+    key,
+    async (setClose) => {
+      let release: (() => void) | undefined;
+      let session: CodexAppServerSession | undefined;
+      let closing: Promise<void> | undefined;
+      const close = () =>
+        (closing ??= (async () => {
+          try {
+            await session?.close();
+          } finally {
+            if (!session || session.closed) release?.();
+          }
+        })());
+      try {
+        release = acquireManagedSessionLease(host.dataDir, request.sessionId);
+        const latest = readManagedRecords(host.dataDir, host.store).find(
+          (item) => item.id === request.sessionId,
+        );
+        if (
+          !latest ||
+          latest.released ||
+          latest.archived ||
+          latest.native_id !== nativeId ||
+          latest.workspace_id !== record.workspace_id
+        )
+          throw new Error("session-unavailable");
+        if (pathIdentity(workspace) !== pathIdentity(canonicalize(latest.workspace)))
+          throw new Error("session-workspace-mismatch");
+        const executable = options.executable();
+        if (!executable) throw new Error("codex-cli-unavailable");
+        if (pathIdentity(options.assertHome(latest)) !== pathIdentity(home))
+          throw new Error("session-unavailable");
+        host.assertOpen();
+        session = await CodexAppServerSession.start(
+          executable,
+          cwd,
+          home,
+          { ...process.env, ...host.environment },
+          undefined,
+          (started) => {
+            session = started;
+            options.trackSession(started, release);
+            setClose(close);
+          },
+        );
+        host.assertOpen();
+        if (!session.connected) throw new Error("session-runner-unavailable");
+        const response = await session.request("thread/read", {
+          threadId: nativeId,
+          includeTurns: false,
+        });
+        const thread = isObject(response) ? response.thread : null;
+        if (!isObject(thread) || thread.id !== nativeId)
+          throw new Error("thread-identity-mismatch");
+        if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
+          throw new Error("codex-context-outside-workspace");
+        return session;
+      } catch (error) {
+        await close();
+        throw error;
+      }
+    },
+    nativeId,
+    request.limit ?? 100,
+    () => listManagedCodexNativeQueue(request, host, options),
+  );
+}
+
+/** Validate a mutation against a complete native queue before preparing its RPC. */
+export async function prepareManagedCodexQueueMutation(
+  request: Pick<
+    z.infer<typeof managedControlSchema>,
+    "operation" | "queuedSubmissionId" | "queuedSubmissionIds"
+  >,
+  threadId: string,
+  session: Pick<CodexAppServerSession, "request">,
+  input: () => Promise<Record<string, unknown>[]>,
+) {
+  const queue = await readManagedQueue(session, threadId, 100);
+  const rows = queue.data.filter(isObject);
+  if (!queue.complete) throw new Error("queue-too-large");
+  if (request.operation === "queue-update") {
+    const target = rows.find((row) => row.id === request.queuedSubmissionId);
+    if (!target) throw new Error("queued-submission-unavailable");
+    if (
+      !Array.isArray(target.input) ||
+      target.input.length !== 1 ||
+      !isObject(target.input[0]) ||
+      target.input[0].type !== "text" ||
+      String(target.input[0].text ?? "").startsWith("User attached file ")
+    )
+      throw new Error("queue-attachments-edit-unsupported");
+    return {
+      method: "thread/queue/update",
+      params: { threadId, queuedSubmissionId: request.queuedSubmissionId, input: await input() },
+    };
+  } else if (request.operation === "queue-delete") {
+    if (!rows.some((row) => row.id === request.queuedSubmissionId))
+      throw new Error("queued-submission-unavailable");
+    return {
+      method: "thread/queue/delete",
+      params: { threadId, queuedSubmissionId: request.queuedSubmissionId },
+    };
+  } else {
+    const current = rows.map((row) => row.id).filter((id): id is string => typeof id === "string");
+    const desired = request.queuedSubmissionIds ?? [];
+    if (
+      current.length !== desired.length ||
+      new Set(desired).size !== desired.length ||
+      current.some((id) => !desired.includes(id))
+    )
+      throw new Error("stale-queue-order");
+    return {
+      method: "thread/queue/reorder",
+      params: { threadId, queuedSubmissionIds: desired },
+    };
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

@@ -15,6 +15,7 @@ const SWEEP_ROWS = 128;
 
 type Snapshot = {
   databases: string[];
+  workspaces: CatalogWorkspace[];
   roots: CatalogWorkspace[];
   rows: Map<string, Row>;
   ownership: CodexSessionOwnership;
@@ -31,9 +32,13 @@ export class CodexCatalogObservation {
     this.#previous = undefined;
     const { databases, rows, incomplete } = this.reader.catalogThreadRows();
     const ownership = new CodexSessionOwnership(this.reader.home(), this.reader.environment);
+    const workspaces =
+      previous && isDeepStrictEqual(previous.workspaces, input.workspaces)
+        ? previous.workspaces
+        : input.workspaces.map((workspace) => ({ ...workspace }));
     const roots =
-      !previous || input.sweep
-        ? input.workspaces.map(({ id, root }) => ({ id, root: pathIdentity(root) }))
+      !previous || workspaces !== previous.workspaces || input.sweep
+        ? workspaces.map(({ id, root }) => ({ id, root: pathIdentity(root) }))
         : previous.roots;
     const full =
       !previous ||
@@ -64,7 +69,7 @@ export class CodexCatalogObservation {
         if (!full && !collection) directories.set(cwd, ownership.identity(cwd));
         return { ...session, cwd, collection };
       });
-    if (!incomplete) this.#previous = { databases, roots, rows, ownership };
+    if (!incomplete) this.#previous = { databases, workspaces, roots, rows, ownership };
     return {
       sessions,
       incomplete,

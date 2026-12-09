@@ -899,23 +899,10 @@ export class TypeScriptBackend {
           queueObserved: (id) =>
             void this.#withWebRead((owner) => owner.observeDshQueue(id)).catch(() => {}),
           sessionsChanged: (workspaceIds) => {
-            // Write only the DSH listing; a full refresh would rescan every other source too.
             if (this.#store !== store || readPreferences(dataDir).session_index_enabled === false)
               return;
-            let changed = false;
-            for (const workspaceId of workspaceIds)
-              try {
-                store.sessions.sync(
-                  workspaceId,
-                  "deepseek-harness",
-                  dshBridge.list(store.workspacePath(workspaceId)).sessions,
-                  true,
-                );
-                changed = true;
-              } catch {
-                // A removed workspace or closed store; the next index pass lists it again.
-              }
-            if (changed) this.#catalogChanged("source", false);
+            if (dshProvider.indexCatalogReports(store, workspaceIds))
+              this.#catalogChanged("source", false);
           },
           publish: (id, type, payload, live) => {
             this.#publishSession(id, type, payload, live);
@@ -1177,13 +1164,7 @@ export class TypeScriptBackend {
             "auto-v1.json",
           ),
           autoTarget: async (nativeId, cwd, acquiring) => {
-            // The terminal's directory selects the innermost registered workspace.
-            const directory = canonicalize(cwd);
-            const workspace = (store.listWorkspaces() as { id: string; path: string }[])
-              .filter(
-                (row) => directory === row.path || directory.startsWith(`${row.path}${path.sep}`),
-              )
-              .sort((a, b) => b.path.length - a.path.length)[0];
+            const workspace = store.sessions.attributableWorkspaceFor(cwd);
             if (!workspace) throw new Error("workspace-not-registered");
             const id = store.sessions.id("claude-code", nativeId);
             if (!store.sessions.get(id))
@@ -1201,7 +1182,13 @@ export class TypeScriptBackend {
                   throw new Error("session-not-indexed");
                 throw error;
               });
-            if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
+            const current = store.sessions.attributableWorkspaceFor(cwd);
+            if (
+              target.workspaceId !== workspace.id ||
+              current?.id !== workspace.id ||
+              current.path !== workspace.path
+            )
+              throw new Error("session-workspace-mismatch");
             return target;
           },
           validate: claudeBridgeTranscriptValidator(dataDir, claudeOwner, this.#sessions!),

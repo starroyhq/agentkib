@@ -206,6 +206,28 @@ describe("Codex listing cache", () => {
 });
 
 describe("Codex catalog observation", () => {
+  it("rebases an ordinary observation after a workspace leaves the attributable roots", () => {
+    const { reader, workspace } = fixture(1);
+    const observation = new CodexCatalogObservation(reader);
+    const input = {
+      generation: "fixture",
+      environment: reader.environment,
+      workspaces: [
+        { id: "nested", root: workspace },
+        { id: "parent", root: path.dirname(workspace) },
+      ],
+      sweep: false,
+    };
+    expect(observation.read(input).sessions).toHaveLength(1);
+    expect(observation.read(input).nativeRefs).toEqual([]);
+
+    const visible = { ...input, workspaces: input.workspaces.slice(1) };
+    const rescan = observation.read(visible);
+    expect(rescan.sessions.map(({ native_ref }) => native_ref)).toEqual([id(1)]);
+    expect(rescan.nativeRefs).toBeUndefined();
+    expect(observation.read(visible).placement?.roots.map(({ id }) => id)).toEqual(["parent"]);
+  });
+
   it("only probes and writes changed threads in a 6,105-thread catalog", () => {
     const { reader, transcripts, workspace, dbPath } = fixture(6_105);
     const observation = new CodexCatalogObservation(reader);

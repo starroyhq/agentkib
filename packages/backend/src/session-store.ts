@@ -401,6 +401,11 @@ export class SessionStore {
           .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
           .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }));
   }
+  attributableWorkspaceFor(cwd: string, workspaces = this.attributableWorkspaces()) {
+    const directory = canonicalize(cwd);
+    return workspaces.find(({ path }) => withinLexical(directory, path));
+  }
+
   owner(workspace: string, attributable?: readonly AttributableWorkspace[]): SessionOwner {
     const root = sessionWorkspaceRoot(this.workspacePath(workspace));
     if (!root) return { id: workspace, aliases: [] };

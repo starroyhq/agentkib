@@ -12,6 +12,7 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { isSessionOperation, sessionQuerySchema } from "../../sessions/routing";
 import { validateDeepSeekHarnessControl } from "../../sessions/validate/deepseek-harness";
+import type { BackendStore } from "../../store";
 import { isDshHostQueueOperation } from "./dsh-host-queue";
 import type { DshBridge } from "./dsh-bridge";
 
@@ -28,6 +29,30 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   readonly createOperation = "dsh-create";
   readonly typed = this;
   readonly #routes = new Map<string, Route>();
+
+  indexCatalogReports(
+    store: Pick<BackendStore, "workspaces" | "sessions">,
+    workspaceIds: readonly string[],
+  ): boolean {
+    const bridge = this.bridge;
+    if (!bridge) return false;
+    // Reports carry binding IDs. Restrict the placement of indexed sessions to visible roots.
+    const registered = new Map(store.workspaces.registrations().map(({ id, path }) => [id, path]));
+    const roots = store.sessions.attributableWorkspaces();
+    const synced = new Set<string>();
+    for (const workspaceId of workspaceIds) {
+      try {
+        const directory = registered.get(workspaceId);
+        const target = directory && store.sessions.attributableWorkspaceFor(directory, roots);
+        if (!target || synced.has(target.id)) continue;
+        store.sessions.sync(target.id, this.agent, bridge.list(target.path).sessions, true);
+        synced.add(target.id);
+      } catch {
+        // A vanished workspace or closed store can be reconciled by the next scan.
+      }
+    }
+    return synced.size > 0;
+  }
 
   runningSessionIds(): Iterable<string> {
     return this.bridge?.runningSessionIds() ?? [];

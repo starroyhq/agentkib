@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -507,6 +508,7 @@ async function fixture({
       accountRead = read;
     },
     replaceAccountFile: () => writeFileSync(join(codexHome, "auth.json"), "synthetic credentials"),
+    breakCredentialStat: () => symlinkSync("auth.json", join(codexHome, "auth.json"), "file"),
     signOut: () => {
       signedIn = false;
     },
@@ -646,9 +648,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   it("reports an immediate upgrade continuation before its completion and the original queue", async () => {
     const f = await fixture({ finishContinuationImmediately: true });
     const lead = await f.assignLead();
-    expect(
-      await f.before.control(f.sessionId, "queue-add", { text: "Original queued task" }),
-    ).toMatchObject({ accepted: true });
+    await f.enqueueNativeBeforeUpgrade("Original queued task");
     const queuedId = f.queued[0]!.id;
     await f.before.update();
     expect(f.nativeRuns).toEqual(["Original task"]);
@@ -814,9 +814,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       const f = await fixture();
       if (exit !== "quit") f.appendLongTurnOutput();
       for (const text of ["First queued", "Second queued"])
-        expect(await f.before.control(f.sessionId, "queue-add", { text })).toMatchObject({
-          accepted: true,
-        });
+        await f.enqueueNativeBeforeUpgrade(text);
       const lead = await f.assignLead();
       const originalIds = f.queued.map((item) => item.id);
       const preview = await f.before.preview();
@@ -924,16 +922,131 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
+  it.each([
+    ["quit", false],
+    ["update", false],
+    ["quit", true],
+    ["update", true],
+  ] as const)(
+    "keeps the hosted FIFO behind the %s continuation and requires resume (already paused: %s)",
+    async (exit, manualPause) => {
+      const f = await fixture();
+      const messages = ["First host task", "Second host task"];
+      const entries: Body[] = [];
+      for (const text of messages) {
+        const requestId = randomUUID();
+        const reply = await f.before.control(f.sessionId, "queue-add", { requestId, text });
+        expect(reply).toMatchObject({
+          accepted: true,
+          queuedSubmission: {
+            id: expect.any(String),
+            requestId: expect.any(String),
+            clientUserMessageId: requestId,
+          },
+        });
+        entries.push({ ...(reply.queuedSubmission as Body), text });
+      }
+      expect(f.queued).toEqual([]);
+      expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toEqual([]);
+      if (manualPause)
+        expect(await f.before.control(f.sessionId, "queue-pause")).toMatchObject({
+          accepted: true,
+        });
+
+      if (exit === "quit") await f.before.quit((await f.before.preview()).ticket);
+      else await f.before.update();
+      expect(f.nativeRuns).toEqual(["Original task"]);
+
+      const after = await f.boot();
+      const queue = (client = after) =>
+        client.session({ operation: "queue-list", sessionId: f.sessionId });
+      const schedule = async (client = after) => {
+        const { sessions } = await client.rpc<{
+          sessions: Array<{
+            sessionId: string;
+            hostQueue?: boolean;
+            runtimeBootId: string;
+            revision: number;
+            next: { itemId: string; deviceId: string; requestId: string } | null;
+          }>;
+        }>(RUNTIME_METHODS.claudeManaged, { operation: "schedule-list", serialOnly: true });
+        return sessions.find((row) => row.hostQueue && row.sessionId === f.sessionId);
+      };
+      const paused = {
+        paused: true,
+        requiresResume: true,
+        reason: manualPause ? "user-paused" : "restart-confirmation-required",
+        data: entries,
+      };
+      expect(await queue()).toMatchObject(paused);
+      expect(await schedule()).toMatchObject({ paused: true, next: null });
+
+      after.backend.activateQuitWork();
+      await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
+      expect(f.nativeRuns).toEqual(["Original task", expect.stringContaining("Please continue")]);
+      expect(await queue()).toMatchObject(paused);
+      expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toEqual([]);
+
+      f.finish();
+      expect(await schedule()).toMatchObject({ paused: true, next: null });
+      expect(await after.control(f.sessionId, "queue-resume")).toMatchObject({ accepted: true });
+      for (const entry of entries) {
+        const row = (await schedule())!;
+        expect(row.next).toMatchObject({ itemId: entry.id, requestId: entry.requestId, deviceId });
+        const { itemId, requestId, deviceId: queueDevice } = row.next!;
+        const request = {
+          itemId,
+          requestId,
+          deviceId: queueDevice,
+          sessionId: f.sessionId,
+          agent: "codex",
+          hostQueue: true,
+          runtimeBootId: row.runtimeBootId,
+          expectedRevision: row.revision,
+        };
+        const prepared = await after.rpc(RUNTIME_METHODS.claudeManaged, {
+          ...request,
+          operation: "schedule-prepare",
+        });
+        expect(prepared).toMatchObject({ accepted: true, permitId: expect.any(String) });
+        expect(
+          await after.rpc(RUNTIME_METHODS.claudeManaged, {
+            ...request,
+            permitId: prepared.permitId,
+            operation: "schedule-dispatch",
+          }),
+        ).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        f.finish();
+      }
+      expect(await queue()).toMatchObject({ paused: false, data: [] });
+      expect(f.nativeRuns).toEqual([
+        "Original task",
+        expect.stringContaining("Please continue"),
+        ...messages,
+      ]);
+      await after.backend.closeAsync();
+      const reopened = await f.boot();
+      reopened.backend.activateQuitWork();
+      await expect(reopened.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
+      expect(await queue(reopened)).toMatchObject({ paused: false, data: [] });
+      expect(await schedule(reopened)).toBeUndefined();
+      expect(f.nativeRuns).toHaveLength(4);
+      expect(f.starts).toHaveLength(2);
+      expect(
+        f.requests
+          .filter(({ method }) => method === "thread/queue/add")
+          .map(({ params }) => params.clientUserMessageId),
+      ).toEqual(entries.map(({ requestId }) => requestId));
+      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(2);
+    },
+  );
+
   it.each(["a newer native turn", "another native owner"])(
     "does not continue an old long-turn upgrade checkpoint with %s",
     async (change) => {
       const f = await fixture();
       f.appendLongTurnOutput();
-      expect(
-        await f.before.control(f.sessionId, "queue-add", { text: "First queued" }),
-      ).toMatchObject({
-        accepted: true,
-      });
+      await f.enqueueNativeBeforeUpgrade("First queued");
       await f.before.update();
       const journalFile = join(f.data, "quit-work.json");
       const journal = JSON.parse(readFileSync(journalFile, "utf8")) as {
@@ -1038,18 +1151,29 @@ describe("Codex quit continuation through the backend runtime", () => {
     ["two timeouts", 2],
     ["credentials change after the first read", 1],
     ["credentials change during the retry", 2],
-  ] as const)("keeps timed-out upgrade work manual after %s", async (scenario, expectedProbes) => {
+    ["the first read returns an RPC error", 1],
+    ["the credential file metadata cannot be read", 1],
+  ] as const)("keeps upgrade work manual after %s", async (scenario, expectedProbes) => {
     const f = await fixture();
     await f.enqueueNativeBeforeUpgrade("First queued");
     const originalQueue = f.queued.slice();
     await f.before.update();
+    if (scenario === "the credential file metadata cannot be read") f.breakCredentialStat();
     const before = f.requests.length;
     const read = vi.fn((timeout?: number) => {
+      if (scenario === "the first read returns an RPC error" && timeout === 2_500)
+        throw new CodexAppServerError({ code: -32603, message: "Synthetic account read failure" });
       if (scenario === "credentials change after the first read") f.replaceAccountFile();
       if (scenario === "credentials change during the retry" && timeout === 4_000) {
         f.replaceAccountFile();
         return { account: { type: "chatgpt" } };
       }
+      if (
+        timeout === 4_000 &&
+        (scenario === "the first read returns an RPC error" ||
+          scenario === "the credential file metadata cannot be read")
+      )
+        return { account: { type: "chatgpt" } };
       throw new CodexAppServerTimeout();
     });
     f.setAccountRead(read);
@@ -1064,7 +1188,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         reason: "account_unavailable",
       }),
     ]);
-    expect(read).toHaveBeenCalledTimes(expectedProbes);
+    expect(read.mock.calls).toEqual(expectedProbes === 1 ? [[2_500]] : [[2_500], [4_000]]);
     expect(f.queued).toEqual(originalQueue);
     expect(f.nativeRuns).toEqual(["Original task"]);
     expect(
@@ -1079,6 +1203,8 @@ describe("Codex quit continuation through the backend runtime", () => {
   it.each(["before enqueue", "after reorder", "timeout after reorder"])(
     "holds an unverified upgrade continuation %s",
     async (when) => {
+      // A changed credential watermark forces a read after reorder instead of
+      // reusing the first read. The timeout case supplies its own RPC result.
       const f = await fixture({ signOutOnReorder: when !== "before enqueue" });
       await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
@@ -1125,9 +1251,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     async (scenario) => {
       const incompleteQueue = scenario === "unsafe queue at quit";
       const f = await fixture({ incompleteQueue, cannotReorder: !incompleteQueue });
-      expect(
-        await f.before.control(f.sessionId, "queue-add", { text: "First queued" }),
-      ).toMatchObject({ accepted: true });
+      await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
       const preview = await f.before.preview();
       expect(preview.work).toContainEqual(
@@ -1170,9 +1294,7 @@ describe("Codex quit continuation through the backend runtime", () => {
 
   it("keeps a lost continuation enqueue unconfirmed across restart without resubmitting", async () => {
     const f = await fixture({ lostContinuationAdd: true });
-    expect(
-      await f.before.control(f.sessionId, "queue-add", { text: "First queued" }),
-    ).toMatchObject({ accepted: true });
+    await f.enqueueNativeBeforeUpgrade("First queued");
     const preview = await f.before.preview();
     const id = preview.work.find((item) => item.agent === "codex")!.id;
     await f.before.quit(preview.ticket);

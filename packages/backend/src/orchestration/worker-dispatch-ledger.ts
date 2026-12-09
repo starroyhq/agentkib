@@ -377,7 +377,8 @@ export class WorkerDispatchLedger {
           this.#write((db) =>
             settleWorkerDispatchQueueItem(db, workerId, workId, outcome, steerRequestId),
           );
-        } else this.#outcome(row.request_id, outcome, true);
+        } else
+          this.#outcome(row.request_id, outcome, true, !!workId && outcome.status === "queued");
       }
       return rows;
     } catch {
@@ -386,7 +387,13 @@ export class WorkerDispatchLedger {
     }
   }
 
-  #outcome(requestId: string, { status, reason }: DispatchOutcome, fromReceipt: boolean): void {
+  #outcome(
+    requestId: string,
+    { status, reason }: DispatchOutcome,
+    fromReceipt: boolean,
+    mappedAdmission = false,
+  ): void {
+    // A mapped add acknowledges queue admission. A later dispatch observation wins.
     this.#write(
       (db) =>
         db
@@ -394,6 +401,7 @@ export class WorkerDispatchLedger {
             `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
         WHERE request_id=? AND status IN ('queued','unknown')
           AND (?=1 OR observed_receipt=0)
+          AND NOT (?=1 AND status='unknown' AND observed_receipt=1)
           AND (status<>? OR reason IS NOT ? OR observed_receipt<?)
         RETURNING lead_id`,
           )
@@ -403,6 +411,7 @@ export class WorkerDispatchLedger {
             Number(fromReceipt),
             requestId,
             Number(fromReceipt),
+            Number(mappedAdmission),
             status,
             reason ?? null,
             Number(fromReceipt),

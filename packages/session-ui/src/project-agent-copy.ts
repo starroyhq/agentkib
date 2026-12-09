@@ -523,7 +523,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
   },
 };
 
-function projectAgentLocale(locale: string) {
+export function projectAgentLocale(locale: string) {
   if (locale === "zh-Hant") return "zh-Hant";
   if (locale.startsWith("zh")) return "zh-CN";
   return locale.startsWith("ja") ? "ja-JP" : "en-US";

@@ -278,25 +278,26 @@ import { restoreClaudeQuitQueue } from "../../sessions/quit-work-trace";
 import { stableJson } from "../../sessions/control-admission";
 import {
   manualClaudeQuitIdentity,
-  matchesClaudeQuitIdentity,
   quitEvidence,
   readClaudeQuitTranscriptMark,
   uuidPattern,
   type QuitEvidence,
-  type QuitIdentity,
 } from "./claude-quit-evidence";
 import {
   automaticClaudeQuitSettings,
-  canResumeClaudeQuit,
   collectClaudeQuitTurns,
   inspectClaudeQuitCandidate,
   interruptClaudeForQuit,
   type ClaudeQuitObservation,
 } from "./claude-quit-interruption";
 import {
-  matchesClaudeQuitTranscriptVersion,
-  verifyClaudeQuitTranscript,
-} from "./claude-quit-transcript";
+  assertClaudeQuitDispatch,
+  canResumeClaudeQuit,
+  claudeQuitValidation,
+  findClaudeQuitRecord,
+  findMatchingClaudeQuitRecord,
+  verifyClaudeQuitStartupOwner,
+} from "./claude-quit-resume";
 import {
   quitWorkBlocked,
   quitWorkReason,
@@ -1315,7 +1316,7 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    record.snapshot = snapshotBeforeClaudeSend(live, existingRunner ? undefined : previousSnapshot);
+    record.snapshot = snapshotBeforeClaudeSend(live, previousSnapshot, existingRunner?.state);
     measureClaudeSendStage("receiptMs", () => this.#save(record));
     let dispatched = false;
     let nativeAccepted = false;
@@ -1331,6 +1332,7 @@ export class ClaudeManagedReadOwner {
       if (quit) this.#runnerSelections.set(runner, this.#hostState.read(id).settings);
     }
 
+    const quitSources = quit && this.#quitResumeSources(id);
     try {
       switch (operation) {
         case "send": {
@@ -1342,7 +1344,8 @@ export class ClaudeManagedReadOwner {
             runner.snapshot().revision,
             () => {
               this.#login.assertDispatch(record, scheduled?.item.id, scheduled?.loginGeneration);
-              if (quit) this.#assertQuitDispatch(id, runner, quit);
+              if (quit && quitSources)
+                assertClaudeQuitDispatch(quitSources, runner, quit, requestId);
               if (runner.snapshot().activity === "compacting") throw new ClaudeUndispatchedError();
               // A new worker has just reported its catalog at initialize. A command it marks
               // built-in may have been unknown when this message was accepted.
@@ -1383,14 +1386,14 @@ export class ClaudeManagedReadOwner {
               dispatchInput();
               this.#senders.set(id, value.deviceId);
             },
-            quit
-              ? async () => {
-                  try {
-                    await this.#ensureNoExternalOwner(quit.nativeId, runner.processId);
-                  } catch {
-                    throw new ClaudeUndispatchedError("quit-continuation-stale");
-                  }
-                }
+            quit && quitSources
+              ? () =>
+                  verifyClaudeQuitStartupOwner(
+                    quitSources,
+                    quit.nativeId,
+                    runner.processId,
+                    requestId,
+                  )
               : undefined,
           );
           try {
@@ -1493,11 +1496,11 @@ export class ClaudeManagedReadOwner {
         await this.#retireGoalRunner(id).catch(() => undefined);
       }
       const current = this.#load(id);
+      const rolledBackQuit = current && quit && !dispatched && !runner.hasWorker;
       if (current) {
-        current.snapshot =
-          quit && !dispatched && !runner.hasWorker
-            ? previousSnapshot
-            : (runner.snapshot() as unknown as Record<string, unknown>);
+        current.snapshot = rolledBackQuit
+          ? { ...previousSnapshot, revision: runner.state.revision + 1 }
+          : (runner.snapshot() as unknown as Record<string, unknown>);
         measureClaudeSendStage("receiptMs", () => this.#save(current));
       } else {
         record.snapshot = previousSnapshot;
@@ -1523,9 +1526,13 @@ export class ClaudeManagedReadOwner {
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
       if (!unknown) measureClaudeSendStage("receiptMs", () => receipt.finish(result));
-      publishClaudeLive(this.#publishConversationEvent, id, () =>
-        this.#streamLive(id, runner.snapshot(), current),
-      );
+      if (rolledBackQuit) {
+        const restored = await this.#live(id, true).catch(() => null);
+        if (restored) this.publishLiveState(id, restored);
+      } else
+        publishClaudeLive(this.#publishConversationEvent, id, () =>
+          this.#streamLive(id, runner.snapshot(), current),
+        );
       return result;
     }
   }
@@ -5499,53 +5506,39 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  #quitRecord(id: string, evidence: QuitIdentity): ClaudeRecord | undefined {
-    const record = this.#load(id);
-    if (
-      this.#shuttingDown ||
-      !matchesClaudeQuitIdentity(record, evidence) ||
-      this.#isSessionBridged(record)
-    )
-      return;
-    this.#validate(record);
-    return record;
-  }
-
-  #matchingQuitRecord(id: string, evidence: QuitEvidence) {
-    const host = this.#hostState.peek(id);
-    if (host?.reason !== "usage-limit" && stableJson(host?.settings ?? {}) === evidence.settingsKey)
-      return this.#quitRecord(id, evidence);
-  }
-
-  #canResumeQuit(id: string, evidence: QuitEvidence, note?: NoteQuitWorkReason): Promise<boolean> {
-    return canResumeClaudeQuit(
-      evidence.turnId,
-      {
-        record: () => this.#matchingQuitRecord(id, evidence),
-        verifyOwner: (record) => this.#ensureNoExternalOwner(record.nativeId),
-        available: () => !this.#runners.has(id) && !claudeHasPendingOwnership(this.dataDir, id),
-        matchesTranscript: (record) =>
-          evidence.transcript
-            ? verifyClaudeQuitTranscript(this.#quitTranscript(record), evidence.transcript)
-            : this.#targetFingerprint(record.nativeId, record.workspace) === evidence.fingerprint,
-      },
-      note,
-    );
+  #quitResumeSources(id: string) {
+    return {
+      load: () => this.#load(id),
+      stopping: () => this.#shuttingDown,
+      bridged: (record: ClaudeRecord) => this.#isSessionBridged(record),
+      validate: (record: ClaudeRecord) => this.#validate(record),
+      host: () => this.#hostState.peek(id),
+      verifyOwner: (nativeId: string, pid?: number | null) =>
+        this.#ensureNoExternalOwner(nativeId, pid),
+      runner: () => this.#runners.get(id),
+      ownerLeaseHeld: () => this.#ownerLocks.has(id),
+      pendingOwnership: () => claudeHasPendingOwnership(this.dataDir, id),
+      transcript: (record: ClaudeRecord) => this.#quitTranscript(record),
+      fingerprint: (record: ClaudeRecord) =>
+        this.#targetFingerprint(record.nativeId, record.workspace),
+    };
   }
 
   async checkAfterQuit(id: string, value: Record<string, unknown>, note?: NoteQuitWorkReason) {
+    const sources = this.#quitResumeSources(id);
     const manual = manualClaudeQuitIdentity(value);
     if (manual) {
       try {
-        if (this.#quitRecord(id, manual)) return "open-session" as const;
+        if (findClaudeQuitRecord(sources, manual, claudeQuitValidation("manual-check")))
+          return "open-session" as const;
       } catch {
         // An unreadable current record cannot hide the recorded interruption from the lead.
       }
     }
     const evidence = quitEvidence(value);
-    return evidence
-      ? this.#canResumeQuit(id, evidence, note)
-      : quitWorkBlocked(false, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
+    if (evidence) return canResumeClaudeQuit(sources, evidence, note, undefined, "manual-check");
+    if (!manual) claudeQuitValidation("manual-check")("checkpoint");
+    return quitWorkBlocked(false, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
   }
 
   /** Called once there is a durable receipt proving the continuation prompt reached Claude. */
@@ -5554,38 +5547,15 @@ export class ClaudeManagedReadOwner {
     if (evidence?.resumeQueue)
       restoreClaudeQuitQueue(
         () =>
-          this.#matchingQuitRecord(id, evidence)
+          findMatchingClaudeQuitRecord(
+            this.#quitResumeSources(id),
+            evidence,
+            claudeQuitValidation("queue-restore"),
+          )
             ? this.#hostState.resumeQueueAfterQuit(id)
             : undefined,
         note,
       );
-  }
-
-  #assertQuitDispatch(
-    id: string,
-    runner: ClaudeManagedRunnerProcess,
-    evidence: QuitEvidence,
-  ): void {
-    try {
-      const current = this.#matchingQuitRecord(id, evidence);
-      const options = runner.optionsSnapshot;
-      if (
-        current &&
-        this.#runners.get(id) === runner &&
-        this.#ownerLocks.has(id) &&
-        options.settingsAcknowledged &&
-        options.settings.model === evidence.launch.model &&
-        options.settings.permissionMode === evidence.launch.permissionMode &&
-        (options.settings.effort ?? undefined) === evidence.launch.effort &&
-        (evidence.transcript
-          ? matchesClaudeQuitTranscriptVersion(this.#quitTranscript(current), evidence.transcript)
-          : this.#targetFingerprint(current.nativeId, current.workspace) === evidence.fingerprint)
-      )
-        return;
-    } catch {
-      // The normal send path records that the continuation did not reach the worker.
-    }
-    throw new ClaudeUndispatchedError("quit-continuation-stale");
   }
 
   resumeAfterQuit(
@@ -5597,9 +5567,14 @@ export class ClaudeManagedReadOwner {
   ): Promise<"continued" | "skipped" | "unknown" | "manual-required"> {
     return this.#serializeSession(sessionId, async () => {
       const evidence = quitEvidence(value);
-      if (!evidence)
+      if (!evidence) {
+        claudeQuitValidation("preflight", requestId)("checkpoint");
         return quitWorkBlocked("skipped", note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
-      if (!(await this.#canResumeQuit(sessionId, evidence, note))) return "skipped";
+      }
+      if (
+        !(await canResumeClaudeQuit(this.#quitResumeSources(sessionId), evidence, note, requestId))
+      )
+        return "skipped";
       try {
         await this.#requestLocked("send", () => undefined, sessionId);
         const live = await this.#live(sessionId, true);

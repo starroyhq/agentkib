@@ -225,38 +225,3 @@ export async function interruptClaudeForQuit(
     sources.clearInterruption();
   }
 }
-
-export async function canResumeClaudeQuit(
-  turnId: string,
-  sources: {
-    record: () => ClaudeRecord | undefined;
-    verifyOwner: (record: ClaudeRecord) => Promise<void>;
-    available: () => boolean;
-    matchesTranscript: (record: ClaudeRecord) => Promise<boolean> | boolean;
-  },
-  note?: NoteQuitWorkReason,
-): Promise<boolean> {
-  try {
-    const record = sources.record();
-    if (record) {
-      await sources.verifyOwner(record);
-      const current = sources.record();
-      if (
-        current &&
-        sources.available() &&
-        current.snapshot.status === "idle" &&
-        current.snapshot.lastOutcome === "cancelled" &&
-        current.snapshot.turnId === turnId &&
-        (await sources.matchesTranscript(current))
-      )
-        return true;
-    }
-  } catch (error) {
-    return quitWorkBlocked(
-      false,
-      note,
-      quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
-    );
-  }
-  return quitWorkBlocked(false, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
-}

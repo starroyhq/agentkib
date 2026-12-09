@@ -42,6 +42,11 @@ import { SessionImagePreview } from "./session-image-preview";
 import { SentAttachmentStrip } from "./sent-attachments";
 import { HistoryQuestionCard } from "./interaction-card";
 import { observedQuestionRequest } from "./interaction-model";
+import {
+  canonicalWorkerSessionId,
+  useWorkerDisplayNames,
+  type WorkerDisplayCandidate,
+} from "./worker-display-name";
 import { WorkerReportGroup, workerReportEntriesOf } from "./worker-report-card";
 import { isKnownWorkerReportKind } from "./worker-report-copy";
 import {
@@ -523,6 +528,7 @@ function MessageBlock({
   loadingEarlier,
   agentMark,
   onOpenSession,
+  reportPeers,
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
@@ -537,6 +543,7 @@ function MessageBlock({
   loadingEarlier: boolean;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
+  reportPeers?: readonly WorkerDisplayCandidate[];
 }) {
   const processId = useId();
   if (message.role === "boundary") {
@@ -565,6 +572,7 @@ function MessageBlock({
               locale={locale}
               agentMark={agentMark}
               onOpenSession={onOpenSession}
+              teamPeers={reportPeers}
             />
           </div>
         </article>
@@ -996,10 +1004,30 @@ export function SessionTranscript({
   // Reconcile before committing children; an effect would already have replaced
   // their DOM nodes and discarded keyboard focus and process expansion.
   if (current !== projection) setProjection(current);
+  const workerDisplayNames = useWorkerDisplayNames();
+  const teamReportPeers = useMemo<WorkerDisplayCandidate[]>(() => {
+    const latestByMember = new Map<string, WorkerDisplayCandidate>();
+    for (const message of current.messages) {
+      if (message.role !== "report") continue;
+      for (const { part } of workerReportEntriesOf(message.events).entries) {
+        const canonicalId = canonicalWorkerSessionId(workerDisplayNames, part.workerSessionId);
+        if (!canonicalId || !workerDisplayNames.teamMemberIds.has(canonicalId)) continue;
+        latestByMember.set(canonicalId, {
+          sessionId: canonicalId,
+          recordedName: part.workerName,
+          roleLabel: part.workerRoleLabel,
+        });
+      }
+    }
+    return [...latestByMember.values()];
+  }, [current.messages, workerDisplayNames]);
   const showIndex = !!onIndexEntries;
   const indexEntries = useMemo(
-    () => (showIndex ? projectSessionIndex(current.messages, locale) : []),
-    [current.messages, locale, showIndex],
+    () =>
+      showIndex
+        ? projectSessionIndex(current.messages, locale, workerDisplayNames, teamReportPeers)
+        : [],
+    [current.messages, locale, teamReportPeers, showIndex, workerDisplayNames],
   );
   useLayoutEffect(() => {
     onIndexEntries?.(indexEntries);
@@ -1058,6 +1086,7 @@ export function SessionTranscript({
             loadingEarlier={loadingEarlier}
             agentMark={agentMark}
             onOpenSession={onOpenSession}
+            reportPeers={teamReportPeers}
           />
           {resultMarker && resultMessage === message && (
             <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">

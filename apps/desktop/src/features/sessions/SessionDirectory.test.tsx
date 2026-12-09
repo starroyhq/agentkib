@@ -123,6 +123,7 @@ describe("SessionDirectory", () => {
     vi.clearAllMocks();
     localStorage.removeItem("agentkib.session-directory-order");
     localStorage.removeItem("agentkib.session-directory-collapsed-leads");
+    localStorage.removeItem("agentkib.worker-drawer-height");
     useSessionViewStore.setState({
       agent: "all",
       host: "all",
@@ -130,12 +131,15 @@ describe("SessionDirectory", () => {
       unreadOnly: false,
       execution: false,
       collapsed: {},
-      collapsedLeads: {},
       expandedProjects: {},
       workspaceOrder: [],
       sessionOrder: {},
       scrollTop: 0,
       requestedPanel: undefined,
+      workerDrawerOpen: false,
+      workerDrawerHeight: undefined,
+      workerDrawerFocusTick: 0,
+      activeSessionProjectAgent: undefined,
     });
     hub = {
       remoteHosts: [],
@@ -838,7 +842,9 @@ describe("SessionDirectory", () => {
       { ...second, orchestration: { role: "worker", leadId: first.id, name: "api" } },
     ];
     render(<SessionDirectory />);
-    const workerOf = tr("sessions.workerOf", { name: "api", lead: "Release plan" });
+    const workerOf = tr("sessions.workerOf", { lead: "Release plan" });
+    expect(workerOf).not.toContain("api");
+    expect(workerOf).not.toContain("{{");
     // Marks to be seen, not only read out: outside the row's screen-reader-only details.
     expect(
       screen.getByRole("img", { name: tr("sessions.projectAgent") }).closest(".sr-only"),
@@ -857,14 +863,12 @@ describe("SessionDirectory", () => {
     expect(
       screen.getByRole("img", { name: tr("sessions.projectAgentPaused") }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("img", {
-        name: tr("sessions.workerOf", { name: "api", lead: tr("sessions.projectAgent") }),
-      }),
-    ).toBeInTheDocument();
+    const unlistedLeadWorkerOf = tr("sessions.workerOf", { lead: tr("sessions.projectAgent") });
+    expect(unlistedLeadWorkerOf).not.toContain("api");
+    expect(screen.getByRole("img", { name: unlistedLeadWorkerOf })).toBeInTheDocument();
   });
 
-  it("omits the redundant worker turn-arrow icon when nested under its Lead's vertical tree line", () => {
+  it("moves same-workspace workers into the bottom drawer and removes the upper vertical worker tree", () => {
     hub.sessions = [
       {
         ...first,
@@ -880,11 +884,15 @@ describe("SessionDirectory", () => {
         orchestration: { role: "worker", leadId: first.id, name: "frontend" },
       },
     ];
+    hub.selected = hub.sessions[0];
+    useSessionViewStore.setState({ workerDrawerOpen: true });
     const { container } = render(<SessionDirectory />);
     expect(screen.getByRole("img", { name: tr("sessions.projectAgent") })).toBeInTheDocument();
-    const nestedRow = container.querySelector('[data-nested-worker="true"]')!;
-    expect(nestedRow).not.toBeNull();
-    expect(nestedRow.querySelector('[data-orchestration="worker"]')).toBeNull();
+    expect(container.querySelector('[data-nested-worker="true"]')).toBeNull();
+    expect(container.querySelector("[data-lead-workers-group]")).toBeNull();
+    expect(container.querySelector('[data-lead-worker-count="1"]')).not.toBeNull();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    expect(within(drawer).getByText("Frontend worker task")).toBeVisible();
   });
 
   it("marks a Project Agent whose delegation is recovering", () => {
@@ -1136,8 +1144,7 @@ describe("SessionDirectory", () => {
     };
     hub.sessions = [...roots, worker, otherWorker, second];
     hub.selected = roots[0];
-    useSessionViewStore.setState({ collapsedLeads: { [lead.id]: true } });
-    const { rerender, unmount } = render(<SessionDirectory />);
+    const { container, rerender, unmount } = render(<SessionDirectory />);
     const more = () => screen.getByRole("button", { name: /^Show more/ });
     expect(screen.getAllByRole("button", { name: /^Project session/ })).toHaveLength(5);
     expect(more()).toHaveAccessibleName(
@@ -1148,7 +1155,8 @@ describe("SessionDirectory", () => {
     act(() => useSessionViewStore.getState().revealSession(worker));
     rerender(<SessionDirectory />);
     expect(screen.getByRole("button", { name: /^Project session 7/ })).toBeVisible();
-    expect(screen.getByRole("button", { name: /^Eighth worker/ })).toHaveAttribute(
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    expect(within(drawer).getByRole("button", { name: /^Eighth worker$/ })).toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -1793,7 +1801,6 @@ describe("SessionDirectory", () => {
 
     const local = useSessionViewStore.getState();
     local.setSessionOrder(workspaces[0].id, [first.id]);
-    local.toggleLead("local-lead");
     const { container } = render(<SessionDirectory />);
     const repositoryId = `repository:${JSON.stringify([host, "peer-repo"])}`;
     const repositoryHeading = Array.from(
@@ -1802,11 +1809,7 @@ describe("SessionDirectory", () => {
     fireEvent.keyDown(repositoryHeading, { altKey: true, key: "ArrowUp" });
     const leadButton = screen.getByRole("button", { name: /Peer lead/ });
     dragEntry(leadButton, screen.getByRole("button", { name: /Peer chat/ }));
-    const foldLead = Array.from(
-      container.querySelectorAll<HTMLButtonElement>("[data-lead-workers-toggle]"),
-    ).find(({ dataset }) => dataset.leadWorkersToggle === lead.id)!;
-    fireEvent.click(foldLead);
-    expect(foldLead).toHaveAttribute("aria-expanded", "false");
+    expect(container.querySelector("[data-lead-workers-toggle]")).toBeNull();
     fireEvent.click(leadButton);
     expect(hub.select).toHaveBeenCalledWith(lead.id);
     fireEvent.click(repositoryHeading);
@@ -1816,17 +1819,11 @@ describe("SessionDirectory", () => {
       view.workspaceOrder.indexOf(remoteWorkspace.id),
     );
     expect(view.sessionOrder[repositoryId]).toContain(lead.id);
-    expect(view.collapsedLeads[lead.id]).toBe(true);
     expect(view.collapsed[repositoryId]).toBe(true);
     expect(JSON.parse(localStorage.getItem("agentkib.session-directory-order")!)).toEqual({
       workspaceOrder: workspaces.map(({ id }) => id),
       sessionOrder: { [workspaces[0].id]: [first.id] },
     });
-    expect(JSON.parse(localStorage.getItem("agentkib.session-directory-collapsed-leads")!)).toEqual(
-      {
-        "local-lead": true,
-      },
-    );
     expect(JSON.stringify(Object.entries(localStorage))).not.toContain(host);
   });
 

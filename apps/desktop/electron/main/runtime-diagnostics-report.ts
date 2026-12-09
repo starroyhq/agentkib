@@ -15,6 +15,7 @@ const RECENT_FAILURES = 50;
 const RECENT_DELEGATION_PAUSES = 50;
 const RECENT_CONTROL_DELIVERY = 50;
 const RECENT_DEVIN_USAGE_PROBES = 50;
+const RECENT_CLAUDE_QUIT_VALIDATIONS = 50;
 const RECENT_READ_DEADLINES = 50;
 const RECENT_SNAPSHOT_READS = 50;
 const RECENT_ANTIGRAVITY_ADMISSIONS = 50;
@@ -26,6 +27,11 @@ const REQUEST_OUTCOME_GROUPS = 128;
 type Stall = Extract<LocalRuntimeTraceRow, { kind: "stall" }>;
 type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" }>;
 type ControlDelivery = Extract<LocalRuntimeTraceRow, { kind: "control-delivery" }>;
+type ClaudeQuitValidation = Extract<LocalRuntimeTraceRow, { kind: "claude-quit-validation" }>;
+type QuitValidationSample = Pick<
+  ClaudeQuitValidation,
+  "at" | "stage" | "check" | "outcome" | "requestFingerprint"
+>;
 type DevinUsageProbe = Extract<LocalRuntimeTraceRow, { kind: "devin-usage-probe" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
 type SnapshotRead = Extract<LocalRuntimeTraceRow, { kind: "session-snapshot-read" }>;
@@ -153,6 +159,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentStalls: Stall[] = [];
   const recentFailures: FailureSample[] = [];
   const recentControlDelivery: ControlDelivery[] = [];
+  const recentClaudeQuitValidations: QuitValidationSample[] = [];
   const recentDevinUsageProbes: DevinUsageProbe[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
@@ -190,6 +197,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "worker-review": 0,
     "event-loop-delay": 0,
     "claude-owner-probe": 0,
+    "claude-quit-validation": 0,
     "claude-send-timing": 0,
     "devin-usage-probe": 0,
     "control-delivery": 0,
@@ -230,6 +238,20 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentDelegationPauses, row, RECENT_DELEGATION_PAUSES);
         if (row.kind === "control-delivery")
           keepRecent(recentControlDelivery, row, RECENT_CONTROL_DELIVERY);
+        if (row.kind === "claude-quit-validation") {
+          const { at, stage, check, outcome, requestFingerprint } = row;
+          keepRecent(
+            recentClaudeQuitValidations,
+            {
+              at,
+              stage,
+              check,
+              outcome,
+              ...(requestFingerprint && { requestFingerprint }),
+            },
+            RECENT_CLAUDE_QUIT_VALIDATIONS,
+          );
+        }
         if (row.kind === "devin-usage-probe")
           keepRecent(recentDevinUsageProbes, row, RECENT_DEVIN_USAGE_PROBES);
         if (row.kind === "read-deadline")
@@ -362,6 +384,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentFailures,
     recentControlDelivery,
     recentDevinUsageProbes,
+    recentClaudeQuitValidations,
     recentDelegationPauses,
     recentReadDeadlines,
     recentSnapshotReads,

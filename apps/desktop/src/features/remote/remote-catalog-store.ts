@@ -9,6 +9,7 @@ import type { ConversationEventPage, ConversationSessionSummary } from "@/core/t
 import { subscribeRemoteStatus, useRemoteStore } from "./remote-store";
 import { isRemoteViewActive } from "./visible-polling";
 import { parseRemoteCatalogResponse, parseRemoteEvents } from "./remote-payload";
+import { remoteRecordId, unwrapRemoteRecordId } from "./remote-record-id";
 import { withAsyncCleanup } from "@/lib/utils";
 
 interface CachedCatalog extends RemoteCatalog {
@@ -53,7 +54,7 @@ const blocked = new Set([
 const denied = /REMOTE_(REVOKED|SHARING_DISABLED|INDEX_DISABLED|IDENTITY_CHANGED)/;
 const historyKey = (host: string, id: string, cursor?: string) =>
   JSON.stringify([host, id, cursor ?? null]);
-export const remoteRecordId = (host: string, id: string) => `remote:${JSON.stringify([host, id])}`;
+export { remoteRecordId, unwrapRemoteRecordId };
 
 function removeHistoryPage(key: string): void {
   const entry = history.get(key);

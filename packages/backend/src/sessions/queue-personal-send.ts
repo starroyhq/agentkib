@@ -186,8 +186,9 @@ export function firstQueueBeforeAutomaticWork(
   sessionId: string,
   state: ClaudeHostState,
   reportsPaused?: (sessionId: string) => boolean,
+  workerSessionId = sessionId,
 ): ClaudeHostWork | undefined {
-  const queued = firstClaudeQueueWork(database, sessionId, state.work);
+  const queued = firstClaudeQueueWork(database, workerSessionId, state.work);
   if (!queued?.originRequestId || claudeScheduleBlocksWork(state, "report")) return queued;
   const report = pendingQueueReport(state);
   if (!report || state.work.indexOf(report) > state.work.indexOf(queued)) return queued;

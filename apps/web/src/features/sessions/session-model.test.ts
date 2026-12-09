@@ -85,7 +85,8 @@ it("preserves verified attachment references across a sparse update and a histor
 
   const cleared = { ...update, attachment_count: 0, attachments: [] };
   showLive([cleared]);
-  expect(mergeNativeCoverage([loaded], coverage)).toEqual([{ ...loaded, attachments: [] }]);
+  expect(mergeNativeCoverage([loaded], coverage)).toEqual([loaded]);
+  expect(mergeNativeCoverage(history(cleared), coverage)).toEqual([{ ...loaded, attachments: [] }]);
 
   const other = {
     ...update,

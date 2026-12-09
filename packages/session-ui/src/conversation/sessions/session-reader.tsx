@@ -555,6 +555,7 @@ export function SessionReader({
           onRetryHistory: () => void session.refresh(true, true),
           imageLoader,
           readObservation,
+          eventAddress: session.eventAddress,
         }}
         operations={
           <Operations

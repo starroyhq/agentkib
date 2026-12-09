@@ -47,9 +47,10 @@ export function historyBeforeRefresh(
   previous: ConversationEventPage | undefined,
   incoming: ConversationEventPage,
   sameDelivery: boolean,
+  attempt: HistoryReadAttempt,
 ) {
   const changedSource = observeNativeHistorySource(coverage, incoming);
-  const page = normalizeHistoryPage(coverage, incoming);
+  const page = normalizeHistoryPage(coverage, incoming, true, attempt);
   const items = removeSupersededHistoryRows(
     previous?.events ?? [],
     sameDelivery ? page.events : [],
@@ -200,6 +201,7 @@ export function useSessionHistoryRead({
       const sourceAtDispatch = nativeCoverage.current.historyPagination?.blockSourceScope;
       try {
         const page = await (signal ? client.events(id, cursor, signal) : client.events(id, cursor));
+        if (nativeCoverage.current.historyReads !== attempt.state) return undefined;
         return { type: "page" as const, page, attempt };
       } catch (error) {
         if (
@@ -354,7 +356,7 @@ export function createEarlierSessionHistory({
                 ticket,
                 latest.page,
                 latest.attempt.id,
-                (page) => (normalized = normalizeHistoryPage(coverage, page)),
+                (page) => (normalized = normalizeHistoryPage(coverage, page, true, latest.attempt)),
               ) ||
               !normalized
             )
@@ -415,7 +417,7 @@ export function createEarlierSessionHistory({
               pagination,
               ticket,
               older,
-              (page) => (older = normalizeHistoryPage(nativeCoverage.current, page)),
+              (page) => (older = normalizeHistoryPage(nativeCoverage.current, page, true, attempt)),
             )
           )
             return;

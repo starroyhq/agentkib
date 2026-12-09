@@ -7,10 +7,10 @@ type Evidence = {
   fields: Partial<Record<Source, ConversationItem>>;
   body?: Observation;
   tool?: Observation;
-  images?: ConversationItem["images"];
-  attachments?: ConversationItem["attachments"];
   attachmentCount: number;
 };
+
+export type RetainedConversationObservations = { scope?: string; rows: [string, Evidence][] };
 
 const terminalToolStates = new Set([
   "complete",
@@ -69,6 +69,9 @@ function projectObservation(address: string, evidence: Evidence): ConversationIt
   const { history, live, preview } = evidence.fields;
   const body = evidence.body?.item;
   const tool = evidence.tool?.item;
+  const images = history?.images ?? live?.images;
+  const attachments = history?.attachments ?? live?.attachments;
+  const phase = history?.message_phase ?? live?.message_phase ?? preview?.message_phase;
   const item = {
     ...(history || live ? {} : preview),
     ...live,
@@ -77,32 +80,49 @@ function projectObservation(address: string, evidence: Evidence): ConversationIt
     ephemeral: history || live ? (history?.ephemeral ?? live?.ephemeral) : true,
     attachment_count: Math.max(
       evidence.attachmentCount,
-      evidence.images?.length ?? 0,
-      evidence.attachments?.length ?? 0,
+      images?.length ?? 0,
+      attachments?.length ?? 0,
     ),
   } as ConversationItem;
   if (item.ephemeral === undefined) delete item.ephemeral;
   if (body) {
     item.content = body.content;
     item.truncated = body.truncated;
-    if (body.message_phase === undefined) delete item.message_phase;
-    else item.message_phase = body.message_phase;
   }
   if (tool) {
     item.tool_status = tool.tool_status;
     if (tool.duration_ms !== undefined) item.duration_ms = tool.duration_ms;
     if (tool.tool_name !== undefined) item.tool_name = tool.tool_name;
   }
-  if (evidence.images === undefined) delete item.images;
-  else item.images = evidence.images;
-  if (evidence.attachments === undefined) delete item.attachments;
-  else item.attachments = evidence.attachments;
+  if (phase === undefined) delete item.message_phase;
+  else item.message_phase = phase;
+  if (images === undefined) delete item.images;
+  else item.images = images;
+  if (attachments === undefined) delete item.attachments;
+  else item.attachments = attachments;
   return item;
 }
 
 export class ConversationObservations {
   #scope?: string;
   #rows = new Map<string, Evidence>();
+
+  constructor(retained?: RetainedConversationObservations) {
+    this.#scope = retained?.scope;
+    for (const [key, evidence] of retained?.rows ?? [])
+      this.#rows.set(key, { ...evidence, fields: { ...evidence.fields } });
+  }
+
+  retain(items: readonly ConversationItem[]): RetainedConversationObservations | undefined {
+    const rows: [string, Evidence][] = [];
+    for (const item of items) {
+      const key = conversationBlockKey(item);
+      const evidence = key === undefined ? undefined : this.#rows.get(key);
+      if (key !== undefined && evidence)
+        rows.push([key, { ...evidence, fields: { ...evidence.fields } }]);
+    }
+    return rows.length ? { scope: this.#scope, rows } : undefined;
+  }
 
   acceptSource(scope: string | undefined): void {
     if (scope === undefined || scope === this.#scope) return;
@@ -134,10 +154,6 @@ export class ConversationObservations {
       evidence.body = bodyObservation(evidence.body, item, kind);
       evidence.tool = toolObservation(evidence.tool, item, kind);
       evidence.attachmentCount = Math.max(evidence.attachmentCount, item.attachment_count ?? 0);
-      if (kind !== "preview") {
-        if (item.images !== undefined) evidence.images = item.images;
-        if (item.attachments !== undefined) evidence.attachments = item.attachments;
-      }
     }
   }
 

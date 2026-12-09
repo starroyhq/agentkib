@@ -77,6 +77,8 @@ import {
 } from "../../../packages/backend/src/managed-session-lock";
 import * as managedSessionLocks from "../../../packages/backend/src/managed-session-lock";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
 import { nativeBindings } from "../../../packages/backend/src/native-files";
@@ -6186,11 +6188,18 @@ describe("Codex automatic CLI continuation", () => {
       );
 
       if (resume === "paginated") {
+        expect(page.block_source_scope).toMatch(/^[\w-]{22}$/);
+        expect(upserts.map((item) => item.block_identity?.scope)).toEqual(
+          upserts.map(() => page.block_source_scope),
+        );
         expect(history.find((item) => item.turn_id === olderTurn)?.id).toMatch(/^event-/);
         // Identity projection must be stable across one-row pages.
         const first = await f.web.request({ ...request, limit: 1 });
         const second = await f.web.request({ ...request, limit: 1, cursor: first.next_cursor });
         const third = await f.web.request({ ...request, limit: 1, cursor: second.next_cursor });
+        expect([first, second, third].map((batch) => batch.block_source_scope)).toEqual(
+          [first, second, third].map(() => page.block_source_scope),
+        );
         expect([first, second, third].map((page) => page.events[0].id)).toEqual(
           [...expectedIds].reverse(),
         );
@@ -6235,6 +6244,44 @@ describe("Codex automatic CLI continuation", () => {
           } finally {
             ledger.close();
           }
+
+          // Read a verified empty page through the same Provider and Hub that feed the view.
+          const header = f.history.slice(0, f.history.indexOf("\n") + 1);
+          writeFileSync(f.compressedTranscript, zstdCompressSync(header));
+          const empty = { items: [], preserveItemsOutsideCoverage: false };
+          const snapshot = async (web: WebReadRequests) => {
+            const hub = new SessionStreamHub(
+              "fixture",
+              async () => ({
+                live: await web.request({
+                  operation: "live",
+                  sessionId: f.summary.id,
+                  experimentalEnabled: true,
+                }),
+                ...snapshotHistoryFromPage(await web.request(request), f.root, f.summary.id),
+              }),
+              () => {},
+            );
+            try {
+              return (await hub.subscribe(f.summary.id)).events[0]?.payload;
+            } finally {
+              hub.close();
+            }
+          };
+          expect(await snapshot(f.web)).toMatchObject({
+            ...empty,
+            blockSourceScope: page.block_source_scope,
+          });
+          await f.web.closeAsync();
+          const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+            CODEX_HOME: f.home,
+            HOME: f.root,
+            PATH: f.bin,
+          });
+          cleanups.push(() => restarted.closeAsync());
+          const afterRestart = await snapshot(restarted);
+          expect(afterRestart).toMatchObject({ ...empty, blockSourceScope: expect.any(String) });
+          expect(afterRestart?.blockSourceScope).not.toBe(page.block_source_scope);
         }
       }
     },

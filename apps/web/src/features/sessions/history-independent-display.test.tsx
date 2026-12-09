@@ -667,10 +667,14 @@ describe("independent history display", () => {
       };
       const pending = page("Live and not yet recorded", "pending").events[0];
       const older = deferred<ConversationEventPage>();
+      const started = deferred<void>();
       const events = vi
         .spyOn(host.client, "events")
         .mockResolvedValueOnce({ events: [original], warnings: [], next_cursor: "older" })
-        .mockReturnValueOnce(older.promise);
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return older.promise;
+        });
       await act(async () => host.result.current.choose("first"));
       host.emit(0, "snapshot", {
         live: { ...live(), executionMode: "codex-managed" },
@@ -680,10 +684,11 @@ describe("independent history display", () => {
       host.emit(1, "item-upsert", pending);
 
       let loadOlder!: Promise<void>;
-      act(() => {
+      await act(async () => {
         loadOlder = host.result.current.earlier();
+        await started.promise;
       });
-      await waitFor(() => expect(events).toHaveBeenLastCalledWith("first", "older"));
+      expect(events).toHaveBeenLastCalledWith("first", "older");
       host.emit(2, "item-upsert", { ...original, id: replacement });
       expect(host.result.current.page?.next_cursor).toBe("older");
       expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
@@ -1116,6 +1121,168 @@ function verifiedRow(id: string, symbol: string, turn: string, content: string) 
 }
 
 describe("Codex conversation identity invariants by delivery order", () => {
+  it("retains full observed cached text during a sparse update on reopening", async () => {
+    const host = await fixture(false, "codex");
+    const complete = verifiedRow(
+      "event-original",
+      "Z",
+      "turn",
+      "Complete reply with earlier details",
+    );
+    const persisted = { events: [complete], block_source_scope: scope, warnings: [] };
+    const calls = vi.spyOn(host.client, "events").mockResolvedValueOnce(persisted);
+    await act(async () => host.result.current.choose("first"));
+    await act(async () => host.result.current.choose("second"));
+    const pending = deferred<ConversationEventPage>();
+    calls.mockReturnValueOnce(pending.promise);
+    let reopened!: Promise<void>;
+    act(() => {
+      reopened = host.result.current.choose("first");
+    });
+    expect(host.result.current.page?.events[0]).toMatchObject(complete);
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    host.emit(1, "item-upsert", {
+      ...complete,
+      id: "actual-native-id",
+      content: "Complete reply",
+      truncated: true,
+    });
+    expect.soft(host.result.current.page?.events[0]).toMatchObject(complete);
+    await act(async () => {
+      pending.resolve({
+        ...persisted,
+        events: [verifiedRow("latest", "W", "next", "Newest history window")],
+      });
+      await reopened;
+    });
+    expect(host.result.current.page?.events?.find((item) => item.id === complete.id)).toMatchObject(
+      complete,
+    );
+  });
+
+  it("keeps an observed commentary phase across an equal history body without phase", async () => {
+    const host = await fixture(false, "codex");
+    const original = verifiedRow("event-original", "Z", "turn", "Complete commentary text");
+    const calls = vi
+      .spyOn(host.client, "events")
+      .mockResolvedValueOnce({ events: [], block_source_scope: scope, warnings: [] });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    host.emit(1, "item-upsert", { ...original, message_phase: "commentary" });
+    expect(host.result.current.page?.events[0]?.message_phase).toBe("commentary");
+    calls.mockResolvedValueOnce({
+      events: [{ ...original, id: "persisted-native" }],
+      block_source_scope: scope,
+      warnings: [],
+    });
+    await act(async () => host.result.current.refresh());
+    expect(host.result.current.page?.events[0]).toMatchObject({
+      ...original,
+      message_phase: "commentary",
+    });
+  });
+
+  it("prefers explicit history media to images backfilled onto a live row", async () => {
+    const host = await fixture(false, "codex");
+    const row = {
+      ...verifiedRow("history-input", "A", "turn", "Synthetic input"),
+      kind: "user-message" as const,
+    };
+    const events = vi.spyOn(host.client, "events").mockResolvedValueOnce({
+      events: [{ ...row, images: [], attachments: matrixAttachment }],
+      warnings: [],
+      block_source_scope: scope,
+    });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    host.emit(1, "item-upsert", {
+      ...row,
+      id: "native-input",
+      images: matrixImage,
+      attachments: [],
+    });
+    expect(host.result.current.page?.events).toEqual([
+      { ...row, images: [], attachments: matrixAttachment, attachment_count: 1 },
+    ]);
+    const newImage = [{ id: "current-image", mimeType: "image/png" }];
+    events.mockResolvedValueOnce({
+      events: [{ ...row, images: newImage }],
+      warnings: [],
+      block_source_scope: scope,
+    });
+    await act(async () => host.result.current.refresh());
+    expect(host.result.current.page?.events[0]).toMatchObject({
+      images: newImage,
+      attachments: matrixAttachment,
+    });
+  });
+
+  it.each([
+    ["seen", "complete"],
+    ["unseen", "complete"],
+    ["unseen", "turn"],
+  ] as const)(
+    "fences a %s identity from an in-flight page on a %s snapshot until a fresh read verifies it",
+    async (observation, proof) => {
+      const host = await fixture(false, "codex");
+      const removed = verifiedRow("old-first", "A", "old-only-turn", "A missing reply");
+      const retained = verifiedRow("retained", "B", "another-turn", "A retained reply");
+      const events = vi.spyOn(host.client, "events").mockResolvedValueOnce({
+        events: observation === "seen" ? [removed, retained] : [retained],
+        warnings: [],
+        next_cursor: "older",
+        block_source_scope: scope,
+      });
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { ...bounded, items: [retained], blockSourceScope: scope });
+      const stale = deferred<ConversationEventPage>();
+      const entered = deferred<void>();
+      events.mockImplementationOnce(() => {
+        entered.resolve(undefined);
+        return stale.promise;
+      });
+      let read!: Promise<void>;
+      await act(async () => {
+        read = host.result.current.earlier();
+        await entered.promise;
+      });
+      expect(events).toHaveBeenLastCalledWith("first", "older");
+      host.emit(1, "snapshot", {
+        ...bounded,
+        items: [retained],
+        blockSourceScope: scope,
+        preserveItemsOutsideCoverage: proof === "turn",
+        authoritativeTurnIds: [proof === "turn" ? removed.turn_id : retained.turn_id],
+      });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([retained.id]);
+      await act(async () => {
+        stale.resolve({
+          events: [removed],
+          warnings: [],
+          next_cursor: "next",
+          block_source_scope: scope,
+        });
+        // Gate the automatic second read in this earlier batch without retaining any rows.
+        events.mockResolvedValueOnce({
+          events: [],
+          warnings: [],
+          next_cursor: "next",
+          block_source_scope: scope,
+        });
+        await read;
+      });
+      expect.soft(host.result.current.page?.events.map(({ id }) => id)).toEqual([retained.id]);
+      expect(host.result.current.page?.next_cursor).toBe("next");
+
+      events.mockResolvedValueOnce({ events: [removed], warnings: [], block_source_scope: scope });
+      await act(async () => host.result.current.earlier());
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        removed.id,
+        retained.id,
+      ]);
+    },
+  );
+
   const orders = [
     "history before live",
     "live before history",
@@ -1160,11 +1327,16 @@ describe("Codex conversation identity invariants by delivery order", () => {
     let opening = Promise.resolve();
     if (order === "live before history") {
       const pendingPage = deferred<ConversationEventPage>();
-      events.mockReturnValueOnce(pendingPage.promise);
-      act(() => {
-        opening = host.result.current.choose("first");
+      const started = deferred<void>();
+      events.mockImplementationOnce(() => {
+        started.resolve();
+        return pendingPage.promise;
       });
-      await waitFor(() => expect(events).toHaveBeenCalled());
+      await act(async () => {
+        opening = host.result.current.choose("first");
+        await started.promise;
+      });
+      expect(events).toHaveBeenCalledOnce();
       host.emit(0, "snapshot", { ...bounded, items: [first], blockSourceScope: scope });
       expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([first.id]);
       await act(async () => {
@@ -1411,18 +1583,16 @@ describe("Codex conversation identity invariants by delivery order", () => {
       warnings: [],
       block_source_scope: replacementScope,
     });
-    left.emit(
-      0,
-      "snapshot",
-      {
-        ...bounded,
-        items: [replacement],
-        blockSourceScope: replacementScope,
-      },
-      "first",
-      "second-runtime",
-    );
-    await waitFor(() => expect(left.result.current.page?.events).toEqual([replacement]));
+    await act(async () => {
+      left.emit(
+        0,
+        "snapshot",
+        { ...bounded, items: [replacement], blockSourceScope: replacementScope },
+        "first",
+        "second-runtime",
+      );
+    });
+    expect(left.result.current.page?.events).toEqual([replacement]);
     expect(left.result.current.page?.next_cursor).toBeUndefined();
     expect(right.result.current.page?.events.map(({ id }) => id)).toEqual([
       oldPage.id,

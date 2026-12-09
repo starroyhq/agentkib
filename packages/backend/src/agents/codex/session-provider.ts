@@ -8306,7 +8306,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     )
       throw new Error("session-unavailable");
     this.#assertManagedHome(latest);
-    return events;
+    const scope = managed.native_id && this.#managedHistory.sourceScope(managed);
+    return scope ? { ...events, block_source_scope: scope } : events;
   }
 
   catalogRows(

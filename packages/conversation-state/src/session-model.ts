@@ -17,7 +17,11 @@ import {
 } from "./block-overlays";
 import type { ConversationItem } from "./index";
 import { ConversationAddresses } from "./conversation-addresses";
-import { ConversationObservations } from "./conversation-observations";
+import {
+  ConversationObservations,
+  type RetainedConversationObservations,
+} from "./conversation-observations";
+import { HistoryOmissions } from "./history-omissions";
 import {
   createHistoryPagination,
   observeHistorySource,
@@ -33,6 +37,10 @@ export interface ConversationEventPage {
   warnings: string[];
   block_source_scope?: string;
 }
+
+type CachedConversationPage = ConversationEventPage & {
+  cachedObservations?: RetainedConversationObservations;
+};
 
 function eventKey(item: ConversationEvent): string {
   const block = conversationBlockKey(item);
@@ -133,7 +141,7 @@ export interface NativeCoverage {
   historyCacheEpoch?: string;
   /** Any current history read failed; only a successful history read clears it. */
   historyRecoveryFailed?: boolean;
-  historyReads?: { issued: number; applied: number; failed: number };
+  historyReads?: { issued: number; applied: number; failed: number; omissions?: HistoryOmissions };
   historyPagination?: HistoryPagination;
 }
 
@@ -145,17 +153,44 @@ export function normalizeHistoryPage(
   coverage: NativeCoverage,
   page: ConversationEventPage,
   observe = true,
+  attempt?: HistoryReadAttempt,
 ): ConversationEventPage {
   const addresses = conversationAddresses(coverage);
   const scope = coverage.historyPagination?.blockSourceScope;
   addresses.acceptSource(scope);
-  const events = addresses.rows(page.events);
+  const omissions = attempt?.state === coverage.historyReads && attempt?.state.omissions;
+  const rows =
+    omissions && attempt
+      ? page.events.filter((item) => !omissions.excludes(item, attempt.id, observe))
+      : page.events;
+  const events = addresses.rows(rows);
   if (observe) {
     const observations = (coverage.observations ??= new ConversationObservations());
     observations.acceptSource(scope);
     observations.observe(events, "history");
   }
   return { ...page, events };
+}
+
+export function cacheConversationPage(
+  coverage: NativeCoverage,
+  page: ConversationEventPage,
+): CachedConversationPage {
+  const cachedObservations = coverage.observations?.retain(page.events);
+  return cachedObservations ? { ...page, cachedObservations } : page;
+}
+
+export function restoreCachedConversationPage(
+  coverage: NativeCoverage,
+  cached: CachedConversationPage | undefined,
+): ConversationEventPage | undefined {
+  if (!cached) return;
+  const { cachedObservations, ...page } = cached;
+  observeNativeHistorySource(coverage, page);
+  // A cached projection can mix history with live rows. Reuse the original
+  // evidence for its visible rows, without treating the projection as history.
+  if (cachedObservations) coverage.observations = new ConversationObservations(cachedObservations);
+  return normalizeHistoryPage(coverage, page, false);
 }
 
 export function rememberLiveObservations(
@@ -196,7 +231,23 @@ export function retireNativeObservations(
       (scope ?? turnScopes?.get(item.turn_id)) === identity.scope
     );
   };
-  coverage.observations?.forgetWhere(removed);
+  const state = coverage.historyReads;
+  const source = scope ?? coverage.historyPagination?.blockSourceScope;
+  const verifiedTurns =
+    source && !scope
+      ? authoritativeTurns.filter((turn) => turnScopes?.get(turn) === source)
+      : authoritativeTurns;
+  const omissions =
+    state && source && ((complete && scope) || verifiedTurns.length > 0)
+      ? (state.omissions ??= new HistoryOmissions())
+      : undefined;
+  if (omissions && source && state)
+    omissions.snapshot(source, state.issued, rows, verifiedTurns, complete && !!scope);
+  coverage.observations?.forgetWhere((item) => {
+    if (!removed(item)) return false;
+    if (state) omissions?.retire(item, state.issued);
+    return true;
+  });
   return removed;
 }
 
@@ -215,6 +266,7 @@ export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: st
   const pagination = coverage.historyPagination;
   const current = pagination?.blockSourceScope;
   if (!current || current === previous) return false;
+  coverage.historyReads?.omissions?.acceptSource(current);
   const witness = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
   if (witness && witness !== current) rememberBlockSource(pagination, witness);
   for (const item of coverage.items) {
@@ -386,7 +438,9 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
   const visible = removeForeignConversationPreviews(history, scope).filter(
     (item) =>
       (!removedItems.has(item.id) || conversationBlockKey(item) !== undefined) &&
-      (!item.turn_id || !excluded.has(item.turn_id)),
+      (!item.turn_id ||
+        (!removed.has(item.turn_id) &&
+          (!excluded.has(item.turn_id) || coverage.historyReads?.omissions?.reopened(item)))),
   );
   let visibleIds: Set<string> | undefined;
   const loaded = historyLookup(history);

@@ -273,13 +273,15 @@ export function readResultAnchor(
   events: readonly ReadEvent[],
   result: SessionReadState["latestResult"] | undefined,
   activeTurnId?: string | null,
+  eventAddress?: (id: string) => string,
 ) {
   if (!result) return;
   const rows = persisted(events);
   // Managed Claude can call its own turn something different from the native log. Its exact
   // message ID still identifies the right history row and must not be replaced by a guess.
-  const exactItem = result.itemId ? rows.find((event) => event.id === result.itemId) : undefined;
-  if (result.itemId && !exactItem) return;
+  const itemId = result.itemId && (eventAddress?.(result.itemId) ?? result.itemId);
+  const exactItem = itemId ? rows.find((event) => event.id === itemId) : undefined;
+  if (itemId && !exactItem) return;
   const turnId = exactItem ? exactItem.turn_id : result.turnId;
   if (activeTurnId && (activeTurnId === result.turnId || activeTurnId === turnId)) return;
   const turnEvents = turnId
@@ -452,6 +454,7 @@ export function useVisibleReadState(options: {
   source?: SessionReadState["source"];
   catalogVersion?: string | null;
   activeTurnId?: string | null;
+  eventAddress?: (id: string) => string;
   events: readonly ReadEvent[];
   viewportRef: RefObject<HTMLElement | null>;
   subscribe?: (listener: (userAction?: boolean) => void) => () => void;
@@ -798,16 +801,25 @@ export function useVisibleReadState(options: {
         proofScope.current !== scope ||
         !viewport ||
         current.blocked ||
-        !current.ready ||
-        !readSnapshotMatches(current.events, transcript)
+        !current.ready
       )
         return;
+      // The fresh proof still uses host IDs. Match the rendered addresses, while keeping
+      // the complete proof fields and the host's result ID and version for acknowledgement.
+      const eventAddress = current.eventAddress;
+      const displayedProof = eventAddress
+        ? transcript.map((event) => {
+            const id = eventAddress(event.id);
+            return id === event.id ? event : { ...event, id };
+          })
+        : transcript;
+      if (!readSnapshotMatches(current.events, displayedProof)) return;
       const result = state.latestResult;
-      const anchor = readResultAnchor(transcript, result, current.activeTurnId);
+      const anchor = readResultAnchor(displayedProof, result, current.activeTurnId, eventAddress);
       if (
         result &&
         !anchor &&
-        !historyContinuesAfterResult(transcript, result, current.activeTurnId)
+        !historyContinuesAfterResult(displayedProof, result, current.activeTurnId)
       )
         return;
       const resultEvent = anchor
@@ -835,7 +847,7 @@ export function useVisibleReadState(options: {
         // Manual-unread threads use a separate terminal marker. Their latest
         // displayed message still needs to show its images before that marker
         // can prove reading; older off-screen attachments do not block it.
-        const latestMessage = [...transcript]
+        const latestMessage = [...displayedProof]
           .reverse()
           .filter((event) => event.kind === "user-message" || resultBody(event))
           .map((event) => nodes.find((node) => node.dataset.eventId === event.id))

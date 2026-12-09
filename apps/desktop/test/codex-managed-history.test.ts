@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, vi } from "vitest";
 import {
   conversationAddresses,
   mergeNativeCoverage,
@@ -14,6 +15,7 @@ import { ManagedCodexHistory } from "../../../packages/backend/src/agents/codex/
 import { projectItem } from "../../../packages/backend/src/agents/codex/managed-codex-item";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
+import { SessionImages } from "../../../packages/backend/src/session-images";
 
 function cacheFixture(root: string, history: ManagedCodexHistory, kind = "agent-message") {
   const scope = { id: "host", workspace_id: "w", native_id: "thread", home: root, cwd: root };
@@ -67,6 +69,24 @@ it("keeps the identity the reader just used when the cache fills", () => {
     const merged = mergeOrderedPersistedHistory(completedBefore, completedAfter, "latest", true);
     expect(merged.map((item) => item.id)).toEqual(["event-offset"]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps the verified page available during an identity ledger lock", () => {
+  const root = mkdtempSync(join(tmpdir(), "ak-ledger-lock-test-"));
+  let lock: DatabaseSync | undefined;
+  try {
+    const { scope, row } = cacheFixture(root, new ManagedCodexHistory());
+    lock = new DatabaseSync(join(root, "codex-managed", "executions.sqlite"));
+    lock.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; BEGIN EXCLUSIVE");
+    const start = performance.now();
+    expect(new ManagedCodexHistory().rows(root, scope, [row])).toMatchObject([
+      { id: "event-offset", content: row.content, block_identity: expect.any(Object) },
+    ]);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  } finally {
+    lock?.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -154,6 +174,88 @@ it("retains rollout image references when a user message changes wire IDs after 
     expect(merged).toHaveLength(1);
     expect(merged[0]).toMatchObject({ id: "event-offset", images });
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("does not restore cached rollout images after a newer history observation", () => {
+  const root = mkdtempSync(join(tmpdir(), "ak-cache-image-test-"));
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const history = new ManagedCodexHistory();
+    const scope = { id: "host", workspace_id: "w", native_id: "thread", home: root, cwd: root };
+    const references = new SessionImages();
+    const transcript = join(root, "history.jsonl");
+    const base64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=";
+    const frame = {
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "Synthetic image input" },
+          { type: "input_image", image_url: `data:image/png;base64,${base64}` },
+        ],
+      },
+    };
+    const bytes = Buffer.from(JSON.stringify(frame));
+    writeFileSync(transcript, bytes);
+    const register = () => references.register("scope", 0, bytes, frame, "codex", root);
+    const images = register();
+    expect(references.read("scope", transcript, images[0]!.id)).toMatchObject({ base64 });
+    const row = {
+      id: "event-offset",
+      kind: "user-message",
+      content: "Synthetic image input",
+      turn_id: "earlier-turn",
+      attachment_count: 1,
+      images,
+      codexManagedMessage: { itemId: "earlier-item", turnId: "earlier-turn" },
+    } as ConversationEvent;
+    history.rows(root, scope, [row]);
+    clock.mockReturnValue(15 * 60 * 1000);
+    const refreshed = register();
+    expect(refreshed[0]!.id).not.toBe(images[0]!.id);
+    expect(references.read("scope", transcript, refreshed[0]!.id)).toMatchObject({ base64 });
+    expect(() => references.read("scope", transcript, images[0]!.id)).toThrow(
+      "session-image-unavailable",
+    );
+    const persisted = history.rows(root, scope, [{ ...row, images: refreshed }]);
+    expect(persisted[0]?.images).toEqual(refreshed);
+    const native = projectItem(
+      {
+        id: "earlier-item",
+        type: "userMessage",
+        content: [
+          { type: "text", text: row.content },
+          { type: "localImage", path: join(root, "synthetic.png") },
+        ],
+      },
+      row.turn_id!,
+    )!;
+    expect(native).not.toHaveProperty("images");
+    const coverage: NativeCoverage = {
+      items: [],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+    };
+    const loaded = normalizeHistoryPage(coverage, { events: persisted, warnings: [] });
+    const liveItem = history.liveItem(scope, native) as unknown as ConversationEvent;
+    expect(liveItem.images).toEqual(refreshed);
+    coverage.items = conversationAddresses(coverage).rows([liveItem]);
+    rememberLiveObservations(coverage, [], coverage.items, undefined, false);
+    const merged = mergeNativeCoverage(loaded.events, coverage);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.images).toEqual(refreshed);
+
+    history.rows(root, scope, [{ ...row, images: [], attachment_count: 0 }]);
+    const { images: _images, ...sparse } = row;
+    history.rows(root, scope, [sparse]);
+    expect(history.liveItem(scope, native).images).toEqual([]);
+  } finally {
+    clock.mockRestore();
     rmSync(root, { recursive: true, force: true });
   }
 });

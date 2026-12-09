@@ -69,19 +69,25 @@ export class ManagedCodexHistory {
 
   #identitySecret = randomBytes(32);
 
+  #token(purpose: string, value: string): string {
+    return createHmac("sha256", this.#identitySecret)
+      .update(purpose)
+      .update(value)
+      .digest()
+      .subarray(0, 16)
+      .toString("base64url");
+  }
+
+  sourceScope(record: ManagedMessageScope): string {
+    return this.#token("scope:", managedMessageScope(record));
+  }
+
   #blockIdentity(record: ManagedMessageScope, key: string): ConversationBlockIdentity {
     // The verified native thread and its managed binding define the scope.
     // Separate UI identity from the row's transport ID, which may change on eviction.
-    const token = (purpose: string, value: string) =>
-      createHmac("sha256", this.#identitySecret)
-        .update(purpose)
-        .update(value)
-        .digest()
-        .subarray(0, 16)
-        .toString("base64url");
     return {
-      scope: token("scope:", managedMessageScope(record)),
-      message: token("message:", key),
+      scope: this.sourceScope(record),
+      message: this.#token("message:", key),
       index: 0,
       kind: "text",
     };
@@ -123,6 +129,12 @@ export class ManagedCodexHistory {
       const choice = this.#choice(key);
       const identity = managed?.get(itemId);
       const block_identity = this.#blockIdentity(record, key);
+      // Older readers still get the verified image references in live upserts.
+      // A newer history read can renew an expired reference or explicitly clear it.
+      if (choice && event.images !== undefined) {
+        choice.images = event.images;
+        choice.attachment_count = event.attachment_count;
+      }
       // A corrupt or conflicting ledger entry cannot change the wire ID. The
       // rollout's own proof still identifies this particular turn and role.
       if (identity && (identity.turn_id !== turnId || identity.kind !== event.kind))

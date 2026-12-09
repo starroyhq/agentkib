@@ -246,7 +246,7 @@ export function useSessionLive({
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
           const replacedSource = observeNativeHistorySource(nativeCoverage.current, rawPage);
-          const page = normalizeHistoryPage(nativeCoverage.current, rawPage);
+          const page = normalizeHistoryPage(nativeCoverage.current, rawPage, true, attempt);
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
           const previousItems = store.getSnapshot().items;
           const projected = store.reconcileNativeBlockScopes(

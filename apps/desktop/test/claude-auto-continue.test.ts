@@ -34,6 +34,9 @@ import {
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -71,6 +74,7 @@ function fixture(
     quitTranscript?: "long" | "invalid" | "steered";
     quitProbeUnavailable?: () => boolean;
     changeHistoryDuringResume?: boolean;
+    changedResumeModel?: string;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
     login?: ClaudeLoginCoordinator;
@@ -137,7 +141,9 @@ if (process.env.AUTO_EXTERNAL === "1") {
     log(frame);
     if (frame.type === "control_request") {
       if (process.env.AUTO_QUIT_SETTINGS === "1")
-        send({ type: "system", subtype: "init", model: "synthetic-model", permissionMode: "default" });
+        send({ type: "system", subtype: "init",
+          model: (resumedSession && process.env.AUTO_QUIT_RESUME_MODEL) || "synthetic-model",
+          permissionMode: "default" });
       send({ type: "control_response", response: {
         subtype: "success", request_id: frame.request_id,
         response: { models: [], commands: [] },
@@ -230,6 +236,7 @@ child.on("exit", (code) => process.exit(code ?? 1));
     AUTO_REGISTER_WORKERS: options.registerWorkers ? "1" : "0",
     AUTO_QUIT_SETTINGS: options.quitSettings ? "1" : "0",
     AUTO_QUIT_TRANSCRIPT: options.quitTranscript ?? "",
+    AUTO_QUIT_RESUME_MODEL: options.changedResumeModel ?? "",
     AUTO_QUIT_CHANGE_HISTORY: options.changeHistoryDuringResume ? "1" : "0",
     AUTO_REAL_CLI: cli,
   };
@@ -2038,6 +2045,104 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
       expect(f.runner(nativeId).hasWorker).toBe(false);
     });
+
+    it.each([
+      ["preflight", "host-settings", "refused"],
+      ["preflight-recheck", "turn-id", "refused"],
+      ["startup-owner", "external-owner", "refused"],
+      ["startup-owner", "external-owner", "unavailable"],
+      ["before-write", "model", "refused"],
+      ["before-write", "transcript-size", "refused"],
+    ] as const)(
+      "records a refused quit at %s / %s (%s) without input or raw evidence",
+      async (stage, check, outcome) => {
+        const changedModel = "private-synthetic-model";
+        const f = fixture({
+          quitSettings: true,
+          quitTranscript: "steered",
+          changeHistoryDuringResume: check === "transcript-size",
+          changedResumeModel: check === "model" ? changedModel : undefined,
+        });
+        const { id, nativeId } = f.create();
+        const turnId = randomUUID();
+        const ready = f.nextState(
+          id,
+          (state) =>
+            state.turnId === turnId &&
+            typeof state.streamText === "string" &&
+            state.streamText.includes("Quit fixture transcript ready"),
+        );
+        await expect(
+          f.control(id, "send", { requestId: turnId, text: "hold result" }),
+        ).resolves.toMatchObject({
+          accepted: true,
+        });
+        await ready;
+        const evidence = await f.owner.interruptForQuit(id, turnId);
+        expect(evidence).toBeDefined();
+        const owner = await f.reopen();
+        const requestId = randomUUID();
+        const secret = "private-synthetic-continuation";
+        const input = check === "turn-id" ? { ...evidence!, turnId: randomUUID() } : evidence!;
+        if (check === "host-settings") {
+          new ClaudeHostStateStore(f.root, owner.bootId).update(id, (state) => {
+            state.settings = { ...state.settings, model: changedModel };
+          });
+        } else if (check === "external-owner") {
+          const verify = ClaudeSessionOwnerProbe.prototype.check;
+          vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(function (
+            this: ClaudeSessionOwnerProbe,
+            ...args
+          ) {
+            if (args[1] && f.frames().filter((frame) => frame.started).length > 1) {
+              return outcome === "refused"
+                ? Promise.resolve({ kind: "interactive", pid: 1, source: "ps" })
+                : Promise.reject(new Error(codes.claudeOwnerCheckUnavailable));
+            }
+            return verify.apply(this, args);
+          });
+        }
+        const diagnostics = startLocalRuntimeDiagnostics(f.root);
+        try {
+          await expect(owner.resumeAfterQuit(id, input, requestId, secret)).resolves.toBe(
+            "skipped",
+          );
+        } finally {
+          await diagnostics.close();
+        }
+        const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
+        const rows = trace
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(rows.filter((row) => row.kind === "claude-quit-validation")).toEqual([
+          {
+            v: 1,
+            at: expect.any(Number),
+            kind: "claude-quit-validation",
+            stage,
+            check,
+            outcome,
+            requestFingerprint: controlRequestFingerprint(requestId),
+          },
+        ]);
+        expect(trace).not.toContain(secret);
+        expect(trace).not.toContain(changedModel);
+        expect(trace).not.toContain(f.root);
+        expect(trace).not.toContain(nativeId);
+        expect(trace).not.toContain(turnId);
+        expect(trace).not.toContain(requestId);
+        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+        if (stage === "startup-owner" || stage === "before-write") {
+          expect(
+            readControlReceipt(f.root, { requestId, deviceId: "desktop-local" }),
+          ).toMatchObject({
+            status: "not-dispatched",
+            ack: { error: "quit-continuation-stale" },
+          });
+        }
+      },
+    );
   },
 );
 

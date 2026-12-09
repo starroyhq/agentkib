@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1376,7 +1376,13 @@ describe("menu bar popover P13 user todos", () => {
     state.approvalsBySession.set("approval-2", [makeApproval(2, "pnpm release")]);
 
     const seq = await renderPopoverWithTodos(fourTodos);
-    state.onAnswerChange = seq.rerenderPopover;
+    let resolveAnswer: (() => void) | undefined;
+    state.onAnswerChange = () => {
+      seq.rerenderPopover();
+      const finish = resolveAnswer;
+      resolveAnswer = undefined;
+      finish?.();
+    };
 
     const seqSection = await screen.findByRole("region", {
       name: tr("menubar.needsYouWithTodos"),
@@ -1402,12 +1408,13 @@ describe("menu bar popover P13 user todos", () => {
 
     // Approve approval-1 -> approval-2 advances into slot 4, overflow drops to 1.
     const allowFirst = await within(items[3]!).findByRole("button", { name: card.allowOnce });
-    fireEvent.click(allowFirst);
-    await waitFor(() =>
-      expect(within(seqSection).getAllByRole("listitem")[3]).toHaveTextContent(
-        "Approve release push",
-      ),
-    );
+    const firstAnswered = new Promise<void>((resolve) => {
+      resolveAnswer = resolve;
+    });
+    await act(async () => {
+      fireEvent.click(allowFirst);
+      await firstAnswered;
+    });
     items = within(seqSection).getAllByRole("listitem");
     expect(items).toHaveLength(4);
     expect(items[0]).toHaveTextContent("#51 Priority todo 1");
@@ -1423,10 +1430,13 @@ describe("menu bar popover P13 user todos", () => {
     // Expand and approve approval-2 -> no approvals remain, all 4 todos appear with 0 overflow.
     fireEvent.click(within(items[3]!).getByRole("button", { name: /Approve release push/ }));
     const allowSecond = await within(items[3]!).findByRole("button", { name: card.allowOnce });
-    fireEvent.click(allowSecond);
-    await waitFor(() =>
-      expect(screen.getByRole("region", { name: todoCopy.groupTitle })).toBeInTheDocument(),
-    );
+    const secondAnswered = new Promise<void>((resolve) => {
+      resolveAnswer = resolve;
+    });
+    await act(async () => {
+      fireEvent.click(allowSecond);
+      await secondAnswered;
+    });
     const todoOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
     const restoredItems = within(todoOnlySection).getAllByRole("listitem");
     expect(restoredItems).toHaveLength(4);
@@ -1538,5 +1548,72 @@ describe("menu bar popover P13 user todos", () => {
     expect(
       within(topThreeItems[3]!).getByRole("button", { name: /Approve top3 build/ }),
     ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps a realtime approval in slot 4 instead of letting a newer unconfirmed verify session displace it", async () => {
+    const fourTodos = [1, 2, 3, 4].map((index) =>
+      todoEntry({
+        id: `todo-mixed-${index}`,
+        number: 60 + index,
+        title: `Mixed todo ${index}`,
+        urgency: "blocking",
+        updatedAt: `2026-12-06T09:0${5 - index}:00.000Z`,
+      }),
+    );
+
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [
+      {
+        id: "verify-newer",
+        agent: "claude-code",
+        title: "Verify outcome session",
+        workspace_id: "workspace",
+        updated_at: "2026-12-06T10:00:00.000Z",
+        availability: "readable" as const,
+        archived: false,
+        sidechain: false,
+        continuation: { status: "outcome-unknown" as const },
+      },
+      {
+        id: "approval-older",
+        agent: "codex",
+        title: "Approve migration command",
+        workspace_id: "workspace",
+        updated_at: "2026-12-06T09:00:00.000Z",
+        availability: "readable" as const,
+        archived: false,
+        sidechain: false,
+        continuation: { status: "awaiting-approval" as const },
+      },
+    ];
+    state.approvalsBySession.set("approval-older", [
+      {
+        requestId: 101,
+        turnId: "turn-101",
+        method: "item/commandExecution/requestApproval",
+        command: "pnpm db:migrate",
+        cwd: "/work/northstar-api",
+        availableDecisions: ["accept", "decline"],
+        supported: true,
+      },
+    ]);
+
+    await renderPopoverWithTodos(fourTodos);
+
+    const section = await screen.findByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const items = within(section).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("#61 Mixed todo 1");
+    expect(items[1]).toHaveTextContent("#62 Mixed todo 2");
+    expect(items[2]).toHaveTextContent("#63 Mixed todo 3");
+    expect(items[3]).toHaveTextContent("Approve migration command");
+    expect(
+      within(section).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 2 }),
+      }),
+    ).toBeInTheDocument();
   });
 });

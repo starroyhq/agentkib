@@ -41,16 +41,26 @@ export const MAX_POPOVER_REVIEW_ITEMS = 3;
 /** Max running rows shown when the user expands the 1-line in-progress summary. */
 export const MAX_POPOVER_RUNNING_PREVIEW = 3;
 
+function isRealtimeNeed(need?: HomeListNeed): boolean {
+  return need === "approval" || need === "question";
+}
+
 /**
- * Allocates the 4 priority slots between pinned P13 todos and realtime needsYou items:
+ * Allocates the 4 priority slots between pinned P13 todos and needsYou items:
  * - No needsYou: todos take up to 4 slots.
  * - Any needsYou: reserve at least 1 slot at the bottom so todos take at most 3 slots
  *   (when todos < 3, needsYou fills the rest up to 4).
+ * - Realtime protection: if the sliced needsYou items contain no approval/question while
+ *   one exists later in needsYou (behind newer verify/delegation items), promote the first
+ *   realtime item into the visible quota while keeping the remaining order and overflow.
  * - Draft protection: if an already-expanded todo falls past the todo cap (for example,
  *   todo #4 expanded during cold start before approvals arrive), keep #1, #2, and that
  *   expanded todo mounted so its draft selection is not lost.
  */
-export function allocateMenuBarPriorityItems<T extends { id: string }, N>(
+export function allocateMenuBarPriorityItems<
+  T extends { id: string },
+  N extends { need?: HomeListNeed },
+>(
   todoEntries: readonly T[],
   needsYou: readonly N[],
   expanded?: string,
@@ -75,7 +85,16 @@ export function allocateMenuBarPriorityItems<T extends { id: string }, N>(
   }
 
   const remainingSlots = Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleTodos.length);
-  const visibleNeedsYou = needsYou.slice(0, remainingSlots);
+  let visibleNeedsYou = needsYou.slice(0, remainingSlots);
+  if (remainingSlots > 0 && !visibleNeedsYou.some((item) => isRealtimeNeed(item.need))) {
+    const firstRealtimeIndex = needsYou.findIndex((item) => isRealtimeNeed(item.need));
+    if (firstRealtimeIndex >= remainingSlots) {
+      visibleNeedsYou = [
+        ...visibleNeedsYou.slice(0, remainingSlots - 1),
+        needsYou[firstRealtimeIndex]!,
+      ];
+    }
+  }
   const overflowCount =
     todoEntries.length + needsYou.length - visibleTodos.length - visibleNeedsYou.length;
   return { visibleTodos, visibleNeedsYou, overflowCount };

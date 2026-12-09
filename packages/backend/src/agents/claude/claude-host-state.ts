@@ -290,7 +290,7 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type QueueDispatchSettlement = (
   workId: string,
-  status: "sent" | "not-dispatched",
+  status: "sent" | "not-dispatched" | "unknown",
   workerId?: string,
 ) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
@@ -508,7 +508,10 @@ export class ClaudeHostStateStore {
       const previousPause = state.paused ? state.reason : null;
       const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
       result = fn(state, database, (workId, status, workerId = sessionId) => {
-        const change = settleWorkerDispatchQueueItem(database, workerId, workId, { status });
+        const change = settleWorkerDispatchQueueItem(database, workerId, workId, {
+          status,
+          ...(status === "unknown" && { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
+        });
         if (change) changedLeads.add(change.lead_id);
       });
       // A new pause can precede the turn's quota result. Removing the final scheduled
@@ -1362,12 +1365,14 @@ export class ClaudeHostStateStore {
   retireUnconfirmedScheduleAttempt(sessionId: string, requestId: string): boolean {
     return this.#transaction(
       sessionId,
-      (state) => {
+      (state, _database, settle) => {
         const work = state.work.find(
           (item) => item.requestId === requestId && item.status === "unknown",
         );
         if (!work) return false;
         retireScheduleWork(state, work, false);
+        if (work.kind === "queue")
+          settle(work.id, "unknown", this.scheduling.workerSessionId?.(sessionId));
         state.revision++;
         return true;
       },

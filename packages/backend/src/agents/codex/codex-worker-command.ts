@@ -40,22 +40,42 @@ export function codexStartedTask(value: unknown, threadId: string | null) {
     : null;
 }
 
-export function observeCodexStart(
+export function notifyCodexTaskStart(
   host: { observeLane(notify: (observer: LaneObserver) => void): void },
+  sessionId: string,
+  origin: string,
+  turnId?: string,
+  queueItemId?: string,
+  continuation?: boolean,
+) {
+  host.observeLane((observer) => {
+    if (queueItemId)
+      observer.taskStarted?.(sessionId, origin, turnId, undefined, continuation, queueItemId);
+    else if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
+    else observer.taskStarted?.(sessionId, origin, turnId);
+  });
+}
+
+export function observeCodexStart(
+  host: Parameters<typeof notifyCodexTaskStart>[0],
   limits: Pick<CodexUsageLimits, "isAutomaticContinue" | "observeHostQueueStart">,
   sessionId: string,
   threadId: string | null,
   value: unknown,
-  resolve = (requestId: string, notify: (origin: string) => void) => notify(requestId),
+  resolve = (requestId: string, notify: (origin: string, queueItemId?: string) => void) =>
+    notify(requestId),
 ) {
   const task = codexStartedTask(value, threadId);
   if (!task) return;
   if (task.turnId) limits.observeHostQueueStart(sessionId, task.requestId, task.turnId);
-  resolve(task.requestId, (origin) =>
-    host.observeLane((observer) => {
-      if (limits.isAutomaticContinue(sessionId, task.requestId))
-        observer.taskStarted?.(sessionId, origin, task.turnId, undefined, true);
-      else observer.taskStarted?.(sessionId, origin, task.turnId);
-    }),
+  resolve(task.requestId, (origin, queueItemId) =>
+    notifyCodexTaskStart(
+      host,
+      sessionId,
+      origin,
+      task.turnId,
+      queueItemId,
+      limits.isAutomaticContinue(sessionId, task.requestId) || undefined,
+    ),
   );
 }

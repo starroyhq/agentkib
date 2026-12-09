@@ -19,7 +19,10 @@ import {
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
-import { hasWorkerTasksTable, registeredQueuedWorkerTask } from "../orchestration-turn-sources";
+import {
+  queuedWorkerTaskRequestId,
+  registeredQueuedWorkerTask,
+} from "../orchestration-turn-sources";
 import type { LeadReportDispatch } from "../message-lead-reports";
 import {
   mergeQueuedReportRouting,
@@ -55,7 +58,7 @@ type Permit = {
   item: ClaudeHostWork;
   revision: number;
   expiresAt: number;
-  workerTask?: true;
+  workerTaskRequestId?: string;
   sending?: boolean;
 };
 
@@ -297,20 +300,13 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  #isWorkerTask(item: ClaudeHostWork): boolean {
+  #workerTaskRequestId(scope: QueueScope, item: ClaudeHostWork): string | undefined {
     const origin = item.originRequestId;
-    if (!origin) return false;
+    if (!origin) return;
     return (
-      withManagedLedgerReader(
-        this.#store.dataDir,
-        (database) =>
-          hasWorkerTasksTable(database) &&
-          !!database
-            .prepare(
-              "SELECT 1 FROM orchestration_worker_tasks WHERE request_id=? AND source='worker-send'",
-            )
-            .get(origin),
-      ) === true
+      withManagedLedgerReader(this.#store.dataDir, (database) =>
+        queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin),
+      ) ?? undefined
     );
   }
 
@@ -941,7 +937,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
-        ...(this.#isWorkerTask(item) && { workerTask: true }),
+        workerTaskRequestId: this.#workerTaskRequestId(scope, item),
       });
       return {
         accepted: true,
@@ -972,10 +968,10 @@ export class SerialSessionQueue {
     let workerTaskRefused = false;
     let reportRefused = false;
     let reportToReturn: QueuedLeadReport | undefined;
-    const checkWorkerTask = (database: DatabaseSync, item: ClaudeHostWork) => {
+    const checkWorkerTask = (database: DatabaseSync) => {
       if (
-        permit.workerTask &&
-        !registeredQueuedWorkerTask(database, scope.sessionId, item.originRequestId)
+        permit.workerTaskRequestId &&
+        !registeredQueuedWorkerTask(database, scope.sessionId, permit.workerTaskRequestId)
       ) {
         workerTaskRefused = true;
         throw new Error(REMOTE_ERROR_CODES.accessChanged);
@@ -1023,7 +1019,7 @@ export class SerialSessionQueue {
             heldByLead = true;
             throw new Error(REMOTE_ERROR_CODES.delegationPaused);
           }
-          checkWorkerTask(database, permit.item);
+          checkWorkerTask(database);
           if (codex) checkReport(database, permit.item);
           return true;
         })
@@ -1034,7 +1030,7 @@ export class SerialSessionQueue {
       assertCurrent();
       try {
         this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
-          checkWorkerTask(database, item);
+          checkWorkerTask(database);
           checkReport(database, item);
         });
       } catch (error) {
@@ -1090,6 +1086,16 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
+    if (
+      !dispatched &&
+      this.#store
+        .peek(scope.key)
+        ?.work.some(
+          ({ requestId, withdrawnBy }) =>
+            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
+        )
+    )
+      return refusal(REMOTE_ERROR_CODES.workerRemoved);
     // The local flags survive an adapter dropping the refusal reason. After a
     // native add, settle only when the adapter can prove it withdrew the input.
     if (
@@ -1131,16 +1137,6 @@ export class SerialSessionQueue {
       wake?.();
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
-    if (
-      !dispatched &&
-      this.#store
-        .peek(scope.key)
-        ?.work.some(
-          ({ requestId, withdrawnBy }) =>
-            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
-        )
-    )
-      return refusal(REMOTE_ERROR_CODES.workerRemoved);
     let schedulePaused = false;
     if (
       !dispatched ||

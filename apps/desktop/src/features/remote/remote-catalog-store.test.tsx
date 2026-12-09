@@ -105,6 +105,47 @@ describe("remote catalog and history isolation", () => {
     expect(catalog.workspaces[0].id).toBe("workspace");
   });
 
+  it("resolves shared native aliases only within the Worker's host", async () => {
+    const scalarLead = { ...catalog.sessions[0], id: "lead", indexedSessionId: "native-lead" };
+    const multiAliasLead = { ...scalarLead, indexedSessionIds: ["older-lead", "native-lead"] };
+    const worker = {
+      ...catalog.sessions[0],
+      id: "worker",
+      orchestration: { role: "worker", leadId: "native-lead", name: "api" },
+    };
+    useRemoteStore.setState({ snapshot: snapshot([host(), host("host-b")]) });
+    request.mockImplementation(async ({ id }) => ({
+      ...catalog,
+      sessions: [id === "host-a" ? scalarLead : multiAliasLead, worker],
+    }));
+    await Promise.all([refreshRemoteCatalog("host-a", true), refreshRemoteCatalog("host-b", true)]);
+    const { result } = renderHook(useRemoteCatalogEntries);
+    const sessions = result.current.sessions;
+
+    for (const hostId of ["host-a", "host-b"]) {
+      const entry = sessions.find(({ id }) => id === remoteRecordId(hostId, worker.id));
+      if (entry?.orchestration?.role !== "worker") throw new Error("Missing Worker entry");
+      const { leadId } = entry.orchestration;
+      const lead = sessions.find(({ indexedSessionIds }) => indexedSessionIds?.includes(leadId));
+      expect(lead).toMatchObject({
+        id: remoteRecordId(hostId, "lead"),
+        indexedSessionId: remoteRecordId(hostId, "native-lead"),
+        indexedSessionIds: (hostId === "host-a"
+          ? ["native-lead"]
+          : multiAliasLead.indexedSessionIds
+        ).map((alias) => remoteRecordId(hostId, alias)),
+        remote: { host_id: hostId, original_id: "lead" },
+      });
+    }
+    expect(
+      sessions.some(({ indexedSessionIds }) => indexedSessionIds?.includes("native-lead")),
+    ).toBe(false);
+    const cached = useRemoteCatalogStore.getState().catalogs;
+    expect(cached["host-a"].sessions[0]).toMatchObject(scalarLead);
+    expect(cached["host-a"].sessions[0].indexedSessionIds).toBeUndefined();
+    expect(cached["host-b"].sessions[0]).toMatchObject(multiAliasLead);
+  });
+
   it("keeps a server-projected managed native alias across parsing, namespace and directory filtering", async () => {
     const nativeId = "managed-native-index";
     // The host has already verified ownership and folded aliases into this native index record.

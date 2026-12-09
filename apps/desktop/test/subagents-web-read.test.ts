@@ -176,9 +176,29 @@ function fixture() {
   );
   cleanups.push(() => web.closeAsync());
   const list = () => web.request({ operation: "subagents", sessionId }) as Promise<SubagentCatalog>;
+  const readLive = () =>
+    web.request({ operation: "live", sessionId, experimentalEnabled: true }) as Promise<{
+      runtimeBootId: string;
+      revision: number;
+      executionMode: string;
+      reason: string | null;
+    }>;
+  const follow = async () => {
+    const { runtimeBootId, revision } = await readLive();
+    expect(
+      await web.request({
+        operation: "codex-follow-desktop",
+        sessionId,
+        runtimeBootId,
+        expectedRevision: revision,
+      }),
+    ).toEqual({ followed: true });
+  };
   return {
     web,
     list,
+    readLive,
+    follow,
     update,
     child,
     transcript,
@@ -197,9 +217,16 @@ describe("read-only subagents through WebReadRequests", () => {
   it("connects verified Codex child history to the resident follower and keeps background runs across parent turns", async () => {
     const f = fixture();
     expect((await f.list()).agents[0].status).toBe("unknown");
-    expect(
-      await f.web.request({ operation: "live", sessionId: f.sessionId, experimentalEnabled: true }),
-    ).toMatchObject({ executionMode: "codex-follower", status: "running" });
+    expect(await f.readLive()).toMatchObject({
+      executionMode: "codex-managed",
+      reason: "codex-owner-busy",
+    });
+    expect((await f.list()).agents[0].status).toBe("unknown");
+    await f.follow();
+    expect(await f.readLive()).toMatchObject({
+      executionMode: "codex-follower",
+      status: "running",
+    });
     expect((await f.list()).agents[0].status).toBe("running");
     f.update(null);
     expect((await f.list()).agents[0].status).toBe("running");
@@ -232,7 +259,7 @@ describe("read-only subagents through WebReadRequests", () => {
   });
   it("drops child liveness when the follower owner changes on the same socket", async () => {
     const f = fixture();
-    await f.web.request({ operation: "live", sessionId: f.sessionId, experimentalEnabled: true });
+    await f.follow();
     expect((await f.list()).agents[0].status).toBe("running");
     f.replaceOwner();
     expect((await f.list()).agents[0].status).toBe("unknown");
@@ -240,7 +267,7 @@ describe("read-only subagents through WebReadRequests", () => {
   });
   it("drops child liveness immediately when the resident follower connection is lost", async () => {
     const f = fixture();
-    await f.web.request({ operation: "live", sessionId: f.sessionId, experimentalEnabled: true });
+    await f.follow();
     expect((await f.list()).agents[0].status).toBe("running");
     f.bridge.connected = false;
     expect((await f.list()).agents[0].status).toBe("unknown");

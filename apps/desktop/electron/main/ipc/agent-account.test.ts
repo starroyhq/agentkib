@@ -1,15 +1,12 @@
 import { expect, it, vi } from "vitest";
-import { registerAgentAccountIpc } from "./agent-account";
+import { agentAccountHandler } from "./agent-account";
 import type { TrustedIpcHandler } from "./registrar";
 
 it("accepts only the main window's own frame for provider login", () => {
-  const handle = vi.fn<(channel: string, handler: TrustedIpcHandler) => void>();
   const authorized = vi.fn<() => boolean>().mockReturnValue(false);
   const request = vi.fn().mockResolvedValue({ started: "terminal" });
-  registerAgentAccountIpc(handle, authorized, () => ({ request }));
-  const [channel, invoke] = handle.mock.calls[0]!;
+  const invoke = agentAccountHandler(authorized, () => ({ request }));
   const event = {} as Parameters<TrustedIpcHandler>[0];
-  expect(channel).toBe("agentkib:home:agent-account");
   expect(() => invoke(event, { agent: "codex", action: "login" })).toThrow(
     "agent_account_untrusted_renderer",
   );

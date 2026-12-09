@@ -20,7 +20,6 @@ export const QUIT_ADMISSION_LEASE_MS = 10_000;
 export const LOCAL_RUNTIME_PRESENCE = "localRuntime.presence";
 export const LOCAL_RUNTIME_PRESENCE_CHANGED = "localRuntime.presenceChanged";
 export const LOCAL_RUNTIME_AGENT_ACCOUNT = "localRuntime.agentAccount";
-export const AGENT_ACCOUNT_IPC = "agentkib:home:agent-account";
 const localAgentAccountProviders = [
   "codex",
   "claude-code",

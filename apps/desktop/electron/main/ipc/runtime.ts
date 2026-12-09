@@ -16,7 +16,7 @@ import { RUNTIME_METHODS } from "../../generated/runtime-protocol";
 import type { RuntimeHost } from "../runtime-host";
 import { createIpcRegistrar } from "./registrar";
 import { registerDiagnosticsIpc } from "./diagnostics";
-import { registerAgentAccountIpc } from "./agent-account";
+import { agentAccountHandler } from "./agent-account";
 import { openMcpConfiguration } from "./mcp-open-configuration";
 import { verifiedCursorBridgeBundle } from "../cursor-bridge-bundle";
 import {
@@ -59,13 +59,12 @@ export function registerRuntimeIpc({
 }: RuntimeIpcOptions): void {
   const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime });
   registerDiagnosticsIpc(handle, dataDir);
-  registerAgentAccountIpc(
-    handle,
-    (event) => {
+  handle(
+    "agentkib:home:agent-account",
+    agentAccountHandler((event) => {
       const contents = mainWindow?.()?.webContents;
       return !!contents && event.sender === contents && event.senderFrame === contents.mainFrame;
-    },
-    runtime,
+    }, runtime),
   );
   forward("agentkib:home:provider-policy", RUNTIME_METHODS.agentProviderPolicy, (request) =>
     requireObject(request, "request"),

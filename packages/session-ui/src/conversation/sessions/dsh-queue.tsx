@@ -52,7 +52,12 @@ import { useSessionPlatform } from "../../session-platform";
 import { sessionCopy, sessionCopyForSurface } from "./session-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
-import { latestSessionSchedule, showsPausedSessionQueue } from "./session-unavailable-slot";
+import { latestSessionSchedule } from "./session-unavailable-slot";
+import {
+  isQueueResumable,
+  sessionStopPausesQueue,
+  type InlineQueueSnapshot,
+} from "./inline-queue-state";
 import "./inline-send-queue.css";
 
 export const InlineQueueRecoveryContext = createContext<
@@ -81,10 +86,14 @@ export function SessionSendQueue({
   agent,
   session,
   composerLocked = false,
+  reloadSignal = 0,
+  onSnapshotChange,
 }: {
   agent: SessionQueuePanelAgent;
   session: SendQueueSession;
   composerLocked?: boolean;
+  reloadSignal?: number;
+  onSnapshotChange?: (snapshot: InlineQueueSnapshot | undefined) => void;
 }) {
   const {
     kind,
@@ -140,7 +149,7 @@ export function SessionSendQueue({
   const text = edit?.authority === authority ? edit.text : "";
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
-  const readKey = JSON.stringify([reload, automaticTurn, schedule?.revision]);
+  const readKey = JSON.stringify([reload, reloadSignal, automaticTurn, schedule?.revision]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
   // Dispatch is tracked by the active turn. Keep the full snapshot when verifying a locked writer.
@@ -199,6 +208,7 @@ export function SessionSendQueue({
     copy.queueTooLarge,
     copy.unavailableQueue,
   ]);
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
   const queueActionAvailable = (action: QueueControl) =>
     !!(
@@ -207,15 +217,20 @@ export function SessionSendQueue({
       capabilities.features[`queue-${action}`]?.available
     );
   const hasRows = !!rows?.length;
+  const hasPendingItems = !!queue?.data.some((item) => item.status !== "dispatched");
   const retryRead = online && !locked && current?.retryable === true;
-  const resumeQueue =
-    (queuePaused || showsPausedSessionQueue(schedule, live)) &&
-    !schedule?.requiresReconcile &&
-    !(schedule?.reason === "usage-limit" && live?.usageLimit?.continueAt != null) &&
-    queueActionAvailable("resume") &&
-    !!queue?.data.some((item) => item.status !== "dispatched");
+  const resumeQueue = isQueueResumable({
+    sessionId: selected,
+    access,
+    live,
+    capabilities,
+    queue,
+    queueActionAllowed: queueActionGranted(panel, "resume", access),
+    readError: Boolean(error),
+  });
   const queueAction = resumeQueue ? "resume" : "pause";
   const toggleQueue =
+    !stopPausesQueue &&
     !locked &&
     hasRows &&
     !error &&
@@ -223,12 +238,26 @@ export function SessionSendQueue({
     live?.state?.lease.reason !== "takeover-unconfirmed" &&
     (resumeQueue || (!queuePaused && queueActionAvailable("pause")));
   const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
-  const inlineRecovery = (resumeQueue && toggleQueue) || (hasRows && retryRead);
+  const inlineRecovery =
+    !stopPausesQueue && ((resumeQueue && toggleQueue) || (hasRows && retryRead));
   useLayoutEffect(() => {
     if (!inlineRecovery || !reportInlineRecovery) return;
     reportInlineRecovery(selected);
     return () => reportInlineRecovery(undefined);
   }, [inlineRecovery, reportInlineRecovery, selected]);
+  useLayoutEffect(() => {
+    onSnapshotChange?.(
+      current
+        ? { sessionId: selected, queue, hasPendingItems, error, fresh, retryRead }
+        : undefined,
+    );
+  }, [onSnapshotChange, current, selected, queue, hasPendingItems, error, fresh, retryRead]);
+  useLayoutEffect(
+    () => () => {
+      onSnapshotChange?.(undefined);
+    },
+    [onSnapshotChange],
+  );
   if (!panel) return null;
   const reorderable = reorderableQueueItems(rows, panel);
   const enabled = (action: QueueControl) =>
@@ -277,20 +306,28 @@ export function SessionSendQueue({
   if (!hasRows && !retryRead) return null;
   const showResume = toggleQueue && resumeQueue;
   const ActionIcon = retryRead ? RotateCw : showResume ? Play : Pause;
+  const retryLabel = composerLayoutCopy[locale].retry;
   const actionLabel = retryRead
-    ? composerLayoutCopy[locale].retry
+    ? retryLabel
     : showResume
       ? agentCopy.resumeQueueAction
       : agentCopy.pauseQueue;
   const compactLabel = retryRead ? actionLabel : agentCopy.queueShort;
   const actionEnabled = retryRead ? fresh : enabled(queueAction);
-  const showBay = toggleQueue || retryRead;
+  const showBay = !stopPausesQueue && (toggleQueue || retryRead);
+  const inlineRetryOnly = stopPausesQueue && retryRead;
+  const isPausedVisual = stopPausesQueue
+    ? hasRows &&
+      !retryRead &&
+      (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
+    : showResume;
+  const showRowNumbers = stopPausesQueue || showBay;
   return (
     // Opaque: the conversation scrolls behind the composer area.
     <div
       role="region"
       aria-label={copy.queue}
-      data-tone={retryRead ? "retry" : showResume ? "paused" : "running"}
+      data-tone={retryRead ? "retry" : isPausedVisual ? "paused" : "running"}
       className={`inline-send-queue @container overflow-hidden border bg-card text-sm ${composerLocked ? "rounded-2xl" : "mx-4 -mb-6 rounded-t-2xl border-b-0"}`}
     >
       <div className={`grid ${showBay ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-1"}`}>
@@ -354,7 +391,7 @@ export function SessionSendQueue({
                   key={item.id}
                   className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
                 >
-                  {showBay ? (
+                  {showRowNumbers ? (
                     <span
                       aria-hidden="true"
                       className="inline-queue-number mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums @min-[460px]:mr-0"
@@ -505,24 +542,56 @@ export function SessionSendQueue({
                           </Button>
                         </>
                       )}
+                      {inlineRetryOnly && index === 0 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                          aria-label={retryLabel}
+                          title={fresh ? retryLabel : undefined}
+                          disabled={!fresh}
+                          onClick={() => setReload((value) => value + 1)}
+                        >
+                          <RotateCw size={15} aria-hidden="true" />
+                        </Button>
+                      )}
                     </>
                   )}
                 </li>
               );
             })}
           </ul>
-          {error && (
-            <p
-              role="status"
-              className={
-                hasRows
-                  ? "sr-only"
-                  : "flex min-h-10 items-center px-3 py-2.5 text-xs text-muted-foreground"
-              }
-            >
-              {error}
-            </p>
-          )}
+          {error &&
+            (inlineRetryOnly && !hasRows ? (
+              <div className="flex min-h-10 items-center justify-between gap-2 px-3 py-1.5">
+                <p role="status" className="min-w-0 truncate text-xs text-muted-foreground">
+                  {error}
+                </p>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="h-[26px] shrink-0 gap-1 rounded-[7px] px-2.5 text-xs font-medium"
+                  disabled={!fresh}
+                  onClick={() => setReload((value) => value + 1)}
+                >
+                  <RotateCw size={12} aria-hidden="true" />
+                  {retryLabel}
+                </Button>
+              </div>
+            ) : (
+              <p
+                role="status"
+                className={
+                  hasRows
+                    ? "sr-only"
+                    : "flex min-h-10 items-center px-3 py-2.5 text-xs text-muted-foreground"
+                }
+              >
+                {error}
+              </p>
+            ))}
           {!composerLocked && <div aria-hidden="true" className="h-6 shrink-0" />}
         </div>
       </div>

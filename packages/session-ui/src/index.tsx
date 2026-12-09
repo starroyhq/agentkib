@@ -114,7 +114,19 @@ export {
 } from "./conversation/sessions/session-copy";
 export { composerLayoutCopy, composerTerm } from "./conversation/sessions/composer-layout-copy";
 export { sessionAgentCopy } from "./conversation/sessions/session-agent-copy";
-export { SessionSendQueue, useBasicSendQueue } from "./conversation/sessions/dsh-queue";
+export {
+  InlineQueueRecoveryContext,
+  SessionSendQueue,
+  useBasicSendQueue,
+} from "./conversation/sessions/dsh-queue";
+export {
+  isQueueResumable,
+  sessionStopPausesQueue,
+  STOP_PAUSES_QUEUE_FEATURE,
+  STOP_TO_RESUME_GUARD_MS,
+  type InlineQueueSnapshot,
+  type QueueResumableInput,
+} from "./conversation/sessions/inline-queue-state";
 export { SessionTools, type SessionToolsProps } from "./conversation/sessions/session-tools";
 export {
   SessionComposer,

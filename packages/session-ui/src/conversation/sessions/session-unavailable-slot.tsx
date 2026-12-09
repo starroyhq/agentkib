@@ -18,6 +18,7 @@ import {
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
+import { isQueueResumable } from "./inline-queue-state";
 
 const slotCopy = {
   "zh-CN": {
@@ -181,8 +182,6 @@ export function SessionUnavailableSlot({
   );
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
-  const resumeFeature =
-    capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -208,21 +207,22 @@ export function SessionUnavailableSlot({
   const resuming = resumingScope === scheduleScope;
   const queuePaused =
     !inlineQueueRecovery &&
-    showsPausedSessionQueue(schedule, selectedLive) &&
-    access.status === "approved" &&
-    access.device?.advancedControl === true &&
-    (hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed");
+    isQueueResumable({
+      sessionId,
+      access,
+      live: selectedLive,
+      capabilities,
+      hasPendingQueue,
+    });
   const canResume = !!(
     queuePaused &&
     runSessionAction &&
-    access.experimentalEnabled &&
     online &&
     controlReady &&
     !busy &&
     resumingScope === undefined &&
     !writerBlocked &&
-    !blocksOutcome?.("queue-resume") &&
-    resumeFeature?.available === true
+    !blocksOutcome?.("queue-resume")
   );
 
   useEffect(() => {

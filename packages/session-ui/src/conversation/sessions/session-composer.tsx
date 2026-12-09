@@ -8,6 +8,7 @@ import {
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -18,6 +19,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import { isWriterUnconfirmed } from "../../agents/claude-code/session-reconcile";
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
@@ -100,7 +102,14 @@ import {
   type ContinuationComposerDraft,
   type MoveForkAttachments,
 } from "./continuation-draft";
-import { SessionSendQueue } from "./dsh-queue";
+import { InlineQueueRecoveryContext, SessionSendQueue } from "./dsh-queue";
+import {
+  isQueueResumable,
+  sessionStopPausesQueue,
+  useStopToResumeGuard,
+  type InlineQueueSnapshot,
+} from "./inline-queue-state";
+import { sessionAgentCopy } from "./session-agent-copy";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
@@ -288,6 +297,10 @@ export function SessionComposer({
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
   const [waitingForSettings, setWaitingForSettings] = useState(false);
+  const [queueSnapshot, setQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const [queueReload, setQueueReload] = useState(0);
+  const [resumingQueue, setResumingQueue] = useState(false);
+  const resumingQueueRef = useRef(false);
   const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
@@ -512,6 +525,8 @@ export function SessionComposer({
     if (!restrictedPlan) setAddMenuScope(undefined);
     setSubmitted(false);
     setWaitingForSettings(false);
+    setResumingQueue(false);
+    resumingQueueRef.current = false;
     firstMessage.current = undefined;
     submitPending.current = false;
     pendingAcceptedCleanup.current = false;
@@ -1035,10 +1050,112 @@ export function SessionComposer({
   }, [retryRef]);
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
+  const showResuming = useDelayedBusy(resumingQueue);
+  const selectedLive = live?.sessionId === selected ? live : undefined;
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
+  const activeQueueSnapshot = queueSnapshot?.sessionId === selected ? queueSnapshot : undefined;
+  const queueResumable =
+    stopPausesQueue &&
+    !providerDisabled &&
+    isQueueResumable({
+      sessionId: selected,
+      access,
+      live: selectedLive,
+      capabilities,
+      queue: activeQueueSnapshot?.queue,
+      queueActionAllowed:
+        queuePanel?.surface === "managed" && queueActionGranted(queuePanel, "resume", access),
+      readError: Boolean(activeQueueSnapshot?.error),
+    });
+  const isReadOnlyReplacement =
+    !renderWriteLock &&
+    !!resume?.loadResumeCommand &&
+    display.continuation === "view-only" &&
+    !workspaceResume &&
+    !composerCapabilities.settingsReadable &&
+    !composerCapabilities.resourcesReadable &&
+    !localGoal &&
+    !uploads.length &&
+    !resources.length &&
+    !startupGoal;
+  const composerRendered = !renderWriteLock && !isReadOnlyReplacement;
+  const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
+  const composerOwnsQueueRecovery =
+    stopPausesQueue &&
+    composerRendered &&
+    (queueResumable ||
+      Boolean(activeQueueSnapshot?.retryRead && activeQueueSnapshot.hasPendingItems));
+  useLayoutEffect(() => {
+    if (!composerOwnsQueueRecovery || !reportInlineRecovery) return;
+    reportInlineRecovery(selected);
+    return () => reportInlineRecovery(undefined);
+  }, [composerOwnsQueueRecovery, reportInlineRecovery, selected]);
+
+  const draftEmpty =
+    !draft.trim() &&
+    uploads.length === 0 &&
+    resources.length === 0 &&
+    historyReferences.length === 0;
+  const sessionStatus =
+    selectedLive?.status ??
+    (capabilities?.sessionId === selected ? capabilities.status : undefined);
+  const sessionIdle =
+    !followUp &&
+    sessionStatus === "idle" &&
+    !isWriterUnconfirmed(selectedLive, capabilities, selected);
+  const showResumePrimary =
+    stopPausesQueue && sessionIdle && draftEmpty && !stopping && !writeLockLabel && queueResumable;
+  const {
+    cooling: resumeCooling,
+    arm: armStopGuard,
+    disarm: disarmStopGuard,
+  } = useStopToResumeGuard({
+    sessionId: selected,
+    showResume: showResumePrimary,
+    draftEmpty,
+  });
+  const resumeActionDisabled =
+    !online ||
+    !controlReady ||
+    busy ||
+    submitted ||
+    resumingQueue ||
+    !access?.experimentalEnabled ||
+    !!session.blocksOutcome?.("queue-resume");
+  async function resumeQueue() {
+    if (resumeActionDisabled || resumeCooling || resumingQueueRef.current) return;
+    resumingQueueRef.current = true;
+    setResumingQueue(true);
+    const requestGeneration = generation.current;
+    try {
+      if (await runSessionAction("queue-resume")) {
+        if (requestGeneration === generation.current) setQueueReload((value) => value + 1);
+      }
+    } finally {
+      resumingQueueRef.current = false;
+      if (requestGeneration === generation.current) setResumingQueue(false);
+    }
+  }
   const standardPrimaryAction = stopping ? (
-    <ComposerPrimaryAction kind="stop" label={t.stop} onStop={() => void control("stop")} />
+    <ComposerPrimaryAction
+      kind="stop"
+      label={t.stop}
+      onStop={() => {
+        if (stopPausesQueue && draftEmpty) armStopGuard();
+        void control("stop");
+      }}
+    />
   ) : writeLockLabel ? (
     <ComposerPrimaryStatus label={writeLockLabel} />
+  ) : showResumePrimary ? (
+    <ComposerPrimaryAction
+      kind="resume"
+      label={sessionAgentCopy[locale].resumeQueueAction}
+      cooling={resumeCooling}
+      loading={showResuming}
+      disabled={resumeActionDisabled}
+      onResume={() => void resumeQueue()}
+    />
   ) : (
     <ComposerPrimaryAction
       label={runningReady ? runningLabel : t.send}
@@ -1057,18 +1174,7 @@ export function SessionComposer({
       {standardPrimaryAction}
     </>
   );
-  if (
-    !renderWriteLock &&
-    resume?.loadResumeCommand &&
-    display.continuation === "view-only" &&
-    !workspaceResume &&
-    !composerCapabilities.settingsReadable &&
-    !composerCapabilities.resourcesReadable &&
-    !localGoal &&
-    !uploads.length &&
-    !resources.length &&
-    !startupGoal
-  ) {
+  if (isReadOnlyReplacement) {
     return (
       <SessionReadOnly
         session={session}
@@ -1096,6 +1202,7 @@ export function SessionComposer({
           value: composerValue,
           onChange: (event) => {
             draftEdits.current++;
+            if (event.currentTarget.value.trim()) disarmStopGuard();
             setMessage(event.currentTarget.value);
           },
           placeholder: planState.on
@@ -1134,7 +1241,10 @@ export function SessionComposer({
           label: copy.attachment,
           disabled: !uploadPermission || busy || submitted || sendOutcomePending,
           scope: addActionsScope,
-          onFiles: add,
+          onFiles: (files) => {
+            if (files.length) disarmStopGuard();
+            void add(files);
+          },
         }}
         readClipboardFiles={desktop?.readClipboardFiles}
         beforeEditor={
@@ -1336,6 +1446,8 @@ export function SessionComposer({
           key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
           agent={queuePanel.agent}
           composerLocked={!!renderWriteLock}
+          reloadSignal={queueReload}
+          onSnapshotChange={setQueueSnapshot}
         />
       )}
       {renderWriteLock?.(

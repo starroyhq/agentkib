@@ -1422,3 +1422,121 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     ).toEqual(["prompt", "Read", "claude-update", "Write", "final-answer"]);
   },
 );
+
+describe("P31 paired Web inline queue and four-state composer primary action", () => {
+  it("moves whole-queue resume into the composer ▶, removes the queue left bay, keeps Slot B deduplicated while typing, and hands off to Slot B when read-only", async () => {
+    const runSessionAction = vi.fn(async () => ({ accepted: true }));
+    let draftMessage = "";
+    const queueItems = [{ id: "web-q-1", status: "pending", text: "Deploy paired web build" }];
+    const queueRead = vi.fn(async () => ({
+      sessionId: "first",
+      paused: true,
+      requiresResume: true,
+      data: queueItems,
+    }));
+
+    function buildState(overrides: Record<string, unknown> = {}) {
+      return {
+        ...state,
+        online: true,
+        controlReady: true,
+        busy: false,
+        canSend: true,
+        canStop: false,
+        message: draftMessage,
+        setMessage: (next: string) => {
+          draftMessage = next;
+        },
+        current: { ...state.current!, agent: "claude-code" },
+        access: {
+          ...state.access!,
+          status: "approved",
+          experimentalEnabled: true,
+          device: { id: "device", accessMode: "full", advancedControl: true, send: true },
+        },
+        live: {
+          sessionId: "first",
+          executionMode: "claude-managed",
+          status: "idle",
+          revision: 4,
+          sendEnabled: true,
+          approvals: [],
+          schedule: { paused: true, reason: "cancelled", revision: 4 },
+        },
+        capabilities: {
+          sessionId: "first",
+          status: "idle",
+          features: {
+            "queue-list": { available: true },
+            "queue-delete": { available: true },
+            "queue-pause": { available: false },
+            "queue-resume": { available: true },
+            "stop-pauses-queue": { available: true },
+          },
+        },
+        client: { sessionQueue: queueRead },
+        runSessionAction,
+        ...overrides,
+      } as unknown as ReturnType<typeof useSession>;
+    }
+
+    state = buildState();
+    const { container, rerender } = render(<SessionReader />);
+    const resumeBtn = await screen.findByRole("button", { name: "恢复队列" });
+    expect(resumeBtn).toHaveAttribute("data-kind", "resume");
+    expect(resumeBtn).toHaveAttribute("type", "button");
+    expect(resumeBtn).toBeEnabled();
+
+    // Queue card has NO left control bay and NO whole-queue Pause/Resume button; amber paused tone + index 1.
+    const queueRegion = screen.getByRole("region", { name: "待发队列" });
+    expect(queueRegion).toHaveAttribute("data-tone", "paused");
+    expect(queueRegion.querySelector(".inline-queue-control")).toBeNull();
+    expect(within(queueRegion).queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(within(queueRegion).queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
+    expect(queueRegion.querySelector(".inline-queue-number")).toHaveTextContent("1");
+
+    // Slot B does NOT render a duplicate Resume button.
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+
+    // Empty draft Enter inside textarea does NOT trigger queue-resume.
+    const editor = screen.getByRole("textbox");
+    act(() => {
+      fireEvent.keyDown(editor, { key: "Enter" });
+    });
+    expect(runSessionAction).not.toHaveBeenCalled();
+
+    // Typing switches ▶ -> ↑ without Slot B popping out a Resume button.
+    draftMessage = "New web message";
+    state = buildState();
+    rerender(<SessionReader />);
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(container.querySelector('[data-slot="composer-primary-action"]')).toHaveAttribute(
+      "data-kind",
+      "send",
+    );
+
+    // Clearing draft restores ▶; clicking ▶ calls queue-resume.
+    draftMessage = "";
+    state = buildState();
+    rerender(<SessionReader />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "恢复队列" }));
+      await Promise.resolve();
+    });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+
+    // When the paired Web composer is replaced by read-only footer, Slot B shows the single Resume button.
+    state = buildState({
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: { id: "device", accessMode: "limited", advancedControl: true, send: false },
+      },
+    });
+    rerender(<SessionReader />);
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+  });
+});

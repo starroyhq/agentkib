@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -67,19 +67,39 @@ function discover(store: BackendStore) {
   );
 }
 
-it("keeps filesystem probes outside the discovery write lock", () => {
-  const { store } = fixture();
+it("projects unplug and remount at discovery boundaries without checking the disk on read", () => {
+  const { directory, workspace, store, id } = fixture();
+  const unplugged = path.join(directory, "unplugged");
+  discover(store);
+
+  renameSync(workspace, unplugged);
+  vi.clearAllMocks();
+  expect(store.getWorkspace(id)).toMatchObject({ status: "healthy" });
+  expect(store.listWorkspaces()).toMatchObject([{ id, status: "healthy" }]);
+  expect(isDirectory).not.toHaveBeenCalled();
+
+  discover(store);
+  expect(store.getWorkspace(id)).toMatchObject({ status: "attention" });
+  renameSync(unplugged, workspace);
+  expect(store.getWorkspace(id)).toMatchObject({ status: "attention" });
+  discover(store);
+  expect(store.getWorkspace(id)).toMatchObject({ status: "healthy" });
+});
+
+it("keeps filesystem probes out of visibility reads and the discovery write lock", () => {
+  const { store, id } = fixture();
   store.sql.run(
     "INSERT INTO schema_meta(key,value) VALUES (?,'complete')",
     explicitWorkspacePrefillKey,
   );
 
-  const lockedProbes: string[] = [];
+  const phases: string[] = [];
+  let reading = false;
   function watch<Args extends unknown[], Result>(name: string, probe: (...args: Args) => Result) {
     const mocked = vi.mocked(probe);
     const original = mocked.getMockImplementation()!;
     mocked.mockImplementation((...args: Args) => {
-      if (store.sql.database.isTransaction) lockedProbes.push(name);
+      if (reading || store.sql.database.isTransaction) phases.push(name);
       return original(...args);
     });
     cleanups.unshift(() => mocked.mockReset());
@@ -90,7 +110,9 @@ it("keeps filesystem probes outside the discovery write lock", () => {
   watch("linked checkouts", linkedWorkspaceCheckouts);
 
   discover(store);
-  expect(lockedProbes).toEqual([]);
+  reading = true;
+  expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([id]));
+  expect(phases).toEqual([]);
 });
 
 it("does not check availability of unrelated dormant rows on catalog reads", () => {

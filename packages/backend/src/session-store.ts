@@ -31,6 +31,7 @@ type AttributableWorkspace = { id: string; path: string };
 export interface SessionStoreOwnership {
   attributableWorkspaces?: () => readonly AttributableWorkspace[];
   explicitCatalog?: () => boolean;
+  nonProjectDirectory?: (path: string) => boolean;
   /** The currently assigned owner for each pinned indexed session ID. */
   pinnedWorkspaces?: () => ReadonlyMap<string, string>;
 }
@@ -404,9 +405,15 @@ export class SessionStore {
     return this.ownership.explicitCatalog?.() === true;
   }
   registeredWorkspaces(): readonly AttributableWorkspace[] {
+    const explicit = this.explicitCatalog();
     return this.sql
-      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
-      .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }));
+      .rows(
+        `SELECT id,canonical_path FROM workspaces
+         ${explicit ? "WHERE canonical_path NOT IN (SELECT home FROM agent_installations WHERE home IS NOT NULL)" : ""}
+         ORDER BY length(canonical_path) DESC,id`,
+      )
+      .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }))
+      .filter(({ path }) => !explicit || !this.ownership.nonProjectDirectory?.(path));
   }
   owner(workspace: string, attributable?: readonly AttributableWorkspace[]): SessionOwner {
     if (this.explicitCatalog()) return { id: workspace, aliases: [] };

@@ -33,6 +33,13 @@ import {
 } from "./workspaces";
 
 type Row = Record<string, unknown>;
+type WorkspaceFilesystem = {
+  observedAt: string;
+  identities: ReadonlyMap<string, string>;
+  unavailable: ReadonlySet<string>;
+  nonProjects: ReadonlySet<string>;
+  checkouts: ReadonlyMap<string, ReturnType<typeof linkedWorkspaceCheckouts>>;
+};
 
 export { explicitWorkspacePrefillKey };
 const manualSource = `EXISTS (
@@ -60,6 +67,7 @@ const unambiguousRegistration = `NOT EXISTS (
 /** Own workspace/discovery writes while the remaining modules continue to share schema 15. */
 export class WorkspaceStore {
   #freshPrefill?: ExplicitWorkspacePrefillOptions;
+  #filesystem?: WorkspaceFilesystem;
 
   constructor(
     readonly database: DatabaseSync,
@@ -87,6 +95,19 @@ export class WorkspaceStore {
     );
   }
 
+  directoryUnavailable(location: string): boolean {
+    return this.#filesystem?.unavailable.has(location) ?? false;
+  }
+
+  isNonProjectDirectory(location: string): boolean {
+    const filesystem = this.#filesystem;
+    return (
+      filesystem?.nonProjects.has(
+        filesystem.identities.get(location) ?? lexicalPathIdentity(location),
+      ) ?? false
+    );
+  }
+
   /** Visibility drives enumeration. Registration and permission checks keep their full view. */
   catalogWorkspaceIds(authorized?: ReadonlySet<string>): Set<string> {
     const rows = this.#rows(
@@ -100,10 +121,15 @@ export class WorkspaceStore {
         rows.map(({ id }) => String(id)).filter((id) => !authorized || authorized.has(id)),
       );
     // A grant for a primary checkout does not grant any of its linked checkouts.
-    const manual = rows.filter((row) => row.manual === 1n);
-    const { groups, linked } = linkedWorkspaceCheckouts(
-      manual.map(({ canonical_path }) => String(canonical_path)),
-    );
+    const groups = new Set<string>();
+    const linked = new Set<string>();
+    for (const row of rows) {
+      if (row.manual !== 1n) continue;
+      const checkout = this.#filesystem?.checkouts.get(String(row.canonical_path));
+      if (!checkout) continue;
+      for (const group of checkout.groups) groups.add(group);
+      for (const location of checkout.linked.keys()) linked.add(location);
+    }
     return new Set(
       rows.flatMap((row) => {
         const id = String(row.id);
@@ -111,8 +137,8 @@ export class WorkspaceStore {
         if (row.excluded === 1n && row.manual !== 1n) return [];
         const location = String(row.canonical_path);
         return row.manual === 1n ||
-          linked.has(pathIdentity(location)) ||
-          (groups.has(String(row.repository_group_id)) && !isDirectory(location))
+          linked.has(this.#filesystem?.identities.get(location) ?? lexicalPathIdentity(location)) ||
+          (groups.has(String(row.repository_group_id)) && this.directoryUnavailable(location))
           ? [id]
           : [];
       }),
@@ -397,11 +423,12 @@ export class WorkspaceStore {
     const identity = (location: string) =>
       identities.get(location) ?? lexicalPathIdentity(location);
     const probePaths = new Set([...paths].filter(isProbeWorkspace));
-    const missingPaths = new Set(
-      explicitAtProbe ? [] : [...paths].filter((value) => !isDirectory(value)),
-    );
+    const unavailable = new Set([...paths].filter((value) => !isDirectory(value)));
     const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
     const planned = new Set(plan.workspaces.map((workspace) => identity(workspace.path)));
+    // Discovery owns these file facts. Reads and writes use the last complete observation.
+    const nonProjects = new Set([...plan.managed_homes, ...[...probePaths].map(identity)]);
+    this.#filesystem = { observedAt: utcNow(), identities, unavailable, checkouts, nonProjects };
     return this.#writeRegistry(
       () => {
         const errors = [...snapshot.errors];
@@ -465,7 +492,7 @@ export class WorkspaceStore {
             )
               return true;
           }
-          return !row.manual && missingPaths.has(value);
+          return !row.manual && unavailable.has(value);
         });
         for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
         this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");

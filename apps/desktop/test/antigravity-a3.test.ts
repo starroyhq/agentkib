@@ -46,6 +46,7 @@ import { WebReadRequests } from "../../../packages/backend/src/web-read";
 vi.mock(import("../../../packages/backend/src/agents/acp/native-launch"), async (original) => ({
   ...(await original()),
   prepareAntigravityControlLaunch: vi.fn(async () => ({})),
+  prepareAntigravityLaunch: vi.fn(async () => ({})),
 }));
 
 type Frame = { method?: string; id?: number; params?: Record<string, unknown>; result?: unknown };
@@ -73,6 +74,7 @@ function acpPeer(
   nativeConfig: Record<string, string>,
   afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
   loadHistory = false,
+  listSessions?: (cwd: unknown) => View[],
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -109,9 +111,14 @@ function acpPeer(
           result: {
             protocolVersion: 1,
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
-            agentCapabilities: { sessionCapabilities: { resume: {} }, loadSession: loadHistory },
+            agentCapabilities: {
+              sessionCapabilities: { resume: {}, ...(listSessions && { list: {} }) },
+              loadSession: loadHistory || !!listSessions,
+            },
           },
         });
+      if (frame.method === "session/list" && listSessions)
+        send({ id: frame.id, result: { sessions: listSessions(frame.params?.cwd) } });
       if (frame.method === "session/resume")
         send({
           id: frame.id,
@@ -258,11 +265,10 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
-  let beforeResolve: ((id: string) => Promise<void>) | undefined;
   let useNativeResolution = false;
+  let listSessions: ((cwd: unknown) => View[]) | undefined;
   const resolveNative = readers.resolve.bind(readers);
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
-    if (beforeResolve) await beforeResolve(id);
     if (useNativeResolution) return resolveNative(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
@@ -273,7 +279,13 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
-    const peer = acpPeer(options, nativeConfig, afterConfigure, loadHistory);
+    const peer = acpPeer(
+      options,
+      nativeConfig,
+      afterConfigure,
+      loadHistory,
+      options?.deadline === undefined ? undefined : listSessions,
+    );
     peers.push(peer);
     return peer.client;
   });
@@ -410,8 +422,13 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
     omitNativeOption: (id: string) => {
       delete nativeConfig[id];
     },
-    beforeResolve: (barrier: typeof beforeResolve) => {
-      beforeResolve = barrier;
+    afterNextAttachment: (after: (attached: AntigravityManagedRunner) => void | Promise<void>) => {
+      const connect = AntigravityManagedRunner.connect.bind(AntigravityManagedRunner);
+      vi.spyOn(AntigravityManagedRunner, "connect").mockImplementationOnce(async (...args) => {
+        const attached = await connect(...args);
+        await after(attached);
+        return attached;
+      });
     },
     useNativeResolution: () => {
       useNativeResolution = true;
@@ -421,6 +438,23 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       };
       const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue(listing);
       return { list, listing };
+    },
+    useDirectoryPeer: async () => {
+      useNativeResolution = true;
+      const executable = join(root, "agy");
+      await writeFile(executable, "", { mode: 0o700 });
+      vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+        executable,
+        args: ["acp"],
+      });
+      listSessions = (cwd) => (cwd === workspace ? [{ sessionId: "test-worker", cwd }] : []);
+      return {
+        setListing: (list: typeof listSessions) => {
+          listSessions = list;
+        },
+        frames: () =>
+          peers.flatMap((peer) => peer.frames.filter(({ method }) => method === "session/list")),
+      };
     },
     updateCliVersion: (cli: string, cliDatabaseIdentity = "fixture-cli-db") =>
       trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
@@ -940,6 +974,151 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
   },
 );
 
+it("lists twice for cold Worker dispatch, then sends again on the resident without listing", async () => {
+  const f = await fixture({ offlineLead: true });
+  const directory = await f.useDirectoryPeer();
+  const run = f.makeRuntime("worker-native-directory");
+  await run.assign();
+  const before = directory.frames().length;
+
+  const first = await run.invoke("worker_send", { ...worker, text: "Cold send" });
+  expect(first).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+  const resident = f.peer("test-worker");
+  const prompt = await resident.prompt();
+  expect(prompt.params?.sessionId).toBe("test-worker");
+  expect(directory.frames().map(({ params }) => params?.cwd)).toEqual(
+    Array.from({ length: before + 2 }, () => f.store.workspacePath(workspaceId)),
+  );
+  resident.finish(prompt.id);
+  await run.waitLive(f.workerId, (view) => view.completedTurnId === String(prompt.id));
+  expect(directory.frames().length - before).toBe(2);
+
+  directory.setListing(() => []);
+  expect(await run.invoke("worker_send", { ...worker, text: "Warm send" })).toMatchObject({
+    accepted: true,
+    controlOutcome: "accepted",
+  });
+  expect(resident.prompts().map(promptText)).toEqual(["Cold send", "Warm send"]);
+  expect(directory.frames().length - before).toBe(2);
+  expect(f.peer("test-worker")).toBe(resident);
+  resident.finish(resident.prompts()[1]!.id);
+});
+
+it.each([
+  "CLI database identity",
+  "CLI database version",
+  "registered workspace",
+  "catalog workdir",
+  "catalog classification",
+  "native hint",
+  "launch policy",
+] as const)(
+  "rechecks the directory before dispatch when the resident's %s changes",
+  async (change) => {
+    let revision = 0;
+    vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+    const f = await fixture({ offlineLead: true });
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("worker-directory-changed");
+    await run.assign();
+    await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
+    const resident = f.peer("test-worker");
+    list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+
+    if (change === "CLI database identity") f.updateCliVersion("fixture-v1", "replacement");
+    if (change === "CLI database version") f.updateCliVersion("fixture-v2");
+    if (change === "launch policy") revision++;
+    if (change === "native hint")
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+    if (change === "catalog workdir")
+      f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", f.root, f.workerId);
+    if (change === "catalog classification")
+      f.store.sql.run("UPDATE conversation_sessions SET sidechain=1 WHERE id=?", f.workerId);
+    if (change === "registered workspace") {
+      // The old directory is now inside the new root, so mere containment still passes.
+      f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
+    }
+
+    expect(await run.invoke("worker_send", { ...worker, text: "Do not dispatch" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    });
+    expect(list).toHaveBeenCalledOnce();
+    expect(resident.prompts()).toEqual([]);
+  },
+);
+
+it.each([
+  ["registration", "session-unavailable"],
+  ["catalog workdir", "session-unavailable"],
+  ["catalog classification", "session-unavailable"],
+  ["CLI database identity", "session-open-elsewhere"],
+  ["policy", "stale-or-disabled-control"],
+  ["App trajectory", "request_failed"],
+] as const)(
+  "checks %s locally after resume and before accepting the runner",
+  async (change, reason) => {
+    let revision = 0;
+    vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+    const f = await fixture({ offlineLead: true });
+    const directory = await f.useDirectoryPeer();
+    const run = f.makeRuntime("worker-cold-local-check");
+    await run.assign();
+    const before = directory.frames().length;
+    f.afterNextAttachment(() => {
+      if (change === "registration")
+        f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
+      if (change === "catalog workdir")
+        f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", f.root, f.workerId);
+      if (change === "catalog classification")
+        f.store.sql.run("UPDATE conversation_sessions SET sidechain=1 WHERE id=?", f.workerId);
+      if (change === "CLI database identity") f.updateCliVersion("fixture-v2", "replacement");
+      if (change === "policy") revision++;
+      if (change === "App trajectory")
+        f.trajectory.mockReturnValue({
+          cli: "fixture-v1",
+          cliDatabaseIdentity: "fixture-cli-db",
+          appIde: "fixture-pb",
+        });
+    });
+    expect(await run.invoke("worker_send", { ...worker, text: "Do not dispatch" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+    });
+    expect(directory.frames().length - before).toBe(2);
+    expect(f.peer("test-worker").prompts()).toEqual([]);
+    expect(f.peer("test-worker").client.transportOpen).toBe(false);
+  },
+);
+
+it("refuses a resident prompt if the registered workspace changes at the native write boundary", async () => {
+  const f = await fixture({ offlineLead: true });
+  const { list } = f.useNativeResolution();
+  const run = f.makeRuntime("resident-write-binding-change");
+  await run.assign();
+  await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
+  const resident = f.peer("test-worker");
+
+  list.mockClear();
+  const prompt = resident.client.prompt.bind(resident.client);
+  vi.spyOn(resident.client, "prompt").mockImplementationOnce((...args) => {
+    f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
+    return prompt(...args);
+  });
+
+  const result = await run.invoke("worker_send", { ...worker, text: "Do not dispatch" });
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+  expect(resident.prompts()).toEqual([]);
+  expect(list).not.toHaveBeenCalled();
+});
+
 it("refuses before the prompt when the same listing failure happens during dispatch", async () => {
   const f = await fixture({ offlineLead: true });
   const { list } = f.useNativeResolution();
@@ -981,8 +1160,8 @@ it("checks for a newly opened App again after the next task passes eligibility",
       reason: "session-open-elsewhere",
       requestId: expect.any(String),
     });
-    // Initial live reuses its verified reader. Both write-phase checks still enumerate.
-    expect(list).toHaveBeenCalledTimes(2);
+    // The resident avoids enumeration, so the fresh writer check must still refuse it.
+    expect(list).not.toHaveBeenCalled();
     expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
     expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
   } finally {
@@ -991,8 +1170,6 @@ it("checks for a newly opened App again after the next task passes eligibility",
   const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
   expect(recentAntigravityAdmissions.map(({ stage, result }) => [stage, result])).toEqual([
     ["dispatch-check", "refused"],
-    ["native-list", "matched"],
-    ["native-list", "matched"],
     ["eligibility", "ready"],
     ["initial-live", "read"],
   ]);
@@ -1441,7 +1618,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       });
     const first = await settings();
     expect(first.available).toBe(true);
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
     expect(f.peers).toHaveLength(1);
     list.mockClear();
     f.updateCliVersion("new-file-stat", "different-database");
@@ -1449,10 +1626,10 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(second.available).toBe(true);
     expect(second.settingsScope).not.toBe(first.settingsScope);
     expect(f.peers).toHaveLength(2);
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
   });
 
-  it("keeps native list verification on writes and the existing active-runner controls", async () => {
+  it("skips lists on a resident send and keeps settings and active-runner controls", async () => {
     const f = await fixture();
     const { list } = f.useNativeResolution();
     const run = f.makeRuntime("resident-write-validation");
@@ -1469,7 +1646,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(await run.direct(f.workerId, "send", { text: "proven write" })).toMatchObject({
       accepted: true,
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).not.toHaveBeenCalled();
     list.mockClear();
     const peer = f.peer("test-worker");
     await peer.prompt();
@@ -2209,10 +2386,8 @@ describe("Antigravity A3 over isolated ACP", () => {
       }
       const before = await run.live(f.workerId);
       const advanced = Number(before.revision) + (warm ? 5 : 4);
-      f.beforeResolve(async (id) => {
-        if (id !== f.workerId || f.peers.length !== (warm ? 2 : 1)) return;
-        f.beforeResolve(undefined);
-        const updated = run.waitLive(id, (live) => live.revision === advanced);
+      f.afterNextAttachment(async () => {
+        const updated = run.waitLive(f.workerId, (live) => live.revision === advanced);
         const attached = f.peer("test-worker");
         for (let index = 0; index < 4; index++)
           attached.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
@@ -2252,10 +2427,11 @@ describe("Antigravity A3 over isolated ACP", () => {
       const waiting = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       if (phase === "attaching") {
-        f.beforeResolve(async (id) => {
-          if (id !== f.workerId || !f.peers.length) return;
-          f.beforeResolve(undefined);
-          const advanced = run.waitLive(id, (view) => view.revision === Number(live.revision) + 1);
+        f.afterNextAttachment(async () => {
+          const advanced = run.waitLive(
+            f.workerId,
+            (view) => view.revision === Number(live.revision) + 1,
+          );
           f.peer("test-worker").update({
             sessionUpdate: "available_commands_update",
             availableCommands: [],
@@ -2309,9 +2485,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     await run.assign();
     const beforePrompt = Promise.withResolvers<void>();
     const releasePrompt = Promise.withResolvers<void>();
-    f.beforeResolve(async (id) => {
-      if (id !== f.workerId || !f.peers.length) return;
-      f.beforeResolve(undefined);
+    f.afterNextAttachment(() => {
       // Allow the post-attach writer check, then pause the fresh check for the prompt.
       f.outsideWriter.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
         beforePrompt.resolve();

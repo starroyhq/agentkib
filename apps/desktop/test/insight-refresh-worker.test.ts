@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { InsightRefreshWorker } from "../../../packages/backend/src/insight-refresh-worker";
+import { Insights } from "../../../packages/backend/src/insights";
 import { BackendStore } from "../../../packages/backend/src/store";
 
 it("coalesces concurrent requests and publishes incremental usage from the bundled worker", async () => {
@@ -37,6 +38,8 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
     store.sql.rows(
       "SELECT total_tokens,session_count FROM usage_events WHERE surface_agent='codex'",
     );
+  const providerStatus = (name: string) =>
+    new Insights(store.sql).status().providers.find(({ agent }) => agent === name);
   const auditCount = () =>
     store.sql.one("SELECT COUNT(*) AS value FROM audit_events WHERE action='insights.refresh'")
       ?.value;
@@ -95,18 +98,35 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
     const before = storedGit();
     expect(before.schema?.value).toBe("15");
 
+    expect(providerStatus("codex")?.refreshed_at).toBeNull();
+    expect(providerStatus("antigravity")?.refreshed_at).toBeUndefined();
     await mkdir(folder, { recursive: true });
+    await expect(worker.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
+    expect(providerStatus("codex")).toMatchObject({
+      imported_events: 0,
+      refreshed_at: expect.any(String),
+    });
+
     await append({ type: "session_meta", payload: { cwd: directory } }, usage(17));
     const [first, same] = await Promise.all([worker.refresh(), worker.refresh()]);
     expect(first.status.state).toBe("succeeded");
     expect(first).toEqual(same);
     expect(totals()).toEqual([{ total_tokens: 17n, session_count: 1n }]);
-    expect(auditCount()).toBe(1n);
+    expect(auditCount()).toBe(2n);
+
+    store.sql.run("UPDATE insight_cursors SET updated_at=? WHERE provider='codex'", day);
+    const beforeRescan = providerStatus("codex");
+    expect(beforeRescan?.refreshed_at).toBe(day);
+    await expect(worker.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
+    const afterRescan = providerStatus("codex");
+    expect(Date.parse(afterRescan?.refreshed_at ?? "")).toBeGreaterThan(Date.parse(day));
+    expect(afterRescan).toEqual({ ...beforeRescan, refreshed_at: afterRescan?.refreshed_at });
+    expect(totals()).toEqual([{ total_tokens: 17n, session_count: 1n }]);
 
     await append(usage(23));
     await expect(worker.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
     expect(totals()).toEqual([{ total_tokens: 40n, session_count: 1n }]);
-    expect(auditCount()).toBe(2n);
+    expect(auditCount()).toBe(4n);
     expect(storedGit()).toEqual(before);
   } finally {
     await worker.close();

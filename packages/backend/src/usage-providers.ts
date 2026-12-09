@@ -534,23 +534,30 @@ const devin: Provider = async (cursor, { environment }) => {
   return complete("devin", [...buckets.values()], current);
 };
 
+const usageProviders: Array<[string, Provider]> = [
+  ["claude-code", claude],
+  ["open-claw", openClaw],
+  ["hermes", hermes],
+  ["deepseek-harness", deepSeek],
+  ["devin", devin],
+];
+
+const usageCollectorAgents = new Set(["codex", ...usageProviders.map(([name]) => name)]);
+
+export function hasUsageCollector(agent: string): boolean {
+  return usageCollectorAgents.has(agent);
+}
+
 export async function collectUsage(
   cursors: Map<string, string>,
   context: { home?: string; environment?: NodeJS.ProcessEnv; commands: Commands },
 ): Promise<UsageBatch[]> {
   const home = context.home ?? context.environment?.HOME ?? process.env.HOME ?? homedir();
   const environment = context.environment ?? process.env;
-  const providers: Array<[string, Provider]> = [
-    ["claude-code", claude],
-    ["open-claw", openClaw],
-    ["hermes", hermes],
-    ["deepseek-harness", deepSeek],
-    ["devin", devin],
-  ];
   const output: UsageBatch[] = [];
   const concurrency = availableParallelism() <= 4 ? 1 : 2;
-  for (let offset = 0; offset < providers.length; offset += concurrency) {
-    const group = providers.slice(offset, offset + concurrency);
+  for (let offset = 0; offset < usageProviders.length; offset += concurrency) {
+    const group = usageProviders.slice(offset, offset + concurrency);
     output.push(
       ...(await Promise.all(
         group.map(async ([agent, provider]) => {

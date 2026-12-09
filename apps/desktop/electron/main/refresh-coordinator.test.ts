@@ -342,6 +342,13 @@ describe("energy-aware refresh scheduling", () => {
       expect(calls(request, method)).toBe(2);
     },
   );
+  it("refreshes foreground workspace discovery at the 15-minute interval", async () => {
+    const { request } = setup();
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(calls(request, M.refreshDiscovery)).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(calls(request, M.refreshDiscovery)).toBe(1);
+  });
   it("keeps discovery scheduled and runs insights only on direct request", async () => {
     const { coordinator, request } = setup(undefined, true);
     await vi.advanceTimersByTimeAsync(35 * 60_000);

@@ -27,9 +27,10 @@ export function useInsightsView(query: InsightsQuery) {
   });
 }
 
-export function useInsightsRefreshJob() {
+export function useInsightsRefreshJob(enabled = true) {
   return useQuery({
     ...queryDefaults,
+    enabled,
     queryKey: insightsKeys.refreshJob(),
     queryFn: async () => {
       const jobs = await api.refreshStatus();

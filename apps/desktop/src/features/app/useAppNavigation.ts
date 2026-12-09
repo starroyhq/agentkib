@@ -624,7 +624,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
           ]);
         } else await requestRefreshKinds(["gateways"]);
       } else if (settingsSection === "diagnostics")
-        await requestRefreshKinds(["discovery", "gateways", "quota"]);
+        await requestRefreshKinds(["discovery", "gateways", "quota", "insights"]);
       else await loadGlobal();
       return;
     }

@@ -72,13 +72,14 @@ import type {
   InsightsStatus,
   LocalePreference,
   QuotaCollectorStatus,
+  RefreshState,
   RemoteGatewaySummary,
   RuntimeInfo,
   ScanRoot,
   WorkspaceSummary,
 } from "@/core/types";
 import { activityPresentation } from "@/features/activity/activity-presentation";
-import { agentSupportsInsights } from "@/features/insights/insights";
+import { agentSupportsInsights, providerInsightsFailed } from "@/features/insights/insights";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { cn } from "cn";
 import appIconBlack from "../../../resources/icons/app-icon-black.png";
@@ -112,6 +113,7 @@ export type GlobalSettingsProps = {
   workspaces: WorkspaceSummary[];
   discovery?: DiscoveryReport;
   insightsStatus?: InsightsStatus;
+  insightsRefreshState?: RefreshState;
   quotaStatus?: QuotaCollectorStatus;
   remoteGateways: RemoteGatewaySummary[];
   scanRoots: ScanRoot[];
@@ -138,6 +140,7 @@ export function GlobalSettings({
   workspaces,
   discovery,
   insightsStatus,
+  insightsRefreshState,
   quotaStatus,
   remoteGateways,
   scanRoots,
@@ -409,16 +412,18 @@ export function GlobalSettings({
         </SettingsAnchor>
       </SettingsPage>
     );
-  // An agent that is not installed has no usage data; only a reported failure needs handling.
-  const providerIssues =
-    insightsStatus?.providers.filter(
-      (provider) =>
-        agentSupportsInsights(provider.agent) &&
-        !provider.available &&
-        Boolean(provider.error_key || provider.error),
-    ).length ?? 0;
+  const providers = insightsStatus?.providers.filter((provider) =>
+    agentSupportsInsights(provider.agent),
+  );
+  const insightsRefreshing =
+    insightsRefreshState === "queued" || insightsRefreshState === "running";
+  const needsAttention = Boolean(
+    diagnosticsFailed ||
+    quotaStatus?.error_key ||
+    (!insightsRefreshing &&
+      (insightsRefreshState === "failed" || providers?.some(providerInsightsFailed))),
+  );
   const diagnosticsLoaded = quotaStatus !== undefined && insightsStatus !== undefined;
-  const diagnosticsHealthy = diagnosticsLoaded && !quotaStatus.error_key && providerIssues === 0;
   return (
     <SettingsPage variant="management">
       <SettingsPageHeader
@@ -430,16 +435,16 @@ export function GlobalSettings({
           <SettingsCopy>
             <strong>{tr("settings.diagnostics.healthStatus")}</strong>
           </SettingsCopy>
-          {(diagnosticsLoaded || diagnosticsFailed) && (
-            <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
+          {((diagnosticsLoaded && !insightsRefreshing) || needsAttention) && (
+            <SettingsStatus tone={needsAttention ? "warning" : "success"}>
               {tr(
-                diagnosticsHealthy
-                  ? "settings.diagnostics.healthy"
-                  : "settings.diagnostics.needsAttention",
+                needsAttention
+                  ? "settings.diagnostics.needsAttention"
+                  : "settings.diagnostics.healthy",
               )}
             </SettingsStatus>
           )}
-          {(diagnosticsFailed || quotaStatus?.error_key || retryingDiagnostics) && (
+          {(needsAttention || retryingDiagnostics) && (
             <Button
               variant="outline"
               disabled={retryingDiagnostics}
@@ -460,20 +465,33 @@ export function GlobalSettings({
         <QuotaDiagnostics status={quotaStatus} />
       </SettingsPanel>
       <SettingsPanel title={tr("settings.providerStatus")} target="diagnostics-providers">
-        {insightsStatus?.providers
-          .filter((provider) => agentSupportsInsights(provider.agent))
-          .map((provider) => (
-            <SettingsRow className="px-5" key={provider.agent}>
-              <div className="flex items-center gap-3">
-                <AgentIcon agent={provider.agent} />
-                <strong className="text-sm font-medium">{agentLabels[provider.agent]}</strong>
-              </div>
-              <SettingsStatus tone={provider.available ? "success" : "neutral"}>
-                {tr(provider.available ? "quota.available" : "insights.noData")}
-              </SettingsStatus>
-            </SettingsRow>
-          ))}
-        {!insightsStatus?.providers.length && (
+        {insightsRefreshing ? (
+          <div role="status" className="px-5 py-4 text-sm text-muted-foreground">
+            {tr("common.loading")}
+          </div>
+        ) : providers?.length ? (
+          providers.map((provider) => {
+            const failed = providerInsightsFailed(provider);
+            const hasData = provider.available && provider.imported_events > 0;
+            return (
+              <SettingsRow className="px-5" key={provider.agent}>
+                <div className="flex items-center gap-3">
+                  <AgentIcon agent={provider.agent} />
+                  <strong className="text-sm font-medium">{agentLabels[provider.agent]}</strong>
+                </div>
+                <SettingsStatus tone={failed ? "warning" : hasData ? "success" : "neutral"}>
+                  {tr(
+                    failed
+                      ? "insights.providerUnavailable"
+                      : hasData
+                        ? "quota.available"
+                        : "insights.noData",
+                  )}
+                </SettingsStatus>
+              </SettingsRow>
+            );
+          })
+        ) : (
           <div className="px-5 py-4 text-sm text-muted-foreground">{tr("insights.noData")}</div>
         )}
       </SettingsPanel>

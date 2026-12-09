@@ -80,8 +80,13 @@ function syncUsage(
   const changedProviders = new Set<string>();
   const currentWorkspaceIds = new Set(sql.rows("SELECT id FROM workspaces").map(({ id }) => id));
   for (const batch of batches) {
-    if (batch.unchanged) continue;
     const provider = batch.agent;
+    // An empty first scan can be unchanged before a cursor exists.
+    if (
+      batch.unchanged &&
+      sql.run("UPDATE insight_cursors SET updated_at=? WHERE provider=?", now, provider)
+    )
+      continue;
     sql.run(
       "INSERT INTO insight_cursors(provider,cursor_json,available,quality,coverage_from,coverage_to,imported_events,error,error_key,error_params,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider) DO UPDATE SET cursor_json=excluded.cursor_json,available=excluded.available,quality=excluded.quality,coverage_from=excluded.coverage_from,coverage_to=excluded.coverage_to,imported_events=excluded.imported_events,error=excluded.error,error_key=excluded.error_key,error_params=excluded.error_params,updated_at=excluded.updated_at",
       provider,

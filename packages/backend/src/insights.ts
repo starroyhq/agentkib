@@ -7,6 +7,7 @@ import { Sql, positive, type Row } from "./sql";
 import { INSIGHT_SQL as Q } from "./insight-sql";
 import { timestamp } from "./timestamps";
 import { compareTimes, storedTime, utcNow } from "./workspaces";
+import { hasUsageCollector } from "./usage-providers";
 const qualitySchema = z.enum(["exact", "estimated", "incomplete"]);
 function date(value: string): string {
   if (
@@ -125,6 +126,8 @@ export class Insights {
   }
   status() {
     let refreshed_at: string | null = null;
+    const providerFreshness = (agent: string, updated: string | null): string | null | undefined =>
+      hasUsageCollector(agent) ? updated : undefined;
     const providers = this.rows(Q.status).flatMap((row) => {
       const agent = String(row.k0);
       if (!AGENTS.includes(agent as (typeof AGENTS)[number])) return [];
@@ -140,6 +143,7 @@ export class Insights {
           coverage_from: row.k3 === null ? null : date(String(row.k3)),
           coverage_to: row.k4 === null ? null : date(String(row.k4)),
           imported_events: positive(row.k5),
+          refreshed_at: providerFreshness(agent, updated),
           error: row.k6 as string | null,
           ...(row.k7 === null ? {} : { error_key: String(row.k7) }),
           ...(Object.keys(params).length ? { error_params: params } : {}),
@@ -155,6 +159,7 @@ export class Insights {
           coverage_from: null,
           coverage_to: null,
           imported_events: 0,
+          refreshed_at: providerFreshness(agent, null),
           error: null,
         });
     providers.sort(

@@ -23,6 +23,7 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { Commands } from "../../../packages/backend/src/commands";
 import {
@@ -609,6 +610,8 @@ describe.skipIf(process.platform !== "darwin")(
           CODEX_HOME: join(home, ".codex"),
           PATH: bin,
           AGENTKIB_CLAUDE_PLUGIN_DIR: join(directory, "plugin"),
+          // Earlier bridge behavior is still the explicit rollback mode.
+          AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0",
         },
         (method, params) => {
           hub.notification(method, params);
@@ -4310,6 +4313,509 @@ describe.skipIf(process.platform !== "darwin")(
       expect(await pairedJson("/access")).toMatchObject({ device: { send: true } });
       return call;
     }
+
+    async function useStrictOwnership() {
+      const environment = { ...backend.environment };
+      delete environment.AGENTKIB_CLAUDE_MANAGED_OWNERSHIP;
+      await backend.close();
+      backend = new TypeScriptBackend(environment, (method, params) => {
+        hub.notification(method, params);
+        if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
+      });
+      await rpc("backend.initialize", { dataDir: join(directory, "data") });
+    }
+
+    it("keeps discovery read-only until the user explicitly pairs a terminal", async () => {
+      await useStrictOwnership();
+      const discovery = join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json");
+      await vi.waitFor(() => expect(existsSync(discovery)).toBe(true));
+      const { socketPath, autoKey } = JSON.parse(readFileSync(discovery, "utf8"));
+      expect(
+        await plugin(
+          CLAUDE_BRIDGE_PATHS.autoPair,
+          {
+            autoKey,
+            protocol: 1,
+            cliVersion: "2.1.301",
+            pluginVersion: "0.4.0",
+            nativeCapabilities: {
+              version: 1,
+              available: [
+                "session-identity",
+                "session-messages",
+                "session-usage",
+                "credential-store",
+                "credential-read",
+              ],
+            },
+            instanceId: randomUUID(),
+            nativeId,
+            cwd: workspace,
+          },
+          false,
+          socketPath,
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: { error: "bridge-auto-unavailable", reason: "auto-connect-disabled" },
+      });
+      expect(existsSync(join(directory, "data", "claude-bridge", "bindings-v1.json"))).toBe(false);
+      await connect();
+      expect(await live()).toMatchObject({ executionMode: "claude-follower", sendEnabled: true });
+    });
+
+    it.each(["auto-pair", "reconnect"] as const)(
+      "keeps a managed Project Agent when its original terminal requests %s",
+      async (route) => {
+        await useStrictOwnership();
+        const local = "agentkib-local-owner";
+        await connect({ pluginVersion: "0.5.17", handover: true });
+        await disconnectTerminalForAdoption();
+        const before = await live();
+        expect(
+          await rpc("claude.managed", {
+            operation: "adopt-terminal",
+            sessionId,
+            deviceId: local,
+            requestId: randomUUID(),
+            runtimeBootId: before.runtimeBootId,
+            expectedRevision: before.revision,
+            experimentalEnabled: true,
+          }),
+        ).toMatchObject({ accepted: true });
+        await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
+        const record = join(directory, "data", "claude-managed", `${sessionId}.json`);
+        mockResumedTerminal(record);
+        const identity = {
+          protocol: snapshot.protocol,
+          nativeId,
+          cwd: workspace,
+          cliVersion: snapshot.cliVersion,
+          pluginVersion: snapshot.pluginVersion,
+          nativeCapabilities: snapshot.nativeCapabilities,
+          clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+          instanceId: randomUUID(),
+        };
+        const response =
+          route === "reconnect"
+            ? await plugin(CLAUDE_BRIDGE_PATHS.reconnect, {
+                ...identity,
+                bindingId: binding.bindingId,
+              })
+            : await plugin(
+                CLAUDE_BRIDGE_PATHS.autoPair,
+                {
+                  ...identity,
+                  autoKey: JSON.parse(
+                    readFileSync(
+                      join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json"),
+                      "utf8",
+                    ),
+                  ).autoKey,
+                },
+                false,
+              );
+        expect(response.status).toBe(409);
+        expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({ released: false });
+        expect(await live()).toMatchObject({ executionMode: "claude-managed" });
+      },
+    );
+
+    async function seedLegacyTerminalWorker(runtimeBootId: string) {
+      const local = "agentkib-local-owner";
+      const lead = await rpc<{ sessionId: string }>("claude.managed", {
+        operation: "create",
+        workspaceId: "workspace",
+        deviceId: local,
+        requestId: randomUUID(),
+      });
+      await rpc("claude.managed", {
+        operation: "lead-designate",
+        sessionId: lead.sessionId,
+        deviceId: local,
+      });
+      const data = join(directory, "data");
+      const registry = new LeadRegistry(data, runtimeBootId);
+      registry.registerWorkers(
+        lead.sessionId,
+        () => [
+          {
+            id: randomUUID(),
+            name: "worker-1",
+            agent: "claude-code",
+            sessionId,
+            workspaceId: "workspace",
+            policyId: null,
+            title: null,
+            createdAt: new Date().toISOString(),
+            reportedTurns: [],
+            lastReport: null,
+          },
+        ],
+        null,
+      );
+      return { data, registry };
+    }
+
+    it("does not automatically adopt a legacy Claude Worker after its terminal exits", async () => {
+      await useStrictOwnership();
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      const { data, registry } = await seedLegacyTerminalWorker((await live()).runtimeBootId);
+      await disconnectTerminalForAdoption();
+      const adopt = vi.spyOn(ClaudeManagedReadOwner.prototype, "adoptTerminal");
+      expect(
+        await rpc(RUNTIME_METHODS.sessionRequest, {
+          host: { request: { operation: "observe-worker", sessionId } },
+        }),
+      ).toBe(false);
+      expect(adopt).not.toHaveBeenCalled();
+      expect(existsSync(join(data, "claude-managed", `${sessionId}.json`))).toBe(false);
+      expect(registry.leadOfLane(sessionId)?.lane.sessionId).toBe(sessionId);
+    });
+
+    it("rechecks a legacy terminal role before offering an already claimed command", async () => {
+      await useStrictOwnership();
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      const before = await live();
+      const requestId = randomUUID();
+      const operation = {
+        sessionId,
+        bootId,
+        requestId,
+        expectedRevision: before.revision,
+        text: "Refuse before offering the command to the terminal",
+      };
+      const request = http("/send", operation);
+      const dataDir = join(directory, "data");
+      await vi.waitFor(() =>
+        expect(readPendingManagedCommands(dataDir, sessionId)).toMatchObject([
+          { requestId, phase: "prepared" },
+        ]),
+      );
+      await seedLegacyTerminalWorker(before.runtimeBootId);
+      expect(await commands()).toEqual([]);
+      const refusal = {
+        controlOutcome: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.claudeOwnerBusy,
+      };
+      expect(await request).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched", error: REMOTE_ERROR_CODES.claudeOwnerBusy },
+      });
+      expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+        status: "not-dispatched",
+        ack: refusal,
+      });
+      const blocked = await live();
+      expect(blocked).toMatchObject({ sendEnabled: false });
+      const local = "agentkib-local-owner";
+      const nextId = randomUUID();
+      const fields = {
+        operation: "send",
+        sessionId,
+        requestId: nextId,
+        deviceId: local,
+        runtimeBootId: blocked.runtimeBootId,
+        expectedRevision: blocked.revision,
+        experimentalEnabled: true,
+        text: "Refuse the legacy terminal path at admission too",
+      };
+      const firstRefusal = await rpc("claude.managed", fields);
+      expect(firstRefusal).toMatchObject(refusal);
+      expect(await rpc("claude.managed", fields)).toEqual(firstRefusal);
+      expect(
+        await rpc(RUNTIME_METHODS.controlReceipt, { requestId: nextId, deviceId: local }),
+      ).toMatchObject({ status: "not-dispatched", ack: refusal });
+      expect(received).toEqual([]);
+    });
+
+    it.each(["automatic", "missing provenance"] as const)(
+      "requires explicit pairing after restart for an old %s terminal binding",
+      async (provenance) => {
+        await useStrictOwnership();
+        await connect({ pluginVersion: "0.5.17", handover: true });
+        await disconnectTerminalForAdoption();
+        const dataDir = join(directory, "data");
+        const registryPath = join(dataDir, "claude-bridge", "bindings-v1.json");
+        const provenancePath = join(dataDir, "claude-bridge", "auto-v1.json");
+        const registryBefore = readFileSync(registryPath, "utf8");
+        const environment = backend.environment;
+        await backend.close();
+        if (provenance === "automatic") {
+          const stored = JSON.parse(readFileSync(provenancePath, "utf8"));
+          writeFileSync(
+            provenancePath,
+            JSON.stringify({ ...stored, autoBindings: [binding.bindingId] }),
+          );
+        } else rmSync(provenancePath);
+        backend = new TypeScriptBackend(environment);
+        await rpc("backend.initialize", { dataDir });
+        await vi.waitFor(() => expect(existsSync(ticket.socketPath)).toBe(true));
+
+        expect(
+          await plugin(CLAUDE_BRIDGE_PATHS.reconnect, {
+            protocol: snapshot.protocol,
+            nativeId,
+            cwd: workspace,
+            cliVersion: snapshot.cliVersion,
+            pluginVersion: snapshot.pluginVersion,
+            nativeCapabilities: snapshot.nativeCapabilities,
+            instanceId: randomUUID(),
+            bindingId: binding.bindingId,
+          }),
+        ).toMatchObject({
+          status: 409,
+          body: { error: "bridge-lease-expired", reason: "auto-connect-disabled" },
+        });
+        expect(readFileSync(registryPath, "utf8")).toBe(registryBefore);
+        expect(existsSync(binding.credentialPath)).toBe(true);
+        expect(
+          await rpc("claude.managed", {
+            operation: "bridge-status",
+            sessionId,
+            deviceId: "agentkib-local-owner",
+          }),
+        ).toMatchObject({ connected: false, hasBinding: true });
+      },
+    );
+
+    it("still lets an ordinary Claude conversation explicitly return to its terminal", async () => {
+      await useStrictOwnership();
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const control = async (operation: "adopt-terminal" | "release") => {
+        const before = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          ...(operation === "adopt-terminal" && { experimentalEnabled: true }),
+        });
+      };
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      expect(await control("release")).toMatchObject({ accepted: true, completed: true });
+      const record = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({
+        released: true,
+        terminalReturn: "manual",
+      });
+      const released = await live();
+      const original = readFileSync(source, "utf8");
+      expect(
+        await rpc("claude.managed", {
+          operation: "delete",
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: released.runtimeBootId,
+          expectedRevision: released.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(readFileSync(source, "utf8")).toBe(original);
+      mockResumedTerminal(record);
+      const reconnected = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        protocol: snapshot.protocol,
+        nativeId,
+        cwd: workspace,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        bindingId: binding.bindingId,
+        instanceId: randomUUID(),
+      });
+      expect(reconnected.status).toBe(200);
+      expect(reconnected.body.leaseId).not.toBe(binding.leaseId);
+    });
+
+    it("does not start an idle external Claude history on its original thread", async () => {
+      await useStrictOwnership();
+      const cli = installScriptedCli("ak-claude-external-history-");
+      cli.setPlan({ lifecycle: true });
+      appendEndedTerminalHistory("plan");
+      const original = readFileSync(source, "utf8");
+      const before = await live();
+      const history = await http<{ events: Array<{ content?: string }> }>(
+        `/events?sessionId=${sessionId}`,
+      );
+      expect(history.status).toBe(200);
+      expect(history.body.events.map(({ content }) => content)).toContain(
+        "Synthetic original history",
+      );
+      expect(cli.frames().filter((frame) => frame.args)).toEqual([]);
+      expect.soft(before.sendEnabled).toBe(false);
+
+      const response = await backend.handleAsync({
+        jsonrpc: "2.0",
+        id: randomUUID(),
+        method: "claude.managed",
+        params: {
+          operation: "send",
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          text: "Never start the original thread",
+        },
+      });
+      if (!response.error)
+        expect(response.result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+      expect(cli.frames().filter((frame) => frame.args)).toEqual([]);
+      expect(
+        await rpc("claude.managed", {
+          operation: "capabilities",
+          sessionId,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ features: { delete: { available: false } } });
+      expect(
+        await rpc("claude.managed", {
+          operation: "delete",
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(readFileSync(source, "utf8")).toBe(original);
+    });
+
+    it("refuses an ordinary Claude handback while its host queue has pending input", async () => {
+      await useStrictOwnership();
+      const local = "agentkib-local-owner";
+      const managed = await rpc<{ sessionId: string }>("claude.managed", {
+        operation: "create",
+        workspaceId: "workspace",
+        deviceId: local,
+        requestId: randomUUID(),
+      });
+      const request = async (operation: string, extra: Record<string, unknown> = {}) => {
+        const before = await rpc<LiveState>("claude.managed", {
+          operation: "live",
+          sessionId: managed.sessionId,
+          experimentalEnabled: true,
+        });
+        return rpc("claude.managed", {
+          operation,
+          sessionId: managed.sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          ...(operation === "queue-add" && { experimentalEnabled: true }),
+          ...extra,
+        });
+      };
+      expect(await request("queue-add", { text: "Keep this pending" })).toMatchObject({
+        accepted: true,
+      });
+      const data = join(directory, "data");
+      const host = new ClaudeHostStateStore(data, (await live()).runtimeBootId);
+      expect(host.peek(managed.sessionId)?.work).toMatchObject([
+        { status: "pending", input: "Keep this pending" },
+      ]);
+      await expect(request("release")).rejects.toThrow(REMOTE_ERROR_CODES.sessionBusy);
+      expect(host.peek(managed.sessionId)?.work).toMatchObject([
+        { status: "pending", input: "Keep this pending" },
+      ]);
+      const record = join(data, "claude-managed", `${managed.sessionId}.json`);
+      expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({ released: false });
+    });
+
+    it("stops the managed CLI when the terminal takes the native lock without handing off", async () => {
+      await useStrictOwnership();
+      const cli = installScriptedCli("ak-claude-active-handback-");
+      cli.setPlan({ noResult: true, lifecycle: true });
+      const local = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      const adopted = await live();
+      const turnId = randomUUID();
+      expect(
+        await rpc("claude.managed", {
+          operation: "send",
+          sessionId,
+          deviceId: local,
+          requestId: turnId,
+          runtimeBootId: adopted.runtimeBootId,
+          expectedRevision: adopted.revision,
+          experimentalEnabled: true,
+          text: "A managed turn held open until the terminal resumes",
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await live()).toMatchObject({ status: "running", turnId });
+
+      const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      mockResumedTerminal(managedRecord);
+      const check = ClaudeSessionOwnerProbe.prototype.check;
+      const owner = vi
+        .spyOn(ClaudeSessionOwnerProbe.prototype, "check")
+        .mockImplementation(function (this: ClaudeSessionOwnerProbe, id, ...rest) {
+          return id === nativeId
+            ? Promise.resolve({ kind: "interactive", pid: process.pid, source: "registry" })
+            : check.call(this, id, ...rest);
+        });
+      const runnerEnd = Promise.withResolvers<void>();
+      const shutdown = ClaudeManagedRunnerProcess.prototype.shutdown;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown").mockImplementation(
+        async function (this: ClaudeManagedRunnerProcess) {
+          const pid = this.processId;
+          expect(pid).toBeTypeOf("number");
+          await shutdown.call(this);
+          expect(processAlive(pid!)).toBe(false);
+          runnerEnd.resolve();
+        },
+      );
+      const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        protocol: snapshot.protocol,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        nativeId,
+        cwd: workspace,
+        bindingId: binding.bindingId,
+        instanceId: randomUUID(),
+      });
+      expect(resumed.status).toBe(409);
+      try {
+        await awaitBridgeEvent(runnerEnd.promise, "managed CLI exit under an external lock");
+        await vi.waitFor(() =>
+          expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+            released: false,
+            snapshot: { status: "idle", lastOutcome: "cancelled" },
+          }),
+        );
+        expect(
+          new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId).peek(sessionId),
+        ).toMatchObject({ paused: true, reason: "owner-opened-elsewhere" });
+      } finally {
+        owner.mockRestore();
+      }
+    });
 
     it.each([false, true])(
       "checks a disconnected lead with pending reports without opening its view (manual release: %s)",

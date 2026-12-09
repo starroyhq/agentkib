@@ -3041,7 +3041,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual(before);
     });
 
-    it("replays an accepted send before adoption after release, even when an external owner is now active", async () => {
+    it("replays an accepted send after release and keeps the session read-only after the external owner exits", async () => {
       const f = fixture();
       const session = f.create();
       const live = await f.owner.live(session.id, true);
@@ -3087,8 +3087,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual(before);
 
       await stop(external);
-      await f.dispatch(session.id);
-      expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+      expect(await rejectedControl(f.control(session.id))).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: "session-released",
+      });
+      expect(f.frames()).toEqual(before);
     });
 
     it("starts a ninth worker while the earlier workers are still running", async () => {

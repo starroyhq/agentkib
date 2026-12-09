@@ -124,6 +124,7 @@ function fixture(
   publish?: (live: Record<string, unknown>) => void,
   backgroundTasks = false,
   autoHandover?: AutoHandoverObservations,
+  strictManagedOwnership = true,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-owner-parity-")));
   const workspace = path.join(root, "workspace");
@@ -320,6 +321,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     PARITY_INIT_DELAY: String(handshakeDelayMs),
     PARITY_MODE: mode,
     PARITY_RESULT_GATE: resultGate,
+    ...(!strictManagedOwnership && { AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" }),
     ...(autoHandover ? { PARITY_AUTO_HANDOVER: JSON.stringify(autoHandover) } : {}),
   };
   let externalOwner: string | null = null;
@@ -1032,6 +1034,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         publish,
         false,
         autoHandover,
+        false,
       );
       const id = f.indexNative({ model: "fixture-model", permissionMode });
       const source: ClaudeTerminalHandoverSource = {
@@ -3049,8 +3052,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "workspace replacement",
     ] as const)("validates Claude settings observed before a %s", async (change) => {
       const f = fixture();
-      const id = f.indexNative({ model: "fixture-model", permissionMode: "default" });
-      if (change !== "usage display") await start(f.owner, id);
+      const external = change === "usage display" ? f.indexNative() : undefined;
+      const target = external
+        ? { sessionId: external, sourceSessionId: external }
+        : await create(f.owner, { model: "fixture-model", permissionMode: "default" });
+      const { sessionId: id, sourceSessionId } = target;
+      if (!external) await start(f.owner, id);
       const observed = await f.owner.settingsState(id);
       const submit = () =>
         control(f.owner, id, "settings", {
@@ -3061,7 +3068,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       if (change === "usage display") {
         const appendUsage = (postTokens: number, timestamp: string) =>
           appendFileSync(
-            f.transcript(id),
+            f.transcript(sourceSessionId),
             JSON.stringify({
               type: "system",
               subtype: "compact_boundary",
@@ -3105,7 +3112,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expectedRevision: (await f.owner.live(id, true)).revision,
           }),
         ).toMatchObject({ accepted: true });
-        f.setExternalOwner(id);
+        f.setExternalOwner(sourceSessionId);
         expect(await f.owner.live(id, true, true)).toMatchObject({
           executionLocation: "external",
         });
@@ -3871,53 +3878,57 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "forks an occupied native source read-only and runs only the fresh child (released=$released, partial=$partial)",
       async ({ released, partial }) => {
         const f = fixture();
-        const source = f.indexNative();
+        const source = released
+          ? await create(f.owner)
+          : { sessionId: undefined, sourceSessionId: f.indexNative() };
+        const nativeId = source.sourceSessionId as string;
+        const id = (source.sessionId ?? nativeId) as string;
         if (released) {
-          await start(f.owner, source);
+          await start(f.owner, id);
           await f.owner.request({
             operation: "release",
-            sessionId: source,
+            sessionId: id,
             requestId: randomUUID(),
             deviceId: "browser-device-a",
             runtimeBootId: f.owner.bootId,
-            expectedRevision: (await f.owner.live(source, true)).revision,
+            expectedRevision: (await f.owner.live(id, true)).revision,
           });
         }
-        const complete = readFileSync(f.transcript(source), "utf8");
+        const complete = readFileSync(f.transcript(nativeId), "utf8");
         const cutoff = JSON.parse(complete.trim().split("\n").at(-1)!).uuid;
         if (partial)
           writeFileSync(
-            f.transcript(source),
+            f.transcript(nativeId),
             complete +
               JSON.stringify({
                 type: "user",
                 uuid: randomUUID(),
                 parentUuid: cutoff,
-                sessionId: source,
+                sessionId: nativeId,
                 cwd: f.workspace,
                 message: { role: "user", content: "Native turn still running" },
               }) +
               "\n",
           );
-        const before = readFileSync(f.transcript(source), "utf8");
+        const before = readFileSync(f.transcript(nativeId), "utf8");
         const previousFrames = f.frames().length;
-        f.setExternalOwner(source);
+        f.setExternalOwner(nativeId);
         await expect
-          .poll(() => f.owner.live(source, true), { timeout: 5000, interval: 100 })
+          .poll(() => f.owner.live(id, true), { timeout: 5000, interval: 100 })
           .toMatchObject({
             sendEnabled: false,
             ownershipReason: "claude-owner-busy",
           });
-        expect(f.owner.catalogContinuation(source)).toMatchObject({
+        expect(f.owner.catalogContinuation(id)).toMatchObject({
           status: "idle",
           executionLocation: "external",
           ownershipReason: "claude-owner-busy",
         });
-        const fork = await control(f.owner, source, "fork");
-        expect(fork).toMatchObject({ accepted: true, forkSourceSessionId: source });
-        expect(fork.sourceSessionId).not.toBe(source);
+        const fork = await control(f.owner, id, "fork");
+        expect(fork).toMatchObject({ accepted: true, forkSourceSessionId: nativeId });
+        expect(fork.sourceSessionId).not.toBe(nativeId);
         expect(f.frames()).toHaveLength(previousFrames);
-        expect(readFileSync(f.transcript(source), "utf8")).toBe(before);
+        expect(readFileSync(f.transcript(nativeId), "utf8")).toBe(before);
         expect(
           JSON.parse(
             readFileSync(path.join(f.root, "claude-managed", `${fork.sessionId}.json`), "utf8"),
@@ -3926,7 +3937,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           nativeId: fork.sourceSessionId,
           fresh: true,
           released: false,
-          forkSourceNativeId: source,
+          forkSourceNativeId: nativeId,
           forkCutoff: cutoff,
         });
         expect(
@@ -3942,21 +3953,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(launches).toHaveLength(1);
         expect(launches[0]!.args).toEqual(
           expect.arrayContaining([
-            `--resume=${source}`,
+            `--resume=${nativeId}`,
             "--fork-session",
             `--session-id=${fork.sourceSessionId}`,
             `--resume-session-at=${cutoff}`,
           ]),
         );
-        expect(readFileSync(f.transcript(source), "utf8")).toBe(before);
-        expect(await f.owner.live(source, true)).toMatchObject({
+        expect(readFileSync(f.transcript(nativeId), "utf8")).toBe(before);
+        expect(await f.owner.live(id, true)).toMatchObject({
           ownershipReason: "claude-owner-busy",
         });
       },
       10_000,
     );
     it("restores a native session within the original send receipt and replays without resending", async () => {
-      const f = fixture();
+      const f = fixture("2.1.286", 0, "ordinary", undefined, false, undefined, false);
       const id = f.indexNative();
       await expect(f.owner.request({ operation: "adopt", sessionId: id })).rejects.toThrow(
         "unsupported-Claude-managed-operation:adopt",
@@ -4004,7 +4015,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
     it("stages settings for an idle native session without resuming it before the first send", async () => {
       const states: Array<Record<string, unknown>> = [];
-      const f = fixture("2.1.286", 0, "ordinary", (state) => states.push(state));
+      const f = fixture(
+        "2.1.286",
+        0,
+        "ordinary",
+        (state) => states.push(state),
+        false,
+        undefined,
+        false,
+      );
       const id = f.indexNative();
       const originalTranscript = readFileSync(f.transcript(id), "utf8");
       const managedRecord = path.join(f.root, "claude-managed", `${id}.json`);
@@ -6266,7 +6285,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it.each([false, true])(
       "preserves a lazy fork through release and the next send (restart=%s)",
       async (restart) => {
-        const f = fixture();
+        const f = fixture("2.1.286", 0, "ordinary", undefined, false, undefined, false);
         const created = await create(f.owner);
         await control(f.owner, created.sessionId, "send", { text: "parent turn" });
         await expect

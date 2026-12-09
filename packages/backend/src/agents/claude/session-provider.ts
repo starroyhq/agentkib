@@ -123,6 +123,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   autoAdoptTerminalLead(sessionId: string, canAdopt: () => boolean): Promise<boolean> {
+    if (this.managed.strictManagedOwnership) return Promise.resolve(false);
     return this.managed.adoptExitedTerminal(
       sessionId,
       this.bridge,
@@ -132,6 +133,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   adoptOpenedWorker(sessionId: string, workspaceId: string, stillAssigned: () => boolean) {
+    if (this.managed.strictManagedOwnership) return Promise.resolve(false);
     this.#openedWorker = { sessionId, workspaceId, stillAssigned };
     return this.#adoptOpenedWorker(this.#openedWorker);
   }

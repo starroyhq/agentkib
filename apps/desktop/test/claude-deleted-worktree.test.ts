@@ -25,7 +25,10 @@ function temporaryRoot() {
  * A registered repository whose only Claude session ran in one of its worktrees. `place` picks a
  * different recorded folder and leaves creating it to the caller.
  */
-async function fixture(place?: (repo: string, root: string) => string) {
+async function fixture(
+  place?: (repo: string, root: string) => string,
+  allowOriginalContinuation = false,
+) {
   const root = temporaryRoot();
   const repo = path.join(root, "repo"),
     config = path.join(root, "claude"),
@@ -58,7 +61,12 @@ async function fixture(place?: (repo: string, root: string) => string) {
     path.join(project, `${nativeId}.jsonl`),
     [prompt, answer].map((row) => JSON.stringify(row) + "\n").join(""),
   );
-  const environment = { HOME: root, CLAUDE_CONFIG_DIR: config, PATH: bin };
+  const environment = {
+    HOME: root,
+    CLAUDE_CONFIG_DIR: config,
+    PATH: bin,
+    ...(allowOriginalContinuation && { AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" }),
+  };
   const commands = new Commands();
   cleanups.push(() => commands.close());
   vi.spyOn(commands, "run").mockImplementation(async (program, args) => ({
@@ -131,14 +139,20 @@ describe("recordedDirectory", () => {
 });
 
 describe("a Claude session whose worktree folder was deleted", () => {
-  it("can be continued while its worktree exists", async () => {
-    const f = await fixture();
-    expect(f.sessions.verifiedClaudeReadSource(f.id)).toMatchObject({
-      workspace: f.worktree,
-      directoryMissing: false,
-    });
-    expect(await f.owner.live(f.id, true)).toMatchObject({ reason: null, sendEnabled: true });
-  });
+  it.each([false, true])(
+    "reads an existing external worktree (original continuation enabled=%s)",
+    async (allowOriginalContinuation) => {
+      const f = await fixture(undefined, allowOriginalContinuation);
+      expect(f.sessions.verifiedClaudeReadSource(f.id)).toMatchObject({
+        workspace: f.worktree,
+        directoryMissing: false,
+      });
+      expect(await f.owner.live(f.id, true)).toMatchObject({
+        reason: null,
+        sendEnabled: allowOriginalContinuation,
+      });
+    },
+  );
 
   it("stays readable but view only once the folder is gone", async () => {
     const f = await fixture();

@@ -1002,7 +1002,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const released = await liveOf(f.owner, id);
       expect(released).toMatchObject({
         status: "idle",
-        sendEnabled: true,
+        sendEnabled: false,
         executionLocation: null,
       });
       // Neither a stale mode nor a hint for a session this host no longer runs.

@@ -688,6 +688,7 @@ done
       const f = fixture({ beforeInitialize: [{ __closeOutput: true }], silentInitialize: true });
       const nativeId = native ? randomUUID() : undefined;
       if (nativeId) {
+        f.environment.AGENTKIB_CLAUDE_MANAGED_OWNERSHIP = "0";
         const user = randomUUID();
         writeFileSync(
           path.join(f.config, `${nativeId}.jsonl`),

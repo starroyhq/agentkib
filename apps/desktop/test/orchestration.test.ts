@@ -8818,6 +8818,103 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
+    function claudeTerminalWorker() {
+      const workerId = "claude-other";
+      const { lanes, calls, lives } = host();
+      const bridge = {
+        claimsExecution: (id: string) => lives.get(id)?.executionLocation === "terminal",
+        live: (id: string) => lives.get(id),
+        terminalHandoverSource: () => undefined,
+        leadToolsReady: () => null,
+      } as unknown as ClaudeBridge;
+      lanes.projectAgentRole = projectAgentRoleAdapters({
+        session: lanes.session,
+        bridge: () => bridge,
+        claude: {
+          strictManagedOwnership: true,
+          managedWorkspace: (id) => (bridge.claimsExecution(id) ? null : "w1"),
+          hasRunningNativeTerminal: async () => false,
+          idleSendRefusal: async () => null,
+          projectAgentToolsReady: () => null,
+          projectAgentControlRefusal: async () => undefined,
+          externalTurn: () => undefined,
+        },
+        web: () => {
+          throw new Error("unexpected Web read");
+        },
+        antigravityEnabled: false,
+      });
+      const connect = (status: "idle" | "running" = "idle") =>
+        lives.set(workerId, {
+          sessionId: workerId,
+          workspaceId: "w1",
+          executionMode: "claude-follower",
+          executionLocation: "terminal",
+          status,
+          revision: 3,
+          runtimeBootId: "boot",
+          turnId: status === "running" ? "terminal-turn" : null,
+          sendEnabled: status === "idle",
+          queueEnabled: status === "running",
+          terminalSend: true,
+        });
+      return { workerId, lanes, calls, connect };
+    }
+
+    it("omits a connected Claude terminal Worker and rejects direct assignment", async () => {
+      const { workerId, lanes, connect } = claudeTerminalWorker();
+      const orchestration = service(lanes);
+      connect();
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [workerId])).toMatchObject({
+        candidates: [],
+      });
+      await expect(assignWorker(orchestration, workerId)).rejects.toThrow(codes.claudeOwnerBusy);
+      expect(orchestration.registry.leadOfLane(workerId)).toBeNull();
+    });
+
+    it("rejects a Claude terminal Worker connected while assignment is being confirmed", async () => {
+      const { workerId, lanes, connect } = claudeTerminalWorker();
+      const readRole = lanes.projectAgentRole!;
+      const checkingLead = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      lanes.projectAgentRole = Object.assign(async (...args: Parameters<typeof readRole>) => {
+        if (args[1] === "lead") {
+          checkingLead.resolve();
+          await finish.promise;
+        }
+        return readRole(...args);
+      }, readRole);
+      const orchestration = service(lanes);
+      const pending = assignWorker(orchestration, workerId);
+      const rejected = expect(pending).rejects.toThrow(codes.claudeOwnerBusy);
+      await checkingLead.promise;
+      connect();
+      finish.resolve();
+      await rejected;
+      expect(orchestration.registry.leadOfLane(workerId)).toBeNull();
+    });
+
+    it.each(["idle", "running"] as const)(
+      "refuses to write to a previously assigned Claude terminal Worker while it is %s",
+      async (status) => {
+        const { workerId, lanes, calls, connect } = claudeTerminalWorker();
+        const orchestration = service(lanes);
+        await assignWorker(orchestration, workerId);
+        connect(status);
+        const result = await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: "Do not write to the terminal",
+        });
+        expect(parse(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: codes.claudeOwnerBusy,
+        });
+        expect(calls).toEqual([]);
+        expect(orchestration.registry.leadOfLane(workerId)?.lane.sessionId).toBe(workerId);
+      },
+    );
+
     it("preserves the original terminal receipt fence when the Claude Worker is offline", async () => {
       const live = {
         executionMode: "claude-follower",
@@ -8856,6 +8953,7 @@ describe("orchestration service", () => {
       const roles = projectAgentRoleAdapters({
         session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
         claude: {
+          strictManagedOwnership: true,
           managedWorkspace: () => null,
           hasRunningNativeTerminal: async () => false,
           idleSendRefusal,

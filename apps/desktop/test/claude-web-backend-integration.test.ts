@@ -546,6 +546,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         allowedWorkspaceIds: ["workspace"],
       });
     }
+    async function enableTerminalOwnershipCompatibility() {
+      await service.dispose();
+      await backend.close();
+      environment.AGENTKIB_CLAUDE_MANAGED_OWNERSHIP = "0";
+      await startBackend();
+      await startService();
+      const access = await http("/access");
+      csrf = access.body.csrfToken;
+      bootId = access.body.bootId;
+    }
     async function create(settings?: { model: string; verifyStartupModel: true }) {
       const result = await http("/managed/create", {
         agent: "claude-code",
@@ -1883,13 +1893,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expectedRevision: (await live(sessionId)).revision,
           });
           expect(released.status, JSON.stringify(released.body)).toBe(200);
-          expect((await send(sessionId, "Continue the named session")).status).toBe(200);
-          await idle(sessionId);
-          const resumedCatalog = await http("/catalog");
-          expect(resumedCatalog.status, JSON.stringify(resumedCatalog.body)).toBe(200);
-          expect(resumedCatalog.body.sessions.find((row: any) => row.id === sessionId)?.title).toBe(
-            "Chosen managed title",
-          );
+          expect(await send(sessionId, "Continue the named session")).toMatchObject({
+            status: 409,
+            body: { controlOutcome: "not-dispatched" },
+          });
+          expect(nativeUserInputs()).toEqual(["A different first prompt"]);
+          const releasedCatalog = await http("/catalog");
+          expect(releasedCatalog.status, JSON.stringify(releasedCatalog.body)).toBe(200);
+          expect(
+            releasedCatalog.body.sessions.find((row: any) => row.id === sessionId)?.title,
+          ).toBe("Chosen managed title");
         }
       },
     );
@@ -3006,13 +3019,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.skipIf(process.platform !== "darwin")(
-      "automatically takes over an exited terminal lead and delivers its running Worker's report",
+      "with terminal compatibility enabled, automatically takes over an exited lead and delivers its running Worker's report",
       () => terminalLeadHandover(false),
       55_000,
     );
 
     it.skipIf(process.platform !== "darwin")(
-      "takes over an exited terminal lead with a 300 MiB transcript on desktop send",
+      "with terminal compatibility enabled, takes over an exited lead with a 300 MiB transcript on desktop send",
       ({ signal }) => terminalLeadHandover(true, signal),
       55_000,
     );
@@ -3292,6 +3305,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
           ],
         });
+        expect(await live(sessionId)).toMatchObject({ sendEnabled: false });
         const reads: TranscriptReads = {
           file: transcript,
           syncReads: 0,
@@ -3303,6 +3317,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         };
         transcriptReads.active = reads;
         try {
+          expect(await adoptTerminal(sessionId)).toMatchObject({
+            status: 200,
+            body: { accepted: true, sessionId },
+          });
           await checkManagedCommentary(
             sessionId,
             async (requestId) => {
@@ -3427,6 +3445,97 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { local, post, snapshot, reconnect };
     }
 
+    async function adoptTerminal(sessionId: string) {
+      const state = await live(sessionId);
+      return service.localRequest("/managed/action", {
+        operation: "adopt-terminal",
+        agent: "claude-code",
+        sessionId,
+        requestId: randomUUID(),
+        expectedRevision: state.revision,
+        bootId,
+      });
+    }
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps a connected terminal out of Worker assignment and its exited history read-only",
+      async () => {
+        const { sessionId, nativeId, transcript, terminalTurn } = await terminalSession();
+        const { post, snapshot } = await connectTerminal(sessionId, nativeId);
+        const lead = await createReportLead();
+        const managedWorker = await create();
+        const deviceId = "agentkib-local-owner";
+        const options = await rpc("claude.managed", {
+          operation: "lead-assignment-options",
+          sessionId: lead,
+          deviceId,
+          candidateIds: [sessionId, managedWorker],
+        });
+        expect(options.candidates).toEqual([
+          expect.objectContaining({ sessionId: managedWorker, reason: null }),
+        ]);
+        await expect(
+          rpc("claude.managed", {
+            operation: "lead-assign-workers",
+            sessionId: lead,
+            deviceId,
+            workers: [sessionId],
+          }),
+        ).rejects.toThrow(REMOTE_ERROR_CODES.claudeOwnerBusy);
+        expect(
+          (await rpc("claude.managed", { operation: "lead-status", sessionId: lead, deviceId }))
+            .lead.workers,
+        ).toEqual([]);
+
+        await post("/v1/events", {
+          events: [
+            {
+              seq: 2,
+              event: {
+                type: "snapshot",
+                snapshot: {
+                  ...snapshot,
+                  revision: 1,
+                  status: "disconnected",
+                  terminalModelAtExit: true,
+                  capabilities: { ...snapshot.capabilities, read: false },
+                },
+              },
+            },
+            { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
+          ],
+        });
+        await shared.claudeScheduler!.tick();
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: false });
+        const input = {
+          sessionId,
+          bootId,
+          expectedRevision: state.revision,
+          text: "Do not resume",
+        };
+        for (const request of [service.localRequest.bind(service), http]) {
+          expect(await request("/send", { ...input, requestId: randomUUID() })).toMatchObject({
+            status: 409,
+            body: { controlOutcome: "not-dispatched" },
+          });
+        }
+        expect(nativeUserInputs()).toEqual([]);
+        expect(readFileSync(transcript, "utf8")).toBe(terminalTurn);
+        expect(await http(`/events?sessionId=${sessionId}`)).toMatchObject({
+          status: 200,
+          body: {
+            events: expect.arrayContaining([
+              expect.objectContaining({
+                kind: "agent-message",
+                content: "Existing offline terminal reply",
+              }),
+            ]),
+          },
+        });
+      },
+    );
+
     async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
       const { nativeId, sessionId } = await terminalSession();
       const { post, snapshot } = await connectTerminal(sessionId, nativeId);
@@ -3502,8 +3611,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it
       .skipIf(process.platform !== "darwin")
       .each(["desktop", "send-only phone", "unopened Worker"] as const)(
-      "sends once after a terminal exit from %s without automatic adoption",
+      "with terminal compatibility enabled, sends once after a terminal exit from %s",
       async (route) => {
+        await enableTerminalOwnershipCompatibility();
         const sessionId = await exitedTerminalForSend(route === "unopened Worker");
         if (route === "send-only phone") {
           const access = await http("/access", undefined, "");
@@ -3523,8 +3633,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     it.skipIf(process.platform !== "darwin")(
-      "keeps the composer enabled when a terminal exits after its Worker is opened",
+      "with terminal compatibility enabled, keeps sending enabled when a terminal exits after its Worker is opened",
       async () => {
+        await enableTerminalOwnershipCompatibility();
         const sessionId = await exitedTerminalForSend(true, true);
         const state = await live(sessionId);
         expect(state).toMatchObject({ status: "idle", sendEnabled: true });
@@ -3533,8 +3644,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     it.skipIf(process.platform !== "darwin")(
-      "reopens sending for the subscribed Worker when automatic adoption is refused",
+      "with terminal compatibility enabled, reopens sending for a subscribed Worker after refused adoption",
       async () => {
+        await enableTerminalOwnershipCompatibility();
         const sessionId = await exitedTerminalForSend(true);
         const entered = Promise.withResolvers<void>();
         const resume = Promise.withResolvers<void>();
@@ -3714,16 +3826,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           },
         });
 
-        const state = await live(sessionId);
-        expect(state).toMatchObject({ sendEnabled: true });
-        const adopted = await service.localRequest("/managed/action", {
-          operation: "adopt-terminal",
-          agent: "claude-code",
-          sessionId,
-          requestId: randomUUID(),
-          expectedRevision: state.revision,
-          bootId,
-        });
+        expect(await live(sessionId)).toMatchObject({ sendEnabled: false });
+        const adopted = await adoptTerminal(sessionId);
         expect(adopted, JSON.stringify(adopted.body)).toMatchObject({
           status: 200,
           body: { accepted: true, sessionId },
@@ -3742,7 +3846,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               sessionId,
               bootId,
               requestId,
-              expectedRevision: state.revision,
+              expectedRevision: (await live(sessionId)).revision,
               text: "First message after my takeover",
             }),
           ).toMatchObject({ status: 200, body: { accepted: true } });
@@ -3754,6 +3858,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     async function terminalLeadHandover(desktopSends: boolean, signal?: AbortSignal) {
+      await enableTerminalOwnershipCompatibility();
       const { nativeId, sessionId, transcript } = await terminalSession(desktopSends);
       const worker = await create();
       const { local, post, snapshot } = await connectTerminal(sessionId, nativeId);
@@ -4016,8 +4121,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.skipIf(process.platform !== "darwin")(
-      "keeps local Project Agents active across a terminal reconnect and scheduler invalidation",
+      "with terminal compatibility enabled, keeps local Project Agents active across a terminal reconnect and invalidation",
       async () => {
+        await enableTerminalOwnershipCompatibility();
         const { nativeId, sessionId } = await terminalSession();
         const terminal = await connectTerminal(sessionId, nativeId);
         const worker = await create();
@@ -4123,8 +4229,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.skipIf(process.platform !== "darwin")(
-      "worker_stop interrupts the observed turn after its revision advances",
+      "with terminal compatibility enabled, worker_stop interrupts the observed turn after its revision advances",
       async () => {
+        await enableTerminalOwnershipCompatibility();
         const { sessionId, nativeId } = await terminalSession();
         const { local, post } = await connectTerminal(sessionId, nativeId);
         const worker = await create();
@@ -6216,7 +6323,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(existsSync(transcript)).toBe(true);
     });
 
-    it("preserves the native fork boundary when the first child send automatically resumes after release", async () => {
+    it("with terminal compatibility enabled, preserves the native fork boundary when the child automatically resumes after release", async () => {
+      await enableTerminalOwnershipCompatibility();
       const sessionId = await create();
       expect((await send(sessionId, "parent turn")).status).toBe(200);
       await idle(sessionId);

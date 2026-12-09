@@ -22,7 +22,14 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
     const requireAuthorization = () => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
     };
+    if (routes.managedClaude.strictManagedOwnership && bridge?.claimsExecution(sessionId)) {
+      requireAuthorization();
+      const prior = bridge.reportReceipt(sessionId, reportId);
+      if (prior !== undefined) return prior;
+      throw new LeadReportNotDispatched("session-open-elsewhere");
+    }
     if (
+      !routes.managedClaude.strictManagedOwnership &&
       bridge?.canQueueLeadReport(sessionId) &&
       (!routes.managedClaudeExecution(sessionId) || bridge.holdsLeadEndpoint(sessionId))
     ) {

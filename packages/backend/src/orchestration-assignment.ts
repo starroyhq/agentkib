@@ -76,6 +76,17 @@ export function verifyAssignmentProject(
     throw new Error(codes.workerOutsideProject);
 }
 
+export function requireAssignmentWorkerCurrent(
+  worker: { id: string; agent: string; workspaceId: string },
+  current: { agent: string; workspaceId: string },
+  lanes: Pick<LaneHost, "projectAgentRole">,
+) {
+  const refusal = lanes.projectAgentRole?.assignmentRefusal?.(worker.id);
+  if (refusal) throw new Error(refusal);
+  if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
+    throw new Error(codes.workerAssignmentChanged);
+}
+
 export async function projectAssignmentOptions(input: {
   sessionId: string;
   workspaceId: string;
@@ -85,6 +96,7 @@ export async function projectAssignmentOptions(input: {
   snapshot: () => { leads: Lead[]; assignedWorkers: number };
   leadEligibility: () => Promise<ProjectAgentLeadEligibility>;
   workerEligibility: (id: string) => Promise<ProjectAgentWorkerEligibility>;
+  hideCandidate?: (id: string) => boolean;
 }): Promise<ProjectAgentAssignmentOptions> {
   const { sessionId, workspaceId, authorizedWorkspaceIds } = input;
   const access = assignmentWorkspaceAccess(authorizedWorkspaceIds, input.workspaceOf);
@@ -155,6 +167,9 @@ export async function projectAssignmentOptions(input: {
           )
         : 0,
     ...(reason ? { reason } : {}),
-    candidates: candidates.filter(({ sessionId }) => access.permits(sessionId)),
+    candidates: candidates.filter(
+      ({ sessionId, eligibility }) =>
+        access.permits(sessionId) && (!eligibility || !input.hideCandidate?.(sessionId)),
+    ),
   };
 }

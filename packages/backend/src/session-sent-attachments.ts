@@ -20,6 +20,8 @@ import {
   sentAttachmentFileAvailable,
   type SentAttachmentFile,
 } from "./session-sent-attachment-files";
+import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
+import type { WorkerDispatchAdapter } from "./orchestration/worker-dispatch-proof";
 import { projectWorkerReports } from "./worker-report-ledger";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -119,6 +121,7 @@ export class SessionSentAttachments {
   constructor(
     private readonly dataDir: string,
     environment: NodeJS.ProcessEnv,
+    readonly workerDispatchAdapter?: WorkerDispatchAdapter,
   ) {
     this.#directories = hostDirectories(dataDir, environment);
   }
@@ -281,7 +284,14 @@ export class SessionSentAttachments {
   }
 
   projectConversation<T>(sessionId: unknown, value: T): T {
-    return this.project(sessionId, projectWorkerReports(this.dataDir, sessionId, value));
+    const reports = projectWorkerReports(this.dataDir, sessionId, value);
+    const dispatches = projectWorkerDispatches(
+      this.dataDir,
+      sessionId,
+      reports,
+      this.workerDispatchAdapter,
+    );
+    return this.project(sessionId, dispatches);
   }
 
   response(request: Record<string, unknown> | undefined, result: unknown) {
@@ -292,7 +302,7 @@ export class SessionSentAttachments {
     if (request?.operation === "desktop-events")
       return Promise.resolve(result).then((response) =>
         record(response) && response.handled === true
-          ? { ...response, page: this.project(request.sessionId, response.page) }
+          ? { ...response, page: this.projectConversation(request.sessionId, response.page) }
           : response,
       );
   }

@@ -1609,6 +1609,64 @@ describe("Codex conversation identity invariants by delivery order", () => {
     },
   );
 
+  it.each(["reconciliation", "ordinary"] as const)(
+    "rejects pending first history after reconnect from an unscoped %s snapshot",
+    async (baseline) => {
+      const host = await fixture(false, "codex");
+      const old = verifiedRow("old-id", "A", "old-turn", "Old boot");
+      const fresh = {
+        ...verifiedRow("new-id", "B", "new-turn", "New boot"),
+        block_identity: { ...old.block_identity, message: "B".repeat(22), scope: replacementScope },
+      };
+      const pending = deferred<ConversationEventPage>();
+      const started = deferred<void>();
+      const events = vi
+        .spyOn(host.client, "events")
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return pending.promise;
+        })
+        .mockResolvedValue({ events: [fresh], warnings: [], block_source_scope: replacementScope });
+      let opening!: Promise<void>;
+      await act(async () => {
+        opening = host.result.current.choose("first");
+        await started.promise;
+      });
+      host.emit(0, "snapshot", {
+        ...bounded,
+        replaceItems: baseline === "ordinary",
+        preserveItemsOutsideCoverage: false,
+        items: [],
+        ...(baseline === "reconciliation" && {
+          live: { ...bounded.live, reconciliation: { phase: "reconciling" } },
+        }),
+      });
+      host.disconnect("first");
+      await act(async () => {
+        host.emit(
+          0,
+          "snapshot",
+          { ...bounded, items: [fresh], blockSourceScope: replacementScope },
+          "first",
+          "second-runtime",
+        );
+      });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([fresh.id]);
+      await act(async () => {
+        pending.resolve({
+          events: [old],
+          warnings: [],
+          next_cursor: "old-cursor",
+          block_source_scope: scope,
+        });
+        await opening;
+      });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([fresh.id]);
+      expect(host.result.current.page?.next_cursor).toBeUndefined();
+      expect(events).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("keeps independent subscriber addresses and resets only a replaced source", async () => {
     const left = await fixture(false, "codex");
     const right = await fixture(false, "codex");

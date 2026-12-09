@@ -174,6 +174,7 @@ export function useSessionLive({
     let connectionEpoch = 0;
     let itemGeneration = 0;
     let historyRequest = 0;
+    let historyBootId: string | undefined;
     let historyLoading = false;
     let historyDirty = false;
     let historyRetry: number | undefined;
@@ -656,8 +657,10 @@ export function useSessionLive({
             }
             if (next === previous) return next.cursor ?? false;
             const previousSource = pagination?.blockSourceScope ?? previous.blockSourceScope;
+            const previousBootId = historyBootId ?? previous.runtimeBootId;
             const runtimeChanged =
-              previous.runtimeBootId !== undefined && previous.runtimeBootId !== next.runtimeBootId;
+              previousBootId !== undefined && previousBootId !== next.runtimeBootId;
+            historyBootId = next.runtimeBootId;
             // Opaque block scopes are issued by one runtime boot.
             if (pagination && runtimeChanged) {
               delete pagination.nativeBlockScopes;
@@ -686,10 +689,7 @@ export function useSessionLive({
               event.type === "snapshot" ? event.payload.historyCacheEpoch : undefined;
             const historyCacheEpoch = advertisedHistoryEpoch && next.blockHistoryEpoch;
             const resetHistory =
-              (runtimeChanged &&
-                !!previousSource &&
-                !!advertisedSource &&
-                previousSource !== advertisedSource) ||
+              (runtimeChanged && !!advertisedSource && previousSource !== advertisedSource) ||
               (historyCacheEpoch !== undefined &&
                 historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch);
             if (resetHistory) {
@@ -707,6 +707,12 @@ export function useSessionLive({
               itemGeneration++;
               historyRecoveryPending = true;
               setPage(undefined);
+            } else if (runtimeChanged && nativeCoverage.current.historyReads) {
+              // Fence old requests while keeping displayed history until a source is verified.
+              nativeCoverage.current.historyReads = {
+                ...nativeCoverage.current.historyReads,
+                omissions: undefined,
+              };
             }
             liveDelivery.current++;
             if (
@@ -886,6 +892,7 @@ export function useSessionLive({
                 }));
             }
             if (
+              runtimeChanged ||
               resetHistory ||
               rereadSource ||
               (!foreignSource &&

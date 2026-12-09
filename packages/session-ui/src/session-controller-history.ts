@@ -206,6 +206,7 @@ export function useSessionHistoryRead({
       } catch (error) {
         if (
           !signal?.aborted &&
+          nativeCoverage.current.historyReads === attempt.state &&
           g === generation.current &&
           selection.current === id &&
           historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&

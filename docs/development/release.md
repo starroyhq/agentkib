@@ -370,6 +370,38 @@ the installer files and their blockmaps. The metadata contains the SHA-512
 checksums used by `electron-updater`. The workflow also publishes SHA-256 files
 for manual verification.
 
+## Windows Authenticode signing
+
+Published x64 and ARM64 NSIS installers use the Certum SimplySign certificate.
+The GitHub `certum-signing` environment contains `CERTUM_USERNAME` and
+`CERTUM_OTP_URI` as secrets and `CERTUM_THUMBPRINT` and
+`CERTUM_PUBLISHER_NAME` as variables. Allow `main` for manual validation and
+the release tag pattern for tagged builds.
+
+Electron-builder signs the application, uninstaller, and installer during NSIS
+packaging on Windows x64 runners. ARM64 packaging uses the ARM64 Electron, Koffi,
+and relay binaries. Publication waits for the signed ARM64 installer to pass
+the installation smoke test on a native Windows ARM64 runner. Both Windows
+release jobs verify the certificate and timestamp and
+check the final EXE against the SHA-512 and size recorded in the update manifest.
+The publisher name in the packaged updater comes from the signing certificate.
+Keep the versioned EXE, blockmap, and architecture-specific update manifest
+together through publication and mirroring.
+
+Use the **Certum Signing Smoke** workflow with **build_candidate** to run the
+same signing, verification, and native Windows smoke tests against the latest
+published source. The signed EXEs are workflow artifacts. Regular artifact-only
+builds do not use the Certum credentials.
+
+To test a published unsigned Windows version, run **Certum Signing Smoke**
+with **build_candidate** and set **differential_from** to that version without
+the `v` prefix. The next patch number is assigned only in the build checkout.
+Native x64 and ARM64 runners install the published baseline and update through
+a loopback GitHub feed. The feed serves the verified baseline blockmap under
+the original tag and the signed candidate under the test version. The evidence
+records installer HTTP ranges, downloaded bytes, Authenticode status, and the
+relaunched application. A full installer request fails this check.
+
 ## macOS signing and notarization
 
 Published tags also require these GitHub Actions Secrets:
@@ -399,9 +431,9 @@ notarized.
 ## Preview limitations
 
 Releases newer than v0.3.1 include signed and notarized macOS packages. v0.3.1
-and earlier remain unsigned historical packages. The direct-download Windows
-EXE is unsigned, so Windows SmartScreen may display a warning. The Microsoft
-Store signs the Windows x64 MSIX for distribution. The project ships separate
+and earlier remain unsigned historical packages. Direct-download Windows EXEs
+through v0.37.10 are unsigned. The Microsoft Store signs the Windows x64 MSIX
+for distribution. The project ships separate
 macOS binaries for Apple Silicon and Intel.
 
 v0.3.1 is the first updater-capable release. Clients older than v0.3.1 require

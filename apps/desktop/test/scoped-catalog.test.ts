@@ -1,7 +1,12 @@
 // @vitest-environment node
 import type { ScopeRegistry, ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
-import { readScopedCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
+import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import { catalogAliasOwners } from "../../../packages/backend/src/sessions/catalog-aliases";
+import {
+  projectCatalog,
+  readScopedCatalog,
+} from "../../../packages/backend/src/sessions/scoped-catalog";
 
 const workspace = (id: string): ScopeWorkspace => ({ id, name: id, path: `/${id}` });
 const session = (id: string, workspace_id: string, agent = "codex") => ({
@@ -165,5 +170,90 @@ describe("catalog scope proofs", () => {
       },
     });
     expect(read).toHaveBeenCalledExactlyOnceWith(new Set(["one"]), new Set(["codex"]));
+  });
+});
+
+it("keeps a multiply claimed alias invalid in either catalog order", () => {
+  const first = { id: "first", indexedSessionId: "shared" };
+  const second = { id: "second", indexedSessionIds: ["shared"] };
+
+  expect(catalogAliasOwners([first, second]).get("shared")).toBeNull();
+  expect(catalogAliasOwners([second, first]).get("shared")).toBeNull();
+  expect(catalogAliasOwners([first, second, first]).get("shared")).toBeNull();
+});
+
+it("keeps only unambiguous aliases from the full peer catalog", () => {
+  const registrations = [workspace("one"), workspace("two")];
+  const lead = {
+    ...session("lead", "one"),
+    indexedSessionId: "old-lead",
+    indexedSessionIds: ["old-lead", "shadowed", "claimed-twice"],
+  };
+  const worker = {
+    ...session("worker", "one"),
+    indexedSessionIds: ["old-worker", "only-worker"],
+    orchestration: { role: "worker", leadId: "old-lead", name: "worker-1" },
+  };
+  const hiddenWorker = {
+    ...session("hidden-lead-worker", "one"),
+    orchestration: { role: "worker", leadId: "old-hidden-lead", name: "worker-2" },
+  };
+  const projected = projectCatalog(
+    {
+      workspaces: registrations,
+      sessions: [
+        { ...session("different-agent", "one", "claude-code"), indexedSessionId: "claimed-twice" },
+        lead,
+        worker,
+        hiddenWorker,
+        { ...session("shadowed", "two"), indexedSessionId: "old-hidden-lead" },
+      ],
+    },
+    { workspaces: new Set(["one"]), agents: new Set(["codex"]) },
+    registrations,
+  );
+  expect(projected.sessions).toEqual([
+    { ...lead, indexedSessionIds: ["old-lead"] },
+    worker,
+    session("hidden-lead-worker", "one"),
+  ]);
+});
+it("withdraws a paired catalog alias when a hidden canonical row appears", () => {
+  const visible = {
+    id: "worker",
+    workspace_id: "visible",
+    agent: "claude-code",
+    indexedSessionId: "shadowed",
+    indexedSessionIds: ["still-valid"],
+  };
+  const before = { sessions: [visible] };
+  const after = {
+    sessions: [visible, { id: "shadowed", workspace_id: "hidden", agent: "codex" }],
+  };
+  expect(new SessionCatalogStream(before).reconcile(before, after, false)).toEqual({
+    domains: ["catalog"],
+  });
+  expect(new SessionCatalogStream(after).reconcile(after, before, false)).toEqual({
+    domains: ["catalog"],
+  });
+
+  const updated = { sessions: [{ ...visible, origin: "interactive" }, after.sessions[1]] };
+  expect(new SessionCatalogStream(after).reconcile(after, updated, false)).toEqual({
+    domains: ["catalog"],
+  });
+
+  const renamed = { sessions: [{ ...visible, title: "Updated title" }, after.sessions[1]] };
+  expect(new SessionCatalogStream(after).reconcile(after, renamed, false)).toEqual({
+    domains: ["catalog"],
+    catalogPatch: {
+      updates: [
+        {
+          sessionId: "worker",
+          workspaceId: "visible",
+          auxiliary: false,
+          title: "Updated title",
+        },
+      ],
+    },
   });
 });

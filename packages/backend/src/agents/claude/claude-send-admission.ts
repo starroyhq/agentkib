@@ -84,14 +84,17 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
 
 export function snapshotBeforeClaudeSend(
   live: Record<string, unknown>,
-  saved?: Record<string, unknown>,
+  saved: Record<string, unknown>,
+  runner?: { revision: number },
 ) {
   const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
   return {
     ...snapshot,
+    // The stored checkpoint seeds the runner. Only public projections add the host revision.
+    revision: runner?.revision ?? Number(saved.revision ?? 0),
     // A cold live read projects persisted usage as stale. Keep its original
     // report for the new runner even if the host exits after claiming the send.
-    ...(saved && { model: saved.model, usage: saved.usage }),
+    ...(!runner && { model: saved.model, usage: saved.usage }),
     status: "outcome-unknown" as const,
   };
 }

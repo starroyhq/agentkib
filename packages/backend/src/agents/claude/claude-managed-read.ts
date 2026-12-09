@@ -1315,7 +1315,7 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    record.snapshot = snapshotBeforeClaudeSend(live, existingRunner ? undefined : previousSnapshot);
+    record.snapshot = snapshotBeforeClaudeSend(live, previousSnapshot, existingRunner?.state);
     measureClaudeSendStage("receiptMs", () => this.#save(record));
     let dispatched = false;
     let nativeAccepted = false;
@@ -1493,11 +1493,11 @@ export class ClaudeManagedReadOwner {
         await this.#retireGoalRunner(id).catch(() => undefined);
       }
       const current = this.#load(id);
+      const rolledBackQuit = current && quit && !dispatched && !runner.hasWorker;
       if (current) {
-        current.snapshot =
-          quit && !dispatched && !runner.hasWorker
-            ? previousSnapshot
-            : (runner.snapshot() as unknown as Record<string, unknown>);
+        current.snapshot = rolledBackQuit
+          ? { ...previousSnapshot, revision: runner.state.revision + 1 }
+          : (runner.snapshot() as unknown as Record<string, unknown>);
         measureClaudeSendStage("receiptMs", () => this.#save(current));
       } else {
         record.snapshot = previousSnapshot;
@@ -1523,9 +1523,13 @@ export class ClaudeManagedReadOwner {
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
       if (!unknown) measureClaudeSendStage("receiptMs", () => receipt.finish(result));
-      publishClaudeLive(this.#publishConversationEvent, id, () =>
-        this.#streamLive(id, runner.snapshot(), current),
-      );
+      if (rolledBackQuit) {
+        const restored = await this.#live(id, true).catch(() => null);
+        if (restored) this.publishLiveState(id, restored);
+      } else
+        publishClaudeLive(this.#publishConversationEvent, id, () =>
+          this.#streamLive(id, runner.snapshot(), current),
+        );
       return result;
     }
   }

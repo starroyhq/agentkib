@@ -102,6 +102,7 @@ const traceStages = [
   "worker-live-read",
   "worker-history-read",
   "worker-turn-scan",
+  "worker-account-timeout",
   "worker-control",
   "worker-transport",
   "worker-bookkeeping",

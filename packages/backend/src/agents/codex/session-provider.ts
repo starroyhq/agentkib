@@ -156,6 +156,7 @@ import {
   CODEX_ACCOUNT_READ_PARAMS,
   CODEX_AUTH_UNAVAILABLE,
   invalidateCodexSendAccount,
+  type CodexAccountStartupProbe,
 } from "./codex-send-auth";
 import { legacySessionFields, sessionSettingsStateSchema } from "../../sessions/routing";
 import {
@@ -4767,9 +4768,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
         assertSameTarget();
       };
+      const coldWorker = resumedControlState === undefined ? undefined : workerOwner;
       const beforeDispatch = () => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
+        if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
         assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
@@ -4807,14 +4811,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         try {
           const session = runner.session;
-          const verify = (retryTimeout?: boolean) =>
-            assertCodexRunnerAccount(session, this.#assertManagedHome(record), retryTimeout);
+          const verify = (startupProbe?: CodexAccountStartupProbe) =>
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), startupProbe);
           if (
             checkAuth &&
             !quitResume &&
             ["send", "steer", "queue-add"].includes(request.operation)
           )
-            await verify();
+            await verify(coldWorker ? "worker-send" : undefined);
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(

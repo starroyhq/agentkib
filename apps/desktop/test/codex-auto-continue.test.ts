@@ -27,6 +27,7 @@ import {
 import {
   CodexAppServerError,
   CodexAppServerSession,
+  CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
@@ -459,6 +460,7 @@ function fixture(
     );
   let observed = true;
   const catalogChanged = vi.fn();
+  let workerSendAdmission: "ready" | "revoked" = "ready";
   const web = new WebReadRequests(
     store,
     readers,
@@ -474,7 +476,7 @@ function fixture(
     undefined,
     undefined,
     userDelegationPaused && {
-      checkDeferredCodexSend: () => "ready",
+      checkDeferredCodexSend: () => workerSendAdmission,
       deferredCodexSendResult: () => undefined,
       userDelegationPaused,
     },
@@ -504,6 +506,9 @@ function fixture(
   const send = async (fields: Record<string, unknown> = {}) => sendWithState(await live(), fields);
   return {
     root,
+    revokeWorkerSend: () => {
+      workerSendAdmission = "revoked";
+    },
     home,
     bin,
     workspace,
@@ -600,6 +605,71 @@ function fixture(
     },
   };
 }
+
+describe("cold Codex Worker dispatch account preflight", () => {
+  it.each(["verified", "timed out again", "logged out", "assignment revoked"] as const)(
+    "checks login before any native write when the account is %s",
+    async (outcome) => {
+      const f = fixture(false, undefined, {}, undefined, undefined, () => false);
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const state = await provider.workerLive(f.summary.id, true, "send");
+      expect(state).toMatchObject({ status: "idle" });
+      const requests: object[] = [];
+      f.intercept((method, params, server) => {
+        if (method !== "account/read") return;
+        expect(params).toEqual({ refreshToken: false });
+        requests.push(server);
+        if (outcome === "logged out") return { account: null };
+        if (requests.length === 1 || outcome === "timed out again")
+          throw new CodexAppServerTimeout();
+        if (outcome === "assignment revoked") f.revokeWorkerSend();
+        return { account: { type: "chatgpt" } };
+      });
+      const requestId = randomUUID();
+      const result = await provider.deferCodexSend(
+        {
+          operation: "send",
+          sessionId: f.summary.id,
+          requestId,
+          deviceId: "fixture",
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          experimentalEnabled: true,
+          text: "Worker task",
+        },
+        {
+          leadId: "lead",
+          laneId: "worker",
+          sessionId: f.summary.id,
+          workspaceId: f.summary.workspace_id,
+          deviceId: "fixture",
+        },
+        false,
+      );
+      expect(requests).toHaveLength(outcome === "logged out" ? 1 : 2);
+      expect(new Set(requests).size).toBe(1);
+      expect(f.methods).toContain("thread/resume");
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
+        outcome === "verified" ? 1 : 0,
+      );
+      expect(f.methods).not.toContain("thread/queue/add");
+      if (outcome === "verified") expect(result).toMatchObject({ accepted: true, requestId });
+      else {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error:
+            outcome === "assignment revoked"
+              ? REMOTE_ERROR_CODES.accessChanged
+              : "account_unavailable",
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+          status: "not-dispatched",
+        });
+      }
+    },
+  );
+});
 
 describe("restarting an AgentKib Codex worker", () => {
   async function runningWorker() {

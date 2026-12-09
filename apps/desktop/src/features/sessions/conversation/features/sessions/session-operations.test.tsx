@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState, type ReactNode } from "react";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "../../desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopSessionOperations } from "./desktop-session-operations";
@@ -557,54 +557,66 @@ describe("P28 compactDrawerMode drawer-visibility gate (P29 Row E / U140)", () =
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  async function renderLoadedLeadPanel() {
+    let resolveLead!: (value: typeof leadWithWorker) => void;
+    const leadPromise = new Promise<typeof leadWithWorker>((resolve) => {
+      resolveLead = resolve;
+    });
+    requestBridge.mockImplementation((input: { operation?: string }) =>
+      input?.operation === "lead-status" ? leadPromise : Promise.resolve({}),
+    );
+    render(<View />);
+    await act(async () => {
+      resolveLead(leadWithWorker);
+      await leadPromise;
+    });
+  }
+
+  async function expectFullWorkerRowWithRemoveAction() {
+    const workerRow = screen.getByRole("button", { name: "worker-1" });
+    expect(workerRow).toBeVisible();
+    expect(workerRow).toHaveAttribute("data-worker-row", "w-1");
+    expect(workerRow.querySelector("[data-worker-status-slot]")).toHaveTextContent("空闲");
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+
+    const moreActions = screen.getByRole("button", { name: "worker-1 更多操作" });
+    expect(moreActions).toBeVisible();
+    await act(async () => {
+      fireEvent.click(moreActions);
+    });
+    const removeItem = screen.getByRole("menuitem", { name: "移出" });
+    expect(removeItem).toBeVisible();
+    expect(removeItem).not.toHaveAttribute("aria-disabled", "true");
+  }
+
   it("omits compactDrawerMode and drawer jump row when current session projects projectAgent.lead === false (P29 Row E)", async () => {
-    requestBridge.mockResolvedValue(leadWithWorker);
     session.current = {
       ...session.current!,
       agent: "antigravity",
       projectAgent: { lead: false, worker: false },
     } as SessionController["current"];
 
-    render(<View />);
-    const workerRow = await screen.findByRole("button", { name: "worker-1" });
-    expect(workerRow).toBeVisible();
-    expect(workerRow).toHaveAttribute("data-worker-row", "w-1");
-    expect(workerRow.querySelector("[data-worker-status-slot]")).toHaveTextContent("空闲");
-    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
-    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "worker-1 更多操作" })).toBeVisible();
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
   });
 
   it("omits compactDrawerMode and drawer jump row when activeSessionProjectAgent reports lead === false", async () => {
-    requestBridge.mockResolvedValue(leadWithWorker);
     session.current = { ...session.current!, agent: "antigravity" };
     useSessionViewStore.setState({
       activeSessionProjectAgent: { sessionId: session.selected, lead: false, worker: false },
     });
 
-    render(<View />);
-    const workerRow = await screen.findByRole("button", { name: "worker-1" });
-    expect(workerRow).toBeVisible();
-    expect(workerRow).toHaveAttribute("data-worker-row", "w-1");
-    expect(workerRow.querySelector("[data-worker-status-slot]")).toHaveTextContent("空闲");
-    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
-    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "worker-1 更多操作" })).toBeVisible();
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
   });
 
   it("omits compactDrawerMode and drawer jump row when SessionDirectory reports drawer is hidden", async () => {
-    requestBridge.mockResolvedValue(leadWithWorker);
     useSessionViewStore.setState({
       workerDrawerAvailability: { sessionId: session.selected, visible: false },
     });
 
-    render(<View />);
-    const workerRow = await screen.findByRole("button", { name: "worker-1" });
-    expect(workerRow).toBeVisible();
-    expect(workerRow).toHaveAttribute("data-worker-row", "w-1");
-    expect(workerRow.querySelector("[data-worker-status-slot]")).toHaveTextContent("空闲");
-    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
-    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "worker-1 更多操作" })).toBeVisible();
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
   });
 });

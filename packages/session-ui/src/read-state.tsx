@@ -205,7 +205,7 @@ export function PendingReviewLane<
         onSelect(row.id);
       }}
     >
-      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
+      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-running" />
       <span className="min-w-0 flex-1 truncate">{row.title || copy.unread}</span>
       <span className="shrink-0 text-xs text-muted-foreground">
         {row.readState?.freshness === "stale"

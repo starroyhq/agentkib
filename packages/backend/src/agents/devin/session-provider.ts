@@ -52,13 +52,16 @@ import {
 import { DevinRoleReadiness } from "./devin-role-readiness";
 import { devinWorkspaceResources } from "./devin-workspace-resources";
 import { devinExecutable } from "./devin-executable";
+import { DevinManagementControls } from "./devin-management-controls";
+import { devinModelOptions, type DevinModelControls } from "./devin-model-options";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
 import {
   devinLimitReset,
+  DevinUsageReads,
+  observeDevinWorkerUsage,
   readDevinUsage,
   restoreDevinUsageLimit,
-  type DevinUsageWindow,
 } from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
 import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
@@ -76,7 +79,6 @@ import {
   emptyDevinModelCatalog,
   resolveDevinModel,
   type DevinModelCatalog,
-  type DevinModelVariant,
   type DevinRunnerHost,
   type DevinTurnEnd,
   type DevinTurnSettings,
@@ -86,84 +88,6 @@ type DevinModelSelection = Pick<
   Extract<SessionProviderRequest, { operation: "settings" }>,
   "model" | "effort" | "serviceTier"
 >;
-
-const DEVIN_SPEED_NAMES = {
-  fast: "Fast",
-  priority: "Priority",
-  lightning: "Lightning",
-};
-
-type DevinModelControls = NonNullable<DevinManagedRunner["modelControls"]>;
-
-function devinModelOptions(catalog: DevinModelCatalog, controls?: DevinModelControls) {
-  const exact: Array<{
-    id: string;
-    name?: string;
-    efforts: string[];
-    serviceTierIds: string[];
-    maxContextTokens?: number;
-    variants: DevinModelVariant[];
-  }> = [];
-  const familyIds = new Set(catalog.families.map(({ id }) => id));
-  const activeFamily = controls && (catalog.familyOf.get(controls.model) ?? controls.familyId);
-  const available =
-    controls?.efforts !== undefined && activeFamily && !familyIds.has(activeFamily)
-      ? [...catalog.families, { id: activeFamily }]
-      : catalog.families;
-  const exactLimit = 256 - available.length;
-  const families = available.map((family) => {
-    const allVariants = catalog.variantsByFamily.get(family.id) ?? [];
-    const variants = allVariants.slice(0, 128);
-    const maxContextTokens = variants[0]?.maxContextTokens;
-    const sameCapacity =
-      maxContextTokens !== undefined &&
-      allVariants.every((variant) => variant.maxContextTokens === maxContextTokens);
-    for (const variant of variants) {
-      // Native variants without normal effort/tier controls (for example Thinking + 1M)
-      // remain selectable by their own IDs.
-      if (
-        exact.length < exactLimit &&
-        variants.length > 1 &&
-        !variant.effort &&
-        !variant.serviceTierId &&
-        !familyIds.has(variant.id)
-      )
-        exact.push({
-          id: variant.id,
-          name: variant.name,
-          efforts: [],
-          serviceTierIds: [],
-          maxContextTokens: variant.maxContextTokens,
-          variants: [variant],
-        });
-    }
-    if (activeFamily === family.id && controls?.efforts !== undefined)
-      return {
-        ...family,
-        efforts: controls.efforts,
-        serviceTierIds: controls.serviceTierIds ?? [],
-        variants: [],
-        ...(sameCapacity ? { maxContextTokens } : {}),
-      };
-    return {
-      ...family,
-      efforts: DEVIN_MODEL_EFFORTS.filter((effort) =>
-        variants.some((variant) => variant.effort === effort),
-      ),
-      serviceTierIds: [
-        ...new Set(
-          variants.flatMap((variant) => (variant.serviceTierId ? [variant.serviceTierId] : [])),
-        ),
-      ],
-      variants,
-      ...(sameCapacity ? { maxContextTokens } : {}),
-    };
-  });
-  const serviceTiers = [...new Set(families.flatMap((model) => model.serviceTierIds))].map(
-    (id) => ({ id, name: DEVIN_SPEED_NAMES[id] }),
-  );
-  return { models: [...families, ...exact], serviceTiers };
-}
 
 function devinSelectedVariant(
   catalog: DevinModelCatalog,
@@ -262,10 +186,6 @@ function devinSettingsChoice(
   };
 }
 
-/** A usage limit's notice kept longer than this is not shown after a restart. */
-/** A read of Devin's `/usage`; `known` once it ended, whether it named any window. */
-type DevinUsageRead = { at: number; read: Promise<DevinUsageWindow[] | null>; known?: boolean };
-
 type DevinExecutor = SessionProviders["devin"];
 
 type DevinSessionHost = {
@@ -281,6 +201,9 @@ type DevinSessionHost = {
     live: Record<string, unknown>,
   ) => void;
   catalogChanged?(): void;
+  queueHasWork(sessionId: string): boolean;
+  forgetSession(sessionId: string): void;
+  sessionGone?(sessionId: string): Promise<void>;
   indexGeneration(): bigint;
   indexEnabled(): boolean;
   recordResult(
@@ -295,10 +218,13 @@ type DevinSessionHost = {
     durationMs: number,
     historyTurnId: string | undefined,
     replyText: string | null,
+    occurredAt: number,
   ): void;
+  limitEnded?(sessionId: string): void;
   taskStarted?(sessionId: string, requestId: string, turnId?: string, continuation?: boolean): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
+  runOperation<T>(run: () => Promise<T>): Promise<T>;
   launchRevision?(): number | undefined;
   userDelegationPaused?(sessionId: string): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
@@ -330,6 +256,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   readonly createOperation = "devin-create";
   readonly typed = this;
   #runners = new Map<string, DevinRunnerRecord>();
+  readonly management: DevinManagementControls;
   /** Where a Project Agent's worker tools are served (`OrchestrationService.leadTools`). */
   #leadEndpoint: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined;
 
@@ -352,7 +279,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   #roleReadiness = new DevinRoleReadiness();
 
   #providerClosed = () => !!this.host.launchRevision && this.host.launchRevision() === undefined;
-  projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+  async projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+    await this.management.reconcile(sessionId);
     const runner = this.#runners.get(sessionId)?.runner;
     return this.#providerClosed()
       ? REMOTE_ERROR_CODES.sessionUnavailable
@@ -370,13 +298,33 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     { limit: UsageLimit; timer?: ReturnType<typeof setTimeout>; continuing?: string }
   >();
   #senders = new Map<string, string>();
-  /** The last read of Devin's `/usage`, shared by sessions that meet a limit together. */
-  #usageRead?: DevinUsageRead;
+  #usageReads = new DevinUsageReads();
+  #usagePending = new WeakSet<UsageLimit>();
   #usageAbort = new AbortController();
   #resumeSpacing = new UsageLimitResumeSpacing();
   #models: { at: number; catalog: DevinModelCatalog } | undefined;
 
-  constructor(private readonly host: DevinSessionHost) {}
+  constructor(private readonly host: DevinSessionHost) {
+    this.management = new DevinManagementControls(
+      host,
+      (id) => {
+        const runner = this.#runners.get(id)?.runner;
+        if (!runner) return;
+        const snapshot = runner.snapshot();
+        return {
+          busy: runner.hasWriter || snapshot.sendEnabled === false,
+          revision: snapshot.revision,
+        };
+      },
+      (id) => {
+        this.#runners.get(id)?.runner.close();
+        this.#runners.delete(id);
+        this.#senders.delete(id);
+        this.#armUsageLimit(id, null, undefined, false);
+      },
+      (id) => this.#runners.get(id)?.runner.bump(),
+    );
+  }
 
   beginShutdown(): void {
     for (const entry of this.#limits.values()) clearTimeout(entry.timer);
@@ -417,9 +365,34 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   control(value: Record<string, unknown>, beforeNativeDispatch?: () => void) {
-    return this.host.admitControl(value, (request, fingerprint) =>
-      this.#executeControl(request, fingerprint, beforeNativeDispatch),
-    );
+    return this.host.admitControl(value, (request, fingerprint) => {
+      if (request.operation === "rename")
+        return this.management.execute(
+          { ...request, operation: "rename" },
+          fingerprint,
+          beforeNativeDispatch,
+        );
+      const execute = () => this.#executeControl(request, fingerprint, beforeNativeDispatch);
+      return request.operation === "send"
+        ? this.management.sending(request, fingerprint, execute)
+        : execute();
+    });
+  }
+
+  resumeCommand(sessionId: string) {
+    return this.management.resumeCommand(sessionId);
+  }
+
+  managedDelete(request: unknown) {
+    return this.management.delete(request);
+  }
+
+  blocksQueueAdd(sessionId: string): boolean {
+    return this.management.isManaging(sessionId);
+  }
+
+  receipt(value: unknown, deviceId: string) {
+    return this.management.receipt(value, deviceId);
   }
 
   /** A print turn owns its process. The next send starts a new process with the same native ID. */
@@ -616,7 +589,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     };
   }
 
-  /** Record the result for read state and alerts, then update the usage-limit hold. */
+  /** Record the result and establish any quota hold before reporting the terminal turn. */
   #turnEnded(sessionId: string, workspace: string, end: DevinTurnEnd): void {
     const itemId = end.observedAnswerItemId ?? null;
     try {
@@ -639,16 +612,20 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     } catch {
       // A result that cannot be recorded changes nothing about the turn.
     }
+    if (end.usageLimit) void this.#holdUsageLimit(sessionId, workspace, end.usageLimit);
     this.host.turnEnded(
       sessionId,
       end.turnId,
-      end.outcome,
+      end.outcome === "failed" && end.usageLimit ? "usage-limit" : end.outcome,
       Math.max(0, Date.parse(end.endedAt) - Date.parse(end.startedAt)),
       end.observedHistoryTurnId,
       end.observedReplyText ?? null,
+      Date.parse(end.endedAt),
     );
-    if (end.usageLimit) void this.#holdUsageLimit(sessionId, workspace, end.usageLimit);
-    else if (this.#limits.has(sessionId)) this.#armUsageLimit(sessionId, null);
+    if (!end.usageLimit) {
+      if (this.#limits.has(sessionId)) this.#armUsageLimit(sessionId, null);
+      if (end.outcome !== "cancelled") this.host.limitEnded?.(sessionId);
+    }
   }
 
   /** Devin's native history has no terminal markers. Only AgentKib-observed results can catch up. */
@@ -699,53 +676,45 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     });
   }
 
-  /**
-   * Holds the limit a Devin turn met. The notice says so at once; when the limit resets follows
-   * once Devin's `/usage` has said, and then the continue is armed as for Codex.
-   */
+  observeWorkerUsage(sessionId: string, startedAt: number) {
+    const held = this.#limits.get(sessionId);
+    const pending = held !== undefined && this.#usagePending.has(held.limit);
+    return observeDevinWorkerUsage(this.host.dataDir, sessionId, startedAt, pending);
+  }
+
+  /** Hold immediately and add the reset time after `/usage` confirms it. */
   async #holdUsageLimit(sessionId: string, workspace: string, hit: UsageLimitHit): Promise<void> {
     const held = this.#limits.get(sessionId);
+    const probe = !this.#providerClosed();
     const context = {
       deviceId: this.#senders.get(sessionId) ?? held?.limit.deviceId ?? "",
       bootId: this.host.runtimeBootId,
       // Only a turn AgentKib's continue started counts toward the three in a row.
       previous: held?.continuing ? held.limit : null,
-      autoContinue: !this.#providerClosed() && usageLimitAutoContinue(this.host.dataDir),
+      autoContinue: probe && usageLimitAutoContinue(this.host.dataDir),
     };
     const first = holdUsageLimit("devin", hit, context);
+    if (probe) this.#usagePending.add(first);
     this.#armUsageLimit(sessionId, first);
-    if (this.#providerClosed()) return;
+    if (!probe) return;
     const revision = this.host.launchRevision?.();
-    const windows = await this.#usageWindows(workspace);
+    const windows = await this.#usageReads.read(() => {
+      const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
+      const executable = devinExecutable(environment);
+      return executable
+        ? readDevinUsage(executable, workspace, environment, {
+            signal: this.#usageAbort.signal,
+            cliVersion: this.#roleReadiness.login.observedCliVersion(executable),
+          })
+        : Promise.resolve(null);
+    });
+    this.#usagePending.delete(first);
     if (this.host.launchRevision?.() !== revision) return;
     const reset = windows ? devinLimitReset(windows, hit) : null;
     // A turn that started meanwhile decides instead.
     if (!reset || this.host.isShuttingDown() || this.#limits.get(sessionId)?.limit !== first)
       return;
     this.#armUsageLimit(sessionId, holdUsageLimit("devin", { ...hit, ...reset }, context));
-  }
-
-  /**
-   * Devin's `/usage` (`devin-usage.ts`), read in the session's workspace. Sessions that meet the
-   * account's limit together share one read; a read that told nothing is not reused.
-   */
-  #usageWindows(workspace: string): Promise<DevinUsageWindow[] | null> {
-    const recent = this.#usageRead;
-    if (recent && recent.known !== false && Date.now() - recent.at < 60_000) return recent.read;
-    const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
-    const executable = devinExecutable(environment);
-    const read = executable
-      ? readDevinUsage(executable, workspace, environment, {
-          signal: this.#usageAbort.signal,
-          cliVersion: this.#roleReadiness.login.observedCliVersion(executable),
-        }).catch(() => null)
-      : Promise.resolve(null);
-    const entry: DevinUsageRead = { at: Date.now(), read };
-    void read.then((windows) => {
-      entry.known = !!windows?.length;
-    });
-    this.#usageRead = entry;
-    return read;
   }
 
   /**
@@ -976,6 +945,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   async query(request: SessionQuery) {
+    if (request.operation === "capabilities") await this.management.reconcile(request.sessionId);
     const live = await this.live(request.sessionId);
     const experimental = request.experimentalEnabled === true;
     const canStageSettings = this.#runners.get(request.sessionId)?.runner.canStageSettings;
@@ -991,9 +961,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           ? ((live.reason as string | null) ?? null)
           : "control-disabled";
     const unsupported = { available: false, reason: "unsupported-operation" };
-    const canSend = experimental && live.sendEnabled === true;
+    const canSend =
+      experimental && live.sendEnabled === true && !this.management.isManaging(request.sessionId);
     const features = {
       send: canSend ? { available: true } : { available: false, reason: reason ?? "session-busy" },
+      ...(request.operation === "capabilities" &&
+        (await this.management.features(request.sessionId, experimental))),
       ...(request.operation === "capabilities" && {
         attachments: canSend
           ? acpAttachmentFeature(
@@ -1088,6 +1061,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       (request.operation !== "send" && request.input?.length)
     )
       throw new Error("attachments-unsupported");
+    await this.management.reconcile(request.sessionId);
     if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
       throw new Error("control-outcome-unconfirmed");
     const record = await this.#runner(request.sessionId);

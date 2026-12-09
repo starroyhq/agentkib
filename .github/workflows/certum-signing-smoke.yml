@@ -1,0 +1,346 @@
+name: Certum Signing Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_candidate:
+        description: Build signed x64 and ARM64 installers from the latest GitHub release
+        type: boolean
+        default: false
+      differential_from:
+        description: Published unsigned baseline for the differential upgrade test (e.g. 0.37.10)
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: certum-signing
+  cancel-in-progress: false
+
+jobs:
+  sign-test-exe:
+    runs-on: windows-2025
+    environment: certum-signing
+    concurrency:
+      group: certum-signing-session
+      queue: max
+    timeout-minutes: 45
+    outputs:
+      candidate_version: ${{ steps.candidate.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ inputs.build_candidate && fromJSON('["x64","arm64"]') || fromJSON('["x64"]') }}
+    steps:
+      - name: Check out signing helpers from the workflow revision
+        if: inputs.build_candidate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .signing-helpers
+          sparse-checkout: |
+            .github/scripts
+            apps/desktop/scripts
+          persist-credentials: false
+
+      - name: Resolve the latest published AgentKib version
+        if: inputs.build_candidate
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIFFERENTIAL_FROM: ${{ inputs.differential_from }}
+        run: |
+          set -euo pipefail
+          release=latest
+          if [[ -n "$DIFFERENTIAL_FROM" ]]; then
+            [[ "$DIFFERENTIAL_FROM" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            release="tags/v$DIFFERENTIAL_FROM"
+          fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the published source
+        if: inputs.build_candidate
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          path: published-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify published source and find the quota collector
+        if: inputs.build_candidate
+        id: collector
+        working-directory: published-source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          WINDOWS_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          version=$(node -p "JSON.parse(require('fs').readFileSync('apps/desktop/package.json')).version")
+          [[ "$RELEASE_TAG" == "v$version" ]]
+          if [[ "$WINDOWS_ARCH" == x64 ]]; then
+            RELEASE_SHA=$(git rev-parse HEAD) node .github/scripts/select-release-collectors.mjs
+          fi
+
+      - name: Download the verified Windows quota collector
+        if: inputs.build_candidate && steps.collector.outputs.collector_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: quota-collector-x86_64-pc-windows-msvc
+          path: published-source/apps/desktop/resources/quota/
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.collector.outputs.collector_run_id }}
+          digest-mismatch: error
+
+      - name: Set up the Windows collector toolchain
+        if: inputs.build_candidate && matrix.arch == 'x64' && steps.collector.outputs.collector_run_id == ''
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          'RUSTUP_TOOLCHAIN=1.92.0' >> $env:GITHUB_ENV
+
+      - uses: pnpm/action-setup@v6
+        if: inputs.build_candidate
+        with:
+          run_install: false
+          package_json_file: published-source/package.json
+
+      - uses: actions/setup-node@v7
+        if: inputs.build_candidate
+        with:
+          node-version: 22
+
+      - name: Install desktop dependencies
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: bash
+        env:
+          WINDOWS_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "$WINDOWS_ARCH" == arm64 ]]; then
+            pnpm install --frozen-lockfile --cpu x64,arm64
+            # The released source predates cross-architecture Koffi staging.
+            cp "$GITHUB_WORKSPACE/.signing-helpers/apps/desktop/scripts/stage-backend-native.mjs" scripts/
+            echo "AGENTKIB_PACKAGE_ARCH=arm64" >> "$GITHUB_ENV"
+            echo "AGENTKIB_QUOTA_TARGET=aarch64-pc-windows-msvc" >> "$GITHUB_ENV"
+          else
+            pnpm install --frozen-lockfile
+          fi
+
+      - name: Prepare the Windows quota collector
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: pwsh
+        run: pnpm quota:prepare
+
+      - name: Set the artifact-only candidate version
+        if: inputs.build_candidate
+        id: candidate
+        working-directory: published-source/apps/desktop
+        shell: bash
+        env:
+          DIFFERENTIAL_FROM: ${{ inputs.differential_from }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          if (process.env.DIFFERENTIAL_FROM) {
+            const [major, minor, patch] = pkg.version.split(".").map(Number);
+            pkg.version = [major, minor, patch + 1].join(".");
+            writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\n`);
+          NODE
+
+      - name: Build the Electron application
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm quota:stage
+          pnpm build:electron
+
+      - name: Connect to Certum SimplySign
+        uses: dismine/windows-app-signing-setup-action@89ae3b032d4bc7a5b98d1a42a34e61ecb6faad64
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_THUMBPRINT }}
+          capture-diagnostics: "false"
+
+      - name: Sign and verify a test executable
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: |
+          Set-Location $env:RUNNER_TEMP
+          'class Probe { static void Main() {} }' | Set-Content probe.cs
+          $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $compiler /nologo /out:probe.exe probe.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the test executable.' }
+
+          $sdkBins = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signTool = Get-ChildItem -Path "$sdkBins\*\x64\signtool.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signTool) { throw 'Windows SDK SignTool was not found.' }
+          & $signTool.FullName sign /sha1 $env:CERTUM_THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 probe.exe
+          if ($LASTEXITCODE -ne 0) { throw 'SignTool could not sign the test executable.' }
+
+          $signature = Get-AuthenticodeSignature -LiteralPath .\probe.exe
+          if ($signature.Status -ne 'Valid') { throw "Signature verification failed: $($signature.Status)" }
+          if ($signature.SignerCertificate.Thumbprint -ne $env:CERTUM_THUMBPRINT) { throw 'Unexpected signing certificate.' }
+          $publisherName = $signature.SignerCertificate.GetNameInfo(
+            [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          if ($publisherName -cne $env:CERTUM_PUBLISHER_NAME) { throw 'Unexpected certificate publisher name.' }
+          if (-not $signature.TimeStamperCertificate) { throw 'The signature is missing its timestamp.' }
+          Write-Host "Verified timestamped signature from $publisherName"
+
+      - name: Configure Certum signatures for the NSIS build
+        if: inputs.build_candidate
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: ./.signing-helpers/.github/scripts/configure-windows-certum.ps1 -DesktopDirectory published-source/apps/desktop
+
+      - name: Build and sign the NSIS installer
+        if: inputs.build_candidate
+        working-directory: published-source/apps/desktop
+        shell: pwsh
+        env:
+          WINDOWS_ARCH: ${{ matrix.arch }}
+        run: |
+          pnpm exec electron-builder --config electron-builder.certum.json --win nsis "--$env:WINDOWS_ARCH" --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Signed NSIS packaging failed.' }
+
+      - name: Verify the candidate signatures and write a checksum
+        if: inputs.build_candidate
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+          CANDIDATE_VERSION: ${{ steps.candidate.outputs.version }}
+          WINDOWS_ARCH: ${{ matrix.arch }}
+        run: |
+          $version = $env:CANDIDATE_VERSION
+          $artifactDirectory = 'published-source/apps/desktop/release-electron'
+          ./.signing-helpers/.github/scripts/verify-windows-certum.ps1 `
+            -ArtifactDirectory $artifactDirectory -Version $version -Architecture $env:WINDOWS_ARCH
+          Set-Location $artifactDirectory
+          $installer = "AgentKib_${version}_windows-$env:WINDOWS_ARCH.exe"
+          $checksum = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  $installer" | Set-Content -Encoding ascii "$installer.sha256"
+
+      - name: Smoke-test the signed installer
+        if: inputs.build_candidate && matrix.arch == 'x64' && inputs.differential_from == ''
+        working-directory: published-source
+        shell: pwsh
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot apps/desktop/release-electron
+
+      - name: Upload the signed candidate
+        if: inputs.build_candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: agentkib-v${{ steps.candidate.outputs.version }}-certum-win-${{ matrix.arch }}
+          path: |
+            published-source/apps/desktop/release-electron/*.exe
+            published-source/apps/desktop/release-electron/*.exe.sha256
+            published-source/apps/desktop/release-electron/*.exe.blockmap
+            published-source/apps/desktop/release-electron/latest.yml
+          if-no-files-found: error
+          retention-days: 7
+
+  native-arm64-smoke:
+    if: inputs.build_candidate && inputs.differential_from == ''
+    needs: sign-test-exe
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Check out the installer smoke test
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/scripts
+            apps/desktop/scripts
+          persist-credentials: false
+      - name: Download signed ARM64 candidate
+        uses: actions/download-artifact@v8
+        with:
+          pattern: agentkib-*-certum-win-arm64
+          merge-multiple: true
+          path: signed-candidate
+          digest-mismatch: error
+      - name: Smoke-test the signed installer on native ARM64
+        shell: pwsh
+        run: ./.github/scripts/smoke-test-windows-installer.ps1 -SearchRoot signed-candidate -SkipQuota
+
+  native-differential-upgrade:
+    if: inputs.build_candidate && inputs.differential_from != ''
+    needs: sign-test-exe
+    name: Differential upgrade on Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          architecture: ${{ matrix.arch }}
+
+      - name: Install desktop automation client
+        shell: pwsh
+        run: |
+          $version = node -p 'require("./package.json").devDependencies["playwright-core"]'
+          npm install --prefix "$env:RUNNER_TEMP/upgrade-tools" --ignore-scripts --no-audit --no-fund "playwright-core@$version"
+
+      - name: Download the verified signed candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: agentkib-v${{ needs.sign-test-exe.outputs.candidate_version }}-certum-win-${{ matrix.arch }}
+          path: signed-candidate
+          digest-mismatch: error
+
+      - name: Upgrade the published unsigned package through the in-app updater
+        timeout-minutes: 18
+        env:
+          UPGRADE_ROOT: ${{ runner.temp }}/desktop-upgrade
+          UPGRADE_PLAYWRIGHT_MODULE: ${{ runner.temp }}/upgrade-tools/node_modules/playwright-core
+          UPGRADE_PREVIOUS_VERSION: ${{ inputs.differential_from }}
+          UPGRADE_EXPECTED_LATEST: ${{ needs.sign-test-exe.outputs.candidate_version }}
+          UPGRADE_CANDIDATE_DIRECTORY: signed-candidate
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/run-desktop-upgrade-acceptance.mjs
+
+      - name: Upload upgrade evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: certum-differential-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/desktop-upgrade/results/
+          if-no-files-found: warn
+          retention-days: 7

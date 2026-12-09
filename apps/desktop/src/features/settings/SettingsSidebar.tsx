@@ -180,12 +180,12 @@ const searchEntries: Array<{
     target: "appearance-theme",
     label: "settings.accentTheme",
     keywords: [
-      "settings.accentTheme.description",
       "settings.accentTheme.minimal-neutral",
       "settings.accentTheme.vtron",
       "settings.accentTheme.claude",
-      "settings.accentTheme.sakura",
+      "settings.accentTheme.violet",
       "settings.accentTheme.ocean-breeze",
+      "settings.accentTheme.sakura",
     ],
   },
   {

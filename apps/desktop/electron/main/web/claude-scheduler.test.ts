@@ -629,6 +629,23 @@ describe("shared Claude host scheduler", () => {
     }
   });
 
+  it("keeps scheduling ordinary work after a queued report loses authorization", async () => {
+    const f = fixture("devin");
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "schedule-dispatch"
+        ? {
+            accepted: false,
+            completed: true,
+            controlOutcome: "not-dispatched",
+            reason: "access_changed",
+          }
+        : invoke(input),
+    );
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-dispatch"]);
+  });
+
   it("coalesces ticks and fences a revoke that races the asynchronous native handshake", async () => {
     const f = fixture();
     let ready!: () => void;

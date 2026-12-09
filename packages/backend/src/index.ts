@@ -234,7 +234,6 @@ import {
 } from "./catalog-read-trace";
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
-import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import {
   MessageLeadReports,
   leadReportReceiptReader,
@@ -1027,7 +1026,6 @@ export class TypeScriptBackend {
         // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
         // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        // A Codex session AgentKib runs, once its web services are loaded (#requestLead loads them).
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
@@ -1521,11 +1519,9 @@ export class TypeScriptBackend {
       const receipt = readControlReceipt(this.#dataDir, params);
       const deviceId = string(params, "deviceId");
       return (async () => {
-        const codexProvider = this.#webRead?.codexSessionProvider();
-        const codexReceipt = codexProvider
-          ? await codexProvider.receipt(receipt, deviceId)
-          : receipt;
-        const dshReceipt = this.#dshBridge?.receipt(codexReceipt) ?? codexReceipt;
+        const providerReceipt =
+          (await this.#webRead?.sessionProviders.reconcileReceipt(receipt, deviceId)) ?? receipt;
+        const dshReceipt = this.#dshBridge?.receipt(providerReceipt) ?? providerReceipt;
         const nativeReceipt = this.#claudeBridge
           ? await this.#claudeBridge.reconcileReceipt(dshReceipt, deviceId)
           : dshReceipt;
@@ -2686,11 +2682,12 @@ export class TypeScriptBackend {
           return this.#withWebRead((owner) =>
             (owner.codexSessionProvider() as CodexSessionProvider).workerLive(sessionId, false),
           );
-        if (agent === "devin") {
-          if (indexed?.availability !== "readable")
-            return { status: "unavailable", reason: "session-unavailable" };
-          return observeDevinWorkerUsage(dataDir, sessionId, startedAt);
-        }
+        if (agent === "devin")
+          return indexed?.availability !== "readable"
+            ? { status: "unavailable", reason: "session-unavailable" }
+            : this.#withWebRead((owner) =>
+                owner.devinSessionProvider().observeWorkerUsage(sessionId, startedAt),
+              );
         if (agent === "antigravity")
           return this.#withWebRead((owner) =>
             (owner.antigravitySessionProvider() as AntigravitySessionProvider).workerLive(
@@ -3470,6 +3467,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
             deferredCodexSendResult: (owner, requestId, result) =>
@@ -3477,6 +3475,7 @@ export class TypeScriptBackend {
           },
           checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
           this.#providerPolicy,
+          async (id) => this.#orchestration?.sessionGone(id),
         ],
         {
           lanes: {

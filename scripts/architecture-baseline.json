@@ -188,7 +188,7 @@
     "apps/desktop/src/features/skills/SkillManagerPanels.tsx": 1604,
     "apps/desktop/src/styles.css": 1717,
     "packages/backend/src/agents/claude/claude-bridge.ts": 3326,
-    "packages/backend/src/agents/claude/claude-managed-read.ts": 6992,
+    "packages/backend/src/agents/claude/claude-managed-read.ts": 6963,
     "packages/backend/src/agents/claude/claude-managed-runner.ts": 3748,
     "packages/backend/src/agents/claude/claude-settings.ts": 1517,
     "packages/backend/src/agents/codex/managed-codex-state.ts": 1730,

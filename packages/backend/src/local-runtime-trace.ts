@@ -32,6 +32,10 @@ import {
   type LocalControlDeliveryTrace,
 } from "./control-delivery-trace";
 import {
+  projectClaudeQuitValidationTrace,
+  type ClaudeQuitValidationTrace,
+} from "./sessions/claude-quit-validation-trace";
+import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_SCOPE_SHADOW,
@@ -381,6 +385,7 @@ export type LocalRuntimeTraceEvent =
   | SessionSnapshotReadTrace
   | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
+  | ClaudeQuitValidationTrace
   | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
   | {
       kind: "claude-owner-probe";
@@ -560,6 +565,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       return projectScheduleResultTrace(value);
     case "control-delivery":
       return projectControlDeliveryTrace(value);
+    case "claude-quit-validation":
+      return projectClaudeQuitValidationTrace(value);
     case "devin-usage-probe": {
       const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
       if (!stage) break;

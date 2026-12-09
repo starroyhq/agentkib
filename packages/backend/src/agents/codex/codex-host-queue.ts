@@ -5,6 +5,7 @@ import { readManagedRecord } from "../../managed-ledger";
 import { managedRecordSchema } from "./managed-session-catalog";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { ManagedRecord } from "./managed-records";
+import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
 import { dispatchCodexHostQueue, reconcileCodexHostQueue } from "./codex-host-queue-native";
 import {
@@ -96,6 +97,24 @@ export class CodexHostQueue {
       undefined,
       options,
       queuedReports,
+    );
+  }
+
+  addCapabilities(
+    features: Record<string, unknown>,
+    id: string,
+    live: Record<string, unknown>,
+    controls: boolean,
+  ): void {
+    if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
+      Object.assign(features, this.serial.features(id, live, controls));
+  }
+
+  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): void {
+    persistIdleCodexRetirement(
+      this.serial.stateStore.dataDir,
+      record,
+      (id) => this.serial.hasWork(id) || hasRegisteredLead?.(id) === true,
     );
   }
 

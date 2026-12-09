@@ -2751,6 +2751,214 @@ describe("Codex queued messages", () => {
     },
   );
 
+  async function pausedHostQueue() {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const queued = (await f.send({ operation: "queue-add", text: "Retained input" })) as {
+      accepted: boolean;
+      queuedSubmission: { id: string };
+    };
+    expect(queued).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+    const live = await f.live();
+    const stop = {
+      operation: "stop",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      turnId: live.turnId,
+    };
+    f.intercept((method) => (method === "turn/interrupt" ? {} : undefined));
+    expect(await withPersonStop(stop, () => f.web.managedControl(stop))).toMatchObject({
+      accepted: true,
+    });
+    const server = f.servers.at(-1)!;
+    server.complete({ status: "interrupted" });
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    return { f, sessionId, server, itemId: queued.queuedSubmission.id };
+  }
+
+  async function reopenHostQueue(f: ReturnType<typeof fixture>) {
+    await f.web.closeAsync();
+    const web = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+      HOME: f.root,
+      CODEX_HOME: f.home,
+      PATH: f.bin,
+    });
+    cleanups.push(() => web.closeAsync());
+    return web;
+  }
+
+  it.each(["idle retirement", "host restart"] as const)(
+    "retains the stopped queue and resumes on the same native thread after %s",
+    async (transition) => {
+      const { f, sessionId, server, itemId } = await pausedHostQueue();
+      let web = f.web;
+      if (transition === "idle retirement") {
+        const closed = new Promise<void>((resolve) => server.once("close", resolve));
+        f.leave();
+        await closed;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } else web = await reopenHostQueue(f);
+      expect(server.closed).toBe(true);
+      const capabilities = () =>
+        web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      expect.soft(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+      expect(await capabilities()).toMatchObject({
+        executionMode: "codex-managed",
+        features: {
+          "queue-list": { available: true },
+          "queue-resume": { available: true },
+          "stop-pauses-queue": { available: true },
+        },
+      });
+      expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        paused: true,
+        reason: "cancelled",
+        data: [{ id: itemId, text: "Retained input" }],
+      });
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(0);
+
+      const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      expect(
+        await web.managedControl({
+          operation: "queue-resume",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      const provider = web.codexSessionProvider() as CodexSessionProvider;
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, paused: false, next: { itemId } });
+      const next = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId,
+        itemId,
+        deviceId: next.deviceId,
+        requestId: next.requestId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+      };
+      f.intercept((method) =>
+        method === "thread/queue/start"
+          ? { turn: { id: "host-turn", status: "inProgress" } }
+          : undefined,
+      );
+      const prepared = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(prepared).toMatchObject({ accepted: true, permitId: expect.any(String) });
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: prepared.permitId,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toMatchObject([
+        { params: { threadId: nativeId, queuedSubmissionId: "queued" } },
+      ]);
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it.each(["resident", "cold"] as const)(
+    "refuses release while the %s managed session still has a host queue item",
+    async (writer) => {
+      const { f, sessionId, server, itemId } = await pausedHostQueue();
+      const web = writer === "cold" ? await reopenHostQueue(f) : f.web;
+      const release = {
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      };
+      const refused = await web.managedLifecycle(release);
+      expect(refused).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        requestId: release.requestId,
+        reason: "host-queue-pending",
+      });
+      expect(await web.managedLifecycle(release)).toEqual(refused);
+      expect(
+        readControlReceipt(f.root, { requestId: release.requestId, deviceId: release.deviceId }),
+      ).toMatchObject({
+        operation: "release",
+        status: "not-dispatched",
+        ack: { reason: "host-queue-pending" },
+      });
+      expect(server.closed).toBe(writer === "cold");
+      expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+      expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        paused: true,
+        data: [{ id: itemId }],
+      });
+      const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      expect(
+        await web.managedControl({
+          operation: "queue-delete",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          queuedSubmissionId: itemId,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await web.managedLifecycle({ ...release, requestId: randomUUID() })).toMatchObject({
+        accepted: true,
+        released: true,
+      });
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(0);
+    },
+  );
+
+  it("does not orphan an enqueue racing an explicit release", async () => {
+    const { f, sessionId, server, itemId } = await pausedHostQueue();
+    expect(await f.send({ operation: "queue-delete", queuedSubmissionId: itemId })).toMatchObject({
+      accepted: true,
+    });
+    const live = await f.live();
+    const closing = Promise.withResolvers<void>();
+    const canClose = Promise.withResolvers<void>();
+    const close = server.close.bind(server);
+    vi.spyOn(server, "close").mockImplementation(async () => {
+      closing.resolve();
+      await canClose.promise;
+      await close();
+    });
+    const handedBack = f.web.managedLifecycle({
+      operation: "release",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    });
+    try {
+      await closing.promise;
+      await expect(
+        f.sendWithState(live, { operation: "queue-add", text: "Late input" }),
+      ).rejects.toThrow(REMOTE_ERROR_CODES.sessionRetiring);
+    } finally {
+      canClose.resolve();
+      expect(await handedBack).toMatchObject({ accepted: true, released: true });
+    }
+  });
+
   it("dispatches a person's stop once when saving the queue pause fails", async () => {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");

@@ -1,4 +1,8 @@
 {
+  "providerQueueActions": {
+    "codex": ["list", "add", "update", "delete", "reorder", "start", "resume"],
+    "deepseek-harness": ["list", "add", "update", "delete", "resume", "steer"]
+  },
   "runningHostQueue": {
     "sessionId": "fixture-session",
     "executionMode": "codex-managed",

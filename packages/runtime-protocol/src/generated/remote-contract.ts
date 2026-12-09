@@ -3925,6 +3925,7 @@ export const REMOTE_ERROR_CODES = {
   interactionDecisionUnavailable: "interaction_decision_unavailable",
   interactionExpired: "interaction_expired",
   interactionHandledElsewhere: "interaction-handled-elsewhere",
+  hostQueuePending: "host-queue-pending",
   interactionNoLongerPending: "interaction-no-longer-pending",
   interactionNotActionable: "interaction-not-actionable",
   interactionStateChanged: "interaction-state-changed",
@@ -6840,6 +6841,18 @@ export const REMOTE_ERROR_CONTRACT = {
     },
     ipc: {
       kind: "none",
+    },
+  },
+  hostQueuePending: {
+    code: "host-queue-pending",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "host-queue-pending",
     },
   },
   interactionNoLongerPending: {

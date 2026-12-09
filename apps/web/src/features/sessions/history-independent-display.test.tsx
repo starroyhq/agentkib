@@ -1160,6 +1160,59 @@ describe("Codex conversation identity invariants by delivery order", () => {
     );
   });
 
+  it.each([
+    { reportedEpoch: "original-epoch", keepsOriginal: true },
+    { reportedEpoch: "replacement-epoch", keepsOriginal: false },
+  ])(
+    "checks cached text on cold return when the host reports $reportedEpoch",
+    async ({ reportedEpoch, keepsOriginal }) => {
+      const host = await fixture(false, "codex");
+      const complete = verifiedRow("event-original", "Z", "turn", "Complete reply with details");
+      const retired = verifiedRow("old-row", "X", "turn", "Only in the cached history");
+      const persisted = { events: [complete, retired], block_source_scope: scope, warnings: [] };
+      const calls = vi
+        .spyOn(host.client, "events")
+        .mockResolvedValueOnce(persisted)
+        .mockResolvedValueOnce(persisted);
+      await act(async () => host.result.current.choose("first"));
+      const snapshot = { ...bounded, items: [], blockSourceScope: scope };
+      await act(async () => {
+        host.emit(0, "snapshot", { ...snapshot, historyCacheEpoch: "original-epoch" });
+      });
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(host.result.current.page?.events).toEqual([complete, retired]);
+      await act(async () => host.result.current.choose("second"));
+
+      const pending = deferred<ConversationEventPage>();
+      calls.mockReturnValue(pending.promise);
+      let reopened!: Promise<void>;
+      act(() => {
+        reopened = host.result.current.choose("first");
+      });
+      expect(host.result.current.page?.events).toEqual([complete, retired]);
+
+      const partial = { ...complete, id: "native-id", content: "Complete reply", truncated: true };
+      host.emit(0, "snapshot", { ...snapshot, historyCacheEpoch: reportedEpoch });
+      host.emit(1, "item-upsert", partial);
+      const expected = keepsOriginal ? complete : { ...partial, id: complete.id };
+      const observed = () =>
+        host.result.current.page?.events.find((item) => item.id === complete.id);
+      expect.soft(observed()).toMatchObject(expected);
+
+      await act(async () => {
+        pending.resolve({
+          ...persisted,
+          events: [verifiedRow("latest", "W", "next", "Newest history window")],
+        });
+        await reopened;
+      });
+      expect(observed()).toMatchObject(expected);
+      expect(host.result.current.page?.events.some((row) => row.id === retired.id)).toBe(
+        keepsOriginal,
+      );
+    },
+  );
+
   it("keeps an observed commentary phase across an equal history body without phase", async () => {
     const host = await fixture(false, "codex");
     const original = verifiedRow("event-original", "Z", "turn", "Complete commentary text");

@@ -40,6 +40,7 @@ export interface ConversationEventPage {
 
 type CachedConversationPage = ConversationEventPage & {
   cachedObservations?: RetainedConversationObservations;
+  cachedHistoryEpoch?: string;
 };
 
 function eventKey(item: ConversationEvent): string {
@@ -177,7 +178,9 @@ export function cacheConversationPage(
   page: ConversationEventPage,
 ): CachedConversationPage {
   const cachedObservations = coverage.observations?.retain(page.events);
-  return cachedObservations ? { ...page, cachedObservations } : page;
+  const cachedHistoryEpoch = coverage.historyCacheEpoch;
+  if (!cachedObservations && cachedHistoryEpoch === undefined) return page;
+  return { ...page, cachedObservations, cachedHistoryEpoch };
 }
 
 export function restoreCachedConversationPage(
@@ -185,7 +188,9 @@ export function restoreCachedConversationPage(
   cached: CachedConversationPage | undefined,
 ): ConversationEventPage | undefined {
   if (!cached) return;
-  const { cachedObservations, ...page } = cached;
+  const { cachedObservations, cachedHistoryEpoch, ...page } = cached;
+  // The first bounded snapshot on reopening can repeat the epoch of this evidence.
+  coverage.historyCacheEpoch = cachedHistoryEpoch;
   observeNativeHistorySource(coverage, page);
   // A cached projection can mix history with live rows. Reuse the original
   // evidence for its visible rows, without treating the projection as history.

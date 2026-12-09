@@ -98,7 +98,9 @@ async function fixture({
   onSettingsRead?: () => Promise<void>;
   onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
-  onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
+  onDispatch?: (
+    input: HostSessionRequest["host"]["request"],
+  ) => Promise<Record<string, unknown> | void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scheduler?: ClaudeHostScheduler;
@@ -257,7 +259,8 @@ async function fixture({
       )
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
-      await onDispatch?.(input);
+      const directed = await onDispatch?.(input);
+      if (directed !== undefined) return directed;
       if (
         session.executionMode === "claude-managed" &&
         input.operation === "queue-add" &&
@@ -1343,6 +1346,54 @@ describe("host session-control admission by provider and device", () => {
       }
     },
   );
+
+  it("projects a paired Codex append refusal from the host", async () => {
+    const first = randomUUID();
+    const stale = randomUUID();
+    const host = await fixture({
+      async onDispatch(input) {
+        if (input.requestId !== stale) return;
+        return {
+          accepted: false,
+          completed: false,
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          runtimeBootId: input.runtimeBootId,
+          controlOutcome: "not-dispatched",
+          reason: "stale_state",
+        };
+      },
+    });
+    const device = await host.device("full");
+    const append = (requestId: string, text: string) =>
+      device.control(providers[0], "allowed", "queue-add", undefined, { requestId, text });
+    expect(await append(first, "First")).toMatchObject({ status: 200 });
+    expect(await append(stale, "Stale")).toMatchObject({
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    });
+    expect(host.dispatched).toMatchObject([{ requestId: first }, { requestId: stale }]);
+  });
+
+  it("leaves a stale Codex append unknown if the host reply belongs to a different boot", async () => {
+    const host = await fixture({
+      async onDispatch(input) {
+        return {
+          accepted: false,
+          completed: false,
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          runtimeBootId: "another-boot",
+          controlOutcome: "not-dispatched",
+          reason: "stale_state",
+        };
+      },
+    });
+    const device = await host.device("full");
+    expect(await device.control(providers[0], "allowed")).toMatchObject({
+      body: { error: "outcome_unknown", controlOutcome: "unknown" },
+    });
+  });
 
   it("serves authorized reads while a send owns admission", async () => {
     const sending = deferred();

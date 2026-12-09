@@ -351,6 +351,29 @@ export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
   durationMs: number;
 };
 
+const codexAccountReadFailures = [
+  "timeout",
+  "rpc-error",
+  "disconnected",
+  "read-error",
+  "invalid-response",
+  "not-logged-in",
+  "credentials-changed",
+] as const;
+
+export type CodexAccountReadFailure =
+  | { reason: Exclude<(typeof codexAccountReadFailures)[number], "rpc-error"> }
+  | { reason: "rpc-error"; rpcCode?: number };
+
+type CodexAccountReadTrace = {
+  kind: "codex-account-read";
+  durationMs: number;
+} & (
+  | ({ attempt: 1 | 2; outcome: "failed" } & CodexAccountReadFailure)
+  | { attempt: 1; outcome: "retrying"; reason: "timeout" }
+  | { attempt: 2; outcome: "recovered" }
+);
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       LocalRuntimeDecisionEvidence &
@@ -375,6 +398,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | AntigravityAdmissionTrace
+  | CodexAccountReadTrace
   | ScheduleResultTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
@@ -567,6 +591,27 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       return projectControlDeliveryTrace(value);
     case "claude-quit-validation":
       return projectClaudeQuitValidationTrace(value);
+    case "codex-account-read": {
+      const { attempt, outcome, rpcCode, durationMs } = value;
+      if (!duration(durationMs) || (attempt !== 1 && attempt !== 2)) break;
+      const event = { kind: "codex-account-read" as const, durationMs };
+      if (attempt === 2 && outcome === "recovered") return { ...event, attempt, outcome };
+      const reason = codexAccountReadFailures.find((candidate) => candidate === value.reason);
+      if (attempt === 1 && outcome === "retrying" && reason === "timeout")
+        return { ...event, attempt, outcome, reason };
+      if (outcome === "failed" && reason)
+        return {
+          ...event,
+          attempt,
+          outcome,
+          reason,
+          ...(reason === "rpc-error" &&
+            typeof rpcCode === "number" &&
+            Number.isInteger(rpcCode) &&
+            (rpcCode | 0) === rpcCode && { rpcCode }),
+        };
+      break;
+    }
     case "devin-usage-probe": {
       const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
       if (!stage) break;

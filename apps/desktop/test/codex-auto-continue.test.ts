@@ -1098,9 +1098,16 @@ describe("a Codex Project Agent's thread", () => {
       workerUsage(server, turnId);
       expect((await f.live()).revision).toBeGreaterThan(before.revision);
       const priorCalls = f.methods.filter((method) => method === nativeMethod).length;
-      await expect(f.sendWithState(before, { operation, turnId })).rejects.toThrow(
-        "stale-or-disabled-control",
-      );
+      const direct = f.sendWithState(before, { operation, turnId });
+      if (operation === "queue-add") {
+        await expect(direct).resolves.toMatchObject({
+          accepted: false,
+          reason: REMOTE_ERROR_CODES.staleState,
+          controlOutcome: "not-dispatched",
+        });
+      } else {
+        await expect(direct).rejects.toThrow("stale-or-disabled-control");
+      }
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
     });
   });
@@ -7994,6 +8001,48 @@ describe("Codex automatic CLI continuation", () => {
     expect(f.methods).not.toContain("thread/resume");
     expect(f.methods).not.toContain("turn/start");
     expect(readManagedRecord(f.root, f.summary.id)).toBeNull();
+  });
+
+  it("records a stale native queue append as not dispatched before any native write", async () => {
+    const f = fixture();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const live = await f.live();
+    const requestId = randomUUID();
+    const append = () =>
+      f.sendWithState(live, {
+        operation: "queue-add",
+        requestId,
+        expectedRevision: Number(live.revision) - 1,
+        text: "Stale input",
+      });
+    const refusal = await append();
+    expect(refusal).toMatchObject({
+      requestId,
+      sessionId: f.summary.id,
+      runtimeBootId: live.runtimeBootId,
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale_state",
+    });
+    expect(await append()).toEqual(refusal);
+    expect(f.methods).not.toContain("thread/queue/add");
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "not-dispatched",
+    });
+  });
+
+  it("keeps a native queue append unknown if the reply is lost after writing", async () => {
+    const f = fixture();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.intercept((method) => {
+      if (method === "thread/queue/add") return new Error("stale-or-disabled-control");
+    });
+    expect(await f.send({ operation: "queue-add", text: "Possibly queued input" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
   });
 
   it("preserves native steering and automatically consumed queue operations", async () => {

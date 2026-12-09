@@ -372,6 +372,12 @@ function serialQueueTransactionReason(operation: string, executionMode: unknown,
 
 export function queueActionRefusal(operation: string, executionMode: unknown, reason: unknown) {
   if (
+    operation === "queue-add" &&
+    executionMode === "codex-managed" &&
+    reason === REMOTE_ERROR_CODES.staleState
+  )
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  if (
     operation === "queue-delete" &&
     (executionMode === "claude-managed" || executionMode === "claude-follower")
   ) {

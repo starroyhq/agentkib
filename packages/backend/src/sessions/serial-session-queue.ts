@@ -556,6 +556,16 @@ export class SerialSessionQueue {
       { ...request, serialQueueTarget: scope.key },
       scope.workspaceId,
       (state, database) => {
+        if (
+          codex &&
+          !delegated &&
+          !report &&
+          request.operation === "queue-add" &&
+          request.expectedRevision !== live.revision
+        ) {
+          this.#assertLive(scope, live);
+          return refusal(REMOTE_ERROR_CODES.staleState);
+        }
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
         if (request.operation === "queue-add" && blocksQueueAdd?.(scope.sessionId))

@@ -645,6 +645,10 @@ export async function handleStreams(
   }
   if (!historyFailure) svc.requestTraces.get(res)?.markDispatched();
   const device = svc.grant(hash);
+  const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
+  // Resolve alias conflicts before hiding other workspaces or auxiliary rows.
+  if (readCatalog && !wantsTaskSummary)
+    result = projectCatalogForClient(result, remoteCatalog, svc.options.projectAgentPlatform);
   if (
     readCatalog &&
     !wantsTaskSummary &&
@@ -704,15 +708,12 @@ export async function handleStreams(
       return svc.json(res, 200, unavailableLive(sessionId!));
     throw mapReadFailure(error);
   }
-  const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
   const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
   // Large task snapshots remain readable independently of the legacy directory size.
   if (wantsTaskSummary) {
     const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
     return svc.json(res, 200, { taskSummary: taskSummary?.() }, options);
   }
-  if (readCatalog)
-    result = projectCatalogForClient(result, remoteCatalog, svc.options.projectAgentPlatform);
   if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
   return svc.json(res, 200, result, { compress: gzip });
 }

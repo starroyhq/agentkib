@@ -416,7 +416,12 @@ export class ManagedCodexState {
       }
       case "item/agentMessage/delta":
       case "item/plan/delta": {
-        if (params.turnId !== this.#turn || typeof params.delta !== "string")
+        if (
+          this.#turn === null ||
+          params.turnId !== this.#turn ||
+          typeof params.delta !== "string" ||
+          (typeof params.itemId === "string" && this.#completedReplyIds.has(params.itemId))
+        )
           return { changed: false };
         if (params.delta) this.#workerProgress++;
         // Streamed output means the request a retry was waiting for got through.

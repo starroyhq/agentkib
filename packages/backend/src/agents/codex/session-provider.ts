@@ -513,7 +513,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #usageLimits: CodexUsageLimits;
   /** The temporary threads that name managed Codex threads (`codex-thread-title.ts`). */
   #titleThreads = new CodexTitleThreads();
-  #managedHistory = new ManagedCodexHistory();
+  #managedHistory = new ManagedCodexHistory(() => this.host.publishConversationEvent);
   /**
    * The native threads AgentKib tried to name while it runs, at most once each, and whether the
    * person renamed one meanwhile: their name is never replaced.
@@ -6125,7 +6125,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.host.publishConversationEvent?.(record.id, "state", live, live);
         },
         // Its live state, history, lane reports and usage limits are the session's thread's only.
-        (value) => this.#titleThreads.owns(value),
+        (value) =>
+          this.#titleThreads.owns(value) ||
+          this.#managedHistory.hasCompletePreview(state.record as ManagedRecord, value),
       );
       startingRunner = {
         credentials,
@@ -8194,12 +8196,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       events = {
         ...page,
-        events: this.#managedHistory.rows(
-          this.host.dataDir,
-          managed,
-          page.events,
-          runner?.state.turnId,
-        ),
+        events: this.#managedHistory.rows(this.host.dataDir, managed, page.events),
         next_cursor: page.next_cursor ? nativePrefix + page.next_cursor : null,
       };
     } else {

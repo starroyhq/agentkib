@@ -19,8 +19,10 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createConversationState,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
+  reduceSessionStreamEvent,
   type ConversationEvent,
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
@@ -5859,6 +5861,8 @@ describe("Codex automatic CLI continuation", () => {
   it.each([
     ["paginated", "live-first"],
     ["paginated", "rollout-first"],
+    ["paginated", "rollout-before-turn-start"],
+    ["paginated", "late-preview"],
     ["paginated", "preview-first"],
     ["legacy", "live-first"],
   ] as const)(
@@ -5867,13 +5871,17 @@ describe("Codex automatic CLI continuation", () => {
       const upserts: ConversationEvent[] = [];
       const commentaryPublished = Promise.withResolvers<void>();
       const previewPublished = Promise.withResolvers<string>();
+      const previews: Record<string, unknown>[] = [];
       const unpersistedPublished = Promise.withResolvers<void>();
       const userText = "Synthetic direct input";
       const replyText = "Synthetic progress report.";
-      const turnId = "new-turn";
+      const turnId = timing === "rollout-before-turn-start" ? "native-next-turn" : "new-turn";
       const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
         if (state.turnId !== turnId) return;
-        if (type === "text-delta") previewPublished.resolve(String(payload.itemId));
+        if (type === "text-delta") {
+          previews.push(payload);
+          previewPublished.resolve(String(payload.itemId));
+        }
         if (type !== "item-upsert") return;
         upserts.push(payload as unknown as ConversationEvent);
         if (upserts.length === 3) commentaryPublished.resolve();
@@ -6004,6 +6012,56 @@ describe("Codex automatic CLI continuation", () => {
           timing === "preview-first" ? "runtime-reply" : expect.stringMatching(/^event-/),
           expect.stringMatching(/^event-/),
         ]);
+        if (timing === "rollout-before-turn-start") {
+          expect(await f.live()).toMatchObject({ turnId: "new-turn" });
+          server.complete();
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: turnId, status: "inProgress" } },
+          });
+        }
+        if (timing === "late-preview" || timing === "preview-first") {
+          const beforePreview = previews.length;
+          const partial = replyText.slice(0, 10);
+          server.emit("notification", {
+            method: "item/agentMessage/delta",
+            params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: partial },
+          });
+          await f.live();
+          const base = {
+            protocolVersion: 2 as const,
+            sessionId: f.summary.id,
+            subscriptionId: "sub",
+            runtimeBootId: "boot",
+            epoch: "epoch",
+            cursor: "cursor",
+          };
+          const initial = reduceSessionStreamEvent(createConversationState(f.summary.id), {
+            ...base,
+            seq: 0,
+            type: "snapshot",
+            payload: { live: { status: "running" }, items: [] },
+          });
+          const preview = previews.slice(beforePreview).reduce(
+            (state, payload, index) =>
+              reduceSessionStreamEvent(state, {
+                ...base,
+                seq: index + 1,
+                type: "text-delta",
+                payload,
+              }),
+            initial,
+          );
+          const merged = mergeNativeCoverage(readBeforeLive, {
+            items: preview.items,
+            authoritativeTurnIds: [],
+            removedTurnIds: [],
+            removedItemIds: [],
+            preserveItemsOutsideCoverage: true,
+          });
+          expect(currentMessages(merged)).toEqual(expected);
+          expect(previews).toHaveLength(beforePreview);
+        }
         await sendLive();
         if (timing === "rollout-first") {
           server.emit("notification", {

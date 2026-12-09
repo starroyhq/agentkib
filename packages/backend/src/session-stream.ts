@@ -184,6 +184,7 @@ export class SessionStreamHub {
   #sources = new Map<SourceKey, Source>();
   #subscriptions = new Map<string, Subscription>();
   #snapshotReads: SessionSnapshotReads;
+  #historyEpochs = new Map<string, string>();
   #opening = new Map<SourceKey, OpeningSource>();
   #pendingSubscriptions = 0;
   #pendingScopes = new Map<string, Set<PendingScope>>();
@@ -327,7 +328,9 @@ export class SessionStreamHub {
         removedTurnIds: new Set(),
         nativeRemovalScope: snapshot.blockSourceScope,
         blocks,
-        ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
+        historyCacheEpoch:
+          this.#historyEpochs.get(sessionId) ??
+          (snapshot.completeItems && !retainedAll ? randomUUID() : undefined),
       };
       this.#recordCompleteCoverage(source, snapshot.items, snapshot.completeItems, initialItems);
       this.#boundRemoved(source);
@@ -585,6 +588,13 @@ export class SessionStreamHub {
     textItem?: Record<string, unknown>,
     reconciliationOnly = false,
   ): void {
+    if (type === "snapshot" && typeof payload.historyCacheEpoch === "string") {
+      // Retain an explicit history retirement even across a brief disconnect.
+      this.#historyEpochs.delete(sessionId);
+      this.#historyEpochs.set(sessionId, payload.historyCacheEpoch);
+      if (this.#historyEpochs.size > MAX_REMOVED_IDENTITIES)
+        this.#historyEpochs.delete(this.#historyEpochs.keys().next().value!);
+    }
     const payloadLive =
       type === "state"
         ? payload
@@ -660,6 +670,8 @@ export class SessionStreamHub {
     this.#flushProgress(sessionId, source);
     if (type === "snapshot" && Array.isArray(payload.items)) {
       source.historyRevision += 1;
+      if (typeof payload.historyCacheEpoch === "string")
+        source.historyCacheEpoch = payload.historyCacheEpoch;
       const incoming = payload.items.filter(isRecord);
       const incomingIds = new Set(incoming.map((item) => item.id).filter(isString));
       const complete = payload.completeItems === true;
@@ -806,6 +818,7 @@ export class SessionStreamHub {
     }
     this.#subscriptions.clear();
     this.#sources.clear();
+    this.#historyEpochs.clear();
     this.#snapshotReads.close();
     this.#opening.clear();
   }
@@ -1387,15 +1400,11 @@ export class SessionStreamHub {
         ...new Set([
           ...(source.snapshot.authoritativeTurnIds ?? []),
           ...(source.snapshot.completeItems
-            ? [
-                ...new Set(
-                  source.snapshot.items.flatMap((item) =>
-                    typeof item.turn_id === "string" && !nativeToolIdOfPreview(item)
-                      ? [item.turn_id]
-                      : [],
-                  ),
-                ),
-              ]
+            ? source.snapshot.items.flatMap((item) =>
+                typeof item.turn_id === "string" && !nativeToolIdOfPreview(item)
+                  ? [item.turn_id]
+                  : [],
+              )
             : []),
         ]),
       ],

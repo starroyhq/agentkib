@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
@@ -27,7 +28,14 @@ async function withPlainRollout<T>(
 }
 
 const MAX_MANAGED_MESSAGE_CHOICES = 4096;
-type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count">;
+type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count"> & {
+  sessionId?: string;
+};
+type PublishHistorySnapshot = (
+  sessionId: string,
+  type: "snapshot",
+  payload: Record<string, unknown>,
+) => void;
 type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
@@ -63,18 +71,35 @@ function managedMessageKey(
 export class ManagedCodexHistory {
   #choices = new Map<string, ManagedMessageChoice | null>();
 
-  #remember(key: string, value: ManagedMessageChoice | null): void {
-    this.#choices.set(key, value);
-    if (this.#choices.size > MAX_MANAGED_MESSAGE_CHOICES)
-      this.#choices.delete(this.#choices.keys().next().value!);
+  constructor(private readonly publish?: () => PublishHistorySnapshot | undefined) {}
+
+  #choice(key: string): ManagedMessageChoice | null | undefined {
+    const choice = this.#choices.get(key);
+    if (choice !== undefined) {
+      this.#choices.delete(key);
+      this.#choices.set(key, choice);
+    }
+    return choice;
   }
 
-  rows(
-    dataDir: string,
-    record: ManagedMessageScope,
-    rows: ConversationEvent[],
-    activeTurn?: string | null,
-  ) {
+  #remember(key: string, value: ManagedMessageChoice | null): void {
+    this.#choices.delete(key);
+    this.#choices.set(key, value);
+    if (this.#choices.size <= MAX_MANAGED_MESSAGE_CHOICES) return;
+    const oldest = this.#choices.keys().next().value!;
+    const retired = this.#choices.get(oldest);
+    this.#choices.delete(oldest);
+    if (!retired?.sessionId) return;
+    // A loaded page may still contain this offset. Explicitly retire that
+    // window before subsequent pages can switch to the ledger's item ID.
+    this.publish?.()?.(retired.sessionId, "snapshot", {
+      items: [],
+      replaceItemIds: [retired.id],
+      historyCacheEpoch: randomUUID(),
+    });
+  }
+
+  rows(dataDir: string, record: ManagedMessageScope, rows: ConversationEvent[]) {
     const candidates = rows.flatMap(({ codexManagedMessage }) =>
       codexManagedMessage ? [codexManagedMessage.itemId] : [],
     );
@@ -91,42 +116,65 @@ export class ManagedCodexHistory {
       const { itemId, turnId } = codexManagedMessage;
       const key = managedMessageKey(record, itemId, turnId, event.kind);
       if (key === undefined) return event;
-      const choice = this.#choices.get(key);
+      const choice = this.#choice(key);
       const identity = managed?.get(itemId);
-      if (identity?.turn_id === turnId && identity.kind === event.kind)
-        return { ...event, id: choice?.id ?? itemId };
       // A malformed row or a conflicting identity is not absence of evidence.
-      if (identity || turnId !== activeTurn) return event;
-      if (choice === null) return { ...event, id: itemId }; // Already streamed by the same runner.
-      if (!choice)
+      if (identity && (identity.turn_id !== turnId || identity.kind !== event.kind)) return event;
+      if (choice) return { ...event, id: choice.id };
+      // The rollout may be ahead of turn/started, or may already hold the
+      // complete text for an item whose native ID was shown by a live preview.
+      const id = choice === null || identity ? itemId : event.id;
+      if (!identity || choice === null)
         this.#remember(key, {
-          id: event.id,
+          ...(id !== itemId && { sessionId: record.id }),
+          id,
           ...(event.images && { images: event.images }),
           attachment_count: event.attachment_count,
         });
-      return { ...event, id: choice?.id ?? event.id };
+      return { ...event, id };
     });
   }
 
   liveItem(record: ManagedMessageScope, event: Record<string, unknown>) {
     const key = managedMessageKey(record, event.id, event.turn_id, event.kind);
     if (key === undefined) return event;
-    const choice = this.#choices.get(key);
+    const choice = this.#choice(key);
     if (choice === null) this.#choices.delete(key); // A durable item has replaced the preview.
-    return choice
-      ? {
-          ...event,
-          ...choice,
-          attachment_count: Math.max(Number(event.attachment_count) || 0, choice.attachment_count),
-        }
-      : event;
+    if (!choice || choice.id === event.id) return event;
+    const { id, images, attachment_count } = choice;
+    return {
+      ...event,
+      id,
+      ...(images && { images }),
+      attachment_count: Math.max(Number(event.attachment_count) || 0, attachment_count),
+    };
   }
 
   previewItemId(record: ManagedMessageScope, params: Record<string, unknown>): string | undefined {
     const id = typeof params.itemId === "string" ? params.itemId : undefined;
     const key = managedMessageKey(record, id, params.turnId, "agent-message");
-    if (key !== undefined && !this.#choices.has(key)) this.#remember(key, null);
-    return (key === undefined ? undefined : this.#choices.get(key)?.id) ?? id;
+    if (key === undefined) return id;
+    const choice = this.#choice(key);
+    if (choice === undefined) this.#remember(key, null);
+    return choice?.id ?? id;
+  }
+
+  /** A full rollout message can arrive before the live preview for that same item. */
+  hasCompletePreview(record: ManagedMessageScope, value: unknown): boolean {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("method" in value) ||
+      value.method !== "item/agentMessage/delta" ||
+      !("params" in value) ||
+      !value.params ||
+      typeof value.params !== "object"
+    )
+      return false;
+    const params = value.params as Record<string, unknown>;
+    if (params.threadId !== record.native_id) return false;
+    const key = managedMessageKey(record, params.itemId, params.turnId, "agent-message");
+    return key !== undefined && !!this.#choice(key);
   }
 }
 

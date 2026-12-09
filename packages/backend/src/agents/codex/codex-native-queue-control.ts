@@ -1,0 +1,214 @@
+import type { z } from "zod";
+import { within } from "../../files";
+import { acquireManagedSessionLease } from "../../managed-session-lock";
+import { canonicalize, pathIdentity } from "../../paths";
+import type { managedControlSchema } from "../../sessions/control-admission";
+import type { BackendStore } from "../../store";
+import { CodexAppServerSession } from "./codex-app-server";
+import { readManagedQueue } from "./codex-quit-work";
+import { readManagedRecords, type ManagedRecord } from "./managed-records";
+import { OWNER_WAIT_PAUSED, OWNER_WAIT_REASON, type CodexOwnerWait } from "./owner-wait";
+
+type NativeQueueRunner = {
+  session: CodexAppServerSession;
+  queueVerified: boolean | null;
+  state: { nativeId: string | null };
+};
+
+type NativeQueueHost = {
+  dataDir: string;
+  environment: NodeJS.ProcessEnv;
+  runtimeBootId: string;
+  store: BackendStore;
+  assertOpen(): void;
+};
+
+type NativeQueueOptions<Runner extends NativeQueueRunner> = {
+  ownerWait: Pick<CodexOwnerWait, "read" | "paused">;
+  inactiveRecord(sessionId: string): Promise<ManagedRecord>;
+  runner(sessionId: string): Runner | undefined;
+  closeRunner(sessionId: string, runner: Runner): Promise<void>;
+  assertHome(record: ManagedRecord): string;
+  cwd(record: ManagedRecord): string;
+  executable(): string | null;
+  trackSession(session: CodexAppServerSession, release: (() => void) | undefined): void;
+};
+
+/** Compatibility: Keep existing native queue ownership. */
+export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunner>(
+  request: { sessionId: string; limit?: number; ownerWaitOnly?: true },
+  host: NativeQueueHost,
+  options: NativeQueueOptions<Runner>,
+) {
+  const waiting = options.ownerWait.read(request.sessionId);
+  if (waiting && !waiting.worker) {
+    const source = await options.inactiveRecord(request.sessionId);
+    if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
+      throw new Error("session-unavailable");
+    const paused = options.ownerWait.paused(waiting);
+    const runner = options.runner(request.sessionId);
+    const native =
+      !request.ownerWaitOnly && runner?.session.connected && runner.queueVerified === true
+        ? await readManagedQueue(
+            runner.session,
+            waiting.nativeId,
+            Math.max(1, (request.limit ?? 100) - 1),
+          )
+        : undefined;
+    return {
+      complete: native?.complete ?? true,
+      nextCursor: null,
+      data: [
+        {
+          id: waiting.request.requestId,
+          ownerWait: true,
+          ownerWaitDeviceId: waiting.request.deviceId ?? "desktop-local",
+          ownerWaitWorkspaceId: waiting.workspaceId,
+          status: waiting.delivering ? "unknown" : "pending",
+          reason: waiting.delivering
+            ? "control-outcome-unconfirmed"
+            : paused
+              ? OWNER_WAIT_PAUSED
+              : OWNER_WAIT_REASON,
+          input: waiting.request.input ?? [{ type: "text", text: waiting.request.text ?? "" }],
+          actions: {
+            update: { available: false, reason: OWNER_WAIT_REASON },
+            delete: {
+              available: !waiting.delivering || waiting.bootId !== host.runtimeBootId,
+            },
+          },
+        },
+        ...(request.limit === 1 ? [] : (native?.data ?? [])),
+      ],
+    };
+  }
+  if (request.ownerWaitOnly) return { data: [], complete: true, nextCursor: null };
+  const record = readManagedRecords(host.dataDir, host.store).find(
+    (item) => item.id === request.sessionId,
+  );
+  if (!record) throw new Error("session-unavailable");
+  if (record.released) throw new Error("session-released");
+  if (record.archived) throw new Error("session-archived");
+  const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
+  if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
+    throw new Error("session-workspace-mismatch");
+  options.assertHome(record);
+  const cwd = options.cwd(record);
+  if (!record.native_id) throw new Error("native-session-unconfirmed");
+  let runner = options.runner(request.sessionId);
+  if (runner && !runner.session.connected) {
+    await options.closeRunner(request.sessionId, runner);
+    runner = undefined;
+  }
+  if (runner?.session.connected) {
+    if (record.native_id !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
+    if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
+    return readManagedQueue(runner.session, record.native_id, request.limit ?? 100);
+  }
+
+  let release: (() => void) | undefined;
+  let session: CodexAppServerSession | undefined;
+  try {
+    release = acquireManagedSessionLease(host.dataDir, request.sessionId);
+    const latest = readManagedRecords(host.dataDir, host.store).find(
+      (item) => item.id === request.sessionId,
+    );
+    if (
+      !latest ||
+      latest.released ||
+      latest.archived ||
+      latest.native_id !== record.native_id ||
+      latest.workspace_id !== record.workspace_id
+    )
+      throw new Error("session-unavailable");
+    if (pathIdentity(workspace) !== pathIdentity(canonicalize(latest.workspace)))
+      throw new Error("session-workspace-mismatch");
+    const executable = options.executable();
+    if (!executable) throw new Error("codex-cli-unavailable");
+    const home = options.assertHome(latest);
+    host.assertOpen();
+    session = await CodexAppServerSession.start(
+      executable,
+      cwd,
+      home,
+      { ...process.env, ...host.environment },
+      undefined,
+      (started) => {
+        session = started;
+        options.trackSession(started, release);
+      },
+    );
+    host.assertOpen();
+    const response = await session.request("thread/read", {
+      threadId: latest.native_id,
+      includeTurns: false,
+    });
+    const thread = isObject(response) ? response.thread : null;
+    if (!isObject(thread) || thread.id !== latest.native_id)
+      throw new Error("thread-identity-mismatch");
+    if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
+      throw new Error("codex-context-outside-workspace");
+    return await readManagedQueue(session, latest.native_id, request.limit ?? 100);
+  } finally {
+    try {
+      await session?.close();
+    } finally {
+      if (!session || session.closed) release?.();
+    }
+  }
+}
+
+/** Validate a mutation against a complete native queue before preparing its RPC. */
+export async function prepareManagedCodexQueueMutation(
+  request: Pick<
+    z.infer<typeof managedControlSchema>,
+    "operation" | "queuedSubmissionId" | "queuedSubmissionIds"
+  >,
+  threadId: string,
+  session: Pick<CodexAppServerSession, "request">,
+  input: () => Promise<Record<string, unknown>[]>,
+) {
+  const queue = await readManagedQueue(session, threadId, 100);
+  const rows = queue.data.filter(isObject);
+  if (!queue.complete) throw new Error("queue-too-large");
+  if (request.operation === "queue-update") {
+    const target = rows.find((row) => row.id === request.queuedSubmissionId);
+    if (!target) throw new Error("queued-submission-unavailable");
+    if (
+      !Array.isArray(target.input) ||
+      target.input.length !== 1 ||
+      !isObject(target.input[0]) ||
+      target.input[0].type !== "text" ||
+      String(target.input[0].text ?? "").startsWith("User attached file ")
+    )
+      throw new Error("queue-attachments-edit-unsupported");
+    return {
+      method: "thread/queue/update",
+      params: { threadId, queuedSubmissionId: request.queuedSubmissionId, input: await input() },
+    };
+  } else if (request.operation === "queue-delete") {
+    if (!rows.some((row) => row.id === request.queuedSubmissionId))
+      throw new Error("queued-submission-unavailable");
+    return {
+      method: "thread/queue/delete",
+      params: { threadId, queuedSubmissionId: request.queuedSubmissionId },
+    };
+  } else {
+    const current = rows.map((row) => row.id).filter((id): id is string => typeof id === "string");
+    const desired = request.queuedSubmissionIds ?? [];
+    if (
+      current.length !== desired.length ||
+      new Set(desired).size !== desired.length ||
+      current.some((id) => !desired.includes(id))
+    )
+      throw new Error("stale-queue-order");
+    return {
+      method: "thread/queue/reorder",
+      params: { threadId, queuedSubmissionIds: desired },
+    };
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

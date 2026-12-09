@@ -22,6 +22,8 @@ For a Claude Code turn managed by AgentKib, the running desktop version prepares
 
 After a file-backed Codex login changes, AgentKib replaces the old managed process once its turn and native queue finish. Reopen the session settings to load the new account’s models. The next send uses the same written thread.
 
+For supported managed Codex releases, new AgentKib queue items wait in the host and stay there during a quota hold. Existing native items remain with Codex. When the native queue is paused after interruption, AgentKib can start its own item by ID. Codex resumes the older native items according to its own queue rules. An older AgentKib release leaves the host items stored. Upgrade again and review their state before resuming.
+
 The first Worker catch-up after upgrading may report an earlier task from v0.37.3 whose turn ended without a recorded outcome. The report shows when it was recorded and includes the original task request ID. A confirmed outcome can still arrive later.
 
 <a id="updating-to-0373"></a>
@@ -188,6 +190,8 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 托管 Claude Code 轮次由退出或更新前正在运行的桌面版本准备续跑。能核实被中断的轮次和转录时，长会话也可续跑。已经停下但无法核实续跑时，首页会提供打开会话的入口，项目 Agent 会收到中断结果。从尚无这项检查的版本升级时，请等当前轮次结束后再安装更新。
 
 Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原生队列清空后回收旧的托管进程。重新打开会话设置即可读取新账号的模型，下一次发送仍续接原来的已写入线程。
+
+支持宿主队列的托管 Codex 会话中，新排进 AgentKib 的消息在额度保持期间继续等待。升级前已进入原生队列的消息仍由 Codex 处理。若原生队列在中断后处于暂停状态，AgentKib 可按条目 ID 开自己的轮次，旧项随后依原生规则恢复。回退到旧版时，宿主待发仍留在账本中。重新升级后请核对队列状态，再决定是否恢复。
 
 升级后首次补查 Worker 时，项目 Agent 可能收到 v0.37.3 里已结束、结果未记录的旧任务汇报。汇报显示补记时间和原任务请求 ID，后续核实到的结果仍会送达。
 

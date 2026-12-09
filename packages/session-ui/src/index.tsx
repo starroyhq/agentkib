@@ -339,9 +339,24 @@ export {
   type InteractionDockProps,
   type InteractionNotice,
   type InteractionNoticeTone,
+  type InteractionStaleState,
   type QuestionDockItem,
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
+export {
+  createTerminalGoneStore,
+  TERMINAL_GONE_DURATION_MS,
+  terminalGoneAuthScope,
+  TerminalGoneStoreProvider,
+  useOptionalTerminalGoneStore,
+  useTerminalGoneInteractions,
+  useTerminalGoneStore,
+  type TerminalGoneBucketSnapshot,
+  type TerminalGoneInteractions,
+  type TerminalGoneInteractionsOptions,
+  type TerminalGoneState,
+  type TerminalGoneStore,
+} from "./interaction-terminal-gone";
 export {
   answerProblem,
   answerRequestBody,
@@ -506,10 +521,12 @@ export {
 } from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
+  classifyInteractionRefusal,
   sessionControlRefusalReason,
   createSessionControl,
   type ControlKind,
   type ControlNotice,
+  type InteractionRefusalCardState,
   type NotDispatchedReason,
 } from "./session-control";
 export {

@@ -12,7 +12,9 @@ import {
   reconcileControlReceipt,
   rememberPending,
   subscribePending,
+  useTerminalGoneStore,
   type PendingControl,
+  type TerminalGoneStore,
 } from "@agentkib/session-ui";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 
@@ -31,6 +33,8 @@ export interface HomeReplies {
   ) => Promise<InteractionReplyResult>;
   /** The session no longer waits for anything this home showed. */
   markAnswered: (sessionId: string) => void;
+  /** Long-lived store holding per-request terminal-gone records across card mounts. */
+  terminalGone?: TerminalGoneStore;
 }
 
 /**
@@ -42,6 +46,7 @@ export function useHomeReplies(
   sessions: readonly { id: string; continuation?: { status: string } }[],
 ): HomeReplies {
   const { client, access, origin } = useSession();
+  const terminalGone = useTerminalGoneStore();
   const scope =
     access?.status === "approved" && access.device?.id
       ? pendingScope(origin, access.device.id)
@@ -174,5 +179,5 @@ export function useHomeReplies(
     [kept, replying, lost],
   );
   const answered = useMemo(() => new Set(answeredAt.keys()), [answeredAt]);
-  return { unconfirmed, answered, reply, markAnswered };
+  return { unconfirmed, answered, reply, markAnswered, terminalGone };
 }

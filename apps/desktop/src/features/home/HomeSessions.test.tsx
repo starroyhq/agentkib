@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  createTerminalGoneStore,
   homeSessionCopy,
   interactionCardCopy,
   readStateCopy,
@@ -325,6 +326,7 @@ describe("HomeSessions answering in place", () => {
       reply: vi.fn(async () => ({ status: "accepted" as const, requestId: "r" })),
       stop: vi.fn(async () => ({ status: "accepted" as const, requestId: "s" })),
       markAnswered: vi.fn(),
+      terminalGone: createTerminalGoneStore(),
       ...extra,
     };
     return { value, live };
@@ -401,6 +403,309 @@ describe("HomeSessions answering in place", () => {
     renderSessions([approvalSession], "ready", { replies: value });
     fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
     expect(await screen.findByText(home.requestGone)).toBeVisible();
+  });
+
+  it.each([
+    ["zh-CN", "已失效", "已在别处处理"],
+    ["zh-Hant", "已失效", "已在別處處理"],
+    ["ja-JP", "期限切れ", "他で対応済み"],
+    ["en-US", "Expired", "Handled elsewhere"],
+  ] as const)("uses U68 short stale copy on home in %s", (locale, gone, elsewhere) => {
+    const copy = homeSessionCopy(locale);
+    expect(copy.requestGone).toBe(gone);
+    expect(copy.requestHandledElsewhere).toBe(elsewhere);
+  });
+
+  it("distinguishes expired and handled-elsewhere in desktop HomeInteraction", async () => {
+    const { value, live } = replies();
+    live.mockResolvedValueOnce(waiting).mockResolvedValue({ ...waiting, approvals: [] });
+    vi.mocked(value.reply).mockResolvedValueOnce({ status: "gone", stale: "handled-elsewhere" });
+    renderSessions([approvalSession], "ready", { replies: value });
+    fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Handled elsewhere")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+
+    cleanup();
+    const expiredReplies = replies();
+    expiredReplies.live
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue({ ...waiting, approvals: [] });
+    vi.mocked(expiredReplies.value.reply).mockResolvedValueOnce({
+      status: "gone",
+      stale: "expired",
+    });
+    renderSessions([approvalSession], "ready", { replies: expiredReplies.value });
+    fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Allow once/ }));
+    expect(await screen.findByText("Expired")).toBeVisible();
+    expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+  });
+
+  it("locks submitted request A for 5s without retry when refresh still contains A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      renderSessions([approvalSession], "ready", { replies: value });
+      const row = screen.getByRole("button", { name: /Fix the login timeout/ });
+      fireEvent.click(row);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const card = screen.getByRole("region", {
+        name: interactionCardCopy("en-US").waitingApproval,
+      });
+      fireEvent.click(within(card).getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const stalePill = within(card).getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(within(card).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(card.querySelector("[data-interaction-failure]")).toBeNull();
+      const allow = within(card).getByRole("button", { name: /Allow once/ });
+      const deny = within(card).getByRole("button", { name: /Deny/ });
+      expect(allow).toBeDisabled();
+      expect(deny).toBeDisabled();
+      fireEvent.click(allow);
+      expect(value.reply).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(row).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps terminal state locked on vanished request A for 5s while request B stays actionable", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 8,
+        command: "pnpm lint",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approval, approvalB] })
+        .mockResolvedValueOnce({ ...waiting, revision: 4, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 5, approvals: [] });
+      vi.mocked(value.reply)
+        .mockResolvedValueOnce({ status: "gone", stale: "handled-elsewhere" })
+        .mockResolvedValueOnce({ status: "accepted", requestId: "r-b" });
+
+      renderSessions([approvalSession], "ready", { replies: value });
+      fireEvent.click(screen.getByRole("button", { name: /Fix the login timeout/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const initialCard = screen.getByRole("region", {
+        name: interactionCardCopy("en-US").waitingApproval,
+      });
+      expect(initialCard).toHaveTextContent("pnpm test");
+      fireEvent.click(within(initialCard).getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const lockedCard = screen.getByRole("region", {
+        name: interactionCardCopy("en-US").waitingApproval,
+      });
+      expect(lockedCard).toHaveTextContent("pnpm test");
+      const stalePill = within(lockedCard).getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(within(lockedCard).getByRole("button", { name: /Allow once/ })).toBeDisabled();
+      expect(within(lockedCard).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(lockedCard.querySelector("[data-interaction-failure]")).toBeNull();
+
+      // Pager lets the user inspect B cleanly without A's terminal status leaking onto it.
+      fireEvent.click(
+        within(lockedCard).getByRole("button", { name: interactionCardCopy("en-US").next }),
+      );
+      const cardB = screen.getByRole("region", {
+        name: interactionCardCopy("en-US").waitingApproval,
+      });
+      expect(cardB).toHaveTextContent("pnpm lint");
+      expect(within(cardB).queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(within(cardB).queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(within(cardB).getByRole("button", { name: /Allow once/ })).toBeEnabled();
+
+      // Return to A and confirm A stays locked until 5s elapses, then only B remains.
+      fireEvent.click(
+        within(cardB).getByRole("button", { name: interactionCardCopy("en-US").previous }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      const remainingCard = screen.getByRole("region", {
+        name: interactionCardCopy("en-US").waitingApproval,
+      });
+      expect(remainingCard).toHaveTextContent("pnpm lint");
+      expect(within(remainingCard).getByRole("button", { name: /Allow once/ })).toBeEnabled();
+      fireEvent.click(within(remainingCard).getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(value.reply).toHaveBeenCalledTimes(2);
+      expect(value.reply).toHaveBeenLastCalledWith(
+        { ...approvalSession },
+        { kind: "approve", approval: approvalB, decision: "accept" },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps request A blocked across manual collapse, 5s auto-collapse, and reopen when stale live still returns A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      renderSessions([approvalSession], "ready", { replies: value });
+      const row = screen.getByRole("button", { name: /Fix the login timeout/ });
+
+      // Expand and submit A -> terminally refused.
+      fireEvent.click(row);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Manually collapse at t=1s and reopen at t=2s -> A stays locked with remaining 3s window.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      fireEvent.click(row);
+      expect(row).toHaveAttribute("aria-expanded", "false");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      fireEvent.click(row);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      const lockedAllow = screen.getByRole("button", { name: /Allow once/ });
+      expect(lockedAllow).toBeDisabled();
+      fireEvent.click(lockedAllow);
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Wait remaining 3s -> auto-collapses.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(row).toHaveAttribute("aria-expanded", "false");
+
+      // Reopen after 5s while live STILL returns stale A -> A must stay non-actionable, submit count remains 1.
+      fireEvent.click(row);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(row).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByRole("button", { name: /Allow once/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Deny/ })).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps request A's 5s terminal window open when request B is accepted before A expires", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 8,
+        command: "pnpm lint",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approval, approvalB] })
+        .mockResolvedValueOnce({ ...waiting, revision: 4, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 5, approvals: [] });
+      vi.mocked(value.reply)
+        .mockResolvedValueOnce({ status: "gone", stale: "handled-elsewhere" })
+        .mockResolvedValueOnce({ status: "accepted", requestId: "r-b" });
+
+      renderSessions([approvalSession], "ready", { replies: value });
+      const row = screen.getByRole("button", { name: /Fix the login timeout/ });
+      fireEvent.click(row);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Submit A -> gone.
+      fireEvent.click(screen.getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      // Within A's 5s window (at t=1s), switch to B and accept B.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      fireEvent.click(screen.getByRole("button", { name: interactionCardCopy("en-US").next }));
+      expect(screen.getByText("pnpm lint")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: /Allow once/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Row MUST stay expanded showing A's terminal badge for the remaining 4s; markAnswered deferred.
+      expect(row).toHaveAttribute("aria-expanded", "true");
+      expect(value.markAnswered).not.toHaveBeenCalled();
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(screen.getByText("pnpm test")).toBeVisible();
+      expect(screen.getByRole("button", { name: /Allow once/ })).toBeDisabled();
+
+      // Still visible at t=4.9s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.markAnswered).not.toHaveBeenCalled();
+
+      // At t=5.1s, A's badge expires, row collapses, and deferred markAnswered fires.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(row).toHaveAttribute("aria-expanded", "false");
+      expect(value.markAnswered).toHaveBeenCalledWith(approvalSession.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders waiting, failed, completed and running home rows using D22 semantic status tokens", () => {

@@ -640,7 +640,7 @@ export function SessionReader({
                       .join(" ")
                   : notice === "notDispatched" && (session.actionUnavailableReason || noticeReason)
                     ? explainReason((session.actionUnavailableReason || noticeReason)!)
-                    : notice
+                    : notice === "notDispatched" || notice === "uncertain" || notice === "accepted"
                       ? t[notice]
                       : undefined
               }

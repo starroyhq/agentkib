@@ -34,6 +34,20 @@ export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWai
   };
 }
 
+/** A deferred write commits when the wait is accepted, before the caller receives its reply. */
+export function refuseAbandonedLeadCaller<T>(
+  wait: LeadCallerWait | undefined,
+  refuse: (reason: string) => T,
+): T | undefined {
+  try {
+    wait?.assertWaiting();
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== REMOTE_ERROR_CODES.leadUnavailable)
+      throw error;
+    return refuse(REMOTE_ERROR_CODES.leadUnavailable);
+  }
+}
+
 function leadCallerWaitForResponse(response: ServerResponse): LeadCallerWait {
   let disconnected = response.destroyed && !response.writableFinished;
   const onClose = () => {

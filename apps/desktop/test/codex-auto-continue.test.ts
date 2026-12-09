@@ -1,5 +1,6 @@
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import {
@@ -9,17 +10,23 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  DSH_BRIDGE_PLUGIN_VERSION,
+  DSH_BRIDGE_PROTOCOL,
+  REMOTE_ERROR_CODES,
+} from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
   validateSessionActionSnapshot,
@@ -81,7 +88,16 @@ import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
 import { createLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import { claudeProjectAgentBridge } from "../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
+import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
+import { DSH_BRIDGE_PATHS } from "../../../packages/dsh-bridge-plugin/bridge.js";
+import { post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
 import * as reportDelivery from "../../../packages/backend/src/report-delivery";
 import {
   leadReportAttemptId,
@@ -93,6 +109,7 @@ import {
   leadReportReceiptReader,
 } from "../../../packages/backend/src/message-lead-reports";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
+import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
@@ -609,6 +626,245 @@ function fixture(
   };
 }
 
+describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
+  const deviceId = "agentkib-local-owner";
+  const input = { worker: "worker-1", text: "Synthetic task", title: "Task" };
+
+  async function expectRefusalAfterDisconnect(
+    f: ReturnType<typeof fixture>,
+    leadId: string,
+    send: (signal: AbortSignal) => Promise<unknown>,
+  ) {
+    const accountRead = Promise.withResolvers<void>();
+    const accountReply = Promise.withResolvers<{ account: { type: string } }>();
+    f.intercept((method) => {
+      if (method !== "account/read") return;
+      accountRead.resolve();
+      return accountReply.promise;
+    });
+
+    const call = OrchestrationService.prototype.call;
+    const finished = Promise.withResolvers<Awaited<ReturnType<typeof call>>>();
+    vi.spyOn(OrchestrationService.prototype, "call").mockImplementation(async function (
+      this: OrchestrationService,
+      ...args
+    ) {
+      const reply = await call.apply(this, args);
+      if (args[0] === leadId && args[1] === "worker_send") finished.resolve(reply);
+      return reply;
+    });
+
+    const disconnected = Promise.withResolvers<boolean>();
+    const requests = channel("http.server.request.start");
+    const observe = (event: unknown) => {
+      const { request, response } = event as { request: IncomingMessage; response: ServerResponse };
+      if (request.url === "/v1/lead-call")
+        response.once("close", () => disconnected.resolve(response.writableFinished));
+    };
+    requests.subscribe(observe);
+
+    const caller = new AbortController();
+    const response = send(caller.signal);
+    try {
+      await Promise.race([
+        accountRead.promise,
+        response.then((reply) => {
+          throw new Error(`Lead call ended before account/read: ${JSON.stringify(reply)}`);
+        }),
+      ]);
+      caller.abort();
+      await expect(response).rejects.toMatchObject({ code: "ABORT_ERR" });
+      expect(await disconnected.promise).toBe(false);
+      accountReply.resolve({ account: { type: "chatgpt" } });
+
+      const result = JSON.parse((await finished.promise).text);
+      expect(f.methods).not.toContain("turn/start");
+      expect(result).toMatchObject({
+        accepted: false,
+        reason: "lead-unavailable",
+        controlOutcome: "not-dispatched",
+      });
+      expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+        status: "not-dispatched",
+      });
+      const registry = new LeadRegistry(f.root, "fixture-observer");
+      const lead = registry.get(leadId)!;
+      expect(registry.pendingWorkerTaskRequestIds(leadId, lead.lanes[0]!.id)).toEqual([]);
+      expect(lead.records.at(-1)).toMatchObject({ outcome: "refused" });
+    } finally {
+      caller.abort();
+      accountReply.resolve({ account: { type: "chatgpt" } });
+      requests.unsubscribe(observe);
+    }
+  }
+
+  it("passes the DSH bridge disconnect through to the native write boundary", async () => {
+    const f = fixture(true, undefined, {}, undefined, "home");
+    await f.web.closeAsync();
+    writeFileSync(
+      path.join(f.root, "preferences.json"),
+      JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
+    );
+    vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+    vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+    vi.spyOn(DshBridge.prototype, "supported", "get").mockReturnValue(true);
+    const backend = new TypeScriptBackend({
+      HOME: f.root,
+      USERPROFILE: f.root,
+      AGENTKIB_HOME: f.root,
+      AGENTKIB_DSH_PLUGIN_DIR: "",
+      CLAUDE_CONFIG_DIR: path.join(f.root, ".claude"),
+      CODEX_HOME: f.home,
+      DSH_HOME: path.join(f.root, ".dsh"),
+      PATH: f.bin,
+    });
+    cleanups.push(() => backend.closeAsync());
+    const leadNativeId = "fixture-dsh-lead";
+    const leadId = f.store.sessions.id("deepseek-harness", leadNativeId);
+    const registry = new LeadRegistry(f.root, "fixture-setup");
+    const createdAt = new Date().toISOString();
+    registry.registerWorkers(
+      leadId,
+      () => [
+        {
+          id: "fixture-lane",
+          name: "worker-1",
+          sessionId: f.summary.id,
+          workspaceId: f.summary.workspace_id,
+          agent: "codex",
+          policyId: null,
+          title: null,
+          createdAt,
+          reportedTurns: [],
+          lastReport: null,
+        },
+      ],
+      null,
+      () => ({
+        sessionId: leadId,
+        deviceId,
+        createdAt,
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope([f.summary.workspace_id]),
+      }),
+    );
+    const initialize = await backend.handleAsync({
+      jsonrpc: "2.0",
+      id: randomUUID(),
+      method: "backend.initialize",
+      params: { dataDir: f.root },
+    });
+    expect(initialize.error).toBeUndefined();
+    const discoveryFile = path.join(f.root, "dsh-bridge", "discovery-v1.json");
+    const { key, socketPath } = await vi.waitFor(() =>
+      JSON.parse(readFileSync(discoveryFile, "utf8")),
+    );
+    const { token } = await postDshBridge(socketPath, DSH_BRIDGE_PATHS.register, {
+      key,
+      protocol: DSH_BRIDGE_PROTOCOL,
+      pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
+      dshVersion: "0.2.3-alpha.3",
+      runtimeId: randomUUID(),
+      pid: process.pid,
+      services: {
+        sessionController: true,
+        sessionQuery: true,
+        approvals: true,
+        questions: true,
+        leadTools: true,
+      },
+    });
+    await postDshBridge(socketPath, DSH_BRIDGE_PATHS.report, {
+      token,
+      sessions: [
+        {
+          sessionId: leadNativeId,
+          cwd: f.workspace,
+          title: "Synthetic DSH lead",
+          updatedAt: Date.now(),
+          running: false,
+          live: true,
+          blank: false,
+          parentSessionId: null,
+          origin: null,
+        },
+      ],
+      states: [
+        {
+          sessionId: leadNativeId,
+          live: true,
+          status: "idle",
+          turn: null,
+          cursor: -1,
+          queue: [],
+          streamText: "",
+          streamTruncated: false,
+          pending: 0,
+        },
+      ],
+    });
+    await expectRefusalAfterDisconnect(f, leadId, (signal) =>
+      postDshBridge(
+        socketPath,
+        DSH_BRIDGE_PATHS.leadCall,
+        { token, sessionId: leadNativeId, name: "worker_send", input },
+        { signal },
+      ),
+    );
+  });
+
+  it("passes the Claude bridge disconnect through to the native write boundary", async () => {
+    const f = fixture(true, undefined, {}, undefined, undefined, () => false);
+    const leadId = "indexed-session";
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const service = new OrchestrationService(
+      f.root,
+      "fixture-boot",
+      {
+        control: (value) => f.web.managedControl(value),
+        deferCodexSend: (...args) => provider.deferCodexSend(...args),
+        live: (id, intent) => provider.workerLive(id, true, intent),
+        events: async () => [],
+        session: (id) =>
+          id === f.summary.id
+            ? { agent: "codex", workspaceId: f.summary.workspace_id, title: null }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: f.summary.workspace_id, name: "Fixture" }],
+      },
+      (id) => id === leadId,
+    );
+    cleanups.push(() => service.close());
+    await service.assignWorkers({
+      sessionId: leadId,
+      deviceId,
+      workspaceId: f.summary.workspace_id,
+      workers: [f.summary.id],
+    });
+    const owner = new ClaudeManagedReadOwner(f.store, f.readers, new Commands(), f.root, {
+      HOME: f.root,
+      CLAUDE_CONFIG_DIR: path.join(f.root, ".claude"),
+      PATH: f.bin,
+    });
+    cleanups.push(() => owner.shutdown());
+    const bridgeCleanups: Array<() => Promise<void>> = [];
+    cleanups.push(async () => {
+      for (const cleanup of bridgeCleanups.reverse()) await cleanup();
+    });
+    const { post } = await createClaudeBridgeFixture(bridgeCleanups)(
+      1000,
+      claudeProjectAgentBridge(owner, () => service),
+    );
+    expect(
+      await post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true }),
+    ).toMatchObject({ status: 200 });
+    await expectRefusalAfterDisconnect(f, leadId, (signal) =>
+      post("/v1/lead-call", { name: "worker_send", input }, signal),
+    );
+  });
+});
+
 describe("cold Codex Worker dispatch account preflight", () => {
   async function leadWithColdWorker(review = false) {
     const f = fixture(false, undefined, {}, undefined, undefined, () => false);
@@ -759,6 +1015,118 @@ describe("cold Codex Worker dispatch account preflight", () => {
       }
     },
   );
+
+  it("does not accept an owner wait after the MCP caller abandons the task", async () => {
+    const { f, service, leadId, deviceId, lane } = await leadWithColdWorker();
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(false);
+    const locks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(locks, { recursive: true });
+    const release = acquirePortableFileLease(path.join(locks, `${nativeId}.lock`));
+    cleanups.push(release);
+    const { client, transport } = await connectLead(service, leadId);
+    const cancelled = Promise.withResolvers<void>();
+    const send = transport.send.bind(transport);
+    vi.spyOn(transport, "send").mockImplementation(async (message: { method?: string }) => {
+      await send(message);
+      if (message.method === "notifications/cancelled") cancelled.resolve();
+    });
+    const entered = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    const workerLive = provider.workerLive.bind(provider);
+    vi.spyOn(provider, "workerLive").mockImplementation(async (...args) => {
+      const live = await workerLive(...args);
+      if (args[2] === "send") {
+        entered.resolve();
+        await read.promise;
+      }
+      return live;
+    });
+    const resolved: string[] = [];
+    cleanups.push(observeManagedCommandResolutions(f.root, (id) => resolved.push(id)));
+    const finished = Promise.withResolvers<Awaited<ReturnType<typeof service.call>>>();
+    const call = service.call.bind(service);
+    vi.spyOn(service, "call").mockImplementation(async (...args) => {
+      const result = await call(...args);
+      if (args[1] === "worker_send") finished.resolve(result);
+      return result;
+    });
+    const controller = new AbortController();
+    const outcome = client
+      .callTool(sendTask, undefined, { timeout: 10_000, signal: controller.signal })
+      .catch((error: Error) => error.message);
+    try {
+      await entered.promise;
+      controller.abort(new Error("caller cancelled before owner wait"));
+      expect(await outcome).toMatch(/caller cancelled before owner wait/);
+      await cancelled.promise;
+    } finally {
+      read.resolve();
+    }
+    const result = JSON.parse((await finished.promise).text);
+    expect(result).toMatchObject({
+      accepted: false,
+      reason: "lead-unavailable",
+      controlOutcome: "not-dispatched",
+    });
+    expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+      status: "not-dispatched",
+      ack: { reason: "lead-unavailable" },
+    });
+    expect(resolved.filter((id) => id === result.requestId)).toHaveLength(1);
+    expect(await provider.ownerWaitScheduleList()).toEqual([]);
+    expect(service.registry.pendingWorkerTaskRequestIds(leadId, lane.id)).toEqual([]);
+    expect(service.status(leadId)?.records.at(-1)).toMatchObject({ outcome: "refused" });
+    release();
+    expect(f.methods).not.toContain("turn/start");
+  });
+
+  it("reads a hot Worker's timed-out account once even when the caller is waiting", async () => {
+    const f = fixture(false, undefined, {}, undefined, undefined, () => false);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    const state = await provider.workerLive(f.summary.id, true, "send");
+    expect(state).toMatchObject({ status: "idle" });
+    let reads = 0;
+    f.intercept((method) => {
+      if (method !== "account/read") return;
+      if (++reads === 1) throw new CodexAppServerTimeout();
+      return { account: { type: "chatgpt" } };
+    });
+    const requestId = randomUUID();
+    const result = await provider.deferCodexSend(
+      {
+        operation: "send",
+        sessionId: f.summary.id,
+        requestId,
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        experimentalEnabled: true,
+        text: "Worker task",
+      },
+      {
+        leadId: "lead",
+        laneId: "worker",
+        sessionId: f.summary.id,
+        workspaceId: f.summary.workspace_id,
+        deviceId: "fixture",
+      },
+      false,
+      { callerWait: createLeadCallerWait() },
+    );
+    expect(reads).toBe(1);
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      error: "account_unavailable",
+    });
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "not-dispatched",
+    });
+  });
 
   it("sends an accepted owner wait after the MCP caller disconnects and the owner releases", async () => {
     const { f, service, leadId, deviceId } = await leadWithColdWorker();
@@ -8371,6 +8739,7 @@ describe("Codex Desktop follow", () => {
 
   function followerFixture(
     options: {
+      deferred?: boolean;
       revision?: number;
       turn?: boolean;
       approval?: boolean;
@@ -8385,7 +8754,14 @@ describe("Codex Desktop follow", () => {
       ) => void;
     } = {},
   ) {
-    const f = fixture(false, undefined, {}, options.publish, options.homeDirectory ?? "home");
+    const f = fixture(
+      false,
+      undefined,
+      {},
+      options.publish,
+      options.homeDirectory ?? "home",
+      options.deferred ? () => false : undefined,
+    );
     vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(true);
     vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
     const release = holdWriterLock(f);
@@ -8504,6 +8880,63 @@ describe("Codex Desktop follow", () => {
     f.follower.mockResolvedValue(bridge as unknown as CodexFollowerBridge);
     return { f, state, bridge, release, setSnapshot };
   }
+
+  it.each(["native write", "owner wait fallback"] as const)(
+    "refuses an abandoned Worker task before follower %s",
+    async (boundary) => {
+      const { f, bridge } = followerFixture({ deferred: true });
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const state = await provider.workerLive(f.summary.id, true, "send");
+      expect(state).toMatchObject({ executionLocation: "external" });
+      let abandoned = false;
+      let sent = 0;
+      bridge.mutate.mockImplementationOnce(async (_method, _params, _revision, onDispatch) => {
+        abandoned = true;
+        if (boundary === "owner wait fallback") throw new Error("Codex IPC disconnected");
+        onDispatch();
+        sent++;
+        return {};
+      });
+      const requestId = randomUUID();
+      const resolved: string[] = [];
+      cleanups.push(observeManagedCommandResolutions(f.root, (id) => resolved.push(id)));
+      const reply = await provider.deferCodexSend(
+        {
+          operation: "send",
+          sessionId: f.summary.id,
+          requestId,
+          deviceId: "fixture",
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          experimentalEnabled: true,
+          text: "Worker task",
+        },
+        {
+          leadId: "lead",
+          laneId: "worker",
+          sessionId: f.summary.id,
+          workspaceId: f.summary.workspace_id,
+          deviceId: "fixture",
+        },
+        false,
+        { callerWait: createLeadCallerWait(() => abandoned) },
+      );
+      expect(bridge.mutate).toHaveBeenCalledOnce();
+      expect(sent).toBe(0);
+      expect(reply).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "lead-unavailable",
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "lead-unavailable" },
+      });
+      expect(resolved.filter((id) => id === requestId)).toHaveLength(1);
+      expect(await provider.ownerWaitScheduleList()).toEqual([]);
+      expect(f.methods).not.toContain("turn/start");
+    },
+  );
 
   it("projects writable Codex follower model and effort while keeping Fast read-only", async () => {
     const { f, state } = followerFixture({ settings: true });

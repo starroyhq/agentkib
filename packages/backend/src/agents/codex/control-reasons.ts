@@ -12,6 +12,22 @@ export function codexControlReason(error: unknown): RemoteErrorCode {
   );
 }
 
+export function codexControlRefusal(
+  { sessionId, requestId }: { sessionId: string; requestId: string },
+  runtimeBootId: string,
+  reason: string,
+) {
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+    reason,
+    sessionId,
+    requestId,
+    runtimeBootId,
+  };
+}
+
 /** Keep the binding and phase intact when publishing a previously stored rejection. */
 export function projectCodexControlAck(
   ack: Record<string, unknown>,

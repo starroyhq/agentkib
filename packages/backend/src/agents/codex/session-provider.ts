@@ -38,7 +38,7 @@ import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
-import { codexControlReason } from "./control-reasons";
+import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexColdQueueReads,
   listManagedCodexNativeQueue,
@@ -223,6 +223,7 @@ import {
   type ManagedModelOption,
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
+import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
@@ -4132,22 +4133,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
         },
       );
-    const reject = (reason: string, workspaceId: string) => {
-      if (!prepared) {
-        const prior = claim(workspaceId);
-        if (prior) return prior;
-      }
-      const result = {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason,
-        sessionId: request.sessionId,
-        requestId: request.requestId,
-        runtimeBootId: this.host.runtimeBootId,
-      };
+    const refuse = (reason: string) => {
+      const result = codexControlRefusal(request, this.host.runtimeBootId, reason);
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
+    };
+    const reject = (reason: string, workspaceId: string) => {
+      const prior = prepared ? null : claim(workspaceId);
+      return prior ?? refuse(reason);
     };
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId) {
       if (workerTurn && record) return reject("stale-or-disabled-control", record.workspace_id);
@@ -4346,7 +4339,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         !ownerWaitDispatch &&
         request.operation === "send" &&
         (workerOwner || !desktopOwnerHandoff) &&
-        this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner);
+        (refuseAbandonedLeadCaller(callerWait, refuse) ??
+          this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner));
       const waitAfterFollower = () =>
         this.#codexWriterOwnership(inactive, true) === "codex-owner-busy" && wait();
       if (

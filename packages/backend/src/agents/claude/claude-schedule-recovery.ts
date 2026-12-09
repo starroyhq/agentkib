@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type SessionSchedule,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
@@ -830,27 +829,6 @@ export function settlePreparedScheduleReceipt(
     );
 }
 
-export function resetScheduleWork(
-  database: DatabaseSync,
-  sessionId: string,
-  work: ClaudeHostWork,
-  rotateRequestId: boolean,
-): void {
-  work.status = "pending";
-  delete work.dispatchedAt;
-  if (!rotateRequestId) return;
-  // Retain the original refusal and assign a new native attempt to the same queued item.
-  work.requestId = randomUUID();
-  if (work.workerReportIds?.length && typeof work.input === "string")
-    bindWorkerReportMessageInTransaction(
-      database,
-      sessionId,
-      { type: "native-message", id: work.requestId },
-      work.workerReportIds,
-      work.input,
-    );
-}
-
 export function retireScheduleWork(
   state: ClaudeHostState,
   work: ClaudeHostWork,
@@ -894,7 +872,7 @@ export function normalizeSchedulePause(
       ? receiptObject(row.result)
       : null;
     if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
-      resetScheduleWork(database, sessionId, work, true);
+      resetQueuedDispatchAttempt(database, sessionId, work, true);
     } else if (
       result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown &&
       result.recovery === "orphaned-claude-command"

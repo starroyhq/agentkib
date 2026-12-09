@@ -5,6 +5,7 @@ import {
   useSessionImageLoader,
   useBasicSendQueue,
   type ReaderContextUsageProps,
+  type WorkerDisplaySession,
 } from "@agentkib/session-ui";
 import { sessionCopy, sessionReason } from "../../session-copy";
 import { sessionBannerAtComposer, sessionConnectionBanner } from "@agentkib/session-ui";
@@ -25,7 +26,13 @@ function ReaderContextUsage({ source, capacity }: ReaderContextUsageProps) {
   return <ContextUsageGauge source={source} limit={capacity} />;
 }
 
-export function SessionReader({ onOpenSession }: { onOpenSession?: (id: string) => void } = {}) {
+export function SessionReader({
+  onOpenSession,
+  displaySessions,
+}: {
+  onOpenSession?: (id: string) => void;
+  displaySessions?: readonly WorkerDisplaySession[];
+} = {}) {
   const session = useSession();
   const panels = useSessionPanels();
   const queue = useBasicSendQueue(session);
@@ -65,6 +72,7 @@ export function SessionReader({ onOpenSession }: { onOpenSession?: (id: string) 
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={onOpenSession}
+      displaySessions={displaySessions}
       Transcript={SessionTranscript}
       Operations={DesktopSessionOperations}
       Composer={SessionComposer}

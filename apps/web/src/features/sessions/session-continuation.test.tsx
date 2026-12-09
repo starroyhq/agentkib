@@ -2,9 +2,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   sessionContinuationCopy,
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
   SessionContinuationReadOnly,
   SessionContinuationStatus,
 } from "@agentkib/session-ui";
+import type { WebClient } from "@agentkib/web-client";
 
 const localizedStatuses = [
   {
@@ -316,5 +319,43 @@ describe("shared session continuation status and copy", () => {
 
   it("uses English for unsupported locales", () => {
     expect(sessionContinuationCopy("fr-FR").placeholder).toBe("Continue this session…");
+  });
+
+  it("registers Devin resume command through the continuation registry as desktop-local only", async () => {
+    const devin = sessionContinuationRegistration("devin");
+    expect(devin).toBeDefined();
+    expect(devin?.refreshOccupancy).toBe(false);
+    expect(devin?.forkEntry).toBe(false);
+    expect(devin?.continuationPlaceholder).toBeFalsy();
+    expect(devin?.resumeCommandScope).toBe("desktop-local");
+
+    expect(sessionResumeCommandLoader("devin", { local: false })).toBeUndefined();
+    const localLoader = sessionResumeCommandLoader("devin", { local: true });
+    expect(localLoader).toBeTypeOf("function");
+
+    const response = {
+      available: true as const,
+      command:
+        "cd -- '/fixture/project' && DEVIN_SESSIONS_DIR='/fixture/sessions' '/fixture/bin/devin' --resume 'brisk-otter'",
+      shell: "posix" as const,
+      runOn: "host" as const,
+    };
+    const managedResumeCommand = vi.fn(async () => response);
+    const abort = new AbortController();
+    await expect(
+      localLoader?.(
+        { managedResumeCommand } as unknown as WebClient,
+        "devin-session",
+        abort.signal,
+      ),
+    ).resolves.toEqual(response);
+    expect(managedResumeCommand).toHaveBeenCalledExactlyOnceWith("devin-session", abort.signal);
+
+    expect(sessionContinuationRegistration("codex")?.continuationPlaceholder).toBe(true);
+    expect(sessionContinuationRegistration("claude-code")?.continuationPlaceholder).toBe(true);
+    expect(sessionResumeCommandLoader("codex", { local: false })).toBeTypeOf("function");
+    expect(sessionResumeCommandLoader("claude-code", { local: false })).toBeTypeOf("function");
+    expect(sessionContinuationRegistration("deepseek-harness")).toBeUndefined();
+    expect(sessionContinuationRegistration("antigravity")).toBeUndefined();
   });
 });

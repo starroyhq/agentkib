@@ -26,6 +26,7 @@ import {
 import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
+import { codexUserTaskRequestId } from "./codex-worker-command";
 import { codexCredentialVersion } from "./codex-send-auth";
 import type { ManagedCodexState } from "./managed-codex-state";
 import type { ManagedRecord } from "./managed-records";
@@ -72,6 +73,15 @@ type CodexUsageHold = {
   continuing?: string;
   restoredCredentialVersion?: string;
   pendingRead?: { cancelled: boolean };
+  hostedRestricted?: boolean;
+};
+
+type HostQueueSender = {
+  requestId: string;
+  deviceId: string;
+  restrictNativePolicy: boolean;
+  turnId?: string;
+  revoked?: true;
 };
 
 export function codexUsageLimitAccount(read: unknown, salt: () => string): string | null {
@@ -96,6 +106,9 @@ export class CodexUsageLimits {
   #limits = new Map<string, CodexUsageHold>();
   /** The device whose message each managed Codex session last took. */
   #senders = new Map<string, { deviceId: string; restrictNativePolicy: boolean }>();
+  // A hosted add can overlap the preceding turn's terminal. Keep the queued sender
+  // off the session default until native evidence identifies the turn it owns.
+  #hostQueueSenders = new Map<string, HostQueueSender>();
   #credentialVersion?: string;
   #refreshing?: { result: Promise<boolean>; workers: Set<string> };
   #accountProbe?: { version: string; result: Promise<string | null> };
@@ -156,6 +169,7 @@ export class CodexUsageLimits {
   }
 
   forget(sessionId: string): void {
+    this.#hostQueueSenders.delete(sessionId);
     try {
       this.#restore();
       if (this.#limits.has(sessionId)) this.#arm(sessionId, null);
@@ -219,6 +233,49 @@ export class CodexUsageLimits {
       });
   }
 
+  hostQueueAttempt(
+    { sessionId, requestId, deviceId }: UsageLimitRequest,
+    restrictNativePolicy: boolean,
+    beforeDispatch: () => void,
+  ) {
+    return {
+      beforeWrite: () => {
+        beforeDispatch();
+        if (deviceId)
+          this.#hostQueueSenders.set(sessionId, { requestId, deviceId, restrictNativePolicy });
+      },
+      started: (turnId: string) => this.observeHostQueueStart(sessionId, requestId, turnId),
+      refused: () => {
+        const staged = this.#hostQueueSenders.get(sessionId);
+        if (staged?.requestId === requestId && !staged.turnId)
+          this.#hostQueueSenders.delete(sessionId);
+      },
+    };
+  }
+
+  observeHostQueueStart(sessionId: string, requestId: string, turnId: string): void {
+    const staged = this.#hostQueueSenders.get(sessionId);
+    if (staged?.requestId === requestId) staged.turnId ??= turnId;
+  }
+
+  #takeHostQueueSender(
+    sessionId: string,
+    turn: Record<string, unknown>,
+  ): HostQueueSender | undefined {
+    const staged = this.#hostQueueSenders.get(sessionId);
+    if (
+      !staged ||
+      typeof turn.id !== "string" ||
+      (staged.turnId === undefined
+        ? !Array.isArray(turn.items) ||
+          !turn.items.some((item) => codexUserTaskRequestId(item) === staged.requestId)
+        : staged.turnId !== turn.id)
+    )
+      return undefined;
+    this.#hostQueueSenders.delete(sessionId);
+    return staged;
+  }
+
   cancel(request: UsageLimitRequest, record: UsageLimitRecord, fingerprint: string) {
     return this.#choose(request, record, fingerprint, (limit) =>
       limit.continueAt === null ? null : { ...limit, continueAt: null, manual: "cancelled" },
@@ -251,8 +308,9 @@ export class CodexUsageLimits {
     limited: ManagedCodexState["limitedTurn"],
     turn: Record<string, unknown>,
   ): void {
+    const sender = this.#takeHostQueueSender(sessionId, turn);
     if (limited && limited.turnId === turn.id) {
-      void this.#hold(sessionId, session, limited.message).catch(() => undefined);
+      void this.#hold(sessionId, session, limited.message, sender).catch(() => undefined);
       return;
     }
     if (turn.status === "completed" && !turn.error && this.#limits.has(sessionId)) {
@@ -266,6 +324,11 @@ export class CodexUsageLimits {
     this.#restore();
     const held = this.#limits.get(sessionId);
     return !!held && !held.continuing;
+  }
+
+  blocksHostQueue(sessionId: string): boolean {
+    this.#restore();
+    return this.#limits.has(sessionId);
   }
 
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
@@ -484,13 +547,17 @@ export class CodexUsageLimits {
     sessionId: string,
     session: Pick<CodexAppServerSession, "request">,
     message: string,
+    hosted?: HostQueueSender,
   ): Promise<void> {
     this.#restore();
     const credentialVersion = this.#credentials();
     if (this.#limits.size === 0) this.#credentialVersion = credentialVersion;
     const held = this.#limits.get(sessionId);
+    const sender = hosted ?? this.#senders.get(sessionId);
+    const hostedRestricted =
+      hosted?.restrictNativePolicy ?? (!!held?.continuing && held.hostedRestricted === true);
     const context = {
-      deviceId: this.#senders.get(sessionId)?.deviceId ?? held?.limit.deviceId ?? "",
+      deviceId: sender?.deviceId ?? held?.limit.deviceId ?? "",
       bootId: this.dependencies.runtimeBootId,
       // Only a turn AgentKib's continue started counts toward the three in a row.
       previous: held?.continuing ? held.limit : null,
@@ -500,12 +567,19 @@ export class CodexUsageLimits {
     // Publish after the account read so the ordered live events and Worker report agree.
     const pendingRead = {
       // Codex can finish old native queue items after the person cancels this hold.
-      cancelled: held?.limit.manual === "cancelled" || held?.pendingRead?.cancelled === true,
+      cancelled:
+        hosted?.revoked === true ||
+        held?.limit.manual === "cancelled" ||
+        held?.pendingRead?.cancelled === true,
     };
     const keepCancellation = (limit: UsageLimit): UsageLimit =>
       pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit;
     const initial = holdUsageLimit("codex", codexUsageLimitHit(null, message), context);
-    this.#arm(sessionId, keepCancellation(initial), { publish: false, pendingRead });
+    this.#arm(sessionId, keepCancellation(initial), {
+      publish: false,
+      pendingRead,
+      hostedRestricted,
+    });
     const read = await session
       .request(CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS)
       .catch(() => null);
@@ -525,7 +599,7 @@ export class CodexUsageLimits {
       codexUsageLimitHit(currentAccount ? read : null, message),
       { ...context, accountKey: currentAccount ? accountKey : null },
     );
-    this.#arm(sessionId, keepCancellation(limit));
+    this.#arm(sessionId, keepCancellation(limit), { hostedRestricted });
     if (!currentAccount) this.observeAccount(true);
   }
 
@@ -542,21 +616,33 @@ export class CodexUsageLimits {
       publish?: boolean;
       persist?: boolean;
       pendingRead?: { cancelled: boolean };
+      hostedRestricted?: boolean;
       savedAt?: number;
       probe?: CodexUsageHold["probe"];
       timerAt?: number;
     } = {},
   ): void {
     const savedAt = options.savedAt ?? Date.now();
+    const held = this.#limits.get(sessionId);
+    const hostedRestricted =
+      options.hostedRestricted ??
+      (held?.limit.deviceId === limit?.deviceId ? held?.hostedRestricted : undefined);
     if (options.persist !== false) {
       const stored = limit && {
         ...limit,
         ...(options.continuing && { manual: "stale" }),
+        // A restricted local permit is process-bound too. An older host can read the
+        // existing restart state without silently resuming with unrestricted policy.
+        ...(hostedRestricted &&
+          localUsageLimitOwner(limit.deviceId) &&
+          limit.continueAt !== null && {
+            continueAt: null,
+            manual: "restarted",
+          }),
         ...(options.probe && { quotaProbeStartedAt: options.probe.since }),
       };
       saveManagedUsageLimit(this.dependencies.dataDir, sessionId, stored, savedAt);
     }
-    const held = this.#limits.get(sessionId);
     clearTimeout(held?.timer);
     if (!limit) this.#limits.delete(sessionId);
     else {
@@ -576,6 +662,7 @@ export class CodexUsageLimits {
         continuing: options.continuing,
         restoredCredentialVersion: options.restoredCredentialVersion,
         pendingRead: options.pendingRead,
+        hostedRestricted,
       });
     }
     if (options.publish !== false)
@@ -741,6 +828,7 @@ export class CodexUsageLimits {
           ...(goal ? {} : { text: AUTO_CONTINUE_TEXT.codex }),
         },
         !localUsageLimitOwner(held.limit.deviceId) ||
+          held.hostedRestricted === true ||
           (sender?.deviceId === held.limit.deviceId && sender.restrictNativePolicy),
       )
       .catch(() => null)) as Record<string, unknown> | null;
@@ -828,6 +916,8 @@ export class CodexUsageLimits {
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
   invalidateDevice(deviceId: string): void {
     this.#restore();
+    for (const staged of this.#hostQueueSenders.values())
+      if (staged.deviceId === deviceId) staged.revoked = true;
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
       const pendingRead = held.pendingRead;

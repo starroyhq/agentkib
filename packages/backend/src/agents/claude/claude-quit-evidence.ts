@@ -45,20 +45,6 @@ export function manualClaudeQuitIdentity(value: Record<string, unknown>): QuitId
   if (value.manualOnly === true) return quitIdentity(value);
 }
 
-export function matchesClaudeQuitIdentity(
-  record: ClaudeRecord | null,
-  evidence: QuitIdentity,
-): record is ClaudeRecord {
-  return (
-    !!record &&
-    !record.released &&
-    !record.fresh &&
-    record.nativeId === evidence.nativeId &&
-    record.workspaceId === evidence.workspaceId &&
-    record.createdAt === evidence.createdAt
-  );
-}
-
 export function quitEvidence(value: Record<string, unknown>): QuitEvidence | undefined {
   const identity = quitIdentity(value);
   if (!identity || value.manualOnly === true) return;

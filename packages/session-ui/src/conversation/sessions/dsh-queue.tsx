@@ -126,6 +126,10 @@ export function SessionSendQueue({
   const serial = panel?.serial === true;
   const locked = composerLocked || (live?.sessionId === selected && lockedClaudeQueue(live));
   const schedule = latestSessionSchedule(selected, live, capabilities);
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
+  // A stop-pauses-queue host can pause or drain its queue at idle without projecting live.schedule.
+  const stopPauseIdle =
+    stopPausesQueue && live?.sessionId === selected ? live.status === "idle" : undefined;
   // An automatic queue can drain at a turn boundary without a local action.
   const automaticTurn =
     (panel?.automatic || serial) && live?.sessionId === selected ? live.turnId : undefined;
@@ -138,9 +142,11 @@ export function SessionSendQueue({
     (!panel?.automatic || queueList?.available === true);
   const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
+  const readVersionRef = useRef(0);
   const [snapshot, setSnapshot] = useState<{
     authority: typeof authority;
     readKey: string;
+    readVersion: number;
     queue?: SessionQueue;
     error?: string;
     retryable?: boolean;
@@ -156,7 +162,13 @@ export function SessionSendQueue({
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
   const [forceQueueRead, setForceQueueRead] = useState(false);
-  const readKey = JSON.stringify([reload, reloadSignal, automaticTurn, schedule?.revision]);
+  const readKey = JSON.stringify([
+    reload,
+    reloadSignal,
+    automaticTurn,
+    schedule?.revision,
+    stopPauseIdle,
+  ]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
   // Dispatch is tracked by the active turn. Keep the full snapshot when verifying a locked writer.
@@ -184,7 +196,7 @@ export function SessionSendQueue({
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
         if (abort.signal.aborted || (value.sessionId && value.sessionId !== selected)) return;
-        setSnapshot({ authority, readKey, queue: value });
+        setSnapshot({ authority, readKey, readVersion: ++readVersionRef.current, queue: value });
       },
       (reason) => {
         if (abort.signal.aborted) return;
@@ -192,6 +204,7 @@ export function SessionSendQueue({
         setSnapshot((prior) => ({
           authority,
           readKey,
+          readVersion: ++readVersionRef.current,
           queue: prior?.authority === authority ? prior.queue : undefined,
           retryable:
             !(reason instanceof ApiError) ||
@@ -216,7 +229,6 @@ export function SessionSendQueue({
     copy.unavailableQueue,
     forceQueueRead,
   ]);
-  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
   const queueHeld = serial && (queuePaused || !!queue?.data.length || schedule?.paused === true);
   useLayoutEffect(() => {
@@ -264,6 +276,7 @@ export function SessionSendQueue({
   }, [inlineRecovery, reportInlineRecovery, selected]);
   const hasPanel = Boolean(panel);
   const snapshotFresh = Boolean(current && fresh);
+  const snapshotReadVersion = current?.readVersion ?? 0;
   useLayoutEffect(() => {
     onSnapshotChange?.(
       hasPanel && readable
@@ -274,6 +287,7 @@ export function SessionSendQueue({
             error,
             fresh: snapshotFresh,
             retryRead,
+            readVersion: snapshotReadVersion,
           }
         : undefined,
     );
@@ -287,6 +301,7 @@ export function SessionSendQueue({
     error,
     snapshotFresh,
     retryRead,
+    snapshotReadVersion,
   ]);
   useLayoutEffect(
     () => () => {

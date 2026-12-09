@@ -1198,6 +1198,8 @@ export function SessionComposer({
     showResume: showResumePrimary,
     settledWithoutResume,
     draftEmpty,
+    snapshotReadVersion:
+      queueSnapshot?.sessionId === selected ? queueSnapshot.readVersion : undefined,
   });
   const resumeActionDisabled =
     !online ||

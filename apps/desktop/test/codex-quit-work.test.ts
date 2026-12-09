@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -507,6 +508,7 @@ async function fixture({
       accountRead = read;
     },
     replaceAccountFile: () => writeFileSync(join(codexHome, "auth.json"), "synthetic credentials"),
+    breakCredentialStat: () => symlinkSync("auth.json", join(codexHome, "auth.json"), "file"),
     signOut: () => {
       signedIn = false;
     },
@@ -1038,18 +1040,29 @@ describe("Codex quit continuation through the backend runtime", () => {
     ["two timeouts", 2],
     ["credentials change after the first read", 1],
     ["credentials change during the retry", 2],
-  ] as const)("keeps timed-out upgrade work manual after %s", async (scenario, expectedProbes) => {
+    ["the first read returns an RPC error", 1],
+    ["the credential file metadata cannot be read", 1],
+  ] as const)("keeps upgrade work manual after %s", async (scenario, expectedProbes) => {
     const f = await fixture();
     await f.enqueueNativeBeforeUpgrade("First queued");
     const originalQueue = f.queued.slice();
     await f.before.update();
+    if (scenario === "the credential file metadata cannot be read") f.breakCredentialStat();
     const before = f.requests.length;
     const read = vi.fn((timeout?: number) => {
+      if (scenario === "the first read returns an RPC error" && timeout === 2_500)
+        throw new CodexAppServerError({ code: -32603, message: "Synthetic account read failure" });
       if (scenario === "credentials change after the first read") f.replaceAccountFile();
       if (scenario === "credentials change during the retry" && timeout === 4_000) {
         f.replaceAccountFile();
         return { account: { type: "chatgpt" } };
       }
+      if (
+        timeout === 4_000 &&
+        (scenario === "the first read returns an RPC error" ||
+          scenario === "the credential file metadata cannot be read")
+      )
+        return { account: { type: "chatgpt" } };
       throw new CodexAppServerTimeout();
     });
     f.setAccountRead(read);
@@ -1064,7 +1077,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         reason: "account_unavailable",
       }),
     ]);
-    expect(read).toHaveBeenCalledTimes(expectedProbes);
+    expect(read.mock.calls).toEqual(expectedProbes === 1 ? [[2_500]] : [[2_500], [4_000]]);
     expect(f.queued).toEqual(originalQueue);
     expect(f.nativeRuns).toEqual(["Original task"]);
     expect(

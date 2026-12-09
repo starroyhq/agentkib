@@ -3,9 +3,7 @@ import { Database } from "lucide-react";
 import {
   hasSessionPinning,
   HomeSessionList,
-  TerminalGoneStoreProvider,
   useDelayedBusy,
-  useTerminalGoneStore,
   UserTodoHome,
   useUserTodos,
 } from "@agentkib/session-ui";
@@ -64,7 +62,6 @@ export function HomeSessions({
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
   const [expanded, setExpanded] = useState<string>();
-  const terminalGoneStore = useTerminalGoneStore(replies?.terminalGone);
   const todoSummary = useUserTodos()?.summary;
   const todoGroup = todoSummary ? (
     <DesktopHomeTodos
@@ -151,45 +148,43 @@ export function HomeSessions({
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;
   if (!attention && !groups.recent.length && !todoGroup) return sources;
   return (
-    <TerminalGoneStoreProvider store={terminalGoneStore}>
-      <div className="grid gap-5">
-        {sources}
-        <HomeSessionList
-          locale={locale}
-          layout="wide"
-          groups={groups}
-          afterNeedsYou={todoGroup}
-          describe={describe}
-          agentMark={(session) => <AgentIcon agent={session.agent} compact />}
-          rowMenu={(session) =>
-            hasSessionPinning(session) && (
-              <SessionRowMenu session={session} pinOnly onChanged={() => void onRetry()} />
-            )
-          }
-          recent={{ limit: 8, label: "viewAll", onShowAll }}
-          expanded={expanded}
-          onToggle={
-            replies
-              ? (session) =>
-                  setExpanded((current) => (current === session.id ? undefined : session.id))
-              : undefined
-          }
-          renderCard={
-            replies
-              ? (session) => (
-                  <HomeInteraction
-                    session={session}
-                    workspacePath={workspaces.find(({ id }) => id === session.workspace_id)?.path}
-                    replies={replies}
-                    onClose={() => setExpanded(undefined)}
-                  />
-                )
-              : undefined
-          }
-          onOpen={onOpen}
-        />
-      </div>
-    </TerminalGoneStoreProvider>
+    <div className="grid gap-5">
+      {sources}
+      <HomeSessionList
+        locale={locale}
+        layout="wide"
+        groups={groups}
+        afterNeedsYou={todoGroup}
+        describe={describe}
+        agentMark={(session) => <AgentIcon agent={session.agent} compact />}
+        rowMenu={(session) =>
+          hasSessionPinning(session) && (
+            <SessionRowMenu session={session} pinOnly onChanged={() => void onRetry()} />
+          )
+        }
+        recent={{ limit: 8, label: "viewAll", onShowAll }}
+        expanded={expanded}
+        onToggle={
+          replies
+            ? (session) =>
+                setExpanded((current) => (current === session.id ? undefined : session.id))
+            : undefined
+        }
+        renderCard={
+          replies
+            ? (session) => (
+                <HomeInteraction
+                  session={session}
+                  workspacePath={workspaces.find(({ id }) => id === session.workspace_id)?.path}
+                  replies={replies}
+                  onClose={() => setExpanded(undefined)}
+                />
+              )
+            : undefined
+        }
+        onOpen={onOpen}
+      />
+    </div>
   );
 }
 

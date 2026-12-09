@@ -8,9 +8,7 @@ import {
   hasSessionPinning,
   homeSessionAction,
   HomeSessionList,
-  TerminalGoneStoreProvider,
   useDelayedBusy,
-  useTerminalGoneStore,
   UserTodoHome,
   useUserTodos,
 } from "@agentkib/session-ui";
@@ -60,7 +58,6 @@ export function SessionHome() {
   const wide = useMediaQuery("(min-width: 768px)", true);
   const navigate = useNavigate();
   const [expanded, setExpanded] = useState<string>();
-  const terminalGoneStore = useTerminalGoneStore(attention?.replies.terminalGone);
   const offline = !!error;
   const labels = useMemo(
     () => sessionGroupLabels(sessions, workspaces ?? []),
@@ -106,35 +103,33 @@ export function SessionHome() {
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto grid w-full max-w-3xl content-start gap-5 px-4 pt-4 pb-8 md:px-8 md:pt-8">
         {showSessions ? (
-          <TerminalGoneStoreProvider store={terminalGoneStore}>
-            <HomeSessionList
-              locale={locale}
-              layout={wide ? "wide" : "compact"}
-              groups={attention.groups}
-              afterNeedsYou={todoGroup}
-              describe={describe}
-              agentMark={(session) => <AgentMark agent={session.agent} />}
-              rowMenu={(session) =>
-                hasSessionPinning(session) && <SessionRowMenu session={session} pinOnly />
-              }
-              // The directory beside a wide home already lists every session.
-              recent={wide ? undefined : { limit: 3, label: "allSessions", onShowAll: showAll }}
-              expanded={expanded}
-              onToggle={(session) =>
-                setExpanded((current) => (current === session.id ? undefined : session.id))
-              }
-              renderCard={(session) => (
-                <HomeInteraction
-                  session={session}
-                  workspacePath={workspacePath(session)}
-                  replies={attention.replies}
-                  offline={offline}
-                  onClose={() => setExpanded(undefined)}
-                />
-              )}
-              onOpen={(session) => openSession(session.id)}
-            />
-          </TerminalGoneStoreProvider>
+          <HomeSessionList
+            locale={locale}
+            layout={wide ? "wide" : "compact"}
+            groups={attention.groups}
+            afterNeedsYou={todoGroup}
+            describe={describe}
+            agentMark={(session) => <AgentMark agent={session.agent} />}
+            rowMenu={(session) =>
+              hasSessionPinning(session) && <SessionRowMenu session={session} pinOnly />
+            }
+            // The directory beside a wide home already lists every session.
+            recent={wide ? undefined : { limit: 3, label: "allSessions", onShowAll: showAll }}
+            expanded={expanded}
+            onToggle={(session) =>
+              setExpanded((current) => (current === session.id ? undefined : session.id))
+            }
+            renderCard={(session) => (
+              <HomeInteraction
+                session={session}
+                workspacePath={workspacePath(session)}
+                replies={attention.replies}
+                offline={offline}
+                onClose={() => setExpanded(undefined)}
+              />
+            )}
+            onOpen={(session) => openSession(session.id)}
+          />
         ) : !indexEnabled ? (
           !wide && (
             <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">

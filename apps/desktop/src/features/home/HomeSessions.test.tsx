@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  createTerminalGoneStore,
   homeSessionCopy,
   interactionCardCopy,
   readStateCopy,
@@ -325,6 +326,7 @@ describe("HomeSessions answering in place", () => {
       reply: vi.fn(async () => ({ status: "accepted" as const, requestId: "r" })),
       stop: vi.fn(async () => ({ status: "accepted" as const, requestId: "s" })),
       markAnswered: vi.fn(),
+      terminalGone: createTerminalGoneStore(),
       ...extra,
     };
     return { value, live };

@@ -4,6 +4,10 @@ export const BACKEND_INITIALIZE = "backend.initialize";
 export const BACKEND_PREFERENCES = "backend.preferences";
 export const BACKEND_PLAN_WORKSPACE = "backend.planWorkspace";
 export const BACKEND_PLAN_DISCOVERY = "backend.planDiscovery";
+export const BACKEND_PREFILL_EXPLICIT_WORKSPACES = "backend.prefillExplicitWorkspaces";
+export const BACKEND_SIDEBAR_WORKSPACES = "backend.sidebarWorkspaces";
+export const BACKEND_REMOVE_SIDEBAR_WORKSPACE = "backend.removeSidebarWorkspace";
+export const BACKEND_SUGGESTED_WORKSPACES = "backend.suggestedWorkspaces";
 export const BACKEND_DEFAULT_MANIFEST = "backend.defaultManifest";
 export const BACKEND_PLAN_PROJECT_ASSETS = "backend.planProjectAssets";
 export const NATIVE_CONTEXT = "backend.nativeContext";
@@ -64,6 +68,10 @@ export const TYPESCRIPT_WORKSPACE_METHODS = new Set<string>([
   RUNTIME_METHODS.addScanRoot,
   RUNTIME_METHODS.removeScanRoot,
   RUNTIME_METHODS.refreshDiscovery,
+  BACKEND_PREFILL_EXPLICIT_WORKSPACES,
+  BACKEND_SIDEBAR_WORKSPACES,
+  BACKEND_REMOVE_SIDEBAR_WORKSPACE,
+  BACKEND_SUGGESTED_WORKSPACES,
   RUNTIME_METHODS.openWorkspaceWithApp,
   RUNTIME_METHODS.cursorBridge,
 ]);

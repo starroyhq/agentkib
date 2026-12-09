@@ -13,6 +13,7 @@ import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 import { isDirectory } from "./paths";
+import { workspaceRelations } from "./workspaces/explicit-workspace-relations";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -79,6 +80,16 @@ export class BackendStore {
           ? (workspace, candidates) =>
               newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
           : undefined,
+        {
+          attributableWorkspaces: () => {
+            const visible = this.workspaces.catalogWorkspaceIds();
+            return this.workspaces.registrations().filter(({ id }) => visible.has(id));
+          },
+          pinnedWorkspaces: () =>
+            databasePath !== ":memory:" && this.workspaces.explicitCatalog()
+              ? workspaceRelations(path.dirname(databasePath), this, false).pinned
+              : new Map(),
+        },
       );
     } catch (error) {
       this.#database.close();

@@ -2,10 +2,15 @@ import { timestamp } from "./timestamps";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { ScopeWorkspace } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { linkedWorkspaceCheckouts } from "./git-checkouts";
 import { canonicalize, isDirectory, isProbeWorkspace, pathIdentity } from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
+import {
+  explicitWorkspacePrefillKey,
+  prefillExplicitWorkspaces,
+  type ExplicitWorkspacePrefillOptions,
+} from "./workspaces/explicit-prefill";
 import {
   compareTimes,
   compareUtf8,
@@ -23,7 +28,7 @@ import {
 
 type Row = Record<string, unknown>;
 
-export const explicitWorkspacePrefillKey = "explicit_workspace_prefill";
+export { explicitWorkspacePrefillKey };
 const manualSource = `EXISTS (
   SELECT 1 FROM workspace_sources WHERE workspace_id = workspaces.id AND evidence = 'manual'
 )`;
@@ -48,6 +53,8 @@ const unambiguousRegistration = `NOT EXISTS (
 
 /** Own workspace/discovery writes while the remaining modules continue to share schema 15. */
 export class WorkspaceStore {
+  #freshPrefill?: ExplicitWorkspacePrefillOptions;
+
   constructor(
     readonly database: DatabaseSync,
     private readonly onRegistryChanged?: (removed: boolean) => void,
@@ -102,6 +109,35 @@ export class WorkspaceStore {
     );
   }
 
+  prefillExplicitCatalog(options: ExplicitWorkspacePrefillOptions): boolean {
+    if (options.mode === "fresh") {
+      this.#freshPrefill = options;
+      return false;
+    }
+    const changed = prefillExplicitWorkspaces(this.database, options);
+    if (changed) this.onRegistryChanged?.(false);
+    return changed;
+  }
+
+  removableSidebarWorkspaces(inUse: ReadonlySet<string>): Set<string> {
+    if (!this.explicitCatalog()) return new Set();
+    return new Set(
+      this.#rows(`SELECT id FROM workspaces WHERE ${manualSource}`).flatMap(({ id }) =>
+        typeof id === "string" && !inUse.has(id) ? [id] : [],
+      ),
+    );
+  }
+
+  removeFromSidebar(id: string, canRemove: () => boolean): void {
+    this.#writeRegistry(() => {
+      if (!this.explicitCatalog() || !canRemove()) throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+      return this.#run(
+        "DELETE FROM workspace_sources WHERE workspace_id=? AND evidence='manual'",
+        id,
+      );
+    }, Boolean);
+  }
+
   /** A false result denotes an exact ID whose manifest alias can resolve elsewhere. */
   scopeRegistration(id: string): string | false | undefined {
     const row = this.#rows(
@@ -139,6 +175,12 @@ export class WorkspaceStore {
       throw new Error("Workspace does not exist");
     }
     const identity = pathIdentity(resolved);
+    if (
+      this.explicitCatalog() &&
+      (identity === pathIdentity(path.parse(resolved).root) ||
+        (context.user_home && identity === pathIdentity(context.user_home)))
+    )
+      throw new Error("Workspace must be a project directory");
     if (context.agent_homes.some((home) => pathIdentity(home) === identity))
       throw new Error(
         "Agent Home cannot be added as a workspace; manage its files in the global asset catalog",
@@ -245,7 +287,26 @@ export class WorkspaceStore {
     this.#run("DELETE FROM scan_roots WHERE id = ?", id);
   }
 
-  prepareDiscovery(snapshot: DiscoverySnapshot, context: NativeContext): DiscoveryPlan {
+  suggestedWorkspaces(snapshot: DiscoverySnapshot, context: NativeContext) {
+    const visible = this.catalogWorkspaceIds();
+    const invalidRoots = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
+    if (context.user_home) invalidRoots.add(pathIdentity(context.user_home));
+    return this.prepareDiscovery(snapshot, context, true)
+      .workspaces.flatMap((workspace) => {
+        if (visible.has(workspace.id) || invalidRoots.has(pathIdentity(workspace.path))) return [];
+        const first = workspace.sources
+          .filter((source) => source.session_count > 0)
+          .sort((a, b) => compareTimes(b.last_active_at ?? "", a.last_active_at ?? ""))[0];
+        return first ? [first] : [];
+      })
+      .sort((a, b) => compareTimes(b.last_active_at ?? "", a.last_active_at ?? ""));
+  }
+
+  prepareDiscovery(
+    snapshot: DiscoverySnapshot,
+    context: NativeContext,
+    suggestions = false,
+  ): DiscoveryPlan {
     const managed = snapshot.installations.flatMap((installation) =>
       installation.home ? [pathIdentity(installation.home)] : [],
     );
@@ -256,7 +317,7 @@ export class WorkspaceStore {
         pathIdentity(String(row.canonical_path)),
       ),
     );
-    const explicit = this.explicitCatalog();
+    const explicit = !suggestions && this.explicitCatalog();
     const manual = explicit ? this.#manualPaths() : [];
     const { linked } = linkedWorkspaceCheckouts(manual);
     const manualPaths = new Set(manual.map(pathIdentity));
@@ -315,11 +376,30 @@ export class WorkspaceStore {
           // independently verified linked checkout may commit an inspection.
           const location = pathIdentity(workspace.path);
           const isManual = manualPaths.has(location);
-          if (explicit && !isManual && !linked.has(location)) continue;
+          if (explicit && !isManual) {
+            const currentCheckout = linked.get(location);
+            if (
+              !currentCheckout ||
+              !workspace.sources.some(
+                ({ repository_group_id }) => repository_group_id === currentCheckout.group,
+              )
+            )
+              continue;
+          }
           const id = explicit && isManual ? workspace.id : this.#upsert(workspace, !explicit);
           const error = this.#applyInspection(id, inspections.get(workspace.id)!);
           if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
         }
+        if (!explicit && this.#freshPrefill && snapshot.errors.length === 0)
+          prefillExplicitWorkspaces(this.database, {
+            ...this.#freshPrefill,
+            now: new Date(),
+            nonWorkspacePaths: [
+              ...(this.#freshPrefill.nonWorkspacePaths ?? []),
+              ...(snapshot.non_workspace_paths ?? []),
+              ...plan.managed_homes,
+            ],
+          });
         const homes = new Set(plan.managed_homes);
         const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
         const planned = new Set(plan.workspaces.map((workspace) => pathIdentity(workspace.path)));

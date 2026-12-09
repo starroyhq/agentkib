@@ -27,6 +27,12 @@ export interface SessionOwner {
   id: string;
   aliases: string[];
 }
+type AttributableWorkspace = { id: string; path: string };
+export interface SessionStoreOwnership {
+  attributableWorkspaces?: () => readonly AttributableWorkspace[];
+  /** The currently assigned owner for each pinned indexed session ID. */
+  pinnedWorkspaces?: () => ReadonlyMap<string, string>;
+}
 const columns =
   "id,workspace_id,agent,title,created_at,updated_at,message_count,git_branch,archived,sidechain,availability,origin,spawned_by_session_id,forked_from_session_id";
 function visibleClassification(table: string) {
@@ -166,6 +172,7 @@ export class SessionStore {
       workspace: string,
       candidates: readonly IndexedCodexCandidate[],
     ) => boolean,
+    private readonly ownership: SessionStoreOwnership = {},
   ) {}
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
@@ -377,18 +384,32 @@ export class SessionStore {
     if (!this.sql.database.isTransaction) this.#identitySalt = value;
     return value;
   }
-  owner(workspace: string): SessionOwner {
+  canAttributeTo(workspace: string): boolean {
+    return (
+      !!sessionCollection(workspace) ||
+      !this.ownership.attributableWorkspaces ||
+      this.ownership.attributableWorkspaces().some(({ id }) => id === workspace)
+    );
+  }
+
+  attributableWorkspaces(): readonly AttributableWorkspace[] {
+    return this.ownership.attributableWorkspaces
+      ? [...this.ownership.attributableWorkspaces()].sort(
+          (a, b) => b.path.length - a.path.length || compareUtf8(a.id, b.id),
+        )
+      : this.sql
+          .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
+          .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }));
+  }
+  owner(workspace: string, attributable?: readonly AttributableWorkspace[]): SessionOwner {
     const root = sessionWorkspaceRoot(this.workspacePath(workspace));
     if (!root) return { id: workspace, aliases: [] };
     const rootIdentity = pathIdentity(root);
-    const candidates = this.sql
-      .rows("SELECT canonical_path,id FROM workspaces ORDER BY length(canonical_path) DESC")
-      .map((row) => ({ path: String(row.canonical_path), id: String(row.id) }))
-      .filter((value) => {
-        if (!withinLexical(pathIdentity(value.path), rootIdentity)) return false;
-        const candidate = sessionWorkspaceRoot(value.path);
-        return candidate !== null && pathIdentity(candidate) === rootIdentity;
-      });
+    const candidates = (attributable ?? this.attributableWorkspaces()).filter((value) => {
+      if (!withinLexical(pathIdentity(value.path), rootIdentity)) return false;
+      const candidate = sessionWorkspaceRoot(value.path);
+      return candidate !== null && pathIdentity(candidate) === rootIdentity;
+    });
     candidates.sort((a, b) => {
       const rootA = pathIdentity(a.path) === pathIdentity(root),
         rootB = pathIdentity(b.path) === pathIdentity(root);
@@ -424,7 +445,7 @@ export class SessionStore {
     const table = sessionTable(workspace),
       status = statusTable(workspace);
     // Prepare opaque IDs and validate the entire batch before replacing any cache.
-    const prepared = sessions.map((session) => {
+    const indexedSessions = sessions.map((session) => {
       if (session.agent !== agent) throw new Error("Conversation batch contains a different Agent");
       const parent = (ref: string | null | undefined) =>
         ref && ref !== session.native_ref ? this.id(agent, ref) : null;
@@ -442,15 +463,37 @@ export class SessionStore {
     const probe = this.newlyIndexedChangesScope;
     const observers = [...this.#activityObservers].filter(([, agents]) => agents.has(agent));
     const activity: string[] = [];
+    let prepared: typeof indexedSessions = [];
     this.#writeAttribution(() => {
+      const attributable = this.ownership.attributableWorkspaces && this.attributableWorkspaces();
+      const attributableIds = attributable && new Set(attributable.map(({ id }) => id));
+      // A provider scan can finish after its workspace was removed from the
+      // sidebar. Leave the old rows for reattachment or a live owner's scan.
+      if (!collection && attributableIds && !attributableIds.has(workspace)) return false;
+      const pinned = this.ownership.pinnedWorkspaces?.();
+      const ownerStillAttributable =
+        normalizedOwner &&
+        (!attributableIds ||
+          (attributableIds.has(normalizedOwner.id) &&
+            normalizedOwner.aliases.every((id) => attributableIds.has(id))));
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
-        ? (normalizedOwner ?? this.owner(workspace))
+        ? ownerStillAttributable
+          ? normalizedOwner
+          : this.owner(workspace, attributable)
         : { id: workspace, aliases: [] };
+      // One role snapshot governs every write in this scan, including rows the
+      // provider omitted and rows that would otherwise move across tables.
+      const pinnedIds = JSON.stringify(pinned ? [...pinned.keys()] : []);
+      prepared = indexedSessions.filter(({ id }) => {
+        const assignment = pinned?.get(id);
+        return assignment === undefined || assignment === owner.id || assignment === workspace;
+      });
       // The deepest registered workspace owns a session. An enclosing workspace (such as the
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
       const nestedWorkspaces = collection
         ? []
-        : (catalog?.nestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner));
+        : (catalog?.nestedWorkspaces?.filter((id) => !attributableIds || attributableIds.has(id)) ??
+          this.#nestedWorkspaces(workspace, owner, attributable));
       const nested = JSON.stringify(nestedWorkspaces);
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
       // Only a verified delta can explicitly move its previous nested row to
@@ -475,6 +518,10 @@ export class SessionStore {
           : undefined;
       // Use the same nested-workspace exclusion as the upsert. A Codex row
       // hidden during classification changes scope once the marker is cleared.
+      const staysInScanWorkspace =
+        pinned && workspace !== owner.id
+          ? [...pinned].flatMap(([id, assignment]) => (assignment === workspace ? [id] : []))
+          : [];
       let changed =
         prepared.length > 0 &&
         !!this.sql.one(
@@ -483,12 +530,17 @@ export class SessionStore {
              AND (workspace_id NOT IN (SELECT value FROM json_each(?))
                   OR EXISTS (SELECT 1 FROM json_each(?) AS move
                              WHERE move.key=session.id AND move.value=session.workspace_id))
-             AND (workspace_id<>? OR agent<>? OR (agent='codex' AND EXISTS
+             AND (workspace_id<>CASE
+                    WHEN session.id IN (SELECT value FROM json_each(?)) THEN ?
+                    ELSE ?
+                  END OR agent<>? OR (agent='codex' AND EXISTS
                (SELECT 1 FROM schema_meta WHERE key='codex_session_classification_stale:' || session.id)))
            LIMIT 1`,
           preparedIds,
           nested,
           JSON.stringify(Object.fromEntries(reparented)),
+          JSON.stringify(staysInScanWorkspace),
+          workspace,
           owner.id,
           agent,
         );
@@ -511,15 +563,21 @@ export class SessionStore {
       for (const alias of owner.aliases.filter((id) => id !== owner.id)) {
         if (
           this.sql.run(
-            "UPDATE conversation_sessions SET workspace_id=? WHERE workspace_id=? AND agent=?",
+            `UPDATE conversation_sessions SET workspace_id=? WHERE workspace_id=? AND agent=?
+             AND id NOT IN (SELECT value FROM json_each(?))`,
             owner.id,
             alias,
             agent,
+            pinnedIds,
           )
         )
           changed = true;
         this.sql.run(
-          "UPDATE conversation_index_status SET session_count=0 WHERE workspace_id=? AND agent=?",
+          `UPDATE conversation_index_status SET session_count=(
+             SELECT COUNT(*) FROM conversation_sessions WHERE workspace_id=? AND agent=?
+           ) WHERE workspace_id=? AND agent=?`,
+          alias,
+          agent,
           alias,
           agent,
         );
@@ -530,6 +588,7 @@ export class SessionStore {
             this.#replaceRows(
               table,
               preparedIds,
+              pinnedIds,
               "workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))",
               workspace,
               agent,
@@ -541,6 +600,7 @@ export class SessionStore {
             this.#replaceRows(
               table,
               preparedIds,
+              pinnedIds,
               "workspace_id=? AND agent=? AND id NOT IN (SELECT value FROM json_each(?))",
               workspace,
               agent,
@@ -554,11 +614,18 @@ export class SessionStore {
           );
         } else {
           changed =
-            this.#replaceRows(table, preparedIds, "workspace_id=? AND agent=?", workspace, agent) ||
-            changed;
+            this.#replaceRows(
+              table,
+              preparedIds,
+              pinnedIds,
+              "workspace_id=? AND agent=?",
+              workspace,
+              agent,
+            ) || changed;
         }
       }
       for (const session of prepared) {
+        const workspaceId = pinned?.get(session.id) ?? owner.id;
         // Moving into/out of a collection retains the stable opaque ID and removes
         // the old cached ownership, including records created by earlier releases.
         if (
@@ -576,7 +643,7 @@ export class SessionStore {
         const written = this.sql.run(
           `INSERT INTO ${table}(${columns},cwd,git_origin_url,last_indexed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,agent=excluded.agent,title=excluded.title,created_at=excluded.created_at,updated_at=excluded.updated_at,message_count=excluded.message_count,git_branch=excluded.git_branch,archived=excluded.archived,sidechain=excluded.sidechain,availability=excluded.availability,origin=excluded.origin,spawned_by_session_id=excluded.spawned_by_session_id,forked_from_session_id=excluded.forked_from_session_id,cwd=excluded.cwd,git_origin_url=excluded.git_origin_url,last_indexed_at=excluded.last_indexed_at WHERE ${table}.workspace_id NOT IN (SELECT value FROM json_each(?))`,
           session.id,
-          owner.id,
+          workspaceId,
           agent,
           session.title,
           session.created_at === null ? null : storedTime(session.created_at),
@@ -614,7 +681,7 @@ export class SessionStore {
             `DELETE FROM schema_meta WHERE key=? AND EXISTS (SELECT 1 FROM ${table} WHERE id=? AND workspace_id=?)`,
             `codex_session_classification_stale:${session.id}`,
             session.id,
-            owner.id,
+            workspaceId,
           );
       }
       if (owner.id !== workspace)
@@ -663,9 +730,16 @@ export class SessionStore {
       if (!nativeRefs && isCodex) {
         if (complete)
           this.sql.run(
-            "DELETE FROM schema_meta WHERE key=? OR (key GLOB 'codex_session_classification_stale:*' AND value=?)",
+            `DELETE FROM schema_meta WHERE
+             (key=? AND NOT EXISTS (SELECT 1 FROM schema_meta AS stale WHERE stale.value=?
+                AND stale.key IN (SELECT 'codex_session_classification_stale:' || value FROM json_each(?))))
+             OR (key GLOB 'codex_session_classification_stale:*' AND value=?
+                AND key NOT IN (SELECT 'codex_session_classification_stale:' || value FROM json_each(?)))`,
             `codex_session_classification_pending:${workspace}`,
             workspace,
+            pinnedIds,
+            workspace,
+            pinnedIds,
           );
         else
           this.sql.run(
@@ -695,22 +769,29 @@ export class SessionStore {
   #replaceRows(
     table: string,
     preparedIds: string,
+    pinnedIds: string,
     where: string,
     ...values: SQLInputValue[]
   ): boolean {
     // Complete scans replace their slice atomically. Rows reinserted in the same
     // workspace preserve attribution even if their title or activity changed.
+    const replaceable = `(${where}) AND id NOT IN (SELECT value FROM json_each(?))`;
     const missing = this.sql.one(
-      `SELECT 1 FROM ${table} WHERE (${where})
+      `SELECT 1 FROM ${table} WHERE ${replaceable}
        AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
       ...values,
+      pinnedIds,
       preparedIds,
     );
-    this.sql.run(`DELETE FROM ${table} WHERE ${where}`, ...values);
+    this.sql.run(`DELETE FROM ${table} WHERE ${replaceable}`, ...values, pinnedIds);
     return !!missing;
   }
-  /** Registered workspaces strictly inside this one, except those merged into its owner. */
-  #nestedWorkspaces(workspace: string, owner: SessionOwner): string[] {
+  /** Attributable workspaces strictly inside this one, except those merged into its owner. */
+  #nestedWorkspaces(
+    workspace: string,
+    owner: SessionOwner,
+    attributable?: readonly AttributableWorkspace[],
+  ): string[] {
     let base: string;
     try {
       base = pathIdentity(this.workspacePath(workspace));
@@ -718,14 +799,13 @@ export class SessionStore {
       return [];
     }
     const merged = new Set([workspace, owner.id, ...owner.aliases]);
-    return this.sql
-      .rows("SELECT id,canonical_path FROM workspaces")
-      .filter((row) => {
-        if (merged.has(String(row.id))) return false;
-        const candidate = pathIdentity(String(row.canonical_path));
+    return (attributable ?? this.attributableWorkspaces())
+      .filter(({ id, path }) => {
+        if (merged.has(id)) return false;
+        const candidate = pathIdentity(path);
         return candidate !== base && withinLexical(candidate, base);
       })
-      .map((row) => String(row.id));
+      .map(({ id }) => id);
   }
   /** Drop the cached rows of conversations deleted at their source; the next scan agrees. */
   forget(ids: readonly string[]): void {

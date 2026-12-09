@@ -35,6 +35,9 @@ import {
 } from "@agentkib/backend/local-runtime-service";
 import {
   BACKEND_INITIALIZE,
+  BACKEND_PREFILL_EXPLICIT_WORKSPACES,
+  BACKEND_REMOVE_SIDEBAR_WORKSPACE,
+  BACKEND_SIDEBAR_WORKSPACES,
   BACKEND_PLAN_DISCOVERY,
   BACKEND_PLAN_WORKSPACE,
 } from "@agentkib/backend/migration";
@@ -1040,6 +1043,62 @@ describe("runtime scope registry", () => {
       ...version,
       registry: version.registry + 2,
     });
+  });
+
+  it("prefills once and removes only the sidebar source while keeping the registration", async () => {
+    const { desktop, workspace } = await scopeFixture();
+    const prefill = () =>
+      desktop.request(BACKEND_PREFILL_EXPLICIT_WORKSPACES, {
+        authorizedWorkspaceIds: [],
+      });
+    await expect(prefill()).resolves.toEqual({ completed: true });
+    await expect(desktop.request(BACKEND_SIDEBAR_WORKSPACES)).resolves.toMatchObject({
+      workspaces: [{ id: workspace.id, removeAvailable: true }],
+    });
+
+    await expect(
+      desktop.request(BACKEND_REMOVE_SIDEBAR_WORKSPACE, { id: workspace.id }),
+    ).resolves.toBeNull();
+    await expect(prefill()).resolves.toEqual({ completed: true });
+    await expect(desktop.request(BACKEND_SIDEBAR_WORKSPACES)).resolves.toEqual({ workspaces: [] });
+    await expect(desktop.request("scope.registry")).resolves.toMatchObject({
+      workspaces: [{ id: workspace.id, path: workspace.path }],
+    });
+  });
+
+  it("defers fresh prefill until discovery records candidate activity", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    await expect(
+      desktop.request(BACKEND_PREFILL_EXPLICIT_WORKSPACES, {
+        authorizedWorkspaceIds: [],
+      }),
+    ).resolves.toEqual({ completed: false });
+
+    const candidates = Array.from({ length: 6 }, (_, index) => {
+      const location = path.join(runtime.directory, `candidate-${index}`);
+      mkdirSync(location);
+      return {
+        path: location,
+        evidence: "session-cwd",
+        source_agent: "codex",
+        last_active_at: new Date(Date.now() - index * 60_000).toISOString(),
+        session_count: 1,
+        repository_group_id: null,
+      };
+    });
+    await refreshDiscovery(desktop, candidates);
+    const registry = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(registry.workspaces).toHaveLength(6);
+    const list = await desktop.request<{ workspaces: { path: string }[] }>(
+      BACKEND_SIDEBAR_WORKSPACES,
+    );
+    expect(list.workspaces.map(({ path }) => path).sort()).toEqual(
+      candidates
+        .slice(0, 5)
+        .map(({ path }) => path)
+        .sort(),
+    );
   });
 
   it("advances both versions when discovery drops a missing discovery-only workspace", async () => {

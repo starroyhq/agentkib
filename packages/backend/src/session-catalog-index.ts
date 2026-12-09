@@ -56,9 +56,7 @@ export function applyNativeCatalogListing(
     return { changed: false, rowsChanged: false };
   const workspaces =
     observationRoots ??
-    store.sql
-      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
-      .map((row) => ({ id: String(row.id), root: pathIdentity(String(row.canonical_path)) }));
+    store.attributableWorkspaces().map(({ id, path }) => ({ id, root: pathIdentity(path) }));
   const refsById =
     listing.nativeRefs && new Map(listing.nativeRefs.map((ref) => [store.id(agent, ref), ref]));
   const ids = refsById && [...refsById.keys()];

@@ -12,7 +12,7 @@
 
 | 根目录    | 文件或目录                                        | 主要读写模块                                               | 旧版处理未知值和失败范围                                                                       |
 | --------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。新增表和列须保留原表可读。                           |
+| `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。U275 预填在原 `workspace_sources` 写 `manual`，与 `schema_meta.explicit_workspace_prefill = complete` 同事务保存。版本保持 15。旧宿主忽略该键。 |
 | `runtime` | `preferences.json`                                | `preferences.ts`                                           | 旧版普通重写保留未知键。坏 JSON 读回默认，下次写入可能覆盖。                                   |
 | `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
 | `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |

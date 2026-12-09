@@ -42,5 +42,5 @@ export function nativeContext(environment: NodeJS.ProcessEnv): NativeContext {
   const agent_homes = [...homes.entries()]
     .sort(([left], [right]) => compareUtf8(left, right))
     .map(([, value]) => value);
-  return { agent_homes, agentkib_home };
+  return { agent_homes, agentkib_home, user_home: home };
 }

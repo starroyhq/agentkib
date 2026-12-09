@@ -47,6 +47,9 @@ export interface UsageBatch {
   };
 }
 
+const sourceMissing = (error: unknown) =>
+  error instanceof Error && (error as NodeJS.ErrnoException).code === "ENOENT";
+
 type Provider = (
   cursor: string | null,
   context: { home: string; environment: NodeJS.ProcessEnv; commands: Commands },
@@ -110,7 +113,7 @@ const complete = (agent: string, events: UsageEvent[], cursor: string | null): U
     cursor,
     unchanged: false,
     status: {
-      available: true,
+      available: events.length > 0,
       quality: events.length ? quality : "incomplete",
       coverage_from: days[0] ?? null,
       coverage_to: days.at(-1) ?? null,
@@ -141,7 +144,6 @@ const fromFile = async (
   if (cursor === current) return unchanged(agent, current);
   const value: unknown = JSON.parse(await readFile(file, "utf8"));
   const events = parse(value);
-  if (!events.length) throw new Error(`${agent} usage source has no usable data`);
   return complete(agent, events, current);
 };
 
@@ -285,7 +287,6 @@ const openClaw: Provider = async (_cursor, { commands }) => {
   );
   const events: UsageEvent[] = [];
   collectOpenClaw(JSON.parse(output.bytes.toString("utf8")), null, events, "root");
-  if (!events.length) throw new Error("OpenClaw did not return usable daily token data");
   return complete("open-claw", events, null);
 };
 
@@ -344,15 +345,16 @@ async function hermesFiles(home: string): Promise<string[]> {
   const state = path.join(root, "state.db");
   try {
     if ((await stat(state)).isFile()) files.push(state);
-  } catch {
-    /* unavailable */
+  } catch (error) {
+    if (!sourceMissing(error)) throw error;
   }
   const visit = async (directory: string, depth: number): Promise<void> => {
     if (depth > 3) return;
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (!sourceMissing(error)) throw error;
       return;
     }
     for (const entry of entries) {
@@ -367,7 +369,7 @@ async function hermesFiles(home: string): Promise<string[]> {
 
 const hermes: Provider = async (cursor, { home }) => {
   const files = await hermesFiles(home);
-  if (!files.length) throw new Error("Hermes is not installed or state.db was not found");
+  if (!files.length) return complete("hermes", [], null);
   const current = await fingerprint(files, true);
   if (cursor === current) return unchanged("hermes", current);
   const events: UsageEvent[] = [];
@@ -439,7 +441,6 @@ const hermes: Provider = async (cursor, { home }) => {
       db.close();
     }
   }
-  if (!events.length) throw new Error("Hermes state.db does not contain usable session statistics");
   return complete("hermes", events, current);
 };
 
@@ -450,11 +451,7 @@ const hermes: Provider = async (cursor, { home }) => {
  */
 const devin: Provider = async (cursor, { environment }) => {
   const file = devinSessionDatabase(environment);
-  try {
-    await stat(file);
-  } catch {
-    throw new Error("Devin is not installed or sessions.db was not found");
-  }
+  await stat(file);
   const current = await fingerprint([file], true);
   if (cursor === current) return unchanged("devin", current);
   const db = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
@@ -530,7 +527,6 @@ const devin: Provider = async (cursor, { environment }) => {
   } finally {
     db.close();
   }
-  if (!buckets.size) throw new Error("Devin sessions.db does not contain token statistics");
   return complete("devin", [...buckets.values()], current);
 };
 
@@ -568,6 +564,7 @@ export async function collectUsage(
               commands: context.commands,
             });
           } catch (error) {
+            if (sourceMissing(error)) return complete(agent, [], null);
             const detail = error instanceof Error ? error.message : String(error);
             return {
               agent,

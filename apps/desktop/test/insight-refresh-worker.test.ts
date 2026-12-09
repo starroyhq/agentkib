@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { appendFile, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
@@ -106,14 +106,27 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
       imported_events: 0,
       refreshed_at: expect.any(String),
     });
+    for (const agent of ["claude-code", "open-claw", "hermes", "deepseek-harness", "devin"]) {
+      expect(providerStatus(agent)).toMatchObject({
+        available: false,
+        imported_events: 0,
+        refreshed_at: expect.any(String),
+        error: null,
+      });
+    }
 
+    const claude = path.join(home, ".claude");
+    await mkdir(claude);
+    await writeFile(path.join(claude, "stats-cache.json"), "invalid JSON");
     await append({ type: "session_meta", payload: { cwd: directory } }, usage(17));
     const [first, same] = await Promise.all([worker.refresh(), worker.refresh()]);
     expect(first.status.state).toBe("succeeded");
     expect(first).toEqual(same);
     expect(totals()).toEqual([{ total_tokens: 17n, session_count: 1n }]);
     expect(auditCount()).toBe(2n);
+    expect(providerStatus("claude-code")?.error).toEqual(expect.any(String));
 
+    await writeFile(path.join(claude, "stats-cache.json"), "{}");
     store.sql.run("UPDATE insight_cursors SET updated_at=? WHERE provider='codex'", day);
     const beforeRescan = providerStatus("codex");
     expect(beforeRescan?.refreshed_at).toBe(day);
@@ -121,6 +134,7 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
     const afterRescan = providerStatus("codex");
     expect(Date.parse(afterRescan?.refreshed_at ?? "")).toBeGreaterThan(Date.parse(day));
     expect(afterRescan).toEqual({ ...beforeRescan, refreshed_at: afterRescan?.refreshed_at });
+    expect(providerStatus("claude-code")).toMatchObject({ available: false, error: null });
     expect(totals()).toEqual([{ total_tokens: 17n, session_count: 1n }]);
 
     await append(usage(23));

@@ -310,8 +310,8 @@ export function UserTodoProvider({
                 render();
               },
               canWrite,
-              busy: data.pending,
-              feedback: data.feedback,
+              busy: new Set(data.pending),
+              feedback: new Map(data.feedback),
               mutate,
               history: data.history,
               reconcileArchive: data.reconcileArchive,

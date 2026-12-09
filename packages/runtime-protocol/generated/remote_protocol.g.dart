@@ -347,6 +347,132 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const remoteWorkerDispatchContract = {
+    "field": "worker_dispatch",
+    "eventKind": [
+      "tool-summary",
+      "user-message",
+    ],
+    "optional": true,
+    "schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dispatchId",
+            "direction",
+            "source",
+            "peer",
+          ],
+          "properties": {
+            "dispatchId": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "direction": {
+              "const": "sent",
+            },
+            "source": {
+              "const": "worker-send",
+            },
+            "peer": {
+              "\$ref": "#/\$defs/WorkerDispatchPeer",
+            },
+            "title": {
+              "type": "string",
+            },
+            "status": {
+              "\$ref": "#/\$defs/WorkerDispatchStatus",
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+            },
+          },
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dispatchId",
+            "direction",
+            "source",
+            "peer",
+          ],
+          "properties": {
+            "dispatchId": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "direction": {
+              "const": "received",
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "worker-send",
+                "host-forwarded",
+              ],
+            },
+            "peer": {
+              "\$ref": "#/\$defs/WorkerDispatchPeer",
+            },
+            "title": {
+              "type": "string",
+            },
+            "bodyStart": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "UTF-16 offset into the original message content.",
+            },
+          },
+        },
+      ],
+      "\$defs": {
+        "WorkerDispatchPeer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+          ],
+          "dependentRequired": {
+            "messageId": [
+              "sessionId",
+            ],
+          },
+          "properties": {
+            "label": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "role": {
+              "type": "string",
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Only present when the reader may access the peer session.",
+            },
+            "messageId": {
+              "type": "string",
+              "minLength": 1,
+            },
+          },
+        },
+        "WorkerDispatchStatus": {
+          "type": "string",
+          "enum": [
+            "sent",
+            "queued",
+            "not-dispatched",
+            "unknown",
+          ],
+        },
+      },
+    },
+  };
+
   static const remoteWorkerReportContract = {
     "field": "worker_reports",
     "eventKind": "user-message",

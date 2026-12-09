@@ -126,6 +126,28 @@ export function hasWorkerTasksTable(database: DatabaseSync): boolean {
   );
 }
 
+/** A queued send keeps its registration when another device takes over the Lead. */
+export function registeredQueuedWorkerTask(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string | undefined,
+): boolean {
+  if (!requestId || !hasWorkerTasksTable(database)) return false;
+  return (
+    database
+      .prepare(`
+        SELECT 1
+        FROM orchestration_worker_tasks task
+        JOIN orchestration_leads lead ON lead.session_id=task.lead_id
+        JOIN json_each(lead.record, '$.lanes') lane ON lane.type='object'
+        WHERE task.request_id=? AND task.source='worker-send'
+          AND json_extract(lane.value, '$.id')=task.lane_id
+          AND json_extract(lane.value, '$.sessionId')=?
+      `)
+      .get(requestId, sessionId) !== undefined
+  );
+}
+
 export function discardUnstartedWorkerTask(
   database: DatabaseSync,
   leadId: string,

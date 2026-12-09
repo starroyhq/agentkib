@@ -711,9 +711,11 @@ export class WebReadRequests {
     turnId?: string,
     continuation?: boolean,
   ) {
-    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
+    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin, queueItemId) =>
       this.#observeLane((observer) => {
-        if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
+        if (queueItemId)
+          observer.taskStarted?.(sessionId, origin, turnId, undefined, continuation, queueItemId);
+        else if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
         else observer.taskStarted?.(sessionId, origin, turnId);
       }),
     );
@@ -851,16 +853,14 @@ export class WebReadRequests {
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      const sessionId = value.sessionId;
+      const { operation, sessionId } = value;
       const withQueueStop = <T>(run: () => T) =>
         withPersonStopEffect(value, run, (id) => {
           if (provider === this.#codex) this.#codex.stopUserQueue(id);
           else this.#serialQueue.stopUserQueue(id);
         });
       const observeSettings = (reply: Promise<unknown>) =>
-        value.operation === "settings"
-          ? this.#serialQueue.observeSettings(sessionId, reply)
-          : reply;
+        operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (
         this.#serialQueueTarget(value.sessionId) &&

@@ -38,12 +38,12 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-tile-radius: 11px;
   --mb-shell-bg: rgba(255, 255, 255, 0.28);
   --mb-shell-border: rgba(255, 255, 255, 0.45);
-  --mb-tile-bg: rgba(255, 255, 255, 0.58);
-  --mb-tile-hover: rgba(255, 255, 255, 0.8);
+  --mb-tile-bg: rgba(255, 255, 255, 0.88);
+  --mb-tile-hover: rgba(255, 255, 255, 0.96);
   --mb-tile-border: rgba(15, 23, 42, 0.08);
   --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --mb-pill-bg: rgba(255, 255, 255, 0.6);
-  --mb-pill-hover: rgba(255, 255, 255, 0.84);
+  --mb-pill-bg: rgba(255, 255, 255, 0.72);
+  --mb-pill-hover: rgba(255, 255, 255, 0.88);
   --mb-pill-border: rgba(15, 23, 42, 0.1);
   --mb-menu-bg: #ffffff;
   --mb-menu-border: rgba(15, 23, 42, 0.12);
@@ -54,7 +54,7 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-track: rgba(15, 23, 42, 0.1);
   --mb-code-bg: rgba(15, 23, 42, 0.055);
   --mb-running: #2563eb;
-  --mb-waiting: #b45309;
+  --mb-waiting: #92400e;
   --mb-waiting-bg: rgba(254, 243, 199, 0.94);
   --mb-waiting-fg: #92400e;
   --mb-waiting-border: rgba(217, 119, 6, 0.28);
@@ -62,10 +62,16 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-success-dot: #16a34a;
   --mb-success-bg: rgba(220, 252, 231, 0.92);
   --mb-success-fg: #15803d;
-  --mb-danger: #dc2626;
+  --mb-danger: #b91c1c;
   --mb-danger-bg: rgba(254, 226, 226, 0.94);
   --mb-danger-fg: #b91c1c;
   --mb-danger-border: rgba(220, 38, 38, 0.26);
+  --mb-primary-hover: color-mix(in srgb, var(--primary) 86%, #000000);
+  --mb-disabled-bg: #e2e8f0;
+  --mb-disabled-row-bg: #f1f5f9;
+  --mb-disabled-selected-bg: #e6ecf5;
+  --mb-disabled-fg: #526071;
+  --mb-disabled-border: #cbd5e1;
 
   /* Keep surfaces pure neutral inside the popover regardless of D22 accent theme;
    * D22 accent (--primary / --primary-foreground / --primary-text / --ring) stays inherited. */
@@ -93,12 +99,12 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
 :root[data-theme="dark"] .menubar-popover {
   --mb-shell-bg: rgba(22, 24, 29, 0.42);
   --mb-shell-border: rgba(255, 255, 255, 0.12);
-  --mb-tile-bg: rgba(36, 39, 48, 0.62);
-  --mb-tile-hover: rgba(48, 52, 64, 0.8);
-  --mb-tile-border: rgba(255, 255, 255, 0.1);
+  --mb-tile-bg: rgba(28, 31, 38, 0.86);
+  --mb-tile-hover: rgba(42, 46, 56, 0.92);
+  --mb-tile-border: rgba(255, 255, 255, 0.12);
   --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.22);
-  --mb-pill-bg: rgba(38, 41, 50, 0.68);
-  --mb-pill-hover: rgba(52, 56, 68, 0.86);
+  --mb-pill-bg: rgba(38, 41, 50, 0.28);
+  --mb-pill-hover: rgba(54, 58, 70, 0.44);
   --mb-pill-border: rgba(255, 255, 255, 0.13);
   --mb-menu-bg: #1e2128;
   --mb-menu-border: rgba(255, 255, 255, 0.14);
@@ -117,11 +123,23 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-success-dot: #34d399;
   --mb-success-bg: rgba(6, 78, 59, 0.68);
   --mb-success-fg: #a7f3d0;
-  --mb-danger: #f87171;
+  --mb-danger: #fca5a5;
   --mb-danger-bg: rgba(127, 29, 29, 0.72);
   --mb-danger-fg: #fecaca;
   --mb-danger-border: rgba(248, 113, 113, 0.34);
+  --mb-disabled-bg: #272c36;
+  --mb-disabled-row-bg: #232831;
+  --mb-disabled-selected-bg: #2b3240;
+  --mb-disabled-fg: #94a3b8;
+  --mb-disabled-border: #3f4756;
   --input: rgba(255, 255, 255, 0.24);
+}
+
+:root[data-accent-theme="claude"] .menubar-popover,
+:root[data-accent-theme="sakura"] .menubar-popover,
+:root[data-accent-theme="ocean-breeze"] .menubar-popover,
+:root[data-theme="dark"][data-accent-theme="minimal-neutral"] .menubar-popover {
+  --mb-primary-hover: color-mix(in srgb, var(--primary) 86%, #ffffff);
 }
 
 /* Tier 1 macOS 26 native Liquid Glass: clear outer tint + elevated floating sub-tiles (U48 / U99). */
@@ -134,14 +152,14 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
   --mb-tile-radius: 14px;
   --mb-shell-bg: rgba(255, 255, 255, 0.26);
   --mb-shell-border: rgba(255, 255, 255, 0.56);
-  --mb-tile-bg: rgba(255, 255, 255, 0.5);
-  --mb-tile-hover: rgba(255, 255, 255, 0.74);
-  --mb-tile-border: rgba(255, 255, 255, 0.44);
-  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.84), 0 1px 3px rgba(15, 23, 42, 0.06);
-  --mb-pill-bg: rgba(255, 255, 255, 0.56);
-  --mb-pill-hover: rgba(255, 255, 255, 0.78);
-  --mb-pill-border: rgba(255, 255, 255, 0.48);
-  --mb-menu-bg: rgba(255, 255, 255, 0.95);
+  --mb-tile-bg: rgba(255, 255, 255, 0.88);
+  --mb-tile-hover: rgba(255, 255, 255, 0.96);
+  --mb-tile-border: rgba(15, 23, 42, 0.08);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --mb-pill-bg: rgba(255, 255, 255, 0.72);
+  --mb-pill-hover: rgba(255, 255, 255, 0.88);
+  --mb-pill-border: rgba(255, 255, 255, 0.54);
+  --mb-menu-bg: #ffffff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
 }
 
@@ -153,14 +171,14 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
 :root[data-theme="dark"] .menubar-popover[data-material="glass"] {
   --mb-shell-bg: rgba(22, 24, 29, 0.4);
   --mb-shell-border: rgba(255, 255, 255, 0.18);
-  --mb-tile-bg: rgba(36, 39, 48, 0.52);
-  --mb-tile-hover: rgba(50, 54, 66, 0.74);
+  --mb-tile-bg: rgba(28, 31, 38, 0.86);
+  --mb-tile-hover: rgba(42, 46, 56, 0.92);
   --mb-tile-border: rgba(255, 255, 255, 0.14);
-  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.28);
-  --mb-pill-bg: rgba(38, 41, 50, 0.6);
-  --mb-pill-hover: rgba(54, 58, 70, 0.8);
-  --mb-pill-border: rgba(255, 255, 255, 0.16);
-  --mb-menu-bg: rgba(30, 33, 40, 0.95);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --mb-pill-bg: rgba(38, 41, 50, 0.28);
+  --mb-pill-hover: rgba(54, 58, 70, 0.44);
+  --mb-pill-border: rgba(255, 255, 255, 0.18);
+  --mb-menu-bg: #1e2128;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
@@ -305,6 +323,9 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
     --mb-tile-border: #475569;
     --mb-pill-border: #475569;
     --mb-menu-border: #475569;
+    --mb-footer-border: var(--mb-shell-border);
+    --mb-disabled-fg: #606e82;
+    --mb-disabled-border: #475569;
     --input: #475569;
   }
 
@@ -314,6 +335,9 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
     --mb-tile-border: #94a3b8;
     --mb-pill-border: #94a3b8;
     --mb-menu-border: #94a3b8;
+    --mb-footer-border: var(--mb-shell-border);
+    --mb-disabled-fg: #8290a4;
+    --mb-disabled-border: #94a3b8;
     --input: #94a3b8;
   }
 }
@@ -393,4 +417,59 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
 
 .menubar-popover [data-slot="switch"][data-checked] [data-slot="switch-thumb"] {
   background: var(--primary-foreground);
+}
+
+.menubar-scroll {
+  scrollbar-gutter: stable;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.menubar-scroll[data-scroll-fade="bottom"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+}
+
+.menubar-scroll[data-scroll-fade="top"] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+}
+
+.menubar-scroll[data-scroll-fade="both"] {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 16px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 16px),
+    transparent 100%
+  );
+}
+
+.menubar-popover[data-material="solid"] .menubar-scroll[data-scroll-fade] {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.menubar-popover[data-material="solid"] .menubar-footer {
+  border-top: 1px solid var(--mb-footer-border, var(--mb-divider));
+  padding-top: 8px;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .menubar-popover .menubar-scroll[data-scroll-fade] {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .menubar-popover .menubar-footer {
+    border-top: 1px solid var(--mb-footer-border, var(--mb-divider));
+    padding-top: 8px;
+  }
 }

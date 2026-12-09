@@ -315,6 +315,107 @@ export const REMOTE_NOTIFICATION_POLICY_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_WORKER_DISPATCH_CONTRACT = {
+  field: "worker_dispatch",
+  eventKind: ["tool-summary", "user-message"],
+  optional: true,
+  schema: {
+    oneOf: [
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["dispatchId", "direction", "source", "peer"],
+        properties: {
+          dispatchId: {
+            type: "string",
+            minLength: 1,
+          },
+          direction: {
+            const: "sent",
+          },
+          source: {
+            const: "worker-send",
+          },
+          peer: {
+            $ref: "#/$defs/WorkerDispatchPeer",
+          },
+          title: {
+            type: "string",
+          },
+          status: {
+            $ref: "#/$defs/WorkerDispatchStatus",
+          },
+          reason: {
+            type: "string",
+            minLength: 1,
+          },
+        },
+      },
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["dispatchId", "direction", "source", "peer"],
+        properties: {
+          dispatchId: {
+            type: "string",
+            minLength: 1,
+          },
+          direction: {
+            const: "received",
+          },
+          source: {
+            type: "string",
+            enum: ["worker-send", "host-forwarded"],
+          },
+          peer: {
+            $ref: "#/$defs/WorkerDispatchPeer",
+          },
+          title: {
+            type: "string",
+          },
+          bodyStart: {
+            type: "integer",
+            minimum: 0,
+            description: "UTF-16 offset into the original message content.",
+          },
+        },
+      },
+    ],
+    $defs: {
+      WorkerDispatchPeer: {
+        type: "object",
+        additionalProperties: false,
+        required: ["label"],
+        dependentRequired: {
+          messageId: ["sessionId"],
+        },
+        properties: {
+          label: {
+            type: "string",
+            minLength: 1,
+          },
+          role: {
+            type: "string",
+          },
+          sessionId: {
+            type: "string",
+            minLength: 1,
+            description: "Only present when the reader may access the peer session.",
+          },
+          messageId: {
+            type: "string",
+            minLength: 1,
+          },
+        },
+      },
+      WorkerDispatchStatus: {
+        type: "string",
+        enum: ["sent", "queued", "not-dispatched", "unknown"],
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_WORKER_REPORT_CONTRACT = {
   field: "worker_reports",
   eventKind: "user-message",
@@ -9993,6 +10094,36 @@ export type WorkerReportView = {
   omittedDetails?: boolean;
   parts: Array<WorkerReportPart>;
 };
+
+export type WorkerDispatchPeer = {
+  label: string;
+  role?: string;
+  /** Only present when the reader may access the peer session. */
+  sessionId?: string;
+  messageId?: string;
+};
+
+export type WorkerDispatchStatus = "sent" | "queued" | "not-dispatched" | "unknown";
+
+export type WorkerDispatchView =
+  | {
+      dispatchId: string;
+      direction: "sent";
+      source: "worker-send";
+      peer: WorkerDispatchPeer;
+      title?: string;
+      status?: WorkerDispatchStatus;
+      reason?: string;
+    }
+  | {
+      dispatchId: string;
+      direction: "received";
+      source: "worker-send" | "host-forwarded";
+      peer: WorkerDispatchPeer;
+      title?: string;
+      /** UTF-16 offset into the original message content. */
+      bodyStart?: number;
+    };
 
 export type WorkerRoleInput = {
   label: string;

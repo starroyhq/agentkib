@@ -15,7 +15,7 @@ import { resolveSessionProvider, sessionProviderControlsDisabled } from "./sessi
 import type { SessionSurface } from "./session-surface-copy";
 import { InteractionDock, type InteractionNotice } from "./interaction-card";
 import { interactionKey, sessionInteractionItems } from "./interaction-items";
-import { interactionCardCopy, type InteractionLocale } from "./interaction-model";
+import { fillCopy, interactionCardCopy, type InteractionLocale } from "./interaction-model";
 import type {
   InteractionIdentity,
   InteractionOperation,
@@ -76,13 +76,12 @@ function isInteraction(value: unknown): value is Approval | UserQuestionRequest 
 export function SessionInteractionDock({
   session,
   agent,
-  explainReason,
   history,
   surface = "desktop",
 }: {
   session: SessionInteractionState;
   agent: string;
-  explainReason: (reason: string) => string;
+  explainReason?: (reason: string) => string;
   history?: readonly ConversationEvent[];
   surface?: SessionSurface;
 }) {
@@ -93,7 +92,6 @@ export function SessionInteractionDock({
     controlReady,
     busy,
     notice,
-    noticeReason,
     noticeSource,
     locale,
     control,
@@ -124,7 +122,10 @@ export function SessionInteractionDock({
       live.execution.confidence === "live");
   const vanished: InteractionNotice | undefined =
     !busy && native?.reportsWithdrawn && external
-      ? { tone: "done", text: explainReason("interaction-answered-elsewhere") }
+      ? {
+          tone: "done",
+          text: agent ? fillCopy(t.answeredElsewhere, { agent }) : t.handledElsewhere,
+        }
       : undefined;
   const { items, approvals, questions } = sessionInteractionItems(live, access, {
     locale,
@@ -143,7 +144,7 @@ export function SessionInteractionDock({
     const identity = item.kind === "approval" ? approvals.get(item.key) : questions.get(item.key);
     const outcome = identity && session.interactionOutcome?.(kind, identity);
     if (!outcome) return item;
-    const notice: InteractionNotice =
+    const notice: InteractionNotice | undefined =
       outcome === "checking"
         ? { tone: "pending", text: t.uncertain }
         : outcome === "accepted"
@@ -176,8 +177,15 @@ export function SessionInteractionDock({
       }
     />
   );
+  const refusedStale =
+    fromCard && notice === "interactionExpired"
+      ? ("expired" as const)
+      : fromCard && notice === "interactionHandledElsewhere"
+        ? ("handled-elsewhere" as const)
+        : undefined;
   return (
     <InteractionDock
+      key={selected}
       locale={locale}
       surface={surface}
       terminalAction={terminalAction}
@@ -194,13 +202,8 @@ export function SessionInteractionDock({
           ),
       )}
       busy={busy}
-      failure={
-        fromCard && notice === "notDispatched"
-          ? noticeReason
-            ? explainReason(noticeReason)
-            : t.sendFailed
-          : undefined
-      }
+      failure={fromCard && notice === "notDispatched" ? t.sendFailed : undefined}
+      refusedStale={refusedStale}
       vanished={vanished}
       focusKey={isInteraction(modal) ? interactionKey(modal) : undefined}
       onFocused={focused}

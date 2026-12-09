@@ -36,6 +36,7 @@ import {
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
   REMOTE_VERSIONS,
+  REMOTE_WORKER_DISPATCH_CONTRACT,
   REMOTE_WORKER_REPORT_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
   SESSION_HISTORY_LIMITS,
@@ -629,6 +630,68 @@ test("shared event examples cover the optional Worker report contract", () => {
   assert.equal(withRole?.workerRoleLabel, "Validation");
   assert.ok(!WorkerReportPart.required.some((key: string) => key === "workerRoleLabel"));
   assert.equal(WorkerReportPart.properties.workerRoleLabel.type, "string");
+});
+
+test("Worker dispatch events share a strict optional contract across outgoing and received cards", () => {
+  const { field, eventKind, optional, schema } = REMOTE_WORKER_DISPATCH_CONTRACT;
+  const { events } = JSON.parse(
+    readFileSync(new URL("./fixtures/worker-dispatches.json", import.meta.url), "utf8"),
+  ) as { events: ConversationEvent[] };
+  const hasDispatchShape = (value: unknown) => matchesBodySchema(value, schema, schema.$defs);
+  assert.equal(field, "worker_dispatch");
+  assert.equal(optional, true);
+  assert.deepEqual(eventKind, ["tool-summary", "user-message"]);
+
+  const statuses = new Set<string>();
+  for (const event of events) {
+    const dispatch = event[field];
+    if (!dispatch) continue;
+    assert.ok(hasDispatchShape(dispatch), event.id);
+    if (dispatch.direction === "sent") {
+      assert.equal(event.kind, "tool-summary");
+      assert.equal(event.tool_name, "worker_send");
+      assert.ok(dispatch.status, event.id);
+      statuses.add(dispatch.status);
+    } else {
+      assert.equal(event.kind, "user-message");
+    }
+  }
+  assert.deepEqual([...statuses].sort(), ["not-dispatched", "queued", "sent", "unknown"]);
+  assert.deepEqual(
+    events.filter((event) => !Object.hasOwn(event, field)).map(({ id }) => id),
+    ["legacy-tool-result", "legacy-user-message"],
+  );
+
+  const sent = events.find(({ id }) => id === "sent-dispatch")?.[field];
+  const receivedEvent = events.find(({ id }) => id === "received-dispatch");
+  assert.ok(receivedEvent);
+  const received = receivedEvent[field];
+  assert.ok(sent?.direction === "sent");
+  assert.ok(received?.direction === "received");
+  assert.equal(sent.dispatchId, received.dispatchId);
+  assert.equal(sent.peer.messageId, receivedEvent.id);
+  assert.equal(receivedEvent.content?.slice(received.bodyStart), "Check the isolated package.");
+  const queued = events.find(({ id }) => id === "queued-dispatch")?.[field];
+  assert.deepEqual(queued?.peer, { label: "worker-3" });
+  assert.equal(
+    events.find(({ id }) => id === "forwarded-dispatch")?.[field]?.source,
+    "host-forwarded",
+  );
+
+  for (const invalid of [
+    { ...sent, source: "host-forwarded" },
+    { ...sent, bodyStart: 0 },
+    { ...sent, status: "running" },
+    { ...sent, internal: true },
+    { ...sent, peer: { ...sent.peer, workspaceId: "internal" } },
+    { ...sent, peer: { label: sent.peer.label, messageId: receivedEvent.id } },
+    { ...received, status: "queued" },
+    { ...received, reason: "control-outcome-unconfirmed" },
+    { ...received, bodyStart: -1 },
+    { ...received, bodyStart: 3.5 },
+  ]) {
+    assert.equal(hasDispatchShape(invalid), false, JSON.stringify(invalid));
+  }
 });
 
 test("lead transfer is optional and confirms the original request and new generation", () => {
@@ -1240,6 +1303,7 @@ type BodySchema = {
   required?: readonly string[];
   properties?: Readonly<Record<string, BodySchema>>;
   additionalProperties?: boolean;
+  dependentRequired?: Readonly<Record<string, readonly string[]>>;
   items?: BodySchema;
   minItems?: number;
   maxItems?: number;
@@ -1252,25 +1316,34 @@ type BodySchema = {
 const httpBodySchemas: Readonly<Record<string, BodySchema>> =
   REMOTE_USER_TODO_CONTRACT.schema.$defs;
 
-function matchesBodySchema(value: unknown, schema: BodySchema): boolean {
+function matchesBodySchema(
+  value: unknown,
+  schema: BodySchema,
+  definitions: Readonly<Record<string, BodySchema>> = httpBodySchemas,
+): boolean {
+  const matches = (item: unknown, shape: BodySchema) => matchesBodySchema(item, shape, definitions);
   if (schema.$ref) {
     const name = schema.$ref.slice("#/$defs/".length);
-    assert.ok(
-      schema.$ref.startsWith("#/$defs/") && Object.hasOwn(httpBodySchemas, name),
-      schema.$ref,
-    );
-    return matchesBodySchema(value, httpBodySchemas[name]!);
+    assert.ok(schema.$ref.startsWith("#/$defs/") && Object.hasOwn(definitions, name), schema.$ref);
+    return matches(value, definitions[name]!);
   }
-  if (schema.oneOf)
-    return schema.oneOf.filter((variant) => matchesBodySchema(value, variant)).length === 1;
+  if (schema.oneOf) return schema.oneOf.filter((variant) => matches(value, variant)).length === 1;
   if (Object.hasOwn(schema, "const")) return Object.is(value, schema.const);
   if (schema.enum) return schema.enum.includes(value);
   if (schema.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     if (!schema.required?.every((key) => Object.hasOwn(value, key))) return false;
+    if (
+      Object.entries(schema.dependentRequired ?? {}).some(
+        ([key, required]) =>
+          Object.hasOwn(value, key) &&
+          required.some((dependency) => !Object.hasOwn(value, dependency)),
+      )
+    )
+      return false;
     return Object.entries(value).every(([key, field]) => {
       const property = schema.properties?.[key];
-      return property ? matchesBodySchema(field, property) : schema.additionalProperties !== false;
+      return property ? matches(field, property) : schema.additionalProperties !== false;
     });
   }
   if (schema.type === "array") {
@@ -1279,7 +1352,7 @@ function matchesBodySchema(value: unknown, schema: BodySchema): boolean {
       Array.isArray(value) &&
       value.length >= (schema.minItems ?? 0) &&
       value.length <= (schema.maxItems ?? Infinity) &&
-      value.every((item) => matchesBodySchema(item, schema.items!))
+      value.every((item) => matches(item, schema.items!))
     );
   }
   if (schema.type === "integer")

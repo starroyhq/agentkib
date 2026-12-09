@@ -1,4 +1,5 @@
 import type { ApprovalDockItem } from "./interaction-card";
+import { resolveInteractionStaleLabel, StalePill } from "./interaction-frame";
 import {
   interactionCardCopy,
   type ApprovalChoice,
@@ -39,6 +40,13 @@ export function CompactApprovalCard({
 }: CompactApprovalProps) {
   const t = interactionCardCopy(locale);
   const { model, notice } = item;
+  const staleLabel = resolveInteractionStaleLabel(
+    item.stale,
+    item.notice,
+    item.outcome,
+    item.terminalOwned,
+    t,
+  );
   const allow = model.choices.find((choice) => choice.quick === "allow");
   // Some requests can only be denied by stopping the turn; the card then offers that.
   const deny =
@@ -47,9 +55,14 @@ export function CompactApprovalCard({
   const lines = model.block?.lines ?? [];
   const shown = lines.slice(0, BLOCK_LINES);
   const hasBody = shown.length > 0 || Boolean(model.message) || Boolean(notice && !allow && !deny);
-  const disabled = !item.enabled || busy;
+  const disabled = !item.enabled || busy || Boolean(staleLabel) || Boolean(item.outcome);
+  const showFailure = Boolean(failure) && !staleLabel && !item.outcome;
   return (
-    <div className="grid gap-2" aria-busy={busy || undefined}>
+    <div
+      className="grid gap-2"
+      aria-busy={busy || undefined}
+      data-stale={staleLabel ? "" : undefined}
+    >
       {!hasBody && (
         <p className="truncate text-xs font-medium text-muted-foreground">{model.title}</p>
       )}
@@ -73,12 +86,17 @@ export function CompactApprovalCard({
           {model.message}
         </p>
       )}
-      {notice && !allow && !deny && (
+      {staleLabel && (
+        <div className="flex items-center">
+          <StalePill text={staleLabel} />
+        </div>
+      )}
+      {!staleLabel && notice && !allow && !deny && (
         <p role="status" className="text-xs leading-4.5 text-muted-foreground">
           {notice.text}
         </p>
       )}
-      {failure && (
+      {showFailure && (
         <p role="alert" className="text-xs leading-4.5 text-destructive-text">
           {failure}
         </p>
@@ -95,8 +113,11 @@ export function CompactApprovalCard({
           <button
             type="button"
             disabled={disabled || deny.disabled}
+            tabIndex={staleLabel ? -1 : undefined}
             className={`inline-flex h-7 items-center rounded-full border border-border bg-background px-3 font-medium transition-colors hover:bg-muted disabled:text-muted-foreground disabled:hover:bg-background ${focusRing}`}
-            onClick={() => void onChoose(deny)}
+            onClick={() => {
+              if (!disabled && !deny.disabled) void onChoose(deny);
+            }}
           >
             <span className="text-xs">{deny.label}</span>
           </button>
@@ -105,8 +126,11 @@ export function CompactApprovalCard({
           <button
             type="button"
             disabled={disabled || allow.disabled}
+            tabIndex={staleLabel ? -1 : undefined}
             className={`inline-flex h-7 items-center rounded-full bg-primary px-3 font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground ${focusRing}`}
-            onClick={() => void onChoose(allow)}
+            onClick={() => {
+              if (!disabled && !allow.disabled) void onChoose(allow);
+            }}
           >
             <span className="text-xs">{allow.label}</span>
           </button>

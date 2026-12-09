@@ -2,8 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { codexWorkerDispatchOutput } from "../../../packages/backend/src/agents/codex/codex-worker-dispatch-history";
+import { Commands } from "../../../packages/backend/src/commands";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
+import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { MAX_PAGE_BYTES } from "../../../packages/backend/src/session-events";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 
 // Synthetic rollouts in the current Codex layout: response items carry the
 // turn in `internal_chat_message_metadata_passthrough`, executed work is
@@ -102,7 +109,10 @@ function read(
   cursor: string | null = null,
   paging = new SessionPaging(),
 ) {
-  return paging.read(file, cursor, limit, "codex", context);
+  return paging.read(file, cursor, limit, "codex", {
+    ...context,
+    toolOutput: codexWorkerDispatchOutput,
+  });
 }
 function turnRows(turn: string, duration = 127_000) {
   return [
@@ -143,7 +153,288 @@ function turnRows(turn: string, duration = 127_000) {
   ];
 }
 
+const dispatchRequestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
+const dispatchProof = { requestId: dispatchRequestId, operation: "queue-add" as const };
+const dispatchReply = JSON.stringify({
+  ...dispatchProof,
+  accepted: true,
+  text: "private receipt detail",
+});
+const dispatchText = { type: "input_text", text: dispatchReply };
+const dispatchCall = { name: "worker_send", namespace: "mcp__agentkib_workers" };
+function workerCall(fields: Record<string, unknown> = {}, turn = "dispatch") {
+  return row("response_item", {
+    type: "function_call",
+    call_id: "dispatch-call",
+    ...dispatchCall,
+    arguments: JSON.stringify({ requestId: dispatchRequestId, text: "private tool input" }),
+    ...pass(turn),
+    ...fields,
+  });
+}
+function workerOutput(value: unknown, fields: Record<string, unknown> = {}) {
+  return row("response_item", {
+    type: "function_call_output",
+    call_id: "dispatch-call",
+    output: value,
+    ...pass("dispatch"),
+    ...fields,
+  });
+}
+
 describe("Codex history tool details", () => {
+  it("keeps native output plain when the reader has no provider adapter", () => {
+    const file = rollout([workerCall(), workerOutput([dispatchText])]);
+    const page = new SessionPaging().read(file, null, 100, "codex", context);
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.tool).toBeUndefined();
+  });
+
+  it("uses the Codex provider adapter when reading a verified rollout", async () => {
+    const transcript = rollout([workerCall(), workerOutput([dispatchText])]);
+    const home = path.dirname(transcript);
+    const commands = new Commands();
+    const readers = new SessionReaders(
+      {
+        get: () => undefined,
+        id: () => "fixture",
+        workspacePath: () => home,
+        identitySalt: () => "fixture",
+      },
+      commands,
+      { HOME: home, USERPROFILE: home, CODEX_HOME: home, PATH: "" },
+      { profiles: async () => [] },
+    );
+    try {
+      const events = await readers.workerEvidenceEvents(
+        { provider: "codex", nativeId: "fixture", transcript, workspace: home },
+        100,
+      );
+      expect(events.map((event) => workerDispatchProof({ ...event }))).toEqual([dispatchProof]);
+    } finally {
+      readers.close();
+      commands.close();
+    }
+  });
+
+  it.each([
+    ["namespaced", dispatchCall, [dispatchText]],
+    [
+      "unprefixed namespace",
+      { name: "worker_send", namespace: "agentkib_workers" },
+      [dispatchText],
+    ],
+    ["flattened", { name: "mcp__agentkib_workers__worker_send", namespace: null }, dispatchReply],
+  ])(
+    "projects the %s worker receipt through the standard tool output across pages",
+    (_format, identity, nativeOutput) => {
+      const file = rollout([
+        workerCall(identity),
+        agent("dispatch", "Waiting for the tool.", "commentary"),
+        workerOutput(nativeOutput),
+        agent("dispatch", "Sent.", "final_answer"),
+      ]);
+      const paging = new SessionPaging();
+      const first = read(file, 1, null, paging);
+      expect(first.events[0]?.content).toBe("Sent.");
+      expect(first.next_cursor).toBeTruthy();
+      const second = read(file, 1, first.next_cursor, paging);
+      expect(second.events[0]?.content).toBe("Waiting for the tool.");
+      expect(second.next_cursor).toBeTruthy();
+      const third = read(file, 1, second.next_cursor, paging);
+      expect(third.events).toHaveLength(1);
+      const tool = third.events[0]!;
+      expect(tool).toMatchObject({
+        kind: "tool-summary",
+        tool_status: "completed",
+        tool: {
+          mcp: { server: "agentkib_workers", tool: "worker_send" },
+          content: [{ type: "text", label: "output", text: expect.any(String) }],
+        },
+      });
+      const [block] = tool.tool?.content ?? [];
+      expect(block?.type === "text" && JSON.parse(block.text)).toEqual(dispatchProof);
+      expect(workerDispatchProof({ ...tool })).toEqual(dispatchProof);
+      expect(JSON.stringify(tool)).not.toContain("private");
+    },
+  );
+
+  it.each([
+    [
+      "another MCP server",
+      workerCall({ namespace: "mcp__agentkib_workers_extra" }),
+      workerOutput([dispatchText]),
+    ],
+    ["the review tool", workerCall({ name: "worker_review" }), workerOutput([dispatchText])],
+    ["a bare tool name", workerCall({ namespace: null }), workerOutput([dispatchText])],
+    ["another call", workerCall(), workerOutput([dispatchText], { call_id: "different" })],
+    ["another turn", workerCall({}, "old-turn"), workerOutput([dispatchText])],
+    [
+      "a custom-tool response",
+      workerCall(),
+      workerOutput([dispatchText], { type: "custom_tool_call_output" }),
+    ],
+    [
+      "a preflight refusal",
+      workerCall(),
+      workerOutput([{ type: "input_text", text: '{"accepted":false}' }]),
+    ],
+    ["two output blocks", workerCall(), workerOutput([dispatchText, dispatchText])],
+    [
+      "oversized output",
+      workerCall(),
+      workerOutput([{ ...dispatchText, text: dispatchReply + " ".repeat(16 * 1024) }]),
+    ],
+    ["the call input by itself", workerCall(), null],
+  ])("keeps a plain tool row for %s", (_reason, start, finish) => {
+    const page = read(rollout(finish ? [start, finish] : [start]));
+    expect(page.events).toHaveLength(1);
+    const tool = page.events[0]!;
+    expect(tool.kind).toBe("tool-summary");
+    expect(tool.tool).toBeUndefined();
+    expect(workerDispatchProof({ ...tool })).toBeUndefined();
+  });
+
+  it("rejects conflicting results for the same call", () => {
+    const page = read(
+      rollout([
+        workerCall(),
+        workerOutput([dispatchText]),
+        workerOutput(
+          JSON.stringify({ ...dispatchProof, requestId: "c08064e7-66e8-4303-bb7f-4d23910f821e" }),
+        ),
+      ]),
+    );
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.tool).toBeUndefined();
+  });
+
+  it("only projects a dispatch card when Codex output proves the operation recorded in the ledger", () => {
+    const refusal = {
+      requestId: dispatchRequestId,
+      accepted: false,
+      status: "waiting-for-owner",
+      reason: "codex-waiting-for-owner",
+    };
+    const file = rollout([
+      workerCall(),
+      workerOutput([dispatchText]),
+      workerCall({ call_id: "refused-call" }, "next"),
+      workerOutput(JSON.stringify(refusal), { call_id: "refused-call", ...pass("next") }),
+      workerCall({ call_id: "wrong-operation" }, "later"),
+      workerOutput(JSON.stringify({ ...refusal, operation: "send" }), {
+        call_id: "wrong-operation",
+        ...pass("later"),
+      }),
+    ]);
+    const page = read(file);
+    expect(page.events.map((event) => [event.turn_id, workerDispatchProof({ ...event })])).toEqual([
+      ["dispatch", dispatchProof],
+      ["next", undefined],
+      ["later", { requestId: dispatchRequestId, operation: "send" }],
+    ]);
+
+    const dataDir = path.dirname(file);
+    const lane: Lane = {
+      id: "lane",
+      name: "Worker 1",
+      sessionId: "worker",
+      workspaceId: "project",
+      policyId: null,
+      title: null,
+      createdAt: at(0),
+      reportedTurns: [],
+      lastReport: null,
+    };
+    const registry = new LeadRegistry(dataDir, "fixture-boot");
+    registry.registerWorkers(
+      "lead",
+      () => [lane],
+      null,
+      () => ({
+        sessionId: "lead",
+        deviceId: "desktop",
+        createdAt: lane.createdAt,
+        paused: false,
+        reason: null,
+        scope: { workspaceIds: [lane.workspaceId], policies: [], maxLanes: 1, maxAutoTurns: 1 },
+      }),
+    );
+    const ledger = new WorkerDispatchLedger(registry);
+    const request = { ...dispatchProof, text: "Fix it" };
+    try {
+      const record = ledger.registerTask(
+        registry.get("lead")!,
+        lane,
+        request,
+        "Fix it",
+        request.text.length,
+        undefined,
+      );
+      expect(record).toBeTypeOf("function");
+      record!();
+      ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+      const [dispatch, rejected, mismatched] = snapshotHistoryFromPage(page, dataDir, "lead").items;
+      expect(dispatch).toMatchObject({
+        turn_id: "dispatch",
+        worker_dispatch: { dispatchId: dispatchRequestId, status: "queued" },
+      });
+      expect(rejected).toMatchObject({ turn_id: "next", kind: "tool-summary" });
+      expect(rejected).not.toHaveProperty("worker_dispatch");
+      expect(mismatched).toMatchObject({ turn_id: "later", kind: "tool-summary" });
+      expect(mismatched).not.toHaveProperty("worker_dispatch");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it.each([
+    [
+      "outputs from two other turns",
+      ["turn-b", "turn-c"].map((turn) => workerOutput([dispatchText], pass(turn))),
+    ],
+    [
+      "outputs from its own turn and another turn",
+      [workerOutput([dispatchText], pass("other-turn")), workerOutput([dispatchText])],
+    ],
+    [
+      "a matching output followed by an oversized output",
+      [workerOutput([dispatchText]), workerOutput(dispatchReply + " ".repeat(16 * 1024))],
+    ],
+    [
+      "an oversized output followed by a matching output",
+      [workerOutput(dispatchReply + " ".repeat(16 * 1024)), workerOutput([dispatchText])],
+    ],
+  ])("keeps a plain tool row when the same call has %s", (_case, outputs) => {
+    const page = read(rollout([workerCall(), ...outputs]));
+    expect(page.events).toHaveLength(1);
+    const tool = page.events[0]!;
+    expect(tool.kind).toBe("tool-summary");
+    expect(tool.tool).toBeUndefined();
+    expect(workerDispatchProof({ ...tool })).toBeUndefined();
+  });
+
+  it("preserves a matching structured MCP item when a rollout output is also present", () => {
+    const page = read(
+      rollout([
+        workerCall(),
+        item("dispatch", {
+          type: "McpToolCall",
+          id: "dispatch-call",
+          server: "agentkib_workers",
+          tool: "worker_send",
+          status: "completed",
+          result: { content: [{ type: "text", text: "Native receipt detail" }] },
+        }),
+        workerOutput([dispatchText]),
+      ]),
+    );
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.tool?.content).toEqual([
+      { type: "text", label: "output", text: "Native receipt detail" },
+    ]);
+  });
+
   it("shows code-mode work as items under their wrapper and keeps the turn duration", () => {
     const page = read(rollout(turnRows("t1")));
     expect(page.warnings).toEqual([]);

@@ -174,6 +174,14 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 客户端根据 `kind`、`outcome`、`reasonCode` 和对应数据生成界面文案。模型使用原会话事件的 `content`，卡片使用结构化字段。`worker_reports` 缺失时按普通会话消息显示。各事件类型、合批和普通消息见[共享样例](../../packages/runtime-protocol/test/fixtures/worker-reports.json)。
 
+## Worker 派活事件
+
+`ConversationEvent.worker_dispatch` 是宿主派活投影的可选字段，沿用现有会话条目读取和刷新。旧客户端忽略新增字段。旧宿主、普通消息和没有派活证据的历史条目可以省略该字段，客户端继续显示原消息或工具行。
+
+主控侧的 `tool-summary` 只从已记录的 `worker_send` 投影 `direction: "sent"`。状态取宿主最新记载，值为 `sent`、`queued`、`not-dispatched` 或 `unknown`，可选 `reason` 带宿主原因码。Worker 侧的 `user-message` 可投影 `direction: "received"`。只有收到的派活可以有 `source: "host-forwarded"` 或 `bodyStart`。后者是原消息 `content` 中的 UTF-16 正文起点，缺省表示没有需要截开的前缀。
+
+`dispatchId` 标识同一次宿主派活。对方会话可读时才带 `peer.sessionId`，宿主已确认对应消息时可同时带 `peer.messageId`。仅有 `label` 或 `role` 的条目没有跳转入口。[共享样例](../../packages/runtime-protocol/test/fixtures/worker-dispatches.json)
+
 ## 旧客户端
 
 [现网托管 Web 构建](https://remote.agentkib.com/build-info.json)仍依赖 `/info` 的探测字段、五个 Codex 旧读路径及部分旧控制路径。保留范围和逐条删除条件见[兼容代码登记表](../development/compat-registry.md)。

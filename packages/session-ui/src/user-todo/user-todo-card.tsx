@@ -8,19 +8,14 @@ import {
   questionOptionBase,
 } from "../question-option-styles";
 import { userTodoCopy } from "./user-todo-copy";
+import {
+  useUserTodoItemState,
+  userTodoReceiptWord,
+  type UserTodoAction,
+  type UserTodoFeedback,
+} from "./use-user-todo-item-state";
 
-export type UserTodoAction =
-  | { action: "choose"; optionId: string }
-  | { action: "choose"; text: string }
-  | { action: "close" | "reopen" }
-  | { action: "defer"; on: boolean };
-
-export type UserTodoFeedback =
-  | "not-delivered"
-  | "unknown"
-  | "defer-unconfirmed"
-  | "changed"
-  | "failed";
+export { userTodoReceiptWord, type UserTodoAction, type UserTodoFeedback };
 
 type UserTodoCardProps = {
   todo: UserTodoEntry;
@@ -40,36 +35,6 @@ const quiet = `${button} text-muted-foreground enabled:hover:bg-muted enabled:ho
 const primary = `${button} bg-primary text-primary-foreground enabled:hover:bg-primary/90`;
 const badge = "rounded-full px-1.5 py-0.5 text-[11px] font-medium";
 const caution = "text-amber-800 dark:text-amber-300";
-
-function receiptWord(
-  todo: UserTodoEntry,
-  copy: ReturnType<typeof userTodoCopy>,
-  feedback?: UserTodoFeedback,
-) {
-  if (todo.state === "withdrawn") return { text: copy.withdrawn };
-  if (todo.state === "stale") return { text: copy.stale };
-  if (todo.state === "done") {
-    if (todo.delivery?.state === "skipped") return { text: copy.notWritten, tone: caution };
-    return { text: todo.closedBy === "lead" ? copy.doneByLead : copy.doneByUser };
-  }
-  if (feedback === "unknown" || todo.delivery?.state === "unknown")
-    return {
-      text:
-        todo.kind === "decision" || todo.kind === "authorize"
-          ? copy.chosenUnconfirmed
-          : copy.outcomeUnconfirmed,
-      tone: caution,
-    };
-  if (feedback === "defer-unconfirmed") return { text: copy.outcomeUnconfirmed, tone: caution };
-  if (todo.state === "chosen") return { text: copy.delivering, tone: "text-primary-text" };
-  if (feedback === "changed" || feedback === "failed")
-    return {
-      text: feedback === "changed" ? copy.contentUpdated : copy.saveFailed,
-      tone: feedback === "changed" ? caution : "text-destructive-text",
-    };
-  if (feedback === "not-delivered" || todo.delivery?.state === "not-dispatched")
-    return { text: copy.notDelivered, tone: "text-destructive-text" };
-}
 
 function CopyTodo({ body, copy }: { body: string; copy: ReturnType<typeof userTodoCopy> }) {
   const [feedback, setFeedback] = useState<"copied" | "copyFailed">();
@@ -180,55 +145,24 @@ export function UserTodoCard({
   onOpenSource,
   onAction,
 }: UserTodoCardProps) {
-  const copy = userTodoCopy(locale);
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [draft, setDraft] = useState<{
-    revision: number;
-    content: string;
-    pickedAfterConflict: boolean;
-    choice: UserTodoChoice;
-  }>();
   const detailsId = useId();
-  const open = todo.state === "open";
-  const archived = todo.state === "stale" || todo.state === "withdrawn";
-  const decision = todo.kind === "decision" || todo.kind === "authorize";
-  const blocked = todo.urgency === "blocking" && !todo.deferred && open;
-  const unknown = feedback === "unknown" || todo.delivery?.state === "unknown";
-  const disabled = !canWrite || busy || unknown || feedback === "defer-unconfirmed";
-  const status = receiptWord(todo, copy, feedback);
-  const showSource = todo.source.state !== "deleted" && !!todo.source.sessionId;
+  const {
+    copy,
+    open,
+    archived,
+    decision,
+    blocked,
+    unknown,
+    disabled,
+    status,
+    showSource,
+    draft: currentDraft,
+    setDraft,
+    canChoose,
+    chosenLabel,
+  } = useUserTodoItemState({ todo, locale, canWrite, busy, feedback });
   const canOpenSource = showSource && onOpenSource;
-  const content =
-    draft || open
-      ? JSON.stringify([
-          todo.id,
-          todo.title,
-          todo.body,
-          todo.leadNote,
-          todo.options,
-          todo.recommended,
-          todo.source.sessionId,
-        ])
-      : "";
-  // The host increments the revision when a rejected dispatch returns the item to open.
-  const currentDraft =
-    draft?.content === content &&
-    (feedback !== "changed" || draft.pickedAfterConflict) &&
-    (draft.revision === todo.revision ||
-      (todo.delivery?.state === "not-dispatched" && feedback !== "changed"))
-      ? draft.choice
-      : undefined;
-  const canChoose =
-    currentDraft &&
-    ("optionId" in currentDraft
-      ? todo.options?.some(({ id }) => id === currentDraft.optionId)
-      : currentDraft.text.trim() && !currentDraft.text.includes("\0"));
-  const choice = todo.choice ?? currentDraft;
-  const chosenLabel =
-    choice &&
-    ("text" in choice
-      ? choice.text
-      : todo.options?.find((option) => option.id === choice.optionId)?.label);
 
   return (
     <article
@@ -338,14 +272,7 @@ export function UserTodoCard({
                 copy={copy}
                 choice={currentDraft}
                 disabled={disabled}
-                onChoice={(choice) =>
-                  setDraft({
-                    revision: todo.revision,
-                    content,
-                    choice,
-                    pickedAfterConflict: feedback === "changed",
-                  })
-                }
+                onChoice={setDraft}
               />
             )}
             {decision && (!open || unknown) && chosenLabel && (

@@ -126,6 +126,26 @@ export function hasWorkerTasksTable(database: DatabaseSync): boolean {
   );
 }
 
+// An edit replaces the displayed origin. The original add receipt still binds
+// the worker registration to this queue item, within the same worker session.
+const editedQueueCandidates = `
+  SELECT candidate.id, candidate.origin FROM candidates candidate
+  JOIN managed_commands edited ON edited.request_id=candidate.origin AND edited.session_id=$sessionId
+  WHERE CASE WHEN json_valid(edited.evidence)
+    THEN json_extract(edited.evidence,'$.operation')='queue-update' END
+`;
+const originalQueueTaskReceipt = `
+  EXISTS (
+    SELECT 1 FROM managed_commands original
+    WHERE original.request_id=task.request_id AND original.session_id=$sessionId
+      AND original.phase='resolved'
+      AND CASE WHEN json_valid(original.evidence)
+        THEN json_extract(original.evidence,'$.operation')='queue-add' END
+      AND CASE WHEN json_valid(original.result)
+        THEN json_extract(original.result,'$.queuedSubmission.id')=candidate.id END
+  )
+`;
+
 export function queuedWorkerTaskRequestId(
   database: DatabaseSync,
   sessionId: string,
@@ -138,25 +158,53 @@ export function queuedWorkerTaskRequestId(
     .get(origin);
   if (isRegistered) return origin;
 
-  // A queue edit can replace the display origin. The add receipt still owns the item.
-  const edited = database
-    .prepare(`
-      SELECT 1 FROM managed_commands WHERE request_id=? AND session_id=?
-        AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation')='queue-update' END
-    `)
-    .get(origin, sessionId);
-  if (!edited) return;
   const original = database
     .prepare(`
+      WITH candidates(id, origin) AS (VALUES (?,?)), edited_candidates AS (${editedQueueCandidates})
       SELECT task.request_id
-      FROM orchestration_worker_tasks task
-      JOIN managed_commands command ON command.request_id=task.request_id
-      WHERE task.source='worker-send' AND command.session_id=? AND command.phase='resolved'
-        AND CASE WHEN json_valid(command.evidence) THEN json_extract(command.evidence,'$.operation')='queue-add' END
-        AND CASE WHEN json_valid(command.result) THEN json_extract(command.result,'$.queuedSubmission.id')=? END
+      FROM edited_candidates candidate CROSS JOIN orchestration_worker_tasks task
+      WHERE task.source='worker-send' AND ${originalQueueTaskReceipt}
     `)
-    .get(sessionId, itemId);
+    .get({ sessionId }, itemId, origin);
   if (typeof original?.request_id === "string") return original.request_id;
+}
+
+export function pausedWorkerTaskQueueItemIds(
+  database: DatabaseSync,
+  sessionId: string,
+  items: readonly { id: string; originRequestId?: string }[],
+): string[] {
+  if (!items.length || !hasWorkerTasksTable(database)) return [];
+  return database
+    .prepare(`
+      WITH candidates AS (
+        SELECT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS origin
+        FROM json_each(?)
+      ), edited_candidates AS (${editedQueueCandidates}), paused_lanes AS (
+        SELECT lead.session_id AS leadId, json_extract(lane.value, '$.id') AS laneId
+        FROM orchestration_leads lead, json_each(lead.record, '$.lanes') lane
+        WHERE json_extract(lead.record, '$.paused') = 1
+          AND CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END = $sessionId
+      )
+      SELECT candidate.id FROM candidates candidate
+      WHERE EXISTS (
+        SELECT 1 FROM paused_lanes lane JOIN orchestration_worker_tasks task
+          ON task.lead_id=lane.leadId AND task.lane_id=lane.laneId
+        WHERE task.source='worker-send' AND (
+          task.request_id=candidate.origin OR (
+            EXISTS (
+              SELECT 1 FROM edited_candidates edited
+              WHERE edited.id=candidate.id AND edited.origin=candidate.origin
+            ) AND ${originalQueueTaskReceipt}
+          )
+        )
+      )
+    `)
+    .all(
+      { sessionId },
+      JSON.stringify(items.map(({ id, originRequestId }) => [id, originRequestId])),
+    )
+    .map(({ id }) => id as string);
 }
 
 /** A queued send keeps its registration when another device takes over the Lead. */

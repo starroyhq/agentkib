@@ -67,10 +67,11 @@ describe("paused delegation on the session page", () => {
     const header = (sourceTitle: () => string | undefined) => (
       <SessionDetailHeader session={worker} locale="en-US" sourceTitle={sourceTitle} />
     );
-    const { rerender } = render(header(() => undefined));
-    expect(screen.queryByText(/worker-fixture/)).not.toBeInTheDocument();
+    const { container, rerender } = render(header(() => undefined));
+    expect(container.querySelector('[data-orchestration="worker"]')).toBeNull();
+    expect(screen.queryByText(/private-parent/)).not.toBeInTheDocument();
     rerender(header(() => "Visible Lead"));
-    expect(screen.getByText(/worker-fixture.*Visible Lead/)).toBeVisible();
+    expect(screen.getByText("Worker · Delegated by Visible Lead")).toBeVisible();
   });
 
   it("is paused only while not recovering by itself, and the header then drops its line", () => {

@@ -560,7 +560,7 @@ describe("git worktrees and program-started sessions", () => {
       />,
     );
     expect(screen.getByRole("button", { name: /Fixture session/ })).toHaveAccessibleName(
-      /worker-fixture.*Visible Lead/,
+      /Worker.*Visible Lead/,
     );
   });
 

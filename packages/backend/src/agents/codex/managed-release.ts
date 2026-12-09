@@ -8,7 +8,11 @@ import {
 import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { BackendStore } from "../../store";
-import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
+import {
+  codexRecordReleased,
+  managedRecordInWorkspace,
+  type ManagedRecord,
+} from "./managed-records";
 
 type ReleaseRequest = { sessionId: string; requestId: string; deviceId: string };
 
@@ -48,15 +52,16 @@ function releaseRefusal(request: ReleaseRequest, runtimeBootId: string, reason: 
   };
 }
 
-export function rejectRetiringRelease(
+export function rejectManagedRelease(
   { dataDir, runtimeBootId }: { dataDir: string; runtimeBootId: string },
   request: ReleaseRequest,
   fingerprint: string,
   record: ManagedRecord,
+  reason: string,
 ) {
   const prior = claimManagedRelease(dataDir, request, fingerprint, record);
   if (prior) return prior;
-  const result = releaseRefusal(request, runtimeBootId, REMOTE_ERROR_CODES.sessionRetiring);
+  const result = releaseRefusal(request, runtimeBootId, reason);
   finishManagedCommand(dataDir, request.requestId, result);
   return result;
 }
@@ -66,6 +71,7 @@ export function releaseInactiveManagedSession(
   request: ReleaseRequest,
   fingerprint: string,
   observed: ManagedRecord,
+  strongOwnership: boolean,
   checkInactive: (current: ManagedRecord) => boolean,
   released: () => void,
 ) {
@@ -89,7 +95,8 @@ export function releaseInactiveManagedSession(
         pathIdentity(canonicalize(observed.workspace))
     )
       return refuse("session-workspace-mismatch");
-    if (current.released) return refuse(REMOTE_ERROR_CODES.sessionReleased);
+    if (codexRecordReleased(current, strongOwnership))
+      return refuse(REMOTE_ERROR_CODES.sessionReleased);
     if (current.archived) return refuse("session-archived");
     if (!checkInactive(current)) return refuse("session-busy");
     if (managedSessionHasUnknownCommands(dataDir, request.sessionId))

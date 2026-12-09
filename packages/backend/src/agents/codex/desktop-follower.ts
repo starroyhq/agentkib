@@ -1,5 +1,8 @@
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import { managedSessionHasUnknownCommands, readUnknownManagedCommands } from "../../managed-ledger";
+import { existingFileLeaseBusy } from "../../managed-session-lock";
+import { observeRoleChanges, registeredProjectAgentMember } from "../../orchestration/role-changes";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import type { BackendStore } from "../../store";
@@ -17,14 +20,44 @@ const HANDOFF_TIMEOUT_MS = 8_000;
 const HANDOFF_POLL_MS = 250;
 
 export type WorkerLiveRead = "read" | "send";
+export type CodexDesktopFollowRequest = {
+  sessionId: string;
+  runtimeBootId: string;
+  expectedRevision: number;
+};
 
 function codexDesktopFailure(error: unknown): string {
+  if (error instanceof Error && error.message === "codex-owner-busy") return error.message;
   return error instanceof CodexDesktopConnectionError
     ? error.code
     : "codex-desktop-owner-unavailable";
 }
 
 type CodexDesktopHandoff = { follower: CodexFollowerRecord; revision: number } | { reason: string };
+type FollowPermission = { identity: string; writer: string; ready: boolean };
+
+export function codexExternalWriterEvidence(lock: string): string | null {
+  const identity = () => {
+    const { dev, ino, birthtimeNs } = lstatSync(lock, { bigint: true });
+    return `${dev}:${ino}:${birthtimeNs}`;
+  };
+  try {
+    const before = identity();
+    return existingFileLeaseBusy(lock) && identity() === before ? before : null;
+  } catch {
+    return null;
+  }
+}
+
+function followIdentity(record: ManagedRecord): string {
+  return JSON.stringify([
+    record.native_id,
+    record.workspace_id,
+    record.workspace,
+    record.home,
+    record.cwd,
+  ]);
+}
 
 export type CodexFollowerRecord = {
   bridge: CodexFollowerBridge;
@@ -44,15 +77,17 @@ type CodexDesktopFollowerDependencies = {
   environment: NodeJS.ProcessEnv;
   runtimeBootId: string;
   assertManagedHome(record: ManagedRecord): string;
+  externalWriterEvidence(record: ManagedRecord): string | null;
   inactiveRecord(sessionId: string): Promise<ManagedRecord>;
+  readColdLive(record: ManagedRecord): Promise<Record<string, unknown>>;
   assertOpen(): void;
   isShuttingDown(): boolean;
   isSessionObserved(sessionId: string): boolean | undefined;
   publishConversationEvent(
     sessionId: string,
-    type: "state" | "text-delta" | "item-upsert" | "snapshot",
+    type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
     payload: Record<string, unknown>,
-    live: Record<string, unknown>,
+    live?: Record<string, unknown>,
     item?: Record<string, unknown>,
   ): void;
   hasLaneObserver(): boolean;
@@ -60,6 +95,9 @@ type CodexDesktopFollowerDependencies = {
 };
 
 export class CodexDesktopFollower {
+  readonly strongOwnership: boolean;
+  readonly #unobserveRoles: () => void;
+  readonly #permissions = new Map<string, FollowPermission>();
   #codexFollowers = new Map<string, CachedFollower>();
   #codexFollowerFlights = new Map<string, Promise<CachedFollower>>();
   /** Codex desktop IPC compatibility: a failed probe only delays passive reconnects. */
@@ -74,6 +112,14 @@ export class CodexDesktopFollower {
 
   constructor(private readonly dependencies: CodexDesktopFollowerDependencies) {
     const { environment } = dependencies;
+    this.strongOwnership = environment.AGENTKIB_CODEX_MANAGED_OWNERSHIP !== "0";
+    this.#unobserveRoles = this.strongOwnership
+      ? observeRoleChanges(dependencies.dataDir, (id) => {
+          if (!this.#permissions.has(id)) return;
+          this.disconnect(id);
+          this.#notify(id);
+        })
+      : () => {};
     this.#desktopApp = new CodexDesktopApp(environment);
     const handoffTimeout = Number(environment.AGENTKIB_CODEX_HANDOFF_TIMEOUT_MS);
     this.#handoffTimeoutMs =
@@ -85,6 +131,8 @@ export class CodexDesktopFollower {
   }
 
   closeDiscovery(): void {
+    this.#unobserveRoles();
+    this.#permissions.clear();
     this.#desktopApp.close();
   }
 
@@ -94,10 +142,11 @@ export class CodexDesktopFollower {
   }
 
   get(sessionId: string): CodexFollowerRecord | undefined {
-    return this.#codexFollowers.get(sessionId);
+    return this.#followerReady(sessionId) ? this.#codexFollowers.get(sessionId) : undefined;
   }
 
   disconnect(sessionId: string): void {
+    this.#permissions.delete(sessionId);
     this.#followerMisses.delete(sessionId);
     this.#ownerMissing.delete(sessionId);
     const follower = this.#codexFollowers.get(sessionId);
@@ -109,6 +158,7 @@ export class CodexDesktopFollower {
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
   readSnapshot(sessionId: string): ReturnType<CodexFollowerStream["snapshot"]> | undefined {
+    if (!this.#followerReady(sessionId)) return;
     const follower = this.#codexFollowers.get(sessionId);
     if (!follower?.bridge.connected || follower.bridge.selectedState?.revision == null)
       return undefined;
@@ -132,6 +182,101 @@ export class CodexDesktopFollower {
     return null;
   }
 
+  #notify(sessionId: string) {
+    this.dependencies.publishConversationEvent(sessionId, "invalidate", {
+      domains: ["capabilities", "settings", "ownership"],
+    });
+  }
+
+  #isProjectAgentMember(sessionId: string) {
+    return registeredProjectAgentMember(this.dependencies.dataDir, sessionId);
+  }
+
+  #followerReady(sessionId: string) {
+    return (
+      !this.strongOwnership ||
+      (this.#permissions.get(sessionId)?.ready === true && !this.#isProjectAgentMember(sessionId))
+    );
+  }
+
+  allows(record: ManagedRecord, worker?: WorkerLiveRead, ticket?: FollowPermission) {
+    if (!this.strongOwnership) return true;
+    const permission = this.#permissions.get(record.id);
+    return (
+      !worker &&
+      !!permission &&
+      (permission.ready || permission === ticket) &&
+      permission.identity === followIdentity(record) &&
+      !this.#isProjectAgentMember(record.id)
+    );
+  }
+
+  allowsWait(record: ManagedRecord, worker: boolean) {
+    return !this.strongOwnership || (!worker && this.writerVerified(record));
+  }
+
+  blocksOwnerWait(sessionId: string, worker: boolean) {
+    return this.strongOwnership && (worker || this.#isProjectAgentMember(sessionId));
+  }
+
+  async followDesktop(request: CodexDesktopFollowRequest) {
+    if (request.runtimeBootId !== this.dependencies.runtimeBootId)
+      return { followed: false, reason: "stale-or-disabled-control" };
+    const record = await this.dependencies.inactiveRecord(request.sessionId);
+    const writer = this.dependencies.externalWriterEvidence(record);
+    const live = await this.dependencies.readColdLive(record);
+    if (request.expectedRevision !== live.revision)
+      return { followed: false, reason: "stale-or-disabled-control" };
+    if (!writer || live.reason !== "codex-owner-busy")
+      return {
+        followed: false,
+        reason: typeof live.reason === "string" ? live.reason : "session-busy",
+      };
+    return this.#enable(record, writer);
+  }
+
+  async #enable(
+    record: ManagedRecord,
+    writer: string,
+  ): Promise<{ followed: boolean; reason?: string }> {
+    if (
+      this.strongOwnership &&
+      (this.#isProjectAgentMember(record.id) ||
+        this.dependencies.externalWriterEvidence(record) !== writer)
+    )
+      return { followed: false, reason: "codex-owner-busy" };
+    const existing = this.#permissions.get(record.id);
+    if (existing?.identity === followIdentity(record) && existing.writer === writer)
+      return existing.ready ? { followed: true } : { followed: false, reason: "session-busy" };
+    if (existing) this.disconnect(record.id);
+    const ticket = { identity: followIdentity(record), writer, ready: false };
+    if (this.strongOwnership) this.#permissions.set(record.id, ticket);
+    try {
+      const attached = await this.handoff(record, ticket);
+      if ("reason" in attached) return { followed: false, reason: attached.reason };
+      if (!this.writerVerified(record, ticket))
+        return { followed: false, reason: "codex-owner-busy" };
+      ticket.ready = true;
+      this.#notify(record.id);
+      return { followed: true };
+    } finally {
+      if (!ticket.ready && this.#permissions.get(record.id) === ticket) this.disconnect(record.id);
+    }
+  }
+
+  assertAllowed(record: ManagedRecord, ticket?: FollowPermission) {
+    if (!this.writerVerified(record, ticket)) throw new Error("codex-owner-busy");
+  }
+
+  writerVerified(record: ManagedRecord, ticket?: FollowPermission): boolean {
+    return (
+      !this.strongOwnership ||
+      (this.allows(record, undefined, ticket) &&
+        this.#permissions.get(record.id)?.writer ===
+          this.dependencies.externalWriterEvidence(record))
+    );
+  }
+
   retireIdle(): void {
     for (const [id, follower] of this.#codexFollowers) {
       if (
@@ -144,7 +289,8 @@ export class CodexDesktopFollower {
     }
   }
 
-  async connect(record: ManagedRecord): Promise<CachedFollower> {
+  async connect(record: ManagedRecord, ticket?: FollowPermission): Promise<CachedFollower> {
+    this.assertAllowed(record, ticket);
     if (!CodexFollowerConnection.supported()) throw new Error("platform-unsupported");
     if (!record.native_id) throw new Error("native-session-unconfirmed");
     const workspace = canonicalize(this.dependencies.store.workspacePath(record.workspace_id));
@@ -169,7 +315,7 @@ export class CodexDesktopFollower {
 
     const pending = this.#codexFollowerFlights.get(sessionId);
     if (pending) return pending;
-    const flight = this.#connect(record, workspace, nativeId, home);
+    const flight = this.#connect(record, workspace, nativeId, home, ticket);
     this.#codexFollowerFlights.set(sessionId, flight);
     try {
       return await flight;
@@ -184,6 +330,7 @@ export class CodexDesktopFollower {
     workspace: string,
     nativeId: string,
     home: string,
+    ticket?: FollowPermission,
   ): Promise<CachedFollower> {
     const sessionId = record.id;
     if (this.#codexFollowers.size >= 8) {
@@ -206,7 +353,7 @@ export class CodexDesktopFollower {
     const watch = { running: new Set<string>(), tasks: new Set<string>(), waiting: "" };
     const publish = (snapshot: ReturnType<CodexFollowerState["streamSnapshot"]>) => {
       const state = bridge?.selectedState;
-      if (!state) return;
+      if (!state || !this.allows(record)) return;
       const live = this.#projectLive(record, state, true, bridge?.connection?.desktopVersion);
       stream.publish(snapshot, live, (type, payload, live, item) =>
         this.dependencies.publishConversationEvent(sessionId, type, payload, live, item),
@@ -224,6 +371,7 @@ export class CodexDesktopFollower {
           (item) => item.id === sessionId,
         ) ?? (await this.dependencies.inactiveRecord(sessionId));
       this.dependencies.assertOpen();
+      this.assertAllowed(latest, ticket);
       if (latest.native_id !== nativeId || latest.workspace_id !== record.workspace_id)
         throw new Error("session-unavailable");
       const follower = {
@@ -294,6 +442,7 @@ export class CodexDesktopFollower {
 
   /** A connected follower still tracking the record's native conversation with a valid snapshot. */
   attached(record: { id: string; native_id?: string | null }): CachedFollower | undefined {
+    if (!this.#followerReady(record.id)) return;
     const follower = this.#codexFollowers.get(record.id);
     return follower?.bridge.connected &&
       follower.nativeId === record.native_id &&
@@ -338,6 +487,7 @@ export class CodexDesktopFollower {
     controls: boolean,
     worker?: WorkerLiveRead,
   ): Promise<Record<string, unknown> | undefined> {
+    if (!this.allows(record, worker)) return;
     if (
       inactive.ownershipReason !== "codex-owner-busy" ||
       (inactive.reason !== "codex-owner-busy" &&
@@ -437,6 +587,7 @@ export class CodexDesktopFollower {
     inactive: Record<string, unknown>,
     controls: boolean,
   ): Promise<Record<string, unknown> | undefined> {
+    if (this.strongOwnership || !this.allows(record)) return;
     const failed = this.#handoffFailures.get(record.id);
     if (
       !controls ||
@@ -456,16 +607,17 @@ export class CodexDesktopFollower {
 
   /**
    * Asks the running Codex app to show a thread its server holds with no window answering for
-   * it, then follows the app. Only a send asks: opening the session in AgentKib must not move
+   * it, then follows the app. Only an explicit request asks: viewing it in AgentKib must not move
    * the app's page. Never launches the app, never takes the writer lock and sends nothing by
    * itself; a refusal leaves the session in use in Codex.
    */
-  async handoff(record: ManagedRecord): Promise<CodexDesktopHandoff> {
+  async handoff(record: ManagedRecord, ticket?: FollowPermission): Promise<CodexDesktopHandoff> {
+    if (!this.writerVerified(record, ticket)) return { reason: "codex-owner-busy" };
     if (!CodexFollowerConnection.supported()) return { reason: "platform-unsupported" };
     if (!record.native_id) return { reason: "native-session-unconfirmed" };
     const pending = this.#handoffFlights.get(record.id);
     if (pending) return pending;
-    const flight = this.#runHandoff(record, record.native_id);
+    const flight = this.#runHandoff(record, record.native_id, ticket);
     this.#handoffFlights.set(record.id, flight);
     try {
       const handed = await flight;
@@ -477,10 +629,14 @@ export class CodexDesktopFollower {
     }
   }
 
-  async #runHandoff(record: ManagedRecord, nativeId: string): Promise<CodexDesktopHandoff> {
+  async #runHandoff(
+    record: ManagedRecord,
+    nativeId: string,
+    ticket?: FollowPermission,
+  ): Promise<CodexDesktopHandoff> {
     const attach = async (): Promise<CodexDesktopHandoff> => {
       try {
-        const follower = await this.connect(record);
+        const follower = await this.connect(record, ticket);
         const state = await follower.bridge.observeLive();
         follower.lastUsed = Date.now();
         this.#ownerMissing.delete(record.id);
@@ -501,6 +657,7 @@ export class CodexDesktopFollower {
     const first = await attach();
     if (!("reason" in first) || first.reason !== "codex-desktop-owner-missing") return first;
     if (!(await this.#desktopApp.running())) return first;
+    if (!this.writerVerified(record, ticket)) return { reason: "codex-owner-busy" };
     if (!(await this.#desktopApp.openThread(nativeId)))
       return { reason: "codex-desktop-thread-open-failed" };
     const deadline = Date.now() + this.#handoffTimeoutMs;
@@ -511,6 +668,20 @@ export class CodexDesktopFollower {
         return attached;
     }
     return first;
+  }
+
+  async project(
+    record: ManagedRecord,
+    inactive: Record<string, unknown>,
+    controls: boolean,
+    worker?: WorkerLiveRead,
+  ) {
+    if (worker && this.strongOwnership) return inactive;
+    return (
+      (await this.live(record, inactive, controls, worker)) ??
+      (await this.handoffLive(record, inactive, controls && worker !== "send")) ??
+      inactive
+    );
   }
 }
 

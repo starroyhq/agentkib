@@ -183,6 +183,8 @@ const desktopApi = Object.freeze({
       ipcRenderer.invoke("agentkib:sessions:clear-index", workspaceId),
     setIndexEnabled: (enabled: boolean) =>
       ipcRenderer.invoke("agentkib:sessions:set-index-enabled", enabled),
+    followCodexDesktop: (request: Parameters<DesktopApi["sessions"]["followCodexDesktop"]>[0]) =>
+      ipcRenderer.invoke("agentkib:codex:follow-desktop", request),
   }),
   skills: Object.freeze({
     catalog: (force = false) => ipcRenderer.invoke("agentkib:skills:catalog", force),

@@ -47,6 +47,7 @@ import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexUsageLimits } from "../../../packages/backend/src/agents/codex/usage-limits";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
@@ -464,7 +465,13 @@ function fixture(
     readers,
     root,
     () => 0n,
-    { CODEX_HOME: home, HOME: root, PATH: bin, ...runtimeEnvironment },
+    {
+      CODEX_HOME: home,
+      HOME: root,
+      PATH: bin,
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "0",
+      ...runtimeEnvironment,
+    },
     publishConversationEvent,
     () => observed,
     undefined,
@@ -1467,7 +1474,12 @@ describe("a Codex Project Agent's thread", () => {
     const observe = vi.spyOn(WebReadRequests.prototype, "observeLanes");
     const ended = vi.spyOn(OrchestrationService.prototype, "laneTurnEnded");
     const assign = vi.spyOn(OrchestrationService.prototype, "assignWorkers");
-    const backend = new TypeScriptBackend({ HOME: f.home, CODEX_HOME: f.home, PATH: f.bin });
+    const backend = new TypeScriptBackend({
+      HOME: f.home,
+      CODEX_HOME: f.home,
+      PATH: f.bin,
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "0",
+    });
     cleanups.push(() => backend.closeAsync());
 
     const rpc = async (method: string, params: unknown) => {
@@ -5938,6 +5950,8 @@ describe("Codex automatic CLI continuation", () => {
       const legacy = readManagedRecord(f.root, f.summary.id)!;
       delete legacy.cwd;
       legacy.released = true;
+      // Match the idle retirement snapshot written before strong ownership.
+      legacy.snapshot = { revision: 0, status: "idle" };
       saveManagedRecord(f.root, legacy);
       if (!proof) vi.spyOn(f.readers, "verifiedCodexControlDirectory").mockReturnValue(undefined);
       const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
@@ -8103,6 +8117,7 @@ describe("Codex Desktop follow", () => {
       approval?: boolean;
       question?: boolean;
       settings?: boolean;
+      strictOwnership?: boolean;
       homeDirectory?: string;
       publish?: (
         sessionId: string,
@@ -8112,7 +8127,13 @@ describe("Codex Desktop follow", () => {
       ) => void;
     } = {},
   ) {
-    const f = fixture(false, undefined, {}, options.publish, options.homeDirectory ?? "home");
+    const f = fixture(
+      false,
+      undefined,
+      options.strictOwnership ? { AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1" } : {},
+      options.publish,
+      options.homeDirectory ?? "home",
+    );
     vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(true);
     vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
     const release = holdWriterLock(f);
@@ -8231,6 +8252,234 @@ describe("Codex Desktop follow", () => {
     f.follower.mockResolvedValue(bridge as unknown as CodexFollowerBridge);
     return { f, state, bridge, release, setSnapshot };
   }
+
+  it("does not follow an occupied Codex thread before explicit desktop consent", async () => {
+    const { f, bridge } = followerFixture({ strictOwnership: true });
+    const live = await f.live();
+    expect(live).toMatchObject({
+      reason: "codex-owner-busy",
+      executionMode: "codex-managed",
+      sendEnabled: false,
+    });
+    expect(live).not.toHaveProperty("ownerWaitAvailable");
+    expect(await f.sendWithState(live)).toMatchObject({
+      reason: "codex-owner-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.follower).not.toHaveBeenCalled();
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps indexed Codex history read only and offers a fork without opening a runner", async () => {
+    const f = fixture(true, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: undefined });
+    expect(
+      (await f.web.request({ operation: "events", sessionId: f.summary.id })).events,
+    ).not.toHaveLength(0);
+    const live = await f.live();
+    expect(live).toMatchObject({ reason: "session-released", sendEnabled: false });
+    expect(
+      await f.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.summary.id,
+      }),
+    ).toMatchObject({ available: false, reason: "session-released" });
+    expect(
+      await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({ features: { fork: { available: true }, send: { available: false } } });
+    expect(await f.sendWithState(live)).toMatchObject({
+      reason: "session-released",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.start).not.toHaveBeenCalled();
+    const fork = await f.sendWithState(live, { operation: "fork", text: undefined });
+    expect(fork).toMatchObject({ accepted: true, sourceSessionId: f.summary.id });
+    expect(f.methods).toContain("thread/fork");
+    expect(f.methods).not.toContain("thread/resume");
+    expect(readManagedRecord(f.root, f.summary.id)).toBeNull();
+  });
+
+  it("uses an explicit Codex follow only while the session is outside a Project Agent", async () => {
+    const { f, bridge } = followerFixture({ strictOwnership: true });
+    const live = await f.live();
+    const follow = () =>
+      f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      });
+    expect(await follow()).toEqual({ followed: true });
+    expect(await f.live()).toMatchObject({ executionMode: "codex-follower" });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(bridge.mutate).toHaveBeenCalledOnce();
+    const registry = new LeadRegistry(f.root, String(live.runtimeBootId));
+    const delivered = vi.fn();
+    bridge.mutate.mockImplementationOnce(async (_method, _params, _revision, dispatch) => {
+      registry.create({
+        sessionId: f.summary.id,
+        deviceId: "fixture",
+        createdAt: new Date().toISOString(),
+        paused: true,
+        reason: "user-paused",
+        scope: {
+          workspaceIds: ["workspace"],
+          policies: ["workspace-write-on-request"],
+          maxLanes: 4,
+          maxAutoTurns: 25,
+        },
+      });
+      dispatch();
+      delivered();
+      return {};
+    });
+    expect(await f.send()).toMatchObject({
+      accepted: false,
+      reason: "codex-owner-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(delivered).not.toHaveBeenCalled();
+    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(await f.live()).toMatchObject({ reason: "codex-owner-busy", sendEnabled: false });
+    expect(await follow()).toEqual({ followed: false, reason: "codex-owner-busy" });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("does not open Codex Desktop if its writer lock was replaced during follower discovery", async () => {
+    const { f, release } = followerFixture({ strictOwnership: true });
+    f.follower.mockRejectedValue(new CodexDesktopConnectionError("codex-desktop-owner-missing"));
+    const open = vi.mocked(CodexDesktopApp.prototype.openThread);
+    vi.mocked(CodexDesktopApp.prototype.running).mockImplementationOnce(async () => {
+      release();
+      unlinkSync(path.join(f.home, "thread-writer-locks", `${nativeId}.lock`));
+      holdWriterLock(f);
+      return true;
+    });
+    const live = await f.live();
+    expect(
+      await f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      }),
+    ).toEqual({ followed: false, reason: "codex-owner-busy" });
+    expect(f.follower).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps an old unknown native queue write fenced when strong ownership is enabled", async () => {
+    const { f } = followerFixture({ strictOwnership: true });
+    const requestId = randomUUID();
+    claimManagedCommand(f.root, requestId, f.summary.id, "old-queue-add", "fixture", {
+      operation: "queue-add",
+      executionMode: "codex-managed",
+    });
+    dispatchManagedCommand(f.root, requestId);
+    const live = await f.live();
+    expect(live).toMatchObject({ reason: "control-outcome-unconfirmed", sendEnabled: false });
+    expect(
+      await f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      }),
+    ).toEqual({ followed: false, reason: "control-outcome-unconfirmed" });
+    expect(await f.sendWithState(live)).toMatchObject({
+      accepted: false,
+      reason: "control-outcome-unconfirmed",
+      controlOutcome: "not-dispatched",
+    });
+    expect(readUnknownManagedCommands(f.root, f.summary.id).map((row) => row.requestId)).toEqual([
+      requestId,
+    ]);
+    expect(f.follower).not.toHaveBeenCalled();
+    expect(f.methods).not.toContain("thread/queue/add");
+    expect(f.methods).not.toContain("turn/start");
+  });
+
+  it("keeps a newly created Codex session managed after idle retirement until explicit release", async () => {
+    vi.useFakeTimers();
+    const f = fixture(false, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: undefined });
+    const created = await f.web.managedLifecycle({
+      operation: "create",
+      workspaceId: "workspace",
+      policyId: "workspace-write-on-request",
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    });
+    expect(created).toMatchObject({ accepted: true });
+    const sessionId = String(created.sessionId);
+    const live = () => f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    const send = async () => f.sendWithState(await live(), { sessionId });
+    expect(await send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(await live()).toMatchObject({ status: "idle" });
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(f.servers.at(-1)!.connected).toBe(false);
+    expect(readManagedRecord(f.root, sessionId)).toMatchObject({ released: false });
+    expect(
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      }),
+    ).toMatchObject({ accepted: true, released: true });
+    const before = f.start.mock.calls.length;
+    expect(await send()).toMatchObject({
+      accepted: false,
+      reason: "session-released",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.start).toHaveBeenCalledTimes(before);
+  });
+
+  it("keeps a managed queue item and a replayable refusal when the user tries to release it", async () => {
+    const f = fixture(false, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1" });
+    f.setServerUserAgent("agentkib/0.167.0");
+    const created = await f.web.managedLifecycle({
+      operation: "create",
+      workspaceId: "workspace",
+      policyId: "workspace-write-on-request",
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    });
+    expect(created).toMatchObject({ accepted: true });
+    const sessionId = String(created.sessionId);
+    const live = () => f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    expect(await f.sendWithState(await live(), { sessionId })).toMatchObject({ accepted: true });
+    expect(
+      await f.sendWithState(await live(), { sessionId, operation: "queue-add" }),
+    ).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(
+      await f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+    ).toMatchObject({ features: { release: { available: false, reason: "session-busy" } } });
+    const request = {
+      operation: "release",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    };
+    const refusal = await f.web.managedLifecycle(request);
+    expect(refusal).toMatchObject({
+      accepted: false,
+      reason: "session-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(await f.web.managedLifecycle(request)).toEqual(refusal);
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await provider.ownerWaitScheduleList()).toMatchObject([{ sessionId, pending: true }]);
+    expect(f.methods).not.toContain("thread/queue/add");
+    expect(readManagedRecord(f.root, sessionId)).toMatchObject({ released: false });
+  });
 
   it("projects writable Codex follower model and effort while keeping Fast read-only", async () => {
     const { f, state } = followerFixture({ settings: true });

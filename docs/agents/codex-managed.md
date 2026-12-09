@@ -1,11 +1,10 @@
 # Codex 托管执行
 
-Codex 同 Agent 续接统一使用 AgentKib 自己启动的 `codex app-server`，`executionMode` 为 `codex-managed`，支持 macOS、Linux 和 Windows 的这条链路。会话的写锁被其他进程持有、且 Codex 桌面端的本地 IPC 报告了这条会话的 owner 时，改为跟随该 owner（`codex-follower`，仅 macOS，见下文“跟随 Codex 桌面端”）；确认外部写锁且桌面路由不可用时，发送可进入下文的等待队列。打开页面只观察，空闲会话发送时自动续接，不再勾选交接。创建与管理仍须对应设备授权；发送继续检查实验控制、工作区和未知回执。Web/Electron 负责授权，TypeScript backend 在每次操作前复核 canonical 路径、会话身份和同一 CODEX_HOME。
+新建与编排中的 Codex 会话默认由 AgentKib 在原 `CODEX_HOME`、原会话工作目录受管执行，`executionMode` 为 `codex-managed`，支持 macOS、Linux 和 Windows。外部进程持有线程写锁时，编排返回 `codex-owner-busy / not-dispatched`。已有外部会话可读历史或显式分叉。普通会话另可在本机显式请求跟随 Codex 桌面端。原有工作区、设备权限、写锁及未确认回执校验继续生效。
 
+## 已受理的 Codex 写锁等待
 
-## 等待 Codex 写锁
-
-AgentKib 优先经可用的桌面端 owner 发送。确认其他进程持有线程写锁、且能确认消息没有经桌面端派发时，主机可以接受一条待发消息。接收回执为 `waiting-for-owner`，原因码为 `codex-waiting-for-owner`。可从现有队列移除同一设备的等待项。LAN 设备只看到自己的等待项，也只能取消这些项。派发结果待核对的消息不会自动重投。
+编排不会把外部占用转成新的写锁等待。升级前已经受理的编排等待保留原回执，调度不再派发受管的主控或 Worker 的等待项，仍可从队列取消。已进入派发而结果未知的旧回执保留，等待取消也不能把未知改成未派发。普通会话原有写锁等待仍可按既有口径核对。回退开关 `AGENTKIB_CODEX_MANAGED_OWNERSHIP=0` 恢复自动跟随与等待的旧策略，用于出现受管兼容问题时回退。更改后须重启本机运行时，队列与回执仍用原账本。
 
 普通线程的写锁是 `<CODEX_HOME>/thread-writer-locks/<原生线程 ID>.lock`。已核验的 fork rollout 文件名若含父、子两个 UUID，取第一个 UUID 作为锁键。等待按 2 至 30 秒的退避间隔非阻塞试锁。Codex 的 `File::try_lock` 在 macOS 和 Linux 用 `flock(LOCK_EX | LOCK_NB)`，在 Windows 用 `LockFileEx` 的独占、立即失败模式。AgentKib 复用对应平台的探针，试锁成功就立即释放，随后读取最新原生策略并开始正常续接，即使锁文件仍在。远端请求还须由桌面宿主核对原设备、发送权限和工作区，才会获得一次性派发许可。原生 resume 负责最终取得写锁，若再次报告 writer busy，则继续等待。 [Codex 写锁实现](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/rollout/src/writer_lock.rs#L41-L91)
 
@@ -17,7 +16,7 @@ AgentKib 优先经可用的桌面端 owner 发送。确认其他进程持有线�
 
 `GET /api/web/v1/managed/options` 返回当前可用的模型与执行策略。`POST /api/web/v1/managed/create` 先准备会话，不接受首条消息。客户端取得 `sessionId` 后单独发送。托管会话使用 64 位十六进制会话 ID，响应不含原生记录路径。控制继续校验工作区、设备授权、启动实例及适用的会话修订号。相同 `requestId` 和输入重试返回既有回执，同 ID 换输入会拒绝。审批和回答还核对目标轮次与原生请求 ID。
 
-打开旧会话或把已有会话指派为 Worker 时，只读取和登记已验证身份。模型、权限与模式先保存设置，发送时按需恢复原生线程。恢复和发送共用原发送回执，仍检查原生身份、写锁和权限。初始化失败也保留草稿，旧版本留下的接管回执仍可核对。指派流程见[项目 Agent](project-agent.md)。
+打开外部会话只读已经核实的历史，直接发送或修改设置会拒绝。在原线程之外继续时，从会话入口显式分叉。明确指派 Worker、设为项目 Agent 或已确认的默认 Auto 工作区内续接仍各走现有准入，必须核对原生身份、权限及写锁。初始化失败会保留草稿，旧版本的接管回执仍可核对。指派流程见[项目 Agent](project-agent.md)。
 
 把一个已有 Codex 会话设为项目 Agent 时，只有确认指派才会续接。宿主核对原生会话、工作区、记录路径和原生权限，经 `thread/resume` 取得同一线程的写锁，再登记角色。下一次实际运行载入 Worker 工具。外部持锁、原生队列未清空或原生权限无法原样核验时，指派会保留具体原因。Codex 默认允许写入的临时目录取决于运行环境，记录里只有允许标记，宿主无法从标记还原目录。
 
@@ -53,16 +52,15 @@ Goal 使用 `thread/goal/get/set/clear` 和原生事件。`goal-set` 的 `intent
 
 符合条件的默认 Auto 会话在桌面发送、设为项目 Agent 或指派为 Worker 时，可以确认只在原工作区内续接。原线程和工作目录保留，Codex 仍按需审批并保持网络受限。工作区外的 `$TMPDIR`、`/tmp` 和原有受保护路径仍在可写范围之外。取消确认会保留草稿或候选选择。会话、权限或当前写入者变化时，AgentKib 重新核对。配对客户端会看到「临时目录受限」状态，确认在电脑上的 AgentKib 完成。
 
-### 跟随 Codex 桌面端（2026-11-02）
+### 跟随 Codex 桌面端
 
-Codex 每条会话只允许一个进程写入。ChatGPT 桌面端用自己启动的 app-server 打开会话后会一直持有写锁（不显示的会话约 3 小时后才退订），AgentKib 的 `thread/resume` 因此被拒绝。为了不必分支或退出桌面端，AgentKib 像 VS Code 插件那样作为 follower 加入桌面端的本地 IPC：订阅 owner 的实时状态，把发送、停止和审批交给 owner 执行，对话内容由桌面端写入。
+普通会话可从本机桌面显式请求跟随。宿主先核对启动号、会话修订、原生会话和工作区，确认同一线程的外部写锁仍被持有，再向 `<CODEX_HOME>/ipc/ipc.sock` 查询窗口 owner。若已运行的 Codex 桌面端仍持有锁但没有窗口接手，只有这次显式请求可以请它打开该线程。等待过程中会复核写锁文件是否换代，打开后仍须由同一条会话的有效 owner 应答。只浏览、刷新能力、发送或派工不会打开 Codex 桌面端。移动端和配对 Web 无法发起跟随选择。
 
-- **何时跟随**：仅在 `live`／`capabilities` 发现写锁被其他进程持有、且没有其他阻断原因时尝试。连接 `<CODEX_HOME>/ipc/ipc.sock`，按原生 ID 做 owner discovery；成功后 `live` 返回 `executionMode: "codex-follower"`、`executionLocation: "external"`、`ownershipReason: null` 和 `workspaceId`。非 macOS、找不到 owner（例如锁在 CLI 或其他进程手里）、版本或协议不符、连接失败时显示 `codex-owner-busy` 占用提示并保留可编辑草稿，5 秒内不重复尝试，不向界面透出跟随失败的细节。写锁空闲时照常走托管链路。
-- **桌面端还占着、但没有窗口在用**：桌面端的页面离开一条会话后，app-server 仍然加载着它、持有写锁，可以长达数小时没有任何窗口应答 owner discovery。这时只要桌面端（ChatGPT.app 或 Codex.app 的主进程）正在运行，`live` 仍报 `ownershipReason: "codex-owner-busy"`，但 `sendEnabled: true` 并带 `ownerHandoff: true`，`capabilities` 只开放发送和附件；桌面与 Web 显示输入框和“在 Codex 中打开 · 发送时连接”。发送时 AgentKib 先照常尝试续接，被写锁挡住后用 `open -g codex://threads/<id>` 请桌面端在后台（不抢焦点）打开这条会话，最多等 8 秒（`AGENTKIB_CODEX_HANDOFF_TIMEOUT_MS` 可改）找到 owner，再按上面的跟随链路把消息交给它，回执与跟随发送相同（`executionMode: "codex-follower"`）。只有发送会请桌面端打开：在 AgentKib 里打开、浏览会话不会让桌面端的页面跳动。桌面端没在运行时不打开链接（打开会启动 App），也不抢写锁、不自己续接；桌面端没有接手时这条消息不发出，草稿保留，一分钟内不再提供“发送时连接”。
-- **项目 Agent 派工**：`worker_send` 重新检查写锁并查询 owner。IPC 确认没有窗口 owner 时，已获准的派工可以请正在运行的桌面端在后台打开原线程，再把消息交给报告了 owner 的窗口。这一路直接跟随桌面端执行，不申请本地 writer。若请求打开失败，返回 `codex-desktop-thread-open-failed`；打开后仍无 owner，返回 `codex-desktop-owner-missing`，可先在桌面端手动打开对应线程再试。socket 缺失、拒绝连接或连接超时返回 `codex-desktop-ipc-unavailable`。此时需要确认桌面端的 Codex IPC 已可连接（可打开对应线程或重启桌面端）；若仍不可用，释放写锁后可改由 AgentKib 托管续接。安装或对端身份不符、协议不兼容会各自拒绝；最低版本要求仍适用。查活仍只在有活动轮次证据时主动连接。连接后，`worker_read` 列出等待用户处理的问题和审批，主控会收到对应汇报。
+跟随许可只保存在本次宿主进程，绑定同一会话、工作区和外部写锁文件。会话成为主控或 Worker 时，许可失效并断开。写入前会重核归属与锁。仍在册的主控和 Worker 使用 AgentKib 的受管进程，遇外部写者按占用拒绝。Codex 桌面端未运行、没有匹配的窗口或不支持 IPC 时，保留占用提示和草稿。
+
 - **可用操作**：开放发送、停止和审批，命令与文件审批采用 owner 提供的决定。附件与发送条件相同，图片作为原生 `localImage`，其他文件作为文件引用文本。分支照常可用，删除受原生写锁约束。当前 owner 的模型、强度、目录及同一安装的模型表均已核实时，空闲或运行中都可以为下一轮修改模型和强度。写入后的回执需与 owner 的设置回读和会话快照一致。Fast、权限、Plan、追加、队列、压缩、目标、归档和问答在 Codex 中处理。已确认跟随后可以重命名。AgentKib 在同一 CODEX_HOME 启动临时 app-server，核实会话和工作区，经 `thread/name/set` 写入并读回。此操作不续接会话，也不取得原生写锁。原生确认写入后，即使读回名称已被覆盖，也按成功结清。回执或读回失败时，临时进程确认关闭后按「结果未确认」结清，会话可继续操作。重启遗留的跟随改名回执由该会话的回执恢复流程结清，通常发生在首次开启控制读取实时状态或能力时。同号请求沿用原结果。能力无法确认时菜单项置灰。继续执行使用这条会话的原生策略和沙箱设置。
 - **状态与历史**：follower 只推送实时状态（运行状态、轮次、审批、流式文字）；对话内容仍以 250ms 快照从原生 rollout 读取，避免同一消息以两种身份重复出现。
-- **生命周期**：最多同时跟随 8 条会话；有 follower 时桌面端不会退订这条会话，所以没有订阅者且闲置 30 秒后断开跟随。owner 变化或断开时关闭连接，重新核对写锁：锁已释放则回到托管链路，发送时自动续接；不会在两条链路之间自动重发消息。
+- **生命周期**：最多同时跟随 8 条会话；有 follower 时桌面端不会退订这条会话，所以没有订阅者且闲置 30 秒后断开跟随。owner 变化或断开时关闭连接，重新核对写锁：锁已释放后已受管会话可恢复原托管链路，外部会话继续只读。两条链路之间禁止自动重发。
 - **授权与回执**：主机继续核对工作区、设备权限、LAN 范围和回执访问。设置变更携带当前 owner 的 `writeScope` 和状态修订号，派发时再次校验。owner 明确拒绝时，AgentKib 保留当前设置。owner 确认已应用后，AgentKib 从同一 owner 的新快照和模型读取接口核对模型与强度，再确认成功。应用结果未知时保留回执供复核。发送、停止和审批沿用各自已有的原生证据。
 - **版本**：基础 follower 仍按 Desktop 最低版本 `26.917.62051` 和 IPC 方法契约校验。模型和强度写入依据已验证安装中的方法声明和实时回包，要求 `thread-follower-read-model-settings` v1 与 `thread-follower-update-thread-settings` v2。状态流按消息结构、增量顺序和会话身份判断兼容性。历史验收涵盖跟随发送、停止、审批与图片发送。见 [跟随 Codex 桌面端验收](../../qa/codex-desktop-follow-2026-11-02.md)及[二期 2b 验收](../../qa/dsh-integration-phase2b-2026-11-05.md)。
 - **限制**：只支持 macOS；桌面端必须已经加载这条会话；两端同时发送的竞争（RACE-022）、桌面端中途退出后的真实切换尚未实机验收。
@@ -77,7 +75,9 @@ Web 的模型、服务档位、策略和资源能力取自当前 app-server 的�
 
 ## 原 ID 自动续接与退出
 
-没有本机活动 runner 时，发送自动准备并续接同一原生 thread ID；源索引与 rollout 元数据共同验证 ID 和工作区。专用 app-server 在同一 canonical CODEX_HOME 上调用官方 thread/resume，由 Codex 自己原子获取每线程 writer lock。原 writer 未退出时，若 Codex 桌面端报告了这条会话的 owner，打开页面即改为跟随（见上文）；若桌面端仍运行且明确没有窗口应答，发送时尝试连接。暂时无法跟随时返回 `codex-owner-busy`，输入框保留草稿并继续检查写锁。需要分支时可从会话操作菜单发起。AgentKib 不停止共享 daemon、不删除 native lock、不复制 CODEX_HOME，也不默认 fork。原生 active goal 等恢复风险及未知结果仍按内部规则阻断，不因省去用户确认而放行。
+受管会话没有本机活动 runner 时，发送重新核对索引和 rollout 中的原生 ID、工作区和目录，再在同一 canonical CODEX_HOME 调用官方 `thread/resume`。由 Codex 原生取得每线程写锁。外部持锁时保留草稿，返回 `codex-owner-busy`。需要续做只读会话时可显式分叉。原生 active goal、未知回执和既有恢复风险继续阻断。
+
+空闲回收只关闭 AgentKib 的进程并释放租约，保留受管归属。普通受管会话空闲且没有待发或未确认工作时，可用既有的「交还」操作切回只读历史。旧宿主回收时留下的 `released: true` 加空闲快照仍识别为受管，明确交还的记录继续只读。
 
 Codex 应用或 CLI 正在执行的轮次只用于显示。目录只看 `thread-writer-locks/` 里有锁文件的线程：锁被持有，并且 rollout 里最后开始的一轮还没有 `task_complete` 或 `turn_aborted`，才给会话加 `externalTurn: { status: "running", startedAt }`。只看最后开始的一轮，是因为分支和子代理线程的 rollout 开头带着父线程没有结束的轮次。锁未被持有，说明打开线程的客户端已经退出；锁文件比这一轮新，说明这一轮属于先前退出的客户端（Codex 释放时删除锁文件，新进程第一次取锁时清掉无人持有的旧文件）；rollout 超过 6 小时没有写入也不算运行。每条 rollout 第一次只读末尾 8 MiB，之后只读新增部分；末尾没有轮次事件时，用新版 Codex 自己的 `thread_history_*.sqlite` 轮次记录补齐，读不到就不显示。AgentKib 自己的 runner 在场时不显示这个字段；live 状态在 `codex-owner-busy` 时带同一字段。它不改变 `continuation`、发送、分支和占用裁决。
 

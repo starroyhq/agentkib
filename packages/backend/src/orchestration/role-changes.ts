@@ -1,6 +1,30 @@
+import type { DatabaseSync } from "node:sqlite";
+import { withManagedLedgerReader } from "../managed-ledger";
+
 type Listener = (sessionId: string) => void;
 
 const listeners = new Map<string, Set<Listener>>();
+
+export function registeredWorker(database: DatabaseSync, sessionId: string): boolean {
+  return !!database
+    .prepare(`SELECT 1 FROM orchestration_leads, json_each(orchestration_leads.record, '$.lanes') AS lane
+      WHERE CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END = ? LIMIT 1`)
+    .get(sessionId);
+}
+
+/** Read assignments, including unfamiliar stored lane shapes, without migrating the ledger. */
+export function registeredProjectAgentMember(dataDir: string, sessionId: string): boolean {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
+        return false;
+      return (
+        !!database.prepare("SELECT 1 FROM orchestration_leads WHERE session_id=?").get(sessionId) ||
+        registeredWorker(database, sessionId)
+      );
+    }) ?? false
+  );
+}
 
 export function observeRoleChanges(dataDir: string, listener: Listener): () => void {
   const registered = listeners.get(dataDir) ?? new Set<Listener>();

@@ -8,10 +8,11 @@ export function persistIdleCodexRetirement(
   dataDir: string,
   record: ManagedRecord,
   hasRegisteredLead?: (sessionId: string) => boolean,
+  strongOwnership = false,
 ): void {
   const started = performance.now();
   try {
-    record.released ||= !hasRegisteredLead?.(record.id);
+    if (!strongOwnership) record.released ||= !hasRegisteredLead?.(record.id);
   } catch {
     // Preserve the durable ownership when the registry cannot be read.
     recordLocalRuntimeTrace({

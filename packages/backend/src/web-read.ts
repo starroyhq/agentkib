@@ -88,6 +88,12 @@ export type { LaneObserver } from "./sessions/lane-observer";
 
 const requestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("catalog") }).strict(),
+  z.strictObject({
+    operation: z.literal("codex-follow-desktop"),
+    sessionId: z.string().min(1).max(256),
+    runtimeBootId: z.string().min(1).max(256),
+    expectedRevision: z.number().int().nonnegative(),
+  }),
   z.object({ operation: z.literal("context"), sessionId: z.string().min(1).max(256) }).strict(),
   z
     .object({ operation: z.literal("resume-command"), sessionId: z.string().min(1).max(256) })
@@ -981,6 +987,7 @@ export class WebReadRequests {
 
   async #request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
     const request = requestSchema.parse(value);
+    if (request.operation === "codex-follow-desktop") return this.#codex.followDesktop(request);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
       const managed = readManagedRecords(this.dataDir, this.store).find(
         (record) => record.id === request.sessionId,

@@ -68,6 +68,7 @@ import {
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
+import { withPersonStopEffect } from "./sessions/person-stop";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { ProviderPolicyControl } from "./sessions/provider-policy-control";
 import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
@@ -820,6 +821,7 @@ export class WebReadRequests {
           request.sessionId,
           result,
           request.experimentalEnabled === true,
+          provider !== this.dshProvider,
         )),
       },
     };
@@ -850,6 +852,11 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const sessionId = value.sessionId;
+      const withQueueStop = <T>(run: () => T) =>
+        withPersonStopEffect(value, run, (id) => {
+          if (provider === this.#codex) this.#codex.stopUserQueue(id);
+          else this.#serialQueue.stopUserQueue(id);
+        });
       const observeSettings = (reply: Promise<unknown>) =>
         value.operation === "settings"
           ? this.#serialQueue.observeSettings(sessionId, reply)
@@ -877,16 +884,20 @@ export class WebReadRequests {
           this.#antigravity.control(value, check, restrictNativePolicy);
         return delegated && value.operation === "send" && beforeWorkerDispatch
           ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
-          : observeSettings(control(report?.beforeDispatch ?? beforeWorkerDispatch));
+          : observeSettings(
+              withQueueStop(() => control(report?.beforeDispatch ?? beforeWorkerDispatch)),
+            );
       }
       if (value.operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
-        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+        return withQueueStop(() =>
+          this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
+        );
       const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
       if (provider === this.#devin && beforeDispatch)
         return observeSettings(this.#devin.control(value, beforeDispatch));
-      return observeSettings(provider.control(value));
+      return observeSettings(withQueueStop(() => provider.control(value)));
     });
   }
 

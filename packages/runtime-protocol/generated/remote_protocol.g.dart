@@ -106,6 +106,9 @@ abstract final class AgentKibRemoteContract {
     "live": {
       "blockIdentityProjection": "blockIdentityProjection",
     },
+    "session": {
+      "stopPausesQueue": "stop-pauses-queue",
+    },
     "device": {
       "send": "send",
       "approve": "approve",

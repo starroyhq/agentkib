@@ -19,6 +19,7 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
   validateSessionActionSnapshot,
@@ -47,6 +48,7 @@ import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexUsageLimits } from "../../../packages/backend/src/agents/codex/usage-limits";
+import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
@@ -2667,6 +2669,88 @@ describe("Codex start probes", () => {
 });
 
 describe("Codex queued messages", () => {
+  it("does not advertise the stop behavior for a native-only queue", async () => {
+    const f = fixture();
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "Native input" })).toMatchObject({
+      accepted: true,
+    });
+    expect(f.methods).toContain("thread/queue/add");
+    expect(
+      await f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+    ).not.toHaveProperty(["features", "stop-pauses-queue"]);
+  });
+
+  it.each(["person", "automation", "stale"] as const)(
+    "pauses a managed host queue only at native dispatch of a person's stop (%s)",
+    async (scenario) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Queued input" })).toMatchObject({
+        accepted: true,
+      });
+      const capabilities = () =>
+        f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+      expect(await capabilities()).toMatchObject({
+        features: {
+          "stop-pauses-queue": { available: true },
+          "queue-resume": { available: false },
+        },
+      });
+      const live = await f.live();
+      const stop = {
+        operation: "stop",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        turnId: live.turnId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: scenario === "stale" ? Number(live.revision) + 1 : live.revision,
+        experimentalEnabled: true,
+      };
+      const host = new ClaudeHostStateStore(f.root, String(live.runtimeBootId));
+      const [queueKey] = host.keysWithPrefix(`serial-session-queue:${sessionId}:`);
+      expect(queueKey).toBeDefined();
+      let atInterrupt: unknown;
+      f.intercept((method) => {
+        if (method !== "turn/interrupt") return;
+        atInterrupt = host.peek(queueKey!);
+        return {};
+      });
+      const run = () => f.web.managedControl(stop);
+      const notify = vi.fn();
+      if (scenario === "stale") {
+        await expect(withPersonStop(stop, run, notify)).rejects.toThrow(
+          "stale-or-disabled-control",
+        );
+        expect(notify).not.toHaveBeenCalled();
+        expect(f.methods).not.toContain("turn/interrupt");
+        expect(await queue()).toMatchObject({ paused: false });
+        return;
+      }
+      const result = await (scenario === "automation" ? run() : withPersonStop(stop, run, notify));
+      expect(result).toMatchObject({ accepted: true });
+      if (scenario === "automation") {
+        expect(atInterrupt).toMatchObject({ paused: false, reason: null });
+        return;
+      }
+      expect(notify).toHaveBeenCalledExactlyOnceWith(sessionId, "stop", true);
+      expect(atInterrupt).toMatchObject({ paused: true, reason: "cancelled" });
+      f.servers.at(-1)!.complete({ status: "interrupted" });
+      expect(await capabilities()).toMatchObject({
+        features: { "queue-resume": { available: true } },
+      });
+      expect(await f.send({ operation: "queue-resume" })).toMatchObject({ accepted: true });
+      expect(await withPersonStop(stop, run, notify)).toMatchObject({ accepted: true });
+      expect(await queue()).toMatchObject({ paused: false, reason: null });
+      expect(f.methods.filter((method) => method === "turn/interrupt")).toHaveLength(1);
+    },
+  );
+
   async function mixedQueue() {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");

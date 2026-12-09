@@ -662,6 +662,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
   }
 
+  stopUserQueue(id: string) {
+    this.#hostQueue.serial.stopUserQueue(id);
+  }
   #assertHostQueueEnqueue(id: string, restricted: boolean) {
     if (this.#restartingWorkers.has(id)) throw new Error("worker-restart-in-progress");
     const current = readCodexHostQueueRecord(this.host.dataDir, id);

@@ -7231,6 +7231,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const { sessionId } = await create(f.owner);
         const turn = randomUUID();
         await control(f.owner, sessionId, "send", { requestId: turn, text: "Running Worker" });
+        expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
+          features: { "stop-pauses-queue": { available: true } },
+        });
         const queued = await control(f.owner, sessionId, "queue-add", { text: "Next Worker task" });
         const request = { operation: "stop", sessionId, requestId: randomUUID(), turnId: turn };
         const stop = () => control(f.owner, sessionId, "stop", request);

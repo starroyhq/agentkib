@@ -69,6 +69,7 @@ import type {
   ControlReceipt,
   Live,
   ProjectAgentState,
+  SessionCapabilities,
   SessionActionBody,
   SessionActionResult,
 } from "../../web-client/src/index.ts";
@@ -77,6 +78,41 @@ import type { ConversationTaskSummary } from "../../web-client/src/task-summary.
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("only host queues with the declared stop behavior opt into the P31 controls", () => {
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/queue-pause-on-person-stop.json", import.meta.url), "utf8"),
+  ) as {
+    runningHostQueue: SessionCapabilities;
+    stoppedHostQueue: {
+      capabilities: SessionCapabilities;
+      queue: { paused: boolean; requiresResume: boolean; reason: string };
+    };
+    unconfirmedHostQueue: {
+      capabilities: SessionCapabilities;
+      queue: { paused: boolean; requiresResume: boolean; reason: string };
+    };
+    olderHost: SessionCapabilities;
+    unsupportedMode: SessionCapabilities;
+  };
+  const key = REMOTE_CAPABILITIES.session.stopPausesQueue;
+  assert.equal(samples.runningHostQueue.features[key]?.available, true);
+  assert.equal(samples.runningHostQueue.features["queue-resume"]?.available, false);
+  assert.equal(samples.stoppedHostQueue.capabilities.features[key]?.available, true);
+  assert.equal(samples.stoppedHostQueue.capabilities.features["queue-resume"]?.available, true);
+  assert.equal(samples.stoppedHostQueue.queue.paused, true);
+  assert.equal(samples.stoppedHostQueue.queue.requiresResume, true);
+  assert.equal(samples.stoppedHostQueue.queue.reason, "cancelled");
+  assert.equal(samples.unconfirmedHostQueue.capabilities.features[key]?.available, true);
+  assert.equal(samples.unconfirmedHostQueue.queue.paused, true);
+  assert.equal(
+    samples.unconfirmedHostQueue.capabilities.features["queue-resume"]?.available,
+    false,
+  );
+  assert.equal(samples.olderHost.features[key], undefined);
+  assert.equal(samples.olderHost.features["queue-pause"]?.available, true);
+  assert.equal(samples.unsupportedMode.features[key], undefined);
+});
 
 test("session activity samples separate host order and stable panel grouping", () => {
   const samples = JSON.parse(

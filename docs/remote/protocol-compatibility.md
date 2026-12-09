@@ -16,6 +16,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
 
+人工停止随带的宿主队列暂停由会话能力 `features["stop-pauses-queue"].available` 声明。只在值为 `true` 时收起独立的手动暂停入口。显示主按钮 ▶ 还须确认会话已空闲、队列已暂停，且现有 `features["queue-resume"].available` 为 `true`。能力缺席、为 `false` 或暂时无法读取时，保留现有入口和判断。支持的宿主在人工停止派发时同步暂停有待发项的宿主队列，使用 `cancelled`，已有更强的暂停原因时沿用原原因。恢复沿用 `queue-resume`。旧客户端仍可调用 `queue-pause`。原生待发队列继续遵循原生行为。 [共享样例](../../packages/runtime-protocol/test/fixtures/queue-pause-on-person-stop.json)
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
 D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)

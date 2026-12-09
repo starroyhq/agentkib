@@ -118,7 +118,7 @@ export class CodexHostQueue {
     return {
       ...host,
       ...(quotaHeld() &&
-        !host.paused && { paused: true, requiresResume: false, reason: "usage-limit" }),
+        (!host.paused || host.reason === "cancelled") && { paused: true, reason: "usage-limit" }),
       data: data.slice(0, limit),
       complete: native.complete && data.length <= limit,
       nextCursor: null,

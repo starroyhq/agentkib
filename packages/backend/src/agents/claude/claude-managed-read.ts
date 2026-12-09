@@ -9,7 +9,6 @@ import {
   mayAttachClaudeTerminalLead,
   type VerifyClaudeTerminalLead,
 } from "./claude-terminal-lead";
-import type { ClaudeSendPhase } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -261,12 +260,14 @@ import {
   supportsClaudeVersion,
 } from "./claude-version";
 import {
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   CLAUDE_CREATION_PERMISSION_MODES,
   claudeInputCommandRefusal,
   claudeModelOption,
   isClaudeCommandRefusal,
   type ClaudeCommandEntry,
+  type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import {
   claudeDesktopClaims,
@@ -6171,6 +6172,8 @@ export class ClaudeManagedReadOwner {
     const map: Record<string, boolean> = {
       send: version && controls && continuable && live.sendEnabled === true,
       stop: writable && live.stopEnabled === true,
+      [REMOTE_CAPABILITIES.session.stopPausesQueue]:
+        writable && supportsClaudeVersion(this.#version?.value ?? "", "2.1.286"),
       steer: writable && live.status === "running" && live.activity !== "compacting",
       approve:
         writable &&

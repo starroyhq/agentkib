@@ -460,9 +460,9 @@ export class SessionIndex {
       this.store.status(workspaceId).map((status) => [status.agent, status]),
     );
     refresh.remaining = this.#due(workspaceId, { force, codexOnly });
-    let normalizedOwner: ReturnType<SessionStore["owner"]> | undefined;
     for (const agent of agents) {
       this.#assertCurrent(epoch);
+      if (!this.store.canAttributeTo(workspaceId)) return this.store.list(workspaceId);
       if (
         !force &&
         !(agent === "codex" && pendingClassification) &&
@@ -508,15 +508,12 @@ export class SessionIndex {
       if (!this.store.canAttributeTo(workspaceId)) return this.store.list(workspaceId);
       this.#reportSkippedRecords(listing.issues);
       if (!listing.sourceFailed) {
-        const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
-          ? (normalizedOwner ??= this.store.owner(workspaceId))
-          : undefined;
         this.store.sync(
           workspaceId,
           agent,
           this.#managed(agent, listing.sessions),
           !listing.incomplete,
-          owner,
+          undefined,
           listing.retainedMetadataIds,
         );
       }

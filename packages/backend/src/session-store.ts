@@ -415,6 +415,15 @@ export class SessionStore {
       .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }))
       .filter(({ path }) => !explicit || !this.ownership.nonProjectDirectory?.(path));
   }
+  attributableWorkspaceFor(cwd: string) {
+    const directory = canonicalize(cwd);
+    const workspaces = this.explicitCatalog()
+      ? this.registeredWorkspaces()
+      : this.attributableWorkspaces();
+    const owner = workspaces.find(({ path }) => withinLexical(directory, path));
+    return owner && this.canAttributeTo(owner.id) ? owner : undefined;
+  }
+
   owner(workspace: string, attributable?: readonly AttributableWorkspace[]): SessionOwner {
     if (this.explicitCatalog()) return { id: workspace, aliases: [] };
     const root = sessionWorkspaceRoot(this.workspacePath(workspace));

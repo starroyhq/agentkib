@@ -12,6 +12,7 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { isSessionOperation, sessionQuerySchema } from "../../sessions/routing";
 import { validateDeepSeekHarnessControl } from "../../sessions/validate/deepseek-harness";
+import type { SessionStore } from "../../session-store";
 import { isDshHostQueueOperation } from "./dsh-host-queue";
 import type { DshBridge } from "./dsh-bridge";
 
@@ -28,6 +29,25 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   readonly createOperation = "dsh-create";
   readonly typed = this;
   readonly #routes = new Map<string, Route>();
+
+  indexCatalogReports(store: SessionStore, workspaceIds: readonly string[]): boolean {
+    const bridge = this.bridge;
+    if (!bridge) return false;
+    // The report's binding determines ownership. Only visible registrations are refreshed.
+    const visible = new Map(store.attributableWorkspaces().map(({ id, path }) => [id, path]));
+    let changed = false;
+    for (const workspaceId of new Set(workspaceIds)) {
+      const directory = visible.get(workspaceId);
+      if (!directory) continue;
+      try {
+        store.sync(workspaceId, this.agent, bridge.list(directory).sessions, true);
+        changed = true;
+      } catch {
+        // A vanished workspace or closed store can be reconciled by the next scan.
+      }
+    }
+    return changed;
+  }
 
   runningSessionIds(): Iterable<string> {
     return this.bridge?.runningSessionIds() ?? [];

@@ -21,7 +21,7 @@ import { dirname, join } from "node:path";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
-import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspace-store";
+import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspaces/explicit-prefill";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
@@ -796,6 +796,35 @@ describe.skipIf(process.platform !== "darwin")(
       expect(unindexed.body).toEqual({
         error: "bridge-auto-unavailable",
         reason: "session-not-indexed",
+      });
+
+      const dormant = join(workspace, "dormant");
+      mkdirSync(dormant);
+      const store = new BackendStore(join(directory, "data", "agentkib.db"));
+      try {
+        store.sql.run(
+          "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+          "dormant",
+          dormant,
+          "Dormant",
+          "healthy",
+          "2026-10-16T00:00:00Z",
+        );
+        store.sql.run(
+          "INSERT INTO workspace_sources(workspace_id,agent,evidence) VALUES ('workspace','','manual')",
+        );
+        store.sql.run(
+          "INSERT INTO schema_meta(key,value) VALUES (?, 'complete')",
+          explicitWorkspacePrefillKey,
+        );
+      } finally {
+        store.close();
+      }
+      const hidden = await autoPair(randomUUID(), dormant);
+      expect(hidden.status).toBe(409);
+      expect(hidden.body).toEqual({
+        error: "bridge-auto-unavailable",
+        reason: "workspace-not-registered",
       });
     });
 

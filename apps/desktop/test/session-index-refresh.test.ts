@@ -151,6 +151,80 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("recomputes the normalized owner when an enclosing workspace becomes attributable mid-scan", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "ak-index-attribution-"));
+  const nested = path.join(root, "nested");
+  mkdirSync(nested);
+  writeFileSync(path.join(root, "AGENTS.md"), "Synthetic project marker");
+  const db = new DatabaseSync(":memory:");
+  cleanup.push(
+    () => rmSync(root, { recursive: true, force: true }),
+    () => db.close(),
+  );
+  migrateSharedSchema(db);
+  const sql = new Sql(db);
+  const workspaces = [
+    { id: "outer", path: root },
+    { id: "nested", path: nested },
+  ];
+  for (const { id, path: directory } of workspaces)
+    sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,'healthy',?)",
+      id,
+      directory,
+      id,
+      new Date().toISOString(),
+    );
+  let visible = workspaces.slice(1);
+  const store = new SessionStore(
+    sql,
+    (id) => workspaces.find((workspace) => workspace.id === id)!.path,
+    undefined,
+    undefined,
+    { attributableWorkspaces: () => visible },
+  );
+  const hermesStarted = deferred<void>();
+  const hermesListing = deferred<NativeListing>();
+  const listings: Partial<Record<SessionAgent, () => Promise<NativeListing>>> = {
+    "open-claw": async () => ({ sessions: [native("open-claw", "earlier")], incomplete: false }),
+    hermes: () => {
+      hermesStarted.resolve();
+      return hermesListing.promise;
+    },
+  };
+  const index = new SessionIndex(
+    store,
+    {
+      list: async (agent) => listings[agent]?.() ?? { sessions: [], incomplete: false },
+    },
+    () => true,
+  );
+  cleanup.push(() => index.close());
+
+  const scan = index.refresh({ workspaceId: "nested", force: true });
+  await hermesStarted.promise;
+  expect(store.get(store.id("open-claw", "earlier"))?.workspace_id).toBe("nested");
+  visible = workspaces;
+  hermesListing.resolve({ sessions: [native("hermes", "later")], incomplete: false });
+  await scan;
+  expect(store.get(store.id("hermes", "later"))?.workspace_id).toBe("outer");
+});
+
+it("stops reading subsequent providers when a completed slice becomes dormant", async () => {
+  const list = vi.fn(async () => ({ sessions: [native("codex", "indexed")], incomplete: false }));
+  const f = fixture(list);
+  let attributable = true;
+  vi.spyOn(f.store, "canAttributeTo").mockImplementation(() => attributable);
+  const sync = f.store.sync.bind(f.store);
+  vi.spyOn(f.store, "sync").mockImplementation((...args) => {
+    sync(...args);
+    attributable = false;
+  });
+  await f.index.refresh({ workspaceId: "workspace", force: true });
+  expect(list).toHaveBeenCalledOnce();
+  expect(f.store.get(f.store.id("codex", "indexed"))?.workspace_id).toBe("workspace");
+});
+
 describe("listener-driven directory refresh", () => {
   const empty: NativeCatalogListing = { sessions: [], incomplete: false };
   const change = (file: string) => nativeChange([{ agent: "codex", paths: [file] }]);

@@ -55,6 +55,7 @@ import {
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspaces/explicit-prefill";
 import {
   DshQuitAdmission,
   DshQuitQueueSampling,
@@ -2025,6 +2026,82 @@ describe("DeepSeek Harness bridge", () => {
           subscriptionId: subscription.subscriptionId,
         });
       }
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "does not reparent a DSH report from a dormant registration",
+    async () => {
+      const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-attribution-")));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const database = path.join(root, "data", "agentkib.db");
+      const parent = path.join(root, "workspace");
+      const child = path.join(parent, "nested");
+      const agentkibHome = path.join(root, "agentkib-home");
+      mkdirSync(path.dirname(database));
+      mkdirSync(child, { recursive: true });
+      const store = new BackendStore(database);
+      cleanups.push(() => store.close());
+      for (const [id, directory] of [
+        ["parent", parent],
+        ["child", child],
+      ] as const)
+        store.sql.run(
+          "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+          id,
+          directory,
+          id,
+          "healthy",
+          "2026-10-16T00:00:00Z",
+        );
+      store.sql.run(
+        "INSERT INTO workspace_sources(workspace_id,agent,evidence) VALUES ('parent','','manual')",
+      );
+      store.sql.run(
+        "INSERT INTO schema_meta(key,value) VALUES (?, 'complete')",
+        explicitWorkspacePrefillKey,
+      );
+      writeFileSync(
+        path.join(path.dirname(database), "preferences.json"),
+        JSON.stringify({ session_index_enabled: true }),
+      );
+      vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+      vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+      const backend = new TypeScriptBackend({
+        HOME: root,
+        USERPROFILE: root,
+        AGENTKIB_HOME: agentkibHome,
+        AGENTKIB_DSH_PLUGIN_DIR: "",
+        CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+        CODEX_HOME: path.join(root, ".codex"),
+        DSH_HOME: path.join(root, ".dsh"),
+        PATH: "/usr/bin:/bin",
+      });
+      cleanups.push(() => backend.close());
+      const init = await backend.handleAsync({
+        jsonrpc: "2.0",
+        id: "initialize",
+        method: "backend.initialize",
+        params: { dataDir: path.dirname(database) },
+      });
+      expect(init.error).toBeUndefined();
+      const dsh = fakeDsh(child);
+      dsh.create("session-a", "Synthetic nested session");
+      const plugin = createBridge(dsh.ctx, {
+        roots: [agentkibHome],
+        dshVersion: "0.2.1-rc.5",
+        discoveryMs: 50,
+        debounceMs: 10,
+      });
+      cleanups.push(() => {
+        plugin.close();
+        dsh.close();
+      });
+      await until(() => [...plugin.hosts.values()].some((host) => host.watch.has("session-a")));
+
+      const sessionId = store.sessions.id("deepseek-harness", "session-a");
+      expect(store.sessions.get(sessionId)).toBeNull();
+      expect(store.getWorkspace("child")).toMatchObject({ id: "child", path: child });
     },
   );
 

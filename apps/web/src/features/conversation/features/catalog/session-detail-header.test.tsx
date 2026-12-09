@@ -7,6 +7,7 @@ import {
   DelegationPausedSlot,
   isDelegationPaused,
   SessionDetailHeader,
+  SessionInfoGroup,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
@@ -23,6 +24,29 @@ const renderSlot = (onResume?: () => void, failure?: string) =>
     </SessionPlatformProvider>,
   );
 
+it("omits unresolved sources in Session info and shows readable titles", () => {
+  const current = {
+    ...session(undefined),
+    forked_from_session_id: "fixture-fork-source",
+    spawned_by_session_id: "fixture-spawn-source",
+  };
+  const info = (sourceTitle: (id: string) => string | undefined) => (
+    <SessionPlatformProvider platform={webSessionPlatform}>
+      <SessionInfoGroup session={{ current, locale: "en-US", online: true, sourceTitle }} />
+    </SessionPlatformProvider>
+  );
+  const { rerender } = render(info(() => undefined));
+  fireEvent.click(screen.getByText("More details", { selector: "summary" }));
+  expect(screen.queryByText("Forked from")).not.toBeInTheDocument();
+  expect(screen.queryByText("Spawned from")).not.toBeInTheDocument();
+  expect(screen.queryByText(/fixture-(fork|spawn)-source/)).not.toBeInTheDocument();
+
+  rerender(info((id) => (id === current.forked_from_session_id ? "Visible source" : undefined)));
+  expect(screen.getByText("Forked from")).toBeVisible();
+  expect(screen.getByText("Visible source")).toBeVisible();
+  expect(screen.queryByText("Spawned from")).not.toBeInTheDocument();
+});
+
 describe("paused delegation on the session page", () => {
   it("shows 委派已暂停 with 恢复, which resumes it", () => {
     const resume = vi.fn();
@@ -36,6 +60,18 @@ describe("paused delegation on the session page", () => {
     renderSlot(undefined, "操作未完成");
     expect(screen.getByRole("button", { name: "恢复委派" })).toBeDisabled();
     expect(screen.getByText("操作未完成")).toBeVisible();
+  });
+
+  it("shows a Worker relationship only when its source can be resolved", () => {
+    const worker = session({ role: "worker", leadId: "private-parent", name: "worker-fixture" });
+    const header = (sourceTitle: () => string | undefined) => (
+      <SessionDetailHeader session={worker} locale="en-US" sourceTitle={sourceTitle} />
+    );
+    const { container, rerender } = render(header(() => undefined));
+    expect(container.querySelector('[data-orchestration="worker"]')).toBeNull();
+    expect(screen.queryByText(/private-parent/)).not.toBeInTheDocument();
+    rerender(header(() => "Visible Lead"));
+    expect(screen.getByText("Worker · Delegated by Visible Lead")).toBeVisible();
   });
 
   it("is paused only while not recovering by itself, and the header then drops its line", () => {

@@ -14,6 +14,8 @@ import { withinIdentity } from "../files";
 import { lexicalPathIdentity } from "../paths";
 import { invalidParams } from "../rpc";
 import { catalogRequestParams, isCatalogRecord } from "../session-catalog-stream";
+import type { BackendStore } from "../store";
+import { catalogAliasOwners, retainCatalogAliases } from "./catalog-aliases";
 
 export interface CatalogSelection {
   workspaces: ReadonlySet<string>;
@@ -81,7 +83,8 @@ export async function readScopedCatalog(
       if ("error" in outcome) throw outcome.error;
       return {
         scope: { boot, registry: revision, attribution, workspaces: [...workspaces] },
-        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces),
+        // A scoped read may skip other workspaces before constructing its catalog.
+        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces, new Map()),
       };
     }
     if (boot !== before.boot) break;
@@ -94,6 +97,7 @@ export function projectCatalog(
   result: unknown,
   { workspaces, agents }: CatalogSelection,
   registrations: ScopeRegistry["workspaces"],
+  verifiedAliases?: ReadonlyMap<string, string | null>,
 ) {
   if (
     !isCatalogRecord(result) ||
@@ -101,6 +105,7 @@ export function projectCatalog(
     !Array.isArray(result.sessions)
   )
     throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+  const aliases = verifiedAliases ?? catalogAliasOwners(result.sessions);
   const visibleWorkspace = (id: unknown) => typeof id === "string" && workspaces.has(id);
   const visibleAgent = (agent: unknown) =>
     typeof agent === "string" && (!agents || agents.has(agent));
@@ -156,7 +161,9 @@ export function projectCatalog(
           ? { ...row, checkout: { ...checkout, primary_path: null } }
           : row;
       }),
-    sessions: sessions.map((row) => scopedSessionLinks(row, visibleIds, visiblePath)),
+    sessions: sessions.map((row) =>
+      scopedSessionLinks(retainCatalogAliases(row, aliases), visibleIds, visiblePath, aliases),
+    ),
     ...(issues?.length ? { sourceIssues: issues } : {}),
     ...(incomplete && { incompleteSources: incomplete }),
     ...(coverage && { taskSummarySourceCoverage: coverage }),
@@ -167,14 +174,9 @@ function scopedSessionLinks(
   row: Record<string, unknown>,
   visibleIds: ReadonlySet<string>,
   visiblePath: (location: unknown) => boolean,
+  aliases: ReadonlyMap<string, string | null>,
 ) {
-  // A catalog row proves its own registration. Native aliases require a separate identity check.
-  const {
-    indexedSessionId: _alias,
-    indexedSessionIds: _aliases,
-    orchestrationDeleteProtected: _deleteProtected,
-    ...scoped
-  } = row;
+  const { orchestrationDeleteProtected: _deleteProtected, ...scoped } = row;
   for (const name of ["forked_from_session_id", "spawned_by_session_id"]) {
     const linked = scoped[name];
     if (typeof linked !== "string" || visibleIds.has(linked)) continue;
@@ -187,10 +189,25 @@ function scopedSessionLinks(
     isCatalogRecord(scoped.orchestration) &&
     scoped.orchestration.role === "worker" &&
     (typeof scoped.orchestration.leadId !== "string" ||
-      !visibleIds.has(scoped.orchestration.leadId))
+      !visibleIds.has(aliases.get(scoped.orchestration.leadId) ?? scoped.orchestration.leadId))
   )
     delete scoped.orchestration;
   if (isCatalogRecord(scoped.worktree) && !visiblePath(scoped.worktree.path))
     delete scoped.worktree;
   return scoped;
+}
+
+export function scopedCatalogWorkspaces(store: BackendStore, workspaces: ReadonlySet<string>) {
+  return store.sql
+    .rows(
+      `SELECT id, name, canonical_path FROM workspaces
+       WHERE id IN (SELECT value FROM json_each(?))
+       ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`,
+      JSON.stringify([...workspaces]),
+    )
+    .map(({ id, name, canonical_path }) => ({
+      id: String(id),
+      name: String(name),
+      path: String(canonical_path),
+    }));
 }

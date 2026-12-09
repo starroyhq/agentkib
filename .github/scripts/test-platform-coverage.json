@@ -90,6 +90,7 @@
   "apps/desktop/test/context-skill-visibility.test.ts": {"jobs": ["safety"]},
   "apps/desktop/test/cursor-native-recovery.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/devin-managed.test.ts": {"jobs": ["desktop", "macos"]},
+  "apps/desktop/test/devin-resume-command.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/devin-sessions.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/devin-usage.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/devin-web-read.test.ts": {"jobs": ["desktop"]},

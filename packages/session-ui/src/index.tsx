@@ -57,7 +57,11 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
+export {
+  resolveSessionProvider,
+  sessionProviderControlsDisabled,
+  sessionProviderPolicyDisabled,
+} from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -128,11 +132,21 @@ export {
 } from "./conversation/sessions/session-composer-controls";
 export { PendingCenter, type PendingCenterCopy } from "./conversation/sessions/pending-center";
 export { UserTodoProvider, useUserTodos } from "./user-todo/use-user-todos";
-export { UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
+export {
+  useUserTodoItemState,
+  userTodoReceiptWord,
+  type UserTodoAction,
+  type UserTodoFeedback,
+} from "./user-todo/use-user-todo-item-state";
+export { UserTodoCard } from "./user-todo/user-todo-card";
+export { compareUserTodos, UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
 export { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 export { userTodoCopy } from "./user-todo/user-todo-copy";
 export { publishUserTodoUpdate } from "./user-todo/user-todo-observation";
-export { SessionDetailsDialog } from "./conversation/catalog/session-details-dialog";
+export {
+  SessionDetailsDialog,
+  SessionInfoGroup,
+} from "./conversation/catalog/session-details-dialog";
 export {
   SessionManagementRowMenu,
   SessionPinnedMark,
@@ -169,6 +183,10 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export {
+  WorkerRoleEditor,
+  type WorkerRoleEditorComponents,
+} from "./conversation/sessions/worker-role-editor";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,
@@ -329,9 +347,24 @@ export {
   type InteractionDockProps,
   type InteractionNotice,
   type InteractionNoticeTone,
+  type InteractionStaleState,
   type QuestionDockItem,
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
+export {
+  createTerminalGoneStore,
+  TERMINAL_GONE_DURATION_MS,
+  terminalGoneAuthScope,
+  TerminalGoneStoreProvider,
+  useOptionalTerminalGoneStore,
+  useTerminalGoneInteractions,
+  useTerminalGoneStore,
+  type TerminalGoneBucketSnapshot,
+  type TerminalGoneInteractions,
+  type TerminalGoneInteractionsOptions,
+  type TerminalGoneState,
+  type TerminalGoneStore,
+} from "./interaction-terminal-gone";
 export {
   answerProblem,
   answerRequestBody,
@@ -402,7 +435,12 @@ export {
 } from "./home-sessions";
 export { codexPolicyLabel } from "./agents/codex/permissions";
 export { dshPolicyLabel } from "./agents/deepseek-harness/permissions";
-export { sessionContinuationRegistration } from "./agents/session-continuation";
+export {
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
+  type ResumeCommandScope,
+  type SessionContinuationRegistration,
+} from "./agents/session-continuation";
 export type { PermissionLabel as PolicyLabel } from "./agents/session-permissions";
 export { commandPrompt, type CommandPromptRequest } from "./command-prompts";
 export {
@@ -459,6 +497,21 @@ export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
+  WorkerDisplayNameProvider,
+  canonicalWorkerSessionId,
+  createWorkerDisplayNameResolver,
+  resolveWorkerDisplayName,
+  resolveWorkerRoleChangeName,
+  useWorkerDisplayNames,
+  type ResolveWorkerDisplayOptions,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+  type WorkerDisplaySession,
+  type WorkerDisplayTeamMember,
+  type WorkerRoleChangeMember,
+} from "./worker-display-name";
+export {
   WorkerReportCard,
   WorkerReportGroup,
   WORKER_REPLY_COLLAPSE_CHARS,
@@ -496,10 +549,12 @@ export {
 } from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
+  classifyInteractionRefusal,
   sessionControlRefusalReason,
   createSessionControl,
   type ControlKind,
   type ControlNotice,
+  type InteractionRefusalCardState,
   type NotDispatchedReason,
 } from "./session-control";
 export {
@@ -557,7 +612,12 @@ export { SessionActivitiesProvider, SessionActivityButton } from "./session-acti
 export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
-export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";
+export {
+  formatShortRelativeTime,
+  projectAgentCopy,
+  workerModelSummary,
+  type ProjectAgentCopy,
+} from "./project-agent-copy";
 export {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,

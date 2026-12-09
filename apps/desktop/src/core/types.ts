@@ -3,7 +3,6 @@ import type {
   ConversationCompactionTrigger,
   ConversationEventKind,
   ConversationReadState,
-  SessionProjectAgentCapabilities,
 } from "@agentkib/runtime-protocol";
 import type { AppUpdateAvailability } from "../../electron/api/app-updates";
 export type {
@@ -1234,6 +1233,8 @@ export interface AppNavigationRequest {
   configure_popover?: boolean;
   /** With page "sessions": the session to open, once the session list has it. */
   session_id?: string;
+  /** With page "sessions" and `session_id`: the turn to scroll to via source-jump. */
+  turn_id?: string;
   /** The first message of a session the menu bar just created; that session's composer sends it. */
   draft?: string;
 }
@@ -1258,7 +1259,8 @@ export interface ConversationSessionSummary {
   };
   /** A turn that the Codex app or CLI runs now; display only, never a control. */
   externalTurn?: { status: "running"; startedAt: string | null } | null;
-  /** Verified index identities that route to this managed session. */
+  /** Verified index identities for matching a session to its directory row. */
+  indexedSessionId?: string;
   indexedSessionIds?: string[];
   remote?: RemoteRecordSource;
   id: string;
@@ -1276,8 +1278,8 @@ export interface ConversationSessionSummary {
   forked_from_session_id?: string;
   availability: SessionAvailability;
   worktree?: SessionWorktree;
-  /** Host-projected Project Agent lead/worker capabilities for the current host platform. */
-  projectAgent?: SessionProjectAgentCapabilities;
+  /** Stable Provider roles when the host includes them in the catalog. */
+  projectAgent?: import("@agentkib/runtime-protocol").SessionProjectAgentCapabilities;
   /** A Project Agent, or a Worker one directs; absent otherwise and on older hosts. */
   orchestration?: SessionOrchestration;
 }
@@ -1311,6 +1313,7 @@ export interface ConversationEvent {
   turn_id?: string;
   message_phase?: MessagePhase;
   claude_update_summary?: import("@agentkib/web-client").ConversationEvent["claude_update_summary"];
+  worker_reports?: import("@agentkib/web-client").ConversationEvent["worker_reports"];
   timestamp?: string;
   /** Present on compaction boundaries. Unknown means the native record did not report a trigger. */
   compaction_trigger?: ConversationCompactionTrigger;

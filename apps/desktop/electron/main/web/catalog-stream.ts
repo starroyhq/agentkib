@@ -1,3 +1,8 @@
+import {
+  catalogAliasOwners,
+  isCatalogAliasRow,
+  retainCatalogAliases,
+} from "@agentkib/backend/catalog-aliases";
 import { PROJECT_AGENT_HOST_PLATFORM } from "@agentkib/backend/project-agent-platform";
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import {
@@ -217,11 +222,17 @@ export function projectRemoteCatalog(
 ): unknown {
   const sessions = snapshotField(catalog, "sessions");
   if (!Array.isArray(sessions)) return catalog;
+  const aliases = catalogAliasOwners(sessions);
   return {
     ...(catalog as Record<string, unknown>),
     sessions: sessions
       .filter((session) => snapshotField(session, "origin") !== "auxiliary")
-      .map((session) => projectRemoteRow(session, platform)),
+      .map((session: unknown) =>
+        projectRemoteRow(
+          isCatalogAliasRow(session) ? retainCatalogAliases(session, aliases) : session,
+          platform,
+        ),
+      ),
   };
 }
 

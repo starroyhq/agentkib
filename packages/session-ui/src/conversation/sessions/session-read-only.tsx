@@ -2,7 +2,7 @@ import { SessionContinuationReadOnly } from "../../session-continuation";
 import type { Access, ConversationSessionSummary, WebClient } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import { useCallback } from "react";
-import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import { sessionResumeCommandLoader } from "../../agents/session-continuation";
 
 export function SessionReadOnly({
   session: { selected, current, client, access, locale },
@@ -20,7 +20,7 @@ export function SessionReadOnly({
   local?: boolean;
 }) {
   const currentId = current?.id;
-  const resume = sessionContinuationRegistration(current?.agent)?.loadResumeCommand;
+  const resume = sessionResumeCommandLoader(current?.agent, { local: local === true });
   const accessStatus = access?.status;
   const deviceId = access?.device?.id;
   const loadCommand = useCallback(

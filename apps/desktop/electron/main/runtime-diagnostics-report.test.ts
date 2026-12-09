@@ -79,6 +79,52 @@ describe("local runtime diagnostics report", () => {
     expect(JSON.stringify(report)).not.toMatch(/private prompt|"pid"/);
   });
 
+  it("exports only the allowlisted quit validation fields and bounds recent samples", async () => {
+    const [file] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(file!), { recursive: true });
+    const validation = row("claude-quit-validation", {
+      stage: "before-write",
+      check: "transcript-tail",
+      outcome: "refused",
+      requestFingerprint: "ab".repeat(8),
+    });
+    await writeFile(
+      file!,
+      ndjson(
+        ...Array.from({ length: 51 }, (_, i) => ({
+          ...validation,
+          at: AT + i,
+          path: "/private/example",
+          token: "private-token",
+          expected: "private-digest",
+          observed: "private-text",
+          sessionId: SESSION,
+        })),
+        { ...validation, check: "private-unknown-check" },
+        { ...validation, stage: "private-unknown-stage" },
+        { ...validation, outcome: "private-unknown-outcome" },
+        { ...validation, at: AT + 51, requestFingerprint: "private-raw-request" },
+      ),
+    );
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts).toMatchObject({ "claude-quit-validation": 52 });
+    const sample = {
+      stage: "before-write",
+      check: "transcript-tail",
+      outcome: "refused",
+    };
+    expect(report.recentClaudeQuitValidations).toEqual([
+      { ...sample, at: AT + 51 },
+      ...Array.from({ length: 49 }, (_, i) => ({
+        ...sample,
+        at: AT + 50 - i,
+        requestFingerprint: "ab".repeat(8),
+      })),
+    ]);
+    expect(JSON.stringify(report)).not.toContain("private-");
+    expect(JSON.stringify(report)).not.toContain(SESSION);
+  });
+
   it("exports fixed catalog dimensions and per-minute delays without storing identifiers", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });

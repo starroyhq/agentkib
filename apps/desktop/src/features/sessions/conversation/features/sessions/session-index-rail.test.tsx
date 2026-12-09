@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SessionDetail } from "@agentkib/session-ui";
+import { SessionDetail, WorkerDisplayNameProvider } from "@agentkib/session-ui";
 import type { ConversationEvent, ConversationSentAttachment } from "@agentkib/web-client";
 import { SessionIndexRail } from "../../../../../../../../packages/session-ui/src/session-index-rail";
 import type { SessionIndexEntry } from "../../../../../../../../packages/session-ui/src/session-index-source";
@@ -382,5 +382,335 @@ describe("loaded session index", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(container.querySelector("[data-session-index-preview]")).toBeNull();
     expect(tabs()).toHaveLength(1);
+  });
+
+  it("shows the resolved Worker conversation title (with disambiguator when colliding) in index rail hover previews", () => {
+    vi.useFakeTimers();
+    const singleReport = report[0]!;
+    const workerSessionId = singleReport.worker_reports!.parts[0]!.workerSessionId;
+    const eventsWithSingle = [
+      first,
+      response,
+      {
+        ...singleReport,
+        worker_reports: {
+          ...singleReport.worker_reports!,
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "sess-index-8f2a",
+              workerRoleLabel: undefined,
+            },
+          ],
+        },
+      },
+      event("report-reply", "agent-message", "Reviewed."),
+      last,
+    ];
+    const viewportRef = createRef<HTMLElement>();
+    const { container, rerender } = render(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "sess-index-8f2a",
+            title: "Auth token refactor",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          { id: workerSessionId, title: "Other worker" },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: eventsWithSingle, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    const rail = within(screen.getByRole("navigation", { name: label }));
+    const reportButton = rail.getByRole("button", { name: "Auth token refactor · Completed" });
+    fireEvent.mouseEnter(reportButton);
+    act(() => vi.advanceTimersByTime(80));
+    expect(container.querySelector("[data-session-index-preview]")?.textContent).toBe(
+      "Auth token refactor · CompletedReviewed.",
+    );
+
+    // Two untitled teammates without known role for the second member -> no speculative suffix.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "sess-index-8f2a",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          {
+            id: "sess-index-1c3d",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: eventsWithSingle, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(rail.getByRole("button", { name: "Untitled session · Completed" })).toBeInTheDocument();
+
+    // Once panel data confirms both untitled teammates have no role -> index hover includes disambiguator suffix.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "sess-index-8f2a",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          {
+            id: "sess-index-1c3d",
+            title: "",
+            orchestration: { role: "worker", leadId: "session", name: "worker-2" },
+          },
+        ]}
+        panelWorkers={[
+          { sessionId: "sess-index-8f2a", roleLabel: null },
+          { sessionId: "sess-index-1c3d", roleLabel: null },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: eventsWithSingle, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      rail.getByRole("button", { name: "Untitled session · 8f2a · Completed" }),
+    ).toBeInTheDocument();
+
+    // Unauthorized entries across separate batches keep plain worker-1 in the index rail without leaking ID fragments.
+    const unauthEvents: ConversationEvent[] = [
+      first,
+      {
+        ...singleReport,
+        id: "unauth-report-1",
+        worker_reports: {
+          reportId: "unauth-1",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "missing-12aa",
+              workerName: "worker-1",
+              workerRoleLabel: undefined,
+            },
+          ],
+        },
+      },
+      event("mid-reply", "agent-message", "Between reports."),
+      {
+        ...singleReport,
+        id: "unauth-report-2",
+        worker_reports: {
+          reportId: "unauth-2",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "missing-41bb",
+              workerName: "worker-1",
+              workerRoleLabel: undefined,
+            },
+          ],
+        },
+      },
+      last,
+    ];
+    rerender(
+      <WorkerDisplayNameProvider leadId="session" untitled="Untitled session" sessions={[]}>
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: unauthEvents, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(rail.getAllByRole("button", { name: "worker-1 · Completed" })).toHaveLength(2);
+    expect(rail.queryByRole("button", { name: /12aa|41bb/ })).not.toBeInTheDocument();
+
+    // Batched index heading compares only within the same batch, ignoring same-title team members outside it.
+    const batchedWithOutsideTeamPeer: ConversationEvent[] = [
+      first,
+      {
+        ...singleReport,
+        id: "batched-report-1",
+        worker_reports: {
+          reportId: "batch-1",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-batch-1111",
+              workerName: "worker-1",
+              workerRoleLabel: "Backend",
+            },
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-batch-2222",
+              workerName: "worker-2",
+              workerRoleLabel: "Frontend",
+            },
+          ],
+        },
+      },
+      event("lead-between-batch", "agent-message", "Checking outside peer."),
+      {
+        ...singleReport,
+        id: "outside-team-peer",
+        worker_reports: {
+          reportId: "outside-1",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-outside-3333",
+              workerName: "worker-3",
+              workerRoleLabel: "Backend",
+            },
+          ],
+        },
+      },
+      last,
+    ];
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "team-batch-1111",
+            title: "Code review",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          {
+            id: "team-batch-2222",
+            title: "Frontend delivery",
+            orchestration: { role: "worker", leadId: "session", name: "worker-2" },
+          },
+          {
+            id: "team-outside-3333",
+            title: "Code review",
+            orchestration: { role: "worker", leadId: "session", name: "worker-3" },
+          },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: batchedWithOutsideTeamPeer, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      rail.getByRole("button", { name: "Code review · 2 Worker reports" }),
+    ).toBeInTheDocument();
+    expect(
+      rail.getByRole("button", { name: "Code review · 3333 · Completed" }),
+    ).toBeInTheDocument();
+    expect(rail.queryByRole("button", { name: /Code review · 1111/ })).not.toBeInTheDocument();
   });
 });

@@ -25,6 +25,7 @@ export type LaneHost = {
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
+  dispatchHistoryChanged?(leadId: string): void;
   projectAgentPlatform?: NodeJS.Platform;
   antigravityAcpEnabled?: boolean;
   providerEnabled?(agent: string | undefined): boolean;
@@ -42,6 +43,8 @@ export type LaneHost = {
     request: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
+    /** Register the dispatch only if this creates a send instead of resuming one. */
+    beforeNewSend?: () => void,
   ): Promise<unknown>;
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,

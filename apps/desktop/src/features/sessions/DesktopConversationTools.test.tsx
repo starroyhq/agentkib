@@ -542,8 +542,11 @@ describe("desktop window conversation tools", () => {
       if (!toolbar) throw new Error("Missing session window toolbar");
       await user.click(within(toolbar).getByRole("button", { name: tr("common.moreActions") }));
       await user.click(await screen.findByRole("menuitem", { name: "Session actions…" }));
-      expect(await screen.findByRole("dialog", { name: "Session actions" })).toBeVisible();
-      expect(screen.getByRole("button", { name: "Details" })).toBeVisible();
+      const dialog = await screen.findByRole("dialog", { name: "Session actions" });
+      expect(dialog).toBeVisible();
+      expect(within(dialog).queryByRole("button", { name: "Details" })).toBeNull();
+      expect(within(dialog).getByRole("heading", { name: "Session info" })).toBeVisible();
+      expect(within(dialog).getByText("More details")).toBeVisible();
       expect(mutations(f)).toEqual([]);
     },
   );
@@ -563,7 +566,9 @@ describe("desktop window conversation tools", () => {
     const rename = within(dialog).getByRole("button", { name: "Rename" });
     expect(rename).toBeDisabled();
     fireEvent.click(rename);
-    expect(within(dialog).getByRole("button", { name: "Details" })).toBeEnabled();
+    expect(within(dialog).queryByRole("button", { name: "Details" })).toBeNull();
+    expect(within(dialog).getByRole("heading", { name: "Session info" })).toBeVisible();
+    expect(within(dialog).getByText("More details")).toBeVisible();
     expect(f.request.mock.calls.some(([path]) => /^(files\/|artifacts)/.test(path))).toBe(false);
     expect(mutations(f)).toEqual([]);
   });

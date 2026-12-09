@@ -3,9 +3,11 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent, WorkerReportPart } from "@agentkib/web-client";
+import { displaySessionTitle } from "@agentkib/session-catalog";
 import { AgentMark } from "@agentkib/agent-identity";
 import {
   SessionTranscript,
+  WorkerDisplayNameProvider,
   workerReportBadgeAndTone,
   workerReportSummaryText,
 } from "@agentkib/session-ui";
@@ -265,5 +267,771 @@ describe("Worker report cards in SessionTranscript", () => {
     expect(collapse).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(collapse);
     expect(screen.queryByText("Question 2: fruit")).not.toBeInTheDocument();
+  });
+
+  it("resolves conversation titles from the authorized catalog across single, batched, renamed, removed, empty, and missing workers", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const compactEvent: ConversationEvent = {
+      ...completed,
+      id: "compact-ended",
+      worker_reports: {
+        reportId: "compact-1",
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "sess-auth-8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: "后端",
+            reply: undefined,
+          },
+        ],
+      },
+    };
+    const { rerender } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        displayTitle={displaySessionTitle}
+        sessions={[
+          {
+            id: "sess-auth-8f2a",
+            title: "登录鉴权改造",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[compactEvent]} />
+      </WorkerDisplayNameProvider>,
+    );
+    const compactRegion = screen.getByRole("region", { name: "Worker 汇报：登录鉴权改造" });
+    expect(within(compactRegion).getByText("登录鉴权改造")).toBeVisible();
+    expect(within(compactRegion).getByText("后端")).toBeVisible();
+    expect(within(compactRegion).queryByText("worker-1")).not.toBeInTheDocument();
+    expect(compactRegion.querySelector("[data-worker-disambiguator]")).toBeNull();
+
+    // Renamed and removed from Lead orchestration, still in catalog: updates live to the new title.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        displayTitle={displaySessionTitle}
+        sessions={[{ id: "sess-auth-8f2a", title: "OAuth 令牌刷新" }]}
+      >
+        <SessionTranscript {...baseProps} events={[compactEvent]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：OAuth 令牌刷新" })).toBeInTheDocument();
+    expect(screen.queryByText("worker-1")).not.toBeInTheDocument();
+
+    // Empty or internal-wrapper title follows displaySessionTitle ("未命名会话"), not worker-N.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        displayTitle={displaySessionTitle}
+        sessions={[
+          { id: "sess-auth-8f2a", title: "<environment_context>hidden</environment_context>" },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[compactEvent]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：未命名会话" })).toBeInTheDocument();
+    expect(screen.queryByText("worker-1")).not.toBeInTheDocument();
+
+    // Missing from catalog (deleted, unloaded, or unauthorized): quietly returns worker-N with no "已删除".
+    rerender(
+      <WorkerDisplayNameProvider leadId="lead-1" untitled="未命名会话" sessions={[]}>
+        <SessionTranscript {...baseProps} events={[compactEvent]} />
+      </WorkerDisplayNameProvider>,
+    );
+    const missingRegion = screen.getByRole("region", { name: "Worker 汇报：worker-1" });
+    expect(within(missingRegion).getByText("worker-1")).toBeVisible();
+    expect(missingRegion.textContent).not.toContain("已删除");
+    expect(missingRegion.textContent).not.toContain("deleted");
+  });
+
+  it("omits the role badge when conversation title matches workerRoleLabel ignoring whitespace and case", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const matchedCase: ConversationEvent = {
+      ...completed,
+      id: "dedup-role",
+      worker_reports: {
+        reportId: "dedup-1",
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "sess-arch-1111",
+            workerName: "worker-2",
+            workerRoleLabel: "  Validation ",
+          },
+        ],
+      },
+    };
+    const { container } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[{ id: "sess-arch-1111", title: "validation" }]}
+      >
+        <SessionTranscript {...baseProps} events={[matchedCase]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：validation" })).toBeInTheDocument();
+    expect(container.querySelector("[data-worker-role-label]")).toBeNull();
+  });
+
+  it("disambiguates with muted last-4 sessionId only when display name AND role match in the same team or batch, and truncates long names", () => {
+    const batched = fixture.events.find((event) => event.id === "batch-mixed")!;
+    const [p0, p1, p2] = batched.worker_reports!.parts;
+    const sameNameDifferentRole: ConversationEvent = {
+      ...batched,
+      id: "batch-diff-role",
+      worker_reports: {
+        reportId: "batch-diff-role",
+        parts: [
+          {
+            ...p1,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: "主审",
+          },
+          {
+            ...p2,
+            workerSessionId: "session-bbbb1c3d",
+            workerName: "worker-2",
+            workerRoleLabel: "复审",
+          },
+        ],
+      },
+    };
+    const { container, rerender } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "session-aaaa8f2a",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "session-bbbb1c3d",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[sameNameDifferentRole]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+    expect(screen.getByText("主审")).toBeVisible();
+    expect(screen.getByText("复审")).toBeVisible();
+
+    // Same display name (untitled) and both without role -> append muted last 4 chars of sessionId.
+    const sameUntitledNoRole: ConversationEvent = {
+      ...batched,
+      id: "batch-untitled-collision",
+      worker_reports: {
+        reportId: "batch-untitled-collision",
+        parts: [
+          {
+            ...p0,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...p1,
+            workerSessionId: "session-bbbb1c3d",
+            workerName: "worker-2",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...p2,
+            workerSessionId: "session-cccc9999",
+            workerName: "worker-3",
+            workerRoleLabel: "长名字职责",
+          },
+        ],
+      },
+    };
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          { id: "session-aaaa8f2a", title: "" },
+          { id: "session-bbbb1c3d", title: "" },
+          {
+            id: "session-cccc9999",
+            title: "非常长的对话标题用于在合批折叠行里验证单行截断而不会把右侧标签挤掉",
+          },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[sameUntitledNoRole]} />
+      </WorkerDisplayNameProvider>,
+    );
+    const suffixes = [...container.querySelectorAll("[data-worker-disambiguator]")].map(
+      (node) => node.textContent,
+    );
+    // p1 has requiresUser=true and is pinned ahead of p0 by sortWorkerReportEntries.
+    expect(suffixes).toEqual(["· 1c3d", "· 8f2a"]);
+
+    const longNameEl = screen.getByText(
+      "非常长的对话标题用于在合批折叠行里验证单行截断而不会把右侧标签挤掉",
+    );
+    expect(longNameEl.className).toContain("truncate");
+    expect(longNameEl.className).toContain("min-w-0");
+    expect(longNameEl.className).not.toContain("shrink-0");
+    expect(longNameEl.parentElement?.className).not.toContain("shrink-0");
+    expect(screen.getByText("长名字职责").className).toContain("shrink-0");
+
+    // Same display name AND same role label (ignoring outer whitespace & case) -> append muted last-4.
+    const sameNameSameRole: ConversationEvent = {
+      ...batched,
+      id: "batch-same-role",
+      worker_reports: {
+        reportId: "batch-same-role",
+        parts: [
+          {
+            ...p0,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: "Frontend",
+          },
+          {
+            ...p2,
+            workerSessionId: "session-bbbb1c3d",
+            workerName: "worker-2",
+            workerRoleLabel: " frontend ",
+          },
+        ],
+      },
+    };
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          { id: "session-aaaa8f2a", title: "代码审查" },
+          { id: "session-bbbb1c3d", title: "代码审查" },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[sameNameSameRole]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      [...container.querySelectorAll("[data-worker-disambiguator]")].map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["· 8f2a", "· 1c3d"]);
+
+    // Same sessionId appearing twice in one batch must NOT self-collide.
+    const sameSessionTwice: ConversationEvent = {
+      ...batched,
+      id: "batch-same-session",
+      worker_reports: {
+        reportId: "batch-same-session",
+        parts: [
+          {
+            ...p1,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...p2,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+        ],
+      },
+    };
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[{ id: "session-aaaa8f2a", title: "" }]}
+      >
+        <SessionTranscript {...baseProps} events={[sameSessionTwice]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+
+    // Single card does NOT disambiguate when the other teammate in the catalog has unknown role (no panel data and no report on page).
+    const singleUntitled: ConversationEvent = {
+      ...batched,
+      id: "single-team-collision",
+      worker_reports: {
+        reportId: "single-team-collision",
+        parts: [
+          {
+            ...p1,
+            workerSessionId: "session-aaaa8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+        ],
+      },
+    };
+    const teammateSingle: ConversationEvent = {
+      ...batched,
+      id: "single-team-peer",
+      worker_reports: {
+        reportId: "single-team-peer",
+        parts: [
+          {
+            ...p2,
+            workerSessionId: "session-bbbb1c3d",
+            workerName: "worker-2",
+            workerRoleLabel: undefined,
+          },
+        ],
+      },
+    };
+    const separatorUser: ConversationEvent = {
+      id: "user-between-reports",
+      kind: "user-message",
+      content: "继续推进",
+      attachment_count: 0,
+      truncated: false,
+    };
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "session-aaaa8f2a",
+            title: "",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "session-bbbb1c3d",
+            title: "",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[singleUntitled]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：未命名会话" })).toBeInTheDocument();
+    expect(container.querySelector("[data-worker-disambiguator]")).toBeNull();
+
+    // Once the teammate also reports with no role on the page, both current team members disambiguate.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "session-aaaa8f2a",
+            title: "",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "session-bbbb1c3d",
+            title: "",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[singleUntitled, separatorUser, teammateSingle]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      screen.getByRole("region", { name: "Worker 汇报：未命名会话 · 8f2a" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Worker 汇报：未命名会话 · 1c3d" }),
+    ).toBeInTheDocument();
+    expect(
+      [...container.querySelectorAll("[data-worker-disambiguator]")].map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["· 8f2a", "· 1c3d"]);
+  });
+
+  it("invalidates aliases colliding with canonical IDs or claimed by multiple rows, reads singular indexedSessionId, and canonicalizes leadId and suffix", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const reportEvent = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+      workerRoleLabel?: string,
+    ): ConversationEvent => ({
+      ...completed,
+      id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId,
+            workerName,
+            workerRoleLabel,
+          },
+        ],
+      },
+    });
+    const divider: ConversationEvent = {
+      id: "divider-msg",
+      kind: "user-message",
+      content: "下一批",
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    // 1. Alias colliding with another row's canonical ID never hijacks that canonical ID;
+    //    alias claimed by two distinct rows is invalidated for both.
+    const { container, rerender } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "canon-a-1111",
+            title: "真正的 A",
+            indexedSessionId: "shared-alias",
+          },
+          {
+            id: "canon-b-2222",
+            title: "冒领者 B",
+            indexedSessionIds: ["canon-a-1111", "shared-alias"],
+          },
+          {
+            id: "canon-c-4444",
+            title: "冒领者 C",
+            indexedSessionIds: ["shared-alias"],
+          },
+          {
+            id: "claude-canon-3333",
+            title: "Claude 单数字段",
+            indexedSessionId: "claude-old-alias",
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            reportEvent("r-canon", "canon-a-1111", "worker-1"),
+            divider,
+            reportEvent("r-shared", "shared-alias", "worker-2"),
+            { ...divider, id: "divider-2" },
+            reportEvent("r-claude", "claude-old-alias", "worker-3"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：真正的 A" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Worker 汇报：worker-2" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Worker 汇报：Claude 单数字段" }),
+    ).toBeInTheDocument();
+    expect(container.querySelector("[data-worker-disambiguator]")).toBeNull();
+
+    // 2. Canonical leadId comparison + canonical row ID last-4 suffix across old-ID and new-ID cards.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-canon"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "lead-canon",
+            title: "主控",
+            indexedSessionId: "lead-old-alias",
+            orchestration: { role: "lead", workers: 2, paused: false },
+          },
+          {
+            id: "worker-canon-9e0f",
+            title: "代码审查",
+            indexedSessionId: "worker-old-1234",
+            indexedSessionIds: ["worker-old-1234"],
+            orchestration: { role: "worker", leadId: "lead-old-alias", name: "worker-1" },
+          },
+          {
+            id: "worker-peer-7777",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-canon", name: "worker-2" },
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            reportEvent("r-old-id", "worker-old-1234", "worker-1", "主审"),
+            divider,
+            reportEvent("r-new-id", "worker-canon-9e0f", "worker-1", "主审"),
+            { ...divider, id: "divider-peer" },
+            reportEvent("r-peer", "worker-peer-7777", "worker-2", "主审"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    // Both old-ID and new-ID cards of the same Worker must use canonical suffix 9e0f (never 1234).
+    const regions = screen.getAllByRole("region", { name: "Worker 汇报：代码审查 · 9e0f" });
+    expect(regions).toHaveLength(2);
+    expect(screen.queryByRole("region", { name: /1234/ })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Worker 汇报：代码审查 · 7777" }),
+    ).toBeInTheDocument();
+  });
+
+  it("scopes disambiguation to current team or same batch and never disambiguates unauthorized worker-N defaults", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const makeSingle = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+      workerRoleLabel?: string,
+    ): ConversationEvent => ({
+      ...completed,
+      id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId,
+            workerName,
+            workerRoleLabel,
+          },
+        ],
+      },
+    });
+    const divider: ConversationEvent = {
+      id: "user-divider",
+      kind: "user-message",
+      content: "继续",
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    // (a) Unauthorized entries across different batches: worker-1 slot reused twice, neither in catalog -> no suffix!
+    const { container, rerender } = render(
+      <WorkerDisplayNameProvider leadId="lead-1" untitled="未命名会话" sessions={[]}>
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            makeSingle("unauth-1", "missing-sess-12aa", "worker-1"),
+            divider,
+            makeSingle("unauth-2", "missing-sess-41bb", "worker-1"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getAllByRole("region", { name: "Worker 汇报：worker-1" })).toHaveLength(2);
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+    expect(container.textContent).not.toContain("12aa");
+    expect(container.textContent).not.toContain("41bb");
+
+    // (b) Different-batch old reporters (both removed from team, still in catalog with same title) -> no suffix!
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          { id: "removed-12aa", title: "对接支付" },
+          { id: "removed-41bb", title: "对接支付" },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            makeSingle("old-batch-1", "removed-12aa", "worker-1"),
+            divider,
+            makeSingle("old-batch-2", "removed-41bb", "worker-1"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getAllByRole("region", { name: "Worker 汇报：对接支付" })).toHaveLength(2);
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+
+    // (c) Same-batch card: two authorized same-name same-role entries disambiguate, while an unauthorized entry does not.
+    const sameBatchMixed: ConversationEvent = {
+      ...completed,
+      id: "same-batch-mixed",
+      worker_reports: {
+        reportId: "same-batch-mixed",
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "batch-auth-8f2a",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "batch-auth-1c3d",
+            workerName: "worker-2",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "batch-unauth-99ee",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId: "batch-unauth-77ff",
+            workerName: "worker-1",
+            workerRoleLabel: undefined,
+          },
+        ],
+      },
+    };
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          { id: "batch-auth-8f2a", title: "worker-1" },
+          { id: "batch-auth-1c3d", title: "worker-1" },
+        ]}
+      >
+        <SessionTranscript {...baseProps} events={[sameBatchMixed]} />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      [...container.querySelectorAll("[data-worker-disambiguator]")].map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["· 8f2a", "· 1c3d"]);
+    expect(container.textContent).not.toContain("99ee");
+    expect(container.textContent).not.toContain("77ff");
+
+    // (d) Panel data loaded with confirmed role: matching role disambiguates, different role does not.
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "team-a-1111",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "team-b-2222",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+        ]}
+        panelWorkers={[
+          { sessionId: "team-a-1111", roleLabel: null },
+          { sessionId: "team-b-2222", roleLabel: "主审" },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[makeSingle("panel-diff", "team-a-1111", "worker-1")]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Worker 汇报：代码审查" })).toBeInTheDocument();
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "team-a-1111",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "team-b-2222",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+        ]}
+        panelWorkers={[
+          { sessionId: "team-a-1111", roleLabel: null },
+          { sessionId: "team-b-2222", roleLabel: null },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[makeSingle("panel-same", "team-a-1111", "worker-1")]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      screen.getByRole("region", { name: "Worker 汇报：代码审查 · 1111" }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not disambiguate a visible non-team reporter against a current team member sharing title and role", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const makeSingle = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+      workerRoleLabel?: string,
+    ): ConversationEvent => ({
+      ...completed,
+      id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId,
+            workerName,
+            workerRoleLabel,
+          },
+        ],
+      },
+    });
+    const divider: ConversationEvent = {
+      id: "user-divider-non-team",
+      kind: "user-message",
+      content: "继续",
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    const { container } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "team-pay-1111",
+            title: "对接支付",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "former-pay-2222",
+            title: "对接支付",
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            makeSingle("single-member", "team-pay-1111", "worker-1", "后端"),
+            divider,
+            makeSingle("single-former", "former-pay-2222", "worker-2", "后端"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+
+    expect(screen.getAllByRole("region", { name: "Worker 汇报：对接支付" })).toHaveLength(2);
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+    expect(container.textContent).not.toContain("1111");
+    expect(container.textContent).not.toContain("2222");
   });
 });

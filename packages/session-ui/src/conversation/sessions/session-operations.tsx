@@ -1,3 +1,8 @@
+import type {
+  ConversationSessionSummary,
+  ConversationWorkspaceSummary,
+  WebClient,
+} from "@agentkib/web-client";
 import {
   useEffect,
   useState,
@@ -5,15 +10,16 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
   type SessionTerminalPanelProps,
 } from "../../agents/session-connection-panels";
+import type { catalogCopy } from "../../catalog-copy";
 import { SessionDetailOperations } from "../../session-detail-operations";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
+import { SessionInfoGroup } from "../catalog/session-details-dialog";
 import { ProjectAgentPanel, type ProjectAgentPanelClient } from "./project-agent-panel";
 import {
   SessionReceiptRecovery,
@@ -37,12 +43,20 @@ export function SessionOperations({
   session: SessionReceiptRecoveryProps["session"] &
     SessionTerminalPanelProps["session"] &
     Pick<ComponentProps<typeof ProjectAgentPanel>, "choose" | "formatCatalogTime"> & {
-      current?: Pick<
-        ConversationSessionSummary,
-        "id" | "agent" | "title" | "orchestration" | "projectAgent"
-      >;
-      t: ComponentProps<typeof SessionDetailOperations>["labels"];
+      t: ComponentProps<typeof SessionDetailOperations>["labels"] &
+        Readonly<
+          Partial<
+            Record<"agent" | "workspaceId" | "sessionId" | "status" | "unknown" | "scope", string>
+          >
+        >;
+      c?: (typeof catalogCopy)[keyof typeof catalogCopy];
       embedded?: boolean;
+      current?: ConversationSessionSummary;
+      currentWorkspace?: ConversationWorkspaceSummary;
+      sessions?: readonly ConversationSessionSummary[];
+      sourceTitle?: (id: string) => string;
+      liveText?: string;
+      client?: Pick<WebClient, "claudeResumeCommand" | "managedAction" | "receipt" | "request">;
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
     };
   projectAgentClient: ProjectAgentPanelClient;
@@ -53,13 +67,14 @@ export function SessionOperations({
     showTrigger: boolean;
     shortcuts: ReactNode;
     ownership: ReactNode;
+    sessionInfo?: ReactNode;
   }>;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
 }) {
   const platform = useSessionPlatform();
   const { kind, components } = platform;
-  const { t, locale, current, selected, access, capabilities, setModal, embedded } = session;
+  const { t, locale, current, selected, access, capabilities, live, setModal, embedded } = session;
   const provider = resolveSessionProvider(
     current?.id === selected ? current : undefined,
     capabilities,
@@ -77,6 +92,7 @@ export function SessionOperations({
   const Settings = connection?.Settings;
   const Terminal = connection?.terminal?.Panel;
   const managementUnavailable = connectionManagementUnavailableReason(access, locale);
+  const currentLive = live?.sessionId === selected ? live : undefined;
   const panels = useSessionPanels();
   const [localTerminalOpen, setLocalTerminalOpen] = useState(false);
   const terminalOpen = panels?.terminalOpen ?? localTerminalOpen;
@@ -85,6 +101,26 @@ export function SessionOperations({
   useEffect(() => {
     setTerminalOpen(false);
   }, [selected, canOpenTerminal, setTerminalOpen]);
+
+  const sessionInfo = (
+    <SessionInfoGroup
+      active={open}
+      session={{
+        locale,
+        t,
+        c: session.c,
+        current: current?.id === selected ? current : undefined,
+        currentWorkspace: session.currentWorkspace,
+        formatCatalogTime: (value) => (value ? session.formatCatalogTime(value) : ""),
+        sourceTitle: session.sourceTitle,
+        online: session.online,
+        liveText: session.liveText,
+        live,
+        client: session.client,
+        access,
+      }}
+    />
+  );
 
   return (
     <>
@@ -95,13 +131,15 @@ export function SessionOperations({
         embedded={embedded}
         onOpenChange={onOpenChange}
         onShowModal={setModal}
+        sessionInfo={sessionInfo}
         extra={
           <>
             {Settings && (
               <Settings
-                key={managementUnavailable ? "read-only" : "owner"}
+                key={`${managementUnavailable ? "read-only" : "owner"}:${open ? "open" : "closed"}`}
                 locale={locale}
                 unavailableReason={managementUnavailable}
+                live={currentLive}
               />
             )}
             {(provider?.projectAgent?.lead || releaseOnlyLead) &&
@@ -119,6 +157,8 @@ export function SessionOperations({
                   device={access?.device}
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
+                  sessions={session.sessions}
+                  onBeforeOpenTodos={() => onOpenChange(false)}
                   todoSource={
                     current?.id === selected &&
                     !(kind === "desktop" && "remote" in current && current.remote)
@@ -134,7 +174,7 @@ export function SessionOperations({
         }
         controls={
           hasExecutionControls
-            ? (shortcuts) => (
+            ? (shortcuts, info) => (
                 <SessionReceiptRecovery
                   session={session}
                   renderContent={(ownership) => (
@@ -144,6 +184,7 @@ export function SessionOperations({
                       showTrigger={false}
                       shortcuts={shortcuts}
                       ownership={ownership}
+                      sessionInfo={info}
                     />
                   )}
                 />

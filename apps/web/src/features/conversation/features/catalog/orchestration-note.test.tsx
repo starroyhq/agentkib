@@ -8,16 +8,25 @@ afterEach(cleanup);
 
 describe("delegation line", () => {
   it.each([
-    ["zh-CN", "项目 Agent · 已暂停", "Worker api · 委派自 发布计划"],
-    ["zh-Hant", "專案 Agent · 已暫停", "Worker api · 委派自 发布计划"],
-    ["en-US", "Project Agent · Paused", "Worker api · Delegated by 发布计划"],
-    ["ja-JP", "プロジェクト Agent · 一時停止中", "ワーカー api · 委任元 发布计划"],
-  ] as const)("names both roles in %s", (locale, lead, worker) => {
-    expect(orchestrationText({ role: "lead", workers: 2, paused: true }, null, locale)).toBe(lead);
-    expect(
-      orchestrationText({ role: "worker", leadId: "l", name: "api" }, "发布计划", locale),
-    ).toBe(worker);
-  });
+    ["zh-CN", "项目 Agent · 已暂停", "Worker · 委派自 发布计划"],
+    ["zh-Hant", "專案 Agent · 已暫停", "Worker · 委派自 发布计划"],
+    ["en-US", "Project Agent · Paused", "Worker · Delegated by 发布计划"],
+    ["ja-JP", "プロジェクト Agent · 一時停止中", "ワーカー · 委任元 发布计划"],
+  ] as const)(
+    "names both roles in %s without exposing worker slot names",
+    (locale, lead, worker) => {
+      expect(orchestrationText({ role: "lead", workers: 2, paused: true }, null, locale)).toBe(
+        lead,
+      );
+      const workerLine = orchestrationText(
+        { role: "worker", leadId: "l", name: "worker-3" },
+        "发布计划",
+        locale,
+      );
+      expect(workerLine).toBe(worker);
+      expect(workerLine).not.toContain("worker-3");
+    },
+  );
 
   it.each(["usage-limit", "report-undelivered"])(
     "shows only the Project Agent role during automatic %s recovery",
@@ -35,17 +44,18 @@ describe("delegation line", () => {
     },
   );
 
-  it("says only Project Agent while delegation runs, and for a Worker whose lead is not listed", () => {
+  it("says only Project Agent while delegation runs, and omits slot name when a Worker's lead is not listed", () => {
     expect(orchestrationText({ role: "lead", workers: 0, paused: false }, null, "zh-CN")).toBe(
       "项目 Agent",
     );
     render(
       <OrchestrationNote
-        orchestration={{ role: "worker", leadId: "gone", name: "api" }}
+        orchestration={{ role: "worker", leadId: "gone", name: "worker-3" }}
         leadTitle={null}
         locale="zh-CN"
       />,
     );
-    expect(screen.getByText("Worker api · 委派自 项目 Agent")).toBeVisible();
+    expect(screen.getByText("Worker · 委派自 项目 Agent")).toBeVisible();
+    expect(screen.queryByText(/worker-3/)).not.toBeInTheDocument();
   });
 });

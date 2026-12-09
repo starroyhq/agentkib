@@ -115,7 +115,9 @@ export function noticeHandledExternally({
 }): boolean {
   const handledByInteraction =
     (noticeSource === "approve" || noticeSource === "answer") &&
-    !!(live?.approvals.length || live?.questions?.length);
+    (notice === "interactionExpired" ||
+      notice === "interactionHandledElsewhere" ||
+      !!(live?.approvals.length || live?.questions?.length));
   const handledBySettings =
     notice === "notDispatched" &&
     ((agent === "codex" &&

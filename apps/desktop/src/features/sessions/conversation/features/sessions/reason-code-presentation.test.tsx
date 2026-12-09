@@ -230,6 +230,26 @@ describe("reason-code presentation", () => {
       action: "retry",
       actionLabel: "重试",
     });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "zh-CN")).toEqual({
+      phrase: "暂时繁忙",
+      action: "retry",
+      actionLabel: "重试",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "zh-Hant")).toEqual({
+      phrase: "暫時忙碌",
+      action: "retry",
+      actionLabel: "重試",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "ja-JP")).toEqual({
+      phrase: "一時的に混雑しています",
+      action: "retry",
+      actionLabel: "再試行",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "en-US")).toEqual({
+      phrase: "Temporarily busy",
+      action: "retry",
+      actionLabel: "Retry",
+    });
     expect(presentCatalogReadError(new ApiError(413, "response_too_large"), "zh-CN")).toEqual({
       phrase: "会话目录超出读取上限",
       action: "none",

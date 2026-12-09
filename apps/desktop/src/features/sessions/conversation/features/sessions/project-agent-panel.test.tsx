@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { agentName } from "@agentkib/agent-identity";
 import { REMOTE_ERROR_CODES as codes, type UserTodoEntry } from "@agentkib/runtime-protocol";
 import {
+  formatShortRelativeTime,
   ProjectAgentPanel,
   SessionPlatformProvider,
   UserTodoProvider,
+  WorkerDisplayNameProvider,
   validateWorkerRoleDraft,
   workerRolePresets,
   type ProjectAgentPanelClient,
   type SessionPlatform,
+  type WorkerDisplaySession,
 } from "@agentkib/session-ui";
 import {
   ApiError,
@@ -20,6 +24,16 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { cn } from "cn";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
+import { Disclosure, DisclosureSummary } from "@agentkib/ui/disclosure";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@agentkib/ui/dropdown-menu";
 import { Input } from "@agentkib/ui/input";
 import { NativeCheckbox } from "@agentkib/ui/native-checkbox";
 import { desktopProjectAgentClient } from "./project-agent-adapter";
@@ -31,18 +45,62 @@ vi.mock("@/core/desktop", () => ({ desktopApi: () => ({ claude: { request } }) }
 const projectAgent = vi.fn();
 const manageProjectAgent = vi.fn();
 const client = { projectAgent, manageProjectAgent };
-const components = { Button, Input, NativeCheckbox, mergeClassNames: cn };
+const components = {
+  Button,
+  Disclosure,
+  DisclosureSummary,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  Input,
+  NativeCheckbox,
+  mergeClassNames: cn,
+  agentMark: (agent: string) => <span data-mock-agent-mark={agent}>{agent}</span>,
+};
+const historySearch = { agentName };
 type DeviceGrants = Partial<NonNullable<Access["device"]>>;
 
-function DesktopPanel({ locale = "en-US" }: { locale?: string }) {
+function openWorkerMenu(workerName: string) {
+  fireEvent.click(screen.getByRole("button", { name: `More actions for ${workerName}` }));
+}
+
+function openLeadMenu() {
+  fireEvent.click(screen.getByRole("button", { name: "Project Agent actions" }));
+}
+
+function DesktopPanel({
+  locale = "en-US",
+  sessions,
+  providerDisabled,
+  platformComponents,
+}: {
+  locale?: string;
+  sessions?: { id: string; agent: string }[];
+  providerDisabled?: boolean;
+  platformComponents?: Partial<typeof components>;
+}) {
   return (
-    <SessionPlatformProvider platform={{ kind: "desktop", components } as SessionPlatform}>
+    <SessionPlatformProvider
+      platform={
+        {
+          kind: "desktop",
+          components: platformComponents ? { ...components, ...platformComponents } : components,
+          historySearch,
+        } as unknown as SessionPlatform
+      }
+    >
       <ProjectAgentPanel
         locale={locale}
         selected="lead-1"
         choose={choose}
-        formatCatalogTime={() => "3 min ago"}
+        formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
+        providerDisabled={providerDisabled}
+        sessions={sessions}
       />
     </SessionPlatformProvider>
   );
@@ -53,23 +111,31 @@ function WebPanel({
   panelClient = client,
   todoSource,
   releaseOnly,
+  sessions,
+  onOpenTodos,
 }: {
   device: DeviceGrants;
   panelClient?: ProjectAgentPanelClient;
   todoSource?: { id: string; title?: string };
   releaseOnly?: boolean;
+  sessions?: { id: string; agent: string }[];
+  onOpenTodos?: () => void;
 }) {
   return (
-    <SessionPlatformProvider platform={{ kind: "web", components } as SessionPlatform}>
+    <SessionPlatformProvider
+      platform={{ kind: "web", components, historySearch } as unknown as SessionPlatform}
+    >
       <ProjectAgentPanel
         locale="en-US"
         selected="lead-1"
         choose={choose}
-        formatCatalogTime={() => "3 min ago"}
+        formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
         todoSource={todoSource}
         releaseOnly={releaseOnly}
+        sessions={sessions}
+        onOpenTodos={onOpenTodos}
       />
     </SessionPlatformProvider>
   );
@@ -195,6 +261,11 @@ it("lists only the current active Lead's to-dos for a read-only pairing", async 
       <WebPanel device={approved.device ?? {}} todoSource={source} />
     </UserTodoProvider>,
   );
+  // P28 deduplicates the expanded card wall into a compact 1-line jump row counting only active Lead to-dos.
+  const jump = await screen.findByRole("button", { name: /To-dos.*1/ });
+  expect(jump).toBeVisible();
+  expect(screen.queryByRole("article", { name: todo.title })).not.toBeInTheDocument();
+  fireEvent.click(jump);
   const section = await screen.findByRole("region", { name: "To-dos" });
   expect(within(section).getByRole("article", { name: todo.title })).toBeInTheDocument();
   expect(
@@ -408,7 +479,7 @@ it.each([
   { platform: "desktop", read: request, panel: <DesktopPanel /> },
   { platform: "Web", read: projectAgent, panel: <WebPanel device={full} /> },
 ])(
-  "shows model, effort, and speed as a read-only Worker label on $platform",
+  "moves model, effort, and speed off the primary row into expandable Worker details on $platform",
   async ({ read, panel }) => {
     read.mockResolvedValueOnce(
       agent({
@@ -445,10 +516,22 @@ it.each([
     );
     render(panel);
     const label = "GPT Fixture · Extra high · Ultrafast";
-    expect(await screen.findByText(label)).toBeInTheDocument();
-    expect(screen.getByText("Other Fixture · Low")).toBeInTheDocument();
+    expect(await screen.findByText("api")).toBeInTheDocument();
+    // Primary compact row hides low-frequency model configuration until expanded or hovered.
+    expect(screen.queryByText(label)).not.toBeInTheDocument();
+    expect(screen.queryByText("Other Fixture · Low")).not.toBeInTheDocument();
+
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Details" }));
+    expect(screen.getByText(label)).toBeVisible();
     expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
     expect(screen.queryByText("worker-running")).not.toBeInTheDocument();
+    expect(choose).not.toHaveBeenCalled();
+
+    openWorkerMenu("docs");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Details" }));
+    expect(screen.getByText("Other Fixture · Low")).toBeVisible();
+    expect(choose).not.toHaveBeenCalled();
   },
 );
 
@@ -573,7 +656,7 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
       }),
     );
     const { container } = render(<DesktopPanel locale={locale} />);
-    await screen.findByText(/^fixture-0 · /);
+    await screen.findByText("fixture-0");
     expect(
       [...container.querySelectorAll("[data-worker-availability-reason]")].map(
         (chip) => chip.textContent,
@@ -582,7 +665,7 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
   },
 );
 
-it("renders unified Worker status marks: no mark for idle, grey dot for unavailable, amber for waiting, and ring for running", async () => {
+it("renders unified Worker status marks: plain muted idle, amber dot for waiting/unavailable, and spinner for running", async () => {
   request.mockResolvedValueOnce(
     agent({
       workers: [
@@ -606,12 +689,12 @@ it("renders unified Worker status marks: no mark for idle, grey dot for unavaila
     }),
   );
   const { container } = render(<DesktopPanel />);
-  expect(await screen.findByText("wait · Waiting for your approval")).toBeInTheDocument();
+  expect(await screen.findByText("Waiting for your approval")).toBeInTheDocument();
   expect(container.querySelectorAll('[data-worker-status-tone="waiting"]')).toHaveLength(1);
   expect(container.querySelectorAll('[data-worker-status-tone="running"]')).toHaveLength(1);
   const unavailable = container.querySelectorAll('[data-worker-status-tone="unavailable"]');
   expect(unavailable).toHaveLength(1);
-  expect(unavailable[0]).toHaveClass("bg-muted-foreground/70");
+  expect(unavailable[0]).toHaveClass("bg-amber-500");
   expect(unavailable[0]).not.toHaveClass("bg-destructive-icon");
   expect(container.querySelector('[data-worker-status-tone="idle"]')).toBeNull();
   expect(container.querySelector('[data-worker-status-tone="error"]')).toBeNull();
@@ -627,56 +710,72 @@ describe("Project Agent panel on desktop", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("lists workers, opens one, and pauses, resumes or releases delegation", async () => {
-    request.mockResolvedValueOnce(
-      agent({
-        pendingReports: 1,
-        workers: [
-          {
-            name: "api",
-            sessionId: "codex-1",
-            status: "awaiting-approval",
-            title: "Fix login",
-            lastReportAt: "2026-11-13T08:00:00.000Z",
-          },
-        ],
-      }),
-    );
-    render(<DesktopPanel />);
-    await act(async () => undefined);
-    expect(screen.getByText("1 worker · 1 report waiting")).toBeInTheDocument();
-    expect(screen.getByText("api · Waiting for your approval")).toBeInTheDocument();
-    expect(screen.getByText("Fix login · reported 3 min ago")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    expect(choose).toHaveBeenCalledWith("codex-1");
-    request.mockResolvedValueOnce(agent({ paused: true, reason: "auto-turn-limit" }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
-    });
-    expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
-    expect(
-      screen.getByText(
-        "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
-      ),
-    ).toBeInTheDocument();
-    request.mockResolvedValueOnce(agent());
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
-    });
-    expect(request).toHaveBeenLastCalledWith({ operation: "lead-resume", sessionId: "lead-1" });
-    fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
-    expect(
-      screen.getByText("Stop being a Project Agent? The workers stay as ordinary sessions."),
-    ).toBeInTheDocument();
-    request.mockResolvedValueOnce({ lead: null });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
-    });
-    expect(request).toHaveBeenLastCalledWith({ operation: "lead-release", sessionId: "lead-1" });
-    expect(screen.queryByText("Project Agent")).not.toBeInTheDocument();
+  it("lists workers, opens one by whole-row click, and pauses, resumes or releases delegation", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-13T08:03:00.000Z"));
+      request.mockResolvedValueOnce(
+        agent({
+          pendingReports: 1,
+          workers: [
+            {
+              name: "api",
+              sessionId: "codex-1",
+              status: "awaiting-approval",
+              title: "Fix login",
+              lastReportAt: "2026-11-13T08:00:00.000Z",
+            },
+          ],
+        }),
+      );
+      render(<DesktopPanel sessions={[{ id: "codex-1", agent: "codex" }]} />);
+      await act(async () => undefined);
+      expect(screen.getByText("1 worker")).toBeInTheDocument();
+      expect(screen.getByText("1 report waiting")).toBeInTheDocument();
+      expect(screen.getByText("api")).toBeInTheDocument();
+      expect(screen.getByText("Waiting for your approval")).toBeInTheDocument();
+      expect(screen.getByText("Fix login")).toBeInTheDocument();
+      expect(screen.getByText("3m")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Open" })).not.toBeInTheDocument();
+      expect(document.querySelector('[data-mock-agent-mark="codex"]')).not.toBeNull();
+
+      const row = document.querySelector<HTMLElement>('[data-worker-row="codex-1"]')!;
+      fireEvent.click(row);
+      expect(choose).toHaveBeenCalledWith("codex-1");
+
+      request.mockResolvedValueOnce(agent({ paused: true, reason: "auto-turn-limit" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
+      });
+      expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
+      expect(
+        screen.getByText(
+          "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
+        ),
+      ).toBeInTheDocument();
+      request.mockResolvedValueOnce(agent());
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+      });
+      expect(request).toHaveBeenLastCalledWith({ operation: "lead-resume", sessionId: "lead-1" });
+
+      openLeadMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Stop being a Project Agent" }));
+      expect(
+        screen.getByText("Stop being a Project Agent? The workers stay as ordinary sessions."),
+      ).toBeInTheDocument();
+      request.mockResolvedValueOnce({ lead: null });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop being a Project Agent" }));
+      });
+      expect(request).toHaveBeenLastCalledWith({ operation: "lead-release", sessionId: "lead-1" });
+      expect(screen.queryByText("Project Agent")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("stops a worker's turn, lets a worker go, and changes what it may do", async () => {
+  it("stops a worker's turn without opening it, removes via solid overflow menu, and changes settings", async () => {
     const working = {
       name: "api",
       sessionId: "codex-1",
@@ -695,19 +794,26 @@ describe("Project Agent panel on desktop", () => {
     );
     render(<DesktopPanel />);
     await act(async () => undefined);
+    expect(screen.getByText("2 workers · 1 running")).toBeInTheDocument();
     // Only a worker whose turn runs offers to stop it.
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
     request.mockResolvedValueOnce(agent({ workers: [{ ...working, stopEnabled: false }] }));
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     });
+    expect(choose).not.toHaveBeenCalled();
     expect(request).toHaveBeenLastCalledWith({
       operation: "lead-worker-stop",
       worker: "codex-1",
       sessionId: "lead-1",
     });
-    // Letting one go asks first, and says what stays.
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    // Letting one go is tucked at the bottom of the overflow menu and confirms inline.
+    expect(screen.queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+    openWorkerMenu("api");
+    const removeItem = await screen.findByRole("menuitem", { name: "Remove" });
+    expect(removeItem).toHaveAttribute("data-variant", "destructive");
+    fireEvent.click(removeItem);
+    expect(choose).not.toHaveBeenCalled();
     expect(
       screen.getByText(
         "Remove api from this Project Agent? Its session stays as an ordinary session, it no longer reports here, and its place is free.",
@@ -733,8 +839,9 @@ describe("Project Agent panel on desktop", () => {
     expect(
       screen.getByText("Assign workers from the desktop session directory."),
     ).toBeInTheDocument();
-    // A legacy host response can carry old settings. Only delegation settings are editable.
-    fireEvent.click(screen.getByRole("button", { name: "Change settings…" }));
+    // Only delegation settings are editable via the lead overflow menu.
+    openLeadMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Change settings…" }));
     expect(screen.queryByRole("group", { name: "Workspaces workers may use" })).toBeNull();
     expect(
       screen.queryByRole("checkbox", { name: "Let workers use Codex auto-review" }),
@@ -784,7 +891,7 @@ describe("Project Agent panel on desktop", () => {
       sessionId: "lead-1",
       scope: update,
     });
-    expect(screen.getByRole("button", { name: "Change settings…" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Project Agent actions" })).toBeInTheDocument();
   });
 
   it("shows unreadable queue state when Worker removal rolls back", async () => {
@@ -795,7 +902,8 @@ describe("Project Agent panel on desktop", () => {
     );
     render(<DesktopPanel />);
     await act(async () => undefined);
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
     request.mockRejectedValueOnce(
       Object.assign(new Error("AgentKib command failed"), {
         data: { detail: codes.projectAgentFailed, reason: codes.workerStateUnavailable },
@@ -877,18 +985,33 @@ describe("Project Agent panel on desktop", () => {
         toolsReady: null,
       },
     });
-    render(<DesktopPanel />);
+    render(<DesktopPanel sessions={[{ id: "codex-1", agent: "codex" }]} />);
     expect(await screen.findByText("Backend Engineer")).toBeInTheDocument();
     expect(document.querySelector("[data-lead-tools-ready]")).toBeNull();
-    expect(screen.getByText("Fix login · reported 3 min ago")).toBeInTheDocument();
-    expect(screen.getByText("Terminal")).toBeInTheDocument();
+    expect(screen.getByText("Fix login")).toBeInTheDocument();
+    // Terminal location is tucked inside expandable details rather than cluttering the primary row.
+    expect(screen.queryByText(/Terminal/)).not.toBeInTheDocument();
     expect(screen.getByText("Disconnected")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stop" })).toBeDisabled();
+
+    // Expand Worker details via overflow menu to inspect Terminal location and full report timestamp.
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Details" }));
+    const detailPanel = document.querySelector<HTMLElement>(
+      '[data-worker-detail-panel="codex-1"]',
+    )!;
+    expect(within(detailPanel).getByText("Terminal (Codex)")).toBeVisible();
+    expect(within(detailPanel).getByText("2026/12/07 13:51:04")).toBeVisible();
+
+    // Role changes start collapsed inside a 1-line disclosure.
+    const roleChangesSummary = screen.getByText("Role changes (1)");
+    fireEvent.click(roleChangesSummary);
     expect(
       screen.getByText("Project Agent set api's role to “Backend Engineer”"),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Role" }));
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Set role…" }));
     expect(screen.getByRole("button", { name: "Software Architect" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Frontend Engineer" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Backend Engineer" })).toBeInTheDocument();
@@ -936,9 +1059,11 @@ describe("Project Agent panel on desktop", () => {
       worker: "codex-1",
       role: { label: "Frontend Engineer", description: "Implements UI and tests." },
     });
+    fireEvent.click(screen.getByText("Role changes (1)"));
     expect(screen.getByText("You set api's role to “Frontend Engineer”")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Role" }));
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Set role…" }));
     request.mockResolvedValueOnce(
       agent({
         workers: [{ ...worker, role: undefined }],
@@ -961,7 +1086,244 @@ describe("Project Agent panel on desktop", () => {
       worker: "codex-1",
       role: null,
     });
+    fireEvent.click(screen.getByText("Role changes (1)"));
     expect(screen.getByText("You cleared api's role")).toBeInTheDocument();
+  });
+
+  it("resolves role-change worker names via the 3-step display-name order without suffixes", async () => {
+    const sessions: WorkerDisplaySession[] = [
+      {
+        id: "canon-a",
+        title: "鉴权改造",
+        indexedSessionId: "alias-a",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+      },
+      {
+        id: "canon-b",
+        title: "鉴权改造",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+      },
+      {
+        id: "canon-d",
+        title: "历史排障",
+        indexedSessionIds: ["removed-alias-d"],
+      },
+      {
+        id: "canon-e",
+        title: "",
+        indexedSessionId: "removed-untitled-e",
+      },
+      {
+        id: "new-worker-1",
+        title: "新接手任务",
+        orchestration: { role: "worker", leadId: "lead-1", name: "worker-4" },
+      },
+    ];
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          { sessionId: "alias-a", name: "worker-1", status: "idle" },
+          { sessionId: "canon-b", name: "worker-2", status: "idle" },
+          { sessionId: "missing-current-9999", name: "worker-3", status: "idle" },
+          { sessionId: "new-worker-1", name: "worker-4", status: "idle" },
+        ],
+        roleChanges: [
+          {
+            workerSessionId: "canon-a",
+            roleLabel: "后端工程师",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:30:00.000Z",
+          },
+          {
+            workerSessionId: "canon-b",
+            roleLabel: "后端工程师",
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:31:00.000Z",
+          },
+          {
+            workerSessionId: "missing-current-9999",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:32:00.000Z",
+          },
+          {
+            workerSessionId: "removed-alias-d",
+            roleLabel: "测试工程师",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:33:00.000Z",
+          },
+          {
+            workerSessionId: "removed-untitled-e",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:34:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    render(
+      <WorkerDisplayNameProvider sessions={sessions} leadId="lead-1" untitled="未命名会话">
+        <DesktopPanel locale="zh-CN" />
+      </WorkerDisplayNameProvider>,
+    );
+
+    const history = await screen.findByText("职责变更记录（5）");
+    fireEvent.click(history);
+    const container = history.closest("[data-role-changes]") as HTMLElement;
+    expect(
+      within(container).getByText("项目 Agent 将 鉴权改造 的职责设为「后端工程师」"),
+    ).toBeInTheDocument();
+    expect(
+      within(container).getByText("你将 鉴权改造 的职责设为「后端工程师」"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("你清除了 worker-3 的职责")).toBeInTheDocument();
+    expect(
+      within(container).getByText("项目 Agent 将 历史排障 的职责设为「测试工程师」"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("你清除了 未命名会话 的职责")).toBeInTheDocument();
+
+    const text = container.textContent ?? "";
+    for (const leaked of [
+      "canon-a",
+      "alias-a",
+      "canon-b",
+      "missing-current-9999",
+      "removed-alias-d",
+      "removed-untitled-e",
+      "canon-d",
+      "canon-e",
+      "worker-1",
+      "worker-2",
+      "已删除",
+      "已移出",
+      "·",
+    ]) {
+      expect(text).not.toContain(leaked);
+    }
+  });
+
+  it.each([
+    [
+      "zh-CN",
+      "职责变更记录（2）",
+      "后端工程师",
+      "项目 Agent 将 Worker 的职责设为「后端工程师」",
+      "你清除了 Worker 的职责",
+    ],
+    [
+      "zh-Hant",
+      "職責變更紀錄（2）",
+      "後端工程師",
+      "專案 Agent 將 Worker 的職責設為「後端工程師」",
+      "你清除了 Worker 的職責",
+    ],
+    [
+      "en-US",
+      "Role changes (2)",
+      "Backend Engineer",
+      "Project Agent set Worker's role to “Backend Engineer”",
+      "You cleared Worker's role",
+    ],
+    [
+      "ja-JP",
+      "役割の変更履歴（2）",
+      "バックエンド",
+      "プロジェクト Agentが ワーカー の役割を「バックエンド」に設定",
+      "あなたが ワーカー の役割をクリア",
+    ],
+  ])(
+    "uses the localized generic Worker label in %s when a removed member is missing or its alias is ambiguous",
+    async (locale, heading, roleLabel, expectedSet, expectedCleared) => {
+      const sessions: WorkerDisplaySession[] = [
+        { id: "row-1", title: "会话甲", indexedSessionId: "ambiguous-alias-9999" },
+        { id: "row-2", title: "会话乙", indexedSessionIds: ["ambiguous-alias-9999"] },
+      ];
+      request.mockResolvedValueOnce(
+        agent({
+          workers: [{ sessionId: "current-slot-1", name: "worker-1", status: "idle" }],
+          roleChanges: [
+            {
+              workerSessionId: "deleted-worker-abcd1234",
+              roleLabel,
+              updatedBy: "project-agent",
+              updatedAt: "2026-11-28T00:30:00.000Z",
+            },
+            {
+              workerSessionId: "ambiguous-alias-9999",
+              roleLabel: null,
+              updatedBy: "user",
+              updatedAt: "2026-11-28T00:31:00.000Z",
+            },
+          ],
+        }),
+      );
+
+      render(
+        <WorkerDisplayNameProvider sessions={sessions} leadId="lead-1" untitled="Untitled">
+          <DesktopPanel locale={locale} />
+        </WorkerDisplayNameProvider>,
+      );
+
+      const history = await screen.findByText(heading);
+      fireEvent.click(history);
+      const container = history.closest("[data-role-changes]") as HTMLElement;
+      expect(within(container).getByText(expectedSet)).toBeInTheDocument();
+      expect(within(container).getByText(expectedCleared)).toBeInTheDocument();
+
+      const text = container.textContent ?? "";
+      for (const forbidden of [
+        "deleted-worker-abcd1234",
+        "ambiguous-alias-9999",
+        "1234",
+        "9999",
+        "worker-1",
+        "会话甲",
+        "会话乙",
+        "已删除",
+        "已移出",
+        "已刪除",
+        "削除",
+        "deleted",
+        "removed",
+      ]) {
+        expect(text.toLowerCase()).not.toContain(forbidden.toLowerCase());
+      }
+    },
+  );
+
+  it("never exposes a raw workerSessionId in role changes even without a catalog provider", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [{ sessionId: "blank-name-worker-7777", name: "   ", status: "idle" }],
+        roleChanges: [
+          {
+            workerSessionId: "removed-raw-deadbeef",
+            roleLabel: "Code Reviewer",
+            updatedBy: "project-agent",
+            updatedAt: "2026-11-28T00:30:00.000Z",
+          },
+          {
+            workerSessionId: "blank-name-worker-7777",
+            roleLabel: null,
+            updatedBy: "user",
+            updatedAt: "2026-11-28T00:31:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    render(<DesktopPanel locale="en-US" />);
+
+    const history = await screen.findByText("Role changes (2)");
+    fireEvent.click(history);
+    const container = history.closest("[data-role-changes]") as HTMLElement;
+    expect(
+      within(container).getByText("Project Agent set Worker's role to “Code Reviewer”"),
+    ).toBeInTheDocument();
+    expect(within(container).getByText("You cleared Worker's role")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("removed-raw-deadbeef");
+    expect(container.textContent).not.toContain("blank-name-worker-7777");
   });
 });
 
@@ -1031,7 +1393,7 @@ describe("Project Agent panel on Web", () => {
     expect(screen.getByRole("button", { name: "Pause delegation" })).toBeInTheDocument();
   });
 
-  it("shows a device without full access the state only", async () => {
+  it("hides all write controls for a device without full access while keeping read-only inspection and opening (U140)", async () => {
     const device = { send: true, approve: true, manage: true };
     projectAgent.mockResolvedValueOnce({ lead: null });
     const { unmount } = render(<WebPanel device={device} />);
@@ -1042,18 +1404,40 @@ describe("Project Agent panel on Web", () => {
     fireEvent.click(designate);
     expect(manageProjectAgent).not.toHaveBeenCalled();
     unmount();
-    projectAgent.mockResolvedValueOnce({ lead });
+    projectAgent.mockResolvedValueOnce({
+      lead: {
+        ...lead,
+        workers: [
+          {
+            name: "api",
+            sessionId: "codex-1",
+            status: "running",
+            stopEnabled: true,
+            title: "Fix login",
+            lastReportAt: null,
+          },
+        ],
+      },
+    });
     render(<WebPanel device={device} />);
     await act(async () => undefined);
-    expect(screen.getByText("0 workers")).toBeInTheDocument();
+    expect(screen.getByText("1 worker · 1 running")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Pause delegation" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Stop being a Project Agent" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Change settings…" })).toBeNull();
-    const stallThreshold = screen.getByRole("spinbutton", {
-      name: "Model inactivity threshold (minutes)",
-    });
-    expect(stallThreshold).toBeDisabled();
-    expect(stallThreshold).toHaveValue(10);
+    expect(screen.queryByRole("button", { name: "Project Agent actions" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+
+    // Overflow menu on read-only device offers only Details and Open session.
+    openWorkerMenu("api");
+    expect(await screen.findByRole("menuitem", { name: "Details" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Open session" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Set role…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Remove" })).toBeNull();
+
+    // Whole-row click still opens the worker session.
+    const row = document.querySelector<HTMLElement>('[data-worker-row="codex-1"]')!;
+    fireEvent.click(row);
+    expect(choose).toHaveBeenCalledWith("codex-1");
     expect(manageProjectAgent).not.toHaveBeenCalled();
   });
 
@@ -1061,7 +1445,8 @@ describe("Project Agent panel on Web", () => {
     projectAgent.mockResolvedValueOnce({ lead });
     const { rerender } = render(<WebPanel device={full} />);
     await act(async () => undefined);
-    fireEvent.click(screen.getByRole("button", { name: "Change settings…" }));
+    openLeadMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Change settings…" }));
     const stallThreshold = screen.getByRole("spinbutton", {
       name: "Model inactivity threshold (minutes)",
     });
@@ -1091,8 +1476,9 @@ describe("Project Agent panel on Web", () => {
     const { unmount } = render(<WebPanel device={{ accessMode: "full", send: true }} />);
     await act(async () => undefined);
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Change settings…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Project Agent actions" })).toBeNull();
+    openWorkerMenu("api");
+    expect(screen.queryByRole("menuitem", { name: "Remove" })).toBeNull();
     unmount();
     projectAgent.mockResolvedValueOnce({ lead: { ...lead, scope, workers: [worker] } });
     render(<WebPanel device={full} />);
@@ -1106,7 +1492,8 @@ describe("Project Agent panel on Web", () => {
       worker: "codex-1",
       sessionId: "lead-1",
     });
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
     manageProjectAgent.mockResolvedValueOnce({ lead: { ...lead, scope } });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Remove" }));
@@ -1116,7 +1503,8 @@ describe("Project Agent panel on Web", () => {
       worker: "codex-1",
       sessionId: "lead-1",
     });
-    fireEvent.click(screen.getByRole("button", { name: "Change settings…" }));
+    openLeadMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Change settings…" }));
     expect(
       screen.queryByRole("checkbox", { name: "Let workers use Codex auto-review" }),
     ).toBeNull();
@@ -1142,7 +1530,8 @@ describe("Project Agent panel on Web", () => {
       sessionId: "lead-1",
       scope: { approvals: [], answers: false, maxAutoTurns: 5, stallMinutes: 26 },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Change settings…" }));
+    openLeadMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Change settings…" }));
     expect(
       screen.getByRole("spinbutton", { name: "Model inactivity threshold (minutes)" }),
     ).toHaveValue(26);
@@ -1153,8 +1542,7 @@ describe("Project Agent panel on Web", () => {
     render(<WebPanel device={full} />);
     const resume = await screen.findByRole("button", { name: "Resume delegation" });
     expect(resume).toHaveAttribute("aria-busy", "false");
-    expect(resume.querySelector("svg")).toBeNull();
-    expect(resume.querySelector(".size-3\\.5")).toBeNull();
+    expect(resume.querySelector("[data-resume-spinner]")).toBeNull();
 
     let resolveResume!: (value: unknown) => void;
     manageProjectAgent.mockImplementationOnce(
@@ -1167,11 +1555,11 @@ describe("Project Agent panel on Web", () => {
     try {
       fireEvent.click(resume);
       expect(resume).toHaveAttribute("aria-busy", "true");
-      expect(resume.querySelector("svg")).toBeNull();
+      expect(resume.querySelector("[data-resume-spinner]")).toBeNull();
       await act(async () => {
         vi.advanceTimersByTime(350);
       });
-      expect(resume.querySelector("svg")).not.toBeNull();
+      expect(resume.querySelector("[data-resume-spinner]")).not.toBeNull();
       expect(screen.getByRole("button", { name: "Resume delegation" })).toBe(resume);
       await act(async () => {
         resolveResume(agent());
@@ -1192,14 +1580,16 @@ describe("Project Agent panel on Web", () => {
     projectAgent.mockResolvedValueOnce(agent({ workers: [worker], roleChanges: [] }));
     const { unmount } = render(<WebPanel device={{ accessMode: "full", send: true }} />);
     await act(async () => undefined);
-    expect(screen.queryByRole("button", { name: "Role" })).toBeNull();
+    openWorkerMenu("api");
+    expect(screen.queryByRole("menuitem", { name: "Set role…" })).toBeNull();
     unmount();
     projectAgent.mockClear();
 
     projectAgent.mockResolvedValueOnce(agent({ workers: [worker], roleChanges: [] }));
     render(<WebPanel device={full} />);
     await act(async () => undefined);
-    fireEvent.click(screen.getByRole("button", { name: "Role" }));
+    openWorkerMenu("api");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Set role…" }));
     fireEvent.click(screen.getByRole("button", { name: "QA Engineer" }));
     manageProjectAgent.mockRejectedValueOnce(
       new ApiError(500, "project_agent_failed", "unknown", "control-outcome-unconfirmed"),
@@ -1246,4 +1636,257 @@ describe("Project Agent panel on Web", () => {
     });
     expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
   });
+
+  it("formats compact relative times in all four locales", () => {
+    const now = Date.parse("2026-12-07T14:00:00Z");
+    const samples = [
+      [
+        "2026-12-07T13:59:35Z",
+        { "zh-CN": "刚刚", "zh-Hant": "剛剛", "ja-JP": "たった今", "en-US": "now" },
+      ],
+      ["2026-12-07T13:57:00Z", { "zh-CN": "3m", "zh-Hant": "3m", "ja-JP": "3分", "en-US": "3m" }],
+      ["2026-12-07T12:00:00Z", { "zh-CN": "2h", "zh-Hant": "2h", "ja-JP": "2時間", "en-US": "2h" }],
+      ["2026-12-05T14:00:00Z", { "zh-CN": "2d", "zh-Hant": "2d", "ja-JP": "2日", "en-US": "2d" }],
+    ] as const;
+    for (const [iso, expected] of samples) {
+      for (const [locale, text] of Object.entries(expected)) {
+        expect(formatShortRelativeTime(locale, iso, now)).toBe(text);
+      }
+    }
+    expect(formatShortRelativeTime("en-US", "invalid-date", now)).toBe("");
+  });
+
+  it("opens a Worker via Enter key, collapses empty subtitle to 1 line, and shows desktop 350ms hover details", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-07T14:00:00Z"));
+      request.mockResolvedValueOnce(
+        agent({
+          workers: [
+            {
+              name: "worker-1",
+              sessionId: "w-1",
+              status: "running",
+              stopEnabled: true,
+              title: "Verify right panel",
+              lastReportAt: "2026-12-07T13:55:00Z",
+              role: { label: "Frontend", description: "Owns UI polish" },
+              settings: {
+                model: { id: "gpt-6.2", label: "gpt-6.2" },
+                reasoningEffort: "high",
+                speed: { id: "fast" },
+              },
+              eligibility: {
+                executionSide: "external",
+                availability: { available: true },
+              },
+            },
+            {
+              name: "worker-6",
+              sessionId: "w-6",
+              status: "idle",
+              title: null,
+              lastReportAt: null,
+            },
+          ],
+        }),
+      );
+      render(<DesktopPanel sessions={[{ id: "w-1", agent: "codex" }]} />);
+      await act(async () => undefined);
+
+      // worker-6 has no subtitle and no report time -> collapses to 1 line with neutral default icon.
+      const row6 = document.querySelector<HTMLElement>('[data-worker-row="w-6"]')!;
+      expect(row6.querySelector('[data-worker-agent-icon="default"]')).not.toBeNull();
+      expect(row6.querySelector("[data-worker-relative-time]")).toBeNull();
+      fireEvent.keyDown(row6, { key: "Enter" });
+      expect(choose).toHaveBeenCalledWith("w-6");
+
+      // worker-1 shows catalog-resolved Agent mark and triggers solid hover card after 350ms.
+      const row1 = document.querySelector<HTMLElement>('[data-worker-row="w-1"]')!;
+      expect(row1.querySelector('[data-mock-agent-mark="codex"]')).not.toBeNull();
+      fireEvent.mouseEnter(row1);
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(document.querySelector("[data-worker-hover-card]")).toBeNull();
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+      });
+      const hoverCard = document.querySelector("[data-worker-hover-card]")!;
+      expect(hoverCard).not.toBeNull();
+      expect(hoverCard).toHaveTextContent("gpt-6.2 · High · Fast");
+      expect(hoverCard).toHaveTextContent("External (Codex)");
+      expect(hoverCard).toHaveTextContent("Owns UI polish");
+
+      fireEvent.mouseLeave(row1);
+      expect(document.querySelector("[data-worker-hover-card]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits the Details menu item when a Worker has no supplementary details", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          {
+            name: "worker-empty",
+            sessionId: "w-empty",
+            status: "idle",
+            title: null,
+            lastReportAt: null,
+          },
+        ],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+
+    openWorkerMenu("worker-empty");
+    expect(await screen.findByRole("menuitem", { name: "Open session" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Details" })).toBeNull();
+    expect(screen.queryByText(/No additional details|暂无补充详情/)).not.toBeInTheDocument();
+  });
+
+  it("renders waiting-approval as awaiting approval and unknown Worker statuses as status unknown instead of idle", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          {
+            name: "ag-worker",
+            sessionId: "ag-1",
+            status: "waiting-approval",
+            title: "Approve file patch",
+            lastReportAt: null,
+          },
+          {
+            name: "mystery-worker",
+            sessionId: "m-1",
+            status: "unexpected-host-state",
+            title: null,
+            lastReportAt: null,
+          },
+          {
+            name: "idle-worker",
+            sessionId: "i-1",
+            status: "idle",
+            title: null,
+            lastReportAt: null,
+          },
+        ],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+
+    const agSlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="ag-1"] [data-worker-status-slot]',
+    )!;
+    expect(agSlot).toHaveTextContent("Waiting for your approval");
+    expect(agSlot.querySelector('[data-worker-status-tone="waiting"]')).not.toBeNull();
+
+    const mysterySlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="m-1"] [data-worker-status-slot]',
+    )!;
+    expect(mysterySlot).toHaveTextContent("Status unknown");
+    expect(mysterySlot.querySelector('[data-worker-status-tone="unavailable"]')).not.toBeNull();
+
+    const idleSlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="i-1"] [data-worker-status-slot]',
+    )!;
+    expect(idleSlot).toHaveTextContent("Idle");
+  });
+
+  it("keeps keyboard focus on the original control when the 350ms Worker hover card opens and closes", async () => {
+    vi.useFakeTimers();
+    try {
+      request.mockResolvedValueOnce(
+        agent({
+          workers: [
+            {
+              name: "worker-1",
+              sessionId: "w-1",
+              status: "running",
+              stopEnabled: true,
+              title: "Verify hover focus preservation",
+              lastReportAt: "2026-12-07T13:55:00Z",
+              role: { label: "Frontend", description: "Owns UI polish" },
+            },
+          ],
+        }),
+      );
+      render(<DesktopPanel sessions={[{ id: "w-1", agent: "codex" }]} />);
+      await act(async () => undefined);
+
+      const pauseButton = screen.getByRole("button", { name: "Pause delegation" });
+      pauseButton.focus();
+      expect(pauseButton).toHaveFocus();
+
+      const row1 = document.querySelector<HTMLElement>('[data-worker-row="w-1"]')!;
+      fireEvent.mouseEnter(row1);
+      await act(async () => {
+        vi.advanceTimersByTime(360);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+      });
+      const hoverCard = document.querySelector("[data-worker-hover-card]");
+      expect(hoverCard).not.toBeNull();
+      expect(pauseButton).toHaveFocus();
+      expect(hoverCard?.contains(document.activeElement)).toBe(false);
+
+      fireEvent.mouseLeave(row1);
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(document.querySelector("[data-worker-hover-card]")).toBeNull();
+      expect(pauseButton).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["platform-dropdown", "shared-menu"] as const)(
+    "styles disabled Set role… menu items with solid disabled foreground instead of opacity-50 (%s)",
+    async (menuKind) => {
+      request.mockResolvedValueOnce(
+        agent({
+          roleChanges: [],
+          workers: [
+            {
+              name: "worker-1",
+              sessionId: "w-1",
+              status: "idle",
+              title: "Task",
+              lastReportAt: null,
+            },
+          ],
+        }),
+      );
+      render(
+        <DesktopPanel
+          providerDisabled
+          platformComponents={
+            menuKind === "shared-menu"
+              ? {
+                  DropdownMenu: undefined,
+                  DropdownMenuTrigger: undefined,
+                  DropdownMenuContent: undefined,
+                  DropdownMenuItem: undefined,
+                  DropdownMenuSeparator: undefined,
+                }
+              : undefined
+          }
+        />,
+      );
+      await act(async () => undefined);
+
+      openWorkerMenu("worker-1");
+      const setRoleItem = await screen.findByRole("menuitem", { name: "Set role…" });
+      expect(setRoleItem).toHaveAttribute("aria-disabled", "true");
+      expect(setRoleItem.className).not.toContain("data-disabled:opacity-50");
+      expect(setRoleItem.className).toContain("data-disabled:opacity-100");
+      expect(setRoleItem.className).toContain("data-disabled:text-muted-foreground");
+    },
+  );
 });

@@ -239,7 +239,9 @@ export function SessionRowMenu({
         canPin={canPin}
         pinOnly={pinOnly}
         readStateMark={readStateMark}
-        sidebar={sidebar}
+        sidebar={
+          sidebar ? { ...sidebar, local: sidebar.local === true && !session.remote } : undefined
+        }
         copy={copy}
         components={components}
         sessionTitle={displaySessionTitle(session.title ?? undefined, tr)}

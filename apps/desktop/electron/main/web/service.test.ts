@@ -1572,16 +1572,30 @@ describe("WebAccessService loopback security boundary", () => {
       indexEnabled: true,
       workspaces: [{ id: "workspace", name: "test", path: "/projects/test" }],
       sessions: [
-        { id: "session", workspace_id: "workspace", origin: "interactive", git_branch: "main" },
+        {
+          id: "session",
+          workspace_id: "workspace",
+          origin: "interactive",
+          git_branch: "main",
+          indexedSessionId: "legacy",
+        },
       ],
     };
     const allCatalog = {
       ...catalog,
       workspaces: [...catalog.workspaces, { id: "other", name: "Other", path: "/projects/other" }],
       sessions: [
-        ...catalog.sessions,
+        {
+          id: "auxiliary",
+          workspace_id: "workspace",
+          origin: "auxiliary",
+          indexedSessionId: "claimed-twice",
+        },
+        {
+          ...catalog.sessions[0],
+          indexedSessionIds: ["withheld", "claimed-twice"],
+        },
         { id: "withheld", workspace_id: "other", origin: "interactive" },
-        { id: "auxiliary", workspace_id: "workspace", origin: "auxiliary" },
       ],
     };
     const events = {
@@ -4182,6 +4196,53 @@ describe("WebAccessService loopback security boundary", () => {
     });
     expect(runtime).not.toHaveBeenCalled();
     expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
+  });
+
+  it("omits unproven dispatch peer links in history, snapshots, and item updates", async () => {
+    await bootstrap();
+    await pair(false, false);
+    const peer = { label: "Worker", role: "Review", sessionId: "other", messageId: "prompt" };
+    const worker_dispatch = {
+      dispatchId: randomUUID(),
+      direction: "sent",
+      source: "worker-send",
+      status: "queued",
+      peer,
+    };
+    const row = { id: "dispatch", kind: "tool-summary", worker_dispatch };
+    const expected = {
+      ...row,
+      worker_dispatch: {
+        ...worker_dispatch,
+        peer: {
+          label: peer.label,
+          role: peer.role,
+        },
+      },
+    };
+    runtime.mockImplementation(async (params) =>
+      (params as { operation: string }).operation === "events"
+        ? { events: [row], next_cursor: null }
+        : { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true },
+    );
+    const history = await http("/api/web/v1/events?sessionId=s");
+    expect(history.status).toBe(200);
+    expect(history.json().events).toEqual([expected]);
+
+    const stream = openStream();
+    try {
+      await stream.nextFrame("session-ready");
+      const snapshot = stream.nextFrame("session-event");
+      pushEvent("snapshot", { live: {}, items: [row] }, 1);
+      expect(await snapshot).toMatchObject({ payload: { items: [expected] } });
+      expect(stream.chunks.join("")).not.toContain("prompt");
+      const upsert = stream.nextFrame("session-event");
+      pushEvent("item-upsert", row, 2);
+      expect(await upsert).toMatchObject({ payload: expected });
+      expect(stream.chunks.join("")).not.toContain('"sessionId":"other"');
+    } finally {
+      stream.close();
+    }
   });
 
   it("sends Claude updates only to clients that opt in to history and stream summaries", async () => {

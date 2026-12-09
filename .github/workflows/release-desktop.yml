@@ -833,7 +833,9 @@ jobs:
   windows-arm64-signed-smoke:
     name: Test signed Windows installer on native ARM64
     needs: [preflight, desktop]
-    if: needs.preflight.outputs.should_publish == 'true'
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+        needs.desktop.result == 'success' && needs.preflight.outputs.should_publish == 'true' }}
     runs-on: windows-11-arm
     steps:
       - name: Check out release helpers

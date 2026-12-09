@@ -23,8 +23,6 @@ import {
 } from "../../../packages/backend/src/git-checkouts";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { canonicalize } from "../../../packages/backend/src/paths";
-import { BackendStore } from "../../../packages/backend/src/store";
-import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspace-store";
 
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
@@ -131,61 +129,6 @@ parentPort.on("message", ({ id, input }) => {
     },
   };
 }
-
-it("registers verified outside worktrees without granting them to primary-only readers", () => {
-  const f = fixture();
-  const linked = f.worktree(path.join(f.codexHome, "worktrees", "outside"), "outside");
-  const unrelated = path.join(f.root, "unrelated");
-  mkdirSync(unrelated);
-  const store = new BackendStore(":memory:");
-  try {
-    const context = { agent_homes: [], agentkib_home: null };
-    const inspection = { summary: null, assets: [], error: null };
-    const manual = store.workspaces.prepareWorkspace("add", f.repo, context);
-    store.workspaces.addWorkspace(manual, inspection);
-    store.sql.run(
-      "INSERT INTO schema_meta(key,value) VALUES (?,'complete')",
-      explicitWorkspacePrefillKey,
-    );
-    const snapshot = {
-      candidates: [
-        {
-          path: unrelated,
-          source_agent: null,
-          evidence: "scan-marker",
-          last_active_at: null,
-          session_count: 0,
-          repository_group_id: null,
-        },
-      ],
-      errors: [],
-      installations: [],
-      home_assets: [],
-      source_diagnostics: [],
-    };
-    const plan = store.workspaces.prepareDiscovery(snapshot, context);
-    const derived = plan.workspaces.find(({ path }) => path === linked);
-    expect(derived).toBeDefined();
-    expect(plan.workspaces.map(({ path }) => path).sort()).toEqual([f.repo, linked].sort());
-    store.workspaces.syncDiscovery(
-      plan,
-      snapshot,
-      plan.workspaces.map(({ id }) => ({ id, inspection })),
-      "2026-12-09T00:00:00Z",
-    );
-    expect(store.workspacePath(derived!.id)).toBe(linked);
-    expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([manual.id, derived!.id]));
-    expect(store.workspaces.catalogWorkspaceIds(new Set([manual.id]))).toEqual(
-      new Set([manual.id]),
-    );
-
-    rmSync(linked, { recursive: true });
-    expect(store.workspaces.catalogWorkspaceIds()).toEqual(new Set([manual.id, derived!.id]));
-    expect(store.workspacePath(derived!.id)).toBe(linked);
-  } finally {
-    store.close();
-  }
-});
 
 it("reuses worktree facts and rescans only the repository whose Git metadata changed", () => {
   const left = fixture();

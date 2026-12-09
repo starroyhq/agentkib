@@ -22,11 +22,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  DSH_BRIDGE_PLUGIN_VERSION,
-  DSH_BRIDGE_PROTOCOL,
-  REMOTE_ERROR_CODES,
-} from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
   validateSessionActionSnapshot,
@@ -93,6 +89,10 @@ import {
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
 import { createLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
+import {
+  DSH_BRIDGE_PLUGIN_VERSION,
+  DSH_BRIDGE_PROTOCOL,
+} from "../../../packages/runtime-protocol/src/dsh-bridge";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { claudeProjectAgentBridge } from "../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";

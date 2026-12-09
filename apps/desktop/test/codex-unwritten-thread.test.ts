@@ -1,10 +1,18 @@
+// @vitest-environment jsdom
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  WebClient,
+  type ConversationClientBridge,
+  type SessionStreamHandlers,
+} from "@agentkib/web-client";
+import { useSessionController } from "../src/features/sessions/conversation/desktop-session-controller";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -12,6 +20,8 @@ import { ConversationReadStates } from "../../../packages/backend/src/conversati
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { readManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
@@ -19,6 +29,7 @@ const threadId = "0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
+  cleanup();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
 });
@@ -119,12 +130,17 @@ function fixture() {
     return result.sessionId;
   }
   /** What Codex writes with the first message: the state row and the rollout header. */
-  function writeThread(headerId = threadId) {
-    const rollout = path.join(home, "rollout.jsonl");
+  const rollout = path.join(home, "rollout.jsonl");
+  function writeRollout(headerId: string, entries: Record<string, unknown>[]) {
     writeFileSync(
       rollout,
-      JSON.stringify({ type: "session_meta", payload: { id: headerId, cwd: workspace } }) + "\n",
+      [{ type: "session_meta", payload: { id: headerId, cwd: workspace } }, ...entries]
+        .map((entry) => JSON.stringify(entry) + "\n")
+        .join(""),
     );
+  }
+  function writeThread(headerId = threadId, entries: Record<string, unknown>[] = []) {
+    writeRollout(headerId, entries);
     database
       .prepare("INSERT INTO threads VALUES(?,?,?,?,?,?)")
       .run(threadId, rollout, workspace, "Fixture", "cli", "user");
@@ -142,7 +158,90 @@ function fixture() {
     cleanups.push(() => states.close());
     return states;
   }
-  return { root, web, create, writeThread, readStates };
+  return {
+    root,
+    web,
+    create,
+    writeThread,
+    clearRollout: () => writeRollout(threadId, []),
+    readStates,
+    reopen() {
+      const next = new WebReadRequests(store, readers, root, () => 0n, environment);
+      cleanups.push(() => next.closeAsync());
+      return next;
+    },
+  };
+}
+
+async function selectedReader(sessionId: string, initial: WebReadRequests) {
+  let runtime = initial;
+  let stream: SessionStreamHandlers | undefined;
+  const bridge: ConversationClientBridge = {
+    async request<T>(path: string) {
+      const [operation, query] = path.split("?");
+      const result =
+        operation === "access"
+          ? {
+              status: "approved",
+              protocolVersion: 2,
+              csrfToken: "fixture",
+              bootId: "fixture",
+              experimentalEnabled: true,
+              device: { id: "desktop-local", send: true, approve: true, manage: true },
+            }
+          : operation === "catalog"
+            ? {
+                indexEnabled: true,
+                sessions: [
+                  {
+                    id: sessionId,
+                    agent: "codex",
+                    workspace_id: "workspace",
+                    availability: "readable",
+                    archived: false,
+                    sidechain: false,
+                  },
+                ],
+              }
+            : operation === "events"
+              ? await runtime.request({
+                  operation,
+                  sessionId,
+                  cursor: new URLSearchParams(query).get("cursor"),
+                  limit: 1,
+                })
+              : operation === "live"
+                ? await runtime.request({ operation, sessionId, experimentalEnabled: true })
+                : {};
+      return result as T;
+    },
+    stream(id, handlers) {
+      if (id === sessionId) stream = handlers;
+      return () => {
+        if (stream === handlers) stream = undefined;
+      };
+    },
+    uploadAttachment: vi.fn(),
+  };
+  const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+  let view!: ReturnType<typeof renderHook<ReturnType<typeof useSessionController>, unknown>>;
+  await act(async () => {
+    view = renderHook(() => useSessionController({ client, embedded: true }));
+  });
+  await act(async () => view.result.current.choose(sessionId));
+  return {
+    view,
+    useRuntime(next: WebReadRequests) {
+      runtime = next;
+    },
+    async receive(hub: SessionStreamHub) {
+      const result = await hub.subscribe(sessionId);
+      await act(async () => {
+        for (const frame of result.events) stream!.event("session-event", JSON.stringify(frame));
+      });
+      return result.events[0]!.payload;
+    },
+  };
 }
 
 describe("a Codex thread started by AgentKib before its first message", () => {
@@ -186,5 +285,71 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     await expect(
       f.web.request({ operation: "events", sessionId, limit: 50 }),
     ).resolves.toMatchObject({ events: expect.any(Array) });
+  });
+
+  it("replaces only the subscriber that receives a new verified host source", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(
+      threadId,
+      Array.from({ length: 7 }, (_, i) => ({
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: `item-${i}`,
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: `Native reply ${i + 1}` }],
+          internal_chat_message_metadata_passthrough: { turn_id: `turn-${i}` },
+        },
+      })),
+    );
+    await f.web.closeAsync();
+    const initial = f.reopen();
+    const streamFrom = (runtime: WebReadRequests, boot: string) => {
+      const hub = new SessionStreamHub(
+        boot,
+        async () => ({
+          live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
+          ...snapshotHistoryFromPage(
+            await runtime.request({ operation: "events", sessionId, limit: 1 }),
+            f.root,
+            sessionId,
+          ),
+        }),
+        () => {},
+      );
+      cleanups.push(() => hub.close());
+      return hub;
+    };
+    const before = streamFrom(initial, "original-runtime");
+    const replaced = await selectedReader(sessionId, initial);
+    const unaffected = await selectedReader(sessionId, initial);
+    for (const reader of [replaced, unaffected]) {
+      const snapshot = await reader.receive(before);
+      expect(snapshot).toMatchObject({
+        blockSourceScope: expect.any(String),
+        preserveItemsOutsideCoverage: true,
+        items: [{ block_identity: { scope: snapshot.blockSourceScope } }],
+      });
+      const latest = reader.view.result.current.page?.events ?? [];
+      await act(async () => reader.view.result.current.earlier());
+      const loaded = reader.view.result.current.page?.events ?? [];
+      expect(loaded.length).toBeGreaterThan(latest.length);
+      expect(loaded.at(-1)?.content).toBe("Native reply 7");
+      expect(loaded[0]?.content).not.toBe("Native reply 1");
+      expect(reader.view.result.current.page?.next_cursor).toEqual(expect.any(String));
+    }
+    const unaffectedPage = structuredClone(unaffected.view.result.current.page);
+
+    f.clearRollout();
+    const restarted = f.reopen();
+    replaced.useRuntime(restarted);
+    const empty = await replaced.receive(streamFrom(restarted, "replacement-runtime"));
+    expect(empty).toMatchObject({ blockSourceScope: expect.any(String), items: [] });
+    expect(empty.blockSourceScope).not.toBe(unaffectedPage?.block_source_scope);
+    expect(replaced.view.result.current.page?.events).toEqual([]);
+    expect(replaced.view.result.current.page?.next_cursor ?? null).toBeNull();
+    expect(unaffected.view.result.current.page).toEqual(unaffectedPage);
   });
 });

@@ -1182,6 +1182,23 @@ describe("Codex conversation identity invariants by delivery order", () => {
     });
   });
 
+  it("keeps an explicit history phase across missing and conflicting live phases", async () => {
+    const host = await fixture(false, "codex");
+    const original = verifiedRow("event-original", "Z", "turn", "Complete final text");
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({
+      events: [{ ...original, message_phase: "final_answer" }],
+      block_source_scope: scope,
+      warnings: [],
+    });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    host.emit(1, "item-upsert", { ...original, id: "native-id" });
+    const expected = [{ ...original, message_phase: "final_answer" }];
+    expect(host.result.current.page?.events).toEqual(expected);
+    host.emit(2, "item-upsert", { ...original, id: "native-id", message_phase: "commentary" });
+    expect(host.result.current.page?.events).toEqual(expected);
+  });
+
   it("prefers explicit history media to images backfilled onto a live row", async () => {
     const host = await fixture(false, "codex");
     const row = {

@@ -47,6 +47,16 @@ export function sessionLogIdentity(stat: BigIntStats): string {
     : `${stat.dev}:${stat.ino}`;
 }
 
+/** Bounded samples of a logical transcript, ending at the previous EOF on append. */
+export function sessionLogFingerprintRanges(length: number) {
+  const count = Math.min(length, 4096);
+  const samples = Math.min(8, Math.ceil(length / 4096));
+  return Array.from({ length: samples }, (_, index) => ({
+    count,
+    position: samples === 1 ? 0 : Math.floor(((length - count) * index) / (samples - 1)),
+  }));
+}
+
 function sameVersion(first: BigIntStats, next: BigIntStats): boolean {
   return (
     first.birthtimeNs === next.birthtimeNs &&

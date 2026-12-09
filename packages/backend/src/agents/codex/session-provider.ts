@@ -8193,8 +8193,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         {
           codexDirectory: cwd,
           codexManagedMessageIds: true,
-          codexRolloutVerified: (file) => {
-            nativeScope = this.#managedHistory.observeRollout(managed, file);
+          codexRolloutVerified: async (proof, warnings) => {
+            nativeScope = await this.#managedHistory.observeRollout(managed, proof, warnings);
           },
         },
         request.retainCursor !== false,

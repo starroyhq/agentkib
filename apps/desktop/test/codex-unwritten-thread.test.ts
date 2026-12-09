@@ -10,14 +10,17 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { zstdCompressSync } from "node:zlib";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { builtinEnvironments } from "vitest/runtime";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   WebClient,
   type ConversationClientBridge,
@@ -31,6 +34,8 @@ import { Commands } from "../../../packages/backend/src/commands";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { readManagedRecord } from "../../../packages/backend/src/managed-ledger";
+import { rpcFailure } from "../../../packages/backend/src/rpc";
+import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
@@ -46,6 +51,20 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
 });
+
+function rolloutMessage(label: string, index: number) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "message",
+      id: `item-${index}`,
+      role: "assistant",
+      phase: "final_answer",
+      content: [{ type: "output_text", text: `${label} ${index}` }],
+      internal_chat_message_metadata_passthrough: { turn_id: `turn-${index}` },
+    },
+  };
+}
 
 function fixture() {
   vi.spyOn(CodexRuntimePreflight.prototype, "check").mockResolvedValue({
@@ -185,6 +204,15 @@ function fixture() {
       if (samePath) renameSync(replacement, rollout);
       else
         database.prepare("UPDATE threads SET rollout_path=? WHERE id=?").run(replacement, threadId);
+    },
+    rewriteRollout(entries: Record<string, unknown>[]) {
+      const { dev, ino, size } = statSync(rollout);
+      writeRollout(threadId, entries);
+      expect(statSync(rollout)).toMatchObject({ dev, ino, size });
+    },
+    compressRollout() {
+      writeFileSync(`${rollout}.zst`, zstdCompressSync(readFileSync(rollout)));
+      rmSync(rollout);
     },
     clearRollout: () => writeRollout(threadId, []),
     readStates,
@@ -369,25 +397,15 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     });
   });
 
-  it.each(["different path", "same path"] as const)(
-    "retains history on append and retires the source when the rollout is replaced at a %s",
+  it.each(["different path", "same path", "same inode"] as const)(
+    "retains history on append and retires the source when the rollout is replaced using %s",
     async (replacement) => {
       const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
       cleanups.push(() => dom.teardown(globalThis));
       const f = fixture();
       const sessionId = await f.create();
-      const message = (label: string, index: number) => ({
-        type: "response_item",
-        payload: {
-          type: "message",
-          id: `item-${index}`,
-          role: "assistant",
-          phase: "final_answer",
-          content: [{ type: "output_text", text: `${label} ${index}` }],
-          internal_chat_message_metadata_passthrough: { turn_id: `turn-${index}` },
-        },
-      });
-      const rows = (label: string) => Array.from({ length: 7 }, (_, i) => message(label, i + 1));
+      const rows = (label: string, length = 7) =>
+        Array.from({ length }, (_, i) => rolloutMessage(label, i + 1));
       f.writeThread(threadId, rows("Old"));
       await f.web.closeAsync();
       const runtime = f.reopen();
@@ -411,14 +429,16 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       const oldCursor = reader.view.result.current.page?.next_cursor;
       expect(oldCursor).toEqual(expect.any(String));
 
-      f.appendRollout(message("Old", 8));
+      f.appendRollout(rolloutMessage("Old", 8));
       const appended = await reader.receive(hub);
       expect(appended.blockSourceScope).toBe(first.blockSourceScope);
       expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual(
         expect.arrayContaining(["Old 7", "Old 8"]),
       );
 
-      f.replaceRollout(rows("New"), replacement === "same path");
+      const newest = replacement === "same inode" ? 8 : 7;
+      if (replacement === "same inode") f.rewriteRollout(rows("New", newest));
+      else f.replaceRollout(rows("New"), replacement === "same path");
       const reread = Promise.withResolvers<void>();
       const request = runtime.request.bind(runtime);
       vi.spyOn(runtime, "request").mockImplementation(async (input) => {
@@ -433,27 +453,137 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       expect(reader.view.result.current.page?.block_source_scope).toBe(next.blockSourceScope);
       expect(reader.view.result.current.page?.next_cursor).not.toBe(oldCursor);
       expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual([
-        "New 7",
+        `New ${newest}`,
       ]);
       await act(async () => reader.view.result.current.earlier());
       expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual([
-        "New 4",
-        "New 5",
-        "New 6",
-        "New 7",
+        ...Array.from({ length: 4 }, (_, i) => `New ${newest - 3 + i}`),
       ]);
     },
   );
 
+  it("keeps managed scope and displayed pages after native idle compression", async () => {
+    const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+    cleanups.push(() => dom.teardown(globalThis));
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(
+      threadId,
+      Array.from({ length: 7 }, (_, i) => rolloutMessage("Original", i + 1)),
+    );
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const req = { operation: "events", sessionId, limit: 1 };
+    const firstPage = (await runtime.request(req)) as ConversationEventPage;
+    const hub = new SessionStreamHub(
+      "same-runtime",
+      async () => ({
+        live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
+        ...snapshotHistoryFromPage(await runtime.request(req), f.root, sessionId),
+      }),
+      () => {},
+    );
+    cleanups.push(() => hub.close());
+    const reader = await selectedReader(sessionId, runtime);
+    const before = await reader.receive(hub);
+    expect(before).toMatchObject({ preserveItemsOutsideCoverage: true });
+    await act(async () => reader.view.result.current.earlier());
+    const loaded = () => reader.view.result.current.page?.events.map(({ content }) => content);
+    expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
+
+    const cursor = reader.view.result.current.page?.next_cursor;
+    expect(cursor).toEqual(expect.any(String));
+    f.compressRollout();
+    const afterPage = (await runtime.request(req)) as ConversationEventPage;
+    expect.soft(afterPage.block_source_scope).toBe(firstPage.block_source_scope);
+    expect.soft(afterPage.events).toEqual(firstPage.events);
+    const currentRead = Promise.withResolvers<void>();
+    const request = runtime.request.bind(runtime);
+    const reads = vi.spyOn(runtime, "request").mockImplementation(async (input) => {
+      const value = await request(input);
+      if (input.operation === "events" && input.cursor === null) currentRead.resolve();
+      return value;
+    });
+    const after = await reader.receive(hub);
+    if (after.blockSourceScope !== before.blockSourceScope) {
+      await act(async () => currentRead.promise);
+    }
+    expect.soft(after.blockSourceScope).toBe(before.blockSourceScope);
+    expect(loaded()).toEqual(["Original 4", "Original 5", "Original 6", "Original 7"]);
+    expect(reader.view.result.current.page?.next_cursor).toBe(cursor);
+    reads.mockClear();
+    await act(async () => reader.view.result.current.earlier());
+    const eventReads = reads.mock.calls.flatMap(([input]) =>
+      input.operation === "events" ? [input.cursor] : [],
+    );
+    expect(eventReads[0]).toBe(cursor);
+    expect(eventReads).not.toContain(null);
+    expect(loaded()).toEqual(Array.from({ length: 7 }, (_, i) => `Original ${i + 1}`));
+  });
+
+  it("fails promptly without retiring a cursor when the native index locks after directory verification", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const request = { operation: "events", sessionId, limit: 1 };
+    const original = (await runtime.request(request)) as ConversationEventPage;
+    expect(original.next_cursor).toEqual(expect.any(String));
+    const readPreviousPage = () =>
+      readSessionHistory(() => runtime.request({ ...request, cursor: original.next_cursor! }));
+
+    const busy = new DatabaseSync(path.join(f.root, "home", "state_1.sqlite"));
+    try {
+      const read = SessionPaging.prototype.readTranscript;
+      let pageRead = false;
+      vi.spyOn(SessionPaging.prototype, "readTranscript").mockImplementationOnce(async function (
+        this: SessionPaging,
+        ...args
+      ) {
+        const page = await read.apply(this, args);
+        pageRead = true;
+        return page;
+      });
+      const verify = SessionReaders.prototype.verifiedCodexControlDirectory;
+      vi.spyOn(SessionReaders.prototype, "verifiedCodexControlDirectory").mockImplementation(
+        function (this: SessionReaders, ...args) {
+          const directory = verify.apply(this, args);
+          if (pageRead) {
+            pageRead = false;
+            busy.exec("BEGIN EXCLUSIVE");
+          }
+          return directory;
+        },
+      );
+      const start = performance.now();
+      const refused = await readPreviousPage().catch((error: unknown) => rpcFailure("read", error));
+      const elapsed = performance.now() - start;
+      expect(busy.isTransaction).toBe(true);
+      expect.soft(elapsed).toBeLessThan(500);
+      expect(refused).toMatchObject({
+        error: { code: -32000, data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
+      });
+      expect(refused).not.toHaveProperty("error.data.reason");
+    } finally {
+      busy.close();
+    }
+    expect(await readPreviousPage()).toMatchObject({
+      block_source_scope: original.block_source_scope,
+      events: [{ content: "Old 1" }],
+    });
+  }, 10_000);
+
   it("does not publish a native page if its indexed rollout changes during the read", async () => {
     const f = fixture();
     const sessionId = await f.create();
-    f.writeThread();
+    f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
     await f.web.closeAsync();
     const runtime = f.reopen();
     const request = { operation: "events", sessionId, limit: 1 };
     const original = (await runtime.request(request)) as ConversationEventPage;
     expect(original.block_source_scope).toEqual(expect.any(String));
+    expect(original.next_cursor).toEqual(expect.any(String));
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const read = SessionPaging.prototype.readTranscript;
@@ -466,12 +596,21 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       await release.promise;
       return page;
     });
-    const outdated = runtime.request(request);
-    const refused = expect(outdated).rejects.toThrow("history-source-changed");
+    const outdated = readSessionHistory(() =>
+      runtime.request({ ...request, cursor: original.next_cursor! }),
+    ).catch((error: unknown) => rpcFailure("read", error));
     await entered.promise;
     f.replaceRollout([], false);
     release.resolve();
-    await refused;
+    expect(await outdated).toMatchObject({
+      error: {
+        code: -32000,
+        data: {
+          detail: REMOTE_ERROR_CODES.transcriptCursorInvalid,
+          reason: REMOTE_ERROR_CODES.transcriptCursorStale,
+        },
+      },
+    });
     const latest = (await runtime.request(request)) as ConversationEventPage;
     expect(latest.events).toEqual([]);
     expect(latest.block_source_scope).toEqual(expect.any(String));

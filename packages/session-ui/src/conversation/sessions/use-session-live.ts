@@ -661,10 +661,10 @@ export function useSessionLive({
             const runtimeChanged =
               previousBootId !== undefined && previousBootId !== next.runtimeBootId;
             historyBootId = next.runtimeBootId;
-            // Opaque block scopes are issued by one runtime boot.
+            // Opaque block evidence belongs to one boot. Keep the last verified source
+            // so the next source can retire its pages even after an unscoped frame.
             if (pagination && runtimeChanged) {
               delete pagination.nativeBlockScopes;
-              delete pagination.blockSourceScope;
               delete pagination.rawHistoryIds;
               delete pagination.investigatedBlockSources;
             }

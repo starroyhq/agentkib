@@ -17,6 +17,7 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { CodexSessions, type NativeSessionSource } from "./agents/codex/codex-sessions";
+import type { CodexRolloutProof } from "./agents/codex/codex-rollout-proof";
 import { ClaudeSessions } from "./agents/claude/claude-sessions";
 import { GrokSessions } from "./grok-sessions";
 import { OpenClawSessions } from "./openclaw-sessions";
@@ -1084,7 +1085,10 @@ export class SessionReaders {
       codexDirectory: string;
       imageScanBudget?: { remainingBytes: number };
       codexManagedMessageIds?: boolean;
-      codexRolloutVerified?: (identity: string) => void;
+      codexRolloutVerified?: (
+        proof: CodexRolloutProof,
+        warnings: readonly string[],
+      ) => Promise<void>;
     },
     retain = true,
   ): Promise<ConversationEventPage> {
@@ -1099,7 +1103,8 @@ export class SessionReaders {
         options.codexDirectory,
         "session-unavailable",
       );
-      const verifyTranscript = options.codexRolloutVerified && source.captureTranscriptIdentity?.();
+      const verifyTranscript =
+        options.codexRolloutVerified && (await source.captureTranscriptIdentity?.());
       const page = await this.#readEvents(
         { ...source.native, cwd: source.cwd },
         workspace,
@@ -1111,7 +1116,8 @@ export class SessionReaders {
         options.codexManagedMessageIds,
       );
       source.verify();
-      if (verifyTranscript) options.codexRolloutVerified?.(verifyTranscript());
+      if (verifyTranscript)
+        await options.codexRolloutVerified?.(await verifyTranscript(), page.warnings);
       return page;
     }
     if (reader?.nativeWorkspaceSource) {

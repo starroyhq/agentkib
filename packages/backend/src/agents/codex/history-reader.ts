@@ -4,10 +4,11 @@ import { lstatSync } from "node:fs";
 import type { ConversationBlockIdentity, SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedEventIdentities } from "../../managed-ledger";
-import { isReparseOrSymlink } from "../../native-files";
 import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
+import { TranscriptPathChangedError } from "../../session-history-errors";
+import { isSessionLogVersion } from "../../session-log-reader";
 import { currentTask } from "../../task-executor";
 import {
   withSessionDirectory,
@@ -15,6 +16,14 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import {
+  codexRolloutPath,
+  continuesCodexRollout,
+  readCodexRolloutProof,
+  sameRolloutStorage,
+  sameRolloutVersion,
+  type CodexRolloutProof,
+} from "./codex-rollout-proof";
 import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
 import type { ManagedRecord } from "./managed-records";
 
@@ -35,7 +44,7 @@ type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
 >;
-type ManagedRolloutScope = { binding: string; scope: string; identity?: string };
+type ManagedRolloutScope = { binding: string; scope: string; proof?: CodexRolloutProof };
 
 function managedMessageScope(record: ManagedMessageScope) {
   return JSON.stringify([
@@ -64,13 +73,6 @@ function managedMessageKey(
   )
     return undefined;
   return JSON.stringify([sourceScope, turnId, kind, id]);
-}
-
-function rolloutFileIdentity(file: string): string {
-  const stat = lstatSync(file, { bigint: true });
-  if (!stat.isFile() || isReparseOrSymlink(file, stat))
-    throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
-  return JSON.stringify([pathIdentity(file), `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`]);
 }
 
 /** Continue using the ID already exposed by history or live preview in this runtime. */
@@ -103,15 +105,31 @@ export class ManagedCodexHistory {
     return this.#rollout(record).scope;
   }
 
-  observeRollout(record: ManagedMessageScope, identity: string): string {
+  async observeRollout(
+    record: ManagedMessageScope,
+    proof: CodexRolloutProof,
+    warnings: readonly string[],
+  ): Promise<string> {
     const rollout = this.#rollout(record);
-    // The first indexed rollout belongs to the same history as the live ledger.
-    if (rollout.identity !== undefined && rollout.identity !== identity)
+    const previous = rollout.proof;
+    if (previous && sameRolloutVersion(previous, proof)) return rollout.scope;
+    const replaced = previous && !(await continuesCodexRollout(previous, proof));
+    if (!(await isSessionLogVersion(proof.file, proof.storage)))
+      throw new TranscriptPathChangedError();
+    if (this.#rollouts.get(record.id) !== rollout) throw new TranscriptPathChangedError();
+    if (rollout.proof !== previous) {
+      if (rollout.proof && sameRolloutVersion(rollout.proof, proof)) return rollout.scope;
+      throw new TranscriptPathChangedError();
+    }
+    // An incomplete scan of the same file cannot prove earlier rows are obsolete.
+    // Keep the previous proof so a later clean read can still detect a rewrite.
+    if (replaced && sameRolloutStorage(previous, proof) && warnings.length) return rollout.scope;
+    if (replaced)
       rollout.scope = this.#token(
         "scope:",
         JSON.stringify([rollout.binding, ++this.#rolloutRevision]),
       );
-    rollout.identity = identity;
+    rollout.proof = proof;
     return rollout.scope;
   }
 
@@ -339,28 +357,39 @@ export function createCodexHistoryReader({
           throw new Error("unverified-session-identity");
       };
       verify();
-      const lookup = () =>
-        codex
-          .list(null, { nativeRefs: [nativeRef] })
-          .sessions.find(
-            (candidate) =>
-              candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase() &&
-              candidate.session.origin !== "auxiliary",
-          );
-      const source = lookup();
+      const source = codex
+        .list(null, { nativeRefs: [nativeRef] })
+        .sessions.find(
+          (candidate) =>
+            candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase() &&
+            candidate.session.origin !== "auxiliary",
+        );
       if (!source) throw new Error(unavailable);
+      const verifyIndex = () => {
+        let indexed: string | undefined;
+        try {
+          indexed = codex.indexedHistoryRollout(source.session.native_ref);
+        } catch (cause) {
+          // A temporarily unreadable index is not evidence that the cursor expired.
+          throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause });
+        }
+        if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
+        if (pathIdentity(indexed) !== pathIdentity(source.transcript))
+          throw new TranscriptPathChangedError();
+      };
       return {
         native: source.session,
         transcript: source.transcript,
         cwd,
         verify,
-        captureTranscriptIdentity() {
-          const before = rolloutFileIdentity(source.transcript);
-          return () => {
-            const current = lookup();
-            if (!current || rolloutFileIdentity(current.transcript) !== before)
-              throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
-            return before;
+        async captureTranscriptIdentity() {
+          const before = await readCodexRolloutProof(source.transcript);
+          return async () => {
+            verifyIndex();
+            const after = await readCodexRolloutProof(source.transcript, before);
+            if (after !== before && !(await continuesCodexRollout(before, after)))
+              throw new TranscriptPathChangedError();
+            return after;
           };
         },
       };
@@ -385,6 +414,7 @@ export function createCodexHistoryReader({
         file = source.transcript;
       }
       // Extract a plain rollout for backwards pages with the original transcript offsets.
+      const rollout = codexRolloutPath(file);
       return withPlainRollout(file, (plain) =>
         paging.readTranscript(
           plain,
@@ -395,6 +425,7 @@ export function createCodexHistoryReader({
             workspace,
             cwd: native.cwd ?? workspace,
             codexManagedMessageIds,
+            rollout,
             toolOutput: codexWorkerDispatchOutput,
           },
           retain,

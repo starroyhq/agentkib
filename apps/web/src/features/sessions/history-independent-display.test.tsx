@@ -1667,6 +1667,96 @@ describe("Codex conversation identity invariants by delivery order", () => {
     },
   );
 
+  it("retires loaded tool history after a new runtime first sends an unscoped snapshot", async () => {
+    const host = await fixture(false, "codex");
+    const old = verifiedRow("old-id", "A", "old-turn", "Old boot");
+    const oldTool = {
+      id: "old-tool",
+      kind: "tool-summary" as const,
+      turn_id: old.turn_id,
+      tool_name: "apply_patch",
+      tool_status: "completed" as const,
+      attachment_count: 0,
+      truncated: false,
+    };
+    const fresh = {
+      ...verifiedRow("fresh-id", "B", "fresh-turn", "New boot"),
+      block_identity: { ...old.block_identity, message: "B".repeat(22), scope: replacementScope },
+    };
+    const firstPage = {
+      events: [old, oldTool],
+      warnings: [],
+      block_source_scope: scope,
+      next_cursor: "old-cursor",
+    };
+    const latestPage = { events: [fresh], warnings: [], block_source_scope: replacementScope };
+    const events = vi.spyOn(host.client, "events").mockResolvedValueOnce(firstPage);
+    const shownIds = () => host.result.current.page?.events.map(({ id }) => id);
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    expect(shownIds()).toEqual([old.id, oldTool.id]);
+
+    const stale = deferred<ConversationEventPage>();
+    const staleStarted = deferred<void>();
+    const latest = deferred<ConversationEventPage>();
+    const latestStarted = deferred<void>();
+    events
+      .mockImplementationOnce(() => {
+        staleStarted.resolve();
+        return stale.promise;
+      })
+      .mockImplementationOnce(() => {
+        latestStarted.resolve();
+        return latest.promise;
+      })
+      .mockResolvedValue(latestPage);
+    let refreshing!: Promise<void>;
+    await act(async () => {
+      refreshing = host.result.current.refresh(false);
+      await staleStarted.promise;
+    });
+    host.disconnect("first");
+    await act(async () => {
+      host.emit(
+        0,
+        "snapshot",
+        {
+          ...bounded,
+          items: [],
+          live: { ...bounded.live, reconciliation: { phase: "reconciling" } },
+        },
+        "first",
+        "second-runtime",
+      );
+      await latestStarted.promise;
+    });
+    expect(shownIds()).toEqual([old.id, oldTool.id]);
+
+    await act(async () => {
+      stale.resolve({
+        ...firstPage,
+        events: [...firstPage.events, { ...oldTool, id: "stale-response" }],
+        next_cursor: "stale-response-cursor",
+      });
+      await refreshing;
+    });
+    expect(shownIds()).toEqual([old.id, oldTool.id]);
+    expect(host.result.current.page?.next_cursor).toBe("old-cursor");
+
+    await act(async () => {
+      host.emit(
+        1,
+        "snapshot",
+        { ...bounded, items: [fresh], blockSourceScope: replacementScope },
+        "first",
+        "second-runtime",
+      );
+      latest.resolve(latestPage);
+    });
+    await waitFor(() => expect(shownIds()).toEqual([fresh.id]));
+    expect(host.result.current.page?.next_cursor).toBeUndefined();
+  });
+
   it("keeps independent subscriber addresses and resets only a replaced source", async () => {
     const left = await fixture(false, "codex");
     const right = await fixture(false, "codex");

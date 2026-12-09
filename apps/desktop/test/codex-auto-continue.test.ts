@@ -6463,7 +6463,7 @@ describe("Codex automatic CLI continuation", () => {
             ledger.close();
           }
 
-          // Read a verified empty page through the same Provider and Hub that feed the view.
+          // A verified rewrite to an empty rollout retires the old source through the Hub.
           const header = f.history.slice(0, f.history.indexOf("\n") + 1);
           writeFileSync(f.compressedTranscript, zstdCompressSync(header));
           const empty = { items: [], preserveItemsOutsideCoverage: false };
@@ -6486,10 +6486,9 @@ describe("Codex automatic CLI continuation", () => {
               hub.close();
             }
           };
-          expect(await snapshot(f.web)).toMatchObject({
-            ...empty,
-            blockSourceScope: page.block_source_scope,
-          });
+          const rewritten = await snapshot(f.web);
+          expect(rewritten).toMatchObject({ ...empty, blockSourceScope: expect.any(String) });
+          expect(rewritten?.blockSourceScope).not.toBe(page.block_source_scope);
           await f.web.closeAsync();
           const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
             CODEX_HOME: f.home,
@@ -6499,7 +6498,7 @@ describe("Codex automatic CLI continuation", () => {
           cleanups.push(() => restarted.closeAsync());
           const afterRestart = await snapshot(restarted);
           expect(afterRestart).toMatchObject({ ...empty, blockSourceScope: expect.any(String) });
-          expect(afterRestart?.blockSourceScope).not.toBe(page.block_source_scope);
+          expect(afterRestart?.blockSourceScope).not.toBe(rewritten?.blockSourceScope);
         }
       }
     },

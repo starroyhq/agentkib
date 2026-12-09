@@ -554,6 +554,29 @@ export class CodexSessions {
     );
   }
 
+  /** Recheck the already resolved row by its exact primary key without waiting for a writer. */
+  indexedHistoryRollout(nativeRef: string): string | undefined {
+    const home = this.home();
+    let indexed: string | undefined;
+    for (const file of this.#stateDatabases(home)) {
+      const recorded = this.#state.read(file, 0, ({ sql }) => {
+        const columns = sql.rows("PRAGMA table_info(threads)");
+        if (!["id", "rollout_path"].every((name) => columns.some((row) => row.name === name)))
+          return;
+        return nonempty(
+          sql.one("SELECT rollout_path FROM threads WHERE id = ?", nativeRef)?.rollout_path,
+        );
+      });
+      if (!recorded) continue;
+      const transcript = resolveRollout(
+        path.isAbsolute(recorded) ? recorded : path.join(home, recorded),
+      );
+      if (indexed && pathIdentity(indexed) !== pathIdentity(transcript)) return;
+      indexed = transcript;
+    }
+    return indexed;
+  }
+
   /** Read retained settings after the caller has resolved the indexed session. */
   historicalSettings(nativeRef: string, workspace: string): CodexHistoricalSettings | undefined {
     const id = uuid(nativeRef);

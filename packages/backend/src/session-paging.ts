@@ -35,8 +35,9 @@ import {
   associationBytes,
   type EventState,
   type HistoryScanContext,
+  type TranscriptToolOutput,
 } from "./session-event-parser";
-import { toolEventBytes, type ToolContext } from "./conversation-tools";
+import { toolEventBytes } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
@@ -44,6 +45,7 @@ import {
   ClaudeBlockSources,
   type ClaudeBlockSource,
 } from "./agents/claude/claude-block-identity";
+type TranscriptReadContext = HistoryScanContext & { toolOutput?: TranscriptToolOutput };
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
   SCAN_LINES = 20_000,
@@ -297,7 +299,7 @@ export class SessionPaging {
     return this.#images.hasReferences(ids);
   }
   /**
-   * `context` only changes how tool paths are shown; cursors keep the first read's.
+   * Cursors keep the first read's tool paths. The provider supplies the output adapter on every read.
    * `retain` false is for readers that only need this page and whether older history exists,
    * such as stream snapshots polled every 250 ms: they keep no cursor, so they cannot push the
    * cursors that clients hold out of the cache. Their `next_cursor` is [UNRETAINED_CURSOR].
@@ -307,7 +309,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: HistoryFormat,
-    context: ToolContext = {},
+    context: TranscriptReadContext = {},
     retain = true,
     imageScope = file,
     imageScanBudget?: { remainingBytes: number },
@@ -346,7 +348,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: "codex" | "claude-code",
-    context: HistoryScanContext,
+    context: TranscriptReadContext,
     retain: boolean,
     imageScope: string = file,
     imageScanBudget?: { remainingBytes: number },
@@ -415,6 +417,7 @@ export class SessionPaging {
         context.cwd,
         context.home,
         context.codexManagedMessageIds,
+        Boolean(context.toolOutput),
       ]);
       const version = [
         identity(metadata),
@@ -473,7 +476,7 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: "codex" | "claude-code",
-    context: HistoryScanContext,
+    context: TranscriptReadContext,
     retain: boolean,
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
@@ -514,13 +517,14 @@ export class SessionPaging {
     cursor: string | null,
     limit: number,
     format: HistoryFormat,
-    context: HistoryScanContext,
+    context: TranscriptReadContext,
     retain: boolean,
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
   ): ReadSteps<ConversationEventPage> {
+    const { toolOutput, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
     if (!metadata.isFile() || metadata.size > BigInt(Number.MAX_SAFE_INTEGER))
@@ -540,7 +544,7 @@ export class SessionPaging {
     } else {
       const length = Number(metadata.size);
       state = {
-        ...initialEventState(format, context),
+        ...initialEventState(format, toolContext),
         claudeBlockSource,
         snapshot: {
           path: file,
@@ -685,6 +689,7 @@ export class SessionPaging {
           events,
           images,
           record.offset + record.bytes.length + 1,
+          toolOutput,
         );
         if (firstScreen && start !== undefined) turns.add(start);
       } catch (error) {

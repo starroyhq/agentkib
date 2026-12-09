@@ -7,6 +7,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { HandoffWork } from "./handoff-work";
+import type { BackendStore } from "./store";
 import { BackendTaskError, BoundedTaskQueue, currentTask } from "./task-executor";
 
 // Both phases of one catalog read share this allowance.
@@ -109,4 +110,28 @@ export async function readCatalogCheckoutWithinBudget(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Read only the registry facts that can influence a Git annotation. */
+export function catalogWorkspaceRegistrations(store: BackendStore): CheckoutWorkspace[] {
+  return store.sessions.sql
+    .rows(`SELECT id, canonical_path, repository_group_id FROM workspaces
+           ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`)
+    .map(({ id, canonical_path, repository_group_id }) => ({
+      id: String(id),
+      path: String(canonical_path),
+      repository_group_id: typeof repository_group_id === "string" ? repository_group_id : null,
+    }));
+}
+
+export function sameCatalogWorkspaceRegistrations(
+  before: readonly CheckoutWorkspace[],
+  after: readonly CheckoutWorkspace[],
+): boolean {
+  if (before.length !== after.length) return false;
+  const byId = new Map(after.map((row) => [row.id, row]));
+  return before.every(({ id, path, repository_group_id }) => {
+    const latest = byId.get(id);
+    return latest?.path === path && latest.repository_group_id === repository_group_id;
+  });
 }

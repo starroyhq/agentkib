@@ -25,6 +25,7 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
+import { bindWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
@@ -224,14 +225,20 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
+  observeTaskStart(
+    sessionId: string,
+    requestId: string,
+    notify: (id: string, itemId?: string) => void,
+  ) {
     const target = this.receiptTarget(sessionId);
     const scope = target && this.scope(sessionId, target);
     if (!scope) {
       notify(requestId);
       return;
     }
-    this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
+    this.#store.observeTaskStart(scope.key, requestId, (_key, origin, _continuation, itemId) =>
+      notify(origin, itemId),
+    );
   }
 
   withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
@@ -322,10 +329,16 @@ export class SerialSessionQueue {
     };
   }
 
+  hasWork(sessionId: string): boolean {
+    const scope = this.scope(sessionId);
+    return !!(scope && this.#state(scope)?.work.some(isPendingWork));
+  }
+
   async control(
     value: unknown,
     delegated = false,
     report?: LeadReportDispatch,
+    blocksQueueAdd?: (sessionId: string) => boolean,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
     if (request.operation !== "queue-add" && request.operation !== "queue-update")
@@ -363,6 +376,8 @@ export class SerialSessionQueue {
       (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (request.operation === "queue-add" && blocksQueueAdd?.(scope.sessionId))
+          return refusal(REMOTE_ERROR_CODES.sessionBusy);
         if (
           report &&
           (refused ||
@@ -405,6 +420,14 @@ export class SerialSessionQueue {
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
           state.work.push(item);
+          if (delegated)
+            bindWorkerDispatchQueueItem(
+              database,
+              scope.sessionId,
+              request.deviceId,
+              request.requestId,
+              item.id,
+            );
           recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
         }
@@ -846,10 +869,12 @@ export class SerialSessionQueue {
           reason: "control-outcome-unconfirmed",
         };
     } else {
-      this.#store.complete(scope.key, permit.item.requestId, {
-        success: true,
-        usage: null,
-      });
+      this.#store.complete(
+        scope.key,
+        permit.item.requestId,
+        { success: true, usage: null },
+        scope.sessionId,
+      );
     }
     return {
       ...result,

@@ -14,6 +14,7 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
 import type { ManagedRecord } from "./managed-records";
 
 async function withPlainRollout<T>(
@@ -317,7 +318,12 @@ export function createCodexHistoryReader({
           offset,
           count,
           "codex",
-          { workspace, cwd: native.cwd ?? workspace, codexManagedMessageIds },
+          {
+            workspace,
+            cwd: native.cwd ?? workspace,
+            codexManagedMessageIds,
+            toolOutput: codexWorkerDispatchOutput,
+          },
           retain,
           imageScope(native, workspace),
           imageScanBudget,

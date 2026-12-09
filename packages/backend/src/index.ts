@@ -240,6 +240,7 @@ import {
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
+import { readDispatchProof } from "./sessions/providers";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
@@ -734,10 +735,8 @@ export class TypeScriptBackend {
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
         );
-        const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(
-          dataDir,
-          environment,
-        ));
+        const sentAttachments = new SessionSentAttachments(dataDir, environment, readDispatchProof);
+        this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
@@ -1377,6 +1376,7 @@ export class TypeScriptBackend {
                 }),
                 dataDir,
                 sessionId,
+                sentAttachments.workerDispatchAdapter,
               );
             const claude = this.#claudeManaged;
             const index = this.#sessionIndex;
@@ -1519,11 +1519,9 @@ export class TypeScriptBackend {
       const receipt = readControlReceipt(this.#dataDir, params);
       const deviceId = string(params, "deviceId");
       return (async () => {
-        const codexProvider = this.#webRead?.codexSessionProvider();
-        const codexReceipt = codexProvider
-          ? await codexProvider.receipt(receipt, deviceId)
-          : receipt;
-        const dshReceipt = this.#dshBridge?.receipt(codexReceipt) ?? codexReceipt;
+        const providerReceipt =
+          (await this.#webRead?.sessionProviders.reconcileReceipt(receipt, deviceId)) ?? receipt;
+        const dshReceipt = this.#dshBridge?.receipt(providerReceipt) ?? providerReceipt;
         const nativeReceipt = this.#claudeBridge
           ? await this.#claudeBridge.reconcileReceipt(dshReceipt, deviceId)
           : dshReceipt;
@@ -2612,10 +2610,9 @@ export class TypeScriptBackend {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: leadReportTransferAdapter((id) => {
         const provider = sessionProviderDeclaration(session(id)?.agent);
-        if (
-          this.#claudeManaged &&
-          (provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id))
-        )
+        const terminal =
+          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
+        if (this.#claudeManaged && terminal)
           return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
         if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
           return { kind: "message", reports: this.#dshLeadReports };
@@ -2631,6 +2628,8 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(id);
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
+      dispatchHistoryChanged: (id) =>
+        this.#publishSession(id, "invalidate", { domains: ["history"] }),
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
       projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
@@ -2661,13 +2660,9 @@ export class TypeScriptBackend {
       autoAdoptTerminalLead: (sessionId, canAdopt) =>
         this.#claudeSessionProvider?.autoAdoptTerminalLead(sessionId, canAdopt) ??
         Promise.resolve(false),
-      deferCodexSend: (value, binding, handoff) =>
+      deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(
-            value,
-            binding,
-            handoff,
-          ),
+          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
         this.#withWebRead((owner) =>
@@ -3477,6 +3472,7 @@ export class TypeScriptBackend {
           },
           checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
           this.#providerPolicy,
+          async (id) => this.#orchestration?.sessionGone(id),
         ],
         {
           lanes: {
@@ -3658,7 +3654,6 @@ export class TypeScriptBackend {
     const activityBinding = this.#dshBridge?.activitySubagentScope(sessionId);
     return activityBinding ? { ...live, activityBinding } : undefined;
   }
-
   async #readStreamSubagents(sessionId: string, live: Record<string, unknown>) {
     const scope = this.#activityScope(sessionId, live);
     const readLegacy = async () =>

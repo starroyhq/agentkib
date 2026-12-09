@@ -6,11 +6,14 @@ import {
   homeSessionCopy,
   interactionCardCopy,
   InteractionDock,
+  interactionKey,
   LoadingSkeleton,
   sessionInteractionItems,
+  terminalGoneAuthScope,
+  useTerminalGoneInteractions,
+  type InteractionDockItem,
 } from "@agentkib/session-ui";
 import { useSession } from "@/features/conversation/web-session-context";
-import { sessionReason } from "@/features/conversation/session-copy";
 import type { HomeReplies } from "./home-replies";
 
 /**
@@ -32,64 +35,99 @@ export function HomeInteraction({
   offline: boolean;
   onClose: () => void;
 }) {
-  const { locale, client, access } = useSession();
+  const { locale, client, access, origin } = useSession();
   const copy = homeSessionCopy(locale);
   const t = interactionCardCopy(locale);
   const [live, setLive] = useState<Live>();
   const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const value = await client.live(session.id, signal);
-        if (signal?.aborted) return undefined;
-        setLive(value);
-        setState(value.approvals.length || value.questions?.length ? "ready" : "gone");
-        return value;
-      } catch {
-        if (!signal?.aborted) setState("failed");
-        return undefined;
-      }
-    },
-    [client, session.id],
-  );
+  const load = useCallback(async () => {
+    try {
+      const value = await client.live(session.id);
+      setLive(value);
+      setState(value.approvals.length || value.questions?.length ? "ready" : "gone");
+      return value;
+    } catch {
+      setState("failed");
+      return undefined;
+    }
+  }, [client, session.id]);
   useEffect(() => {
     const controller = new AbortController();
-    void load(controller.signal);
+    client.live(session.id, controller.signal).then(
+      (value) => {
+        if (controller.signal.aborted) return;
+        setLive(value);
+        setState(value.approvals.length || value.questions?.length ? "ready" : "gone");
+      },
+      () => {
+        if (!controller.signal.aborted) setState("failed");
+      },
+    );
     return () => controller.abort();
-  }, [load]);
+  }, [client, session.id]);
+
+  const built =
+    live && access
+      ? sessionInteractionItems(live, access, {
+          locale,
+          sessionId: session.id,
+          agent: agentName(session.agent),
+          workspacePath,
+          connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
+          // Stopping the turn stays in the session view's composer.
+          canStop: false,
+          ready: !busy && !offline,
+          uncertain: false,
+        })
+      : undefined;
+  const terminalGone = useTerminalGoneInteractions(built?.items ?? [], {
+    store: replies.terminalGone,
+    authScope: terminalGoneAuthScope(origin, access),
+    sessionId: session.id,
+    onEmpty: ({ deferredAnswered }) => {
+      if (deferredAnswered) replies.markAnswered(session.id);
+      onClose();
+    },
+  });
 
   if (state === "loading" || (state === "ready" && !access))
     return <LoadingSkeleton label={copy.loadingRequest} />;
-  if (state !== "ready" || !live || !access)
+  if (!terminalGone.items.length) {
+    if (terminalGone.closedAfterExpiry) return null;
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        {state === "failed" ? copy.readFailed : copy.requestGone}
+        {state === "failed"
+          ? copy.readFailed
+          : terminalGone.lastStale === "handled-elsewhere"
+            ? copy.requestHandledElsewhere
+            : copy.requestGone}
       </p>
     );
+  }
+  if (!access || !built) return null;
 
-  const { items, approvals, questions } = sessionInteractionItems(live, access, {
-    locale,
-    sessionId: session.id,
-    agent: agentName(session.agent),
-    workspacePath,
-    connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
-    // Stopping the turn stays in the session view's composer.
-    canStop: false,
-    ready: !busy && !offline,
-    uncertain: false,
-  });
-  const send = async (reply: InteractionReply) => {
+  const { approvals, questions } = built;
+  const send = async (item: InteractionDockItem, reply: InteractionReply) => {
+    if (terminalGone.isGone(item.key)) return false;
     setBusy(true);
     setFailure(undefined);
     try {
       const result = await replies.reply(session, reply);
       if (result.status === "accepted") {
         const next = await load();
-        if (!next?.approvals.length && !next?.questions?.length) {
-          replies.markAnswered(session.id);
-          onClose();
+        const remaining = [
+          ...(next?.approvals ?? []).map((approval) => interactionKey(approval)),
+          ...(next?.questions ?? []).map((question) => interactionKey(question)),
+        ].filter((key) => !terminalGone.isGone(key));
+        if (!remaining.length) {
+          if (terminalGone.isActiveGone()) {
+            terminalGone.deferAnswered();
+          } else {
+            replies.markAnswered(session.id);
+            onClose();
+          }
         }
         return true;
       }
@@ -98,15 +136,11 @@ export function HomeInteraction({
         return false;
       }
       if (result.status === "gone") {
+        terminalGone.markGone(item, result.stale ?? "expired");
         await load();
-        setFailure(copy.requestGone);
-        return false;
+        return true;
       }
-      const reason =
-        result.status === "not-dispatched"
-          ? sessionReason(locale, result.reason.replaceAll("_", "-"), "web")
-          : undefined;
-      setFailure(reason && !reason.technical ? reason.text : t.sendFailed);
+      setFailure(t.sendFailed);
       return false;
     } finally {
       setBusy(false);
@@ -122,7 +156,8 @@ export function HomeInteraction({
       <InteractionDock
         embedded
         locale={locale}
-        items={items}
+        items={terminalGone.items}
+        focusKey={terminalGone.focusKey}
         busy={busy}
         failure={failure}
         onDismiss={onClose}
@@ -130,15 +165,19 @@ export function HomeInteraction({
           const approval = approvals.get(item.key);
           if (!approval) return false;
           if (choice.nativeDecision !== undefined)
-            return send({ kind: "approve", approval, nativeDecision: choice.nativeDecision });
+            return send(item, {
+              kind: "approve",
+              approval,
+              nativeDecision: choice.nativeDecision,
+            });
           return choice.decision === undefined
             ? false
-            : send({ kind: "approve", approval, decision: choice.decision });
+            : send(item, { kind: "approve", approval, decision: choice.decision });
         }}
         onAnswer={(item, answers, answerNotes) => {
           const question = questions.get(item.key);
           if (!question) return false;
-          return send({
+          return send(item, {
             kind: "answer",
             question,
             body: (context, requestId) =>

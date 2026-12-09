@@ -174,6 +174,14 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 客户端根据 `kind`、`outcome`、`reasonCode` 和对应数据生成界面文案。模型使用原会话事件的 `content`，卡片使用结构化字段。`worker_reports` 缺失时按普通会话消息显示。各事件类型、合批和普通消息见[共享样例](../../packages/runtime-protocol/test/fixtures/worker-reports.json)。
 
+## Worker 派活事件
+
+`ConversationEvent.worker_dispatch` 是宿主派活投影的可选字段，沿用现有会话条目读取和刷新。旧客户端忽略新增字段。旧宿主、普通消息和没有派活证据的历史条目可以省略该字段，客户端继续显示原消息或工具行。
+
+主控侧的 `tool-summary` 只从已记录的 `worker_send` 投影 `direction: "sent"`。状态取宿主最新记载，值为 `sent`、`queued`、`not-dispatched` 或 `unknown`，可选 `reason` 带宿主原因码。Worker 侧的 `user-message` 可投影 `direction: "received"`。只有收到的派活可以有 `source: "host-forwarded"` 或 `bodyStart`。后者是原消息 `content` 中的 UTF-16 正文起点，缺省表示没有需要截开的前缀。
+
+`dispatchId` 标识同一次宿主派活。对方会话可读时才带 `peer.sessionId`，宿主已确认对应消息时可同时带 `peer.messageId`。仅有 `label` 或 `role` 的条目没有跳转入口。[共享样例](../../packages/runtime-protocol/test/fixtures/worker-dispatches.json)
+
 ## 旧客户端
 
 [现网托管 Web 构建](https://remote.agentkib.com/build-info.json)仍依赖 `/info` 的探测字段、五个 Codex 旧读路径及部分旧控制路径。保留范围和逐条删除条件见[兼容代码登记表](../development/compat-registry.md)。
@@ -193,3 +201,32 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 双方均需支持这两个操作才能新配对。旧 `pair` 直接被拒。新发起端在 `pair-begin` 收到旧式的 `revoked` 或 `request-failed` 时返回 `REMOTE_PAIRING_UPDATE_REQUIRED`。协议没有旧流程回退。新失败以固定代码区分校验不符、次数耗尽、过期和配对码错误。共享端本地状态可用 `pairing_reason` 读取次数耗尽和过期。
 
 本机 IPC 在两轮交换期间可从 `status.outgoing_pairing` 按地址读到 `phase: "waiting-for-peer"`。交换完成后，发起端的 `pair` 回包带 `phase: "compare-digits"`、共享电脑名、校验数字和截止时间，原 `status: "pending"` 表示仍待批准。共享端通过 `status.pending[]` 读取同一个比对阶段。发起端到达批准期限时，连接状态为 `expired`，原因是 `REMOTE_PAIRING_TIMED_OUT`。共享端提前更换配对码导致原申请失效时，连接状态仍为 `expired`，原因是 `REMOTE_PAIRING_INVALID`。
+
+## Devin 会话管理（U301）
+
+会话能力沿用 `features.rename` 和 `features.delete`。客户端按会话读取能力，未登记的操作隐藏，明确返回 `available: false` 的操作置灰。下例表示该会话可以改名，当前 CLI 未声明删除能力。
+
+```json
+{
+  "executionMode": "devin-print",
+  "features": {
+    "rename": { "available": true },
+    "delete": { "available": false, "reason": "unsupported-operation" }
+  }
+}
+```
+
+改名提交现有的 `name`，删除仍走现有删除确认和权限检查。宿主重新核对工作区和会话锁。成功删除返回 `deleted: true`。原生响应丢失时，宿主只读核对会话库，证据不足时返回 `controlOutcome: "unknown"`。
+
+### Devin 恢复命令
+
+桌面本机会话的「复制恢复命令」沿用 `GET /managed/resume-command?sessionId=<会话 ID>`，经桌面 IPC 请求。宿主检查会话和工作区归属，只生成命令文本。客户端收到 `available: true` 后使用 `command`。配对设备请求 Devin 的恢复命令仍返回 `403 workspace_not_authorized`。
+
+```json
+{
+  "available": true,
+  "command": "cd -- '/fixture/project' && DEVIN_SESSIONS_DIR='/fixture/sessions' '/fixture/bin/devin' --resume 'brisk-otter'",
+  "shell": "posix",
+  "runOn": "host"
+}
+```

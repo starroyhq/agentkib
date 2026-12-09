@@ -20,10 +20,16 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   dispatchManagedCommandInTransaction,
   beginManagedLedgerWrite,
+  notifyManagedCommandResolution,
   openManagedLedger,
   prepareManagedCommandInTransaction,
   withManagedLedgerReader,
 } from "../../managed-ledger";
+import {
+  bindWorkerDispatchQueueSteer,
+  notifyWorkerDispatchHistory,
+  settleWorkerDispatchQueueItem,
+} from "../../orchestration/worker-dispatch-ledger";
 import {
   admitControlReceipt,
   controlReceiptFingerprint,
@@ -282,6 +288,11 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
   state.work.some((item) => item.status === "unknown");
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
+type QueueDispatchSettlement = (
+  workId: string,
+  status: "sent" | "not-dispatched",
+  workerId?: string,
+) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
 function importTerminalReportBatches(
   state: ClaudeHostState,
@@ -452,11 +463,12 @@ export class ClaudeHostStateStore {
 
   #transaction<T>(
     sessionId: string,
-    fn: (state: ClaudeHostState, database: DatabaseSync) => T,
+    fn: (state: ClaudeHostState, database: DatabaseSync, settle: QueueDispatchSettlement) => T,
     writeState?: (result: T) => boolean,
     completingTurn = false,
   ): T {
     const database = openManagedLedger(this.dataDir, true)!;
+    const changedLeads = new Set<string>();
     let scheduleChanged = false;
     let result: T;
     try {
@@ -494,7 +506,10 @@ export class ClaudeHostStateStore {
       recoverGoalUsage(state);
       const previousPause = state.paused ? state.reason : null;
       const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
-      result = fn(state, database);
+      result = fn(state, database, (workId, status, workerId = sessionId) => {
+        const change = settleWorkerDispatchQueueItem(database, workerId, workId, { status });
+        if (change) changedLeads.add(change.lead_id);
+      });
       // A new pause can precede the turn's quota result. Removing the final scheduled
       // item retires the queue pause, unless a quota continuation already needs it.
       normalizeClaudeScheduleStop(
@@ -525,6 +540,7 @@ export class ClaudeHostStateStore {
       database.close();
     }
     if (scheduleChanged) this.publishQueueChange(sessionId);
+    for (const leadId of changedLeads) notifyWorkerDispatchHistory(this.dataDir, leadId);
     return result;
   }
 
@@ -538,8 +554,8 @@ export class ClaudeHostStateStore {
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
     if (observeOnly) return this.peek(sessionId) ?? fresh(this.bootId);
-    return this.#transaction(sessionId, (state, database) => {
-      normalizeSchedulePause(database, sessionId, state);
+    return this.#transaction(sessionId, (state, database, settle) => {
+      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       return structuredClone(state);
     });
   }
@@ -639,7 +655,11 @@ export class ClaudeHostStateStore {
     const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
     const receiptSessionId = receipt?.sessionId ?? sessionId;
     const runtimeBootId = receipt?.runtimeBootId ?? this.bootId;
-    const apply = (state: ClaudeHostState, database: DatabaseSync) => {
+    const apply = (
+      state: ClaudeHostState,
+      database: DatabaseSync,
+      settle: QueueDispatchSettlement,
+    ) => {
       const previous = replayControlReceiptInTransaction(
         database,
         requestId,
@@ -647,6 +667,15 @@ export class ClaudeHostStateStore {
         resolveDispatched,
       );
       if (previous !== undefined) return previous;
+      const deleting =
+        value.operation === "queue-delete"
+          ? state.work.find(
+              (item) =>
+                item.kind === "queue" &&
+                item.id === value.queuedSubmissionId &&
+                item.status === "pending",
+            )
+          : undefined;
       const payload = mutate(state, database);
       if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
       const result = {
@@ -661,6 +690,13 @@ export class ClaudeHostStateStore {
           : {}),
         ...payload,
       };
+      if (
+        result.accepted &&
+        result.controlOutcome === "accepted" &&
+        deleting &&
+        (deleting.status === "cancelled" || !state.work.includes(deleting))
+      )
+        settle(deleting.id, "not-dispatched", receiptSessionId);
       finishControlReceiptInTransaction(database, {
         requestId,
         sessionId: receiptSessionId,
@@ -687,16 +723,18 @@ export class ClaudeHostStateStore {
       return result;
     };
     // A pre-dispatch refusal commits only the device-bound receipt.
-    return this.#transaction(
+    const result = this.#transaction(
       sessionId,
       apply,
       (result) => result.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched,
     );
+    if (value.operation === "queue-steer") notifyManagedCommandResolution(this.dataDir, requestId);
+    return result;
   }
 
   next(sessionId: string): ClaudeHostWork | null {
-    return this.#transaction(sessionId, (state, database) => {
-      normalizeSchedulePause(database, sessionId, state);
+    return this.#transaction(sessionId, (state, database, settle) => {
+      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
       const recovery = pendingLoginContinuation(state);
@@ -1069,6 +1107,7 @@ export class ClaudeHostStateStore {
         evidence,
       );
       dispatchManagedCommandInTransaction(database, requestId);
+      bindWorkerDispatchQueueSteer(database, sessionId, item.id, requestId);
       // As soon as the native write may take effect, the scheduled copy must never run.
       // The steer receipt alone tracks the native outcome, including an interrupted write.
       item.status = "cancelled";
@@ -1076,6 +1115,7 @@ export class ClaudeHostStateStore {
       if (item.originRequestId) state.settledRequests.push(item.originRequestId);
       state.revision++;
     });
+    notifyManagedCommandResolution(this.dataDir, requestId);
   }
 
   releaseClaim(sessionId: string, itemId: string): void {
@@ -1190,10 +1230,10 @@ export class ClaudeHostStateStore {
 
   /** The owner verified that this managed session has no competing native writer. */
   recoverObservedPause(sessionId: string): boolean {
-    return this.#transaction(sessionId, (state, database) => {
+    return this.#transaction(sessionId, (state, database, settle) => {
       const quitFinished = this.scheduling.quitContinuationPending?.(sessionId) === false;
       if (!claudeSchedulePauseNeedsOwnership(state, quitFinished)) return false;
-      normalizeSchedulePause(database, sessionId, state);
+      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       if (!canRecoverClaudeSchedulePause(database, sessionId, state, quitFinished)) return false;
       clearObservedClaudeSchedulePause(state);
       return true;
@@ -1223,7 +1263,7 @@ export class ClaudeHostStateStore {
 
   /** The caller has fenced the exact permit and serialized against its native write. */
   recoverScheduleDispatch(sessionId: string, identity: ScheduleIdentity): ScheduleDispatchState {
-    return this.#transaction(sessionId, (state, database) => {
+    return this.#transaction(sessionId, (state, database, settle) => {
       const work = state.work.find(
         (item) =>
           item.id === identity.itemId &&
@@ -1234,6 +1274,8 @@ export class ClaudeHostStateStore {
       const matched = row && matchesScheduleReceipt(row, sessionId, identity.deviceId);
       const result = matched && row.phase === "resolved" ? receiptObject(row.result) : null;
       if (result?.accepted === true && result.controlOutcome === "accepted") {
+        if (work?.kind === "queue" && receiptProvesScheduleDelivery(result))
+          settle(work.id, "sent");
         if (work?.status === "pending" || work?.status === "claimed") {
           work.status = "dispatched";
           state.revision++;
@@ -1281,7 +1323,7 @@ export class ClaudeHostStateStore {
     deliveredRequestIds?: ReadonlySet<string>,
     holdUnproven = false,
   ): void {
-    this.#transaction(sessionId, (state, database) => {
+    this.#transaction(sessionId, (state, database, settle) => {
       for (const work of state.work) {
         if (work.status !== "unknown") continue;
         const row = scheduleReceipt(database, work.requestId);
@@ -1298,10 +1340,11 @@ export class ClaudeHostStateStore {
             deliveredRequestIds?.has(work.requestId) === true;
           if (!delivered && holdUnproven) continue;
           retireScheduleWork(state, work, delivered);
+          if (delivered && work.kind === "queue") settle(work.id, "sent");
         }
         state.revision++;
       }
-      normalizeSchedulePause(database, sessionId, state);
+      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
     });
   }
 
@@ -1391,10 +1434,22 @@ export class ClaudeHostStateStore {
     });
   }
 
-  complete(sessionId: string, requestId: string, result: ClaudeHostWorkCompletion): void {
+  complete(
+    sessionId: string,
+    requestId: string,
+    result: ClaudeHostWorkCompletion,
+    queueWorkerId?: string,
+  ): void {
     this.#transaction(
       sessionId,
-      (state, database) =>
+      (state, database, settle) => {
+        if (queueWorkerId && result.success && !result.unknown) {
+          const work = state.work.find(
+            (item) =>
+              item.requestId === requestId && item.kind === "queue" && item.status === "dispatched",
+          );
+          if (work) settle(work.id, "sent", queueWorkerId);
+        }
         completeClaudeHostWork(
           state,
           database,
@@ -1402,7 +1457,8 @@ export class ClaudeHostStateStore {
           requestId,
           result,
           this.scheduling.requireQueueConfirmation === true,
-        ),
+        );
+      },
       undefined,
       true,
     );

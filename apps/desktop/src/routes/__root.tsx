@@ -17,6 +17,7 @@ import { useAppShortcuts } from "@/features/app/useAppShortcuts";
 import { RemoteCatalogBridge } from "@/features/remote/remote-catalog-store";
 import { DesktopConversationWindowProvider } from "@/features/sessions/DesktopConversationWindow";
 import { DesktopUserTodoProvider } from "@/features/sessions/DesktopUserTodoProvider";
+import { UserTodoNavigationBridge } from "@/features/sessions/UserTodoNavigationBridge";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { useAppStore } from "@/stores/app-store";
 
@@ -64,6 +65,7 @@ function RootLayout() {
           <SidebarPanelProvider>
             <DesktopConversationWindowProvider>
               <DesktopUserTodoProvider>
+                <UserTodoNavigationBridge />
                 <Outlet />
               </DesktopUserTodoProvider>
             </DesktopConversationWindowProvider>

@@ -8,7 +8,16 @@ import { Commands } from "../../../packages/backend/src/commands";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 
-it("sees an indexed session change owning workspaces before the catalog is invalidated", () => {
+function withReplyScope(
+  test: (
+    read: (
+      sessionIds: string[],
+      managed?: Record<string, unknown>[],
+    ) => ReturnType<typeof assignmentReplyScope>,
+    store: BackendStore,
+    at: string,
+  ) => void,
+) {
   const directory = mkdtempSync(join(tmpdir(), "agentkib-assignment-reply-scope-"));
   const store = new BackendStore(":memory:");
   const commands = new Commands();
@@ -29,6 +38,26 @@ it("sees an indexed session change owning workspaces before the catalog is inval
         id,
         at,
       );
+    const read = (sessionIds: string[], managed: Record<string, unknown>[] = []) =>
+      assignmentReplyScope(
+        { operation: "assignment-reply-scope", sessionIds },
+        store,
+        readers,
+        directory,
+        { catalog: () => managed },
+        true,
+      );
+    test(read, store, at);
+  } finally {
+    readers.close();
+    commands.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+it("sees an indexed session change owning workspaces before the catalog is invalidated", () => {
+  withReplyScope((read, store, at) => {
     const id = store.sessions.id("codex", "fixture-native-thread");
     store.sql.run(
       `INSERT INTO conversation_sessions(id, workspace_id, agent, availability, last_indexed_at)
@@ -36,31 +65,41 @@ it("sees an indexed session change owning workspaces before the catalog is inval
       id,
       at,
     );
-    const read = () =>
-      assignmentReplyScope(
-        { operation: "assignment-reply-scope", sessionIds: [id] },
-        store,
-        readers,
-        directory,
-        { catalog: () => [] },
-        true,
-      );
-
-    expect(read()).toEqual({
+    expect(read([id])).toEqual({
       workspaces: ["first", "outside"],
       sessions: [{ id, workspace_id: "first", indexedSessionIds: [] }],
     });
     // Commit a new owner for the same opaque ID without changing the workspace set
     // or sending the catalog invalidation that normally follows the index write.
     store.sql.run("UPDATE conversation_sessions SET workspace_id = 'outside' WHERE id = ?", id);
-    expect(read()).toEqual({
+    expect(read([id])).toEqual({
       workspaces: ["first", "outside"],
       sessions: [{ id, workspace_id: "outside", indexedSessionIds: [] }],
     });
-  } finally {
-    readers.close();
-    commands.close();
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+it("does not resolve a multiply claimed alias through a managed or indexed assignment row", () => {
+  withReplyScope((read, store, at) => {
+    const alias = store.sessions.id("claude-code", "fixture-native-thread");
+    store.sql.run(
+      `INSERT INTO conversation_sessions(id, workspace_id, agent, availability, last_indexed_at)
+       VALUES(?, 'first', 'claude-code', 'readable', ?)`,
+      alias,
+      at,
+    );
+    const outside = {
+      id: "managed-outside",
+      workspace_id: "outside",
+      agent: "claude-code",
+      indexedSessionId: alias,
+    };
+    const first = { ...outside, id: "managed-first", workspace_id: "first" };
+
+    expect(read([alias], [first]).sessions).toEqual([
+      { id: first.id, workspace_id: "first", indexedSessionIds: [alias] },
+    ]);
+    expect(read([alias], [outside, first]).sessions).toEqual([]);
+    expect(read([alias], [first, outside]).sessions).toEqual([]);
+  });
 });

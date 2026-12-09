@@ -646,6 +646,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
+    beforeNewSend?: () => void,
   ) {
     if (
       value.operation !== "send" ||
@@ -655,7 +656,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       throw new Error("session-unavailable");
     return this.host.runOperation(() =>
       this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, { desktopOwnerHandoff, workerOwner: owner }),
+        this.#codexControl(request, fingerprint, {
+          desktopOwnerHandoff,
+          workerOwner: owner,
+          beforeNewSend,
+        }),
       ),
     );
   }
@@ -3984,6 +3989,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerTurn = false,
       workerRestart,
       workerOwner,
+      beforeNewSend,
       ownerWaitDispatch,
       quitResume,
       report,
@@ -3994,6 +4000,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerTurn?: boolean;
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
+      beforeNewSend?: () => void;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: { beforeDispatch(): void };
@@ -4107,14 +4114,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (waiting && request.operation === "send" && !ownerWaitDispatch) {
       if (report) return reject(OWNER_WAIT_REASON, waiting.workspaceId);
       if (hasConsent) throw new Error("stale-or-disabled-control");
-      if (
-        this.#ownerWait.paused(waiting) &&
-        !waiting.delivering &&
-        request.deviceId === waiting.request.deviceId &&
-        (workerOwner || isLocalCodexSender(request.deviceId) || request.allowOwnerWait === true) &&
-        stableJson(waiting.worker) === stableJson(workerOwner) &&
-        sameWaitingCodexInput(request, waiting.request)
-      ) {
+      if (this.#ownerWait.matchesPausedSend(waiting, request, workerOwner)) {
         const source = record ?? (await this.#inactiveRecord(request.sessionId));
         if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
           throw new Error("session-unavailable");
@@ -4158,6 +4158,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
       throw new Error(OWNER_WAIT_REASON);
     }
+    beforeNewSend?.();
     if (request.operation === "usage-limit-cancel")
       return this.#usageLimits.cancel(request, record, fingerprint);
     if (request.operation === "usage-limit-continue")
@@ -8439,11 +8440,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const shown = externalTurn ? { ...session, externalTurn } : session;
     return continuation ? { ...shown, continuation } : shown;
   }
-}
-
-function sameWaitingCodexInput(left: SettingsControl, right: SettingsControl): boolean {
-  const input = (value: SettingsControl) => [value.text, value.input, value.resourceRefs];
-  return stableJson(input(left)) === stableJson(input(right));
 }
 
 function isDesktopUnavailable(reason: unknown): boolean {

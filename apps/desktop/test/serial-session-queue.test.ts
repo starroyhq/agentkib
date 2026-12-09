@@ -1,4 +1,5 @@
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
+import { observeCodexStart } from "../../../packages/backend/src/agents/codex/codex-worker-command";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
@@ -764,34 +765,99 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
-  it("retires a missing Codex add with its original IDs and waits for manual resume", async () => {
+  it("retires a missing Codex delegation and keeps its card unconfirmed", async () => {
     const reconcile = vi.fn(async () => ({ outcome: "retired-unconfirmed" as const }));
     const f = await fixture("codex", { reconcile });
-    await f.control()("queue-add", { text: "Unconfirmed native add" });
-    await f.control()("queue-add", { text: "Next" });
-    const first = await f.prepare();
-    f.send.mockImplementationOnce(async (_request, dispatch) => {
-      dispatch();
-      throw new Error("lost reply after the native add");
-    });
-    expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
-    const reopened = f.open("new-boot");
-    expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
-    expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
-    const scope = reopened.scope(f.sessionId)!;
-    expect(reopened.stateStore.peek(scope.key)?.work).toMatchObject([
-      {
-        id: first.itemId,
-        requestId: first.requestId,
-        status: "cancelled",
-        outcomeUnconfirmed: true,
-      },
-      { status: "pending" },
-    ]);
-    expect(f.requests).toEqual([]);
-    expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
-    expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
-    expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
+    const { registry, leadId } = registerWorker(f, "codex");
+    const lead = registry.get(leadId)!;
+    const ledger = new WorkerDispatchLedger(registry);
+    const task = {
+      requestId: randomUUID(),
+      operation: "queue-add" as const,
+      text: "Unconfirmed native add",
+    };
+    try {
+      ledger.registerTask(lead, lead.lanes[0]!, task, undefined, task.text.length, undefined)!();
+      const queue = new CodexHostQueue(
+        f.directory,
+        f.queue.bootId,
+        () => ({ agent: "codex", workspaceId: "workspace", nativeId: "native", enabled: true }),
+        async () => ({
+          sessionId: f.sessionId,
+          workspaceId: "workspace",
+          runtimeBootId: f.queue.bootId,
+          revision: 4,
+          status: "idle",
+          sendEnabled: true,
+        }),
+        f.send,
+        () => {},
+        { reconcile },
+        async () => ({ complete: true, data: [] }),
+      );
+      const added = await queue.control(
+        {
+          ...task,
+          sessionId: f.sessionId,
+          deviceId: "device-a",
+          runtimeBootId: f.queue.bootId,
+          expectedRevision: 4,
+          experimentalEnabled: true,
+        },
+        true,
+        () => {},
+      );
+      expect(added).toMatchObject({ accepted: true });
+      ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+      const card = () => {
+        const db = openManagedLedger(f.directory)!;
+        try {
+          return db
+            .prepare(`SELECT dispatch.status, dispatch.reason, item.work_id
+            FROM worker_dispatches dispatch JOIN worker_dispatch_queue_items item ON item.dispatch_id=dispatch.request_id
+            WHERE dispatch.request_id=?`)
+            .get(task.requestId);
+        } finally {
+          db.close();
+        }
+      };
+      expect(card()).toMatchObject({
+        status: "queued",
+        work_id: f.queue.list(f.sessionId).data[0]!.id,
+      });
+      await f.control()("queue-add", { text: "Next" });
+      const first = await f.prepare();
+      f.send.mockImplementationOnce(async (_request, dispatch) => {
+        dispatch();
+        throw new Error("lost reply after the native add");
+      });
+      expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+      const reopened = f.open("new-boot");
+      expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+      expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
+      ledger.readReceipt(task.requestId);
+      expect(card()).toMatchObject({
+        status: "unknown",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        work_id: first.itemId,
+      });
+      const scope = reopened.scope(f.sessionId)!;
+      expect(reopened.stateStore.peek(scope.key)?.work).toMatchObject([
+        {
+          id: first.itemId,
+          requestId: first.requestId,
+          status: "cancelled",
+          outcomeUnconfirmed: true,
+        },
+        { status: "pending" },
+      ]);
+      expect(f.requests).toEqual([]);
+      expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+      expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
+    } finally {
+      ledger.close();
+    }
   });
 
   it.each(["before native write", "after a confirmed withdrawal"] as const)(
@@ -901,14 +967,35 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     const observed = vi.fn();
     f.send.mockImplementationOnce(async (_request, dispatch) => {
       dispatch();
-      f.queue.observeTaskStart(f.sessionId, attempt.requestId as string, observed);
+      observeCodexStart(
+        { observeLane: (notify) => notify({ taskStarted: observed }) },
+        { isAutomaticContinue: () => false, observeHostQueueStart: () => {} },
+        f.sessionId,
+        "native",
+        {
+          method: "item/started",
+          params: {
+            threadId: "native",
+            turnId: "turn",
+            item: { type: "userMessage", clientId: attempt.requestId },
+          },
+        },
+        (id, notify) => f.queue.observeTaskStart(f.sessionId, id, notify),
+      );
       throw new Error("lost response");
     });
     await expect(f.queue.schedule(attempt)).resolves.toMatchObject({
       accepted: true,
       controlOutcome: "accepted",
     });
-    expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId, attempt.itemId);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(
+      f.sessionId,
+      originRequestId,
+      "turn",
+      undefined,
+      undefined,
+      attempt.itemId,
+    );
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
   });
 

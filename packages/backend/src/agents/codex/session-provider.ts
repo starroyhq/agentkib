@@ -206,7 +206,7 @@ import {
   saveManagedSettingsReceipt,
 } from "../../managed-ledger";
 import { CodexLeadTurns } from "../../lead-turn-origin";
-import { observeCodexStart } from "./codex-worker-command";
+import { notifyCodexTaskStart, observeCodexStart } from "./codex-worker-command";
 import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
@@ -561,8 +561,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         }),
       {
         reconcile: (id, requestId) => this.#recoverHostQueue(id, requestId),
-        observedStart: (id, _attempt, origin, turnId) =>
-          this.host.observeLane((observer) => observer.taskStarted?.(id, origin, turnId)),
+        observedStart: (id, _attempt, origin, turnId, itemId) =>
+          notifyCodexTaskStart(host, id, origin, turnId, itemId),
       },
       (sessionId) => this.#nativeQueue({ operation: "queue-list", sessionId }),
       host.serialLeadReports,
@@ -770,8 +770,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           turn.status === "inProgress"
         )
           runner.state.acceptStartedTurn(turn.id, runner.state.revision);
-        this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin) =>
-          this.host.observeLane((observer) => observer.taskStarted?.(id, origin, turn.id)),
+        this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
+          notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
         );
         runner.written = true;
         runner.persist(runner.state);

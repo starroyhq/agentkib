@@ -76,6 +76,7 @@ type CodexSerialQueue = {
     attemptId: string,
     originRequestId: string,
     turnId: string,
+    itemId: string,
   ): void;
 };
 
@@ -344,6 +345,7 @@ export class SerialSessionQueue {
           item.requestId,
           item.originRequestId ?? item.requestId,
           proof.turnId,
+          item.id,
         );
       this.#settleCodexDispatch(scope, item, proof.outcome);
       settled = true;

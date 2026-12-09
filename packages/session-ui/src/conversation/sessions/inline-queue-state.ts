@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Access, Live, SessionCapabilities, SessionQueue } from "@agentkib/web-client";
+import {
+  canReadSessionQueue,
+  queueResumeAccessGranted,
+  type registeredSessionQueue,
+} from "../../agents/session-queue";
 import { latestSessionSchedule } from "./session-unavailable-slot";
 
 /** Host capability key declared when person-triggered stop pauses the session host queue. */
@@ -33,6 +38,8 @@ export interface QueueResumableInput {
   queueActionAllowed?: boolean;
   /** True when the latest queue read errored so inline state is stale. */
   readError?: boolean;
+  /** Require `access.experimentalEnabled === true` (false keeps older-host disabled UI intact). */
+  requireExperimental?: boolean;
 }
 
 /**
@@ -64,12 +71,13 @@ export function isQueueResumable({
   hasPendingQueue,
   queueActionAllowed = true,
   readError = false,
+  requireExperimental = true,
 }: QueueResumableInput): boolean {
   if (readError || !queueActionAllowed) return false;
   if (
     access?.status !== "approved" ||
     access.device?.advancedControl !== true ||
-    access.experimentalEnabled !== true
+    (requireExperimental && access.experimentalEnabled !== true)
   ) {
     return false;
   }
@@ -106,24 +114,45 @@ export function isQueueResumable({
  */
 export function useStopToResumeGuard({
   sessionId,
+  activeTurn,
   showResume,
+  settledWithoutResume,
   draftEmpty,
 }: {
   sessionId: string;
+  activeTurn: boolean;
   showResume: boolean;
+  settledWithoutResume: boolean;
   draftEmpty: boolean;
 }) {
   const tokenRef = useRef(0);
   const [guard, setGuard] = useState<{ sessionId: string; token: number }>();
-  const [tracked, setTracked] = useState({ sessionId, showResume, draftEmpty });
+  const [tracked, setTracked] = useState({
+    sessionId,
+    activeTurn,
+    showResume,
+    settledWithoutResume,
+    draftEmpty,
+  });
   if (
     tracked.sessionId !== sessionId ||
+    tracked.activeTurn !== activeTurn ||
     tracked.showResume !== showResume ||
+    tracked.settledWithoutResume !== settledWithoutResume ||
     tracked.draftEmpty !== draftEmpty
   ) {
     const leftResume = tracked.showResume && !showResume;
-    setTracked({ sessionId, showResume, draftEmpty });
-    if (guard && (tracked.sessionId !== sessionId || !draftEmpty || leftResume)) {
+    const startedNewTurn = !tracked.activeTurn && activeTurn;
+    const settledIdleWithoutResume = !activeTurn && !showResume && settledWithoutResume;
+    setTracked({ sessionId, activeTurn, showResume, settledWithoutResume, draftEmpty });
+    if (
+      guard &&
+      (tracked.sessionId !== sessionId ||
+        !draftEmpty ||
+        leftResume ||
+        startedNewTurn ||
+        settledIdleWithoutResume)
+    ) {
       setGuard(undefined);
     }
   }
@@ -149,4 +178,88 @@ export function useStopToResumeGuard({
   }, []);
 
   return { cooling, arm, disarm };
+}
+
+/** Derives all composer inline-queue recovery flags from one shared projection. */
+export function resolveComposerQueueResume({
+  sessionId,
+  access,
+  live,
+  capabilities,
+  queuePanel,
+  queueSnapshot,
+  providerDisabled,
+  composerRendered,
+  followUp,
+  stopping,
+  draftEmpty,
+  writeLockLabel,
+}: {
+  sessionId: string;
+  access?: Access | null;
+  live?: Live;
+  capabilities?: SessionCapabilities;
+  queuePanel?: ReturnType<typeof registeredSessionQueue>;
+  queueSnapshot?: InlineQueueSnapshot;
+  providerDisabled: boolean;
+  composerRendered: boolean;
+  followUp: boolean;
+  stopping: boolean;
+  draftEmpty: boolean;
+  writeLockLabel?: string;
+}) {
+  const selectedLive = live?.sessionId === sessionId ? live : undefined;
+  const selectedSchedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, sessionId);
+  const activeSnapshot = queueSnapshot?.sessionId === sessionId ? queueSnapshot : undefined;
+  const queueReadableNow =
+    queuePanel?.surface === "managed" &&
+    canReadSessionQueue(queuePanel, sessionId, capabilities, access);
+  const snapshotFresh = !queueReadableNow || activeSnapshot?.fresh === true;
+  const hasConfirmedSnapshot =
+    !queueReadableNow ||
+    Boolean(activeSnapshot?.queue) ||
+    selectedSchedule?.reason === "scheduled-input-unconfirmed";
+  const queueResumable =
+    stopPausesQueue &&
+    !providerDisabled &&
+    isQueueResumable({
+      sessionId,
+      access,
+      live: selectedLive,
+      capabilities,
+      queue: activeSnapshot?.queue,
+      queueActionAllowed: queueResumeAccessGranted(queuePanel, access),
+      readError: Boolean(activeSnapshot?.error),
+    });
+  const composerOwnsQueueRecovery =
+    stopPausesQueue &&
+    composerRendered &&
+    (queueResumable || Boolean(activeSnapshot?.retryRead) || (queueReadableNow && !snapshotFresh));
+  const sessionStatus =
+    selectedLive?.status ??
+    (capabilities?.sessionId === sessionId ? capabilities.status : undefined);
+  const showResumePrimary =
+    stopPausesQueue &&
+    !followUp &&
+    sessionStatus === "idle" &&
+    draftEmpty &&
+    !stopping &&
+    !writeLockLabel &&
+    queueResumable &&
+    hasConfirmedSnapshot;
+  const queuePausedHint = Boolean(
+    selectedSchedule?.paused ||
+    activeSnapshot?.queue?.paused ||
+    activeSnapshot?.queue?.requiresResume,
+  );
+  const settledWithoutResume =
+    !queuePausedHint || Boolean(activeSnapshot?.fresh && !activeSnapshot.error && !queueResumable);
+  return {
+    stopPausesQueue,
+    composerOwnsQueueRecovery,
+    showResumePrimary,
+    snapshotFresh,
+    settledWithoutResume,
+  };
 }

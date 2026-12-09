@@ -19,7 +19,6 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import { isWriterUnconfirmed } from "../../agents/claude-code/session-reconcile";
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
@@ -104,8 +103,7 @@ import {
 } from "./continuation-draft";
 import { InlineQueueRecoveryContext, SessionSendQueue } from "./dsh-queue";
 import {
-  isQueueResumable,
-  sessionStopPausesQueue,
+  resolveComposerQueueResume,
   useStopToResumeGuard,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
@@ -1051,22 +1049,6 @@ export function SessionComposer({
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
   const showResuming = useDelayedBusy(resumingQueue);
-  const selectedLive = live?.sessionId === selected ? live : undefined;
-  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
-  const activeQueueSnapshot = queueSnapshot?.sessionId === selected ? queueSnapshot : undefined;
-  const queueResumable =
-    stopPausesQueue &&
-    !providerDisabled &&
-    isQueueResumable({
-      sessionId: selected,
-      access,
-      live: selectedLive,
-      capabilities,
-      queue: activeQueueSnapshot?.queue,
-      queueActionAllowed:
-        queuePanel?.surface === "managed" && queueActionGranted(queuePanel, "resume", access),
-      readError: Boolean(activeQueueSnapshot?.error),
-    });
   const isReadOnlyReplacement =
     !renderWriteLock &&
     !!resume?.loadResumeCommand &&
@@ -1078,45 +1060,52 @@ export function SessionComposer({
     !uploads.length &&
     !resources.length &&
     !startupGoal;
-  const composerRendered = !renderWriteLock && !isReadOnlyReplacement;
-  const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
-  const composerOwnsQueueRecovery =
-    stopPausesQueue &&
-    composerRendered &&
-    (queueResumable ||
-      Boolean(activeQueueSnapshot?.retryRead && activeQueueSnapshot.hasPendingItems));
-  useLayoutEffect(() => {
-    if (!composerOwnsQueueRecovery || !reportInlineRecovery) return;
-    reportInlineRecovery(selected);
-    return () => reportInlineRecovery(undefined);
-  }, [composerOwnsQueueRecovery, reportInlineRecovery, selected]);
-
   const draftEmpty =
     !draft.trim() &&
     uploads.length === 0 &&
     resources.length === 0 &&
     historyReferences.length === 0;
-  const sessionStatus =
-    selectedLive?.status ??
-    (capabilities?.sessionId === selected ? capabilities.status : undefined);
-  const sessionIdle =
-    !followUp &&
-    sessionStatus === "idle" &&
-    !isWriterUnconfirmed(selectedLive, capabilities, selected);
-  const showResumePrimary =
-    stopPausesQueue && sessionIdle && draftEmpty && !stopping && !writeLockLabel && queueResumable;
+  const {
+    stopPausesQueue,
+    composerOwnsQueueRecovery,
+    showResumePrimary,
+    snapshotFresh,
+    settledWithoutResume,
+  } = resolveComposerQueueResume({
+    sessionId: selected,
+    access,
+    live,
+    capabilities,
+    queuePanel,
+    queueSnapshot,
+    providerDisabled,
+    composerRendered: !renderWriteLock && !isReadOnlyReplacement,
+    followUp,
+    stopping,
+    draftEmpty,
+    writeLockLabel,
+  });
+  const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
+  useLayoutEffect(() => {
+    if (!composerOwnsQueueRecovery || !reportInlineRecovery) return;
+    reportInlineRecovery(selected);
+    return () => reportInlineRecovery(undefined);
+  }, [composerOwnsQueueRecovery, reportInlineRecovery, selected]);
   const {
     cooling: resumeCooling,
     arm: armStopGuard,
     disarm: disarmStopGuard,
   } = useStopToResumeGuard({
     sessionId: selected,
+    activeTurn: followUp || stopping,
     showResume: showResumePrimary,
+    settledWithoutResume,
     draftEmpty,
   });
   const resumeActionDisabled =
     !online ||
     !controlReady ||
+    !snapshotFresh ||
     busy ||
     submitted ||
     resumingQueue ||
@@ -1142,7 +1131,12 @@ export function SessionComposer({
       label={t.stop}
       onStop={() => {
         if (stopPausesQueue && draftEmpty) armStopGuard();
-        void control("stop");
+        void Promise.resolve(control("stop")).then(
+          (ok) => {
+            if (!ok) disarmStopGuard();
+          },
+          () => disarmStopGuard(),
+        );
       }}
     />
   ) : writeLockLabel ? (

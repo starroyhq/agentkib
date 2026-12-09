@@ -18,6 +18,7 @@ import {
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
+import { composerTerm } from "./composer-layout-copy";
 import { isQueueResumable } from "./inline-queue-state";
 
 const slotCopy = {
@@ -161,7 +162,7 @@ export function SessionUnavailableSlot({
   noticeReason?: string;
   actionUnavailableReason?: string | null;
   notDispatchedText?: string;
-  notDispatchedActionKind?: "send" | "control";
+  notDispatchedActionKind?: "send" | "control" | "queue-resume";
   showNotDispatched?: boolean;
   onRetrySend?: () => Promise<unknown> | void;
   blocksOutcome?: (action: SessionAction) => boolean;
@@ -205,15 +206,14 @@ export function SessionUnavailableSlot({
     schedule?.paused,
   ]);
   const resuming = resumingScope === scheduleScope;
-  const queuePaused =
-    !inlineQueueRecovery &&
-    isQueueResumable({
-      sessionId,
-      access,
-      live: selectedLive,
-      capabilities,
-      hasPendingQueue,
-    });
+  const queueResumable = isQueueResumable({
+    sessionId,
+    access,
+    live: selectedLive,
+    capabilities,
+    hasPendingQueue,
+  });
+  const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(
     queuePaused &&
     runSessionAction &&
@@ -336,6 +336,9 @@ export function SessionUnavailableSlot({
   }
 
   if (showNotDispatched) {
+    if (notDispatchedActionKind === "queue-resume" && inlineQueueRecovery) {
+      return <SessionStatusSlot slot="B" tone="red" label={copy.resumeFailed} />;
+    }
     const canRetrySlot =
       Boolean(onRetrySend) && access.status === "approved" && online && !busy && !refreshing;
     const runSlotRetry = async () => {
@@ -376,6 +379,16 @@ export function SessionUnavailableSlot({
         }
       />
     );
+  }
+
+  if (
+    inlineQueueRecovery &&
+    queueResumable &&
+    schedule?.paused === true &&
+    schedule.reason === "usage-limit" &&
+    selectedLive?.usageLimit?.continueAt == null
+  ) {
+    return <SessionStatusSlot slot="B" tone="amber" label={composerTerm(locale, "usageLimited")} />;
   }
 
   return null;

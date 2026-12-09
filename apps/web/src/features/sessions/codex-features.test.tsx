@@ -1345,3 +1345,90 @@ it("hides the standalone Pause queue button in SessionTools when stop-pauses-que
   expect(queue.getByText("Queued turn")).toBeVisible();
   expect(queue.queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
 });
+
+it("omits whole-queue Resume from SessionTools on B1 hosts for both managed and operations queues", async () => {
+  const copy = sessionCopyForSurface("zh-CN", "web");
+  const pausedData = {
+    sessionId: "s",
+    paused: true,
+    requiresResume: true,
+    data: [{ id: "q-1", status: "pending", text: "Paused queued turn" }],
+  };
+  let resolveQueue!: (value: typeof pausedData) => void;
+  const queuePromise = new Promise<typeof pausedData>((resolve) => {
+    resolveQueue = resolve;
+  });
+  const sessionQueue = vi.fn().mockReturnValue(queuePromise);
+
+  // 1. Managed Claude with B1: SessionTools matches executionMode ("claude-managed") and offers NO queue Resume/Pause button.
+  state = {
+    ...state,
+    current: {
+      id: "s",
+      agent: "claude-code",
+      title: "Claude managed",
+      workspace_id: "w",
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+    },
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        ...state.access!.device!,
+        id: "device",
+        accessMode: "full",
+        advancedControl: true,
+        send: true,
+      },
+    },
+    live: {
+      ...state.live!,
+      sessionId: "s",
+      executionMode: "claude-managed",
+      status: "idle",
+      schedule: { paused: true, reason: "cancelled", revision: 3 },
+    },
+    capabilities: {
+      ...state.capabilities!,
+      sessionId: "s",
+      features: {
+        ...state.capabilities!.features,
+        "queue-list": { available: true },
+        "queue-pause": { available: true },
+        "queue-resume": { available: true },
+        "stop-pauses-queue": { available: true },
+      },
+    } as typeof state.capabilities,
+    client: Object.assign(state.client, { sessionQueue }),
+    refresh: vi.fn(),
+  };
+  const view = render(<SessionTools open />);
+  expect(screen.queryByRole("region", { name: copy.queue })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
+
+  // 2. Even if executionMode is absent/operations on a B1 host, SessionTools hides the standalone Resume button.
+  state = {
+    ...state,
+    live: {
+      ...state.live!,
+      sessionId: "s",
+      executionMode: undefined,
+      status: "idle",
+      schedule: { paused: true, reason: "cancelled", revision: 3 },
+    },
+  };
+  view.rerender(<SessionTools open />);
+  await act(async () => {
+    resolveQueue(pausedData);
+    await queuePromise;
+  });
+  const queue = within(screen.getByRole("region", { name: copy.queue }));
+  expect(queue.getByText("Paused queued turn")).toBeVisible();
+  expect(queue.getByText("排队已暂停")).toBeVisible();
+  expect(queue.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+  expect(queue.queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
+});

@@ -40,6 +40,7 @@ import {
   queueActionGranted,
   queueItemPending,
   queueItemPreview,
+  queueResumeAccessGranted,
   reorderableQueueItems,
   sessionQueuePanel,
   type SessionQueuePanelAgent,
@@ -225,8 +226,11 @@ export function SessionSendQueue({
     live,
     capabilities,
     queue,
-    queueActionAllowed: queueActionGranted(panel, "resume", access),
+    queueActionAllowed: stopPausesQueue
+      ? queueResumeAccessGranted(panel, access)
+      : queueActionGranted(panel, "resume", access),
     readError: Boolean(error),
+    requireExperimental: stopPausesQueue,
   });
   const queueAction = resumeQueue ? "resume" : "pause";
   const toggleQueue =
@@ -245,13 +249,32 @@ export function SessionSendQueue({
     reportInlineRecovery(selected);
     return () => reportInlineRecovery(undefined);
   }, [inlineRecovery, reportInlineRecovery, selected]);
+  const hasPanel = Boolean(panel);
+  const snapshotFresh = Boolean(current && fresh);
   useLayoutEffect(() => {
     onSnapshotChange?.(
-      current
-        ? { sessionId: selected, queue, hasPendingItems, error, fresh, retryRead }
+      hasPanel && readable
+        ? {
+            sessionId: selected,
+            queue,
+            hasPendingItems,
+            error,
+            fresh: snapshotFresh,
+            retryRead,
+          }
         : undefined,
     );
-  }, [onSnapshotChange, current, selected, queue, hasPendingItems, error, fresh, retryRead]);
+  }, [
+    onSnapshotChange,
+    hasPanel,
+    readable,
+    selected,
+    queue,
+    hasPendingItems,
+    error,
+    snapshotFresh,
+    retryRead,
+  ]);
   useLayoutEffect(
     () => () => {
       onSnapshotChange?.(undefined);

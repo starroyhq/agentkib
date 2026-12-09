@@ -355,3 +355,12 @@ it("keeps unknown paths on the 404 fallback", async () => {
   );
   expect(await browser.request("/not-a-route", {})).toMatchObject(refusal(404, "not_found"));
 });
+
+it("does not project the desktop provider account method through Web", async () => {
+  expect(
+    await browser.request("/agent-account", { agent: "codex", action: "login" }),
+  ).toMatchObject(refusal(404, "not_found"));
+  expect(
+    await browser.request("/localRuntime.agentAccount", { agent: "antigravity", action: "status" }),
+  ).toMatchObject(refusal(404, "not_found"));
+});

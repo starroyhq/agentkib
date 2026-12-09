@@ -87,6 +87,14 @@ function executable(file: string): boolean {
   }
 }
 
+/** Account setup lives in the official desktop app, never the managed CLI. */
+export function findDshDesktopApplication(env: NodeJS.ProcessEnv): string | undefined {
+  if (process.platform !== "darwin") return;
+  const home = env.HOME && path.isAbsolute(env.HOME) ? env.HOME : homedir();
+  for (const root of ["/Applications", path.join(home, "Applications")])
+    if (executable(path.join(root, APP_BINARY))) return path.join(root, "DeepSeek Harness.app");
+}
+
 /**
  * DSH Desktop's launcher first, in /Applications or ~/Applications, then a `dsh` on the PATH
  * (the npm command line, or the one DSH Desktop installs). `AGENTKIB_DSH_LAUNCHER` replaces the

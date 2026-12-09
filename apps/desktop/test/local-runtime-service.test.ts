@@ -198,6 +198,27 @@ async function fixture() {
   return { ...setup, daemon: await setup.serve() };
 }
 
+it("limits provider account actions to the admitted desktop socket and fixed inputs", async () => {
+  const setup = await fixture();
+  const method = "localRuntime.agentAccount";
+  const unknownAction = { agent: "codex", action: "logout" };
+  const unadmitted = await setup.connect();
+  await expect(unadmitted.request(method, unknownAction)).rejects.toThrow(
+    "Local runtime is unavailable for this client",
+  );
+  const desktop = await setup.attach("account-test");
+  for (const request of [
+    unknownAction,
+    { agent: "cursor", action: "login" },
+    { agent: "codex", action: "login", executable: "/untrusted" },
+    { agent: "antigravity", action: "login", cwd: "/untrusted" },
+  ])
+    await expect(desktop.request(method, request)).rejects.toThrow("invalid_agent_account_request");
+  await expect(
+    desktop.request(method, { agent: "antigravity", action: "status" }),
+  ).resolves.toMatchObject({ state: "unsupported", loginAvailable: expect.any(Boolean) });
+});
+
 it("keeps shared IPC connected while checking 129 distinct todo sources", async () => {
   const runtime = await fixture();
   const desktop = await runtime.attach("todo-summary");

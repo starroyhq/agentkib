@@ -240,7 +240,8 @@ import {
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
-import { readDispatchProof } from "./sessions/providers";
+import { readDispatchProof, requestHostProviderAccount } from "./sessions/providers";
+import type { LocalAgentAccountRequest } from "./local-runtime-ipc";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
@@ -381,6 +382,9 @@ export class TypeScriptBackend {
     if (!this.#claudeManaged) throw new Error("backend-not-ready");
     return this.#claudeManaged.launchLogin(scope);
   }
+
+  requestAgentAccount = (input: LocalAgentAccountRequest) =>
+    requestHostProviderAccount(input, this, this.#stopping ? undefined : this.#providerPolicy);
 
   async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
     return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;

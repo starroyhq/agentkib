@@ -1,4 +1,27 @@
+import path from "node:path";
 import { sessionProviderCapabilities, type LiveSessionAgent } from "@agentkib/runtime-protocol";
+import { Commands } from "../commands";
+import type {
+  LocalAgentAccountLaunch,
+  LocalAgentAccountRequest,
+  LocalAgentAccountStatus,
+} from "../local-runtime-ipc";
+import { userHome } from "../mcp-config-read";
+import { launchAccountTerminal } from "./interactive-terminal";
+import type { ProviderPolicy } from "./provider-policy";
+import {
+  antigravityAccountLoginAvailable,
+  prepareAntigravityAccountLogin,
+} from "../agents/antigravity/account-login";
+import { isClaudeConfigDirSet, resolveClaudeConfig } from "../agents/claude/claude-config";
+import { readClaudeLoginStatus } from "../agents/claude/claude-dispatch-auth";
+import { readClaudeInstallation } from "../agents/claude/claude-version";
+import { codexExecutable } from "../agents/codex/codex-executable";
+import { readCodexAccountState } from "../agents/codex/codex-quota-reader";
+import { codexSessionHome } from "../agents/codex/codex-sessions";
+import { devinExecutable } from "../agents/devin/devin-executable";
+import { readDevinAccountState } from "../agents/devin/devin-role-login";
+import { findDshDesktopApplication } from "../agents/dsh/dsh-managed-runtime";
 import type { AntigravitySessionProvider } from "../agents/antigravity/session-provider";
 import type { CodexSessionProvider } from "../agents/codex/session-provider";
 import type { DevinSessionProvider } from "../agents/devin/session-provider";
@@ -124,6 +147,156 @@ export function getSessionProviderReader(agent: string): SessionProviderReader |
 
 export function sessionProviderReaders(): readonly SessionProviderReader[] {
   return Object.values(providerReaders);
+}
+
+type AccountContext = {
+  commands: Commands;
+  environment: NodeJS.ProcessEnv;
+  policy: Pick<ProviderPolicy, "isEnabled" | "launchRevision">;
+  launchClaude(): Promise<unknown>;
+};
+type AccountAdapter = {
+  status(context: AccountContext): LocalAgentAccountStatus | Promise<LocalAgentAccountStatus>;
+  login(context: AccountContext, assertEnabled: () => void): Promise<unknown>;
+  launcher?: LocalAgentAccountLaunch["started"];
+};
+
+const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter> = {
+  codex: {
+    async status({ environment }) {
+      const executable = codexExecutable(environment);
+      if (!path.isAbsolute(codexSessionHome(environment)))
+        return { state: "unknown", loginAvailable: false };
+      return {
+        state: executable ? await readCodexAccountState(executable, environment) : "unknown",
+        loginAvailable: executable !== null,
+      };
+    },
+    login: ({ commands, environment }, assertEnabled) =>
+      launchAccountTerminal(commands, environment, () => {
+        assertEnabled();
+        const executable = codexExecutable(environment);
+        const home = codexSessionHome(environment);
+        if (!executable || !path.isAbsolute(home)) throw new Error("account_unavailable");
+        return {
+          executable,
+          arguments: ["login"],
+          cwd: userHome(environment),
+          environment: { CODEX_HOME: home },
+        };
+      }),
+  },
+  "claude-code": {
+    async status({ commands, environment }) {
+      const cwd = userHome(environment);
+      const config = resolveClaudeConfig(environment, cwd);
+      const cli = await readClaudeInstallation(commands, environment);
+      if (config.invalid || !cli.executable || cli.reason)
+        return { state: "unknown", loginAvailable: false };
+      const exactEnvironment = {
+        ...environment,
+        CLAUDE_CONFIG_DIR: isClaudeConfigDirSet(environment) ? config.dir : undefined,
+      };
+      const { state } = await readClaudeLoginStatus(
+        { commands, environment: exactEnvironment },
+        cli.executable,
+        cwd,
+      );
+      return { state, loginAvailable: true };
+    },
+    login: ({ launchClaude }) => launchClaude(),
+  },
+  devin: {
+    async status({ environment }) {
+      const executable = devinExecutable(environment);
+      return {
+        state: executable
+          ? await readDevinAccountState(executable, environment).catch(() => "unknown" as const)
+          : "unknown",
+        loginAvailable: executable !== null,
+      };
+    },
+    login: ({ commands, environment }, assertEnabled) =>
+      launchAccountTerminal(commands, environment, () => {
+        assertEnabled();
+        const executable = devinExecutable(environment);
+        if (!executable) throw new Error("account_unavailable");
+        return {
+          executable,
+          arguments: ["auth", "login"],
+          cwd: userHome(environment),
+          environment: { ACP_BACKEND: null },
+        };
+      }),
+  },
+  antigravity: {
+    status: ({ environment, policy }) => ({
+      state: "unsupported",
+      loginAvailable: antigravityAccountLoginAvailable(environment, () =>
+        policy.launchRevision("antigravity"),
+      ),
+    }),
+    login: ({ commands, environment, policy }) =>
+      launchAccountTerminal(commands, environment, async () => ({
+        ...(await prepareAntigravityAccountLogin(environment, () =>
+          policy.launchRevision("antigravity"),
+        )),
+        arguments: [],
+        cwd: userHome(environment),
+      })),
+  },
+  "deepseek-harness": {
+    launcher: "application",
+    status: ({ environment }) => ({
+      state: "unsupported",
+      loginAvailable: !!findDshDesktopApplication(environment),
+    }),
+    async login({ commands, environment }, assertEnabled) {
+      assertEnabled();
+      const application = findDshDesktopApplication(environment);
+      if (!application) throw new Error("account_unavailable");
+      await commands.run("/usr/bin/open", ["--", application], {
+        env: environment,
+        timeout: 3_000,
+        limit: 16 * 1024,
+      });
+    },
+  },
+};
+
+export async function requestProviderAccount(
+  request: LocalAgentAccountRequest,
+  context: AccountContext,
+): Promise<LocalAgentAccountStatus | LocalAgentAccountLaunch> {
+  const enabled = () => context.policy.isEnabled(request.agent);
+  const adapter = accountAdapters[request.agent];
+  if (request.action === "status") {
+    if (!enabled()) return { state: "unknown", loginAvailable: false };
+    const status = await adapter.status(context);
+    return enabled() ? status : { state: "unknown", loginAvailable: false };
+  }
+  const assertEnabled = () => {
+    if (!enabled()) throw new Error("account_unavailable");
+  };
+  assertEnabled();
+  await adapter.login(context, assertEnabled);
+  return { started: adapter.launcher ?? "terminal" };
+}
+
+const accountCommands = new Commands();
+
+export function requestHostProviderAccount(
+  input: LocalAgentAccountRequest,
+  host: { environment: NodeJS.ProcessEnv; launchClaudeLogin(): Promise<unknown> },
+  policy: AccountContext["policy"] | undefined,
+) {
+  if (!policy) throw new Error("account_unavailable");
+  return requestProviderAccount(input, {
+    commands: accountCommands,
+    environment: { ...process.env, ...host.environment },
+    policy,
+    launchClaude: () => host.launchClaudeLogin(),
+  });
 }
 
 export const readDispatchProof: WorkerDispatchAdapter = (event) => {

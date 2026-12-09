@@ -30,6 +30,11 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { DesktopAccountRequest, DesktopAccountStatus } from "../main/account/state";
 import type {
+  LocalAgentAccountRequest,
+  LocalAgentAccountStatus,
+  LocalAgentAccountLaunch,
+} from "@agentkib/backend/local-runtime-ipc";
+import type {
   RuntimeHandshakeResult,
   SessionStreamEvent,
   SessionSubscription,
@@ -535,6 +540,9 @@ export interface DesktopApi {
     agentInstallations(): Promise<AgentInstallation[]>;
     providerPolicy(request: ProviderPolicyRequest): Promise<ProviderPolicyReply>;
     agentTools(force?: boolean): Promise<AgentToolSnapshot>;
+    agentAccount(
+      request: LocalAgentAccountRequest,
+    ): Promise<LocalAgentAccountStatus | LocalAgentAccountLaunch>;
     executeAgentTool(agent: AgentKind, actionId: string): Promise<AgentToolExecutionResult>;
     catalogAssets(input: {
       query?: string;

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
   retainReturnedLeadReport,
@@ -25,6 +25,7 @@ import {
   openManagedLedger,
   readManagedUsageLimit,
   saveManagedUsageLimit,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -32,6 +33,7 @@ import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
+import { discardUnstartedWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
 import {
   bindWorkerReportMessage,
   rememberWorkerReport,
@@ -44,6 +46,10 @@ import {
   DshHostQueue,
   routeDshHostQueue,
 } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import {
+  DshIdleAdmission,
+  idlePromptReply,
+} from "../../../packages/backend/src/agents/dsh/dsh-idle-admission";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -54,10 +60,10 @@ afterEach(async () => {
 async function fixture(
   agent: SerialQueueTarget["agent"] = "devin",
   codex?: ConstructorParameters<typeof SerialSessionQueue>[7],
+  sessionId = "indexed-session",
 ) {
   const directory = await mkdtemp(path.join(tmpdir(), "agentkib-serial-queue-"));
   directories.push(directory);
-  const sessionId = "indexed-session";
   let target: SerialQueueTarget = { agent, workspaceId: "workspace", nativeId: "native" };
   let state: Record<string, unknown> = {
     sessionId,
@@ -199,11 +205,20 @@ function registerWorker(f: Awaited<ReturnType<typeof fixture>>, agent: SerialQue
     registry,
     leadId,
     register: (requestId: string) => registry.rememberWorkerTask(leadId, laneId, requestId),
-    hold: (paused: boolean) =>
+    hold: (paused: boolean, deviceId?: string) =>
       registry.update(leadId, (lead) => {
         lead.paused = paused;
         lead.reason = paused ? "user-paused" : null;
+        if (deviceId) lead.deviceId = deviceId;
       }),
+    forget: (requestId: string) => {
+      const database = openManagedLedger(f.directory)!;
+      try {
+        discardUnstartedWorkerTask(database, leadId, laneId, requestId);
+      } finally {
+        database.close();
+      }
+    },
   };
 }
 
@@ -287,6 +302,205 @@ function codexReports(
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
   const unknownCodexAttempt = { reconcile: async () => ({ outcome: "unknown" as const }) };
+
+  it.each([
+    ["devin", undefined],
+    ["antigravity", undefined],
+    ["deepseek-harness", undefined],
+    ["codex", unknownCodexAttempt],
+  ] as const)(
+    "dispatches %s queued delegations in order after a different device resumes the Lead",
+    async (agent, codex) => {
+      const f = await fixture(agent, codex);
+      const lead = registerWorker(f, agent);
+      const enqueue = async (text: string, delegated = false) => {
+        const requestId = randomUUID();
+        if (delegated) lead.register(requestId);
+        expect(await f.control()("queue-add", { text, requestId }, delegated)).toMatchObject({
+          accepted: true,
+        });
+      };
+      await enqueue("Delegated first", true);
+      await enqueue("Personal");
+      await enqueue("Delegated second", true);
+      const [first, personal, second] = f.queue.list(f.sessionId).data;
+      lead.hold(true);
+      expect(await f.queue.scheduleList()).toMatchObject([{ next: { itemId: personal!.id } }]);
+      lead.hold(false, "device-b");
+      const staleRequest = randomUUID();
+      lead.register(staleRequest);
+      expect(
+        await f.control()("queue-add", { text: "New task from A", requestId: staleRequest }, true),
+      ).toMatchObject({ accepted: false, reason: REMOTE_ERROR_CODES.delegationPaused });
+
+      for (const item of [first, personal, second]) {
+        const prepared = await f.prepare();
+        expect(prepared.itemId).toBe(item!.id);
+        expect(await f.queue.schedule(prepared)).toMatchObject({
+          accepted: true,
+          schedulePaused: false,
+        });
+      }
+      expect(f.requests.map(({ text }) => text)).toEqual([
+        "Delegated first",
+        "Personal",
+        "Delegated second",
+      ]);
+      expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, reason: null, data: [] });
+    },
+  );
+
+  it("settles just the removed DSH delegation when admission drops its refusal reason", async () => {
+    const f = await fixture("deepseek-harness");
+    const lead = registerWorker(f, "deepseek-harness");
+    const dispatchChanged = vi.fn();
+    const ledger = new WorkerDispatchLedger(lead.registry, dispatchChanged);
+    onTestFinished(() => ledger.close());
+    const origin = randomUUID();
+    const current = lead.registry.get(lead.leadId)!;
+    const task = { requestId: origin, operation: "queue-add" as const, text: "Delegated" };
+    ledger.registerTask(
+      current,
+      current.lanes[0]!,
+      task,
+      undefined,
+      task.text.length,
+      undefined,
+    )!();
+    ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+    await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
+    await f.control()("queue-add", { text: "Personal" });
+    const projected = () =>
+      withManagedLedgerReader(f.directory, (database) =>
+        database
+          .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+          .get(origin),
+      );
+    expect(projected()).toMatchObject({ status: "queued" });
+    dispatchChanged.mockClear();
+    const prepared = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch) => {
+      lead.forget(origin);
+      const permit = { id: randomUUID(), generation: randomUUID(), expiresAt: Date.now() + 10_000 };
+      const admission = new DshIdleAdmission(
+        "device-a",
+        {
+          type: "idle-prompt",
+          commandId: randomUUID(),
+          sessionId: f.sessionId,
+          requestId: String(prepared.requestId),
+          content: [{ type: "text", text: "Delegated" }],
+          permit,
+        },
+        dispatch,
+      );
+      const status = admission.authorize(permit) ? "accepted" : "revoked";
+      const native = idlePromptReply(admission.issued, { status });
+      return {
+        accepted: native.ok,
+        reason: native.error,
+        controlOutcome: native.ok ? "accepted" : "not-dispatched",
+      };
+    });
+
+    expect(await f.queue.schedule(prepared)).toMatchObject({
+      accepted: false,
+      completed: true,
+      reason: REMOTE_ERROR_CODES.accessChanged,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      reason: null,
+      data: [{ status: "pending", text: "Personal" }],
+    });
+    expect(projected()).toMatchObject({
+      status: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.accessChanged,
+    });
+    expect(dispatchChanged).toHaveBeenCalledExactlyOnceWith(lead.leadId);
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+  });
+
+  it("checks the original registration of an edited Devin delegation", async () => {
+    const f = await fixture("devin");
+    const lead = registerWorker(f, "devin");
+    const origin = randomUUID();
+    lead.register(origin);
+    await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
+    await f.control()("queue-add", { text: "Personal" });
+    const [item] = f.queue.list(f.sessionId).data;
+    expect(
+      await f.control()("queue-update", { queuedSubmissionId: item!.id, text: "Edited task" }),
+    ).toMatchObject({ accepted: true });
+
+    const prepared = await f.prepare();
+    f.send.mockImplementationOnce(async (request, dispatch) => {
+      lead.forget(origin);
+      dispatch();
+      f.requests.push(request);
+      return { accepted: true };
+    });
+    expect(await f.queue.schedule(prepared)).toMatchObject({
+      accepted: false,
+      completed: true,
+      reason: REMOTE_ERROR_CODES.accessChanged,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      data: [{ status: "pending", text: "Personal" }],
+    });
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+  });
+
+  it.each(["not-dispatched", "unknown"] as const)(
+    "settles a removed Codex delegation only on proven withdrawal (%s)",
+    async (controlOutcome) => {
+      const f = await fixture("codex", unknownCodexAttempt);
+      const lead = registerWorker(f, "codex");
+      const origin = randomUUID();
+      lead.register(origin);
+      await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
+      await f.control()("queue-add", { text: "Personal" });
+      const prepared = await f.prepare();
+      f.send.mockImplementationOnce(async (_request, dispatch, _restrict, _item, assertCurrent) => {
+        dispatch();
+        lead.forget(origin);
+        try {
+          assertCurrent();
+        } catch {
+          return { accepted: false, controlOutcome };
+        }
+        throw new Error("expected missing task refusal before native start");
+      });
+
+      const result = await f.queue.schedule(prepared);
+      if (controlOutcome === "unknown") {
+        expect(result).toMatchObject({ controlOutcome: "unknown" });
+        expect(f.queue.list(f.sessionId).data).toMatchObject([
+          { id: prepared.itemId, status: "unknown" },
+          { status: "pending", text: "Personal" },
+        ]);
+        expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
+        return;
+      }
+      expect(result).toMatchObject({
+        accepted: false,
+        completed: true,
+        reason: REMOTE_ERROR_CODES.accessChanged,
+        controlOutcome: "not-dispatched",
+      });
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: false,
+        data: [{ status: "pending", text: "Personal" }],
+      });
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+    },
+  );
 
   it.each([
     "released",
@@ -784,6 +998,92 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     );
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
   });
+
+  describe.each(["devin", "antigravity", "deepseek-harness"] as const)(
+    "%s Worker delegations",
+    (agent) => {
+      it.each(["selection", "claim", "dispatch"] as const)(
+        "holds only Lead work when the Lead stops before %s",
+        async (stage) => {
+          const f = await fixture(agent, undefined, "worker:with:colons");
+          const lead = registerWorker(f, agent);
+          const control = f.control();
+          const firstOrigin = randomUUID();
+          const secondOrigin = randomUUID();
+          lead.register(firstOrigin);
+          lead.register(secondOrigin);
+          await control("queue-add", { text: "Delegated first", requestId: firstOrigin });
+          await control("queue-add", { text: "Delegated second", requestId: secondOrigin });
+          await control("queue-add", { text: "Personal first" });
+          await control("queue-add", { text: "Personal second" });
+          const [first, second, personal] = f.queue.list(f.sessionId).data;
+          expect(
+            await control("queue-update", {
+              queuedSubmissionId: second!.id,
+              text: "Edited delegation",
+            }),
+          ).toMatchObject({ accepted: true });
+          const [ready] = await f.queue.scheduleList();
+          expect(ready?.next?.itemId).toBe(first!.id);
+
+          if (stage === "dispatch") {
+            const prepared = await f.prepare();
+            f.send.mockImplementationOnce(async (_request, start) => {
+              lead.hold(true);
+              start();
+              return { accepted: true };
+            });
+            expect(await f.queue.schedule(prepared)).toMatchObject({
+              controlOutcome: "not-dispatched",
+              reason: REMOTE_ERROR_CODES.delegationPaused,
+              schedulePaused: false,
+            });
+            expect(f.requests).toEqual([]);
+          } else {
+            lead.hold(true);
+            if (stage === "claim")
+              await expect(
+                f.queue.schedule({
+                  operation: "schedule-prepare",
+                  sessionId: f.sessionId,
+                  itemId: first!.id,
+                  requestId: ready!.next!.requestId,
+                  deviceId: ready!.next!.deviceId,
+                  expectedRevision: ready!.revision,
+                  runtimeBootId: f.queue.bootId,
+                }),
+              ).rejects.toThrow("schedule-paused");
+          }
+          expect(await f.queue.scheduleList()).toMatchObject([
+            {
+              paused: false,
+              pending: true,
+              next: { itemId: personal!.id },
+            },
+          ]);
+          await f.queue.schedule(await f.prepare());
+          await f.queue.schedule(await f.prepare());
+          expect(f.requests.map(({ text }) => text)).toEqual(["Personal first", "Personal second"]);
+          expect(await f.queue.scheduleList()).toMatchObject([
+            { paused: false, pending: true, next: null },
+          ]);
+          expect(f.queue.list(f.sessionId).data).toMatchObject([
+            { id: first!.id, text: "Delegated first", status: "pending" },
+            { id: second!.id, text: "Edited delegation", status: "pending" },
+          ]);
+          lead.hold(false);
+          await f.queue.schedule(await f.prepare());
+          await f.queue.schedule(await f.prepare());
+          expect(f.requests.map(({ text }) => text)).toEqual([
+            "Personal first",
+            "Personal second",
+            "Delegated first",
+            "Edited delegation",
+          ]);
+        },
+      );
+    },
+  );
 
   it.each([
     ["devin", "retry", "sent"],

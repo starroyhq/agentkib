@@ -18,7 +18,10 @@ import {
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
-import { hasWorkerTasksTable } from "../orchestration-turn-sources";
+import {
+  queuedWorkerTaskRequestId,
+  registeredQueuedWorkerTask,
+} from "../orchestration-turn-sources";
 import type { LeadReportDispatch } from "../message-lead-reports";
 import {
   mergeQueuedReportRouting,
@@ -27,7 +30,11 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
-import { bindWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
+import {
+  bindWorkerDispatchQueueItem,
+  notifyWorkerDispatchHistory,
+  settleWorkerDispatchQueueItem,
+} from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
@@ -50,7 +57,7 @@ type Permit = {
   item: ClaudeHostWork;
   revision: number;
   expiresAt: number;
-  workerTask?: true;
+  workerTaskRequestId?: string;
   sending?: boolean;
 };
 
@@ -260,7 +267,7 @@ export class SerialSessionQueue {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
       scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
-      ...(codex && { workerSessionId: sessionForQueueKey }),
+      workerSessionId: sessionForQueueKey,
     });
   }
 
@@ -287,20 +294,13 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  #codexWorkerTask(item: ClaudeHostWork): boolean {
+  #workerTaskRequestId(scope: QueueScope, item: ClaudeHostWork): string | undefined {
     const origin = item.originRequestId;
-    if (!this.codex || !origin) return false;
+    if (!origin) return;
     return (
-      withManagedLedgerReader(
-        this.#store.dataDir,
-        (database) =>
-          hasWorkerTasksTable(database) &&
-          !!database
-            .prepare(
-              "SELECT 1 FROM orchestration_worker_tasks WHERE request_id=? AND source='worker-send'",
-            )
-            .get(origin),
-      ) === true
+      withManagedLedgerReader(this.#store.dataDir, (database) =>
+        queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin),
+      ) ?? undefined
     );
   }
 
@@ -426,7 +426,7 @@ export class SerialSessionQueue {
 
   #scopes(keys = this.#store.keysWithPrefix(SERIAL_QUEUE_PREFIX)): QueueScope[] {
     return keys.flatMap((key) => {
-      const scope = this.scope(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":")));
+      const scope = this.scope(sessionForQueueKey(key));
       return scope?.key === key ? [scope] : [];
     });
   }
@@ -925,7 +925,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
-        ...(this.#codexWorkerTask(item) && { workerTask: true }),
+        workerTaskRequestId: this.#workerTaskRequestId(scope, item),
       });
       return {
         accepted: true,
@@ -953,8 +953,18 @@ export class SerialSessionQueue {
     if (codex) this.#codexDispatches.add(permit.item.requestId);
     let dispatched = false;
     let heldByLead = false;
+    let workerTaskRefused = false;
     let reportRefused = false;
     let reportToReturn: QueuedLeadReport | undefined;
+    const checkWorkerTask = (database: DatabaseSync) => {
+      if (
+        permit.workerTaskRequestId &&
+        !registeredQueuedWorkerTask(database, scope.sessionId, permit.workerTaskRequestId)
+      ) {
+        workerTaskRefused = true;
+        throw new Error(REMOTE_ERROR_CODES.accessChanged);
+      }
+    };
     const checkReport = (database: DatabaseSync, item: ClaudeHostWork) => {
       if (structuredQueueOptions[scope.agent]) return;
       const origin = queuedLeadReportOrigin(
@@ -992,23 +1002,13 @@ export class SerialSessionQueue {
       )
         throw new Error("schedule-permit-unavailable");
       if (
-        codex &&
         !withManagedLedgerReader(this.#store.dataDir, (database) => {
           if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
             heldByLead = true;
             throw new Error(REMOTE_ERROR_CODES.delegationPaused);
           }
-          if (
-            permit.workerTask &&
-            !registeredClaudeTaskAllowed(
-              database,
-              scope.sessionId,
-              permit.item.originRequestId,
-              permit.item.originDeviceId,
-            )
-          )
-            throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-          checkReport(database, permit.item);
+          checkWorkerTask(database);
+          if (codex) checkReport(database, permit.item);
           return true;
         })
       )
@@ -1017,7 +1017,10 @@ export class SerialSessionQueue {
     const beforeNativeDispatch = () => {
       assertCurrent();
       try {
-        this.#store.dispatched(scope.key, permit.item.id, checkReport);
+        this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
+          checkWorkerTask(database);
+          checkReport(database, item);
+        });
       } catch (error) {
         heldByLead ||=
           error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;
@@ -1071,8 +1074,22 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
-    // If an add already ran, only a positive withdrawal permits a report handoff.
-    if (reportRefused && (!dispatched || result.controlOutcome === "not-dispatched")) {
+    if (
+      !dispatched &&
+      this.#store
+        .peek(scope.key)
+        ?.work.some(
+          ({ requestId, withdrawnBy }) =>
+            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
+        )
+    )
+      return refusal(REMOTE_ERROR_CODES.workerRemoved);
+    // The local flags survive an adapter dropping the refusal reason. After a
+    // native add, settle only when the adapter can prove it withdrew the input.
+    if (
+      (workerTaskRefused || reportRefused) &&
+      (!dispatched || result.controlOutcome === "not-dispatched")
+    ) {
       let wake: (() => void) | void = undefined;
       if (reportToReturn) {
         try {
@@ -1086,26 +1103,28 @@ export class SerialSessionQueue {
           return refusal(REMOTE_ERROR_CODES.workerBusy);
         }
       }
-      this.#store.update(scope.key, (state) => {
+      const settledLead = this.#store.update(scope.key, (state, database) => {
+        const item = state.work.find(({ id }) => id === permit.item.id);
+        if (
+          workerTaskRefused &&
+          (item?.requestId !== permit.item.requestId || !isPendingWork(item))
+        )
+          return;
         state.work = state.work.filter(({ id }) => id !== permit.item.id);
         if (permit.item.originRequestId)
           state.settledRequests = [...state.settledRequests, permit.item.originRequestId].slice(
             -200,
           );
+        if (workerTaskRefused)
+          return settleWorkerDispatchQueueItem(database, scope.sessionId, permit.item.id, {
+            status: "not-dispatched",
+            reason: REMOTE_ERROR_CODES.accessChanged,
+          })?.lead_id;
       });
+      if (settledLead) notifyWorkerDispatchHistory(this.#store.dataDir, settledLead);
       wake?.();
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
-    if (
-      !dispatched &&
-      this.#store
-        .peek(scope.key)
-        ?.work.some(
-          ({ requestId, withdrawnBy }) =>
-            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
-        )
-    )
-      return refusal(REMOTE_ERROR_CODES.workerRemoved);
     let schedulePaused = false;
     if (
       !dispatched ||

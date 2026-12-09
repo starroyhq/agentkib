@@ -126,6 +126,61 @@ export function hasWorkerTasksTable(database: DatabaseSync): boolean {
   );
 }
 
+export function queuedWorkerTaskRequestId(
+  database: DatabaseSync,
+  sessionId: string,
+  itemId: string,
+  origin: string,
+): string | undefined {
+  if (!hasWorkerTasksTable(database)) return;
+  const isRegistered = database
+    .prepare("SELECT 1 FROM orchestration_worker_tasks WHERE request_id=? AND source='worker-send'")
+    .get(origin);
+  if (isRegistered) return origin;
+
+  // A queue edit can replace the display origin. The add receipt still owns the item.
+  const edited = database
+    .prepare(`
+      SELECT 1 FROM managed_commands WHERE request_id=? AND session_id=?
+        AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation')='queue-update' END
+    `)
+    .get(origin, sessionId);
+  if (!edited) return;
+  const original = database
+    .prepare(`
+      SELECT task.request_id
+      FROM orchestration_worker_tasks task
+      JOIN managed_commands command ON command.request_id=task.request_id
+      WHERE task.source='worker-send' AND command.session_id=? AND command.phase='resolved'
+        AND CASE WHEN json_valid(command.evidence) THEN json_extract(command.evidence,'$.operation')='queue-add' END
+        AND CASE WHEN json_valid(command.result) THEN json_extract(command.result,'$.queuedSubmission.id')=? END
+    `)
+    .get(sessionId, itemId);
+  if (typeof original?.request_id === "string") return original.request_id;
+}
+
+/** A queued send keeps its registration when another device takes over the Lead. */
+export function registeredQueuedWorkerTask(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+): boolean {
+  if (!hasWorkerTasksTable(database)) return false;
+  return (
+    database
+      .prepare(`
+        SELECT 1
+        FROM orchestration_worker_tasks task
+        JOIN orchestration_leads lead ON lead.session_id=task.lead_id
+        JOIN json_each(lead.record, '$.lanes') lane ON lane.type='object'
+        WHERE task.request_id=? AND task.source='worker-send'
+          AND json_extract(lane.value, '$.id')=task.lane_id
+          AND json_extract(lane.value, '$.sessionId')=?
+      `)
+      .get(requestId, sessionId) !== undefined
+  );
+}
+
 export function discardUnstartedWorkerTask(
   database: DatabaseSync,
   leadId: string,

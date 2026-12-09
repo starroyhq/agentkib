@@ -1067,7 +1067,8 @@ export class ClaudeHostStateStore {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
-      if (item && !claudeQueuedReviewAllowed(database, sessionId, item))
+      const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
+      if (item && !claudeQueuedReviewAllowed(database, workerId, item))
         throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
       const held = item?.status === "claimed" && this.isWorkerItemHeld(database, sessionId, item);
       if (held && this.scheduling.workerSessionId)

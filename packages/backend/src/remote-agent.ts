@@ -1333,9 +1333,11 @@ export class RemoteAgent {
     }
   }
   async #catalog(checkoutDeadline?: number) {
-    const pendingWorkspaces = this.store.listWorkspaces() as Array<
+    const visible = this.store.workspaces.catalogWorkspaceIds();
+    const registeredRows = this.store.listWorkspaces() as Array<
       CheckoutWorkspace & Record<string, unknown>
     >;
+    const pendingWorkspaces = registeredRows.filter(({ id }) => visible.has(id));
     const { sessions: indexed, complete: ownershipComplete } = await this.#indexedSessions(
       pendingWorkspaces.map(({ id }) => id),
     );

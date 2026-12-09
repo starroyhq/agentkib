@@ -1051,7 +1051,8 @@ export class WebReadRequests {
     const generation = this.indexGeneration();
     const enabled = indexEnabled(this.dataDir);
     if (request.operation === "catalog") {
-      const visibleWorkspace = (id: string) => !selection || selection.workspaces.has(id);
+      const visibleWorkspaces = this.store.workspaces.catalogWorkspaceIds(selection?.workspaces);
+      const visibleWorkspace = (id: string) => visibleWorkspaces.has(id);
       const visibleAgent = (agent: unknown) =>
         !selection?.agents || (typeof agent === "string" && selection.agents.has(agent));
       const includeCodex =
@@ -1066,9 +1067,7 @@ export class WebReadRequests {
           visibleWorkspace(record.workspace_id) && hasManagedCatalogWorkspace(this.store, record),
       );
       finishCatalogReadStage("ledger", ledgerStartedAt);
-      const allWorkspaces = selection
-        ? scopedCatalogWorkspaces(this.store, selection.workspaces)
-        : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
+      const allWorkspaces = scopedCatalogWorkspaces(this.store, visibleWorkspaces);
       const sourceCoverage = (registered?: ReadonlySet<string>) => ({
         indexEnabled: enabled,
         managedComplete: catalog.complete,

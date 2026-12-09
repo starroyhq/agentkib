@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { ScopeWorkspace } from "@agentkib/runtime-protocol";
+import { linkedWorkspaceCheckouts } from "./git-checkouts";
 import { canonicalize, isDirectory, isProbeWorkspace, pathIdentity } from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import {
@@ -21,6 +22,22 @@ import {
 } from "./workspaces";
 
 type Row = Record<string, unknown>;
+
+export const explicitWorkspacePrefillKey = "explicit_workspace_prefill";
+const manualSource = `EXISTS (
+  SELECT 1 FROM workspace_sources WHERE workspace_id = workspaces.id AND evidence = 'manual'
+)`;
+
+function discoveryCheckout(location: string, group: string | null): DiscoveryCandidate {
+  return {
+    path: location,
+    source_agent: null,
+    evidence: "scan-marker",
+    last_active_at: null,
+    session_count: 0,
+    repository_group_id: group,
+  };
+}
 
 // Provider paths also accept manifest IDs. An exact registration must not
 // certify a path that the existing provider lookup could resolve elsewhere.
@@ -41,6 +58,48 @@ export class WorkspaceStore {
       `SELECT id, name, canonical_path AS path FROM workspaces AS registered
        ${unambiguous ? `WHERE ${unambiguousRegistration}` : ""} ORDER BY id`,
     ).map(({ id, name, path }) => ({ id: String(id), name: String(name), path: String(path) }));
+  }
+
+  explicitCatalog(): boolean {
+    return (
+      process.env.AGENTKIB_LEGACY_WORKSPACE_CATALOG !== "1" &&
+      this.#rows("SELECT value FROM schema_meta WHERE key = ?", explicitWorkspacePrefillKey)[0]
+        ?.value === "complete"
+    );
+  }
+
+  #manualPaths(): string[] {
+    return this.#rows(`SELECT canonical_path FROM workspaces WHERE ${manualSource}`).map(
+      ({ canonical_path }) => String(canonical_path),
+    );
+  }
+
+  /** Visibility drives enumeration. Registration and permission checks keep their full view. */
+  catalogWorkspaceIds(authorized?: ReadonlySet<string>): Set<string> {
+    const rows = this.#rows(
+      `SELECT id, canonical_path, repository_group_id, ${manualSource} AS manual FROM workspaces`,
+    );
+    if (!this.explicitCatalog())
+      return new Set(
+        rows.map(({ id }) => String(id)).filter((id) => !authorized || authorized.has(id)),
+      );
+    // A grant for a primary checkout does not grant any of its linked checkouts.
+    const manual = rows.filter((row) => row.manual === 1n);
+    const { groups, linked } = linkedWorkspaceCheckouts(
+      manual.map(({ canonical_path }) => String(canonical_path)),
+    );
+    return new Set(
+      rows.flatMap((row) => {
+        const id = String(row.id);
+        if (authorized && !authorized.has(id)) return [];
+        const location = String(row.canonical_path);
+        return row.manual === 1n ||
+          linked.has(pathIdentity(location)) ||
+          (!isDirectory(location) && groups.has(String(row.repository_group_id)))
+          ? [id]
+          : [];
+      }),
+    );
   }
 
   /** A false result denotes an exact ID whose manifest alias can resolve elsewhere. */
@@ -197,8 +256,18 @@ export class WorkspaceStore {
         pathIdentity(String(row.canonical_path)),
       ),
     );
+    const explicit = this.explicitCatalog();
+    const manual = explicit ? this.#manualPaths() : [];
+    const { linked } = linkedWorkspaceCheckouts(manual);
+    const manualPaths = new Set(manual.map(pathIdentity));
+    const candidates = explicit
+      ? [
+          ...manual.map((location) => discoveryCheckout(location, null)),
+          ...[...linked.values()].map(({ path, group }) => discoveryCheckout(path, group)),
+        ]
+      : snapshot.candidates;
     const grouped = new Map<string, { path: string; sources: DiscoveryCandidate[] }>();
-    for (const candidate of snapshot.candidates) {
+    for (const candidate of candidates) {
       const identity = pathIdentity(candidate.path);
       if (
         !isDirectory(candidate.path) ||
@@ -212,7 +281,9 @@ export class WorkspaceStore {
         group = { path: candidate.path, sources: [] };
         grouped.set(identity, group);
       }
-      group.sources.push(candidate);
+      // Refreshing a manual root must not rewrite its user-added source or
+      // use scan time as a session's activity time.
+      if (!explicit || !manualPaths.has(identity)) group.sources.push(candidate);
     }
     return {
       managed_homes: [...homes],
@@ -235,8 +306,17 @@ export class WorkspaceStore {
     return this.#writeRegistry(
       () => {
         const errors = [...snapshot.errors];
+        const explicit = this.explicitCatalog();
+        const manual = explicit ? this.#manualPaths() : [];
+        const manualPaths = new Set(manual.map(pathIdentity));
+        const { linked } = linkedWorkspaceCheckouts(manual);
         for (const workspace of plan.workspaces) {
-          const id = this.#upsert(workspace);
+          // Plans can outlive a sidebar removal. Only a currently manual or
+          // independently verified linked checkout may commit an inspection.
+          const location = pathIdentity(workspace.path);
+          const isManual = manualPaths.has(location);
+          if (explicit && !isManual && !linked.has(location)) continue;
+          const id = explicit && isManual ? workspace.id : this.#upsert(workspace, !explicit);
           const error = this.#applyInspection(id, inspections.get(workspace.id)!);
           if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
         }
@@ -252,6 +332,9 @@ export class WorkspaceStore {
         const stale = registered.filter((row) => {
           const value = String(row.canonical_path);
           const identity = pathIdentity(value);
+          if (isProbeWorkspace(value) || homes.has(identity)) return true;
+          // Dormant rows need their original UUIDs and references when added again.
+          if (explicit) return false;
           if (nonWorkspaces.has(identity) && !planned.has(identity)) {
             const sources = this.#rows(
               "SELECT agent,evidence FROM workspace_sources WHERE workspace_id=?",
@@ -265,9 +348,7 @@ export class WorkspaceStore {
             )
               return true;
           }
-          return (
-            isProbeWorkspace(value) || homes.has(identity) || (!row.manual && !isDirectory(value))
-          );
+          return !row.manual && !isDirectory(value);
         });
         for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
         this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");
@@ -341,7 +422,7 @@ export class WorkspaceStore {
     };
   }
 
-  #upsert(plan: WorkspacePlan): string {
+  #upsert(plan: WorkspacePlan, replaceSources = true): string {
     const existing = this.#matchingWorkspace(plan.path);
     if (existing && String(existing.id) !== plan.id)
       throw new Error("Workspace changed during native inspection");
@@ -364,10 +445,11 @@ export class WorkspaceStore {
       storedTime(latest),
       storedTime(utcNow()),
     );
-    this.#run(
-      "DELETE FROM workspace_sources WHERE workspace_id = ? AND evidence != 'manual'",
-      plan.id,
-    );
+    if (replaceSources)
+      this.#run(
+        "DELETE FROM workspace_sources WHERE workspace_id = ? AND evidence != 'manual'",
+        plan.id,
+      );
     for (const source of plan.sources)
       this.#run(
         "INSERT INTO workspace_sources(workspace_id, agent, evidence, session_count, last_active_at, session_cwds) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, agent, evidence) DO UPDATE SET session_count = excluded.session_count, last_active_at = excluded.last_active_at, session_cwds = excluded.session_cwds",

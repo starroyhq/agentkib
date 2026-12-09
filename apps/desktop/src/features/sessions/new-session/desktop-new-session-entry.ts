@@ -50,17 +50,21 @@ export function startDesktopNewSession({
   select,
   workspaceId,
 }: Pick<Hub, "selected" | "select"> & { workspaceId?: string }) {
-  const from = workspaceId
-    ? { workspaceId }
-    : selected
-      ? {
-          workspaceId: selected.workspace_id,
-          agent: selected.agent,
-          ...(selected.remote && { remote: true as const }),
-        }
-      : undefined;
-  useSessionViewStore.getState().setCreatingConversation(true, from);
-  select();
+  const store = useSessionViewStore.getState();
+  const alreadyCreating = store.creatingConversation && !selected && !workspaceId;
+  if (!alreadyCreating) {
+    const from = workspaceId
+      ? { workspaceId }
+      : selected
+        ? {
+            workspaceId: selected.workspace_id,
+            agent: selected.agent,
+            ...(selected.remote && { remote: true as const }),
+          }
+        : undefined;
+    store.setCreatingConversation(true, from);
+    select();
+  }
   useSessionViewStore.setState(({ newSessionFocus }) => ({ newSessionFocus: newSessionFocus + 1 }));
 }
 

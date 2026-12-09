@@ -149,6 +149,7 @@ beforeEach(() => {
   mocks.controlled = [session("previous")];
   useAppStore.getState().setRuntime({ session_index_enabled: true } as RuntimeInfo);
   useSessionViewStore.getState().resetFilters();
+  useSessionViewStore.setState({ newSessionFocus: 0 });
   useSessionViewStore.getState().setCreatingConversation(true);
 });
 afterEach(() => {
@@ -293,9 +294,11 @@ describe("desktop creation selection handoff", () => {
     fireEvent.change(input, { target: { value: "Keep this draft" } });
     input.setSelectionRange(0, 0);
     fireEvent.keyDown(input, { key: "n", ctrlKey: true });
-    await waitFor(() => expect(input).toHaveFocus());
+    await waitFor(() => {
+      expect(input).toHaveFocus();
+      expect(input.selectionStart).toBe(input.value.length);
+    });
     expect(input).toHaveValue("Keep this draft");
-    expect(input.selectionStart).toBe(input.value.length);
     expect(router.state.location.search).toEqual({});
     expect(screen.getByRole("textbox", { name: "First message" })).toBe(input);
   });

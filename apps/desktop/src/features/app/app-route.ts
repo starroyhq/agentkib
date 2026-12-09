@@ -60,6 +60,14 @@ export type ParsedRoute =
   | { kind: "global"; page: GlobalPage }
   | { kind: "workspace"; workspaceId: string; page: Page };
 
+export function isWorkbenchRoute(route: ParsedRoute): boolean {
+  return (
+    route.kind === "workspace" ||
+    (route.kind === "global" &&
+      (route.page === "home" || route.page === "sessions" || route.page === "workspaces"))
+  );
+}
+
 export type AppRouteMetadata =
   | { kind: "settings" }
   | { kind: "global"; page: GlobalPage }

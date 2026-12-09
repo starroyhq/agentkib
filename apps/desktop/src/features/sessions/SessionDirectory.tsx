@@ -51,6 +51,7 @@ import {
 } from "./session-labels";
 import { groupSessions } from "./session-catalog";
 import { SessionDirectoryControls } from "./SessionDirectoryControls";
+import { SessionWorkspaceMenu } from "./SessionWorkspaceMenu";
 import { sessionOrder, useSessionDirectoryOrder } from "./useSessionDirectoryOrder";
 import { SessionDirectoryEntry } from "./SessionDirectoryEntry";
 import { SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
@@ -132,6 +133,7 @@ export function SessionDirectory({
   );
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selectedId = creating ? undefined : hub.selected?.id;
+  const [openWorkspaceMenuId, setOpenWorkspaceMenuId] = useState<string>();
   const sessionsWithLive = useMemo(
     () =>
       selectedLive
@@ -490,71 +492,98 @@ export function SessionDirectory({
                 }}
               >
                 <DirectoryAgentFilterSlot from={groupStart} visible={groupVisible}>
-                  <SessionDirectoryHoverCard
-                    title={label}
-                    details={[groupDescription.split("\n").slice(1).join("\n"), activity.label]
-                      .filter(Boolean)
-                      .join("\n")}
-                    disabled={!!draggingId || !groupVisible}
+                  <div
+                    className={cn(
+                      "session-workspace-row group/workspace flex min-w-0 items-center gap-0.5 rounded-xl transition-colors hover:bg-sidebar-accent/70",
+                      openWorkspaceMenuId === group.id && "bg-sidebar-accent/70",
+                    )}
+                    onContextMenu={
+                      !workspace.remote && !sessionCollection(workspace.id)
+                        ? (event) => {
+                            event.preventDefault();
+                            setOpenWorkspaceMenuId(group.id);
+                          }
+                        : undefined
+                    }
                   >
-                    <CollapsibleTrigger
-                      data-directory-anchor={`workspace:${group.id}`}
-                      render={
-                        <Button
-                          variant="bare"
-                          size="content"
-                          draggable
-                          className={cn(
-                            "session-workspace-heading session-directory-draggable flex min-h-8 w-full items-center justify-start gap-2 rounded-xl border border-transparent px-3 py-1 text-left transition-colors hover:bg-sidebar-accent/70 cursor-grab active:cursor-grabbing [&_svg]:shrink-0 [&_strong]:min-w-0 [&_strong]:truncate [&_strong]:font-semibold [&_span]:text-muted-foreground",
-                            draggingId === `workspace:${group.id}` &&
-                              "session-directory-dragging opacity-[0.45]",
-                            dropTargetId === group.id &&
-                              (dropAfter
-                                ? "session-directory-drop-after bg-sidebar-accent shadow-[inset_0_-2px_0_var(--ring)]"
-                                : "session-directory-drop-before bg-sidebar-accent shadow-[inset_0_2px_0_var(--ring)]"),
-                          )}
-                          onDragStart={(event) =>
-                            startDrag(
-                              event,
-                              { kind: "workspace", workspaceId: group.id },
-                              `workspace:${group.id}`,
-                            )
-                          }
-                          onDragEnd={finishDrag}
-                          onDragOver={(event) =>
-                            allowDrop(event, { kind: "workspace", workspaceId: group.id })
-                          }
-                          onDrop={(event) =>
-                            dropBefore(event, { kind: "workspace", workspaceId: group.id })
-                          }
-                          onKeyDown={(event) =>
-                            moveByKeyboard(event, { kind: "workspace", workspaceId: group.id })
-                          }
-                          aria-describedby="session-directory-reorder-hint"
-                          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                        />
-                      }
-                      aria-description={groupDescription}
+                    <SessionDirectoryHoverCard
+                      title={label}
+                      details={[groupDescription.split("\n").slice(1).join("\n"), activity.label]
+                        .filter(Boolean)
+                        .join("\n")}
+                      disabled={!!draggingId || !groupVisible}
                     >
-                      {sessionCollection(workspace.id) ? (
-                        <MessageSquare size={16} aria-hidden="true" />
-                      ) : !expanded ? (
-                        <Folder size={16} aria-hidden="true" />
-                      ) : (
-                        <FolderOpen size={16} aria-hidden="true" />
-                      )}
-                      <strong>{label}</strong>
-                      {!expanded && activity.label && (
-                        <span className="ml-auto -mr-3 flex h-5 w-8 shrink-0 items-center justify-center">
-                          <SessionContinuationDot
-                            label={activity.label}
-                            active={activity.running > 0 && activity.waiting === 0}
-                            waiting={activity.waiting > 0}
+                      <CollapsibleTrigger
+                        data-directory-anchor={`workspace:${group.id}`}
+                        render={
+                          <Button
+                            variant="bare"
+                            size="content"
+                            draggable
+                            className={cn(
+                              "session-workspace-heading session-directory-draggable flex min-h-8 min-w-0 flex-1 items-center justify-start gap-2 rounded-xl border border-transparent px-3 py-1 text-left transition-colors cursor-grab active:cursor-grabbing [&_svg]:shrink-0 [&_strong]:min-w-0 [&_strong]:truncate [&_strong]:font-semibold [&_span]:text-muted-foreground",
+                              draggingId === `workspace:${group.id}` &&
+                                "session-directory-dragging opacity-[0.45]",
+                              dropTargetId === group.id &&
+                                (dropAfter
+                                  ? "session-directory-drop-after bg-sidebar-accent shadow-[inset_0_-2px_0_var(--ring)]"
+                                  : "session-directory-drop-before bg-sidebar-accent shadow-[inset_0_2px_0_var(--ring)]"),
+                            )}
+                            onDragStart={(event) =>
+                              startDrag(
+                                event,
+                                { kind: "workspace", workspaceId: group.id },
+                                `workspace:${group.id}`,
+                              )
+                            }
+                            onDragEnd={finishDrag}
+                            onDragOver={(event) =>
+                              allowDrop(event, { kind: "workspace", workspaceId: group.id })
+                            }
+                            onDrop={(event) =>
+                              dropBefore(event, { kind: "workspace", workspaceId: group.id })
+                            }
+                            onKeyDown={(event) =>
+                              moveByKeyboard(event, { kind: "workspace", workspaceId: group.id })
+                            }
+                            aria-describedby="session-directory-reorder-hint"
+                            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                           />
-                        </span>
-                      )}
-                    </CollapsibleTrigger>
-                  </SessionDirectoryHoverCard>
+                        }
+                        aria-description={groupDescription}
+                      >
+                        {sessionCollection(workspace.id) ? (
+                          <MessageSquare size={16} aria-hidden="true" />
+                        ) : !expanded ? (
+                          <Folder size={16} aria-hidden="true" />
+                        ) : (
+                          <FolderOpen size={16} aria-hidden="true" />
+                        )}
+                        <strong>{label}</strong>
+                        {!expanded && activity.label && (
+                          <span className="ml-auto -mr-3 flex h-5 w-8 shrink-0 items-center justify-center">
+                            <SessionContinuationDot
+                              label={activity.label}
+                              active={activity.running > 0 && activity.waiting === 0}
+                              waiting={activity.waiting > 0}
+                            />
+                          </span>
+                        )}
+                      </CollapsibleTrigger>
+                    </SessionDirectoryHoverCard>
+                    {!workspace.remote && !sessionCollection(workspace.id) && (
+                      <SessionWorkspaceMenu
+                        workspace={workspace}
+                        open={openWorkspaceMenuId === group.id}
+                        onOpenChange={(open) =>
+                          setOpenWorkspaceMenuId((current) =>
+                            open ? group.id : current === group.id ? undefined : current,
+                          )
+                        }
+                        onMenuOpenChange={onMenuOpenChange}
+                      />
+                    )}
+                  </div>
                 </DirectoryAgentFilterSlot>
                 <CollapsibleContent
                   className="session-workspace-items h-[var(--collapsible-panel-height)] overflow-hidden opacity-100 transition-[height,opacity] duration-[180ms] ease-out motion-reduce:transition-none data-[starting-style]:h-0 data-[starting-style]:opacity-0 data-[ending-style]:h-0 data-[ending-style]:opacity-0"

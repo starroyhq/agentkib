@@ -1915,8 +1915,8 @@ export class TypeScriptBackend {
         const value = params.preference;
         if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 65535)
           invalid("Sidebar width preference must be an unsigned 16-bit integer");
-        if (value < 250 || value > 400)
-          throw new Error("Sidebar width preference must be an integer between 250 and 400");
+        if (value < 240 || value > 380)
+          throw new Error("Sidebar width preference must be an integer between 240 and 380");
         writePreference(this.#dataDir, "sidebar_width_preference", value);
         return this.#preferences();
       }

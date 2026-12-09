@@ -7,6 +7,7 @@ import {
   Bell,
   Database,
   FolderSearch,
+  HardDrive,
   Keyboard,
   MessagesSquare,
   MonitorSmartphone,
@@ -34,6 +35,7 @@ export type SettingsSection =
   | "remote"
   | "integrations"
   | "privacy"
+  | "storage"
   | "diagnostics";
 
 export const settingsTargets = [
@@ -65,6 +67,7 @@ export const settingsTargets = [
   "privacy-local",
   "privacy-sessions",
   "privacy-git",
+  "storage-usage",
   "diagnostics-overview",
   "diagnostics-quota",
   "diagnostics-providers",
@@ -88,6 +91,7 @@ const sections: Array<{
   { id: "remote", label: "settings.section.remote", icon: MonitorSmartphone },
   { id: "integrations", label: "settings.section.integrations", icon: PlugZap },
   { id: "privacy", label: "settings.section.privacy", icon: Database },
+  { id: "storage", label: "settings.section.storage", icon: HardDrive },
   { id: "diagnostics", label: "settings.section.diagnostics", icon: Stethoscope },
 ];
 
@@ -294,6 +298,12 @@ const searchEntries: Array<{
     target: "privacy-git",
     label: "settings.gitIdentity",
     keywords: ["settings.addAlias"],
+  },
+  {
+    section: "storage",
+    target: "storage-usage",
+    label: "settings.section.storage",
+    keywords: ["storage.metric.allocated", "workspace.view.storage"],
   },
   {
     section: "diagnostics",

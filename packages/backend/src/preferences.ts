@@ -88,8 +88,8 @@ export function preferenceSnapshot(dataDir: string, environment: NodeJS.ProcessE
     effective_theme: theme === "system" ? (environment.AGENTKIB_SYSTEM_THEME ?? "light") : theme,
     accent_theme_preference: member(preferences.accent_theme_preference, ACCENTS),
     sidebar_width_preference:
-      typeof width === "number" && Number.isInteger(width) && width >= 250 && width <= 400
-        ? width
+      typeof width === "number" && Number.isInteger(width) && width >= 240 && width <= 400
+        ? Math.min(380, width)
         : null,
     app_icon_preference: member(preferences.app_icon_preference, ICONS) ?? "white",
     session_index_enabled: booleanPreference(preferences.session_index_enabled, true),

@@ -340,4 +340,37 @@ describe("v15 workspace header", () => {
       expect(doubles.displayContext).toHaveBeenCalledOnce();
     },
   );
+
+  it("renders the four project configuration tabs without a Sessions tab and guards tab navigation", async () => {
+    await changeLocale("en-US");
+    await renderRoute();
+    const tablist = screen.getByRole("tablist", {
+      name: tr("workbench.projectSettingsDiagnostics"),
+    });
+    const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+      tr("nav.overview"),
+      tr("nav.context"),
+      tr("workspace.tab.assets"),
+      tr("nav.git"),
+    ]);
+    expect(within(tablist).queryByRole("tab", { name: tr("nav.sessions") })).toBeNull();
+    expect(within(tablist).getByRole("tab", { name: tr("workspace.tab.assets") })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    fireEvent.click(within(tablist).getByRole("tab", { name: tr("nav.git") }));
+    expect(doubles.navigate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: "/workspace/$workspaceId/git",
+        params: { workspaceId: workspace.id },
+      }),
+    );
+
+    doubles.navigate.mockClear();
+    act(() => useWorkspaceStore.getState().setApplyingChanges(true));
+    fireEvent.click(within(tablist).getByRole("tab", { name: tr("nav.overview") }));
+    expect(doubles.navigate).not.toHaveBeenCalled();
+  });
 });

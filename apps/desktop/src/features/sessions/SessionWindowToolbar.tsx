@@ -42,7 +42,7 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
   const desktopConversation = hasDesktopConversation();
   const entry = useDesktopNewSessionEntry(hub);
   const canCreate = entry.state === "ready";
-  const showNewSession = canCreate && (!selected || creating);
+  const showNewSession = canCreate && creating;
   const { canContinue, continueSession, checking } = useHistoryContinuation(
     selected,
     workspace,
@@ -53,7 +53,7 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
     return (
       <div className={navigationStyles.appToolbarContent}>
         <div className={navigationStyles.appToolbarBreadcrumb} aria-label={tr("common.breadcrumb")}>
-          {tr(showNewSession ? "sessions.newConversation" : "sessions.nav")}
+          {tr(showNewSession ? "sessions.newConversation" : "workbench.inboxOverview")}
         </div>
         <div data-session-window-pending-slot className="flex shrink-0 items-center empty:hidden" />
       </div>

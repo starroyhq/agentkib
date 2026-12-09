@@ -18,6 +18,7 @@ import {
   useHomeDiscovery,
   useHomeExcluded,
   useHomeInsightsStatus,
+  useHomeRefreshJobs,
   useHomeRemoteGateways,
   useHomeScanRoots,
   useHomeWorkspaces,
@@ -59,6 +60,8 @@ function SettingsRoute() {
   const { data: scanRoots = [] } = useHomeScanRoots();
   const { data: excluded = [] } = useHomeExcluded();
   const { data: activity = [], isError: activityFailed } = useHomeActivity();
+  const { data: refreshJobs = [] } = useHomeRefreshJobs();
+  const storageJob = refreshJobs.find((job) => job.kind === "storage");
   const setMessage = useWorkspaceStore((state) => state.setMessage);
   // Diagnostics export and desktop notifications work even before the runtime connects.
   const contentPending =
@@ -171,6 +174,7 @@ function SettingsRoute() {
           }
           runtime={runtime}
           workspaces={workspaces}
+          storageJob={storageJob}
           discovery={discovery}
           insightsStatus={insightsStatus}
           quotaStatus={quotaStatus}

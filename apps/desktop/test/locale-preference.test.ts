@@ -57,4 +57,22 @@ describe("locale preference", () => {
       });
     },
   );
+
+  it("accepts 240–380 sidebar widths and clamps stored 381–400 preferences to 380", () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "agentkib-sidebar-width-"));
+    roots.push(dataDir);
+    for (const [saved, expected] of [
+      [239, null],
+      [240, 240],
+      [274, 274],
+      [380, 380],
+      [381, 380],
+      [395, 380],
+      [400, 380],
+      [401, null],
+    ] as const) {
+      writePreference(dataDir, "sidebar_width_preference", saved);
+      expect(preferenceSnapshot(dataDir, {}).sidebar_width_preference).toBe(expected);
+    }
+  });
 });

@@ -401,12 +401,14 @@ export class ElectronNativeShell {
       (
         page: AppNavigationRequest["page"],
         settingsSection?: AppNavigationRequest["settings_section"],
+        restoreWorkbench?: boolean,
       ) =>
       () => {
         this.#sendNavigation({
           page,
           settings_section: settingsSection,
           configure_popover: false,
+          ...(restoreWorkbench ? { restore_workbench: true } : {}),
         });
       };
     const command = (value: AppMenuCommand) => () => this.#sendCommand(value);
@@ -466,29 +468,23 @@ export class ElectronNativeShell {
       {
         label: this.#tr("menu.view"),
         submenu: [
-          // The sidebar's order from top to bottom, with Quota at its foot last.
-          { label: this.#tr("nav.home"), accelerator: "CmdOrCtrl+1", click: navigate("home") },
+          // The rail's order from top to bottom, with Quota at its foot last.
           {
-            label: this.#tr("sessions.nav"),
-            accelerator: "CmdOrCtrl+2",
-            click: navigate("sessions"),
-          },
-          {
-            label: this.#tr("nav.workspaces"),
-            accelerator: "CmdOrCtrl+3",
-            click: navigate("workspaces"),
+            label: this.#tr("nav.workbench"),
+            accelerator: "CmdOrCtrl+1",
+            click: navigate("home", undefined, true),
           },
           {
             label: this.#tr("nav.catalog"),
-            accelerator: "CmdOrCtrl+4",
+            accelerator: "CmdOrCtrl+2",
             click: navigate("catalog"),
           },
           {
             label: this.#tr("nav.insights"),
-            accelerator: "CmdOrCtrl+5",
+            accelerator: "CmdOrCtrl+3",
             click: navigate("insights"),
           },
-          { label: this.#tr("nav.quota"), accelerator: "CmdOrCtrl+6", click: navigate("quota") },
+          { label: this.#tr("nav.quota"), accelerator: "CmdOrCtrl+4", click: navigate("quota") },
           { type: "separator" },
           {
             label: this.#tr("menu.refreshCurrent"),

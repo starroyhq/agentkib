@@ -82,7 +82,23 @@ function WorkspacesRoute() {
     [],
   );
 
+  useEffect(() => {
+    if (search.workspaceView !== "storage") return;
+    void navigate({
+      to: "/settings",
+      replace: true,
+      search: { settingsSection: "storage" } as never,
+    });
+  }, [navigate, search.workspaceView]);
+
   const setView = (nextView: WorkspaceView) => {
+    if (nextView === "storage") {
+      void navigate({
+        to: "/settings",
+        search: { settingsSection: "storage" } as never,
+      });
+      return;
+    }
     void navigate({
       to: "/workspaces",
       search: (current) => ({ ...current, workspaceView: nextView }) as never,

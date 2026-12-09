@@ -175,7 +175,7 @@ describe("home add actions", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens the workspaces that need attention from the upkeep card without checking tools", async () => {
+  it("omits the retired home side column while keeping session overview active without checking tools", async () => {
     doubles.workspaces = [workspace];
     doubles.doctorSummaries = {
       [workspace.id]: {
@@ -189,14 +189,16 @@ describe("home add actions", () => {
     };
     useAppStore.setState({ runtime: { session_index_enabled: true } as RuntimeInfo });
     doubles.managed.mockReturnValue({ sessions: [], ready: true, usable: true });
-    const name = "1 workspace has configuration problems";
-    await renderHome(() => screen.findByRole("button", { name }));
-    fireEvent.click(screen.getByRole("button", { name }));
-    expect(doubles.navigate).toHaveBeenCalledWith({
-      to: "/workspaces",
-      search: { workspaceStatus: "attention" },
-    });
-    expect(api.agentTools).not.toHaveBeenCalled();
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    try {
+      await renderHome(() => screen.findByRole("button", { name: "Start session" }));
+      expect(
+        screen.queryByRole("button", { name: "1 workspace has configuration problems" }),
+      ).toBeNull();
+      expect(api.agentTools).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { desktopConversation?: unknown }).desktopConversation;
+    }
   });
 
   it("opens a recent session from the catalog in the session page", async () => {

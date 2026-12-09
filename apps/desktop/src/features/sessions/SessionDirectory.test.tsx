@@ -7,7 +7,19 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { remoteRecordId } from "@/features/remote/remote-catalog-store";
-import { readStateCopy, requestReadReview, sessionContinuationCopy } from "@agentkib/session-ui";
+import {
+  readStateCopy,
+  requestReadReview,
+  sessionContinuationCopy,
+  UserTodoProvider,
+} from "@agentkib/session-ui";
+import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
+import { WebClient, type Access, type ConversationTaskSummary } from "@agentkib/web-client";
+import { api } from "@/core/api";
+import {
+  AppNavigationProvider,
+  type AppNavigationContextValue,
+} from "@/features/app/AppNavigationContext";
 import { SessionDirectory } from "./SessionDirectory";
 import { SessionDirectoryAgentFilter } from "./SessionDirectoryAgentFilter";
 import { useSessionHub } from "./SessionHubContext";
@@ -1949,4 +1961,161 @@ describe("SessionDirectory", () => {
       initializeI18n("en-US");
     },
   );
+
+  it("shows New session and Inbox / Overview with a capped amber badge and switches right pane without remounting", async () => {
+    const client = new WebClient(undefined, { type: "same-origin" });
+    const empty = { count: 0, entries: [] };
+    const approvals = Array.from({ length: 100 }, (_, index) => ({
+      sessionId: `approval-${index}`,
+      workspaceId: "workspace-a",
+      time: null,
+      summary: `Approval ${index}`,
+      agent: "codex" as const,
+    }));
+    const snapshot: ConversationTaskSummary = {
+      version: "1",
+      groups: {
+        pendingApproval: { count: approvals.length, entries: approvals },
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      coverage: { complete: true, sources: [] },
+      userTodos: { count: 2, entries: [] },
+    };
+    vi.spyOn(client, "taskSummary").mockResolvedValue(snapshot);
+    const openWorkbenchOverview = vi.fn();
+    const appNav = {
+      app: {
+        route: { kind: "global", page: "home" },
+        openWorkbenchOverview,
+        openWorkspace: vi.fn(),
+      },
+    } as unknown as AppNavigationContextValue;
+    hub.selected = undefined;
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    try {
+      const { container } = render(
+        <AppNavigationProvider value={appNav}>
+          <UserTodoProvider
+            client={client}
+            access={
+              {
+                status: "approved",
+                csrfToken: "csrf",
+                bootId: "boot",
+                experimentalEnabled: true,
+                taskSummaryVersion: 1,
+                device: { id: "owner", name: "Desktop", send: true, approve: true },
+              } as Access
+            }
+          >
+            <SessionDirectory />
+          </UserTodoProvider>
+        </AppNavigationProvider>,
+      );
+      const newSessionBtn = screen.getByRole("button", { name: tr("sessions.newConversation") });
+      const overviewBtn = screen.getByRole("button", { name: tr("workbench.inboxOverview") });
+      expect(overviewBtn).toHaveAttribute("aria-current", "page");
+      expect(newSessionBtn).not.toHaveAttribute("aria-current", "page");
+      await waitFor(() => expect(overviewBtn.querySelector("em")?.textContent).toBe("99+"));
+      expect(overviewBtn.querySelector("em")).toHaveClass("workbench-overview-badge");
+
+      const treeBefore = container.querySelector(".session-directory-tree");
+      fireEvent.click(overviewBtn);
+      expect(openWorkbenchOverview).toHaveBeenCalledOnce();
+      expect(container.querySelector(".session-directory-tree")).toBe(treeBefore);
+
+      fireEvent.click(newSessionBtn);
+      expect(useSessionViewStore.getState().creatingConversation).toBe(true);
+      expect(hub.select).toHaveBeenCalledWith();
+    } finally {
+      delete (window as { desktopConversation?: unknown }).desktopConversation;
+    }
+  });
+
+  it("exposes a project folder menu only for local workspaces without toggling collapse", async () => {
+    const user = userEvent.setup();
+    const openWorkspace = vi.fn().mockResolvedValue(true);
+    const openStorage = vi.spyOn(api, "openWorkspaceStoragePath").mockResolvedValue(undefined);
+    const appNav = {
+      app: {
+        route: { kind: "global", page: "sessions" },
+        openWorkbenchOverview: vi.fn(),
+        openWorkspace,
+      },
+    } as unknown as AppNavigationContextValue;
+    const remoteWorkspace: WorkspaceSummary = {
+      ...workspaces[0],
+      id: "remote-workspace",
+      name: "Remote kit",
+      path: "/remote/kit",
+      remote: {
+        host_id: "peer-1",
+        host_name: "Peer Mac",
+        original_id: "kit",
+        online: true,
+        last_synced_at: "",
+      },
+    };
+    const collectionWorkspace: WorkspaceSummary = {
+      ...workspaces[0],
+      id: SESSION_COLLECTIONS.projectless,
+      name: "Projectless",
+      path: "",
+    };
+    hub.workspaces = [workspaces[0], remoteWorkspace, collectionWorkspace];
+    hub.sessions = [
+      first,
+      {
+        ...first,
+        id: "remote-s",
+        workspace_id: remoteWorkspace.id,
+        remote: remoteWorkspace.remote,
+      },
+      { ...first, id: "col-s", workspace_id: collectionWorkspace.id },
+    ];
+    useSessionViewStore.setState({ collections: true });
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    try {
+      render(
+        <AppNavigationProvider value={appNav}>
+          <SessionDirectory />
+        </AppNavigationProvider>,
+      );
+      const heading = workspaceHeading(workspaces[0]);
+      expect(heading).toHaveAttribute("aria-expanded", "true");
+      const menuTriggers = screen.getAllByRole("button", { name: tr("common.moreActions") });
+      expect(menuTriggers).toHaveLength(1);
+
+      await user.click(menuTriggers[0]);
+      expect(heading).toHaveAttribute("aria-expanded", "true");
+      const menu = await screen.findByRole("menu");
+      await user.click(
+        within(menu).getByRole("menuitem", { name: tr("workbench.projectSettingsDiagnostics") }),
+      );
+      expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(workspaces[0]);
+
+      await user.click(menuTriggers[0]);
+      const menu2 = await screen.findByRole("menu");
+      await user.click(
+        within(menu2).getByRole("menuitem", { name: tr("sessions.newConversation") }),
+      );
+      expect(useSessionViewStore.getState()).toMatchObject({
+        creatingConversation: true,
+        creatingFrom: { workspaceId: workspaces[0].id },
+      });
+      expect(hub.select).toHaveBeenCalledWith();
+
+      await user.click(menuTriggers[0]);
+      const menu3 = await screen.findByRole("menu");
+      await user.click(within(menu3).getByRole("menuitem", { name: tr("storage.openLocation") }));
+      expect(openStorage).toHaveBeenCalledExactlyOnceWith(workspaces[0].id, "");
+    } finally {
+      openStorage.mockRestore();
+      delete (window as { desktopConversation?: unknown }).desktopConversation;
+    }
+  });
 });

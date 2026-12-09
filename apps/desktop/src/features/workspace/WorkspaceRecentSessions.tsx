@@ -15,7 +15,11 @@ import {
 import { workspaceSessionEntries } from "@/features/sessions/session-catalog";
 import { useHomeInstallations } from "@/features/home/home-query";
 import { sessionSourceNeedsAttention } from "@/features/sessions/session-source-status";
-import { prepareSessionNavigation } from "@/features/sessions/session-view-store";
+import {
+  prepareSessionNavigation,
+  useSessionViewStore,
+} from "@/features/sessions/session-view-store";
+import { useAppStore } from "@/stores/app-store";
 import { selectRecentContinuations } from "@/features/home/home-continuations";
 import { displaySessionTitle } from "./session-title";
 
@@ -56,12 +60,13 @@ export function WorkspaceRecentSessions({
         <Button
           variant="link"
           className="h-auto p-0 text-xs"
-          onClick={() =>
-            void navigate({
-              to: "/workspace/$workspaceId/sessions",
-              params: { workspaceId: workspace.id },
-            })
-          }
+          onClick={() => {
+            useAppStore.getState().setSidebarCollapsed(false);
+            useSessionViewStore.setState((state) => ({
+              collapsed: { ...state.collapsed, [workspace.id]: false },
+              expandedProjects: { ...state.expandedProjects, [workspace.id]: true },
+            }));
+          }}
         >
           {tr("home.viewAll")}
         </Button>

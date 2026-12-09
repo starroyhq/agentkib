@@ -65,9 +65,15 @@ describe("SessionWindowToolbar", () => {
   it("offers the toolbar button only when reading and the sidebar is out of view", () => {
     const label = tr("sessions.newConversation");
     const view = render(<SessionWindowToolbar sidebarVisible={false} />);
+    expect(screen.getByText(tr("workbench.inboxOverview"))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+
+    useSessionViewStore.getState().setCreatingConversation(true);
+    view.rerender(<SessionWindowToolbar sidebarVisible={false} />);
     expect(screen.getByText(label)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
 
+    useSessionViewStore.getState().setCreatingConversation(false);
     const hub = vi.mocked(useSessionHub)();
     vi.mocked(useSessionHub).mockReturnValue({ ...hub, selected: session });
     view.rerender(<SessionWindowToolbar sidebarVisible={false} />);

@@ -16,12 +16,17 @@ describe("sidebar width preference", () => {
     saveWidth.mockImplementation(async (width) => ({ sidebar_width_preference: width }));
   });
 
-  it("defaults to 270 and clamps only interactive values to 250–400", () => {
-    expect(store().width).toBe(270);
-    expect([100, 300.6, 500, NaN].map(clampSidebarWidth)).toEqual([250, 301, 400, 270]);
-    for (const value of [null, undefined, "300", 249, 401, 300.5]) {
+  it("defaults to 274, clamps interactive values to 240–380, and clamps stored 381–400 to 380", () => {
+    expect(store().width).toBe(274);
+    expect([100, 240, 300.6, 500, NaN].map(clampSidebarWidth)).toEqual([240, 240, 301, 380, 274]);
+    for (const stored of [381, 390, 400]) {
+      store().hydrate(stored, store().revision);
+      expect(store()).toMatchObject({ width: 380, savedWidth: 380, hydrated: true });
+    }
+    expect(saveWidth).not.toHaveBeenCalled();
+    for (const value of [null, undefined, "300", 239, 401, 300.5]) {
       store().hydrate(value, store().revision);
-      expect(store().width).toBe(270);
+      expect(store().width).toBe(274);
     }
   });
 
@@ -98,11 +103,11 @@ describe("sidebar width preference", () => {
 
   it("skips unchanged width and rejects an unconfirmed write", async () => {
     store().hydrate(null, 0);
-    await store().save(270);
+    await store().save(274);
     expect(saveWidth).not.toHaveBeenCalled();
     saveWidth.mockResolvedValue({ sidebar_width_preference: null });
     await store().save(300);
-    expect(store().width).toBe(270);
+    expect(store().width).toBe(274);
     expect(store().error).not.toBe("");
   });
 });

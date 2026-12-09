@@ -37,23 +37,34 @@ export const homeKeys = {
 
 /** The remote settings' own status, read once per visit; the home does not poll it. */
 export function useHomeRemoteStatus() {
-  return useQuery({
-    ...queryDefaults,
-    queryKey: homeKeys.remoteStatus(),
-    queryFn: () => desktopApi().web.request({ operation: "status" }),
-  });
+  const queryClient = useOptionalQueryClient();
+  return useQuery(
+    {
+      ...queryDefaults,
+      queryKey: homeKeys.remoteStatus(),
+      queryFn: () =>
+        desktopApi().web
+          ? desktopApi().web.request({ operation: "status" })
+          : Promise.resolve(undefined),
+    },
+    queryClient,
+  );
 }
 
 /** This month's relay allowance, only while the official relay carries remote access. */
 export function useHomeRelayUsage(enabled: boolean) {
+  const queryClient = useOptionalQueryClient();
   const account = desktopApi().account;
-  return useQuery({
-    ...queryDefaults,
-    queryKey: homeKeys.relayUsage(),
-    queryFn: async () => (await account!.request({ operation: "status" })).relayUsage ?? null,
-    enabled: enabled && Boolean(account),
-    staleTime: 60_000,
-  });
+  return useQuery(
+    {
+      ...queryDefaults,
+      queryKey: homeKeys.relayUsage(),
+      queryFn: async () => (await account!.request({ operation: "status" })).relayUsage ?? null,
+      enabled: enabled && Boolean(account),
+      staleTime: 60_000,
+    },
+    queryClient,
+  );
 }
 
 /** 放在 homeKeys 下：存储扫描任务完成时 useHomeQueryEvents 会一并刷新它。 */
@@ -70,12 +81,13 @@ export function useHomeStorageOverview() {
   );
 }
 
-export function useHomeWorkspaces() {
+export function useHomeWorkspaces(enabled = true) {
   const queryClient = useOptionalQueryClient();
   return useQuery(
     {
       ...queryDefaults,
       queryKey: homeKeys.workspaces(),
+      enabled,
       queryFn: () => api.workspaces(),
     },
     queryClient,

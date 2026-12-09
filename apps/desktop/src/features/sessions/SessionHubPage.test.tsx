@@ -49,6 +49,9 @@ vi.mock("./SessionHubContext", () => ({ useSessionHub: vi.fn() }));
 vi.mock("./new-session/NewSessionPane", () => ({
   NewSessionPane: () => <div data-testid="new-session">New session composer</div>,
 }));
+vi.mock("@/features/home/WorkbenchOverview", () => ({
+  WorkbenchOverview: () => <div data-testid="workbench-overview">Pending overview</div>,
+}));
 vi.mock("./DesktopConversationPane", () => ({
   DesktopConversationPane: ({ sessionId }: { sessionId?: string }) => (
     <div data-testid="desktop-conversation" data-session-id={sessionId}>
@@ -203,19 +206,25 @@ describe("SessionHubPage", () => {
     });
   });
 
-  it("opens directly to the composer and keeps the overview out of a cold visit", () => {
+  it("shows pending overview on a cold visit and opens new-session only when explicitly triggered", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
     render(sessionSurface());
-    expect(screen.getByTestId("new-session")).toBeVisible();
-    expect(screen.getByLabelText(tr("common.breadcrumb"))).toHaveTextContent("New session");
-    expect(screen.queryByText("Recently updated")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New session" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("workbench-overview")).toBeVisible();
+    expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(tr("common.breadcrumb"))).toHaveTextContent(
+      tr("workbench.inboxOverview"),
+    );
     expect(hub.select).not.toHaveBeenCalled();
     expect(api.sessionEvents).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(screen.getByTestId("new-session")).toBeVisible();
+    expect(screen.getByLabelText(tr("common.breadcrumb"))).toHaveTextContent("New session");
   });
 
-  it("keeps new-session available when only the catalog read failed", () => {
+  it("keeps explicit new-session available when only the catalog read failed", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    useSessionViewStore.getState().setCreatingConversation(true);
     hub = { ...hub, ready: false, usable: false, catalogError: "Raw catalog failure" };
     render(sessionSurface());
     expect(screen.getByTestId("new-session")).toBeVisible();
@@ -231,8 +240,9 @@ describe("SessionHubPage", () => {
     expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();
   });
 
-  it("opens settings when installations confirm that no Agent can create a session", () => {
+  it("opens settings when explicit new-session finds that no Agent can create a session", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    useSessionViewStore.getState().setCreatingConversation(true);
     vi.mocked(useHomeInstallations).mockReturnValue({
       data: NEW_SESSION_AGENTS.map((agent) => ({ agent, installed: false })),
       isLoading: false,
@@ -308,8 +318,9 @@ describe("SessionHubPage", () => {
     ).toEqual({});
   });
 
-  it("retries a failed workspace read without exposing the underlying error", () => {
+  it("retries a failed workspace read during explicit new-session without exposing the underlying error", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    useSessionViewStore.getState().setCreatingConversation(true);
     hub = { ...hub, workspaces: [], workspacesError: "Raw workspace failure" };
     render(sessionSurface());
     expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();

@@ -4,9 +4,10 @@ import { localizeMessage } from "@/core/i18n";
 import { useAppStore } from "@/stores/app-store";
 import type { RuntimeInfo } from "@/core/types";
 
-export const DEFAULT_SIDEBAR_WIDTH = 270;
-export const MIN_SIDEBAR_WIDTH = 250;
-export const MAX_SIDEBAR_WIDTH = 400;
+export const DEFAULT_SIDEBAR_WIDTH = 274;
+export const MIN_SIDEBAR_WIDTH = 240;
+export const MAX_SIDEBAR_WIDTH = 380;
+const PRIOR_MAX_SIDEBAR_WIDTH = 400;
 
 export function clampSidebarWidth(value: number) {
   return Number.isFinite(value)
@@ -18,8 +19,8 @@ function storedWidth(value: unknown) {
   return typeof value === "number" &&
     Number.isInteger(value) &&
     value >= MIN_SIDEBAR_WIDTH &&
-    value <= MAX_SIDEBAR_WIDTH
-    ? value
+    value <= PRIOR_MAX_SIDEBAR_WIDTH
+    ? Math.min(MAX_SIDEBAR_WIDTH, value)
     : DEFAULT_SIDEBAR_WIDTH;
 }
 

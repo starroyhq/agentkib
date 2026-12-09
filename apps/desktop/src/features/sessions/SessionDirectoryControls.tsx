@@ -2,9 +2,20 @@ import { DesktopHistorySearch } from "./DesktopHistorySearch";
 import { readStateCopy } from "@agentkib/session-ui";
 import { useEffect, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Bell, ListFilter, SlidersHorizontal, SquarePen, X } from "lucide-react";
+import { Bell, Inbox, ListFilter, SlidersHorizontal, SquarePen, X } from "lucide-react";
 import { cn } from "cn";
-import { ariaShortcut, formatShortcut, getShortcutDefinition } from "@/core/keyboard-shortcuts";
+import {
+  ariaShortcut,
+  formatShortcut,
+  getShortcutDefinition,
+  isEditableTarget,
+  matchesShortcut,
+} from "@/core/keyboard-shortcuts";
+import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
+import {
+  formatWorkbenchPendingCount,
+  useWorkbenchPendingCount,
+} from "@/features/app/workbench-badge";
 import { AGENT_KINDS } from "@/core/agents";
 import type { AgentKind } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
@@ -42,10 +53,39 @@ export function SessionDirectoryControls({
 }) {
   const { tr, locale } = useI18n();
   const hub = useSessionHub();
+  const appNav = useOptionalAppNavigationContext();
   const { state: newSessionState } = useDesktopNewSessionEntry(hub);
   const creating = useSessionViewStore((state) => state.creatingConversation);
-  const newSessionActive = newSessionState === "ready" && (!hub.selected || creating);
+  const newSessionActive = newSessionState === "ready" && creating;
+  const overviewActive =
+    !creating && !hub.selected && (!appNav || appNav.app.route.kind !== "workspace");
+  const pendingCount = useWorkbenchPendingCount();
+  const pendingBadge = formatWorkbenchPendingCount(pendingCount);
   const newSessionShortcut = getShortcutDefinition("new-session");
+  const activeWorkspaceId =
+    appNav?.app.route.kind === "workspace" ? appNav.app.route.workspaceId : undefined;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.repeat ||
+        newSessionState !== "ready" ||
+        isEditableTarget(event.target) ||
+        !matchesShortcut(event, newSessionShortcut) ||
+        document.querySelector('[aria-modal="true"]')
+      )
+        return;
+      event.preventDefault();
+      startDesktopNewSession({
+        selected: hub.selected,
+        select: hub.select,
+        workspaceId: activeWorkspaceId,
+      });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newSessionState, newSessionShortcut, hub.selected, hub.select, activeWorkspaceId]);
   const view = useSessionViewStore(
     useShallow((state) => ({
       agent: state.agent,
@@ -115,34 +155,71 @@ export function SessionDirectoryControls({
         onChange={onAgentChange}
         disabled={!hub.enabled}
       />
-      <Button
-        variant="bare"
-        size="content"
-        type="button"
-        data-sidebar-navigate=""
-        aria-current={newSessionActive ? "page" : undefined}
-        aria-keyshortcuts={ariaShortcut(newSessionShortcut)}
-        disabled={newSessionState !== "ready"}
-        data-session-disabled-action={newSessionState !== "ready" || undefined}
-        onClick={() => startDesktopNewSession(hub)}
-        className={cn(
-          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11",
-          hasAgentFilter && "mt-1.5",
-          newSessionActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
-        )}
-      >
-        <SquarePen size={16} strokeWidth={1.8} className="shrink-0" aria-hidden />
-        <span className="min-w-0 flex-1 truncate">{tr("sessions.newConversation")}</span>
-        <kbd
+      <div className={cn("mx-2 mb-2 grid gap-1", hasAgentFilter && "mt-1.5")}>
+        <Button
+          variant="bare"
+          size="content"
+          type="button"
+          data-sidebar-navigate=""
+          aria-current={newSessionActive ? "page" : undefined}
+          aria-keyshortcuts={ariaShortcut(newSessionShortcut)}
+          disabled={newSessionState !== "ready"}
+          data-session-disabled-action={newSessionState !== "ready" || undefined}
+          onClick={() =>
+            startDesktopNewSession({
+              selected: hub.selected,
+              select: hub.select,
+              workspaceId: activeWorkspaceId,
+            })
+          }
           className={cn(
-            "shrink-0 font-sans text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 tabular-nums group-hover/new-session:text-muted-foreground group-disabled/new-session:text-muted-foreground @max-[13rem]:hidden",
-            newSessionActive && "text-muted-foreground",
+            "group/new-session flex h-8 min-h-8 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11",
+            newSessionActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
           )}
-          aria-hidden
         >
-          {formatShortcut(newSessionShortcut)}
-        </kbd>
-      </Button>
+          <SquarePen size={16} strokeWidth={1.8} className="shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{tr("sessions.newConversation")}</span>
+          <kbd
+            className={cn(
+              "shrink-0 font-sans text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 tabular-nums group-hover/new-session:text-muted-foreground group-disabled/new-session:text-muted-foreground @max-[13rem]:hidden",
+              newSessionActive && "text-muted-foreground",
+            )}
+            aria-hidden
+          >
+            {formatShortcut(newSessionShortcut)}
+          </kbd>
+        </Button>
+        <Button
+          variant="bare"
+          size="content"
+          type="button"
+          data-sidebar-navigate=""
+          aria-current={overviewActive ? "page" : undefined}
+          aria-label={tr("workbench.inboxOverview")}
+          aria-description={
+            pendingCount ? tr("home.itemCount", { count: pendingCount }) : undefined
+          }
+          onClick={() => {
+            if (appNav) appNav.app.openWorkbenchOverview();
+            else {
+              useSessionViewStore.getState().setCreatingConversation(false);
+              hub.select();
+            }
+          }}
+          className={cn(
+            "flex h-8 min-h-8 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring pointer-coarse:min-h-11",
+            overviewActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
+          )}
+        >
+          <Inbox size={16} strokeWidth={1.8} className="shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{tr("workbench.inboxOverview")}</span>
+          {!!pendingBadge && (
+            <em className="workbench-overview-badge inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-semibold leading-none not-italic">
+              {pendingBadge}
+            </em>
+          )}
+        </Button>
+      </div>
       <div
         data-session-directory-toolbar
         className="flex min-h-9 items-center justify-between gap-2 pr-5.5 pl-3.5"

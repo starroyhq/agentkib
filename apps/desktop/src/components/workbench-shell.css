@@ -1,0 +1,43 @@
+.activity-bar-separator {
+  width: 20px;
+  height: 1px;
+  margin: 2px auto;
+  flex-shrink: 0;
+  background: var(--sidebar-border);
+}
+
+.workbench-pending-badge {
+  background: #b45309;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.workbench-overview-badge {
+  background: #fef3c7;
+  color: #92400e;
+  font-variant-numeric: tabular-nums;
+}
+
+.dark .workbench-overview-badge {
+  background: #3d2e16;
+  color: #fcd34d;
+}
+
+@media (prefers-contrast: more) {
+  .workbench-pending-badge {
+    background: #92400e;
+    color: #ffffff;
+    box-shadow: 0 0 0 1.5px var(--sidebar);
+  }
+
+  .workbench-overview-badge {
+    border: 1.5px solid currentColor;
+  }
+}
+
+@media (forced-colors: active) {
+  .workbench-pending-badge,
+  .workbench-overview-badge {
+    border: 1px solid CanvasText;
+  }
+}

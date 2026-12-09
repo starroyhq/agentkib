@@ -24,7 +24,12 @@ import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { SessionHubProvider } from "@/features/sessions/SessionHubContext";
 import { SessionWindowToolbar } from "@/features/sessions/SessionWindowToolbar";
 import { WindowToolbar } from "@/components/WindowToolbar";
-import { workspaceSearchForPage, type AppSearch, type Page } from "@/features/app/app-route";
+import {
+  isWorkbenchRoute,
+  workspaceSearchForPage,
+  type AppSearch,
+  type Page,
+} from "@/features/app/app-route";
 import { cn } from "cn";
 import { useAppDialogs } from "@/components/AppDialogProvider";
 import { AppMessageBanner } from "@/features/app/AppMessageBanner";
@@ -47,6 +52,7 @@ function MainLayout() {
   const active = app.globalPage;
   const isWorkspace = route.kind === "workspace";
   const isSessions = route.kind === "global" && route.page === "sessions";
+  const isWorkbench = isWorkbenchRoute(route);
   const isMemory = active === "catalog" && search.assetSection === "memory";
   const discoveryFailure = app.refreshJobs.find(
     (job) => job.kind === "discovery" && job.state === "failed",
@@ -54,8 +60,7 @@ function MainLayout() {
   const agentFilter = search.agentFilter ?? "all";
   const { maxWidth, visibleWidth, canResize } = useSidebarLayout();
   const scrollRef = useRetainedScroll(locationKey, retainedScrollOffsets);
-  const hasSidebarPanel =
-    isWorkspace || ["workspaces", "agents", "sessions", "catalog"].includes(active);
+  const hasSidebarPanel = isWorkbench || ["agents", "catalog"].includes(active);
 
   const setAgentFilter = (filter: AgentFilter) => {
     void navigate({
@@ -83,7 +88,7 @@ function MainLayout() {
     <AppSidebar
       searchOpen={searchOpen}
       mobileDrawer={{ open: mobileDrawerOpen, setOpen: setMobileDrawerOpen }}
-      active={isWorkspace ? "workspaces" : active}
+      active={isWorkbench ? "home" : active}
       collapsed={sidebarCollapsed}
       entries={entries}
       quotaSnapshot={quota.data}
@@ -112,7 +117,7 @@ function MainLayout() {
       onSettings={app.openSettings}
       onRemoteSettings={() => void app.openSettings("remote")}
       context={
-        isSessions
+        isWorkbench
           ? { kind: "sessions" }
           : active === "agents"
             ? { kind: "agents", filter: agentFilter, onFilterChange: setAgentFilter }
@@ -121,10 +126,13 @@ function MainLayout() {
     />
   );
   const breadcrumb = isWorkspace
-    ? [workspaceState.selectedWorkspace?.name ?? tr("nav.workspaces"), tr(`nav.${route.page}`)]
+    ? [
+        workspaceState.selectedWorkspace?.name ?? tr("nav.workspaces"),
+        tr(route.page === "assets" ? "workspace.tab.assets" : `nav.${route.page}`),
+      ]
     : active === "home"
-      ? [tr("nav.home")]
-      : [tr(entries.find((entry) => entry.id === active)?.label ?? "nav.home")];
+      ? [tr("workbench.inboxOverview")]
+      : [tr(entries.find((entry) => entry.id === active)?.label ?? "nav.workbench")];
   const toolbar = isSessions ? (
     <SessionWindowToolbar sidebarVisible={canResize ? !sidebarCollapsed : mobileDrawerOpen} />
   ) : (
@@ -139,7 +147,7 @@ function MainLayout() {
 
   return (
     <TerminalGoneStoreProvider>
-      <SessionHubProvider active={isSessions}>
+      <SessionHubProvider active={isWorkbench} sessionsRoute={isSessions}>
         <div
           style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
           className={shellClassName}

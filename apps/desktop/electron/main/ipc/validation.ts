@@ -89,8 +89,8 @@ export function requireAppIconPreference(value: unknown): "white" | "black" {
 }
 
 export function requireSidebarWidthPreference(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 250 || value > 400) {
-    throw new TypeError("sidebar width preference must be an integer between 250 and 400");
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 240 || value > 380) {
+    throw new TypeError("sidebar width preference must be an integer between 240 and 380");
   }
   return value;
 }
@@ -115,6 +115,7 @@ const SETTINGS_SECTIONS = new Set([
   "discovery",
   "integrations",
   "privacy",
+  "storage",
   "diagnostics",
   "remote",
 ]);

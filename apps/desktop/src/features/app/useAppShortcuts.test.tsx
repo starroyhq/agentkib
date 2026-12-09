@@ -69,12 +69,12 @@ describe("useAppShortcuts", () => {
   });
 
   it.each(["windows", "linux"] as const)(
-    "navigates all six sidebar destinations on %s",
+    "navigates the four primary destinations and ignores retired 5 and 6 shortcuts on %s",
     (platform) => {
       document.documentElement.dataset.platform = platform;
       const actions = createActions();
       render(<ShortcutHarness {...actions} />);
-      for (let index = 1; index <= 6; index++) {
+      for (let index = 1; index <= 4; index++) {
         const event = new KeyboardEvent("keydown", {
           key: String(index),
           ctrlKey: true,
@@ -83,13 +83,20 @@ describe("useAppShortcuts", () => {
         window.dispatchEvent(event);
         expect(event.defaultPrevented).toBe(true);
       }
+      for (const retired of ["5", "6"]) {
+        const event = new KeyboardEvent("keydown", {
+          key: retired,
+          ctrlKey: true,
+          cancelable: true,
+        });
+        window.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
       expect(actions.onNavigate).toHaveBeenNthCalledWith(1, "home");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(2, "sessions");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(3, "workspaces");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(4, "catalog");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(5, "insights");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(6, "quota");
-      expect(actions.onNavigate).toHaveBeenCalledTimes(6);
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(2, "catalog");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(3, "insights");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(4, "quota");
+      expect(actions.onNavigate).toHaveBeenCalledTimes(4);
       expect(actions.onOpenSettings).not.toHaveBeenCalled();
     },
   );

@@ -7,6 +7,13 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
+export const workspaceConfigTabs = [
+  { page: "overview", label: "nav.overview", icon: LayoutDashboard },
+  { page: "context", label: "nav.context", icon: Code2 },
+  { page: "assets", label: "workspace.tab.assets", icon: Boxes },
+  { page: "git", label: "nav.git", icon: GitCommitHorizontal },
+] as const;
+
 export const workspaceTaskEntries = [
   { page: "overview", label: "nav.overview", icon: LayoutDashboard },
   { page: "sessions", label: "nav.sessions", icon: MessageSquareText },

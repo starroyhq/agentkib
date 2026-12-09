@@ -34,14 +34,15 @@ import {
 const refreshControlledCatalog = (automatic = false) =>
   refreshConversationCatalog({ respectBackoff: automatic }).catch(() => undefined);
 
-function useHub(active: boolean) {
+function useHub(active: boolean, sessionsRoute: boolean) {
   const { tr } = useI18n();
   const workspaceQuery = useHomeWorkspaces();
   const runtime = useAppStore((state) => state.runtime);
   const localEnabled = runtime?.session_index_enabled === true;
   const collections = useSessionViewStore((state) => state.collections);
   const navigate = useNavigate();
-  const { sessionId } = useSearch({ strict: false }) as { sessionId?: string };
+  const rawSearch = useSearch({ strict: false }) as { sessionId?: string };
+  const sessionId = sessionsRoute ? rawSearch.sessionId : undefined;
   const [selectionSource, setSelectionSource] = useState<{
     id: string;
     workspaceId: string;
@@ -386,6 +387,9 @@ function useHub(active: boolean) {
     ...(controlled && controlledCatalog.sourceIssues !== undefined
       ? { sourceIssues: controlledCatalog.sourceIssues }
       : {}),
+    ...(controlled && controlledCatalog.incompleteSources !== undefined
+      ? { incompleteSources: controlledCatalog.incompleteSources }
+      : {}),
     ...(controlled && controlledCatalog.progressOnly && { catalogProgressOnly: true }),
     ...((controlled ? controlledCatalog.complete : catalog.complete) !== undefined
       ? { catalogComplete: controlled ? controlledCatalog.complete : catalog.complete }
@@ -423,11 +427,21 @@ const SessionHubContext = createContext<ReturnType<typeof useHub> | null>(null);
 export function SessionHubProvider({
   children,
   active = true,
+  sessionsRoute = true,
 }: {
   children: ReactNode;
   active?: boolean;
+  sessionsRoute?: boolean;
 }) {
-  return <SessionHubContext.Provider value={useHub(active)}>{children}</SessionHubContext.Provider>;
+  return (
+    <SessionHubContext.Provider value={useHub(active, sessionsRoute)}>
+      {children}
+    </SessionHubContext.Provider>
+  );
+}
+
+export function useOptionalSessionHub() {
+  return useContext(SessionHubContext);
 }
 
 export function useSessionHub() {

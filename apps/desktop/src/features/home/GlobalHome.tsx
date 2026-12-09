@@ -9,10 +9,8 @@ import type {
   RuntimeInfo,
   WorkspaceSummary,
 } from "@/core/types";
-import { cn } from "cn";
 import { GettingStartedCard } from "./GettingStartedCard";
 import { DesktopHomeTodos, HomeSessions } from "./HomeSessions";
-import { HomeSide, hasHomeSide, type HomeSideProps } from "./HomeSide";
 import { useOnboardingPending } from "./onboarding-preference";
 import { WorkspaceAddActions } from "./WorkspaceAddActions";
 
@@ -25,7 +23,8 @@ export function GlobalHome({
   sessions,
   newSession,
   interruptedWork,
-  side,
+  remoteConnected = false,
+  onOpenRemote,
   onOpenDoctor,
   onAddWorkspace,
   onAddRoot,
@@ -44,8 +43,8 @@ export function GlobalHome({
   /** The new-session composer, above the sessions once a workspace exists. */
   newSession?: ReactNode;
   interruptedWork?: ReactNode;
-  /** Quota, remote and upkeep beside the sessions; below them in a narrow window. */
-  side?: HomeSideProps;
+  remoteConnected?: boolean;
+  onOpenRemote?: () => void;
   onOpenDoctor?: (workspace: WorkspaceSummary) => Promise<void>;
   onAddWorkspace: () => Promise<void>;
   onAddRoot: () => Promise<void>;
@@ -89,7 +88,7 @@ export function GlobalHome({
           installationsPending={installationsPending}
           access={sessions.replies?.access}
           answered={sessions.replies?.answered}
-          remoteConnected={Boolean(side?.remote && side.remote.devices > 0)}
+          remoteConnected={remoteConnected}
           onRuntimeChanged={onRuntimeChanged}
           additionsBusy={adding}
           onAddWorkspace={addWorkspace}
@@ -97,7 +96,7 @@ export function GlobalHome({
           onOpenDoctor={onOpenDoctor}
           onResumeSession={sessions.onOpen}
           onNewSession={onNewSession}
-          onOpenRemote={side?.onOpenRemote}
+          onOpenRemote={onOpenRemote}
           onOpenProjectAgent={onOpenProjectAgent ?? sessions.onShowAll}
         />
       )}
@@ -130,17 +129,9 @@ export function GlobalHome({
       )}
 
       {workspaces.length > 0 && !showOnboarding && (
-        <div
-          className={cn(
-            "grid gap-6",
-            side && hasHomeSide(side) && "lg:grid-cols-[minmax(0,1fr)_300px] lg:items-start",
-          )}
-        >
-          <div className="grid min-w-0 gap-6">
-            {newSession}
-            <HomeSessions {...sessions} workspaces={workspaces} />
-          </div>
-          {side && <HomeSide {...side} />}
+        <div className="grid min-w-0 gap-6">
+          {newSession}
+          <HomeSessions {...sessions} workspaces={workspaces} />
         </div>
       )}
     </div>

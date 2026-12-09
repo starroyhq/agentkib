@@ -17,13 +17,17 @@ import { requestSessionRefresh } from "@/features/sessions/session-refresh";
 import { refreshConversationCatalog } from "@/features/sessions/conversation-catalog";
 import { offerNewSessionDraft } from "@agentkib/session-ui";
 import { findListedSession } from "@/features/sessions/open-listed-session";
-import { prepareSessionNavigation } from "@/features/sessions/session-view-store";
+import {
+  prepareSessionNavigation,
+  useSessionViewStore,
+} from "@/features/sessions/session-view-store";
 import { desktopReadScope } from "@/features/sessions/read-state-scope";
 import { withAsyncCleanup } from "@/lib/utils";
 import { createGlobalNavigation } from "./global-navigation";
 import { useWorkspaceTransitions } from "./useWorkspaceTransitions";
 import { usePageMessageScope } from "./usePageMessageScope";
 import {
+  isWorkbenchRoute,
   parseHistoryRoute,
   type AppSearch,
   type GlobalPage,
@@ -124,13 +128,17 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
   );
   useLayoutEffect(() => {
     const currentRoute = route;
+    const entry = { route: currentRoute, search: { ...search } };
+    if (isWorkbenchRoute(currentRoute)) {
+      navigationLocations.current.set("home", entry);
+    }
     const key =
       currentRoute.kind === "workspace"
         ? "workspaces"
         : currentRoute.kind === "settings"
           ? "settings"
           : currentRoute.page;
-    navigationLocations.current.set(key, { route: currentRoute, search: { ...search } });
+    navigationLocations.current.set(key, entry);
   }, [location.href, location.pathname, search, route]);
 
   const updateSearch = useCallback(
@@ -454,11 +462,49 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     setMessage,
   ]);
 
+  const restoreSavedWorkspace = (saved: { route: ParsedRoute; search: AppSearch }): boolean => {
+    if (saved.route.kind !== "workspace") return false;
+    const workspaceId = saved.route.workspaceId;
+    const workspace = workspaces.find((item) => item.id === workspaceId);
+    if (!workspace) return false;
+    // Execution continuations belong to their original workflow, not navigation memory.
+    const {
+      handoffSession: _session,
+      handoffTarget: _target,
+      handoffBudget: _budget,
+      handoffFormat: _format,
+      handoffPreCompaction: _preCompaction,
+      handoffResume: _resume,
+      ...restoredSearch
+    } = saved.search;
+    void openWorkspace(
+      workspace,
+      saved.route.page === "changes" && !useWorkspaceStore.getState().changeSet
+        ? "overview"
+        : saved.route.page,
+      restoredSearch,
+    );
+    return true;
+  };
+  const openWorkbenchOverview = () => {
+    const goOverview = () => {
+      useSessionViewStore.getState().setCreatingConversation(false);
+      void navigate({ to: "/" as never, search: {} as never });
+    };
+    if (selectedWorkspace) void leaveWorkspace(goOverview, false);
+    else {
+      workspaceOpenRequest.current += 1;
+      goOverview();
+    }
+  };
   const navigateGlobalWithSearch = (nextPage: GlobalPage, patch: Partial<AppSearch> = {}) => {
     const path = nextPage === "home" ? "/" : `/${nextPage}`;
+    const saved = navigationLocations.current.get(nextPage);
+    const baseSearch =
+      saved?.route.kind === "global" && saved.route.page === nextPage ? saved.search : undefined;
     void navigate({
       to: path as never,
-      search: { ...navigationLocations.current.get(nextPage)?.search, ...patch } as never,
+      search: { ...baseSearch, ...patch } as never,
     });
   };
   const navigateGlobal = (
@@ -467,36 +513,34 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     searchPatch: Partial<AppSearch> = {},
   ) => {
     const saved = navigationLocations.current.get(nextPage);
+    if (nextPage === "home" && Object.keys(searchPatch).length === 0) {
+      if (!isWorkbenchRoute(route) && saved) {
+        if (saved.route.kind === "workspace" && restoreSavedWorkspace(saved)) return;
+        if (saved.route.kind === "global" && saved.route.page === "sessions") {
+          const goSession = () => {
+            void navigate({ to: "/sessions" as never, search: { ...saved.search } as never });
+          };
+          if (selectedWorkspace) void leaveWorkspace(goSession, false);
+          else {
+            workspaceOpenRequest.current += 1;
+            goSession();
+          }
+          return;
+        }
+      }
+      openWorkbenchOverview();
+      return;
+    }
     // 从别处点"工作区"时回到上次打开的工作区；已经在工作区里再点一次则回到列表，
     // 否则列表页永远到不了。
     if (
       nextPage === "workspaces" &&
       route.kind !== "workspace" &&
       saved?.route.kind === "workspace" &&
-      Object.keys(searchPatch).length === 0
+      Object.keys(searchPatch).length === 0 &&
+      restoreSavedWorkspace(saved)
     ) {
-      const workspaceId = saved.route.workspaceId;
-      const workspace = workspaces.find((item) => item.id === workspaceId);
-      if (workspace) {
-        // Execution continuations belong to their original workflow, not navigation memory.
-        const {
-          handoffSession: _session,
-          handoffTarget: _target,
-          handoffBudget: _budget,
-          handoffFormat: _format,
-          handoffPreCompaction: _preCompaction,
-          handoffResume: _resume,
-          ...restoredSearch
-        } = saved.search;
-        void openWorkspace(
-          workspace,
-          saved.route.page === "changes" && !useWorkspaceStore.getState().changeSet
-            ? "overview"
-            : saved.route.page,
-          restoredSearch,
-        );
-        return;
-      }
+      return;
     }
     const next = () =>
       navigateGlobalWithSearch(
@@ -562,6 +606,8 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
         quotaWindow: navigationRequest.window,
       });
       if (navigationRequest.configure_popover) setQuotaConfigureRequest((value) => value + 1);
+    } else if (navigationRequest.page === "home" && !navigationRequest.restore_workbench) {
+      openWorkbenchOverview();
     } else {
       navigateGlobal(navigationRequest.page);
     }
@@ -688,6 +734,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     workspacesError: workspaceLoadError ? localizeMessage(workspaceLoadError) : undefined,
     retryWorkspaces,
     openWorkspace,
+    openWorkbenchOverview,
     navigateGlobal,
     openSettings,
     prepareHistoryNavigation,

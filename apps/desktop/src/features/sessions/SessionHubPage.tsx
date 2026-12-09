@@ -15,6 +15,7 @@ import { withAsyncCleanup } from "@/lib/utils";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { DesktopConversationPane } from "./DesktopConversationPane";
 import { NewSessionPane } from "./new-session/NewSessionPane";
+import { WorkbenchOverview } from "@/features/home/WorkbenchOverview";
 import { SessionNotice as Notice } from "./SessionNotice";
 import {
   startDesktopNewSession,
@@ -31,7 +32,7 @@ export function SessionHubPage() {
   const entry = useDesktopNewSessionEntry(hub);
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selected = hub.selected;
-  const showNewSession = entry.state === "ready" && (!selected || creating);
+  const showNewSession = entry.state === "ready" && creating;
   useEffect(() => {
     const key = getShortcutDefinition("new-session");
     const onKeyDown = (event: KeyboardEvent) => {
@@ -147,11 +148,11 @@ export function SessionHubPage() {
             viewportRef={historyRef}
           />
         </div>
-      ) : entry.state === "workspaces-unavailable" ? (
+      ) : creating && entry.state === "workspaces-unavailable" ? (
         <SessionEntryState icon={CircleAlert} title={tr("sessions.directoryNotUpdated")}>
           <Button onClick={hub.retryWorkspaces}>{tr("sessions.retry")}</Button>
         </SessionEntryState>
-      ) : entry.state === "no-agent" ? (
+      ) : creating && entry.state === "no-agent" ? (
         <SessionEntryState icon={Bot} title={tr("sessions.noAvailableAgent")}>
           {hasDesktopConversation() && (
             <Button
@@ -163,8 +164,14 @@ export function SessionHubPage() {
             </Button>
           )}
         </SessionEntryState>
-      ) : (
+      ) : creating ? (
         <EmbeddedSessionLoading label={tr("sessions.loading")} />
+      ) : (
+        <div className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain">
+          <div className="mx-auto w-full max-w-[1500px] px-6 pb-10 pt-5 max-[640px]:px-4">
+            <WorkbenchOverview hub={hub} />
+          </div>
+        </div>
       )}
     </div>
   );

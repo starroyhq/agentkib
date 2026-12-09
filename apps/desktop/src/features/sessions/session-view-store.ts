@@ -172,8 +172,8 @@ export const useSessionViewStore = create<{
   scrollTop: number;
   creatingConversation: boolean;
   newSessionFocus: number;
-  /** The session a new one was started from; the new one defaults to its workspace and Agent. */
-  creatingFrom?: { workspaceId: string; agent: string; remote?: true };
+  /** The session or workspace a new one was started from; defaults to its workspace and Agent. */
+  creatingFrom?: { workspaceId: string; agent?: string; remote?: true };
   requestedPanel?: RequestedConversationPanel;
   historyContinuation?: HistoryContinuationRequest;
   workerDrawerOpen: boolean;
@@ -189,7 +189,7 @@ export const useSessionViewStore = create<{
   unregisterTerminalEntry: (entry: TerminalEntryRegistration) => void;
   setCreatingConversation: (
     creating: boolean,
-    from?: { workspaceId: string; agent: string; remote?: true },
+    from?: { workspaceId: string; agent?: string; remote?: true },
   ) => void;
   setWorkerDrawerOpen: (open: boolean) => void;
   openWorkerDrawer: (options?: { focus?: boolean }) => void;

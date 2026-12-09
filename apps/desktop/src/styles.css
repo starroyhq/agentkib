@@ -80,7 +80,7 @@
   --sidebar-rail-width: 52px;
   --sidebar-panel-width: var(--sidebar-expanded-width);
   --sidebar-width: calc(var(--sidebar-rail-width) + var(--sidebar-panel-width));
-  --sidebar-expanded-width: 270px;
+  --sidebar-expanded-width: 274px;
   --radius: 0.625rem;
   --panel: var(--card);
   --panel-2: var(--secondary);

@@ -796,6 +796,8 @@ export class SessionCatalogStream {
       const prior = byId.get(row.id);
       byId.delete(row.id);
       if (prior && isDeepStrictEqual(prior, row)) continue;
+      if (row.orchestrationDeleteProtected === true && prior?.orchestrationDeleteProtected !== true)
+        return CATALOG_DOMAIN;
       if (prior && (prior.origin === "auxiliary") !== (row.origin === "auxiliary"))
         return CATALOG_DOMAIN;
       if (

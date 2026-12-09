@@ -1,5 +1,5 @@
 import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
-import { reportDeliverySources } from "./report-sources";
+import { reportDeliverySources, reportPartsSources } from "./report-sources";
 import type { Lead } from "../orchestration-registry";
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
@@ -24,7 +24,11 @@ export type SendLeadReport = (
 export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTiming | undefined => {
   const start = report.notBefore ?? report.batchDeadline ?? report.occurredAt;
   if (typeof start !== "number" || !Number.isFinite(start)) return;
-  return { since: start, count: report.parts?.length || 1, sourceLaneIds: report.sourceLaneIds };
+  return {
+    since: start,
+    count: report.parts?.length || 1,
+    sourceLaneIds: reportDeliverySources(report),
+  };
 };
 
 export function leadReportDeliveryArgs(
@@ -113,19 +117,21 @@ export function leadReportWaitTimings(
       report.failure?.code === "session-unavailable" ||
       (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
     if (blocked || unavailableSince !== undefined) {
-      const timing = reportDeliveryTiming(report);
       add(
-        timing && { ...timing, sourceLaneIds: reportDeliverySources(report) },
+        reportDeliveryTiming(report),
         blocked ? undefined : unavailableSince,
         occupied && showOccupation,
       );
     }
   }
   if (manualQuota)
-    for (const parts of lead.pendingReportParts ?? [])
-      for (const part of parts ?? [])
-        if (typeof part.occurredAt === "number" && Number.isFinite(part.occurredAt))
-          add({ count: 1, since: part.occurredAt, sourceLaneIds: part.sourceLaneIds });
+    for (const parts of lead.pendingReportParts ?? []) {
+      if (!parts?.length) continue;
+      const sourceLaneIds = reportPartsSources(parts);
+      for (const { occurredAt } of parts)
+        if (typeof occurredAt === "number" && Number.isFinite(occurredAt))
+          add({ count: 1, since: occurredAt, sourceLaneIds });
+    }
   if (unavailableSince !== undefined || manualQuota)
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);

@@ -101,13 +101,12 @@ export function catalogLinkScope(
         } = scoped.orchestration;
         const id = typeof row.id === "string" ? row.id : "";
         const summary = summaries.get(catalogSummaryIdentity(row) ?? "");
-        // Older runtimes only return global report totals. A visible Worker proves
-        // membership, but cannot prove the source of a batch or a wait timestamp.
+        // Compatibility: Catalogs without scoped report evidence cannot give a report count.
         scoped.orchestration = {
           ...lead,
           ...(summary
             ? projectCatalogLeadSummary(summary, visibleSummaryIds)
-            : { workers: visibleWorkers.get(id)?.size ?? 0, reports: 0 }),
+            : { workers: visibleWorkers.get(id)?.size ?? 0, reports: 0, reportsUnavailable: true }),
         };
       }
       if (isCatalogRecord(scoped.worktree) && !visiblePath(scoped.worktree.path))

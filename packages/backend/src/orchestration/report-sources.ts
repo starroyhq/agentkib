@@ -1,7 +1,7 @@
 import type { Lead } from "../orchestration-registry";
 import type { ReportDelivery, ReportPart } from "../report-delivery";
 
-function reportPartsSources(parts: readonly ReportPart[]): string[] | undefined {
+export function reportPartsSources(parts: readonly ReportPart[]): string[] | undefined {
   if (parts.some(({ sourceLaneIds }) => !sourceLaneIds?.length)) return;
   return parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []);
 }
@@ -14,7 +14,7 @@ export function reportDeliverySources({
   const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
   if (!parts?.length) return sources.length ? sources : undefined;
   const attributed = reportPartsSources(parts);
-  return attributed && [...sources, ...attributed];
+  return attributed && [...new Set([...sources, ...attributed])];
 }
 
 /** Batches with incomplete attribution cannot contribute to a scoped total. */

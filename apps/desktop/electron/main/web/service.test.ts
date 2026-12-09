@@ -1720,12 +1720,11 @@ describe("WebAccessService loopback security boundary", () => {
         workers: 3,
         paused: false,
         reports: 5,
-        reportsUnavailable: true,
         reportWait: { count: 4, since: 10 },
       },
     });
 
-    it("uses only visible Worker rows and omits unattributed report summaries", async () => {
+    it("marks reports unavailable when only Worker rows prove visibility", async () => {
       await pair();
       const sessions = [
         leadRow(),
@@ -1741,6 +1740,7 @@ describe("WebAccessService loopback security boundary", () => {
         workers: 1,
         paused: false,
         reports: 0,
+        reportsUnavailable: true,
       });
     });
 

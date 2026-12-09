@@ -78,7 +78,10 @@ import {
   authorizedLeadWorkspaces,
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
-import { leadReportWait } from "../../../packages/backend/src/orchestration/lead-report-wait";
+import {
+  leadReportDeliveryArgs,
+  leadReportWait,
+} from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -622,6 +625,111 @@ it("counts an old terminal queue only from the observed outage and starts a new 
     lead.reportDeliveries = [];
   });
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("projects terminal wait timing only for a fully attributed batch", async () => {
+  const { lanes } = host();
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const lead = subject.registry.get(LEAD)!;
+  const lane = lead.lanes[0]!.id;
+  const root = realpathSync(directory());
+  const store = new ClaudeBridgeReportStore(root);
+  const visible = new Set([lane]);
+  const known = { text: "Known fragment", sourceLaneIds: [lane] };
+  const enqueue = (binding: string, batch: ReportDelivery) => {
+    const [, , text, , id, timing] = leadReportDeliveryArgs(LEAD, DEVICE, batch, () => true);
+    store.push(binding, text, id, undefined, timing);
+  };
+  const batch = (since: number, parts: ReportDelivery["parts"]) => ({
+    reportId: randomUUID(),
+    text: "Fixture batch",
+    occurredAt: since,
+    sourceLaneIds: [lane],
+    parts,
+  });
+  const mixed = randomUUID();
+  const proven = randomUUID();
+  enqueue(mixed, batch(1000, [known, { text: "Unattributed fragment" }]));
+  enqueue(proven, { ...batch(3000, [known, known]), sourceLaneIds: undefined });
+  const readWait = (bindingId: string, reader = store, scope = visible) =>
+    leadReportWait(
+      lead,
+      {
+        unavailableSince: 0,
+        manualQuota: () => false,
+        terminalWait: () => pendingTerminalReportTiming(reader.queue(bindingId), new Set()),
+      },
+      scope,
+    );
+  expect.soft(readWait(mixed)).toBeUndefined();
+  expect.soft(readWait(proven)).toEqual({ count: 2, since: 3000 });
+  expect.soft(readWait(proven, new ClaudeBridgeReportStore(root))).toBeUndefined();
+});
+
+it.each(["before", "after"] as const)(
+  "invalidates terminal timing attribution when an untimed batch is merged %s it",
+  async (order) => {
+    const { lanes } = host();
+    const subject = service(lanes);
+    await assignWorker(subject);
+    const lead = subject.registry.get(LEAD)!;
+    const lane = lead.lanes[0]!.id;
+    const store = new ClaudeBridgeReportStore(realpathSync(directory()));
+    const binding = randomUUID();
+    const attributed = () =>
+      store.push(binding, "Attributed", randomUUID(), undefined, {
+        count: 1,
+        since: 2000,
+        sourceLaneIds: [lane],
+      });
+    const untimed = () => store.push(binding, "Unknown", randomUUID());
+    if (order === "before") {
+      untimed();
+      attributed();
+    } else {
+      attributed();
+      untimed();
+    }
+    expect(store.queue(binding)).toHaveLength(1);
+    const availability = {
+      unavailableSince: 0,
+      manualQuota: () => false,
+      terminalWait: () => pendingTerminalReportTiming(store.queue(binding), new Set()),
+    };
+    expect(leadReportWait(lead, availability)).toEqual({ count: 1, since: 2000 });
+    expect(leadReportWait(lead, availability, new Set([lane]))).toBeUndefined();
+  },
+);
+
+it("excludes mixed and unattributed held batches from scoped quota wait timing", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const lead = subject.registry.get(LEAD)!;
+  const [visible, hidden] = lead.lanes;
+  const part = (since: number, laneId?: string) => ({
+    text: "Fixture fragment",
+    occurredAt: since,
+    sourceLaneIds: laneId ? [laneId] : undefined,
+  });
+  lead.paused = true;
+  lead.reason = "usage-limit";
+  lead.pendingReportParts = [
+    [part(1000, visible!.id), part(2000, hidden!.id)],
+    [part(3000, visible!.id), part(4000)],
+    [part(5000, visible!.id), part(6000, visible!.id)],
+  ];
+  const availability = {
+    unavailableSince: undefined,
+    manualQuota: () => true,
+    terminalWait: () => [],
+  };
+  expect(leadReportWait(lead, availability)).toEqual({ count: 6, since: 1000 });
+  expect(leadReportWait(lead, availability, new Set([visible!.id]))).toEqual({
+    count: 2,
+    since: 5000,
+  });
 });
 
 it("does not count terminal reports still in the host ledger by ID or merged member", () => {

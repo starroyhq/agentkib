@@ -530,6 +530,40 @@ describe("git worktrees and program-started sessions", () => {
     ).toBeVisible();
   });
 
+  it("hides unresolved relationship labels in catalog rows", () => {
+    const worker: ConversationSessionSummary = {
+      ...sessions[0],
+      id: "worker",
+      title: "Fixture session",
+      origin: "interactive",
+      forked_from_session_id: "private-parent",
+      orchestration: { role: "worker", leadId: "private-parent", name: "worker-fixture" },
+    };
+    const { rerender } = render(
+      <SessionCatalog sessions={[worker]} workspaces={workspaces} selected="" onSelect={vi.fn()} />,
+    );
+    const row = screen.getByRole("button", { name: /Fixture session/ });
+    expect(row).toHaveAccessibleName("Codex · Fixture session");
+
+    const lead: ConversationSessionSummary = {
+      ...sessions[0],
+      id: "private-parent",
+      title: "Visible Lead",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    };
+    rerender(
+      <SessionCatalog
+        sessions={[worker, lead]}
+        workspaces={workspaces}
+        selected=""
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /Fixture session/ })).toHaveAccessibleName(
+      /Worker.*Visible Lead/,
+    );
+  });
+
   it("groups Workers under their Project Agent and persists collapse state across remounts", () => {
     const lead = row("lead-1", "main", {
       agent: "claude-code",

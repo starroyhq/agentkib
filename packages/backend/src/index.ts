@@ -3362,16 +3362,17 @@ export class TypeScriptBackend {
           row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
       const projectionStartedAt = startCatalogReadStage();
-      const { sessions: withRoles, orchestrationUnavailable } = projectCatalogRoles(
+      const { sessions: withRoles, ...orchestration } = projectCatalogRoles(
         merged,
         this.#orchestration,
+        selection && new Map(),
       );
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
       finishCatalogReadStage("projection", projectionStartedAt);
       return {
         ...catalog,
-        ...(orchestrationUnavailable && { orchestrationUnavailable }),
+        ...orchestration,
         sessions: organized,
       };
     });

@@ -72,6 +72,8 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
+import { projectCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
 import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
@@ -80,7 +82,10 @@ import {
   authorizedLeadWorkspaces,
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
-import { leadReportWait } from "../../../packages/backend/src/orchestration/lead-report-wait";
+import {
+  leadReportDeliveryArgs,
+  leadReportWait,
+} from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -711,6 +716,122 @@ it("counts occupied Lead reports from their eligibility and keeps the marker out
   expect(Object.keys(reportWait as object).sort()).toEqual([...contract.required].sort());
 });
 
+it("projects catalog totals from visible assignments and fully attributed batches", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
+  const ready = Date.now() - 5_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      occupiedReport(visible!.id, ready),
+      { ...occupiedReport(hidden!.id, ready - 100_000), reportId: "restricted" },
+      {
+        ...occupiedReport(visible!.id, ready - 200_000),
+        reportId: "mixed",
+        sourceLaneIds: [visible!.id, hidden!.id],
+      },
+      {
+        ...occupiedReport(visible!.id, ready - 300_000),
+        reportId: "partially-attributed",
+        parts: [{ text: "legacy" }, { text: "known", sourceLaneIds: [visible!.id] }],
+      },
+    ];
+  });
+  const workspaces = [
+    { id: "w1", name: "Visible", path: "/fixtures/visible" },
+    { id: "w2", name: "Other", path: "/fixtures/other" },
+  ];
+  const rows = [
+    { id: "lead-canonical", indexedSessionId: LEAD, agent: "claude-code", workspace_id: "w1" },
+    { id: "worker-canonical", indexedSessionIds: [WORKER], agent: "codex", workspace_id: "w1" },
+    { id: "codex-branch", agent: "codex", workspace_id: "w2" },
+  ];
+  const catalog = { workspaces, ...projectCatalogRoles(rows, subject) };
+  const workspacesVisible = new Set(["w1"]);
+  const role = {
+    role: "lead",
+    workers: 1,
+    reports: 1,
+    reportWait: {
+      count: 1,
+      since: ready,
+      openElsewhere: true,
+    },
+  };
+  expect(await subject.overview(LEAD, "w1", ["w1"])).toMatchObject({
+    workers: [{ sessionId: WORKER }],
+    pendingReports: role.reports,
+    reportWait: { count: 1, since: ready },
+  });
+  const remote = projectCatalog(catalog, { workspaces: workspacesVisible }, workspaces);
+  expect(remote.sessions).toMatchObject([
+    { id: "lead-canonical", orchestration: role },
+    { id: "worker-canonical", orchestration: { role: "worker", leadId: LEAD } },
+  ]);
+  expect(Object.getOwnPropertySymbols(remote)).toEqual([]);
+
+  const read = new SessionCatalogRead(() => ({ boot: "fixture", registry: 1, attribution: 1 }));
+  const options = { assignmentScopeCheck: false };
+  const fetch = async () => catalog;
+  const local = await read.readProjection(fetch, options, (rows) => rows);
+  expect(local).toMatchObject({
+    sessions: [
+      { orchestration: { workers: 2, reports: 4 } },
+      { id: "worker-canonical" },
+      { id: "codex-branch" },
+    ],
+  });
+  expect(Object.getOwnPropertySymbols(local)).toEqual([]);
+  const proven = await read.readProjection(
+    fetch,
+    { ...options, catalogProof: true },
+    (rows) => rows,
+  );
+  const wire = JSON.parse(JSON.stringify(proven));
+  expect(wire.leadSummaries).toHaveLength(1);
+  expect(JSON.stringify(wire.leadSummaries)).not.toContain("legacy");
+
+  for (const blockedRows of [
+    [...rows, { id: "hidden-owner", indexedSessionId: WORKER, agent: "codex", workspace_id: "w2" }],
+    [...rows, { id: WORKER, agent: "codex", workspace_id: "w2" }],
+  ]) {
+    const full = { workspaces, ...projectCatalogRoles(blockedRows, subject) };
+    expect(full.sessions[1]).not.toHaveProperty("orchestration");
+    const scoped = projectCatalog(full, { workspaces: workspacesVisible }, workspaces);
+    expect(scoped.sessions[0]?.orchestration).toMatchObject({
+      role: "lead",
+      workers: 0,
+      reports: 0,
+    });
+    expect(scoped.sessions[0]?.orchestration).not.toHaveProperty("reportWait");
+  }
+  const prefiltered = projectCatalogRoles(rows.slice(0, 2), subject, new Map());
+  expect(prefiltered.sessions).toEqual(rows.slice(0, 2));
+});
+
+it("keeps deletion protected for both catalog claims to a Worker alias without attributing either", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const workspaces = [{ id: "w1", name: "Fixture", path: "/fixtures/workspace" }];
+  const rows = [
+    { id: LEAD, agent: "claude-code", workspace_id: "w1" },
+    { id: "worker-first", indexedSessionId: WORKER, agent: "codex", workspace_id: "w1" },
+    { id: "worker-second", indexedSessionIds: [WORKER], agent: "codex", workspace_id: "w1" },
+    { id: "unassigned", indexedSessionId: "other-indexed", agent: "codex", workspace_id: "w1" },
+  ];
+  const catalog = { workspaces, ...projectCatalogRoles(rows, subject) };
+  const scoped = projectCatalog(catalog, { workspaces: new Set(["w1"]) }, workspaces);
+  expect(scoped.sessions[0]?.orchestration).toMatchObject({ role: "lead", workers: 0 });
+  for (const [index, id] of ["worker-first", "worker-second"].entries()) {
+    expect(catalog.sessions[index + 1]).not.toHaveProperty("orchestration");
+    expect(sessionDeleteRequiresManage(catalog, id, "w1")).toBe(true);
+    expect(scoped.sessions[index + 1]).not.toHaveProperty("orchestrationDeleteProtected");
+  }
+  expect(sessionDeleteRequiresManage(catalog, "unassigned", "w1")).toBe(false);
+});
+
 it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {
   const { lanes } = host();
   const subject = service(lanes);
@@ -860,6 +981,111 @@ it("counts an old terminal queue only from the observed outage and starts a new 
     lead.reportDeliveries = [];
   });
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("projects terminal wait timing only for a fully attributed batch", async () => {
+  const { lanes } = host();
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const lead = subject.registry.get(LEAD)!;
+  const lane = lead.lanes[0]!.id;
+  const root = realpathSync(directory());
+  const store = new ClaudeBridgeReportStore(root);
+  const visible = new Set([lane]);
+  const known = { text: "Known fragment", sourceLaneIds: [lane] };
+  const enqueue = (binding: string, batch: ReportDelivery) => {
+    const [, , text, , id, timing] = leadReportDeliveryArgs(LEAD, DEVICE, batch, () => true);
+    store.push(binding, text, id, undefined, timing);
+  };
+  const batch = (since: number, parts: ReportDelivery["parts"]) => ({
+    reportId: randomUUID(),
+    text: "Fixture batch",
+    occurredAt: since,
+    sourceLaneIds: [lane],
+    parts,
+  });
+  const mixed = randomUUID();
+  const proven = randomUUID();
+  enqueue(mixed, batch(1000, [known, { text: "Unattributed fragment" }]));
+  enqueue(proven, { ...batch(3000, [known, known]), sourceLaneIds: undefined });
+  const readWait = (bindingId: string, reader = store, scope = visible) =>
+    leadReportWait(
+      lead,
+      {
+        unavailableSince: 0,
+        manualQuota: () => false,
+        terminalWait: () => pendingTerminalReportTiming(reader.queue(bindingId), new Set()),
+      },
+      scope,
+    );
+  expect.soft(readWait(mixed)).toBeUndefined();
+  expect.soft(readWait(proven)).toEqual({ count: 2, since: 3000 });
+  expect.soft(readWait(proven, new ClaudeBridgeReportStore(root))).toBeUndefined();
+});
+
+it.each(["before", "after"] as const)(
+  "invalidates terminal timing attribution when an untimed batch is merged %s it",
+  async (order) => {
+    const { lanes } = host();
+    const subject = service(lanes);
+    await assignWorker(subject);
+    const lead = subject.registry.get(LEAD)!;
+    const lane = lead.lanes[0]!.id;
+    const store = new ClaudeBridgeReportStore(realpathSync(directory()));
+    const binding = randomUUID();
+    const attributed = () =>
+      store.push(binding, "Attributed", randomUUID(), undefined, {
+        count: 1,
+        since: 2000,
+        sourceLaneIds: [lane],
+      });
+    const untimed = () => store.push(binding, "Unknown", randomUUID());
+    if (order === "before") {
+      untimed();
+      attributed();
+    } else {
+      attributed();
+      untimed();
+    }
+    expect(store.queue(binding)).toHaveLength(1);
+    const availability = {
+      unavailableSince: 0,
+      manualQuota: () => false,
+      terminalWait: () => pendingTerminalReportTiming(store.queue(binding), new Set()),
+    };
+    expect(leadReportWait(lead, availability)).toEqual({ count: 1, since: 2000 });
+    expect(leadReportWait(lead, availability, new Set([lane]))).toBeUndefined();
+  },
+);
+
+it("excludes mixed and unattributed held batches from scoped quota wait timing", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const lead = subject.registry.get(LEAD)!;
+  const [visible, hidden] = lead.lanes;
+  const part = (since: number, laneId?: string) => ({
+    text: "Fixture fragment",
+    occurredAt: since,
+    sourceLaneIds: laneId ? [laneId] : undefined,
+  });
+  lead.paused = true;
+  lead.reason = "usage-limit";
+  lead.pendingReportParts = [
+    [part(1000, visible!.id), part(2000, hidden!.id)],
+    [part(3000, visible!.id), part(4000)],
+    [part(5000, visible!.id), part(6000, visible!.id)],
+  ];
+  const availability = {
+    unavailableSince: undefined,
+    manualQuota: () => true,
+    terminalWait: () => [],
+  };
+  expect(leadReportWait(lead, availability)).toEqual({ count: 6, since: 1000 });
+  expect(leadReportWait(lead, availability, new Set([visible!.id]))).toEqual({
+    count: 2,
+    since: 5000,
+  });
 });
 
 it("does not count terminal reports still in the host ledger by ID or merged member", () => {

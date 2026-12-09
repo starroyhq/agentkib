@@ -7,6 +7,7 @@
   --worker-drawer-divider: #e2e8f0;
   --worker-drawer-fg: #0f172a;
   --worker-drawer-muted-fg: #475569;
+  --worker-drawer-icon-fg: var(--worker-drawer-muted-fg);
   --worker-drawer-disabled-fg: #9ca3af;
   --worker-drawer-row-hover: #f1f5f9;
   --worker-drawer-row-active-bg: #e8effd;
@@ -44,6 +45,7 @@
   --worker-drawer-divider: #262b36;
   --worker-drawer-fg: #f3f4f6;
   --worker-drawer-muted-fg: #9ca3af;
+  --worker-drawer-icon-fg: var(--worker-drawer-muted-fg);
   --worker-drawer-disabled-fg: #64748b;
   --worker-drawer-row-hover: #242934;
   --worker-drawer-row-active-bg: #233049;
@@ -93,6 +95,7 @@
     --worker-drawer-divider: #475569;
     --worker-drawer-fg: #000000;
     --worker-drawer-muted-fg: #1e293b;
+    --worker-drawer-icon-fg: var(--worker-drawer-fg);
     --worker-drawer-disabled-fg: #64748b;
     --worker-drawer-row-active-bg: #dbeafe;
     --worker-drawer-row-active-border: #1d4ed8;
@@ -124,6 +127,7 @@
     --worker-drawer-divider: #64748b;
     --worker-drawer-fg: #ffffff;
     --worker-drawer-muted-fg: #e2e8f0;
+    --worker-drawer-icon-fg: var(--worker-drawer-fg);
     --worker-drawer-disabled-fg: #7c8a9e;
     --worker-drawer-row-active-bg: #1e3a5f;
     --worker-drawer-row-active-border: #93c5fd;
@@ -146,6 +150,34 @@
     --worker-drawer-top-border-width: 2px;
     --worker-drawer-drop-border-width: 2.5px;
     --worker-drawer-remove-border-width: 2.5px;
+  }
+
+  [data-worker-drawer-menu] {
+    border-width: 1.5px;
+    border-color: #475569;
+    color: #111318;
+    --worker-drawer-menu-disabled-fg: #64748b;
+  }
+
+  :root:not([data-theme]) [data-worker-drawer-menu],
+  :root[data-theme="dark"] [data-worker-drawer-menu] {
+    border-color: #94a3b8;
+    color: #ffffff;
+    --worker-drawer-menu-disabled-fg: #7c8a9e;
+  }
+
+  [data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"],
+  [data-worker-drawer-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: var(--worker-drawer-menu-disabled-fg);
+  }
+}
+
+@media (forced-colors: active) {
+  [data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"],
+  [data-worker-drawer-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: GrayText;
   }
 }
 
@@ -180,7 +212,7 @@
 }
 
 .worker-drawer-icon-btn {
-  color: var(--worker-drawer-muted-fg);
+  color: var(--worker-drawer-icon-fg);
 }
 
 .worker-drawer-icon-btn:hover:not(:disabled) {
@@ -277,4 +309,10 @@
 .worker-remove-drop-banner {
   background-color: var(--worker-drawer-remove-banner-bg);
   color: var(--worker-drawer-remove-banner-fg);
+}
+
+[data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"],
+[data-worker-drawer-menu] [role="menuitem"][data-disabled] {
+  opacity: 1;
+  color: var(--muted-foreground);
 }

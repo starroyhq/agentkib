@@ -276,21 +276,51 @@ export function ComposerPrimaryAction({
   const isCooling = kind === "resume" && cooling && !loading;
   const isDisabled = Boolean(disabled || loading || isCooling);
   const pointerActiveRef = useRef(false);
+  const touchActiveRef = useRef(false);
   const holdBlockedRef = useRef(false);
+  const touchHoldLockedRef = useRef(false);
 
   useEffect(() => {
     if (isCooling && pointerActiveRef.current) {
       holdBlockedRef.current = true;
+      if (touchActiveRef.current) touchHoldLockedRef.current = true;
     }
   }, [isCooling]);
 
   useEffect(() => {
     if (kind !== "resume") {
       holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
     }
   }, [kind]);
 
-  const markPressStart = () => {
+  const markPointerDown = (pointerType?: string) => {
+    pointerActiveRef.current = true;
+    const isTouch = pointerType === "touch";
+    if (isTouch) touchActiveRef.current = true;
+    if (isCooling) {
+      holdBlockedRef.current = true;
+      if (isTouch) touchHoldLockedRef.current = true;
+    } else if (kind === "resume" && !isDisabled) {
+      holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
+    }
+  };
+
+  const markTouchStart = () => {
+    pointerActiveRef.current = true;
+    touchActiveRef.current = true;
+    if (isCooling) {
+      holdBlockedRef.current = true;
+      touchHoldLockedRef.current = true;
+    } else if (kind === "resume" && !isDisabled) {
+      holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
+    }
+  };
+
+  const markMouseDown = () => {
+    if (touchHoldLockedRef.current) return;
     pointerActiveRef.current = true;
     if (isCooling) {
       holdBlockedRef.current = true;
@@ -303,9 +333,9 @@ export function ComposerPrimaryAction({
     <span
       data-slot="composer-primary-action-shell"
       className="relative inline-flex shrink-0 items-center justify-center"
-      onPointerDownCapture={markPressStart}
-      onMouseDownCapture={markPressStart}
-      onTouchStartCapture={markPressStart}
+      onPointerDownCapture={(event) => markPointerDown(event.pointerType)}
+      onMouseDownCapture={markMouseDown}
+      onTouchStartCapture={markTouchStart}
       onPointerUpCapture={() => {
         pointerActiveRef.current = false;
       }}
@@ -314,9 +344,15 @@ export function ComposerPrimaryAction({
       }}
       onTouchEndCapture={() => {
         pointerActiveRef.current = false;
+        touchActiveRef.current = false;
+      }}
+      onTouchCancelCapture={() => {
+        pointerActiveRef.current = false;
+        touchActiveRef.current = false;
       }}
       onPointerCancelCapture={() => {
         pointerActiveRef.current = false;
+        touchActiveRef.current = false;
       }}
     >
       {isCooling && (
@@ -369,21 +405,26 @@ export function ComposerPrimaryAction({
             event.preventDefault();
           } else if (kind === "resume" && !isDisabled) {
             holdBlockedRef.current = false;
+            touchHoldLockedRef.current = false;
           }
         }}
         onClick={
           kind === "stop"
             ? () => {
                 pointerActiveRef.current = false;
+                touchActiveRef.current = false;
                 onStop?.();
               }
             : kind === "resume"
               ? () => {
                   pointerActiveRef.current = false;
+                  touchActiveRef.current = false;
                   if (isDisabled || holdBlockedRef.current) {
                     holdBlockedRef.current = false;
+                    touchHoldLockedRef.current = false;
                     return;
                   }
+                  touchHoldLockedRef.current = false;
                   onResume?.();
                 }
               : undefined

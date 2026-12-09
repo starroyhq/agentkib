@@ -128,8 +128,15 @@ export function SessionTools({
   const explainReason = (reason?: string) => sessionReason(locale, reason, kind, unavailableReason);
   const agentCopy = sessionAgentCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const registeredQueue =
-    current?.id === selected ? registeredSessionQueue(current.agent, provider) : undefined;
+    current?.id === selected
+      ? registeredSessionQueue(
+          current.agent,
+          provider,
+          stopPausesQueue && live?.sessionId === selected ? live.executionMode : undefined,
+        )
+      : undefined;
   const operationsQueue =
     provider?.operations.execution && registeredQueue?.surface === "operations"
       ? registeredQueue
@@ -384,7 +391,6 @@ export function SessionTools({
       ? action === "delete" && offeredQueueAction(action)
       : queueActionGranted(operationsQueue, action, access));
   const queuePaused = queue?.requiresResume === true || queue?.paused === true;
-  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const queuePauseAction = queuePaused ? "resume" : "pause";
   // A follower write requires a fresh privileged settings read from the current owner.
   const followerModelReadOnly = nativeAppControlsSession(live, selected);
@@ -605,7 +611,7 @@ export function SessionTools({
                       {agentCopy.queuePaused}
                     </span>
                   )}
-                  {(queuePauseAction === "resume" || !stopPausesQueue) &&
+                  {!stopPausesQueue &&
                     actionButton(
                       `queue-${queuePauseAction}`,
                       queuePauseAction === "resume" ? agentCopy.resumeQueue : agentCopy.pauseQueue,

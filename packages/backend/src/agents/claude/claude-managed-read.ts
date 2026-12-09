@@ -6179,16 +6179,8 @@ export class ClaudeManagedReadOwner {
       [REMOTE_CAPABILITIES.session.stopPausesQueue]:
         writable && supportsClaudeVersion(this.#version?.value ?? "", "2.1.286"),
       steer: writable && live.status === "running" && live.activity !== "compacting",
-      approve:
-        writable &&
-        !live.ownershipReason &&
-        Array.isArray(live.approvals) &&
-        live.approvals.length > 0,
-      answer:
-        writable &&
-        !live.ownershipReason &&
-        Array.isArray(live.questions) &&
-        live.questions.length > 0,
+      approve: writable && Array.isArray(live.approvals) && live.approvals.length > 0,
+      answer: writable && Array.isArray(live.questions) && live.questions.length > 0,
       attachments: (writable || inactiveDraft) && live.activity !== "compacting",
       files: true,
       release:

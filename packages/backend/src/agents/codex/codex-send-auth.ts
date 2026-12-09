@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import { recordQuitWorkTrace } from "../../sessions/quit-work-trace";
+import { CodexAppServerTimeout, type CodexAppServerSession } from "./codex-app-server";
 
 export const CODEX_AUTH_UNAVAILABLE = REMOTE_ERROR_CODES.accountUnavailable;
 export const CODEX_ACCOUNT_READ = "account/read";
@@ -27,14 +29,29 @@ export function invalidateCodexSendAccount(scope: object) {
 export async function assertCodexSendAccount(
   scope: object,
   home: string,
-  read: () => Promise<unknown>,
+  read: (timeoutMs?: number) => Promise<unknown>,
+  retryStartupTimeout = false,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
   if (cached && cached.version === version && cached.until > performance.now()) return;
   verified.delete(scope);
   const generation = generations.get(scope);
-  const result = await read().catch(() => null);
+  const sameCredentials = () =>
+    version === codexCredentialVersion(home) && generations.get(scope) === generation;
+  const started = performance.now();
+  const result = await read().catch((error: unknown) => {
+    if (!retryStartupTimeout || !(error instanceof CodexAppServerTimeout)) return null;
+    recordQuitWorkTrace(RUNTIME_METHODS.quitWorkResume, started, {
+      stage: "quit-work-account-timeout",
+      outcome: "failed",
+      reason: CODEX_AUTH_UNAVAILABLE,
+    });
+    // Only a cold read timeout is retryable. Keep the original credential
+    // evidence until the retry completes so an account switch cannot authorize it.
+    if (version === undefined || !sameCredentials()) return null;
+    return read(4_000).catch(() => null);
+  });
   const account = result && typeof result === "object" && "account" in result && result.account;
   if (
     !account ||
@@ -43,11 +60,24 @@ export async function assertCodexSendAccount(
     !("type" in account) ||
     typeof account.type !== "string" ||
     !account.type ||
-    version !== codexCredentialVersion(home) ||
-    generations.get(scope) !== generation
+    !sameCredentials()
   ) {
     invalidateCodexSendAccount(scope);
     throw new Error(CODEX_AUTH_UNAVAILABLE);
   }
   if (version !== undefined) verified.set(scope, { version, until: performance.now() + 2_000 });
+}
+
+export function assertCodexRunnerAccount(
+  session: Pick<CodexAppServerSession, "request">,
+  home: string,
+  retryStartupTimeout = false,
+): Promise<void> {
+  return assertCodexSendAccount(
+    session,
+    home,
+    (timeoutMs = 2_500) =>
+      session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
+    retryStartupTimeout,
+  );
 }

@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CodexAppServerError,
   CodexAppServerSession,
+  CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
@@ -125,6 +126,7 @@ async function fixture({
   const nativeRuns: string[] = [];
   const runSettings: Body[] = [];
   let signedIn = true;
+  let accountRead: ((timeoutMs: number | undefined) => unknown) | undefined;
   let owner: OfflineServer | undefined;
   const sandbox = {
     type: "workspaceWrite",
@@ -259,7 +261,12 @@ async function fixture({
       requests.push({ method: "response-error", params: { id, code, message } });
     }
 
-    async request(method: string, params: Body, dispatch?: () => void): Promise<unknown> {
+    async request(
+      method: string,
+      params: Body,
+      dispatch?: () => void,
+      timeoutMs?: number,
+    ): Promise<unknown> {
       dispatch?.();
       requests.push({ method, params });
       switch (method) {
@@ -281,7 +288,9 @@ async function fixture({
         case "account/rateLimits/read":
           throw new Error("offline rate limits");
         case "account/read":
-          return { account: signedIn ? { type: "chatgpt" } : null };
+          return accountRead
+            ? accountRead(timeoutMs)
+            : { account: signedIn ? { type: "chatgpt" } : null };
         case "thread/start":
         case "thread/resume": {
           this.release = acquirePortableFileLease(lock);
@@ -494,6 +503,10 @@ async function fixture({
 
   return {
     boot,
+    setAccountRead: (read: typeof accountRead) => {
+      accountRead = read;
+    },
+    replaceAccountFile: () => writeFileSync(join(codexHome, "auth.json"), "synthetic credentials"),
     signOut: () => {
       signedIn = false;
     },
@@ -503,6 +516,25 @@ async function fixture({
     firstTurn,
     follower,
     queued,
+    // Seed app-server's FIFO as it would have been before AgentKib owned the queue.
+    // Go through the native RPC so the fixture retains IDs and payloads for restart checks.
+    enqueueNativeBeforeUpgrade: async (text: string) => {
+      expect(latest()?.status).toBe("inProgress");
+      const clientUserMessageId = randomUUID();
+      const input = [{ type: "text", text }];
+      const reply = await owner!.request("thread/queue/add", {
+        threadId,
+        clientUserMessageId,
+        input,
+      });
+      expect(reply).toMatchObject({
+        queuedSubmission: {
+          id: expect.any(String),
+          clientUserMessageId,
+          input,
+        },
+      });
+    },
     starts,
     requests,
     nativeRuns,
@@ -972,17 +1004,93 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
   });
 
-  it.each(["before enqueue", "after reorder"])(
-    "holds a logged-out upgrade continuation %s",
+  it("rechecks a timed-out cold account read before issuing one upgrade continuation", async () => {
+    const f = await fixture();
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    const queuedId = f.queued[0]!.id;
+    await f.before.update();
+    const before = f.requests.length;
+    const writes = () =>
+      f.requests
+        .slice(before)
+        .filter(({ method }) => method === "thread/queue/add" || method === "turn/start");
+    const probeState: { timeout?: number; writes: number }[] = [];
+    f.setAccountRead((timeout) => {
+      probeState.push({ timeout, writes: writes().length });
+      if (probeState.length === 1) throw new CodexAppServerTimeout();
+      return { account: { type: "chatgpt" } };
+    });
+
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
+    expect(probeState).toEqual([
+      { timeout: 2_500, writes: 0 },
+      { timeout: 4_000, writes: 0 },
+    ]);
+    expect(writes().map(({ method }) => method)).toEqual(["thread/queue/add"]);
+    expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(1);
+    expect(f.nativeRuns).toEqual(["Original task", expect.stringContaining("Please continue")]);
+    expect(f.queued.map(({ id }) => id)).toEqual([queuedId]);
+  });
+
+  it.each([
+    ["two timeouts", 2],
+    ["credentials change after the first read", 1],
+    ["credentials change during the retry", 2],
+  ] as const)("keeps timed-out upgrade work manual after %s", async (scenario, expectedProbes) => {
+    const f = await fixture();
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    const originalQueue = f.queued.slice();
+    await f.before.update();
+    const before = f.requests.length;
+    const read = vi.fn((timeout?: number) => {
+      if (scenario === "credentials change after the first read") f.replaceAccountFile();
+      if (scenario === "credentials change during the retry" && timeout === 4_000) {
+        f.replaceAccountFile();
+        return { account: { type: "chatgpt" } };
+      }
+      throw new CodexAppServerTimeout();
+    });
+    f.setAccountRead(read);
+
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([
+      expect.objectContaining({
+        sessionId: f.sessionId,
+        status: "interrupted",
+        openSession: true,
+        reason: "account_unavailable",
+      }),
+    ]);
+    expect(read).toHaveBeenCalledTimes(expectedProbes);
+    expect(f.queued).toEqual(originalQueue);
+    expect(f.nativeRuns).toEqual(["Original task"]);
+    expect(
+      f.requests
+        .slice(before)
+        .filter(({ method }) =>
+          ["thread/queue/add", "thread/queue/start", "turn/start"].includes(method),
+        ),
+    ).toEqual([]);
+  });
+
+  it.each(["before enqueue", "after reorder", "timeout after reorder"])(
+    "holds an unverified upgrade continuation %s",
     async (when) => {
-      const f = await fixture({ signOutOnReorder: when === "after reorder" });
-      expect(
-        await f.before.control(f.sessionId, "queue-add", { text: "First queued" }),
-      ).toMatchObject({ accepted: true });
+      const f = await fixture({ signOutOnReorder: when !== "before enqueue" });
+      await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
       await f.before.update();
       if (when === "before enqueue") f.signOut();
       const before = f.requests.length;
+      if (when === "timeout after reorder")
+        f.setAccountRead(() => {
+          if (f.requests.slice(before).some(({ method }) => method === "thread/queue/reorder"))
+            throw new CodexAppServerTimeout();
+          return { account: { type: "chatgpt" } };
+        });
       const after = await f.boot();
       after.backend.activateQuitWork();
       await vi.waitFor(async () =>
@@ -998,13 +1106,15 @@ describe("Codex quit continuation through the backend runtime", () => {
       expect(f.queued).toEqual(originalQueue);
       expect(f.nativeRuns).toEqual(["Original task"]);
       const methods = f.requests.slice(before).map(({ method }) => method);
-      expect(methods).toContain("account/read");
+      expect(methods.filter((method) => method === "account/read")).toHaveLength(
+        when === "before enqueue" ? 1 : 2,
+      );
       expect(methods).not.toContain("turn/start");
       expect(methods.filter((method) => method === "thread/queue/add")).toHaveLength(
-        when === "after reorder" ? 1 : 0,
+        when === "before enqueue" ? 0 : 1,
       );
       expect(methods.filter((method) => method === "thread/queue/delete")).toHaveLength(
-        when === "after reorder" ? 1 : 0,
+        when === "before enqueue" ? 0 : 1,
       );
       expect(methods).not.toContain("thread/queue/start");
     },

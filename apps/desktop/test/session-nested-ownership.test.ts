@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it } from "vitest";
+import { applyNativeCatalogListing } from "../../../packages/backend/src/session-catalog-index";
 import { SessionStore, type NativeSession } from "../../../packages/backend/src/session-store";
 import { Sql } from "../../../packages/backend/src/sql";
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
@@ -48,6 +49,7 @@ function fixture(visible?: ReadonlySet<string>) {
   const store = new SessionStore(sql, (id) => paths[id]!, undefined, undefined, {
     ...(visible && {
       attributableWorkspaces: () => [...visible].map((id) => ({ id, path: paths[id]! })),
+      explicitCatalog: () => true,
     }),
     pinnedWorkspaces: () => {
       expect(database.isTransaction).toBe(true);
@@ -196,18 +198,59 @@ describe("nested workspace session ownership", () => {
     expect(f.store.codexClassificationPending("repo")).toBe(false);
   });
 
-  it("ignores a late scan of a dormant workspace and lets the visible ancestor take its row", () => {
+  it("keeps a dormant child's rows and does not index its new sessions in the parent", () => {
     const visible = new Set(["home", "repo"]);
     const f = fixture(visible);
-    const session = native("dormant");
+    const session = { ...native("dormant"), cwd: "/fixture/home/repo" };
+    const newChild = { ...native("new-child"), cwd: "/fixture/home/repo/subdir" };
+    const parent = { ...native("parent"), cwd: "/fixture/home/repo-other" };
     f.store.sync("repo", session.agent, [session]);
     visible.delete("repo");
 
     f.store.sync("repo", session.agent, [native("late-scan")]);
     expect(f.owners()).toEqual({ dormant: "repo" });
-    f.store.sync("home", session.agent, [session]);
-    expect(f.owners()).toEqual({ dormant: "home" });
+    f.store.sync("home", session.agent, [session, newChild, parent]);
+    expect(f.owners()).toEqual({ dormant: "repo", parent: "home" });
     expect(f.sql.one("SELECT id FROM workspaces WHERE id='repo'")?.id).toBe("repo");
+    visible.add("repo");
+    f.store.sync("repo", session.agent, [session, newChild]);
+    expect(f.owners()).toEqual({ dormant: "repo", "new-child": "repo", parent: "home" });
+  });
+
+  it("does not let a targeted Codex delta place a dormant child's thread in the parent", () => {
+    const visible = new Set(["home", "repo"]);
+    const f = fixture(visible);
+    const thread = { ...native("thread", "codex"), cwd: "/fixture/home/repo" };
+    const id = f.store.id(thread.agent, thread.native_ref);
+    f.store.sync("repo", thread.agent, [thread]);
+    visible.delete("repo");
+
+    f.store.sync("home", thread.agent, [thread], true, undefined, [], ["thread"], {
+      nestedWorkspaces: [],
+      previous: new Map([[id, { workspace_id: "repo", updated_at: null }]]),
+    });
+    expect(f.owners()).toEqual({ thread: "repo" });
+  });
+
+  it("skips dormant children even when a Codex observation only listed visible roots", () => {
+    const visible = new Set(["home", "repo"]);
+    const f = fixture(visible);
+    const thread = { ...native("thread", "codex"), cwd: "/fixture/home/repo" };
+    const addition = { ...native("new-child", "codex"), cwd: thread.cwd };
+    f.store.sync("repo", "codex", [thread]);
+    visible.delete("repo");
+    applyNativeCatalogListing(
+      f.store,
+      "codex",
+      { sessions: [thread, addition], nativeRefs: ["thread", "new-child"], incomplete: false },
+      (sessions) => sessions,
+      {
+        roots: [{ id: "home", root: "/fixture/home" }],
+        directories: new Map([[thread.cwd, thread.cwd]]),
+      },
+    );
+    expect(f.owners()).toEqual({ thread: "repo" });
+    expect(f.store.status("repo").find(({ agent }) => agent === "codex")?.session_count).toBe(1);
   });
 
   it("hands a row back once the nested workspace no longer lists it", () => {

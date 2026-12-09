@@ -4,10 +4,11 @@ import {
   isCatalogSourceReason,
   REMOTE_ERROR_CODES,
   SESSION_COLLECTIONS,
+  sessionCollection,
   type CatalogSourceReason,
 } from "@agentkib/runtime-protocol";
 import { withinIdentity, withinLexical } from "./files";
-import { pathIdentity } from "./paths";
+import { lexicalPathIdentity, pathIdentity } from "./paths";
 import type { SessionAgent } from "./session-readers";
 import type { NativeSession, SessionStore } from "./session-store";
 import type {
@@ -54,17 +55,18 @@ export function applyNativeCatalogListing(
   const observationRoots = placement?.roots;
   if (observationRoots && listing.nativeRefs?.length === 0)
     return { changed: false, rowsChanged: false };
-  const workspaces =
-    observationRoots ??
-    store.attributableWorkspaces().map(({ id, path }) => ({ id, root: pathIdentity(path) }));
+  const visible = new Set(store.attributableWorkspaces().map(({ id }) => id));
+  const workspaces = store.explicitCatalog()
+    ? store.registeredWorkspaces().map(({ id, path }) => ({ id, root: lexicalPathIdentity(path) }))
+    : (observationRoots ??
+      store.attributableWorkspaces().map(({ id, path }) => ({ id, root: pathIdentity(path) })));
   const refsById =
     listing.nativeRefs && new Map(listing.nativeRefs.map((ref) => [store.id(agent, ref), ref]));
   const ids = refsById && [...refsById.keys()];
   const scopes = new Map<string, NativeListing["sessions"]>(
-    (observationRoots && ids
-      ? store.catalogScopes(agent, ids)
-      : workspaces.map(({ id }) => id)
-    ).map((id) => [id, []]),
+    (observationRoots && ids ? store.catalogScopes(agent, ids) : [...visible])
+      .filter((id) => visible.has(id) || sessionCollection(id))
+      .map((id) => [id, []]),
   );
   const lookup = new Map(listing.sessions.map((row) => [row.native_ref, row.collection]));
   // Virtual Codex collections are separate from registered workspace ownership.
@@ -83,7 +85,7 @@ export function applyNativeCatalogListing(
   for (const session of normalize(listing.sessions)) {
     const collection = lookup.get(session.native_ref);
     const owner = collection ? SESSION_COLLECTIONS[collection] : workspaceOwner(session.cwd);
-    if (owner) {
+    if (owner && (collection || visible.has(owner))) {
       const rows = scopes.get(owner);
       if (rows) rows.push(session);
       else scopes.set(owner, [session]);

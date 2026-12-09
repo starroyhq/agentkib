@@ -12,7 +12,6 @@ import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
-import { isDirectory } from "./paths";
 import { workspaceRelations } from "./workspaces/explicit-workspace-relations";
 
 export const SHARED_SCHEMA_VERSION = 15;
@@ -81,6 +80,8 @@ export class BackendStore {
               newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
           : undefined,
         {
+          explicitCatalog: () => this.workspaces.explicitCatalog(),
+          nonProjectDirectory: (location) => this.workspaces.isNonProjectDirectory(location),
           attributableWorkspaces: () => {
             const visible = this.workspaces.catalogWorkspaceIds();
             return this.workspaces.registrations().filter(({ id }) => visible.has(id));
@@ -156,11 +157,10 @@ export class BackendStore {
       "SELECT agent, evidence, session_count, last_active_at, session_cwds FROM workspace_sources WHERE workspace_id = ? ORDER BY last_active_at DESC",
       String(row.id),
     );
-    // Project a missing manual directory at read time so remounting restores
-    // the last inspection status without having to rediscover the workspace.
+    // Discovery samples availability separately from the stored inspection.
     const unavailable =
       sources.some(({ evidence }) => evidence === "manual") &&
-      !isDirectory(String(row.canonical_path));
+      this.workspaces.directoryUnavailable(String(row.canonical_path));
     return {
       id: row.id,
       path: row.canonical_path,

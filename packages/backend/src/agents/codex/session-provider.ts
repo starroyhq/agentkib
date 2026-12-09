@@ -2168,12 +2168,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (effort && !model) throw new Error("effort-requires-model");
     const workspace = canonicalize(this.host.store.workspacePath(workspaceId));
     const home = canonicalize(this.host.sessions.codexHome());
-    const workspaceRow = (
-      this.host.store.listWorkspaces() as Array<{ id: string; path: string }>
-    ).find((row) => row.id === workspaceId);
+    const registeredPath = this.host.store.sql.one(
+      "SELECT canonical_path FROM workspaces WHERE id = ?",
+      workspaceId,
+    )?.canonical_path;
     if (
-      !workspaceRow ||
-      pathIdentity(canonicalize(workspaceRow.path)) !== pathIdentity(workspace)
+      typeof registeredPath !== "string" ||
+      pathIdentity(canonicalize(registeredPath)) !== pathIdentity(workspace)
     ) {
       throw new Error("session-workspace-mismatch");
     }

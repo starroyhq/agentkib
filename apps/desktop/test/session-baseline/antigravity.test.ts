@@ -707,10 +707,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       status: 200,
       body: { paused: false, data: [] },
     });
+    const pending = "Keep this task queued when the Project Agent stops the turn";
+    expect(await call("worker_send", { text: pending })).toMatchObject({
+      accepted: true,
+      operation: "queue-add",
+    });
     expect(await call("worker_stop")).toMatchObject({ accepted: true });
     expect(acp.frames.at(-1)).toMatchObject({
       method: "session/cancel",
       params: { sessionId: nativeId },
+    });
+    expect(
+      await backend.rpc(RUNTIME_METHODS.sessionRequest, { operation: "queue-list", sessionId }),
+    ).toMatchObject({
+      result: { paused: false, reason: null, data: [{ text: pending, status: "pending" }] },
     });
     acp.notify({ id: next.id, result: { stopReason: "cancelled" } });
     await expect.poll(() => reports.at(-1)).toContain("turn ended: cancelled");
@@ -1032,6 +1042,36 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       "session/load",
       "session/prompt",
     ]);
+  });
+
+  it("pauses pending Antigravity work when the person stops the ACP turn", async () => {
+    await accepted("send", (await live()).body, { text: "Start the ACP turn" });
+    const running = (await live()).body;
+    const pending = "Wait for the person to resume the queue";
+    expect(
+      await host.http("/managed/action", {
+        operation: "queue-add",
+        agent: "antigravity",
+        sessionId,
+        bootId: host.bootId,
+        expectedRevision: running.revision,
+        requestId: randomUUID(),
+        text: pending,
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+
+    const queue = () =>
+      backend.rpc(RUNTIME_METHODS.sessionRequest, { operation: "queue-list", sessionId });
+    const queued = { data: [{ text: pending, status: "pending" }] };
+    expect(await queue()).toMatchObject({ result: { paused: false, ...queued } });
+    const beforeStop = (await live()).body;
+    await accepted("stop", beforeStop, { turnId: beforeStop.turnId });
+    expect(acp.frames.filter(({ method }) => method === "session/cancel")).toEqual([
+      { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: nativeId } },
+    ]);
+    expect(await queue()).toMatchObject({
+      result: { paused: true, reason: "cancelled", ...queued },
+    });
   });
 
   it("dispatches prompt, permission choice and cancellation to the attached ACP session", async () => {

@@ -1,3 +1,4 @@
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
@@ -68,7 +69,6 @@ import {
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
   recoverClaudeScheduleBoot,
-  resetScheduleWork,
   retireLegacyArchive,
   retireScheduleWork,
   resumeClaudeScheduleQueue,
@@ -290,7 +290,7 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type QueueDispatchSettlement = (
   workId: string,
-  status: "sent" | "not-dispatched",
+  status: "sent" | "not-dispatched" | "unknown",
   workerId?: string,
 ) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
@@ -403,6 +403,7 @@ export class ClaudeHostStateStore {
       quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
+      workerSessionId?: (queueKey: string) => string;
     } = {},
   ) {}
 
@@ -507,7 +508,10 @@ export class ClaudeHostStateStore {
       const previousPause = state.paused ? state.reason : null;
       const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
       result = fn(state, database, (workId, status, workerId = sessionId) => {
-        const change = settleWorkerDispatchQueueItem(database, workerId, workId, { status });
+        const change = settleWorkerDispatchQueueItem(database, workerId, workId, {
+          status,
+          ...(status === "unknown" && { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
+        });
         if (change) changedLeads.add(change.lead_id);
       });
       // A new pause can precede the turn's quota result. Removing the final scheduled
@@ -1008,12 +1012,18 @@ export class ClaudeHostStateStore {
     );
   }
 
+  isWorkerItemHeld(database: DatabaseSync, sessionId: string, item: ClaudeHostWork): boolean {
+    const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
+    return pausedClaudeWorkerItems(database, workerId, [item]).has(item.id);
+  }
+
   #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
     return firstQueueBeforeAutomaticWork(
       database,
       sessionId,
       state,
       this.scheduling.userDelegationPaused,
+      this.scheduling.workerSessionId?.(sessionId),
     );
   }
 
@@ -1027,7 +1037,7 @@ export class ClaudeHostStateStore {
         item.requiresUpgradeResume ||
         (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
-        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
+        this.isWorkerItemHeld(database, sessionId, item)
       )
         throw new Error("schedule-paused");
       if (
@@ -1057,7 +1067,11 @@ export class ClaudeHostStateStore {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
-      if (item && !claudeQueuedReviewAllowed(database, sessionId, item))
+      const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
+      if (item && !claudeQueuedReviewAllowed(database, workerId, item))
+        throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
+      const held = item?.status === "claimed" && this.isWorkerItemHeld(database, sessionId, item);
+      if (held && this.scheduling.workerSessionId)
         throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
       if (
         !item ||
@@ -1068,7 +1082,7 @@ export class ClaudeHostStateStore {
           claudeUserScheduleStopped(state)) ||
         (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
-        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
+        held
       )
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
@@ -1292,7 +1306,7 @@ export class ClaudeHostStateStore {
         if (prepared)
           settlePreparedScheduleReceipt(database, sessionId, identity.requestId, this.bootId);
         if (work && active(work) && (row || work.status !== "pending")) {
-          resetScheduleWork(database, sessionId, work, !!row);
+          resetQueuedDispatchAttempt(database, sessionId, work, !!row);
           state.revision++;
         }
         return "not-dispatched";
@@ -1332,7 +1346,7 @@ export class ClaudeHostStateStore {
         const result = receiptObject(row?.result ?? null);
         if (row && !result) continue;
         if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
-          resetScheduleWork(database, sessionId, work, true);
+          resetQueuedDispatchAttempt(database, sessionId, work, true);
         else {
           const delivered =
             receiptProvesScheduleDelivery(result) ||
@@ -1346,6 +1360,24 @@ export class ClaudeHostStateStore {
       }
       normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
     });
+  }
+
+  retireUnconfirmedScheduleAttempt(sessionId: string, requestId: string): boolean {
+    return this.#transaction(
+      sessionId,
+      (state, _database, settle) => {
+        const work = state.work.find(
+          (item) => item.requestId === requestId && item.status === "unknown",
+        );
+        if (!work) return false;
+        retireScheduleWork(state, work, false);
+        if (work.kind === "queue")
+          settle(work.id, "unknown", this.scheduling.workerSessionId?.(sessionId));
+        state.revision++;
+        return true;
+      },
+      (retired) => retired,
+    );
   }
 
   /** A confirmed quit continuation may lift the boot's pause, keeping other holds intact. */

@@ -280,7 +280,7 @@
   "sessions.projectAgent": "專案 Agent",
   "sessions.projectAgentPaused": "專案 Agent · 已暫停",
   "sessions.projectAgentRecovering": "專案 Agent · 恢復中",
-  "sessions.workerOf": "Worker {{name}} · 委派自 {{lead}}",
+  "sessions.workerOf": "Worker · 委派自 {{lead}}",
   "sessions.showCollections": "顯示沒有專案目錄的對話",
   "sessions.hideCollections": "隱藏沒有專案目錄的對話",
   "sessions.collectionSession": "沒有專案目錄",

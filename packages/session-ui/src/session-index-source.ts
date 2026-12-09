@@ -1,5 +1,10 @@
 import type { ConversationEvent } from "@agentkib/web-client";
 import { displayUserMessageText } from "./message-image-text";
+import {
+  resolveWorkerDisplayName,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+} from "./worker-display-name";
 import { sortWorkerReportEntries, workerReportEntriesOf } from "./worker-report-card";
 import { workerReportBadgeAndTone, workerReportCopy } from "./worker-report-copy";
 
@@ -48,22 +53,53 @@ function userHeading(events: IndexMessage["events"]) {
   );
 }
 
-function reportHeading(events: IndexMessage["events"], locale: string) {
+function reportHeading(
+  events: IndexMessage["events"],
+  locale: string,
+  workerDisplayNames?: WorkerDisplayNameResolver,
+  teamPeers: readonly WorkerDisplayCandidate[] = [],
+) {
   const { entries } = workerReportEntriesOf(events);
-  const first = sortWorkerReportEntries(entries)[0]?.part;
+  const sorted = sortWorkerReportEntries(entries);
+  const first = sorted[0]?.part;
   if (!first) return "";
   const label =
     entries.length === 1
       ? workerReportBadgeAndTone(first, locale).badge
       : workerReportCopy(locale).groupTitle(entries.length);
-  return first.workerName + " · " + label;
+  const isBatch = sorted.length > 1;
+  const batchPeers = isBatch
+    ? sorted.map(({ part }) => ({
+        sessionId: part.workerSessionId,
+        recordedName: part.workerName,
+        roleLabel: part.workerRoleLabel,
+      }))
+    : [];
+  const name = workerDisplayNames
+    ? resolveWorkerDisplayName(
+        workerDisplayNames,
+        {
+          sessionId: first.workerSessionId,
+          recordedName: first.workerName,
+          roleLabel: first.workerRoleLabel,
+        },
+        isBatch ? batchPeers : teamPeers,
+        { scope: isBatch ? "batch" : "team" },
+      ).fullName
+    : first.workerName;
+  return name + " · " + label;
 }
 
 export function sessionIndexAnchor(message: IndexMessage) {
   return message.role === "user" || message.role === "report" ? message.events[0]?.id : undefined;
 }
 
-export function projectSessionIndex(messages: readonly IndexMessage[], locale: string) {
+export function projectSessionIndex(
+  messages: readonly IndexMessage[],
+  locale: string,
+  workerDisplayNames?: WorkerDisplayNameResolver,
+  teamPeers: readonly WorkerDisplayCandidate[] = [],
+) {
   const entries: SessionIndexEntry[] = [];
   let current: SessionIndexEntry | undefined;
   for (const message of messages) {
@@ -75,7 +111,9 @@ export function projectSessionIndex(messages: readonly IndexMessage[], locale: s
         anchorId,
         kind,
         title:
-          kind === "report" ? reportHeading(message.events, locale) : userHeading(message.events),
+          kind === "report"
+            ? reportHeading(message.events, locale, workerDisplayNames, teamPeers)
+            : userHeading(message.events),
       };
       entries.push(current);
     } else if (current && message.role === "assistant") {

@@ -81,7 +81,9 @@ describe("Devin composer notices", () => {
       };
       state.session.live = live({ usageLimit });
       render(<SessionReader />);
-      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+      const input = screen.getByRole("textbox", { name: "Message" });
+      expect(input).toHaveAttribute("placeholder", "Message");
+      fireEvent.change(input, {
         target: { value: "A new message" },
       });
       expect(screen.queryByText(/limit|continue.*reset/i)).not.toBeInTheDocument();

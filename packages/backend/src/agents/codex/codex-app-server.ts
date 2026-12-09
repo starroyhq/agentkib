@@ -30,6 +30,12 @@ export class CodexAppServerError extends Error {
   }
 }
 
+export class CodexAppServerTimeout extends Error {
+  constructor() {
+    super("Codex app-server request timed out");
+  }
+}
+
 export function codexWriterBusy(error: unknown): boolean {
   return (
     error instanceof CodexAppServerError &&
@@ -153,7 +159,7 @@ export class CodexAppServerSession extends EventEmitter {
     const response = new Promise<Response>((resolve, reject) => {
       timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new Error("Codex app-server request timed out"));
+        reject(new CodexAppServerTimeout());
       }, timeoutMs);
       this.#pending.set(id, (value) => {
         clearTimeout(timer);

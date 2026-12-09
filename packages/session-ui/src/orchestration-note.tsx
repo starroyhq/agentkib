@@ -5,7 +5,7 @@ import { catalogCopy } from "./catalog-copy";
 import { projectAgentCopy } from "./project-agent-copy";
 
 /**
- * "Project Agent · Delegation paused", or "Worker api · Delegated by <its Project Agent>";
+ * "Project Agent · Paused", or "Worker · Delegated by <its Project Agent>";
  * `leadTitle` is null when that Project Agent is not in the list.
  */
 export function orchestrationText(
@@ -15,7 +15,7 @@ export function orchestrationText(
 ) {
   const copy = catalogCopy[locale];
   if (orchestration.role === "worker")
-    return `${copy.worker} ${orchestration.name} · ${copy.delegatedBy} ${leadTitle ?? copy.projectAgent}`;
+    return `${copy.worker} · ${copy.delegatedBy} ${leadTitle ?? copy.projectAgent}`;
   if (!orchestration.paused || orchestration.recovering) return copy.projectAgent;
   return `${copy.projectAgent} · ${projectAgentCopy(locale).pausedBadge}`;
 }

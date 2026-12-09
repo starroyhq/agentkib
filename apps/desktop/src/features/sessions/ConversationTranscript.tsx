@@ -1,10 +1,19 @@
-import { SessionTranscript } from "@agentkib/session-ui";
-import type { ConversationEvent } from "@/core/types";
+import { useMemo } from "react";
+import { displaySessionTitle } from "@agentkib/session-catalog";
+import {
+  SessionTranscript,
+  WorkerDisplayNameProvider,
+  type WorkerDisplaySession,
+} from "@agentkib/session-ui";
+import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
+import { unwrapRemoteRecordId } from "@/features/remote/remote-record-id";
 
 export interface ConversationTranscriptProps {
   events: ConversationEvent[];
   sessionKey: string;
+  selected?: ConversationSessionSummary;
+  sessions?: readonly ConversationSessionSummary[];
   incomplete?: boolean;
   hasEarlier?: boolean;
   historyDetailTurnId?: string;
@@ -12,9 +21,40 @@ export interface ConversationTranscriptProps {
   loadEarlier?: (turnId?: string) => void;
 }
 
+export function scopeTranscriptWorkerDisplay(
+  sessions: readonly ConversationSessionSummary[],
+  selected?: ConversationSessionSummary,
+): {
+  sessions: WorkerDisplaySession[];
+  leadId?: string;
+  normalizeId?: (id: string) => string;
+} {
+  const remoteHostId = selected?.remote?.host_id;
+  if (!remoteHostId) {
+    return {
+      sessions: sessions.filter((candidate) => !candidate.remote),
+      leadId: selected?.id,
+    };
+  }
+  const normalizeId = (id: string) => unwrapRemoteRecordId(remoteHostId, id);
+  return {
+    sessions: sessions
+      .filter((candidate) => candidate.remote?.host_id === remoteHostId)
+      .map((candidate) => ({
+        ...candidate,
+        id: candidate.remote!.original_id,
+        remote: undefined,
+      })),
+    leadId: selected.remote?.original_id ?? selected.id,
+    normalizeId,
+  };
+}
+
 export function ConversationTranscript({
   events,
   sessionKey,
+  selected,
+  sessions,
   incomplete,
   hasEarlier,
   historyDetailTurnId,
@@ -22,7 +62,11 @@ export function ConversationTranscript({
   loadEarlier,
 }: ConversationTranscriptProps) {
   const { tr, locale } = useI18n();
-  return (
+  const displayScope = useMemo(
+    () => (sessions ? scopeTranscriptWorkerDisplay(sessions, selected) : undefined),
+    [selected, sessions],
+  );
+  const transcript = (
     <SessionTranscript
       key={sessionKey}
       events={events}
@@ -44,5 +88,17 @@ export function ConversationTranscript({
         timestamp: tr("sessions.recordTime"),
       }}
     />
+  );
+  if (!displayScope) return transcript;
+  return (
+    <WorkerDisplayNameProvider
+      sessions={displayScope.sessions}
+      leadId={displayScope.leadId}
+      normalizeId={displayScope.normalizeId}
+      untitled={tr("conversations.untitled")}
+      displayTitle={displaySessionTitle}
+    >
+      {transcript}
+    </WorkerDisplayNameProvider>
   );
 }

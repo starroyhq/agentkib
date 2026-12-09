@@ -14,7 +14,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
 import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
-import { ClaudeHostScheduler } from "./claude-scheduler";
+import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
+import { CLAUDE_LOCAL_OWNER } from "./local-claude";
+import { ownsScheduledDevice } from "./local-desktop";
 import {
   createWebControlState,
   HOSTED_ORIGIN,
@@ -71,6 +73,7 @@ async function fixture({
   onDispatch,
   claudeQueueRefusal,
   traceRequest,
+  scheduler,
 }: {
   lan?: boolean;
   elevatedCodexPolicy?: boolean;
@@ -98,6 +101,7 @@ async function fixture({
   onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
+  scheduler?: ClaudeHostScheduler;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
   fixtures.push(() => rm(root, { recursive: true, force: true }));
@@ -131,11 +135,13 @@ async function fixture({
     { deviceId: string; sessionId: string; workspaceId: string; ownerWaitOnly?: true }
   >();
   const sharedControl = createWebControlState();
+  if (scheduler) sharedControl.claudeScheduler = scheduler;
   const service = new WebAccessService({
     ...(lan ? { mode: "lan", addresses: () => [{ name: "fixture", address: lanAddress }] } : {}),
     dataDir: root,
     staticDir: root,
     sharedControl,
+    enableSerialSessionScheduler: !!scheduler,
     traceRequest,
     ...(onSendWait && {
       scopeRuntime: () => ({
@@ -471,7 +477,130 @@ function acpSettingsFixture() {
   };
 }
 
+function codexHostSchedule(onPrepare?: () => void | Promise<unknown>) {
+  const session: ClaudeScheduledSession = {
+    sessionId: "codex:allowed",
+    workspaceId: "allowed",
+    agent: "codex",
+    hostQueue: true,
+    runtimeBootId: "fixture-runtime",
+    revision: 4,
+    paused: false,
+    next: null,
+  };
+  const invoke = vi.fn(async (input: unknown) => {
+    const { operation } = input as { operation: string };
+    if (operation === "schedule-list") return { sessions: [structuredClone(session)] };
+    if (operation === "schedule-prepare") {
+      await onPrepare?.();
+      return { accepted: true, permitId: "permit", runtimeBootId: session.runtimeBootId };
+    }
+    if (operation === "schedule-dispatch") session.next = null;
+    if (["schedule-dispatch", "schedule-invalidate", "schedule-pause"].includes(operation))
+      return { accepted: true };
+    throw new Error("unexpected-fixture-operation");
+  });
+  return {
+    session,
+    invoke,
+    scheduler: new ClaudeHostScheduler(invoke),
+    operations: () =>
+      invoke.mock.calls.map(([input]) => (input as { operation: string }).operation),
+  };
+}
+
 describe("host session-control admission by provider and device", () => {
+  it.each(["desktop-local", CLAUDE_LOCAL_OWNER])(
+    "dispatches a Codex host queue item for %s without a paired device",
+    async (deviceId) => {
+      const { session, invoke, scheduler } = codexHostSchedule();
+      const { service } = await fixture({ scheduler });
+      await scheduler.tick();
+      invoke.mockClear();
+
+      expect(service.credentials).toHaveLength(0);
+      const work = { itemId: "item", requestId: randomUUID(), deviceId, kind: "queue" } as const;
+      session.next = work;
+      await scheduler.tick();
+
+      const identity = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: session.sessionId,
+        itemId: work.itemId,
+        requestId: work.requestId,
+        deviceId,
+      };
+      expect(invoke.mock.calls.map(([input]) => input)).toEqual([
+        expect.objectContaining({ operation: "schedule-list" }),
+        expect.objectContaining({ operation: "schedule-prepare", ...identity }),
+        expect.objectContaining({
+          operation: "schedule-dispatch",
+          ...identity,
+          permitId: "permit",
+          restrictNativePolicy: false,
+        }),
+      ]);
+    },
+  );
+
+  it.each(["LAN", "secondary desktop"] as const)(
+    "leaves the local Codex host queue with the primary desktop when scanned by %s",
+    async (authority) => {
+      const { service } = await fixture({ lan: authority === "LAN" });
+      if (authority === "secondary desktop") service.setSharedRuntimePrimary(false);
+      expect(ownsScheduledDevice(service, "desktop-local", "codex")).toBe(false);
+      expect(ownsScheduledDevice(service, CLAUDE_LOCAL_OWNER, "codex")).toBe(false);
+    },
+  );
+
+  it("rechecks the local Codex host queue item's workspace before dispatch", async () => {
+    const onPrepare = vi.fn();
+    const { session, scheduler, invoke, operations } = codexHostSchedule(onPrepare);
+    const host = await fixture({ scheduler });
+    await scheduler.tick();
+    invoke.mockClear();
+    onPrepare.mockImplementation(() => host.moveSession(session.sessionId, "other"));
+
+    session.next = {
+      itemId: "item",
+      requestId: randomUUID(),
+      deviceId: "desktop-local",
+      kind: "queue",
+    };
+    await scheduler.tick();
+
+    expect(operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-pause"]);
+    expect(invoke).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        reason: "workspace_not_authorized",
+        scheduledRequestId: session.next.requestId,
+      }),
+    );
+    expect(session.next).not.toBeNull();
+  });
+
+  it("does not dispatch a Codex host queue item when its pairing is revoked after prepare", async () => {
+    const onPrepare = vi.fn();
+    const { session, scheduler, invoke, operations } = codexHostSchedule(onPrepare);
+    const host = await fixture({ scheduler });
+    const { id: deviceId } = await host.device("full");
+    await scheduler.tick();
+    invoke.mockClear();
+    onPrepare.mockImplementation(() => host.service.request({ operation: "revoke", id: deviceId }));
+
+    session.next = { itemId: "item", requestId: randomUUID(), deviceId, kind: "queue" };
+    await scheduler.tick();
+
+    expect(operations()).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-invalidate",
+      "schedule-pause",
+    ]);
+    expect(host.service.credentials).toHaveLength(0);
+  });
+
   it("accepts a Codex settings form across display revisions using the runtime watermark", async () => {
     const settings = {
       available: true,

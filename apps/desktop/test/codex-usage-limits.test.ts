@@ -134,6 +134,85 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     expect(workerLive()).not.toHaveProperty("usageLimitPending");
   });
 
+  it("keeps the preceding sender while a hosted add is unresolved and cancels a revoked start", async () => {
+    const f = await fixture();
+    f.userSend("device-a");
+    const requestId = randomUUID();
+    const stage = f.limits.hostQueueAttempt(
+      {
+        operation: "send",
+        sessionId: "session",
+        requestId,
+        deviceId: "device-b",
+        runtimeBootId: "boot",
+        expectedRevision: 12,
+      },
+      true,
+      () => {},
+    );
+    stage.beforeWrite();
+    const complete = async (turnId: string) => {
+      const published = Promise.withResolvers<void>();
+      f.publishLimit.mockImplementationOnce(() => published.resolve());
+      f.hit(turnId)(Math.ceil(Date.now() / 1000) + 60);
+      await published.promise;
+      return readManagedUsageLimit(f.dataDir, "session")?.limit;
+    };
+    // A terminal from the previous turn can arrive after add and before the queued start.
+    expect(await complete("turn-a")).toMatchObject({ deviceId: "device-a", manual: null });
+    // An unrelated echoed request must never claim the staged device.
+    f.limits.observeHostQueueStart("session", "different-request", "turn-a");
+    f.limits.invalidateDevice("device-b");
+    expect(readManagedUsageLimit(f.dataDir, "session")?.limit).toMatchObject({
+      deviceId: "device-a",
+      continueAt: expect.any(Number),
+    });
+    f.limits.observeHostQueueStart("session", requestId, "turn-b");
+    expect(await complete("turn-b")).toMatchObject({
+      deviceId: "device-b",
+      manual: "cancelled",
+      continueAt: null,
+    });
+  });
+
+  it("uses a restricted local hosted permit for the continue until a restart requires confirmation", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const f = await fixture();
+    f.userSend("desktop-local");
+    const stage = f.limits.hostQueueAttempt(
+      {
+        operation: "send",
+        sessionId: "session",
+        requestId: randomUUID(),
+        deviceId: "desktop-local",
+        runtimeBootId: "boot",
+        expectedRevision: 12,
+      },
+      true,
+      () => {},
+    );
+    stage.beforeWrite();
+    stage.started("hosted-turn");
+    const published = Promise.withResolvers<void>();
+    f.publishLimit.mockImplementationOnce(() => published.resolve());
+    f.hit("hosted-turn")(Math.ceil(Date.now() / 1000) + 1);
+    await published.promise;
+    const due = f.limits.view("session")?.continueAt;
+    expect(due).toEqual(expect.any(Number));
+    expect(readManagedUsageLimit(f.dataDir, "session")?.limit).toMatchObject({
+      deviceId: "desktop-local",
+      continueAt: null,
+      manual: "restarted",
+    });
+    const restored = f.open("next-boot");
+    expect(restored.view("session")).toMatchObject({ continueAt: null, manual: "restarted" });
+    await vi.advanceTimersByTimeAsync(due! - Date.now() + 1);
+    expect(f.controlSession).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ deviceId: "desktop-local", operation: "send" }),
+      true,
+    );
+  });
+
   it("retains a due quota continuation until the user's delegation resumes", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     let paused = true;

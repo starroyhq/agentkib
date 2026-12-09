@@ -27,7 +27,10 @@ import {
   resolveSessionCommands,
   type AgentKibPanel,
 } from "../../agents/session-commands";
-import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import {
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
+} from "../../agents/session-continuation";
 import {
   queueAccessGranted,
   queueActionGranted,
@@ -270,6 +273,10 @@ export function SessionComposer({
   const isCodex = current?.agent === "codex";
   const resume = sessionContinuationRegistration(
     current?.id === selected ? current.agent : undefined,
+  );
+  const loadResumeCommand = sessionResumeCommandLoader(
+    current?.id === selected ? current.agent : undefined,
+    { local: surface === "desktop" },
   );
   const continuation = sessionContinuationCopy(locale);
   const copy = sessionCopyForSurface(locale, surface);
@@ -1051,7 +1058,7 @@ export function SessionComposer({
   const showResuming = useDelayedBusy(resumingQueue);
   const isReadOnlyReplacement =
     !renderWriteLock &&
-    !!resume?.loadResumeCommand &&
+    Boolean(loadResumeCommand) &&
     display.continuation === "view-only" &&
     !workspaceResume &&
     !composerCapabilities.settingsReadable &&
@@ -1201,7 +1208,7 @@ export function SessionComposer({
           },
           placeholder: planState.on
             ? copy.planPlaceholder
-            : resume
+            : resume?.continuationPlaceholder
               ? continuation.placeholder
               : t.message,
           onFocus: () => {

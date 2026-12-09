@@ -878,6 +878,27 @@ describe("WebClient transport boundaries", () => {
     expect(transport.mock.calls[0][1].body).toBeUndefined();
   });
 
+  it("reads a managed resume command from /managed/resume-command with cancellation", async () => {
+    const command = {
+      available: true,
+      command:
+        "cd -- '/fixture/project' && DEVIN_SESSIONS_DIR='/fixture/sessions' '/fixture/bin/devin' --resume 'brisk-otter'",
+      shell: "posix",
+      runOn: "host",
+    };
+    const transport = vi.fn().mockResolvedValue(json(command));
+    const client = new WebClient(transport);
+    const abort = new AbortController();
+    await expect(
+      client.managedResumeCommand("devin-session &other=foreign", abort.signal),
+    ).resolves.toEqual(command);
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      "/api/web/v1/managed/resume-command?sessionId=devin-session+%26other%3Dforeign",
+      expect.objectContaining({ method: "GET", signal: abort.signal, cache: "no-store" }),
+    );
+    expect(transport.mock.calls[0][1].body).toBeUndefined();
+  });
+
   it("rejects command reads from an unpaired LAN device before contacting its host", async () => {
     const transport = vi.fn();
     const client = new WebClient(transport, "http://192.168.1.10:1422");

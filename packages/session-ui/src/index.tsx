@@ -57,7 +57,11 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
+export {
+  resolveSessionProvider,
+  sessionProviderControlsDisabled,
+  sessionProviderPolicyDisabled,
+} from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -191,6 +195,10 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export {
+  WorkerRoleEditor,
+  type WorkerRoleEditorComponents,
+} from "./conversation/sessions/worker-role-editor";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,
@@ -439,7 +447,12 @@ export {
 } from "./home-sessions";
 export { codexPolicyLabel } from "./agents/codex/permissions";
 export { dshPolicyLabel } from "./agents/deepseek-harness/permissions";
-export { sessionContinuationRegistration } from "./agents/session-continuation";
+export {
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
+  type ResumeCommandScope,
+  type SessionContinuationRegistration,
+} from "./agents/session-continuation";
 export type { PermissionLabel as PolicyLabel } from "./agents/session-permissions";
 export { commandPrompt, type CommandPromptRequest } from "./command-prompts";
 export {
@@ -495,6 +508,21 @@ export {
 export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+export {
+  WorkerDisplayNameProvider,
+  canonicalWorkerSessionId,
+  createWorkerDisplayNameResolver,
+  resolveWorkerDisplayName,
+  resolveWorkerRoleChangeName,
+  useWorkerDisplayNames,
+  type ResolveWorkerDisplayOptions,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+  type WorkerDisplaySession,
+  type WorkerDisplayTeamMember,
+  type WorkerRoleChangeMember,
+} from "./worker-display-name";
 export {
   WorkerReportCard,
   WorkerReportGroup,
@@ -599,6 +627,7 @@ export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session
 export {
   formatShortRelativeTime,
   projectAgentCopy,
+  workerModelSummary,
   type ProjectAgentCopy,
 } from "./project-agent-copy";
 export {

@@ -1352,19 +1352,18 @@ export class WebClient {
       signal,
     );
   }
-  codexResumeCommand(sessionId: string, signal?: AbortSignal) {
+  managedResumeCommand(sessionId: string, signal?: AbortSignal) {
     return this.request<SessionResumeCommand>(
       `${REMOTE_REQUEST_PATH.managedResumeCommand}?${new URLSearchParams({ sessionId })}`,
       undefined,
       signal,
     );
   }
+  codexResumeCommand(sessionId: string, signal?: AbortSignal) {
+    return this.managedResumeCommand(sessionId, signal);
+  }
   claudeResumeCommand(sessionId: string, signal?: AbortSignal) {
-    return this.request<SessionResumeCommand>(
-      `${REMOTE_REQUEST_PATH.managedResumeCommand}?${new URLSearchParams({ sessionId })}`,
-      undefined,
-      signal,
-    );
+    return this.managedResumeCommand(sessionId, signal);
   }
   /**
    * Desktop only: opens a terminal on this computer for Devin CLI's own login, or its trust prompt

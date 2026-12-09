@@ -189,6 +189,8 @@ export function SessionHistoryContent({
           <ConversationTranscript
             events={history.events}
             sessionKey={sessionKey}
+            selected={selected}
+            sessions={hub.sessions}
             incomplete={history.warnings.length > 0}
             hasEarlier={!!history.nextCursor}
             historyDetailTurnId={history.historyDetailTurnId}

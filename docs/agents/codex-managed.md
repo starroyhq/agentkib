@@ -45,7 +45,7 @@ AgentKib 记录自己发起且经 Codex 确认的轮次策略。原生记录保�
 
 Goal 使用 `thread/goal/get/set/clear` 和原生事件。`goal-set` 的 `intent:update` 不传原生 status，保留暂停、阻塞或受限状态；`intent:start`（旧请求缺省值）仅创建不存在的目标并明确激活。已有目标的旧缺省请求拒绝，避免意外恢复。预算字段缺省保留、`null` 清空，修改不重置消耗。仅活动目标可暂停；暂停／阻塞可显式恢复，预算或用量受限可尝试恢复，仍以 Codex 返回的最终状态为准。完成目标须清除后新建。设置尚未原生确认时阻止目标启动／恢复；不发送隐藏消息补偿，不新增目标调度器。
 
-用哪一份 Codex CLI：依次是 PATH 找到的、其他常见安装位置的、Codex 桌面端自带的（仅 macOS：`/Applications` 或 `~/Applications` 下 `ChatGPT.app`、`Codex.app` 包里的 `Contents/Resources/codex-cli/bin/codex`，旧版 Codex.app 的 `Contents/Resources/codex`）。逐个读 `--version`，取第一份不低于写锁起始版本 `0.147.0` 的；PATH 上那份能用时不运行其他的。首行提到 codex 并带三段版本号即可识别（`codex-cli 0.167.0`、`codex 1.0.0 (…)`、`Codex CLI v1.2.3`）。没有一份能确认可用、但有一份读不出版本号时，照常试用它：不带写锁的旧版本都打印 `codex-cli X.Y.Z`，读不出的只会是之后的格式；runner 启动后再按 app-server `initialize` 回包 `userAgent`（`agentkib/0.167.0 (…)`）里的版本核对一次，低于 `0.147.0` 就在第一轮之前停下，报 `codex-cli-version-too-old`。每一份都版本过低或运行失败时才保持只读，原因取排在最前那份的。读历史、技能、上下文、目标等不需要写锁的请求用最近一次检查选中的那份，还没有时用 PATH 找到的或桌面端那份，不为此运行 `--version`。最低版本实测及能力限制见[第 1 阶段 QA](../../qa/session-continue-stage-1-validation-2026-10-19.md)。官方 thread/start/resume 回包还必须确认 cwd、sandbox、reviewer、可写根及本地环境。版本门槛不表示每个版本或可选能力都已验收；模型、Plan、Goal 等仍分别核验原生能力。Plan 和原生待发队列在 runner 启动时探测：0.147.0 没有 `thread/queue/*`（0.148.0 加入），对 `thread/queue/list` 回 -32600 “unknown variant” 并保持连接，此时队列各项能力显示 `unsupported-codex-cli-version`，追加指令（`turn/steer`）不受影响。探测在 thread/resume 之后进行，因为 0.163.0 不能列出未加载线程的队列。CI 每天检查最低版本与最新版的协议，见下文“协议检查”。
+用哪一份 Codex CLI：依次是 PATH 找到的、其他常见安装位置的、Codex 桌面端自带的（仅 macOS：`/Applications` 或 `~/Applications` 下 `ChatGPT.app`、`Codex.app` 包里的 `Contents/Resources/codex-cli/bin/codex`，旧版 Codex.app 的 `Contents/Resources/codex`）。逐个读 `--version`，取第一份不低于写锁起始版本 `0.147.0` 的；PATH 上那份能用时不运行其他的。首行提到 codex 并带三段版本号即可识别（`codex-cli 0.167.0`、`codex 1.0.0 (…)`、`Codex CLI v1.2.3`）。没有一份能确认可用、但有一份读不出版本号时，照常试用它：不带写锁的旧版本都打印 `codex-cli X.Y.Z`，读不出的只会是之后的格式；runner 启动后再按 app-server `initialize` 回包 `userAgent`（`agentkib/0.167.0 (…)`）里的版本核对一次，低于 `0.147.0` 就在第一轮之前停下，报 `codex-cli-version-too-old`。每一份都版本过低或运行失败时才保持只读，原因取排在最前那份的。读历史、技能、上下文、目标等不需要写锁的请求用最近一次检查选中的那份，还没有时用 PATH 找到的或桌面端那份，不为此运行 `--version`。最低版本实测及能力限制见[第 1 阶段 QA](../../qa/session-continue-stage-1-validation-2026-10-19.md)。官方 thread/start/resume 回包还必须确认 cwd、sandbox、reviewer、可写根及本地环境。版本门槛不表示每个版本或可选能力都已验收；模型、Plan、Goal 等仍分别核验原生能力。Plan 和原生待发队列在 runner 启动时探测：0.147.0 没有 `thread/queue/*`（0.148.0 加入），对 `thread/queue/list` 回 -32600 “unknown variant” 并保持连接，该版本由 AgentKib 保存托管待发，空闲后按宿主队列派发。追加指令（`turn/steer`）沿用原生路径。探测在 thread/resume 之后进行，因为 0.163.0 不能列出未加载线程的队列。CI 每天检查最低版本与最新版的协议，见下文“协议检查”。
 
 目录刷新共享已有的全局 CLI 版本探测与缓存，不逐条会话启动探针。已核实版本过低时，桌面和 Web 列表标记“仅可查看”；全局版本原因不携带原生路径，也不将未登记集合加入 Web 历史授权范围。“设置是否生效尚未确认”仅在当前页面确实发起过设置更改后显示，不将未更改设置的初始 unknown 状态作为失败提示。
 
@@ -188,7 +188,9 @@ Web 将 Codex 控制和管理操作的 requestId、sessionId/workspaceId、kind 
 
 `POST /api/web/v1/codex/<action>` 保留兼容 `inspect`、`resume`、`steer`、原生 `queue-add/update/delete/reorder`、`rename/archive/unarchive/fork/settings`，另有 `compact`（`thread/compact/start`）和 `terminals-clean`（`thread/backgroundTerminals/clean`），两者按发送权限授权；`delete`（`thread/delete`）与重命名、归档一样按整理权限授权。写操作携带唯一 requestId、bootId 和适用的 expectedRevision。inspect 只读核对，不发送模型消息；内部 resume 不要求用户勾选，仍由官方 writer 锁决定是否成功。正常输入区不再提供手动 resume 入口。
 
-原生队列在空闲时添加消息会立即执行，任务完成后自动消费下一条。因此网页只在运行中开放加入队列；CLI 没有原生队列时（0.147.0）队列操作全部关闭；不提供自建离线发送队列，也不自动重放未确认队列操作。`queue-start` 的成功路径尚未验证，能力保持关闭。含附件的原生队列消息暂不支持正文编辑，避免替换输入时静默丢失附件；可删除后重新添加。只读队列投影不返回本机绝对附件路径。
+CLI 0.148.0 至 0.167.0 的已核实稳定版本中，AgentKib 为托管会话保存待发消息。原生确认空闲时，每次只派一项。原生忙时收回本次尚未开轮的项，等下一次原生完成或空闲通知。结果无法确认时保留原请求。宿主核对原生队列和轮次，确认未派发后才允许删除或恢复该项。0.147.0 无原生队列，宿主确认空闲后直接派发。其他有原生队列的 CLI 仍按原来的原生流程处理。
+
+升级前的原生项和从其他 Codex 客户端排的消息继续由 Codex 处理，也可能在额度不足时被原生取走。两种待发项同屏时，可以重排宿主项，原生项保持在前且顺序不变。原生中断后暂停时，宿主可按自身条目 ID 开轮，旧原生项仍等到原生恢复。`queue-start` 不对客户端开放。含附件的旧原生条目仍只支持删除后重新添加。队列投影不返回本机绝对附件路径。
 
 归档使用官方 thread/archive；取消归档恢复历史可见性，下次发送仍须通过自动续接校验。AgentKib 没有自己的归档，归档的会话出现在 Codex Desktop 的归档里。
 

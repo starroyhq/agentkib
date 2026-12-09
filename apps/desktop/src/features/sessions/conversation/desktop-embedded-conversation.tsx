@@ -6,6 +6,7 @@ import {
   useEmbeddedSessionShell,
   useExternalSessionNavigation,
 } from "@agentkib/session-ui";
+import { isSessionListed } from "@agentkib/session-catalog";
 import {
   ComposerPrimaryAction,
   PendingCenter,
@@ -18,6 +19,8 @@ import {
   SessionDetail,
   SessionActivitiesProvider,
   SessionPlatformProvider,
+  WorkerDisplayNameProvider,
+  type WorkerDisplaySession,
 } from "@agentkib/session-ui";
 import {
   createContext,
@@ -58,9 +61,11 @@ import {
   connectionManagementUnavailableReason,
   resolveSessionProvider,
   sessionConnectionPanels,
+  sessionProviderControlsDisabled,
   useSessionPlatform,
   webLayoutCopy,
 } from "@agentkib/session-ui";
+import { useSessionViewStore } from "../session-view-store";
 import { sessionCopy } from "./session-copy";
 import { useDesktopSessionPlatform } from "./session-platform";
 
@@ -77,6 +82,8 @@ export interface EmbeddedConversationProps {
   sessionId?: string;
   readInitialCatalog?: (sessionId: string) => ConversationCatalog | undefined;
   observeCatalog?: (receive: (catalog: ConversationCatalog) => void) => () => void;
+  /** Sidebar-visible sessions kept in sync with the host directory for Worker display names. */
+  sidebarSessions?: readonly WorkerDisplaySession[];
   /** Changes only when the host explicitly requests a conversation refresh. */
   refreshRevision?: number;
   locale: Locale;
@@ -132,6 +139,25 @@ function EmbeddedShell() {
     session.current?.id === session.selected ? session.current : undefined,
     session.capabilities,
   );
+  const providerDisabled = sessionProviderControlsDisabled(
+    session.access,
+    session.current?.id === session.selected ? session.current.agent : undefined,
+    session.capabilities?.sessionId === session.selected ? session.capabilities.reason : undefined,
+  );
+  useEffect(() => {
+    const selectedId = session.selected;
+    const reportedProjectAgent =
+      selectedId && session.capabilities?.sessionId === selectedId
+        ? session.capabilities.provider?.projectAgent
+        : undefined;
+    if (!selectedId || !reportedProjectAgent) return;
+    useSessionViewStore.getState().setActiveSessionProjectAgent({
+      sessionId: selectedId,
+      lead: reportedProjectAgent.lead === true,
+      worker: reportedProjectAgent.worker === true,
+      providerDisabled,
+    });
+  }, [session.selected, session.capabilities, providerDisabled]);
   const terminal = sessionConnectionPanels(provider?.connection?.kind, platform)?.terminal;
   const terminalUnavailable = connectionManagementUnavailableReason(session.access, session.locale);
   const { sessionId } = props;
@@ -357,7 +383,7 @@ function ReturningConversationComposer({
             if (windowConversation?.warmStreams.hasParked(id))
               windowConversation.setDraft(id, event.currentTarget.value);
           },
-          placeholder: sessionContinuationRegistration(agent)
+          placeholder: sessionContinuationRegistration(agent)?.continuationPlaceholder
             ? sessionContinuationCopy(locale).placeholder
             : t.message,
         }}
@@ -412,26 +438,47 @@ function EmbeddedReader() {
   );
   if (excluded) return null;
   if (id && readable && selected === id)
-    return <SessionReader onOpenSession={props.onSessionChange} />;
-  if (id && preview) {
-    const summary = props.readInitialCatalog?.(id)?.sessions.find((record) => record.id === id);
     return (
-      <SessionDetail
-        layout="desktop"
-        sessionId={id}
-        locale={session.locale}
-        labels={t}
-        jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
-        viewportRef={session.scroll}
-        history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
-        composer={
-          <ReturningConversationComposer
-            id={id}
-            agent={summary?.agent}
-            showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
-          />
-        }
+      <SessionReader
+        onOpenSession={props.onSessionChange}
+        displaySessions={props.sidebarSessions}
       />
+    );
+  if (id && preview) {
+    const initialSessions = props.readInitialCatalog?.(id)?.sessions;
+    const summary = initialSessions?.find((record) => record.id === id);
+    const previewSessions =
+      props.sidebarSessions ??
+      (session.sessions.length
+        ? session.sessions
+        : initialSessions?.filter((record) =>
+            isSessionListed(record, { execution: props.showExecution }),
+          )) ??
+      [];
+    return (
+      <WorkerDisplayNameProvider
+        sessions={previewSessions}
+        leadId={id}
+        untitled={t.untitled}
+        displayTitle={session.displaySessionTitle}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId={id}
+          locale={session.locale}
+          labels={t}
+          jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
+          viewportRef={session.scroll}
+          history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
+          composer={
+            <ReturningConversationComposer
+              id={id}
+              agent={summary?.agent}
+              showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
+            />
+          }
+        />
+      </WorkerDisplayNameProvider>
     );
   }
   return <EmbeddedSessionLoading label={t.loading} />;

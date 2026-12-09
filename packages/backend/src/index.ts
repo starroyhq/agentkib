@@ -3504,7 +3504,7 @@ export class TypeScriptBackend {
         let skipped = false;
         const serial = this.#withWebRead(async (owner) => [
           ...(await owner.serialScheduleList(() => (skipped = true))),
-          ...(owner.codexSessionProvider() as CodexSessionProvider).ownerWaitScheduleList(),
+          ...(await (owner.codexSessionProvider() as CodexSessionProvider).ownerWaitScheduleList()),
         ]);
         if (params.serialOnly === true) return { sessions: await serial, skipped };
         const [claude, queued] = await Promise.all([

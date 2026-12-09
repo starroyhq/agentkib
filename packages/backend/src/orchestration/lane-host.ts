@@ -3,6 +3,7 @@ import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-a
 import type { HostResourceSummary } from "../host-resource-summary";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import type { AssignmentProject } from "../orchestration-assignment-project";
+import type { Lane, Lead } from "../orchestration-registry";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
@@ -20,6 +21,20 @@ export type CodexWorkerSendOptions = {
   beforeNewSend?: () => void;
   callerWait?: LeadCallerWait;
 };
+
+export function codexWorkerSendOwner(
+  lead: Lead,
+  lane: Lane,
+  deviceId = lead.deviceId,
+): DeferredCodexSendOwner {
+  return {
+    leadId: lead.sessionId,
+    laneId: lane.id,
+    sessionId: lane.sessionId,
+    workspaceId: lane.workspaceId,
+    deviceId,
+  };
+}
 
 /**
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.

@@ -3,20 +3,154 @@
   --action-background: color-mix(in oklab, var(--action-color) 58%, black);
 
   background-color: var(--action-background);
+  color: #ffffff;
+  transition:
+    background-color 160ms ease-out,
+    color 160ms ease-out;
 }
 
 @supports (color: oklch(from red min(l, 0.58) c h)) {
-  [data-slot="composer-primary-action"] {
+  [data-slot="composer-primary-action"]:not([data-kind="resume"]) {
     /* Keep the theme hue while preserving contrast with the fixed white glyph. */
     --action-background: oklch(from var(--action-color) min(l, 0.58) c h);
   }
 }
 
-[data-slot="composer-primary-action"]:enabled:hover {
+[data-slot="composer-primary-action"]:not([data-kind="resume"]):enabled:hover {
   background-color: color-mix(in oklab, var(--action-background) 88%, black);
+}
+
+/* P31 / U313: amber Resume queue primary circle button (100% solid). */
+[data-slot="composer-primary-action"][data-kind="resume"] {
+  --action-background: #b45309;
+  background-color: var(--action-background);
+  color: #ffffff;
+}
+
+[data-slot="composer-primary-action"][data-kind="resume"]:enabled:hover {
+  --action-background: #92400e;
+  background-color: var(--action-background);
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"] {
+  --action-background: #f59e0b;
+  background-color: var(--action-background);
+  color: #141008;
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-kind="resume"]:enabled:hover {
+  --action-background: #fbbf24;
+  background-color: var(--action-background);
+}
+
+/* Solid disabled state for empty draft / unavailable action (U273: zero opacity haze). */
+[data-slot="composer-primary-action"]:disabled:not([data-guard="cooling"]):not([aria-busy="true"]) {
+  --action-background: #e5e7eb;
+  background-color: var(--action-background);
+  color: #9ca3af;
+  opacity: 1;
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"]:disabled:not([data-guard="cooling"]):not(
+    [aria-busy="true"]
+  ) {
+  --action-background: #232834;
+  background-color: var(--action-background);
+  color: #64748b;
+  opacity: 1;
+}
+
+/* P31 / U313: 800ms ■ → ▶ cooldown guard state (soft solid amber + clockwise progress ring). */
+[data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"] {
+  --action-background: #fef3c7;
+  background-color: var(--action-background);
+  color: #b45309;
+  opacity: 1;
+  cursor: default;
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"] {
+  --action-background: #3d2e16;
+  background-color: var(--action-background);
+  color: #f59e0b;
+  opacity: 1;
+  cursor: default;
+}
+
+[data-slot="composer-resume-guard-ring"] {
+  --composer-resume-ring: #d97706;
+  transform: rotate(-90deg);
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-resume-guard-ring"] {
+  --composer-resume-ring: #f59e0b;
+}
+
+[data-slot="composer-resume-guard-track"] {
+  stroke: color-mix(in srgb, var(--composer-resume-ring) 22%, transparent);
+}
+
+[data-slot="composer-resume-guard-progress"] {
+  stroke: var(--composer-resume-ring);
+  animation: composer-resume-guard-ring 800ms linear forwards;
+}
+
+@keyframes composer-resume-guard-ring {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
 }
 
 [data-slot="session-composer"][data-attachment-rejected] [data-slot="composer-add-trigger"] {
   outline: 2px solid var(--destructive-text, var(--destructive));
   outline-offset: 2px;
+}
+
+@media (prefers-contrast: more) {
+  [data-slot="composer-primary-action"][data-kind="resume"] {
+    --action-background: #92400e;
+    background-color: var(--action-background);
+    color: #ffffff;
+    border: 1.5px solid #78350f;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"] {
+    --action-background: #fcd34d;
+    background-color: var(--action-background);
+    color: #0b0b0c;
+    border: 1.5px solid #f59e0b;
+  }
+
+  [data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"] {
+    --action-background: #fef3c7;
+    background-color: var(--action-background);
+    color: #78350f;
+    border: 1.5px solid #b45309;
+    opacity: 1;
+  }
+
+  :where(.dark, [data-theme="dark"])
+    [data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"] {
+    --action-background: #3d2e16;
+    background-color: var(--action-background);
+    color: #fcd34d;
+    border: 1.5px solid #fbbf24;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="composer-primary-action"] {
+    transition: none;
+  }
+
+  [data-slot="composer-resume-guard-ring"] {
+    display: none;
+  }
 }

@@ -1283,3 +1283,65 @@ it("clears the previous queue on session change and ignores its pending response
   act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
   expect(codexQueue).toHaveBeenCalledTimes(3);
 });
+
+it("hides the standalone Pause queue button in SessionTools when stop-pauses-queue is available", async () => {
+  const copy = sessionCopyForSurface("zh-CN", "web");
+  const queueData = {
+    sessionId: "s",
+    paused: false,
+    requiresResume: false,
+    data: [{ id: "q-1", status: "pending", text: "Queued turn" }],
+  };
+  let resolveQueue!: (value: typeof queueData) => void;
+  const sessionQueue = vi.fn().mockImplementation(
+    () =>
+      new Promise<typeof queueData>((resolve) => {
+        resolveQueue = resolve;
+      }),
+  );
+  state = {
+    ...state,
+    current: {
+      id: "s",
+      agent: "claude-code",
+      title: "Claude managed",
+      workspace_id: "w",
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+    },
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        ...state.access!.device!,
+        id: "device",
+        accessMode: "full",
+        advancedControl: true,
+        send: true,
+      },
+    },
+    capabilities: {
+      ...state.capabilities!,
+      sessionId: "s",
+      features: {
+        ...state.capabilities!.features,
+        "queue-list": { available: true },
+        "queue-pause": { available: true },
+        "queue-resume": { available: false },
+        "stop-pauses-queue": { available: true },
+      },
+    } as typeof state.capabilities,
+    client: Object.assign(state.client, { sessionQueue }),
+    refresh: vi.fn(),
+  };
+  render(<SessionTools open />);
+  await act(async () => {
+    resolveQueue(queueData);
+    await Promise.resolve();
+  });
+  const queue = within(screen.getByRole("region", { name: copy.queue }));
+  expect(queue.getByText("Queued turn")).toBeVisible();
+  expect(queue.queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
+});

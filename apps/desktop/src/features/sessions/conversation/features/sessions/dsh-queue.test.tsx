@@ -21,6 +21,7 @@ import {
 } from "@agentkib/session-ui";
 import { render } from "../../desktop-reader-test-utils";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import { InlineQueueRecoveryContext } from "../../../../../../../../packages/session-ui/src/conversation/sessions/dsh-queue";
 
 type Session = React.ComponentProps<typeof SessionSendQueue>["session"];
 let state: Session;
@@ -736,5 +737,223 @@ describe("DSH queued messages above the composer", () => {
     expect(screen.queryByText("run the tests next")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Queued messages" })).toBeDisabled();
     expect(read).toHaveBeenCalledOnce();
+  });
+});
+
+describe("P31 inline queue without whole-queue bay when stop-pauses-queue is available", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<T>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("removes the left pause/resume control bay while keeping numbered rows, per-item actions, and amber paused styling", async () => {
+    const reportRecovery = vi.fn();
+    const firstRead = deferred<SessionQueue>();
+    state = session({
+      "queue-list": available,
+      "queue-update": available,
+      "queue-delete": available,
+      "queue-steer": available,
+      "queue-reorder": available,
+      "queue-pause": available,
+      "queue-resume": available,
+      "stop-pauses-queue": available,
+    });
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(firstRead.promise);
+
+    const { container, rerender } = render(
+      <InlineQueueRecoveryContext value={reportRecovery}>
+        <SessionSendQueue session={state} agent="devin" />
+      </InlineQueueRecoveryContext>,
+    );
+    await act(async () => {
+      firstRead.resolve({
+        sessionId: "session",
+        paused: false,
+        data: [
+          { id: "item-1", status: "pending", text: "First queued task" },
+          { id: "item-2", status: "pending", text: "Second queued task" },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    const region = screen.getByRole("region", { name: "Queued messages" });
+    expect(region).toHaveAttribute("data-tone", "running");
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Queued messages" });
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((row) => row.querySelector(".inline-queue-number")?.textContent),
+    ).toEqual(["1", "2"]);
+    expect(within(list).getAllByRole("button", { name: "Remove" })).toHaveLength(2);
+    expect(within(list).getAllByRole("button", { name: "Edit message" })).toHaveLength(2);
+
+    // Paused state paints amber tone (left stripe + amber indices) with zero whole-queue buttons
+    // and leaves InlineQueueRecoveryContext ownership to the composer.
+    const pausedRead = deferred<SessionQueue>();
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(pausedRead.promise);
+    state = {
+      ...state,
+      live: {
+        ...state.live!,
+        status: "idle",
+        schedule: { paused: true, reason: "cancelled", revision: 5 },
+      } as NonNullable<Session["live"]>,
+    };
+    rerender(
+      <InlineQueueRecoveryContext value={reportRecovery}>
+        <SessionSendQueue session={state} agent="devin" />
+      </InlineQueueRecoveryContext>,
+    );
+    await act(async () => {
+      pausedRead.resolve({
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [
+          { id: "item-1", status: "pending", text: "First queued task" },
+          { id: "item-2", status: "pending", text: "Second queued task" },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    expect(region).toHaveAttribute("data-tone", "paused");
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+    expect(reportRecovery).not.toHaveBeenCalledWith("session");
+
+    // Composer-locked standalone card keeps amber paused tone without a left bay (spec §1.2 / §4.2 Row D).
+    rerender(
+      <InlineQueueRecoveryContext value={reportRecovery}>
+        <SessionSendQueue session={state} agent="devin" composerLocked />
+      </InlineQueueRecoveryContext>,
+    );
+    expect(region).toHaveAttribute("data-tone", "paused");
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+  });
+
+  it("keeps amber paused visuals on usage-limit auto-continue without showing whole-queue controls", async () => {
+    const read = deferred<SessionQueue>();
+    state = session({
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-pause": available,
+      "queue-resume": available,
+      "stop-pauses-queue": available,
+    });
+    state.live = {
+      ...state.live!,
+      status: "idle",
+      schedule: { paused: true, reason: "usage-limit", revision: 6 },
+      usageLimit: { continueAt: Date.now() + 60_000 },
+    } as NonNullable<Session["live"]>;
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(read.promise);
+
+    const { container } = render(<SessionSendQueue session={state} agent="devin" />);
+    await act(async () => {
+      read.resolve({
+        sessionId: "session",
+        paused: true,
+        data: [{ id: "item-1", status: "pending", text: "Wait for quota reset" }],
+      });
+      await Promise.resolve();
+    });
+
+    const region = screen.getByRole("region", { name: "Queued messages" });
+    expect(region).toHaveAttribute("data-tone", "paused");
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  });
+
+  it("uses lightweight inline retry without a left control bay when reading the queue fails", async () => {
+    const initialFail = deferred<SessionQueue>();
+    const recovered = deferred<SessionQueue>();
+    const rereadFail = deferred<SessionQueue>();
+    state = session({
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-pause": available,
+      "queue-resume": available,
+      "stop-pauses-queue": available,
+    });
+    vi.mocked(state.client.sessionQueue)
+      .mockReturnValueOnce(initialFail.promise)
+      .mockReturnValueOnce(recovered.promise)
+      .mockReturnValueOnce(rereadFail.promise);
+
+    const { container } = render(<SessionSendQueue session={state} agent="devin" />);
+    await act(async () => {
+      initialFail.reject(new Error("network failed"));
+      await Promise.resolve();
+    });
+
+    // Empty snapshot failure: single row short status + inline Retry button, NO left control bay.
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+    expect(screen.getByRole("status")).toBeVisible();
+    const emptyRetry = screen.getByRole("button", { name: "Retry" });
+    expect(emptyRetry).toBeEnabled();
+
+    act(() => {
+      fireEvent.click(emptyRetry);
+    });
+    await act(async () => {
+      recovered.resolve({
+        sessionId: "session",
+        data: [{ id: "item-1", status: "pending", text: "Recovered row" }],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Recovered row")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+    // Cached rows failure: rows stay visible with disabled item buttons + lightweight Retry icon, NO left bay.
+    act(() => {
+      publishSessionInvalidation(state.client, state.selected, ["queue"]);
+    });
+    await act(async () => {
+      rereadFail.reject(new Error("reread failed"));
+      await Promise.resolve();
+    });
+    expect(container.querySelector(".inline-queue-control")).toBeNull();
+    expect(screen.getByText("Recovered row")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Remove" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveClass("sr-only");
+  });
+
+  it("retains the left pause/resume control bay when talking to an older host without stop-pauses-queue", async () => {
+    const read = deferred<SessionQueue>();
+    state = session({
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-pause": available,
+      "queue-resume": available,
+      "stop-pauses-queue": { available: false },
+    });
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(read.promise);
+
+    const { container } = render(<SessionSendQueue session={state} agent="devin" />);
+    await act(async () => {
+      read.resolve({
+        sessionId: "session",
+        data: [{ id: "item-1", status: "pending", text: "Older host row" }],
+      });
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector(".inline-queue-control")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
   });
 });

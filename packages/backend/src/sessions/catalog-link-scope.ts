@@ -35,7 +35,9 @@ export function catalogLinkScope(
   visibleWorkspaces: ReadonlySet<string>,
   registrations: ScopeRegistry["workspaces"],
   leadSummaries?: CatalogLeadSummaries,
+  aliases?: ReadonlyMap<string, string | null>,
 ) {
+  const canonicalLeadId = (id: string) => aliases?.get(id) ?? id;
   const visibleIds = new Set<string>();
   const visibleSummaryIds = new Set<string>();
   const visibleWorkers = new Map<string, Set<string>>();
@@ -56,7 +58,7 @@ export function catalogLinkScope(
       typeof row.orchestration.leadId !== "string"
     )
       continue;
-    const leadId = row.orchestration.leadId;
+    const leadId = canonicalLeadId(row.orchestration.leadId);
     const workers = visibleWorkers.get(leadId) ?? new Set();
     workers.add(row.id);
     visibleWorkers.set(leadId, workers);
@@ -88,7 +90,7 @@ export function catalogLinkScope(
       if (
         isWorker(scoped.orchestration) &&
         (typeof scoped.orchestration.leadId !== "string" ||
-          !visibleIds.has(scoped.orchestration.leadId))
+          !visibleIds.has(canonicalLeadId(scoped.orchestration.leadId)))
       )
         delete scoped.orchestration;
       if (isLead(scoped.orchestration)) {

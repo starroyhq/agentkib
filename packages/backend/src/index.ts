@@ -3368,6 +3368,7 @@ export class TypeScriptBackend {
       const { sessions: withRoles, ...orchestration } = projectCatalogRoles(
         merged,
         this.#orchestration,
+        selection && new Map(),
       );
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);

@@ -12,6 +12,7 @@ import {
 import { invalidParams } from "../rpc";
 import { catalogRequestParams, isCatalogRecord } from "../session-catalog-stream";
 import type { BackendStore } from "../store";
+import { catalogAliasOwners, retainCatalogAliases } from "./catalog-aliases";
 import { CATALOG_LEAD_SUMMARIES, type CatalogLeadSummaries } from "./catalog-lead-summaries";
 import { catalogLinkScope } from "./catalog-link-scope";
 
@@ -81,7 +82,8 @@ export async function readScopedCatalog(
       if ("error" in outcome) throw outcome.error;
       return {
         scope: { boot, registry: revision, attribution, workspaces: [...workspaces] },
-        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces),
+        // A scoped read may skip other workspaces before constructing its catalog.
+        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces, new Map()),
       };
     }
     if (boot !== before.boot) break;
@@ -94,6 +96,7 @@ export function projectCatalog(
   result: unknown,
   { workspaces, agents }: CatalogSelection,
   registrations: ScopeRegistry["workspaces"],
+  verifiedAliases?: ReadonlyMap<string, string | null>,
 ) {
   if (
     !isCatalogRecord(result) ||
@@ -101,6 +104,7 @@ export function projectCatalog(
     !Array.isArray(result.sessions)
   )
     throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+  const aliases = verifiedAliases ?? catalogAliasOwners(result.sessions);
   const visibleWorkspace = (id: unknown) => typeof id === "string" && workspaces.has(id);
   const visibleAgent = (agent: unknown) =>
     typeof agent === "string" && (!agents || agents.has(agent));
@@ -114,7 +118,7 @@ export function projectCatalog(
   const { [CATALOG_LEAD_SUMMARIES]: leadSummaries, ...catalog } = result as typeof result & {
     [CATALOG_LEAD_SUMMARIES]?: CatalogLeadSummaries;
   };
-  const links = catalogLinkScope(sessions, workspaces, registrations, leadSummaries);
+  const links = catalogLinkScope(sessions, workspaces, registrations, leadSummaries, aliases);
   const scopedSources = (entries: unknown) =>
     Array.isArray(entries)
       ? entries.filter(
@@ -142,22 +146,14 @@ export function projectCatalog(
         (row): row is Record<string, unknown> => isCatalogRecord(row) && visibleWorkspace(row.id),
       )
       .map(links.workspace),
-    sessions: sessions.map((row) => links.session(withoutPrivateCatalogAliases(row))),
+    sessions: sessions.map((row) => {
+      const { orchestrationDeleteProtected: _deleteProtected, ...visibleRow } = row;
+      return links.session(retainCatalogAliases(visibleRow, aliases));
+    }),
     ...(issues?.length ? { sourceIssues: issues } : {}),
     ...(incomplete && { incompleteSources: incomplete }),
     ...(coverage && { taskSummarySourceCoverage: coverage }),
   };
-}
-
-function withoutPrivateCatalogAliases(row: Record<string, unknown>) {
-  // A catalog row proves its own registration. Native aliases require a separate identity check.
-  const {
-    indexedSessionId: _alias,
-    indexedSessionIds: _aliases,
-    orchestrationDeleteProtected: _deleteProtected,
-    ...scoped
-  } = row;
-  return scoped;
 }
 
 export function scopedCatalogWorkspaces(store: BackendStore, workspaces: ReadonlySet<string>) {

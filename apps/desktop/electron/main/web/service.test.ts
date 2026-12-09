@@ -1395,6 +1395,7 @@ describe("WebAccessService loopback security boundary", () => {
           sessions: [
             {
               ...catalog("lead").sessions[0],
+              indexedSessionId: "old-lead",
               orchestration: {
                 role: "lead",
                 workers: 2,
@@ -1403,7 +1404,10 @@ describe("WebAccessService loopback security boundary", () => {
                 reportWait: { count: 2, since: 10 },
               },
             },
-            ...catalog("visible-worker").sessions,
+            {
+              ...catalog("visible-worker").sessions[0],
+              orchestration: { role: "worker", leadId: "old-lead", name: "worker-1" },
+            },
             { ...catalog("restricted-worker").sessions[0], workspace_id: "other" },
           ],
         },
@@ -1434,7 +1438,7 @@ describe("WebAccessService loopback security boundary", () => {
               reportWait: { count: 1, since: 30 },
             },
           },
-          { id: "visible-worker" },
+          { id: "visible-worker", orchestration: { role: "worker", leadId: "old-lead" } },
         ],
       });
       expect(result.json()).not.toHaveProperty("leadSummaries");
@@ -1553,16 +1557,30 @@ describe("WebAccessService loopback security boundary", () => {
       indexEnabled: true,
       workspaces: [{ id: "workspace", name: "test", path: "/projects/test" }],
       sessions: [
-        { id: "session", workspace_id: "workspace", origin: "interactive", git_branch: "main" },
+        {
+          id: "session",
+          workspace_id: "workspace",
+          origin: "interactive",
+          git_branch: "main",
+          indexedSessionId: "legacy",
+        },
       ],
     };
     const allCatalog = {
       ...catalog,
       workspaces: [...catalog.workspaces, { id: "other", name: "Other", path: "/projects/other" }],
       sessions: [
-        ...catalog.sessions,
+        {
+          id: "auxiliary",
+          workspace_id: "workspace",
+          origin: "auxiliary",
+          indexedSessionId: "claimed-twice",
+        },
+        {
+          ...catalog.sessions[0],
+          indexedSessionIds: ["withheld", "claimed-twice"],
+        },
         { id: "withheld", workspace_id: "other", origin: "interactive" },
-        { id: "auxiliary", workspace_id: "workspace", origin: "auxiliary" },
       ],
     };
     const events = {
@@ -1724,25 +1742,43 @@ describe("WebAccessService loopback security boundary", () => {
       },
     });
 
-    it("marks reports unavailable when only Worker rows prove visibility", async () => {
-      await pair();
-      const sessions = [
-        leadRow(),
-        visibleRelations(),
-        { ...visibleRelations(), id: "restricted-worker", workspace_id: "private" },
-        { ...visibleRelations(), id: "auxiliary-worker", origin: "auxiliary" },
-      ];
-      runtime.mockResolvedValue({ workspaces: workspaceRows(), sessions });
-      const result = await http("/api/web/v1/catalog");
-      expect(result.status).toBe(200);
-      expect(result.json().sessions[0].orchestration).toEqual({
-        role: "lead",
-        workers: 1,
-        paused: false,
-        reports: 0,
-        reportsUnavailable: true,
-      });
-    });
+    it.each(["verified", "claimed-twice", "canonical-collision"] as const)(
+      "uses only a %s lead identity with no report evidence",
+      async (kind) => {
+        await pair();
+        const relates = {
+          ...visibleRelations(),
+          orchestration: { role: "worker", leadId: "old-lead", name: "worker-1" },
+        };
+        const sessions: Record<string, unknown>[] = [
+          { ...leadRow(), indexedSessionId: "old-lead" },
+          relates,
+          { ...relates, id: "restricted-worker", workspace_id: "private" },
+          { ...relates, id: "auxiliary-worker", origin: "auxiliary" },
+        ];
+        if (kind === "claimed-twice")
+          sessions.push({ ...row("hidden-lead", "private"), indexedSessionId: "old-lead" });
+        if (kind === "canonical-collision") sessions.push(row("old-lead", "private"));
+        runtime.mockResolvedValue({ workspaces: workspaceRows(), sessions });
+        const result = await http("/api/web/v1/catalog");
+        expect(result.status).toBe(200);
+        const [lead, worker] = result.json().sessions;
+        expect(lead.orchestration).toEqual({
+          role: "lead",
+          workers: kind === "verified" ? 1 : 0,
+          paused: false,
+          reports: 0,
+          reportsUnavailable: true,
+        });
+        if (kind === "verified") {
+          expect(lead.indexedSessionId).toBe("old-lead");
+          expect(worker.orchestration).toEqual(relates.orchestration);
+        } else {
+          expect(lead).not.toHaveProperty("indexedSessionId");
+          expect(worker).not.toHaveProperty("orchestration");
+        }
+      },
+    );
 
     it.each([
       "forked_from_session_id",

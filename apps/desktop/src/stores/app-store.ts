@@ -3,11 +3,18 @@ import type { AppMenuCommandRequest, AppNavigationRequest, RuntimeInfo } from ".
 
 type Updater<T> = T | ((current: T) => T);
 
+export interface TodoSourceJumpRequest {
+  sessionId: string;
+  turnId?: string;
+  scopeKey?: string;
+}
+
 interface AppState {
   sidebarCollapsed: boolean;
   favoriteWorkspaceIds: string[];
   runtime?: RuntimeInfo;
   navigationRequest?: AppNavigationRequest;
+  todoSourceJumpRequest?: TodoSourceJumpRequest;
   menuCommand?: AppMenuCommandRequest;
   quotaConfigureRequest: number;
 }
@@ -18,6 +25,7 @@ interface AppActions {
   toggleFavoriteWorkspace: (workspaceId: string) => void;
   setRuntime: (value: Updater<RuntimeInfo | undefined>) => void;
   setNavigationRequest: (value: Updater<AppNavigationRequest | undefined>) => void;
+  setTodoSourceJumpRequest: (value: Updater<TodoSourceJumpRequest | undefined>) => void;
   setMenuCommand: (value: Updater<AppMenuCommandRequest | undefined>) => void;
   setQuotaConfigureRequest: (value: Updater<number>) => void;
 }
@@ -77,6 +85,7 @@ export const useAppStore = create<AppState & AppActions>((set) => ({
       favoriteWorkspaceIds: [],
       runtime: undefined,
       navigationRequest: undefined,
+      todoSourceJumpRequest: undefined,
       menuCommand: undefined,
       quotaConfigureRequest: 0,
     }),
@@ -97,6 +106,8 @@ export const useAppStore = create<AppState & AppActions>((set) => ({
   setRuntime: (value) => set((state) => ({ runtime: resolve(value, state.runtime) })),
   setNavigationRequest: (value) =>
     set((state) => ({ navigationRequest: resolve(value, state.navigationRequest) })),
+  setTodoSourceJumpRequest: (value) =>
+    set((state) => ({ todoSourceJumpRequest: resolve(value, state.todoSourceJumpRequest) })),
   setMenuCommand: (value) => set((state) => ({ menuCommand: resolve(value, state.menuCommand) })),
   setQuotaConfigureRequest: (value) =>
     set((state) => ({ quotaConfigureRequest: resolve(value, state.quotaConfigureRequest) })),

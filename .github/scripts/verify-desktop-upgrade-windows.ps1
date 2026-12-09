@@ -8,16 +8,18 @@ param(
   [string] $Installer,
   [string] $TargetInstaller,
   [string] $ExpectedVersion,
-  [int] $PreviousPid
+  [int] $PreviousPid,
+  [ValidateSet("x64", "arm64")]
+  [string] $Architecture = "x64"
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 if (!$IsWindows -or
-    [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::X64 -or
+    [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne $Architecture -or
     $env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hosted") {
-  throw "Native NSIS upgrade verification requires a GitHub-hosted Windows x64 runner."
+  throw "Native NSIS upgrade verification requires a GitHub-hosted Windows $Architecture runner."
 }
 
 if ($ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
@@ -50,14 +52,15 @@ function Get-VerifiedVersion([string] $File, [string] $Version) {
   return $Version
 }
 
-function Assert-X64Executable([string] $File) {
+function Assert-NativeExecutable([string] $File) {
   $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($File))
+  $machine = if ($Architecture -eq "arm64") { 0xaa64 } else { 0x8664 }
   try {
     if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing executable DOS header." }
     $reader.BaseStream.Position = 0x3c
     $reader.BaseStream.Position = $reader.ReadUInt32()
-    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
-      throw "Expected an AMD64 PE executable."
+    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne $machine) {
+      throw "Expected a Windows $Architecture PE executable."
     }
   } finally {
     $reader.Dispose()
@@ -280,7 +283,7 @@ if ($Action -eq "install") {
     installerSignature = $installerSignature
     installedSignature = Get-VerifiedSignature $executable
   }
-  Assert-X64Executable $executable
+  Assert-NativeExecutable $executable
   $initial | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $logs "windows-install.json") -Encoding utf8
   Write-Output $executable
   exit
@@ -294,7 +297,7 @@ $targetInstallerSignature = Get-VerifiedSignature $targetFile
 $restart = Wait-ForRestartedWindow $executable $PreviousPid $targetFile
 $installedVersion = Get-VerifiedVersion $executable $ExpectedVersion
 $installedSignature = Get-VerifiedSignature $executable
-Assert-X64Executable $executable
+Assert-NativeExecutable $executable
 
 $sevenZipCommand = Get-Command -Name "7z.exe" -CommandType Application -ErrorAction SilentlyContinue |
   Select-Object -First 1
@@ -307,8 +310,9 @@ if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
 
 $expectedFiles = Join-Path $rootPath "expected-windows-payload"
 New-Item -ItemType Directory -Path $expectedFiles | Out-Null
-Invoke-ArchiveExtraction $sevenZip @("x", $targetFile, "-o$expectedFiles", "-ir!app-64.7z", "-y") "nsis"
-$payload = Join-Path $expectedFiles '$PLUGINSDIR\app-64.7z'
+$payloadName = if ($Architecture -eq "arm64") { "app-arm64.7z" } else { "app-64.7z" }
+Invoke-ArchiveExtraction $sevenZip @("x", $targetFile, "-o$expectedFiles", "-ir!$payloadName", "-y") "nsis"
+$payload = Join-Path (Join-Path $expectedFiles '$PLUGINSDIR') $payloadName
 Invoke-ArchiveExtraction $sevenZip @("x", $payload, "-o$expectedFiles", "AgentKib.exe", "resources/app.asar", "-y") "payload"
 
 $hashes = [ordered]@{}

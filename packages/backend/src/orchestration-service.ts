@@ -1997,8 +1997,8 @@ export class OrchestrationService {
     return this.#notifications.roles(hiddenAssignments);
   }
 
-  catalogLeadSummaries(rows: readonly unknown[], leadRows: ReadonlyMap<string, string | null>) {
-    return this.#notifications.catalogLeadSummaries(rows, leadRows);
+  catalogLeadSummaries(...args: Parameters<OrchestrationNotifications["catalogLeadSummaries"]>) {
+    return this.#notifications.catalogLeadSummaries(...args);
   }
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {

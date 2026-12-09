@@ -1,4 +1,9 @@
 import {
+  catalogAliasOwners,
+  isCatalogAliasRow,
+  retainCatalogAliases,
+} from "@agentkib/backend/catalog-aliases";
+import {
   catalogLinkScope,
   catalogRowHasScopedLinks,
   type CatalogLeadSummaries,
@@ -124,6 +129,8 @@ export function projectCatalogReadScope(
       incompleteSources?: unknown;
     }),
   };
+  // The client projection has already dropped aliases that fail the whole-catalog check.
+  const aliases = remoteRegistrations ? catalogAliasOwners(projection.sessions ?? []) : undefined;
   const visibleWorkspace = (id: unknown) => typeof id === "string" && visible.has(id);
   const sourceIssues = projectCatalogSourceIssues(projection.sourceIssues, visible);
   delete projection.sourceIssues;
@@ -136,7 +143,13 @@ export function projectCatalogReadScope(
   }
   if (remoteRegistrations) {
     const sessions = projection.sessions?.filter((row) => row.origin !== "auxiliary");
-    const links = catalogLinkScope(sessions ?? [], visible, remoteRegistrations, leadSummaries);
+    const links = catalogLinkScope(
+      sessions ?? [],
+      visible,
+      remoteRegistrations,
+      leadSummaries,
+      aliases,
+    );
     projection.sessions = sessions?.map(links.session);
     projection.workspaces = projection.workspaces?.map(links.workspace);
   }
@@ -186,11 +199,17 @@ export function projectRemoteCatalog(
 ): unknown {
   const sessions = snapshotField(catalog, "sessions");
   if (!Array.isArray(sessions)) return catalog;
+  const aliases = catalogAliasOwners(sessions);
   return {
     ...(catalog as Record<string, unknown>),
     sessions: sessions
       .filter((session) => snapshotField(session, "origin") !== "auxiliary")
-      .map((session) => projectRemoteRow(session, platform)),
+      .map((session: unknown) =>
+        projectRemoteRow(
+          isCatalogAliasRow(session) ? retainCatalogAliases(session, aliases) : session,
+          platform,
+        ),
+      ),
   };
 }
 

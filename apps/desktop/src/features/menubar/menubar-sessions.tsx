@@ -9,6 +9,7 @@ import {
   LoadingSkeleton,
   readStateCopy,
   sessionInteractionItems,
+  userTodoCopy,
   type ApprovalDockItem,
   type HomeListGroups,
   type HomeListNeed,
@@ -21,10 +22,18 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
+import {
+  countActionableMenuBarTodos,
+  MenuBarTodoItem,
+  todoExpansionKey,
+  type MenuBarTodosModel,
+} from "./menubar-todos";
 
 type Session = ConversationSessionSummary;
 type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
 
+/** Max priority items (realtime approvals/questions + P13 todos) rendered before the overflow link. */
+export const MAX_POPOVER_PRIORITY_ITEMS = 4;
 /** Hard cap for unread results rendered in the popover (no long scroll list). */
 export const MAX_POPOVER_REVIEW_ITEMS = 3;
 /** Max running rows shown when the user expands the 1-line in-progress summary. */
@@ -83,12 +92,13 @@ export function summarizeMenuBarRunning<S extends Session>(running: readonly { s
 
 /**
  * The slimmed popover session list (P24 Option 1 + D26):
- * 1) Needs you (first approval card expandable in place; ready for P13 todos once #840 lands)
+ * 1) Needs you · To-dos (realtime approvals/questions merged with active P13 user todos)
  * 2) In progress (collapsed to 1 compact summary row; click expands up to 3 rows; 0px when idle)
  * 3) Review (filtered to exclude ordinary completed Workers, capped at 3 rows; 0px when empty)
  */
 export function MenuBarSessions({
   groups,
+  todos,
   describe,
   replies,
   workspacePath,
@@ -97,19 +107,23 @@ export function MenuBarSessions({
   onToggleRunning,
   onExpand,
   onOpen,
+  onOpenHome,
 }: {
   groups: HomeListGroups<Session>;
+  /** Active P13 user todos merged into the top priority section. */
+  todos?: MenuBarTodosModel;
   describe: (session: Session) => MenuBarRowText;
   /** Answers and stops from the popover; without it every row opens its session. */
   replies?: HomeReplies;
   workspacePath: (session: Session) => string | undefined;
-  /** The approval row open as a card. */
+  /** The approval row or inline todo currently open as a card. */
   expanded?: string;
   /** Whether the 1-line in-progress summary is expanded inline (up to 3 rows). */
   runningExpanded?: boolean;
   onToggleRunning?: () => void;
-  onExpand: (sessionId: string | undefined) => void;
+  onExpand: (id: string | undefined) => void;
   onOpen: (session: Session) => void;
+  onOpenHome?: () => void;
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
   const [uncontrolledRunningExpanded, setUncontrolledRunningExpanded] = useState(false);
@@ -140,6 +154,24 @@ export function MenuBarSessions({
         ? agentName(session.agent)
         : undefined;
 
+  const todoCopy = userTodoCopy(locale);
+  const todoEntries = todos?.entries ?? [];
+  const hasNeedsYou = groups.needsYou.length > 0;
+  const hasTodos = todoEntries.length > 0;
+  const priorityRowCount = groups.needsYou.length + todoEntries.length;
+  const priorityBadgeCount = groups.needsYou.length + countActionableMenuBarTodos(todoEntries);
+  const priorityTitle =
+    hasNeedsYou && hasTodos
+      ? tr("menubar.needsYouWithTodos")
+      : hasTodos
+        ? todoCopy.groupTitle
+        : t.needsYou;
+  const visibleTodos = todoEntries.slice(0, MAX_POPOVER_PRIORITY_ITEMS);
+  const visibleNeedsYou = groups.needsYou.slice(
+    0,
+    Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleTodos.length),
+  );
+  const overflowPriorityCount = priorityRowCount - visibleTodos.length - visibleNeedsYou.length;
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);
@@ -147,11 +179,21 @@ export function MenuBarSessions({
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-3 pb-2 pt-0.5">
-      {/* Priority slot: approvals/questions today; P13 user todos connect here once #840 lands. */}
-      {groups.needsYou.length > 0 && (
-        <Group title={t.needsYou} count={groups.needsYou.length} badgeTone="waiting">
+      {priorityRowCount > 0 && (
+        <Group title={priorityTitle} count={priorityBadgeCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
-            {groups.needsYou.map(({ session, need }) => {
+            {todos &&
+              visibleTodos.map((todo) => (
+                <li key={todoExpansionKey(todo.id)}>
+                  <MenuBarTodoItem
+                    todo={todo}
+                    model={todos}
+                    expanded={expanded === todoExpansionKey(todo.id)}
+                    onExpand={onExpand}
+                  />
+                </li>
+              ))}
+            {visibleNeedsYou.map(({ session, need }) => {
               const text = describe(session);
               const open = need === "approval" && !!replies && expanded === session.id;
               const row = (
@@ -190,6 +232,22 @@ export function MenuBarSessions({
               );
             })}
           </ul>
+          {overflowPriorityCount > 0 && (
+            <Button
+              variant="bare"
+              size="content"
+              className={cn(
+                "menubar-tile-button flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs font-medium text-[var(--mb-ink-muted)] hover:text-[var(--mb-ink)]",
+                focusRing,
+              )}
+              onClick={() => onOpenHome?.()}
+            >
+              <span className="truncate">
+                {tr("menubar.priorityOverflow", { count: overflowPriorityCount })}
+              </span>
+              <Chevron />
+            </Button>
+          )}
         </Group>
       )}
 
@@ -288,19 +346,20 @@ function Group({
   badgeTone: "waiting" | "success";
   children: ReactNode;
 }) {
-  if (!count) return null;
   return (
     <section aria-label={title} className="grid gap-1.5">
       <h2 className="flex items-center justify-between gap-2 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
         <span>{title}</span>
-        <span
-          className={cn(
-            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",
-            badgeTone === "waiting" ? "menubar-badge-waiting" : "menubar-badge-success",
-          )}
-        >
-          {count}
-        </span>
+        {count > 0 && (
+          <span
+            className={cn(
+              "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",
+              badgeTone === "waiting" ? "menubar-badge-waiting" : "menubar-badge-success",
+            )}
+          >
+            {count}
+          </span>
+        )}
       </h2>
       {children}
     </section>

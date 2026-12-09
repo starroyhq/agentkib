@@ -14,6 +14,7 @@ import {
 } from "./catalog-read-trace";
 import type { CatalogReadCaller } from "./catalog-read-trace";
 import { parameters } from "./rpc";
+import { catalogAliasOwners, indexedSessionAliases } from "./sessions/catalog-aliases";
 import {
   CATALOG_LEAD_SUMMARIES,
   type CatalogLeadSummaries,
@@ -839,6 +840,19 @@ export class SessionCatalogStream {
       if (!update) return CATALOG_DOMAIN;
       if (updates.length === MAX_CATALOG_UPDATES) return patchLimit();
       updates.push(update);
+    }
+    // A hidden row can change the display identity of an unchanged visible row.
+    // Re-read the catalog in that case; a row delta cannot carry that correction.
+    if (updates.some(({ row, removed }) => row || removed)) {
+      const aliases = catalogAliasOwners(after);
+      if (!isDeepStrictEqual(aliases, catalogAliasOwners(before))) return CATALOG_DOMAIN;
+      if (
+        updates.some(
+          ({ row, sessionId }) =>
+            row && indexedSessionAliases(row).some((alias) => aliases.get(alias) !== sessionId),
+        )
+      )
+        return CATALOG_DOMAIN;
     }
     if (updates.length) return patch(updates);
   }

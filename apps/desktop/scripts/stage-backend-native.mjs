@@ -26,7 +26,9 @@ await cp(source, target, {
 
 // Koffi's loader also searches its own build/koffi directory for the platform
 // binary. This layout is retained when electron-builder filters node_modules.
-const binaryName = `@koromix/koffi-${process.platform}-${process.arch}`;
+const targetArch =
+  process.platform === "win32" ? (process.env.AGENTKIB_PACKAGE_ARCH || process.arch) : process.arch;
+const binaryName = `@koromix/koffi-${process.platform}-${targetArch}`;
 const koffiRequire = createRequire(path.join(source, "package.json"));
 const binarySource = path.dirname(await realpath(koffiRequire.resolve(binaryName)));
 const binaryTarget = path.join(target, "build/koffi");

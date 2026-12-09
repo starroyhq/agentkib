@@ -429,7 +429,7 @@ it("projects catalog totals from visible assignments and fully attributed batche
     { id: "w2", name: "Other", path: "/fixtures/other" },
   ];
   const rows = [
-    { id: LEAD, agent: "claude-code", workspace_id: "w1" },
+    { id: "lead-canonical", indexedSessionId: LEAD, agent: "claude-code", workspace_id: "w1" },
     { id: "worker-canonical", indexedSessionIds: [WORKER], agent: "codex", workspace_id: "w1" },
     { id: "codex-branch", agent: "codex", workspace_id: "w2" },
   ];
@@ -451,7 +451,10 @@ it("projects catalog totals from visible assignments and fully attributed batche
     reportWait: { count: 1, since: ready },
   });
   const remote = projectCatalog(catalog, { workspaces: workspacesVisible }, workspaces);
-  expect(remote.sessions).toMatchObject([{ orchestration: role }, { id: "worker-canonical" }]);
+  expect(remote.sessions).toMatchObject([
+    { id: "lead-canonical", orchestration: role },
+    { id: "worker-canonical", orchestration: { role: "worker", leadId: LEAD } },
+  ]);
   expect(Object.getOwnPropertySymbols(remote)).toEqual([]);
 
   const read = new SessionCatalogRead(() => ({ boot: "fixture", registry: 1, attribution: 1 }));
@@ -474,6 +477,23 @@ it("projects catalog totals from visible assignments and fully attributed batche
   const wire = JSON.parse(JSON.stringify(proven));
   expect(wire.leadSummaries).toHaveLength(1);
   expect(JSON.stringify(wire.leadSummaries)).not.toContain("legacy");
+
+  for (const blockedRows of [
+    [...rows, { id: "hidden-owner", indexedSessionId: WORKER, agent: "codex", workspace_id: "w2" }],
+    [...rows, { id: WORKER, agent: "codex", workspace_id: "w2" }],
+  ]) {
+    const full = { workspaces, ...projectCatalogRoles(blockedRows, subject) };
+    expect(full.sessions[1]).not.toHaveProperty("orchestration");
+    const scoped = projectCatalog(full, { workspaces: workspacesVisible }, workspaces);
+    expect(scoped.sessions[0]?.orchestration).toMatchObject({
+      role: "lead",
+      workers: 0,
+      reports: 0,
+    });
+    expect(scoped.sessions[0]?.orchestration).not.toHaveProperty("reportWait");
+  }
+  const prefiltered = projectCatalogRoles(rows.slice(0, 2), subject, new Map());
+  expect(prefiltered.sessions).toEqual(rows.slice(0, 2));
 });
 
 it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {

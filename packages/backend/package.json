@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./migration": "./src/migration.ts",
+    "./catalog-aliases": "./src/sessions/catalog-aliases.ts",
     "./session-store": "./src/session-store.ts",
     "./sql": "./src/sql.ts",
     "./codex-sessions": "./src/agents/codex/codex-sessions.ts",

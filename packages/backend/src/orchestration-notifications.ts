@@ -8,6 +8,11 @@ import {
 } from "./orchestration/lead-report-wait";
 import { pendingReportSources } from "./orchestration/report-sources";
 import {
+  catalogAliasOwners,
+  indexedSessionAliases,
+  isCatalogAliasRow,
+} from "./sessions/catalog-aliases";
+import {
   CATALOG_LEAD_SUMMARIES,
   catalogSummaryIdentity,
   type CatalogLeadSummaries,
@@ -39,8 +44,10 @@ export function projectCatalogRoles(
     catalogLeadSummaries?(
       rows: readonly unknown[],
       leadRows: ReadonlyMap<string, string | null>,
+      aliases: ReadonlyMap<string, string | null>,
     ): CatalogLeadSummaries;
   },
+  verifiedAliases?: ReadonlyMap<string, string | null>,
 ): {
   sessions: unknown[];
   orchestrationUnavailable?: true;
@@ -56,45 +63,47 @@ export function projectCatalogRoles(
     return { sessions: rows, orchestrationUnavailable: true };
   }
   if (!roles.size && !hiddenAssignments.size) return { sessions: rows };
+  const aliases = verifiedAliases ?? catalogAliasOwners(rows);
   const leadRows = new Map<string, string | null>();
   const sessions = rows.map((session) => {
-    if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-    const row = session as Record<string, unknown>;
-    const ids = catalogRowIdentities(row);
+    if (!isObject(session) || !isCatalogAliasRow(session)) return session;
+    const ids = catalogRowIdentities(session, aliases);
     const assignment = ids.find((id) => roles.has(id));
     if (assignment !== undefined) {
       const role = roles.get(assignment)!;
-      const identity = role.role === "lead" ? catalogSummaryIdentity(row) : undefined;
+      const identity = role.role === "lead" ? catalogSummaryIdentity(session) : undefined;
       if (identity) leadRows.set(assignment, leadRows.has(assignment) ? null : identity);
-      return { ...row, orchestration: role };
+      return { ...session, orchestration: role };
     }
     if (ids.some((id) => hiddenAssignments.has(id)))
-      return { ...row, orchestrationDeleteProtected: true };
-    return row;
+      return { ...session, orchestrationDeleteProtected: true };
+    return session;
   });
   const summaries = leadRows.size
-    ? orchestration.catalogLeadSummaries?.(rows, leadRows)
+    ? orchestration.catalogLeadSummaries?.(rows, leadRows, aliases)
     : undefined;
   return { sessions, ...(summaries?.length && { [CATALOG_LEAD_SUMMARIES]: summaries }) };
 }
 
-function catalogRowIdentities(row: Record<string, unknown>): string[] {
-  return [
-    row.id,
-    row.indexedSessionId,
-    ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
-  ].filter((id): id is string => typeof id === "string");
+function catalogRowIdentities(
+  row: { id: string; indexedSessionId?: unknown; indexedSessionIds?: unknown },
+  aliases: ReadonlyMap<string, string | null>,
+): string[] {
+  return [row.id, ...indexedSessionAliases(row).filter((alias) => aliases.get(alias) === row.id)];
 }
 
-function catalogWorkerBindings(rows: readonly unknown[]) {
+function catalogWorkerBindings(
+  rows: readonly unknown[],
+  aliases: ReadonlyMap<string, string | null>,
+) {
   const key = (id: string, agent: unknown, workspace: unknown) =>
     JSON.stringify([id, agent, workspace]);
   const bindings = new Map<string, string | null>();
   for (const row of rows) {
-    if (!isObject(row)) continue;
+    if (!isObject(row) || !isCatalogAliasRow(row)) continue;
     const identity = catalogSummaryIdentity(row);
     if (!identity) continue;
-    for (const id of catalogRowIdentities(row)) {
+    for (const id of catalogRowIdentities(row, aliases)) {
       const binding = key(id, row.agent, row.workspace_id);
       const prior = bindings.get(binding);
       bindings.set(binding, prior === undefined || prior === identity ? identity : null);
@@ -275,8 +284,9 @@ export class OrchestrationNotifications {
   catalogLeadSummaries(
     rows: readonly unknown[],
     leadRows: ReadonlyMap<string, string | null>,
+    aliases: ReadonlyMap<string, string | null>,
   ): CatalogLeadSummaries {
-    const bindWorker = catalogWorkerBindings(rows);
+    const bindWorker = catalogWorkerBindings(rows, aliases);
     const summaries: CatalogLeadSummaries = [];
     for (const [leadId, catalogId] of leadRows) {
       if (!catalogId) continue;

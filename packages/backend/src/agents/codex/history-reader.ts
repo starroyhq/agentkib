@@ -105,6 +105,19 @@ export class ManagedCodexHistory {
     return this.#rollout(record).scope;
   }
 
+  nativePage(record: ManagedMessageScope) {
+    let verifiedScope: string | undefined;
+    return {
+      options: {
+        codexManagedMessageIds: true,
+        codexRolloutVerified: async (proof: CodexRolloutProof, warnings: readonly string[]) => {
+          verifiedScope = await this.observeRollout(record, proof, warnings);
+        },
+      },
+      scope: () => verifiedScope,
+    };
+  }
+
   async observeRollout(
     record: ManagedMessageScope,
     proof: CodexRolloutProof,

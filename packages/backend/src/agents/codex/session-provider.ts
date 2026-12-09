@@ -8190,21 +8190,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const workspace = canonicalize(this.host.store.workspacePath(managed.workspace_id));
       if (!within(cwd, workspace) || pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd))
         throw new Error("session-workspace-mismatch");
+      const history = this.#managedHistory.nativePage(managed);
       const page = await this.host.sessions.eventsForNative(
         "codex",
         managed.native_id!,
         workspace,
         request.cursor?.slice(nativePrefix.length) ?? null,
         request.limit,
-        {
-          codexDirectory: cwd,
-          codexManagedMessageIds: true,
-          codexRolloutVerified: async (proof, warnings) => {
-            nativeScope = await this.#managedHistory.observeRollout(managed, proof, warnings);
-          },
-        },
+        { codexDirectory: cwd, ...history.options },
         request.retainCursor !== false,
       );
+      nativeScope = history.scope();
       events = {
         ...page,
         events: this.#managedHistory.rows(this.host.dataDir, managed, page.events, nativeScope),

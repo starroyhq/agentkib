@@ -6,6 +6,7 @@ import {
   useEmbeddedSessionShell,
   useExternalSessionNavigation,
 } from "@agentkib/session-ui";
+import { isSessionListed } from "@agentkib/session-catalog";
 import {
   ComposerPrimaryAction,
   PendingCenter,
@@ -18,6 +19,8 @@ import {
   SessionDetail,
   SessionActivitiesProvider,
   SessionPlatformProvider,
+  WorkerDisplayNameProvider,
+  type WorkerDisplaySession,
 } from "@agentkib/session-ui";
 import {
   createContext,
@@ -79,6 +82,8 @@ export interface EmbeddedConversationProps {
   sessionId?: string;
   readInitialCatalog?: (sessionId: string) => ConversationCatalog | undefined;
   observeCatalog?: (receive: (catalog: ConversationCatalog) => void) => () => void;
+  /** Sidebar-visible sessions kept in sync with the host directory for Worker display names. */
+  sidebarSessions?: readonly WorkerDisplaySession[];
   /** Changes only when the host explicitly requests a conversation refresh. */
   refreshRevision?: number;
   locale: Locale;
@@ -433,26 +438,47 @@ function EmbeddedReader() {
   );
   if (excluded) return null;
   if (id && readable && selected === id)
-    return <SessionReader onOpenSession={props.onSessionChange} />;
-  if (id && preview) {
-    const summary = props.readInitialCatalog?.(id)?.sessions.find((record) => record.id === id);
     return (
-      <SessionDetail
-        layout="desktop"
-        sessionId={id}
-        locale={session.locale}
-        labels={t}
-        jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
-        viewportRef={session.scroll}
-        history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
-        composer={
-          <ReturningConversationComposer
-            id={id}
-            agent={summary?.agent}
-            showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
-          />
-        }
+      <SessionReader
+        onOpenSession={props.onSessionChange}
+        displaySessions={props.sidebarSessions}
       />
+    );
+  if (id && preview) {
+    const initialSessions = props.readInitialCatalog?.(id)?.sessions;
+    const summary = initialSessions?.find((record) => record.id === id);
+    const previewSessions =
+      props.sidebarSessions ??
+      (session.sessions.length
+        ? session.sessions
+        : initialSessions?.filter((record) =>
+            isSessionListed(record, { execution: props.showExecution }),
+          )) ??
+      [];
+    return (
+      <WorkerDisplayNameProvider
+        sessions={previewSessions}
+        leadId={id}
+        untitled={t.untitled}
+        displayTitle={session.displaySessionTitle}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId={id}
+          locale={session.locale}
+          labels={t}
+          jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
+          viewportRef={session.scroll}
+          history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
+          composer={
+            <ReturningConversationComposer
+              id={id}
+              agent={summary?.agent}
+              showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
+            />
+          }
+        />
+      </WorkerDisplayNameProvider>
     );
   }
   return <EmbeddedSessionLoading label={t.loading} />;

@@ -497,6 +497,21 @@ export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
+  WorkerDisplayNameProvider,
+  canonicalWorkerSessionId,
+  createWorkerDisplayNameResolver,
+  resolveWorkerDisplayName,
+  resolveWorkerRoleChangeName,
+  useWorkerDisplayNames,
+  type ResolveWorkerDisplayOptions,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+  type WorkerDisplaySession,
+  type WorkerDisplayTeamMember,
+  type WorkerRoleChangeMember,
+} from "./worker-display-name";
+export {
   WorkerReportCard,
   WorkerReportGroup,
   WORKER_REPLY_COLLAPSE_CHARS,

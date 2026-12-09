@@ -145,6 +145,7 @@ export function DesktopConversationPane({ sessionId }: { sessionId?: string }) {
           sessionId={sessionId}
           readInitialCatalog={cachedConversationCatalog}
           observeCatalog={observeConversationCatalog}
+          sidebarSessions={sessions}
           refreshRevision={conversationRefreshRevision}
           locale={locale}
           showExecution={showExecution}

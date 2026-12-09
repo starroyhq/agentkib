@@ -273,10 +273,10 @@ describe("the desktop directory's shared trailing status slot", () => {
     const mark = view.container.querySelector<HTMLElement>('[data-orchestration="worker"]')!;
     // Not in the part of the row kept for screen readers only: it is there to be seen.
     expect(mark.closest(".sr-only")).toBeNull();
-    expect(mark).toHaveAttribute(
-      "title",
-      tr("sessions.workerOf", { name: "api", lead: "Plan the release" }),
-    );
+    const expectedWorkerOf = tr("sessions.workerOf", { lead: "Plan the release" });
+    expect(expectedWorkerOf).not.toContain("api");
+    expect(expectedWorkerOf).not.toContain("{{");
+    expect(mark).toHaveAttribute("title", expectedWorkerOf);
     expect(visualIndicator(view.container).querySelector("[data-unread]")).not.toBeNull();
     expect(visualIndicator(view.container).querySelector("[data-orchestration]")).toBeNull();
 

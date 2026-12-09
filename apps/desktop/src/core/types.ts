@@ -1313,6 +1313,7 @@ export interface ConversationEvent {
   turn_id?: string;
   message_phase?: MessagePhase;
   claude_update_summary?: import("@agentkib/web-client").ConversationEvent["claude_update_summary"];
+  worker_reports?: import("@agentkib/web-client").ConversationEvent["worker_reports"];
   timestamp?: string;
   /** Present on compaction boundaries. Unknown means the native record did not report a trigger. */
   compaction_trigger?: ConversationCompactionTrigger;

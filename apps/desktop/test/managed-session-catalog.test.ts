@@ -329,6 +329,44 @@ function fixture(
 }
 
 describe("managed directory ownership", () => {
+  it("keeps hidden workspace registrations usable while omitting their catalog rows", async () => {
+    const f = fixture();
+    const shown = path.join(f.root, "shown");
+    mkdirSync(shown);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "shown",
+      shown,
+      "Shown",
+      "healthy",
+      "2026-10-06T00:00:00Z",
+    );
+    const hidden = f.addNative(f.owner.native_id!, "cli");
+    f.addNative("11111111-2222-4333-8444-555555555555", "cli", null, shown);
+    f.sync();
+    f.sync("shown");
+    const readPeer = await f.startRemote();
+    expect((await f.localCatalog()).workspaces.map(({ id }) => id)).toContain("workspace");
+
+    f.store.sql.run(
+      "INSERT INTO workspace_sources(workspace_id,agent,evidence,session_count) VALUES ('shown','','manual',0)",
+    );
+    f.store.sql.run(
+      "INSERT INTO schema_meta(key,value) VALUES ('explicit_workspace_prefill','complete')",
+    );
+
+    for (const catalog of [await f.localCatalog(), await readPeer()]) {
+      expect(catalog.workspaces.map(({ id }) => id)).toEqual(["shown"]);
+      expect(catalog.sessions.map(({ workspace_id }) => workspace_id)).toEqual(["shown"]);
+      expect(catalog.incompleteSources?.every(({ workspaceId }) => workspaceId === "shown")).toBe(
+        true,
+      );
+    }
+    expect(f.store.workspaces.scopeRegistration("workspace")).toBe(f.workspace);
+    expect(f.store.sessions.list("workspace")).toHaveLength(1);
+    expect(existsSync(hidden)).toBe(true);
+  });
+
   it("suppresses a hidden managed alias without requesting its rollout or workspace facts", async () => {
     const f = fixture();
     const nested = path.join(f.workspace, "nested");

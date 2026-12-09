@@ -705,9 +705,14 @@ export class TypeScriptBackend {
       return this.closeAsync(decision).then(() => null);
     }
     if (method === NATIVE_SCAN_ROOT_DISCOVERY)
-      return discoverScanRoots(params.roots, this.environment);
+      return this.#store?.workspaces.explicitCatalog() && params.suggestions !== true
+        ? { candidates: [], errors: [], source_diagnostics: [] }
+        : discoverScanRoots(params.roots, this.environment);
     if (method === NATIVE_CONFIGURED_DISCOVERY)
-      return discoverConfiguredWorkspaces(this.environment);
+      return discoverConfiguredWorkspaces(
+        this.environment,
+        params.suggestions === true || !this.#store?.workspaces.explicitCatalog(),
+      );
     if (method === BACKEND_INITIALIZE) {
       if (typeof params.dataDir !== "string" || !path.isAbsolute(params.dataDir))
         invalid("Backend data directory must be absolute");

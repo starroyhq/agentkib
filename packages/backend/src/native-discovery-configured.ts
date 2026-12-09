@@ -35,7 +35,10 @@ interface ProviderResult {
 }
 
 /** Discovery adapters for providers whose workspace index is independent of conversation history. */
-export function discoverConfiguredWorkspaces(environment: NodeJS.ProcessEnv) {
+export function discoverConfiguredWorkspaces(
+  environment: NodeJS.ProcessEnv,
+  discoverProjects = true,
+) {
   const candidates: DiscoveryCandidate[] = [],
     non_workspace_paths: string[] = [],
     errors: string[] = [],
@@ -108,7 +111,7 @@ export function discoverConfiguredWorkspaces(environment: NodeJS.ProcessEnv) {
     },
   ];
 
-  for (const item of roots) {
+  for (const item of discoverProjects ? roots : []) {
     const started_at = utcNow();
     try {
       const result = item.read(item.path),

@@ -241,6 +241,37 @@ class CatalogRepositoryCache {
 
 const catalogRepositories = new CatalogRepositoryCache();
 
+/** Verify both ends of a linked checkout before using the repository relationship. */
+export function linkedWorkspaceCheckouts(roots: readonly string[]) {
+  const groups = new Set<string>();
+  const linked = new Map<string, { path: string; group: string }>();
+  for (const root of roots) {
+    let primary: Checkout | null;
+    try {
+      primary = readCheckout(root);
+    } catch {
+      continue;
+    }
+    if (!primary || primary.linked) continue;
+    const group = repositoryGroupId(primary.commonDir);
+    groups.add(group);
+    for (const [location, adminDir] of catalogRepositories.read(primary.commonDir).worktrees) {
+      try {
+        const checkout = readCheckout(location);
+        if (
+          checkout?.linked &&
+          pathIdentity(checkout.commonDir) === pathIdentity(primary.commonDir) &&
+          pathIdentity(checkout.gitDir) === pathIdentity(adminDir)
+        )
+          linked.set(location, { path: checkout.root, group });
+      } catch {
+        // Stale or unreadable Git metadata cannot register a directory.
+      }
+    }
+  }
+  return { groups, linked };
+}
+
 export function normalizeOrigin(url: string): string {
   return url
     .trim()

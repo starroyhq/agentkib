@@ -3,6 +3,7 @@ import type { AgentKind, ConversationSessionSummary, WorkspaceSummary } from "@/
 import type { ConversationPanel } from "./conversation-panel-commands";
 import { sessionCollection } from "@agentkib/runtime-protocol";
 import { isSessionListed } from "./session-catalog";
+import type { HostSessionProjectAgent } from "./worker-drawer-dnd";
 
 export type RequestedConversationPanel = { sessionId: string; panel: ConversationPanel };
 export type HistoryContinuationRequest = {
@@ -19,7 +20,10 @@ export type TerminalEntryRegistration = {
 export type SessionRecordFilter = "current" | "archived" | "metadata" | "all";
 
 const SESSION_DIRECTORY_ORDER_STORAGE_KEY = "agentkib.session-directory-order";
-const SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY = "agentkib.session-directory-collapsed-leads";
+const RETIRED_COLLAPSED_LEADS_STORAGE_KEY = "agentkib.session-directory-collapsed-leads";
+const WORKER_DRAWER_HEIGHT_STORAGE_KEY = "agentkib.worker-drawer-height";
+const MIN_SAVED_DRAWER_HEIGHT = 120;
+const MAX_SAVED_DRAWER_HEIGHT = 600;
 
 export function normalizeDirectoryOrder(savedOrder: string[], availableIds: string[]) {
   const available = new Set(availableIds);
@@ -118,35 +122,38 @@ function persistSessionDirectoryOrder(
   );
 }
 
-function initialCollapsedLeads(): Record<string, boolean> {
+function initialWorkerDrawerHeight(): number | undefined {
   try {
-    const value = localStorage?.getItem(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY);
-    if (!value) return {};
-    const parsed: unknown = JSON.parse(value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const entries = Object.entries(parsed);
-    const collapsed = Object.fromEntries(
-      entries.flatMap(([id, collapsed]) =>
-        collapsed === true && isLocalDirectoryId(id) ? [[id, true]] : [],
-      ),
-    );
-    if (entries.some(([id]) => !isLocalDirectoryId(id)))
-      storeDirectoryPreference(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY, collapsed);
-    return collapsed;
+    const value = localStorage?.getItem(WORKER_DRAWER_HEIGHT_STORAGE_KEY);
+    if (!value) return undefined;
+    const parsed = Number(JSON.parse(value));
+    if (!Number.isFinite(parsed)) return undefined;
+    return Math.max(MIN_SAVED_DRAWER_HEIGHT, Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(parsed)));
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-function persistCollapsedLeads(collapsedLeads: Record<string, boolean>) {
-  const active = Object.fromEntries(
-    Object.entries(collapsedLeads).filter(([id, collapsed]) => collapsed && isLocalDirectoryId(id)),
+function persistWorkerDrawerHeight(height: number) {
+  const clamped = Math.max(
+    MIN_SAVED_DRAWER_HEIGHT,
+    Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(height)),
   );
-  storeDirectoryPreference(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY, active);
+  storeDirectoryPreference(WORKER_DRAWER_HEIGHT_STORAGE_KEY, clamped);
 }
 
+// Compatibility: Remove legacy collapsed-leads preference key after P29 retired sidebar subtrees.
+function removeRetiredCollapsedLeads() {
+  try {
+    localStorage?.removeItem(RETIRED_COLLAPSED_LEADS_STORAGE_KEY);
+  } catch {
+    // Best-effort cleanup of retired desktop worker-tree preference.
+  }
+}
+
+removeRetiredCollapsedLeads();
 const initialDirectoryOrder = initialSessionDirectoryOrder();
-const initialLeadCollapse = initialCollapsedLeads();
+const initialDrawerHeight = initialWorkerDrawerHeight();
 
 // View-only state survives navigation, but never persists transcript content to disk.
 export const useSessionViewStore = create<{
@@ -159,7 +166,6 @@ export const useSessionViewStore = create<{
   /** Also list conversation-only sessions with no project folder (Codex projectless/rootless). */
   collections: boolean;
   collapsed: Record<string, boolean>;
-  collapsedLeads: Record<string, boolean>;
   expandedProjects: Record<string, boolean>;
   workspaceOrder: string[];
   sessionOrder: Record<string, string[]>;
@@ -170,6 +176,10 @@ export const useSessionViewStore = create<{
   creatingFrom?: { workspaceId: string; agent: string; remote?: true };
   requestedPanel?: RequestedConversationPanel;
   historyContinuation?: HistoryContinuationRequest;
+  workerDrawerOpen: boolean;
+  workerDrawerHeight?: number;
+  workerDrawerFocusTick: number;
+  activeSessionProjectAgent?: HostSessionProjectAgent;
   requestHistoryContinuation: (request: HistoryContinuationRequest) => void;
   closeHistoryContinuation: (request: HistoryContinuationRequest) => void;
   terminalEntry?: TerminalEntryRegistration;
@@ -181,6 +191,14 @@ export const useSessionViewStore = create<{
     creating: boolean,
     from?: { workspaceId: string; agent: string; remote?: true },
   ) => void;
+  setWorkerDrawerOpen: (open: boolean) => void;
+  openWorkerDrawer: (options?: { focus?: boolean }) => void;
+  setWorkerDrawerHeight: (height: number) => void;
+  setActiveSessionProjectAgent: (info: HostSessionProjectAgent | undefined) => void;
+  updateActiveSessionLeadStatus: (
+    sessionId: string,
+    status: { leadCapable?: boolean; leadUnavailableReason?: string | null },
+  ) => void;
   revealSession: (session: ConversationSessionSummary) => void;
   setAgent: (agent: AgentKind | "all") => void;
   setHost: (host: string) => void;
@@ -189,7 +207,6 @@ export const useSessionViewStore = create<{
   setExecution: (execution: boolean) => void;
   setCollections: (collections: boolean) => void;
   toggleWorkspace: (id: string) => void;
-  toggleLead: (id: string) => void;
   toggleProjectSessions: (id: string) => void;
   /** A session the directory still has to reveal; its group may be its repository's. */
   revealedSessionId?: string;
@@ -206,12 +223,15 @@ export const useSessionViewStore = create<{
   execution: false,
   collections: false,
   collapsed: {},
-  collapsedLeads: initialLeadCollapse,
   expandedProjects: {},
   ...initialDirectoryOrder,
   scrollTop: 0,
   creatingConversation: false,
   newSessionFocus: 0,
+  workerDrawerOpen: false,
+  workerDrawerHeight: initialDrawerHeight,
+  workerDrawerFocusTick: 0,
+  activeSessionProjectAgent: undefined,
   requestHistoryContinuation: (historyContinuation) => set({ historyContinuation }),
   closeHistoryContinuation: (request) =>
     set((state) =>
@@ -225,17 +245,67 @@ export const useSessionViewStore = create<{
     set((state) => (state.terminalEntry === entry ? { terminalEntry: undefined } : {})),
   setCreatingConversation: (creatingConversation, creatingFrom) =>
     set({ creatingConversation, creatingFrom }),
+  setWorkerDrawerOpen: (workerDrawerOpen) => set({ workerDrawerOpen }),
+  openWorkerDrawer: (options) =>
+    set((state) => ({
+      workerDrawerOpen: true,
+      workerDrawerFocusTick: options?.focus
+        ? state.workerDrawerFocusTick + 1
+        : state.workerDrawerFocusTick,
+    })),
+  setWorkerDrawerHeight: (height) => {
+    const clamped = Math.max(
+      MIN_SAVED_DRAWER_HEIGHT,
+      Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(height)),
+    );
+    persistWorkerDrawerHeight(clamped);
+    set({ workerDrawerHeight: clamped });
+  },
+  setActiveSessionProjectAgent: (next) =>
+    set((state) => {
+      if (!next) return { activeSessionProjectAgent: undefined };
+      const current = state.activeSessionProjectAgent;
+      if (current?.sessionId === next.sessionId) {
+        return {
+          activeSessionProjectAgent: {
+            ...current,
+            ...next,
+          },
+        };
+      }
+      return { activeSessionProjectAgent: next };
+    }),
+  updateActiveSessionLeadStatus: (sessionId, status) =>
+    set((state) => {
+      const current = state.activeSessionProjectAgent;
+      if (current?.sessionId === sessionId) {
+        if (
+          current.leadCapable === status.leadCapable &&
+          current.leadUnavailableReason === status.leadUnavailableReason
+        ) {
+          return state;
+        }
+        return {
+          activeSessionProjectAgent: {
+            ...current,
+            leadCapable: status.leadCapable,
+            leadUnavailableReason: status.leadUnavailableReason,
+          },
+        };
+      }
+      return {
+        activeSessionProjectAgent: {
+          sessionId,
+          leadCapable: status.leadCapable,
+          leadUnavailableReason: status.leadUnavailableReason,
+        },
+      };
+    }),
   revealSession: (session) => {
     if (!isSessionListed(session, { execution: get().execution })) return;
     if (!get().collections && sessionCollection(session.workspace_id)) return;
     set((state) => {
-      const leadId =
-        session.orchestration?.role === "worker" ? session.orchestration.leadId : undefined;
-      let collapsedLeads = state.collapsedLeads;
-      if (leadId && state.collapsedLeads[leadId]) {
-        collapsedLeads = { ...state.collapsedLeads, [leadId]: false };
-        persistCollapsedLeads(collapsedLeads);
-      }
+      const isWorker = session.orchestration?.role === "worker";
       return {
         host:
           state.host === "all" || state.host === (session.remote?.host_id ?? "local")
@@ -251,7 +321,7 @@ export const useSessionViewStore = create<{
             : state.filter,
         unreadOnly: state.unreadOnly && session.readState?.status === "unread",
         collapsed: { ...state.collapsed, [session.workspace_id]: false },
-        collapsedLeads,
+        workerDrawerOpen: isWorker ? true : state.workerDrawerOpen,
         revealedSessionId: session.id,
       };
     });
@@ -268,12 +338,6 @@ export const useSessionViewStore = create<{
     set((state) => ({
       expandedProjects: { ...state.expandedProjects, [id]: !state.expandedProjects[id] },
     })),
-  toggleLead: (id) =>
-    set((state) => {
-      const collapsedLeads = { ...state.collapsedLeads, [id]: !state.collapsedLeads[id] };
-      persistCollapsedLeads(collapsedLeads);
-      return { collapsedLeads };
-    }),
   expandRevealed: (groupId) =>
     set((state) => ({
       revealedSessionId: undefined,

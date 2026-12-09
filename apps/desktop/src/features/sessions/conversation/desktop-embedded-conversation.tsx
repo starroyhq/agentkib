@@ -58,9 +58,11 @@ import {
   connectionManagementUnavailableReason,
   resolveSessionProvider,
   sessionConnectionPanels,
+  sessionProviderControlsDisabled,
   useSessionPlatform,
   webLayoutCopy,
 } from "@agentkib/session-ui";
+import { useSessionViewStore } from "../session-view-store";
 import { sessionCopy } from "./session-copy";
 import { useDesktopSessionPlatform } from "./session-platform";
 
@@ -132,6 +134,25 @@ function EmbeddedShell() {
     session.current?.id === session.selected ? session.current : undefined,
     session.capabilities,
   );
+  const providerDisabled = sessionProviderControlsDisabled(
+    session.access,
+    session.current?.id === session.selected ? session.current.agent : undefined,
+    session.capabilities?.sessionId === session.selected ? session.capabilities.reason : undefined,
+  );
+  useEffect(() => {
+    const selectedId = session.selected;
+    const reportedProjectAgent =
+      selectedId && session.capabilities?.sessionId === selectedId
+        ? session.capabilities.provider?.projectAgent
+        : undefined;
+    if (!selectedId || !reportedProjectAgent) return;
+    useSessionViewStore.getState().setActiveSessionProjectAgent({
+      sessionId: selectedId,
+      lead: reportedProjectAgent.lead === true,
+      worker: reportedProjectAgent.worker === true,
+      providerDisabled,
+    });
+  }, [session.selected, session.capabilities, providerDisabled]);
   const terminal = sessionConnectionPanels(provider?.connection?.kind, platform)?.terminal;
   const terminalUnavailable = connectionManagementUnavailableReason(session.access, session.locale);
   const { sessionId } = props;

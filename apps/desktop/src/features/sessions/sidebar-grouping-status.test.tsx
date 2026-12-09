@@ -48,6 +48,7 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
   beforeEach(() => {
     initializeI18n("zh-CN");
     localStorage.removeItem("agentkib.session-directory-collapsed-leads");
+    localStorage.removeItem("agentkib.worker-drawer-height");
     useSessionViewStore.setState({
       agent: "all",
       host: "all",
@@ -55,11 +56,14 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
       unreadOnly: false,
       execution: false,
       collapsed: {},
-      collapsedLeads: {},
       workspaceOrder: [],
       sessionOrder: {},
       scrollTop: 0,
       requestedPanel: undefined,
+      workerDrawerOpen: false,
+      workerDrawerHeight: undefined,
+      workerDrawerFocusTick: 0,
+      activeSessionProjectAgent: undefined,
     });
   });
   afterEach(cleanup);
@@ -85,7 +89,7 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
     expect(container.querySelector('[data-terminal="true"]')).not.toBeNull();
   });
 
-  it("groups same-workspace workers directly beneath their Lead, supports collapse/expand, and keeps paused lead amber", () => {
+  it("keeps same-workspace workers out of the upper tree, shows them in the bottom drawer, and keeps paused lead amber", () => {
     const workerA = makeSession({
       id: "worker-a",
       title: "Worker A",
@@ -131,7 +135,7 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
         agent: "all",
         filter: "current",
       }),
-      selected: standalone,
+      selected: lead,
       selectedWorkspace: workspace,
       statuses: [],
       errors: {},
@@ -154,39 +158,27 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
       retryWorkspaces: vi.fn(),
     } as unknown as ReturnType<typeof useSessionHub>);
 
-    const { container, unmount } = render(<SessionDirectory />);
-    const workerGroup = container.querySelector<HTMLElement>('[data-lead-workers-group="lead-1"]')!;
-    expect(workerGroup).not.toBeNull();
-    expect(within(workerGroup).getByText("Worker A")).toBeVisible();
+    const { container } = render(<SessionDirectory />);
+    const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    expect(container.querySelector('[data-lead-workers-group="lead-1"]')).toBeNull();
+    expect(container.querySelector('[data-lead-workers-toggle="lead-1"]')).toBeNull();
+    expect(within(upperTree).queryByText("Worker A")).toBeNull();
     expect(
       container.querySelector('[data-orchestration="lead"][data-paused="true"]'),
     ).not.toBeNull();
+    expect(upperTree.querySelector('[data-lead-worker-count="1"]')).not.toBeNull();
 
-    const toggle = container.querySelector<HTMLButtonElement>(
-      '[data-lead-workers-toggle="lead-1"]',
-    )!;
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(toggle).toHaveAttribute("aria-label", toggleLeadWorkersLabel(1, true, "zh-CN"));
-    fireEvent.click(toggle);
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const toggle = within(drawer).getByRole("button", { name: /Worker \(1\)/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveAttribute("aria-label", toggleLeadWorkersLabel(1, false, "zh-CN"));
-    expect(container.querySelector('[data-lead-workers-group="lead-1"]')).toBeNull();
-    expect(useSessionViewStore.getState().collapsedLeads["lead-1"]).toBe(true);
-    expect(
-      JSON.parse(localStorage.getItem("agentkib.session-directory-collapsed-leads") ?? "{}"),
-    ).toEqual({ "lead-1": true });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(within(drawer).getByText("Worker A")).toBeVisible();
 
-    // Collapse state survives remounting (navigation away and back).
-    unmount();
-    const remounted = render(<SessionDirectory />);
-    expect(remounted.container.querySelector('[data-lead-workers-group="lead-1"]')).toBeNull();
-    expect(
-      remounted.container.querySelector('[data-lead-workers-toggle="lead-1"]'),
-    ).toHaveAttribute("aria-expanded", "false");
-
-    // Deep-linking to a nested Worker expands its collapsed Lead.
+    // Deep-linking to a Worker opens the bottom Worker drawer.
+    useSessionViewStore.setState({ workerDrawerOpen: false });
     useSessionViewStore.getState().revealSession(workerA);
-    expect(useSessionViewStore.getState().collapsedLeads["lead-1"]).toBe(false);
+    expect(useSessionViewStore.getState().workerDrawerOpen).toBe(true);
   });
 
   it("provides localized toggle labels across all four supported locales", () => {

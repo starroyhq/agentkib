@@ -57,7 +57,11 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
+export {
+  resolveSessionProvider,
+  sessionProviderControlsDisabled,
+  sessionProviderPolicyDisabled,
+} from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -179,6 +183,10 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export {
+  WorkerRoleEditor,
+  type WorkerRoleEditorComponents,
+} from "./conversation/sessions/worker-role-editor";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,
@@ -592,6 +600,7 @@ export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session
 export {
   formatShortRelativeTime,
   projectAgentCopy,
+  workerModelSummary,
   type ProjectAgentCopy,
 } from "./project-agent-copy";
 export {

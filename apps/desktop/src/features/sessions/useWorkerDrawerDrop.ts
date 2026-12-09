@@ -1,0 +1,622 @@
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
+import {
+  extractProjectAgentFailure,
+  isWorkspaceResumeRefusal,
+  projectAgentCopy,
+} from "@agentkib/session-ui";
+import type {
+  ProjectAgentLeadEligibility,
+  ProjectAgentState,
+  ProjectAgentWorkerEligibility,
+} from "@agentkib/web-client";
+import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
+import {
+  hasProjectAgentControl,
+  requestProjectAgentControl,
+} from "./conversation/features/sessions/project-agent-adapter";
+import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
+import { useI18n } from "@/core/useI18n";
+import { displaySessionTitle } from "@/features/workspace/session-title";
+import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
+import { workerAssignmentCopy } from "./worker-assignment-copy";
+import { workerDrawerCopy } from "./worker-drawer-copy";
+import {
+  canLocallyAssignToDrawer,
+  WORKER_ASSIGN_MIME,
+  WORKER_REMOVE_MIME,
+  type DrawerProviderAccess,
+  type WorkerDrawerDragPayload,
+  type WorkerDrawerModel,
+} from "./worker-drawer-dnd";
+
+type AssignmentOptionCandidate = {
+  sessionId: string;
+  reason: string | null;
+  assigned?: boolean;
+  eligibility?: ProjectAgentWorkerEligibility;
+};
+
+type AssignmentOptionsResult = {
+  capable: boolean;
+  remaining: number;
+  reason?: string | null;
+  eligibility?: ProjectAgentLeadEligibility;
+  candidates: AssignmentOptionCandidate[];
+};
+
+type CachedAssignCheck = {
+  dragId: number;
+  leadId: string;
+  candidateId: string;
+  status: "pending" | "allowed" | "denied";
+  needsCandidateResume: boolean;
+  needsLeadResume: boolean;
+  promise: Promise<{
+    allowed: boolean;
+    needsCandidateResume: boolean;
+    needsLeadResume: boolean;
+  }>;
+};
+
+const COLLAPSED_HOVER_EXPAND_MS = 350;
+const OVER_TEN_NOTICE_MS = 5000;
+
+function candidateReasonOf(candidate: AssignmentOptionCandidate | undefined): string | null {
+  if (!candidate || candidate.assigned) return null;
+  if (candidate.eligibility) {
+    return candidate.eligibility.availability.available
+      ? null
+      : candidate.eligibility.availability.reason;
+  }
+  return candidate.reason ?? null;
+}
+
+function evaluateOptions(
+  result: Partial<AssignmentOptionsResult> | null | undefined,
+  candidateIds: readonly string[],
+): {
+  allowed: boolean;
+  needsCandidateResume: boolean;
+  needsLeadResume: boolean;
+} {
+  if (
+    !result ||
+    typeof result.capable !== "boolean" ||
+    typeof result.remaining !== "number" ||
+    !Array.isArray(result.candidates)
+  ) {
+    return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
+  }
+  const leadReason =
+    result.eligibility && !result.eligibility.availability.available
+      ? result.eligibility.availability.reason
+      : !result.capable
+        ? (result.reason ?? "lead-not-controllable")
+        : null;
+  const needsLeadResume = isWorkspaceResumeRefusal(leadReason);
+  const leadOk = (result.capable || needsLeadResume) && result.reason !== "delegation-paused";
+  if (!leadOk || result.remaining <= 0) {
+    return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
+  }
+  const candidate = result.candidates.find((item) => candidateIds.includes(item.sessionId));
+  if (!candidate || candidate.assigned) {
+    return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
+  }
+  const reason = candidateReasonOf(candidate);
+  const needsCandidateResume = isWorkspaceResumeRefusal(reason);
+  if (reason && !needsCandidateResume) {
+    return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
+  }
+  return { allowed: true, needsCandidateResume, needsLeadResume };
+}
+
+export function useWorkerDrawerDrop({
+  model,
+  sessions,
+  workspaces,
+  access,
+  targetGroupId,
+  drawerOpen,
+  setDrawerOpen,
+  getWorkerDetail,
+  onChanged,
+  onStatusChanged,
+}: {
+  model: WorkerDrawerModel;
+  sessions: readonly ConversationSessionSummary[];
+  workspaces: readonly WorkspaceSummary[];
+  access?: DrawerProviderAccess;
+  targetGroupId?: string;
+  drawerOpen: boolean;
+  setDrawerOpen: (open: boolean) => void;
+  getWorkerDetail?: (
+    leadId: string,
+    workerId: string,
+  ) => ProjectAgentState["workers"][number] | undefined;
+  onChanged: () => void | Promise<void>;
+  onStatusChanged?: () => void;
+}) {
+  const { locale, tr } = useI18n();
+  const dialogs = useOptionalAppDialogs();
+  const copy = workerDrawerCopy[locale];
+  const assignCopy = workerAssignmentCopy[locale];
+  const management = projectAgentCopy(locale);
+
+  const activeDragRef = useRef<WorkerDrawerDragPayload | null>(null);
+  const [activeDrag, setActiveDrag] = useState<WorkerDrawerDragPayload | null>(null);
+  const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
+  const [upperRemoveActive, setUpperRemoveActive] = useState(false);
+  const [transientOverTenNotice, setTransientOverTenNotice] = useState(false);
+  const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
+
+  const lockRef = useRef(false);
+  const [operationBusy, setOperationBusy] = useState(false);
+  const dragSeqRef = useRef(0);
+  const assignCheckRef = useRef<CachedAssignCheck | null>(null);
+  const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(hoverExpandTimerRef.current);
+      clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  const clearHoverExpand = useCallback(() => {
+    clearTimeout(hoverExpandTimerRef.current);
+    hoverExpandTimerRef.current = undefined;
+  }, []);
+
+  const showTransientOverTen = useCallback(() => {
+    clearTimeout(noticeTimerRef.current);
+    setTransientOverTenNotice(true);
+    noticeTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setTransientOverTenNotice(false);
+    }, OVER_TEN_NOTICE_MS);
+  }, []);
+
+  const finishWorkerDrag = useCallback(() => {
+    clearHoverExpand();
+    activeDragRef.current = null;
+    assignCheckRef.current = null;
+    setActiveDrag(null);
+    setDrawerDropState("idle");
+    setUpperRemoveActive(false);
+  }, [clearHoverExpand]);
+
+  const prefetchAssignOptions = useCallback(
+    (leadId: string, candidate: ConversationSessionSummary, dragId: number) => {
+      const candidateIds = [candidate.id, ...(candidate.indexedSessionIds ?? [])];
+      if (!hasProjectAgentControl()) {
+        const denied = Promise.resolve({
+          allowed: false,
+          needsCandidateResume: false,
+          needsLeadResume: false,
+        });
+        assignCheckRef.current = {
+          dragId,
+          leadId,
+          candidateId: candidate.id,
+          status: "denied",
+          needsCandidateResume: false,
+          needsLeadResume: false,
+          promise: denied,
+        };
+        return;
+      }
+      const promise = requestProjectAgentControl({
+        operation: "lead-assignment-options",
+        sessionId: leadId,
+        candidateIds,
+      }).then(
+        (value) => evaluateOptions(value as Partial<AssignmentOptionsResult> | null, candidateIds),
+        () => ({ allowed: false, needsCandidateResume: false, needsLeadResume: false }),
+      );
+      const entry: CachedAssignCheck = {
+        dragId,
+        leadId,
+        candidateId: candidate.id,
+        status: "pending",
+        needsCandidateResume: false,
+        needsLeadResume: false,
+        promise,
+      };
+      assignCheckRef.current = entry;
+      void promise.then((outcome) => {
+        if (assignCheckRef.current !== entry) return;
+        entry.status = outcome.allowed ? "allowed" : "denied";
+        entry.needsCandidateResume = outcome.needsCandidateResume;
+        entry.needsLeadResume = outcome.needsLeadResume;
+        if (!outcome.allowed && mountedRef.current) {
+          setDrawerDropState((current) => (current === "valid" ? "invalid" : current));
+        }
+      });
+    },
+    [],
+  );
+
+  const startAssignDrag = useCallback(
+    (event: DragEvent, session: ConversationSessionSummary, groupId: string) => {
+      const dragId = ++dragSeqRef.current;
+      const payload: WorkerDrawerDragPayload = { kind: "assign", session, groupId };
+      activeDragRef.current = payload;
+      setActiveDrag(payload);
+      try {
+        event.dataTransfer.setData(
+          WORKER_ASSIGN_MIME,
+          JSON.stringify({ sessionId: session.id, groupId }),
+        );
+      } catch {
+        // Synthetic tests may supply a partial dataTransfer object.
+      }
+      if (
+        !lockRef.current &&
+        canLocallyAssignToDrawer({
+          dragged: session,
+          draggedGroupId: groupId,
+          model,
+          sessions,
+          workspaces,
+          access,
+          targetGroupId,
+        }) &&
+        model.kind !== "hidden" &&
+        model.kind !== "disabled"
+      ) {
+        prefetchAssignOptions(model.ownerLead.id, session, dragId);
+      } else {
+        assignCheckRef.current = null;
+      }
+    },
+    [access, model, prefetchAssignOptions, sessions, targetGroupId, workspaces],
+  );
+
+  const startRemoveDrag = useCallback(
+    (event: DragEvent, leadId: string, worker: ConversationSessionSummary) => {
+      if (lockRef.current || inFlightWorkerId === worker.id) {
+        event.preventDefault();
+        return;
+      }
+      const payload: WorkerDrawerDragPayload = { kind: "remove", leadId, worker };
+      activeDragRef.current = payload;
+      setActiveDrag(payload);
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData(
+          WORKER_REMOVE_MIME,
+          JSON.stringify({ leadId, workerId: worker.id }),
+        );
+      } catch {
+        // Synthetic tests may supply a partial dataTransfer object.
+      }
+    },
+    [inFlightWorkerId],
+  );
+
+  const canAcceptCurrentAssign = useCallback((): boolean => {
+    if (lockRef.current) return false;
+    const drag = activeDragRef.current;
+    if (!drag || drag.kind !== "assign") return false;
+    if (model.kind === "hidden" || model.kind === "disabled") return false;
+    const locallyOk = canLocallyAssignToDrawer({
+      dragged: drag.session,
+      draggedGroupId: drag.groupId,
+      model,
+      sessions,
+      workspaces,
+      access,
+      targetGroupId,
+    });
+    if (!locallyOk) return false;
+    const cached = assignCheckRef.current;
+    if (
+      cached &&
+      cached.leadId === model.ownerLead.id &&
+      cached.candidateId === drag.session.id &&
+      cached.status === "denied"
+    ) {
+      return false;
+    }
+    return true;
+  }, [access, model, sessions, targetGroupId, workspaces]);
+
+  const handleDrawerDragOver = useCallback(
+    (event: DragEvent) => {
+      const drag = activeDragRef.current;
+      if (!drag) return;
+      if (drag.kind === "remove") {
+        // Dropping a worker back inside the drawer cancels silently.
+        clearHoverExpand();
+        event.dataTransfer.dropEffect = "none";
+        setDrawerDropState("idle");
+        return;
+      }
+      event.preventDefault();
+      if (!canAcceptCurrentAssign()) {
+        clearHoverExpand();
+        event.dataTransfer.dropEffect = "none";
+        setDrawerDropState("invalid");
+        return;
+      }
+      event.dataTransfer.dropEffect = "move";
+      setDrawerDropState("valid");
+      if (!drawerOpen && hoverExpandTimerRef.current === undefined) {
+        hoverExpandTimerRef.current = setTimeout(() => {
+          hoverExpandTimerRef.current = undefined;
+          if (mountedRef.current && activeDragRef.current?.kind === "assign") {
+            setDrawerOpen(true);
+          }
+        }, COLLAPSED_HOVER_EXPAND_MS);
+      }
+    },
+    [canAcceptCurrentAssign, clearHoverExpand, drawerOpen, setDrawerOpen],
+  );
+
+  const handleDrawerDragLeave = useCallback(
+    (event: DragEvent) => {
+      const nextTarget = event.relatedTarget as Node | null;
+      if (nextTarget && event.currentTarget.contains(nextTarget)) return;
+      clearHoverExpand();
+      setDrawerDropState("idle");
+    },
+    [clearHoverExpand],
+  );
+
+  const handleDrawerDrop = useCallback(
+    async (event: DragEvent) => {
+      const drag = activeDragRef.current;
+      const cachedCheck = assignCheckRef.current;
+      clearHoverExpand();
+      setDrawerDropState("idle");
+      if (!drag || drag.kind !== "assign") return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (!canAcceptCurrentAssign() || model.kind === "hidden" || model.kind === "disabled") {
+        finishWorkerDrag();
+        return;
+      }
+
+      if (!hasProjectAgentControl()) {
+        finishWorkerDrag();
+        return;
+      }
+
+      const targetLead = model.ownerLead;
+      const previousCount = model.workers.length;
+      const draggedSession = drag.session;
+      const wasLead = targetLead.orchestration?.role === "lead";
+      finishWorkerDrag();
+
+      // Acquire single-flight lock synchronously (D-1).
+      if (lockRef.current) return;
+      lockRef.current = true;
+      setOperationBusy(true);
+      const stillCurrent = () => mountedRef.current;
+      try {
+        const candidateIds = [draggedSession.id, ...(draggedSession.indexedSessionIds ?? [])];
+        const check =
+          cachedCheck &&
+          cachedCheck.leadId === targetLead.id &&
+          cachedCheck.candidateId === draggedSession.id
+            ? await cachedCheck.promise
+            : await requestProjectAgentControl({
+                operation: "lead-assignment-options",
+                sessionId: targetLead.id,
+                candidateIds,
+              }).then(
+                (value) =>
+                  evaluateOptions(value as Partial<AssignmentOptionsResult> | null, candidateIds),
+                () => ({ allowed: false, needsCandidateResume: false, needsLeadResume: false }),
+              );
+        if (!stillCurrent() || !check.allowed) return;
+
+        // D-5: first assignment into non-lead session must show existing first-assignment confirm.
+        if (!wasLead) {
+          if (!dialogs) return;
+          const accepted = await dialogs.confirm({
+            title: copy.firstAssignTitle,
+            description: assignCopy.firstAssignment,
+            confirmLabel: management.confirm,
+            cancelLabel: tr("common.cancel"),
+          });
+          if (!accepted || !stillCurrent()) return;
+        }
+
+        // D-5: Codex workspace resume confirmation when needed.
+        let workspaceResumeTickets: Record<string, string> | undefined;
+        const resumeSessions: { id: string; title: string }[] = [];
+        if (check.needsLeadResume) {
+          resumeSessions.push({
+            id: targetLead.id,
+            title: displaySessionTitle(targetLead.title, tr),
+          });
+        }
+        if (check.needsCandidateResume) {
+          resumeSessions.push({
+            id: draggedSession.id,
+            title: displaySessionTitle(draggedSession.title, tr),
+          });
+        }
+        if (resumeSessions.length > 0) {
+          if (!dialogs) return;
+          workspaceResumeTickets = await createWorkspaceResumeConfirmation(dialogs.confirm)(
+            {
+              operation: "lead-assign-workers",
+              sessionId: targetLead.id,
+              workers: [draggedSession.id],
+            },
+            resumeSessions,
+            locale,
+            stillCurrent,
+          );
+          if (!workspaceResumeTickets || !stillCurrent()) return;
+        }
+
+        // D-2: non-optimistic assign; wait for host receipt then refresh directory.
+        await requestProjectAgentControl({
+          operation: "lead-assign-workers",
+          sessionId: targetLead.id,
+          workers: [draggedSession.id],
+          ...(workspaceResumeTickets ? { workspaceResumeTickets } : {}),
+        });
+        await onChanged();
+        onStatusChanged?.();
+        if (previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD && mountedRef.current) {
+          showTransientOverTen();
+        }
+      } catch (error) {
+        if (dialogs && mountedRef.current) {
+          const parsed = extractProjectAgentFailure(error, locale);
+          void dialogs.notify({ description: parsed.phrase });
+        }
+      } finally {
+        lockRef.current = false;
+        if (mountedRef.current) setOperationBusy(false);
+      }
+    },
+    [
+      assignCopy.firstAssignment,
+      canAcceptCurrentAssign,
+      clearHoverExpand,
+      copy.firstAssignTitle,
+      dialogs,
+      finishWorkerDrag,
+      locale,
+      management.confirm,
+      model,
+      onChanged,
+      onStatusChanged,
+      showTransientOverTen,
+      tr,
+    ],
+  );
+
+  const requestRemoveWorker = useCallback(
+    async (
+      leadId: string,
+      worker: ConversationSessionSummary,
+      detail?: ProjectAgentState["workers"][number],
+    ): Promise<void> => {
+      if (lockRef.current || !dialogs) return;
+      if (!hasProjectAgentControl()) return;
+
+      lockRef.current = true;
+      setOperationBusy(true);
+      setInFlightWorkerId(worker.id);
+      try {
+        const title = displaySessionTitle(worker.title, tr);
+        const liveDetail = detail ?? getWorkerDetail?.(leadId, worker.id);
+        const liveStatus = liveDetail?.status;
+        const catalogStatus = worker.continuation?.status;
+        const isActiveStatus = (value: string | undefined) =>
+          value === "running" ||
+          value === "starting" ||
+          value === "awaiting-approval" ||
+          value === "waiting-input";
+        const hasRunningTurn =
+          liveDetail?.stopEnabled === true ||
+          isActiveStatus(liveStatus) ||
+          isActiveStatus(catalogStatus) ||
+          worker.externalTurn?.status === "running";
+        const baseDescription = management.removeConfirm(title);
+        const description = `${baseDescription} ${
+          hasRunningTurn ? copy.removeRunningNote : copy.removePendingNote
+        }`;
+        const accepted = await dialogs.confirm({
+          title: management.removeWorker,
+          description,
+          tone: "destructive",
+          confirmLabel: management.removeWorker,
+          cancelLabel: management.cancel,
+        });
+        if (!accepted || !mountedRef.current) return;
+
+        await requestProjectAgentControl({
+          operation: "lead-worker-remove",
+          sessionId: leadId,
+          worker: worker.id,
+        });
+        await onChanged();
+        onStatusChanged?.();
+      } catch (error) {
+        if (mountedRef.current) {
+          const parsed = extractProjectAgentFailure(error, locale);
+          void dialogs.notify({ description: parsed.phrase });
+        }
+      } finally {
+        lockRef.current = false;
+        if (mountedRef.current) {
+          setOperationBusy(false);
+          setInFlightWorkerId(undefined);
+        }
+      }
+    },
+    [
+      copy.removePendingNote,
+      copy.removeRunningNote,
+      dialogs,
+      getWorkerDetail,
+      locale,
+      management,
+      onChanged,
+      onStatusChanged,
+      tr,
+    ],
+  );
+
+  const handleUpperDragOver = useCallback((event: DragEvent) => {
+    const drag = activeDragRef.current;
+    if (!drag || drag.kind !== "remove") return;
+    if (lockRef.current) {
+      event.dataTransfer.dropEffect = "none";
+      setUpperRemoveActive(false);
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    setUpperRemoveActive(true);
+  }, []);
+
+  const handleUpperDragLeave = useCallback((event: DragEvent) => {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && event.currentTarget.contains(nextTarget)) return;
+    setUpperRemoveActive(false);
+  }, []);
+
+  const handleUpperDrop = useCallback(
+    (event: DragEvent) => {
+      const drag = activeDragRef.current;
+      if (!drag || drag.kind !== "remove") return;
+      event.preventDefault();
+      event.stopPropagation();
+      finishWorkerDrag();
+      void requestRemoveWorker(drag.leadId, drag.worker);
+    },
+    [finishWorkerDrag, requestRemoveWorker],
+  );
+
+  return {
+    activeDrag,
+    drawerDropState,
+    upperRemoveActive,
+    operationBusy,
+    inFlightWorkerId,
+    transientOverTenNotice,
+    startAssignDrag,
+    startRemoveDrag,
+    finishWorkerDrag,
+    handleDrawerDragOver,
+    handleDrawerDragLeave,
+    handleDrawerDrop,
+    handleUpperDragOver,
+    handleUpperDragLeave,
+    handleUpperDrop,
+    requestRemoveWorker,
+  };
+}

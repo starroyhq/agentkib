@@ -1278,6 +1278,8 @@ export interface ConversationSessionSummary {
   forked_from_session_id?: string;
   availability: SessionAvailability;
   worktree?: SessionWorktree;
+  /** Stable Provider roles when the host includes them in the catalog. */
+  projectAgent?: import("@agentkib/runtime-protocol").SessionProjectAgentCapabilities;
   /** A Project Agent, or a Worker one directs; absent otherwise and on older hosts. */
   orchestration?: SessionOrchestration;
 }

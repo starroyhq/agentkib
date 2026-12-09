@@ -10,6 +10,7 @@ import {
   type Live,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
+import { duplicateConversationBlocks } from "@agentkib/conversation-state";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 
 beforeEach(() => sessionStorage.clear());
@@ -97,6 +98,7 @@ async function fixture(execution = false, agent = "claude-code") {
     type = "snapshot",
     payload: unknown = { live: live() },
     sessionId = "first",
+    runtimeBootId = "runtime",
   ) =>
     act(() => {
       streams.get(sessionId)!.event(
@@ -105,7 +107,7 @@ async function fixture(execution = false, agent = "claude-code") {
           protocolVersion: 2,
           subscriptionId: sessionId,
           sessionId,
-          runtimeBootId: "runtime",
+          runtimeBootId,
           epoch: "epoch",
           seq,
           cursor: `cursor-${seq}`,
@@ -1088,4 +1090,273 @@ describe("independent history display", () => {
       expect(row).toMatchObject({ id: "event-offset", ...explicit });
     },
   );
+});
+
+const scope = "matrix-history-scope01";
+const replacementScope = "matrix-history-scope02";
+const matrixLive = { ...live(), executionMode: "codex-managed" as const };
+const bounded = { live: matrixLive, replaceItems: true, preserveItemsOutsideCoverage: true };
+const matrixImage = [{ id: "original-image", mimeType: "image/png" }];
+const matrixAttachment = [
+  {
+    name: "retained.txt",
+    kind: "file" as const,
+    mimeType: "text/plain",
+    size: 17,
+    available: true,
+  },
+];
+
+function verifiedRow(id: string, symbol: string, turn: string, content: string) {
+  return {
+    ...page(content, id).events[0],
+    turn_id: turn,
+    block_identity: { scope, message: symbol.repeat(22), index: 0, kind: "text" as const },
+  };
+}
+
+describe("Codex conversation identity invariants by delivery order", () => {
+  const orders = [
+    "history before live",
+    "live before history",
+    "history before turn start",
+    "offset to native and a retired wire",
+    "native to offset and a retired wire",
+    "bounded recovery with an older tool",
+    "refresh with a concurrent sparse update",
+    "preview queued after confirmed history",
+    "delta queued after confirmed history",
+  ] as const;
+
+  it.each(orders)("preserves rows, order, cursor and field authority for %s", async (order) => {
+    const host = await fixture(false, "codex");
+    const older = page("An earlier persisted entry", "old-page").events[0];
+    const answer = verifiedRow("event-answer", "B", "main", "The complete recorded reply");
+    const native = { ...answer, id: "native-answer" };
+    const sameText = verifiedRow("same-text", "C", "main", answer.content!);
+    const pending = verifiedRow("pending", "D", "next", "A live reply not yet on disk");
+    const tool = {
+      ...verifiedRow("tool", "E", "main", "Recovered result"),
+      kind: "tool-summary" as const,
+      block_identity: {
+        ...verifiedRow("tool", "E", "main", "").block_identity,
+        kind: "tool-use" as const,
+      },
+      tool_name: "shell",
+      tool_status: "completed",
+    };
+    const useNativeFirst =
+      order === "live before history" || order === "native to offset and a retired wire";
+    const first = useNativeFirst ? native : answer;
+    const other = useNativeFirst ? answer : native;
+    const media = { images: matrixImage, attachments: matrixAttachment, attachment_count: 2 };
+    const initial = {
+      events: [{ ...first, ...media }, sameText],
+      next_cursor: "older",
+      warnings: [],
+      block_source_scope: scope,
+    };
+    const events = vi.spyOn(host.client, "events");
+    let opening = Promise.resolve();
+    if (order === "live before history") {
+      const pendingPage = deferred<ConversationEventPage>();
+      events.mockReturnValueOnce(pendingPage.promise);
+      act(() => {
+        opening = host.result.current.choose("first");
+      });
+      await waitFor(() => expect(events).toHaveBeenCalled());
+      host.emit(0, "snapshot", { ...bounded, items: [first], blockSourceScope: scope });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([first.id]);
+      await act(async () => {
+        pendingPage.resolve({ ...initial, events: [{ ...other, ...media }, sameText] });
+        await opening;
+      });
+    } else {
+      events.mockResolvedValueOnce(initial);
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+    }
+
+    events.mockResolvedValueOnce({
+      events: [older],
+      next_cursor: "earliest",
+      warnings: [],
+      block_source_scope: scope,
+    });
+    await act(async () => host.result.current.earlier());
+    expect(events).toHaveBeenLastCalledWith("first", "older");
+    let seq = 0;
+    const emit = (type: string, payload: unknown) => host.emit(++seq, type, payload);
+    if (order === "history before turn start") emit("state", { status: "running", turnId: "main" });
+    emit("item-upsert", pending);
+
+    const explicit = {
+      images: [],
+      attachments: [{ ...matrixAttachment[0], available: false }],
+    };
+    let withTool = false;
+    if (order === "preview queued after confirmed history") {
+      emit("item-upsert", { ...other, content: "The complete", ephemeral: true });
+    } else if (order === "delta queued after confirmed history") {
+      emit("text-delta", {
+        itemId: other.id,
+        turnId: "main",
+        block_identity: other.block_identity,
+        text: "The complete",
+        offset: 0,
+        ephemeral: true,
+      });
+    } else if (order === "bounded recovery with an older tool") {
+      withTool = true;
+      emit("snapshot", { ...bounded, items: [pending, other, tool], removedItemIds: [first.id] });
+      emit("item-upsert", { ...tool, tool_status: "running" });
+    } else if (order === "refresh with a concurrent sparse update") {
+      const started = deferred<void>();
+      const result = deferred<ConversationEventPage>();
+      events.mockImplementationOnce(() => {
+        started.resolve();
+        return result.promise;
+      });
+      let refresh = Promise.resolve();
+      act(() => {
+        refresh = host.result.current.refresh();
+      });
+      await act(async () => started.promise);
+      emit("item-upsert", { ...other, truncated: true, content: "The complete" });
+      await act(async () => {
+        result.resolve({ ...initial, events: [{ ...other, ...explicit }, sameText] });
+        await refresh;
+      });
+    } else {
+      emit("item-upsert", { ...other, truncated: true, content: "The complete" });
+    }
+    // A retirement is not a deletion, a sparse frame cannot erase media, and
+    // equal text in distinct native blocks cannot merge the two source rows.
+    emit("snapshot", { ...bounded, items: [], removedItemIds: [first.id] });
+    expect(host.result.current.page?.next_cursor).toBe("earliest");
+    const rows = host.result.current.page?.events ?? [];
+    expect(rows.map(({ id }) => id)).toEqual([
+      older.id,
+      first.id,
+      sameText.id,
+      ...(withTool ? [tool.id] : []),
+      pending.id,
+    ]);
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(rows.length);
+    expect(duplicateConversationBlocks(rows)).toBe(0);
+    expect(rows[1]).toMatchObject({
+      ...first,
+      ...media,
+      ...(order === "refresh with a concurrent sparse update" ? explicit : {}),
+    });
+    expect(rows[1]?.ephemeral).not.toBe(true);
+    if (withTool) expect(rows[3]).toMatchObject({ tool_status: "completed" });
+    expect(rows.at(-1)?.content).toBe(pending.content);
+  });
+
+  it.each(["complete baseline", "authoritative turn", "removed turn"])(
+    "retires a verified row only on identity-level evidence (%s)",
+    async (reason) => {
+      const host = await fixture(false, "codex");
+      const current = verifiedRow("event-current", "A", "main", "Discarded reply");
+      const pending = verifiedRow("pending", "B", "next", "Unpersisted reply");
+      const oldPage = verifiedRow("old-page", "C", "previous", "Older history");
+      const items = [oldPage, pending];
+      vi.spyOn(host.client, "events").mockResolvedValueOnce({
+        events: [oldPage, { ...current, images: matrixImage }],
+        next_cursor: "older",
+        warnings: [],
+        block_source_scope: scope,
+      });
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { ...bounded, blockSourceScope: scope, items: [] });
+      host.emit(1, "item-upsert", pending);
+      host.emit(2, "snapshot", {
+        ...bounded,
+        items,
+        removedItemIds: [current.id, "unknown-id"],
+      });
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        oldPage.id,
+        current.id,
+        pending.id,
+      ]);
+      host.emit(3, "snapshot", {
+        ...bounded,
+        items,
+        ...(reason === "complete baseline"
+          ? { preserveItemsOutsideCoverage: false }
+          : reason === "authoritative turn"
+            ? { authoritativeTurnIds: ["main"] }
+            : { removedTurnIds: ["main"] }),
+      });
+      expect(host.result.current.page?.events).toEqual(items);
+      expect(host.result.current.page?.next_cursor).toBe("older");
+    },
+  );
+
+  it("keeps independent subscriber addresses and resets only a replaced source", async () => {
+    const left = await fixture(false, "codex");
+    const right = await fixture(false, "codex");
+    const current = verifiedRow("event-first", "A", "main", "Read by both subscribers");
+    const native = { ...current, id: "native-first" };
+    const pending = verifiedRow("pending", "B", "next", "Still live");
+    const oldPage = verifiedRow("old-page", "C", "previous", "Older history");
+    const replacement = {
+      ...current,
+      content: "Different transcript",
+      block_identity: { ...current.block_identity, scope: replacementScope },
+    };
+    const cards = [
+      { host: left, initial: current, later: native },
+      { host: right, initial: native, later: current },
+    ];
+    for (const { host, initial, later } of cards) {
+      vi.spyOn(host.client, "events").mockResolvedValueOnce({
+        events: [oldPage, { ...initial, images: matrixImage }],
+        next_cursor: "older",
+        warnings: [],
+        block_source_scope: scope,
+      });
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { ...bounded, items: [], blockSourceScope: scope });
+      host.emit(1, "item-upsert", pending);
+      host.emit(2, "snapshot", {
+        ...bounded,
+        items: [later],
+        removedItemIds: [initial.id],
+      });
+      expect(host.result.current.page?.events).toEqual([
+        oldPage,
+        { ...initial, images: matrixImage, attachment_count: 1 },
+        pending,
+      ]);
+      expect(host.result.current.page?.next_cursor).toBe("older");
+    }
+
+    vi.mocked(left.client.events).mockResolvedValueOnce({
+      events: [replacement],
+      warnings: [],
+      block_source_scope: replacementScope,
+    });
+    left.emit(
+      0,
+      "snapshot",
+      {
+        ...bounded,
+        items: [replacement],
+        blockSourceScope: replacementScope,
+      },
+      "first",
+      "second-runtime",
+    );
+    await waitFor(() => expect(left.result.current.page?.events).toEqual([replacement]));
+    expect(left.result.current.page?.next_cursor).toBeUndefined();
+    expect(right.result.current.page?.events.map(({ id }) => id)).toEqual([
+      oldPage.id,
+      native.id,
+      pending.id,
+    ]);
+    expect(right.result.current.page?.next_cursor).toBe("older");
+  });
 });

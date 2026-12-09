@@ -96,6 +96,36 @@ it("preserves verified attachment references across a sparse update and a histor
   expect(mergeNativeCoverage([loaded], coverage)).toEqual([{ ...loaded, attachments: [] }, other]);
 });
 
+it.each([
+  ["an agreeing longer body", "Original and its continuation", "Original and its continuation"],
+  ["an unrelated complete body", "Different complete body", "Original"],
+  ["a shorter complete body", "Ori", "Original"],
+])("adjudicates %s from original observations", (_case, content, expected) => {
+  const coverage: NativeCoverage = {
+    authoritativeTurnIds: [],
+    removedTurnIds: [],
+    items: [],
+  };
+  const original: ConversationEvent = {
+    id: "offset",
+    kind: "agent-message",
+    content: "Original",
+    turn_id: "turn",
+    block_identity: { scope: "A".repeat(22), message: "B".repeat(22), index: 0, kind: "text" },
+    attachment_count: 0,
+    truncated: false,
+  };
+  const page = normalizeHistoryPage(coverage, { events: [original], warnings: [] });
+  const live = { ...original, id: "native", content };
+  coverage.items = conversationAddresses(coverage).rows([live]);
+  rememberLiveObservations(coverage, [], coverage.items, undefined, false);
+  const rendered = mergeNativeCoverage(page.events, coverage);
+  expect(rendered).toEqual([{ ...original, content: expected }]);
+
+  const captured = { ...rendered[0], content: "Fabricated display row" };
+  expect(mergeNativeCoverage([captured], coverage)).toEqual(rendered);
+});
+
 describe("ordered persisted history", () => {
   const row = (id: string): ConversationEvent => ({
     id,

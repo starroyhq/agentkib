@@ -629,8 +629,8 @@ export class ClaudeHostScheduler {
             rejection !== "unknown" &&
             (reason === REMOTE_ERROR_CODES.workerRemoved ||
               (serial &&
-                reason === REMOTE_ERROR_CODES.accessChanged &&
-                outcome?.completed === true))
+                ((reason === REMOTE_ERROR_CODES.accessChanged && outcome?.completed === true) ||
+                  (reason === REMOTE_ERROR_CODES.delegationPaused && paused === false))))
           ) {
             trace(rejection, reason, paused, outcome);
             continue;

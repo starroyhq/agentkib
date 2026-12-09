@@ -392,6 +392,7 @@ export class ClaudeHostStateStore {
       quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
+      workerSessionId?: (queueKey: string) => string;
     } = {},
   ) {}
 
@@ -970,12 +971,18 @@ export class ClaudeHostStateStore {
     );
   }
 
+  isWorkerItemHeld(database: DatabaseSync, sessionId: string, item: ClaudeHostWork): boolean {
+    const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
+    return pausedClaudeWorkerItems(database, workerId, [item]).has(item.id);
+  }
+
   #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
     return firstQueueBeforeAutomaticWork(
       database,
       sessionId,
       state,
       this.scheduling.userDelegationPaused,
+      this.scheduling.workerSessionId?.(sessionId),
     );
   }
 
@@ -989,7 +996,7 @@ export class ClaudeHostStateStore {
         item.requiresUpgradeResume ||
         (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
-        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
+        this.isWorkerItemHeld(database, sessionId, item)
       )
         throw new Error("schedule-paused");
       if (
@@ -1021,6 +1028,9 @@ export class ClaudeHostStateStore {
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
       if (item && !claudeQueuedReviewAllowed(database, sessionId, item))
         throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
+      const held = item?.status === "claimed" && this.isWorkerItemHeld(database, sessionId, item);
+      if (held && this.scheduling.workerSessionId)
+        throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
       if (
         !item ||
         item.status !== "claimed" ||
@@ -1030,7 +1040,7 @@ export class ClaudeHostStateStore {
           claudeUserScheduleStopped(state)) ||
         (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
-        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
+        held
       )
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)

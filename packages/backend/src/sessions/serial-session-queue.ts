@@ -172,6 +172,9 @@ function activeSerialQueueKeys(dataDir: string): string[] {
     }) ?? []
   );
 }
+const sessionForQueueKey = (key: string) =>
+  key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"));
+
 const nativeQueueEmpty = (scope: QueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
 
@@ -254,8 +257,8 @@ export class SerialSessionQueue {
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
-      scheduleChanged: (key) =>
-        this.changed?.(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"))),
+      scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
+      ...(codex && { workerSessionId: sessionForQueueKey }),
     });
   }
 
@@ -932,6 +935,7 @@ export class SerialSessionQueue {
     const codex = this.codex !== undefined;
     if (codex) this.#codexDispatches.add(permit.item.requestId);
     let dispatched = false;
+    let heldByLead = false;
     let reportRefused = false;
     let reportToReturn: QueuedLeadReport | undefined;
     const checkReport = (database: DatabaseSync, item: ClaudeHostWork) => {
@@ -971,20 +975,22 @@ export class SerialSessionQueue {
       )
         throw new Error("schedule-permit-unavailable");
       if (
-        permit.workerTask &&
-        !withManagedLedgerReader(this.#store.dataDir, (database) =>
-          registeredClaudeTaskAllowed(
-            database,
-            scope.sessionId,
-            permit.item.originRequestId,
-            permit.item.originDeviceId,
-          ),
-        )
-      )
-        throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-      if (
         codex &&
         !withManagedLedgerReader(this.#store.dataDir, (database) => {
+          if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
+            heldByLead = true;
+            throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+          }
+          if (
+            permit.workerTask &&
+            !registeredClaudeTaskAllowed(
+              database,
+              scope.sessionId,
+              permit.item.originRequestId,
+              permit.item.originDeviceId,
+            )
+          )
+            throw new Error(REMOTE_ERROR_CODES.delegationPaused);
           checkReport(database, permit.item);
           return true;
         })
@@ -993,7 +999,13 @@ export class SerialSessionQueue {
     };
     const beforeNativeDispatch = () => {
       assertCurrent();
-      this.#store.dispatched(scope.key, permit.item.id, checkReport);
+      try {
+        this.#store.dispatched(scope.key, permit.item.id, checkReport);
+      } catch (error) {
+        heldByLead ||=
+          error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;
+        throw error;
+      }
       if (!codex) this.#permits.delete(request.permitId);
       dispatched = true;
     };
@@ -1088,6 +1100,8 @@ export class SerialSessionQueue {
       const reason = result.reason ?? result.error;
       const rejection =
         result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
+      const held =
+        heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused;
       this.#store.update(scope.key, (state, database) => {
         const item = state.work.find(({ requestId }) => requestId === permit.item.requestId);
         if (item && ["claimed", "dispatched"].includes(item.status)) {
@@ -1098,7 +1112,10 @@ export class SerialSessionQueue {
             item.requestId = randomUUID();
           }
         }
-        if ((rejection === "unknown" && !codex) || (rejection !== "transient" && !state.paused)) {
+        if (
+          !held &&
+          ((rejection === "unknown" && !codex) || (rejection !== "transient" && !state.paused))
+        ) {
           schedulePaused = true;
           state.paused = true;
           state.reason =

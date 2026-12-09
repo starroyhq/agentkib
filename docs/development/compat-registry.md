@@ -10,6 +10,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit the Worker dispatch projection.` | `worker_dispatch` 为可选字段。旧宿主及没有宿主派活证据的事件仍是普通工具行或消息，旧客户端按原事件字段显示。 | U208 前的受支持宿主和现有桌面、Web、手机客户端。 | 所有受支持的宿主和客户端都识别该字段后移除这条版本兼容说明。普通事件仍可缺省。 |
+| `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older ledgers have no dispatch projection table.` | 派活从第一次记录起写入独立的可选表。旧宿主忽略该表，降级期间的派活仍显示普通工具记录，升级后不回填。 | 未创建派活投影表的受支持宿主及新宿主从未派活的账本。 | 保留至 0.38.0（含）。确认所有受支持的升级与回退起点均初始化该表，且往返夹具能读原有派活后再评估。 |
+| `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older queues have no dispatch item mapping.` | v1 队列正文和字段沿用原格式，旧宿主仍可派发。新宿主按 Worker 会话和稳定队列项关联派活，缺少对应时保留主控卡的原状态。 | U208 前的受支持宿主及其队列。 | 至少保留到 0.38.0（含）。有受支持的旧起点时保留缺对应兜底。 |
 | `packages/backend/src/agents/devin/devin-session-management.ts` | `compatibility` | 删除依据原生 ACP 能力声明。旧 CLI 缺少删除能力时仍可读会话和使用其他已开放操作。重命名的私有方法还需通过 CLI 版本和原生拒绝判断。 | 仍支持的 Devin CLI 3000.14 起。 | 支持范围内的 Devin CLI 都提供并经实测核对管理操作后，重新评估缺能力的兼容分支。 |
 | `packages/backend/src/agents/claude/claude-login-work.ts` | `Compatibility: Older Claude queues treat login continues as ordinary continues.` | 续跑沿用既有 `continue` 类型。新宿主用现有队列 ID 的保留前缀标识应先派发的登录续跑。旧宿主能读回该项，降级启动会按旧队列优先级派发。 | 支持从 P26 之前的宿主读写 v1 Claude 队列。 | 所有支持的降级版本均能保持登录续跑优先级后，重新核对往返夹具和登记。 |
 | `packages/backend/src/agents/claude/claude-managed-context-usage.ts` | `Compatibility: Restore legacy retired Claude context readings for display.` | 旧宿主空闲回收后会保存 `stale / connection-unavailable`。同一原生会话、同一模型的完整数对可作为上次读数继续显示，旧形状无法确认压缩前后归属。新计数和分母仍按本次原生证据配对。 | 截至 0.38.0（含）的旧 Claude 托管 v1 快照，包含升级及降级曾写回的空闲回收记录。 | 确认所有受支持的升级和降级路径均只会写入可辨认来源的新形状，且支持范围内的存量退休快照已清理或转换后，删除独立恢复分支及对应往返用例。 |

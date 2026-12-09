@@ -53,7 +53,10 @@ import {
   readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
-import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
+import {
+  CodexOwnerWait,
+  type OwnerWaitEntry,
+} from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { reportSessionLockEvidence } from "../../../packages/backend/src/session-lock-evidence";
 import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
@@ -65,6 +68,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
@@ -281,6 +285,315 @@ function service(
 }
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
+
+function dispatchRow(dataDir: string, requestId: string) {
+  const db = openManagedLedger(dataDir);
+  if (!db) return;
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatches'").get()) return;
+    return db.prepare("SELECT * FROM worker_dispatches WHERE request_id=?").get(requestId);
+  } finally {
+    db.close();
+  }
+}
+
+it("keeps a dispatch status beyond the Lead log and advances it when its Worker starts", async () => {
+  const { lanes, calls, lives } = host();
+  const dataDir = directory();
+  const before = service(lanes, dataDir);
+  await assignWorker(before);
+  lives.set(WORKER, { status: "running", revision: 3, runtimeBootId: "boot", turnId: "busy" });
+  const body = "Synthetic release task";
+  const result = parse(
+    await before.call(LEAD, "worker_send", { worker: "worker-1", title: "Release", text: body }),
+  );
+  expect(result).toMatchObject({ accepted: true, operation: "queue-add" });
+  const dispatch = () => dispatchRow(dataDir, result.requestId);
+  expect(dispatch()).toMatchObject({
+    lead_id: LEAD,
+    worker_id: WORKER,
+    status: "queued",
+    body_start: String(calls.at(-1)?.text).length - body.length,
+    title: "Release",
+  });
+
+  before.registry.update(LEAD, (lead) => {
+    lead.records = [];
+  });
+  await before.close();
+  const after = service(lanes, dataDir, "boot-2");
+  expect(dispatch()).toMatchObject({ status: "queued" });
+  after.workerTaskStarted(WORKER, result.requestId, "actual-worker-turn");
+  expect(dispatch()).toMatchObject({ status: "sent" });
+});
+
+it("keeps the most recent 2,000 dispatches for each Lead", async () => {
+  const { lanes } = host();
+  const dataDir = directory();
+  const orchestration = service(lanes, dataDir);
+  await assignWorker(orchestration);
+  const send = async (text: string) =>
+    parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text }));
+  const oldest = await send("Oldest recorded dispatch");
+
+  const db = openManagedLedger(dataDir)!;
+  try {
+    const seed = db.prepare(
+      `INSERT INTO worker_dispatches(request_id, lead_id, worker_id, workspace_id, device_id,
+        operation, source, label, body_start, body_fingerprint, status)
+       VALUES (?, ?, ?, 'w1', ?, 'send', 'worker-send', 'worker-1', 0, 'fixture', 'sent')`,
+    );
+    beginManagedLedgerWrite(db);
+    for (let index = 0; index < 1_998; index++) seed.run(`dispatch-${index}`, LEAD, WORKER, DEVICE);
+    seed.run("other-lead-dispatch", "other-lead", WORKER, DEVICE);
+    db.exec("COMMIT");
+
+    const atLimit = await send("Dispatch number 2,000");
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+
+    db.exec(`
+      CREATE TRIGGER refuse_dispatch_prune BEFORE DELETE ON worker_dispatches
+      BEGIN SELECT RAISE(ABORT, 'fixture prune failure'); END
+    `);
+    const unrecorded = await send("Dispatch while pruning is unavailable");
+    expect(unrecorded).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, unrecorded.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
+    db.exec("DROP TRIGGER refuse_dispatch_prune");
+
+    const latest = await send("Dispatch number 2,001");
+    expect(latest).toMatchObject({ accepted: true });
+    expect(dispatchRow(dataDir, oldest.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, "dispatch-0")).toBeDefined();
+    expect(dispatchRow(dataDir, atLimit.requestId)).toBeDefined();
+    expect(dispatchRow(dataDir, latest.requestId)).toMatchObject({ status: "sent" });
+    expect(
+      db
+        .prepare(
+          "SELECT lead_id, count(*) AS count FROM worker_dispatches GROUP BY lead_id ORDER BY lead_id",
+        )
+        .all(),
+    ).toEqual([
+      { lead_id: LEAD, count: 2_000 },
+      { lead_id: "other-lead", count: 1 },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+function dispatchReceiptObserved(dataDir: string, requestId: string) {
+  const observed = Promise.withResolvers<void>();
+  const stop = observeManagedCommandResolutions(dataDir, (id) => {
+    if (id !== requestId) return;
+    stop();
+    observed.resolve();
+  });
+  cleanups.push(stop);
+  return observed.promise;
+}
+
+it.each([
+  "live receipt",
+  "restart",
+  "other Worker",
+  "other workspace",
+  "other device",
+  "other operation",
+])("updates a historical Dispatch Card only from its original receipt (%s)", async (settlement) => {
+  const dataDir = directory();
+  const reloaded = Promise.withResolvers<string>();
+  const changed = vi.fn((leadId: string) => reloaded.resolve(leadId));
+  const { lanes } = host({
+    dispatchHistoryChanged: changed,
+    control: async () => ({ accepted: false, controlOutcome: "unknown" }),
+  });
+  const before = service(lanes, dataDir);
+  await assignWorker(before);
+  const result = parse(
+    await before.call(LEAD, "worker_send", { worker: "worker-1", text: "Synthetic task" }),
+  );
+  expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "unknown" });
+  before.registry.update(LEAD, (lead) => {
+    lead.lanes = [];
+  });
+  changed.mockClear();
+  if (settlement === "restart") await before.close();
+
+  const observed = dispatchReceiptObserved(dataDir, result.requestId);
+  claimManagedCommand(
+    dataDir,
+    result.requestId,
+    settlement === "other Worker" ? "different-worker" : WORKER,
+    "fixture-command",
+    settlement === "other device" ? "different-device" : DEVICE,
+    {
+      workspaceId: settlement === "other workspace" ? "different-workspace" : "w1",
+      operation: settlement === "other operation" ? "steer" : "send",
+    },
+  );
+  dispatchManagedCommand(dataDir, result.requestId);
+  finishManagedCommand(dataDir, result.requestId, {
+    accepted: true,
+    controlOutcome: "accepted",
+  });
+  if (settlement === "restart") {
+    service(lanes, dataDir, "boot-2");
+    expect(await reloaded.promise).toBe(LEAD);
+  }
+  await observed;
+  const matches = settlement === "live receipt" || settlement === "restart";
+  expect(dispatchRow(dataDir, result.requestId)).toMatchObject({
+    status: matches ? "sent" : "unknown",
+  });
+  expect(changed.mock.calls).toEqual(matches ? [[LEAD]] : []);
+});
+
+it("keeps the confirmed start when the queued Dispatch Card's initial receipt arrives late", async () => {
+  const dataDir = directory();
+  const issued = Promise.withResolvers<string>();
+  const native = Promise.withResolvers<unknown>();
+  const { lanes, lives } = host({
+    control: (request) => {
+      issued.resolve(String(request.requestId));
+      return native.promise;
+    },
+  });
+  const orchestration = service(lanes, dataDir);
+  await assignWorker(orchestration);
+  lives.set(WORKER, { status: "running", revision: 3, runtimeBootId: "boot", turnId: "busy" });
+  const result = orchestration.call(LEAD, "worker_send", {
+    worker: "worker-1",
+    text: "Synthetic task",
+  });
+  const id = await issued.promise;
+  expect(dispatchRow(dataDir, id)).toMatchObject({ status: "unknown" });
+  orchestration.workerTaskStarted(WORKER, id, "actual-worker-turn");
+  native.resolve({ accepted: true, controlOutcome: "accepted" });
+
+  expect(parse(await result)).toMatchObject({ accepted: true });
+  expect(dispatchRow(dataDir, id)).toMatchObject({ status: "sent" });
+  await orchestration.sessionGone(LEAD);
+  expect(dispatchRow(dataDir, id)).toBeUndefined();
+});
+
+it.each(["withdraw", "resume then withdraw", "withdraw before admission"])(
+  "settles only the original Codex owner wait in the Lead's Dispatch Card (%s)",
+  async (action) => {
+    const dataDir = directory();
+    const changed = vi.fn();
+    const deliver = vi.fn();
+    const waiting = new CodexOwnerWait({
+      dataDir,
+      bootId: "boot",
+      canDeliver: () => "ready",
+      changed: () => undefined,
+      deliver,
+      report: () => undefined,
+    });
+    cleanups.push(() => waiting.stop());
+    const { lanes, lives } = host({
+      dispatchHistoryChanged: changed,
+      deferCodexSend: async (request, worker, _handoff, beforeNewSend) => {
+        const existing = waiting.read(WORKER);
+        if (existing) {
+          expect(
+            waiting.matchesPausedSend(existing, request as OwnerWaitEntry["request"], worker),
+          ).toBe(true);
+          expect(waiting.resume(existing)).toBe(true);
+          return {
+            accepted: true,
+            status: "waiting-for-owner",
+            requestId: request.requestId,
+          };
+        }
+        beforeNewSend?.();
+        return waiting.accept(
+          {
+            request: request as OwnerWaitEntry["request"],
+            nativeId: randomUUID(),
+            workspaceId: "w1",
+            home: dataDir,
+            lock: path.join(dataDir, "fixture-writer.lock"),
+            acceptedAt: Date.now(),
+            restrictNativePolicy: false,
+            worker,
+          },
+          String(request.requestId),
+          { operation: "send", workspaceId: "w1" },
+        );
+      },
+    });
+    const orchestration = service(lanes, dataDir);
+    await assignWorker(orchestration);
+    const result = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Wait" }),
+    );
+    expect(result).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+    expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "queued" });
+    let activeRequestId = result.requestId;
+    if (action !== "withdraw") {
+      waiting.suspendDevice(DEVICE);
+      lives.set(WORKER, {
+        ...lives.get(WORKER),
+        ownerWait: {
+          requestId: result.requestId,
+          status: "paused",
+          source: "worker",
+          laneId: orchestration.status(LEAD)!.lanes[0]!.id,
+        },
+      });
+      if (action === "withdraw before admission") {
+        const observed = dispatchReceiptObserved(dataDir, result.requestId);
+        expect(waiting.cancel(waiting.read(WORKER)!)).toBe(true);
+        await observed;
+      }
+      const resumed = parse(
+        await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Wait" }),
+      );
+      expect(resumed).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+      expect(resumed.requestId).not.toBe(result.requestId);
+      if (action === "withdraw before admission") {
+        activeRequestId = resumed.requestId;
+        expect(dispatchRow(dataDir, resumed.requestId)).toMatchObject({ status: "queued" });
+        expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "not-dispatched" });
+      } else {
+        expect(dispatchRow(dataDir, resumed.requestId)).toBeUndefined();
+        expect(dispatchRow(dataDir, result.requestId)).toMatchObject({ status: "queued" });
+      }
+    }
+    changed.mockClear();
+
+    const observed = dispatchReceiptObserved(dataDir, activeRequestId);
+    expect(waiting.cancel(waiting.read(WORKER)!)).toBe(true);
+    await observed;
+    expect(dispatchRow(dataDir, activeRequestId)).toMatchObject({ status: "not-dispatched" });
+    expect(changed).toHaveBeenCalledExactlyOnceWith(LEAD);
+    expect(deliver).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the original worker_send receipt when the Dispatch Card cannot be saved", async () => {
+  const dataDir = directory();
+  const { lanes, calls } = host();
+  const orchestration = service(lanes, dataDir);
+  await assignWorker(orchestration);
+  const db = openManagedLedger(dataDir)!;
+  try {
+    db.exec("CREATE TABLE worker_dispatches (unusable INTEGER)");
+  } finally {
+    db.close();
+  }
+  expect(
+    parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Synthetic task" }),
+    ),
+  ).toMatchObject({
+    accepted: true,
+    controlOutcome: "accepted",
+  });
+  expect(calls).toHaveLength(1);
+});
 
 async function closeReportWindow(orchestration: OrchestrationService) {
   const deadline = orchestration.registry.get(LEAD)?.reportDeliveries?.at(-1)?.notBefore;
@@ -4688,6 +5001,7 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
       expect.objectContaining({ operation: "send", text: original }),
       expect.objectContaining({ laneId: lane.id, deviceId: DEVICE }),
       false,
+      expect.any(Function),
     );
   });
 

@@ -704,9 +704,344 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     );
     expect(hexContrast(hcDarkDisabled, hcDark["--worker-drawer-bg"]!)).toBeGreaterThanOrEqual(4.5);
 
-    // Drawer action menu enforces solid disabled items (opacity: 1) rather than whole-item translucency.
-    expect(css).toContain('[data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"]');
-    expect(css).toContain('[data-worker-drawer-menu] [role="menuitem"][data-disabled]');
+    // Drawer action menu enforces solid disabled items (opacity: 1) and preserves high-contrast /
+    // forced-colors disabled colors across the real styles.css cascade (not shadowed by later rules).
+    type MediaMode = "normal" | "more-contrast" | "forced-colors";
+    type ParsedRule = {
+      media: string | null;
+      selector: string;
+      specificity: readonly [number, number, number];
+      order: number;
+      declarations: Record<string, string>;
+    };
+
+    const loadCssWithImports = (entryPath: string): string => {
+      const raw = readFileSync(entryPath, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const imported: string[] = [];
+      const body = raw.replace(/@import\s+["']([^"']+)["']\s*;/g, (_, spec: string) => {
+        if (spec.startsWith(".")) {
+          imported.push(loadCssWithImports(join(entryPath, "..", spec)));
+        }
+        return "";
+      });
+      return [...imported, body].join("\n");
+    };
+
+    const splitTopLevel = (input: string, delimiter: string): string[] => {
+      const parts: string[] = [];
+      let depthParen = 0;
+      let depthBracket = 0;
+      let start = 0;
+      for (let i = 0; i < input.length; i++) {
+        const ch = input[i];
+        if (ch === "(") depthParen++;
+        else if (ch === ")") depthParen--;
+        else if (ch === "[") depthBracket++;
+        else if (ch === "]") depthBracket--;
+        else if (ch === delimiter && depthParen === 0 && depthBracket === 0) {
+          parts.push(input.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+      const tail = input.slice(start).trim();
+      if (tail) parts.push(tail);
+      return parts;
+    };
+
+    const selectorSpecificity = (selector: string): readonly [number, number, number] => {
+      let a = 0;
+      let b = 0;
+      let c = 0;
+      const stripped = selector
+        .replace(/:where\([^)]*\)/g, "")
+        .replace(/:(?:not|is|has)\(([^)]*)\)/g, (_, inner: string) => {
+          const [ia, ib, ic] = selectorSpecificity(inner);
+          a += ia;
+          b += ib;
+          c += ic;
+          return "";
+        });
+      const noAttr = stripped.replace(/\[[^\]]+\]/g, () => {
+        b += 1;
+        return "";
+      });
+      const noPseudoEl = noAttr.replace(/::[a-z-]+/gi, () => {
+        c += 1;
+        return "";
+      });
+      const noIds = noPseudoEl.replace(/#[a-z0-9_-]+/gi, () => {
+        a += 1;
+        return "";
+      });
+      const noClasses = noIds.replace(/\.[a-z0-9_-]+/gi, () => {
+        b += 1;
+        return "";
+      });
+      const noPseudos = noClasses.replace(/:[a-z-]+(?:\([^)]*\))?/gi, () => {
+        b += 1;
+        return "";
+      });
+      for (const token of noPseudos.split(/[\s>+~]+/)) {
+        const clean = token.trim();
+        if (clean && clean !== "*") c += 1;
+      }
+      return [a, b, c];
+    };
+
+    const parseCssRules = (
+      source: string,
+      media: string | null,
+      counter: { value: number },
+    ): ParsedRule[] => {
+      const rules: ParsedRule[] = [];
+      let i = 0;
+      while (i < source.length) {
+        while (i < source.length && /\s/.test(source[i]!)) i++;
+        if (i >= source.length) break;
+        const braceStart = source.indexOf("{", i);
+        const semi = source.indexOf(";", i);
+        if (semi !== -1 && (braceStart === -1 || semi < braceStart)) {
+          i = semi + 1;
+          continue;
+        }
+        if (braceStart === -1) break;
+        const header = source.slice(i, braceStart).trim();
+        let depth = 1;
+        let j = braceStart + 1;
+        while (j < source.length && depth > 0) {
+          if (source[j] === "{") depth++;
+          else if (source[j] === "}") depth--;
+          j++;
+        }
+        const block = source.slice(braceStart + 1, j - 1);
+        i = j;
+        if (!header) continue;
+        if (header.startsWith("@media")) {
+          const cond = header.slice("@media".length).trim();
+          rules.push(...parseCssRules(block, cond, counter));
+          continue;
+        }
+        if (header.startsWith("@")) continue;
+        // Extract only top-level declarations (skip nested CSS blocks like `& ... { ... }`).
+        let flat = "";
+        let nested = 0;
+        for (let k = 0; k < block.length; k++) {
+          const ch = block[k]!;
+          if (ch === "{") nested++;
+          else if (ch === "}") nested--;
+          else if (nested === 0) flat += ch;
+        }
+        const declarations: Record<string, string> = {};
+        for (const decl of flat.split(";")) {
+          const colon = decl.indexOf(":");
+          if (colon === -1) continue;
+          const prop = decl.slice(0, colon).trim().toLowerCase();
+          const val = decl.slice(colon + 1).trim();
+          if (prop && val && !prop.includes("&")) declarations[prop] = val;
+        }
+        if (Object.keys(declarations).length === 0) continue;
+        for (const selector of splitTopLevel(header, ",")) {
+          if (!selector || selector.includes("&")) continue;
+          rules.push({
+            media,
+            selector,
+            specificity: selectorSpecificity(selector),
+            order: counter.value++,
+            declarations,
+          });
+        }
+      }
+      return rules;
+    };
+
+    const mediaMatches = (media: string | null, mode: MediaMode): boolean => {
+      if (!media) return true;
+      return splitTopLevel(media, ",").some((branch) => {
+        const normalized = branch.replace(/\s+/g, " ").trim().toLowerCase();
+        if (mode === "more-contrast") return normalized === "(prefers-contrast: more)";
+        if (mode === "forced-colors") return normalized === "(forced-colors: active)";
+        return false;
+      });
+    };
+
+    const computeElementStyles = (
+      rules: readonly ParsedRule[],
+      el: Element,
+      mode: MediaMode,
+      inheritedVars: Record<string, string>,
+      inheritedColor?: string,
+    ) => {
+      const matched = rules
+        .filter((rule) => {
+          if (!mediaMatches(rule.media, mode)) return false;
+          try {
+            return el.matches(rule.selector);
+          } catch {
+            return false;
+          }
+        })
+        .sort(
+          (a, b) =>
+            a.specificity[0] - b.specificity[0] ||
+            a.specificity[1] - b.specificity[1] ||
+            a.specificity[2] - b.specificity[2] ||
+            a.order - b.order,
+        );
+      const vars = { ...inheritedVars };
+      let color = inheritedColor;
+      let opacity: string | undefined;
+      for (const rule of matched) {
+        for (const [prop, val] of Object.entries(rule.declarations)) {
+          if (prop.startsWith("--")) vars[prop] = val;
+          else if (prop === "color") color = val;
+          else if (prop === "opacity") opacity = val;
+        }
+      }
+      const resolveVar = (raw: string | undefined): string => {
+        let cur = raw?.trim().toLowerCase() ?? "";
+        for (let depth = 0; depth < 8; depth++) {
+          const ref = cur.match(/^var\((--[\w-]+)(?:\s*,\s*([^)]+))?\)$/);
+          if (!ref) break;
+          cur = (vars[ref[1]!] ?? ref[2] ?? "").trim().toLowerCase();
+        }
+        return cur;
+      };
+      return {
+        vars,
+        color: resolveVar(color),
+        opacity: opacity?.trim(),
+        resolveVar,
+      };
+    };
+
+    const fullCss = loadCssWithImports(join(here, "../../styles.css"));
+    const allRules = parseCssRules(fullCss, null, { value: 0 });
+    const prevTheme = document.documentElement.getAttribute("data-theme");
+
+    const host = document.createElement("div");
+    host.innerHTML = `
+      <div data-solid-action-menu="" data-worker-drawer-menu="">
+        <div role="menuitem" data-test="enabled">打开会话</div>
+        <div role="menuitem" aria-disabled="true" data-test="aria-disabled">设置职责…</div>
+        <div role="menuitem" data-disabled="" data-test="data-disabled">停止</div>
+      </div>
+    `;
+    document.body.appendChild(host);
+    try {
+      const menuEl = host.querySelector("[data-worker-drawer-menu]")!;
+      const enabledEl = host.querySelector('[data-test="enabled"]')!;
+      const disabledEls = [
+        host.querySelector('[data-test="aria-disabled"]')!,
+        host.querySelector('[data-test="data-disabled"]')!,
+      ];
+
+      for (const theme of ["light", "dark"] as const) {
+        document.documentElement.setAttribute("data-theme", theme);
+
+        // Normal mode: solid opacity 1 with distinct muted foreground vs enabled popover ink.
+        const normalRoot = computeElementStyles(allRules, document.documentElement, "normal", {});
+        const normalMenu = computeElementStyles(
+          allRules,
+          menuEl,
+          "normal",
+          normalRoot.vars,
+          normalRoot.resolveVar("var(--popover-foreground)"),
+        );
+        const normalEnabled = computeElementStyles(
+          allRules,
+          enabledEl,
+          "normal",
+          normalMenu.vars,
+          normalMenu.color,
+        );
+        for (const disabledEl of disabledEls) {
+          const normalDisabled = computeElementStyles(
+            allRules,
+            disabledEl,
+            "normal",
+            normalMenu.vars,
+            normalMenu.color,
+          );
+          expect(normalDisabled.opacity, `normal ${theme} opacity`).toBe("1");
+          expect(normalDisabled.color, `normal ${theme} disabled color`).not.toBe(
+            normalEnabled.color,
+          );
+        }
+
+        // High-contrast mode: rendered disabled items keep opacity 1, stay within 4.2-4.8:1
+        // against the real popover surface, and separate from enabled items by >= 3.5:1.
+        const hcRoot = computeElementStyles(
+          allRules,
+          document.documentElement,
+          "more-contrast",
+          {},
+        );
+        const hcSurface = hcRoot.resolveVar("var(--popover)");
+        const hcMenu = computeElementStyles(
+          allRules,
+          menuEl,
+          "more-contrast",
+          hcRoot.vars,
+          hcRoot.resolveVar("var(--popover-foreground)"),
+        );
+        const hcEnabled = computeElementStyles(
+          allRules,
+          enabledEl,
+          "more-contrast",
+          hcMenu.vars,
+          hcMenu.color,
+        );
+        for (const disabledEl of disabledEls) {
+          const hcDisabled = computeElementStyles(
+            allRules,
+            disabledEl,
+            "more-contrast",
+            hcMenu.vars,
+            hcMenu.color,
+          );
+          expect(hcDisabled.opacity, `more-contrast ${theme} opacity`).toBe("1");
+          expect(
+            hexContrast(hcEnabled.color, hcDisabled.color),
+            `more-contrast ${theme} enabled (${hcEnabled.color}) vs disabled (${hcDisabled.color})`,
+          ).toBeGreaterThanOrEqual(3.5);
+          const vsSurface = hexContrast(hcDisabled.color, hcSurface);
+          expect(vsSurface, `more-contrast ${theme} disabled vs surface`).toBeGreaterThanOrEqual(
+            4.2,
+          );
+          expect(vsSurface, `more-contrast ${theme} disabled vs surface`).toBeLessThanOrEqual(4.8);
+        }
+
+        // Forced-colors mode: disabled items resolve to GrayText with opacity 1.
+        const fcRoot = computeElementStyles(
+          allRules,
+          document.documentElement,
+          "forced-colors",
+          {},
+        );
+        const fcMenu = computeElementStyles(
+          allRules,
+          menuEl,
+          "forced-colors",
+          fcRoot.vars,
+          fcRoot.resolveVar("var(--popover-foreground)"),
+        );
+        for (const disabledEl of disabledEls) {
+          const fcDisabled = computeElementStyles(
+            allRules,
+            disabledEl,
+            "forced-colors",
+            fcMenu.vars,
+            fcMenu.color,
+          );
+          expect(fcDisabled.opacity, `forced-colors ${theme} opacity`).toBe("1");
+          expect(fcDisabled.color, `forced-colors ${theme} color`).toBe("graytext");
+        }
+      }
+    } finally {
+      host.remove();
+      if (prevTheme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", prevTheme);
+    }
   });
 
   it("reads host-projected activeSessionProjectAgent without judging platform and saves worker role & drawer height", async () => {

@@ -1,4 +1,4 @@
-import { agentName } from "@agentkib/agent-identity";
+import { AgentMark, agentName } from "@agentkib/agent-identity";
 import { isSessionVisible } from "@agentkib/session-catalog";
 import {
   capabilityAccessBinding,
@@ -143,6 +143,7 @@ export const webSessionPlatform: SessionPlatform = {
       buttonVariants({ variant, size, surface: "web", className }),
     touchTargetClassName: TOUCH_TARGET,
     mergeClassNames: cn,
+    agentMark: (agent, size = 18) => <AgentMark agent={agent} size={size} />,
     Input: WebInput,
     Textarea: WebTextarea,
     NativeCheckbox,

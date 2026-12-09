@@ -431,10 +431,14 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
       </SessionPlatformProvider>,
     );
 
-    await waitFor(() => expect(screen.getByText("frontend-worker · 运行中")).toBeVisible());
+    await waitFor(() => expect(container.querySelector('[data-worker-row="w-1"]')).toBeVisible());
+    expect(container.querySelector('[data-worker-row="w-1"]')).toHaveTextContent("frontend-worker");
+    expect(
+      container.querySelector('[data-worker-row="w-1"] [data-worker-status-slot]'),
+    ).toHaveTextContent("运行中");
     expect(container.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
     expect(screen.queryByText("成员名单（2）")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "打开" })).toHaveLength(2);
+    expect(container.querySelectorAll("[data-worker-row]")).toHaveLength(2);
   });
 
   it.each(["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const)(

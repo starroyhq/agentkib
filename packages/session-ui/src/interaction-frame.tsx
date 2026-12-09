@@ -1,6 +1,7 @@
 import type { KeyboardEvent, ReactNode } from "react";
 import type { InteractionCardCopy, InteractionIcon } from "./interaction-model";
 import type { InteractionNotice } from "./interaction-card";
+import type { InteractionOutcome } from "./interaction-outcomes";
 
 type IconName =
   | InteractionIcon
@@ -15,6 +16,7 @@ type IconName =
   | "lock"
   | "terminal"
   | "alert"
+  | "retry"
   | "pencil"
   | "eye"
   | "eye-off"
@@ -103,6 +105,12 @@ const ICONS: Record<IconName, ReactNode> = {
       <path d="M12 16h.01" />
     </>
   ),
+  retry: (
+    <>
+      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+      <path d="M3 3v5h5" />
+    </>
+  ),
   pencil: (
     <>
       <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
@@ -153,6 +161,93 @@ export const spinner =
   "size-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none";
 export const ghostIcon =
   "inline-grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40";
+
+export function resolveInteractionStaleLabel(
+  stale: string | undefined,
+  notice: InteractionNotice | undefined,
+  outcome: InteractionOutcome | undefined,
+  terminalOwned: boolean | undefined,
+  t: InteractionCardCopy,
+): string | undefined {
+  if (stale === "expired") return t.requestExpired;
+  if (stale === "handled-elsewhere") return t.handledElsewhere;
+  if (typeof stale === "string" && stale) return stale;
+  if (!terminalOwned && notice?.tone === "done") return notice.text;
+  if (!terminalOwned && outcome === "accepted") return t.handled;
+  return undefined;
+}
+
+export function StalePill({ text }: { text: string }) {
+  return (
+    <span
+      role="status"
+      data-interaction-stale=""
+      className="shrink-0 rounded-full border border-border/70 bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+    >
+      {text}
+    </span>
+  );
+}
+
+export function InlineFailure({
+  text,
+  icon = "retry",
+  className = "",
+}: {
+  text: string;
+  icon?: "retry" | "alert";
+  className?: string;
+}) {
+  return (
+    <span
+      role="alert"
+      data-interaction-failure=""
+      className={`inline-flex shrink-0 items-center gap-1 self-center text-xs font-medium text-destructive-text ${className}`}
+    >
+      <Icon name={icon} className="size-3" />
+      {text}
+    </span>
+  );
+}
+
+export function InlineOutcome({
+  outcome,
+  showChecking,
+  t,
+  className = "",
+}: {
+  outcome: "checking" | "unconfirmed";
+  showChecking: boolean;
+  t: InteractionCardCopy;
+  className?: string;
+}) {
+  if (outcome === "checking") {
+    if (!showChecking) return null;
+    return (
+      <span
+        role="status"
+        data-interaction-outcome="checking"
+        className={`inline-flex shrink-0 items-center gap-1.5 self-center text-xs font-medium text-muted-foreground ${className}`}
+      >
+        <span aria-hidden="true" className={spinner} />
+        {t.uncertain}
+      </span>
+    );
+  }
+  return (
+    <span
+      role="status"
+      data-interaction-outcome="unconfirmed"
+      className={`inline-flex shrink-0 items-center gap-1.5 self-center text-xs font-medium text-amber-700 dark:text-amber-300 ${className}`}
+    >
+      <span
+        aria-hidden="true"
+        className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+      />
+      {t.outcomeUnconfirmed}
+    </span>
+  );
+}
 export function NoticeLine({ notice }: { notice: InteractionNotice }) {
   const danger = notice.tone === "danger";
   const terminal = notice.tone === "terminal";
@@ -229,6 +324,7 @@ export interface FrameProps {
   heading: ReactNode;
   headingTone?: "title" | "kind";
   frameTone?: FrameTone;
+  stale?: boolean;
   badge?: ReactNode;
   pager?: { index: number; count: number; go: (index: number) => void };
   onCollapse?: () => void;
@@ -245,6 +341,7 @@ export function Frame({
   heading,
   headingTone = "title",
   frameTone,
+  stale = false,
   badge,
   pager,
   onCollapse,
@@ -288,7 +385,9 @@ export function Frame({
         >
           {!questionVariant && (
             <span
-              className={`inline-grid size-6 shrink-0 place-items-center rounded-lg ${frameIconClasses[tone]}`}
+              className={`inline-grid size-6 shrink-0 place-items-center rounded-lg ${
+                stale ? "bg-muted text-muted-foreground" : frameIconClasses[tone]
+              }`}
             >
               <Icon name={icon} className="size-3.5" />
             </span>
@@ -297,7 +396,9 @@ export function Frame({
             className={`min-w-0 flex-1 break-words ${
               headingTone === "kind"
                 ? "text-xs font-medium text-muted-foreground"
-                : "text-[14.5px] font-semibold leading-6 text-foreground"
+                : stale
+                  ? "text-[14.5px] font-semibold leading-6 text-muted-foreground"
+                  : "text-[14.5px] font-semibold leading-6 text-foreground"
             }`}
           >
             {heading}

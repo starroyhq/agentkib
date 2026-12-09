@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.10
+## What’s new in 0.38.0
 
-- On macOS, you can create or open verified Antigravity CLI sessions and assign them as Workers. App/IDE and dual-store sessions remain read-only.
-- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel.
-- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives.
-- Claude Code and Codex quotas are read from their official CLIs. The desktop menu bar popover is more compact.
+- Open file links at their cited lines and preview web links from conversations on desktop and paired Web.
+- Open subagent records and outputs from the redesigned Session activity panel.
+- Assign up to 32 Workers to a Project Agent, up to 10 at a time. A Claude Code Worker can receive a queued task when its current turn finishes during assignment.
+- Managed Codex refreshes its model choices after a login change. Scheduled Claude Code items that need action stay paused across restart.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-03710).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0380).
 
 ## Get started
 

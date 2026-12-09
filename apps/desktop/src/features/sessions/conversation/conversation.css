@@ -23,6 +23,90 @@
   }
 }
 
+/* P28 §5.2: disabled menu items use solid disabled foreground instead of whole-item opacity. */
+[data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+[data-solid-action-menu] [role="menuitem"][data-disabled] {
+  opacity: 1;
+  color: var(--muted-foreground);
+}
+
+/* U273 #6: solid borders in reduced-transparency mode, and 1.5px borders + >= 7:1 ink in increased-contrast mode. */
+@media (prefers-reduced-transparency: reduce) {
+  [data-operation-card],
+  [data-worker-hover-card],
+  [data-solid-action-menu] {
+    border-color: #64748b;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  [data-operation-row],
+  [data-operation-disclosure-body] {
+    border-color: #64748b;
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  [data-operation-card],
+  [data-worker-hover-card],
+  [data-solid-action-menu] {
+    border-width: 1.5px;
+    border-color: #475569;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  :root[data-theme="dark"] [data-operation-card],
+  :root[data-theme="dark"] [data-worker-hover-card],
+  :root[data-theme="dark"] [data-solid-action-menu],
+  :root:not([data-theme]) [data-operation-card],
+  :root:not([data-theme]) [data-worker-hover-card],
+  :root:not([data-theme]) [data-solid-action-menu] {
+    border-color: #94a3b8;
+  }
+  [data-operation-row],
+  [data-operation-disclosure-body] {
+    border-color: #475569;
+  }
+  :root[data-theme="dark"] [data-operation-row],
+  :root[data-theme="dark"] [data-operation-disclosure-body],
+  :root:not([data-theme]) [data-operation-row],
+  :root:not([data-theme]) [data-operation-disclosure-body] {
+    border-color: #94a3b8;
+  }
+  [data-operation-group] .text-muted-foreground,
+  [data-project-agent-panel] .text-muted-foreground,
+  [data-worker-hover-card] .text-muted-foreground {
+    color: var(--foreground);
+  }
+}
+
+/* In high contrast, strengthen active menu ink and keep disabled items in ~4.2-4.8:1
+   against the actual menu surface (#ffffff light / #1d2026 dark) with >= 3:1 separation. */
+@media (prefers-contrast: more) {
+  [data-solid-action-menu] {
+    --solid-action-menu-foreground: #111318;
+    --solid-action-menu-disabled-foreground: #64748b;
+    color: var(--solid-action-menu-foreground);
+  }
+  :root[data-theme="dark"] [data-solid-action-menu],
+  :root:not([data-theme]) [data-solid-action-menu] {
+    --solid-action-menu-foreground: #ffffff;
+    --solid-action-menu-disabled-foreground: #7c8a9e;
+  }
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: var(--solid-action-menu-disabled-foreground);
+  }
+}
+
+@media (forced-colors: active) {
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: GrayText;
+  }
+}
+
 /* Keep the transcript proportions consistent while SafeMarkdown renders
    persisted agent output. */
 @layer components {

@@ -22,6 +22,7 @@ import {
   countActionableMenuBarTodos,
   isInlinePopoverTodo,
   selectMenuBarTodos,
+  todoExpansionKey,
   type MenuBarTodosModel,
 } from "./menubar-todos";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
@@ -1234,7 +1235,7 @@ describe("menu bar P13 todos selector and priority group", () => {
     expect(mixedItems[0]).toHaveTextContent("#31 Approve release branch");
     expect(mixedItems[1]).toHaveTextContent("#32 Pick staging region");
     expect(mixedItems[2]).toHaveTextContent("#33 Unconfirmed cache flush");
-    expect(mixedItems[3]).toHaveTextContent("#34 Unconfirmed index rebuild");
+    expect(mixedItems[3]).toHaveTextContent("Fix the login timeout");
     expect(
       within(mixedSection).getByRole("button", {
         name: tr("menubar.priorityOverflow", { count: 1 }),
@@ -1277,5 +1278,160 @@ describe("menu bar P13 todos selector and priority group", () => {
     expect(computeScrollFade({ scrollTop: 159.5, clientHeight: 360, scrollHeight: 520 })).toBe(
       "top",
     );
+  });
+
+  it("reserves at least 1 priority slot for realtime approvals or questions when >= 4 todos exist and keeps expanded #4 on cold-start shrink", () => {
+    const todos = [1, 2, 3, 4, 5].map((index) =>
+      makeTodo(`res-${index}`, 40 + index, {
+        title: `Todo ${index}`,
+        urgency: "blocking",
+        updatedAt: `2026-12-06T09:0${5 - index}:00.000Z`,
+      }),
+    );
+    const makeModel = (entries: UserTodoEntry[]): MenuBarTodosModel => ({
+      entries: selectMenuBarTodos(entries),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    });
+
+    // Rule 1: Without realtime needsYou, 4 todos fill all 4 slots with no overflow.
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 4))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const fourTodoSection = screen.getByRole("region", { name: userTodoCopy("en-US").groupTitle });
+    const fourTodoItems = within(fourTodoSection).getAllByRole("listitem");
+    expect(fourTodoItems).toHaveLength(4);
+    expect(fourTodoItems.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("#41 Todo 1"),
+      expect.stringContaining("#42 Todo 2"),
+      expect.stringContaining("#43 Todo 3"),
+      expect.stringContaining("#44 Todo 4"),
+    ]);
+    expect(
+      within(fourTodoSection).queryByRole("button", { name: /View in main window/i }),
+    ).not.toBeInTheDocument();
+
+    // Rule 2 (approvals): 5 todos + 2 approvals -> top 3 todos + 1st approval, overflow 3.
+    cleanup();
+    const approvalA = session("app-a", "Approve deploy", {
+      continuation: { status: "awaiting-approval" },
+    });
+    const approvalB = session("app-b", "Approve migration", {
+      continuation: { status: "awaiting-approval" },
+    });
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalA, approvalB], { recent: 0 })}
+        todos={makeModel(todos)}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const reservedApprovalSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(reservedApprovalSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}7`,
+    );
+    const reservedApprovalItems = within(reservedApprovalSection).getAllByRole("listitem");
+    expect(reservedApprovalItems).toHaveLength(4);
+    expect(reservedApprovalItems[0]).toHaveTextContent("#41 Todo 1");
+    expect(reservedApprovalItems[1]).toHaveTextContent("#42 Todo 2");
+    expect(reservedApprovalItems[2]).toHaveTextContent("#43 Todo 3");
+    expect(reservedApprovalItems[3]).toHaveTextContent("Approve deploy");
+    expect(
+      within(reservedApprovalSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 3 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Rule 2 (questions): 4 todos + 1 question -> top 3 todos + question, overflow 1.
+    cleanup();
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([questionSession], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 4))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const reservedQuestionSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const reservedQuestionItems = within(reservedQuestionSection).getAllByRole("listitem");
+    expect(reservedQuestionItems).toHaveLength(4);
+    expect(reservedQuestionItems[0]).toHaveTextContent("#41 Todo 1");
+    expect(reservedQuestionItems[1]).toHaveTextContent("#42 Todo 2");
+    expect(reservedQuestionItems[2]).toHaveTextContent("#43 Todo 3");
+    expect(reservedQuestionItems[3]).toHaveTextContent("Write the API docs");
+    expect(
+      within(reservedQuestionSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Rule 3: 4 todos + 1 approval with #4 expanded -> keeps #1, #2, #4 + approval, overflow 1 (#3).
+    cleanup();
+    const { rerender } = render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalA], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 4))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        expanded={todoExpansionKey("res-4")}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const draftSection = screen.getByRole("region", { name: tr("menubar.needsYouWithTodos") });
+    const draftItems = within(draftSection).getAllByRole("listitem");
+    expect(draftItems).toHaveLength(4);
+    expect(draftItems[0]).toHaveTextContent("#41 Todo 1");
+    expect(draftItems[1]).toHaveTextContent("#42 Todo 2");
+    expect(draftItems[2]).toHaveTextContent("#44 Todo 4");
+    expect(draftItems[3]).toHaveTextContent("Approve deploy");
+    expect(within(draftItems[2]!).getByRole("button", { name: /#44 Todo 4/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      within(draftSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Once #4 collapses, the list returns cleanly to #1, #2, #3 + approval.
+    rerender(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalA], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 4))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        expanded={undefined}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const collapsedItems = within(draftSection).getAllByRole("listitem");
+    expect(collapsedItems[0]).toHaveTextContent("#41 Todo 1");
+    expect(collapsedItems[1]).toHaveTextContent("#42 Todo 2");
+    expect(collapsedItems[2]).toHaveTextContent("#43 Todo 3");
+    expect(collapsedItems[3]).toHaveTextContent("Approve deploy");
   });
 });

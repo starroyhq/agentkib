@@ -4,13 +4,20 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { homeSessionCopy, userTodoCopy, UserTodoProvider } from "@agentkib/session-ui";
+import {
+  homeSessionCopy,
+  interactionCardCopy,
+  userTodoCopy,
+  UserTodoProvider,
+} from "@agentkib/session-ui";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   WebClient,
   type Access,
+  type Approval,
   type ConversationTaskSummary,
+  type Live,
   type UserTodoEntry,
   type UserTodoMutationRequest,
 } from "@agentkib/web-client";
@@ -31,6 +38,9 @@ const state = vi.hoisted(() => ({
   sessions: [] as ConversationSessionSummary[],
   snapshot: undefined as QuotaSnapshot | undefined,
   remote: undefined as WebAdminStatus | undefined,
+  approvalsBySession: new Map<string, Approval[]>(),
+  answered: new Set<string>(),
+  onAnswerChange: undefined as (() => void) | undefined,
 }));
 
 vi.mock("./use-popover", () => ({
@@ -57,20 +67,33 @@ vi.mock("@/features/sessions/conversation-catalog", () => ({
 vi.mock("@/features/home/home-replies", () => ({
   useHomeReplies: () => ({
     client: {
-      live: vi.fn(async (sessionId: string) => ({
+      live: vi.fn(async (sessionId: string): Promise<Live> => ({
         sessionId,
         status: "waiting-approval",
         revision: 1,
         sendEnabled: false,
-        approvals: [],
+        approvals: state.approvalsBySession.get(sessionId) ?? [],
         questions: [],
       })),
     },
+    access: {
+      status: "approved",
+      csrfToken: "csrf",
+      bootId: "boot",
+      experimentalEnabled: true,
+      device: { id: "desktop", name: "Desktop", send: true, approve: true },
+    },
     unconfirmed: new Set(),
-    answered: new Set(),
-    reply: vi.fn(),
+    answered: new Set(state.answered),
+    reply: vi.fn(async (session: { id: string }) => {
+      state.approvalsBySession.set(session.id, []);
+      return { status: "accepted" as const, requestId: `r-${session.id}` };
+    }),
     stop: vi.fn(),
-    markAnswered: vi.fn(),
+    markAnswered: vi.fn((sessionId: string) => {
+      state.answered.add(sessionId);
+      state.onAnswerChange?.();
+    }),
   }),
 }));
 vi.mock("@/features/home/home-query", () => ({
@@ -130,6 +153,9 @@ describe("menu bar popover", () => {
     state.sessions = [];
     state.snapshot = undefined;
     state.remote = undefined;
+    state.approvalsBySession.clear();
+    state.answered.clear();
+    state.onAnswerChange = undefined;
     for (const fn of Object.values(shell)) fn.mockClear();
     Object.assign(window.agentkibDesktop as object, { shell });
   });
@@ -524,6 +550,9 @@ describe("menu bar popover P13 user todos", () => {
     state.sessions = [];
     state.snapshot = undefined;
     state.remote = undefined;
+    state.approvalsBySession.clear();
+    state.answered.clear();
+    state.onAnswerChange = undefined;
     for (const fn of Object.values(shell)) fn.mockClear();
     Object.assign(window.agentkibDesktop as object, { shell });
   });
@@ -983,7 +1012,7 @@ describe("menu bar popover P13 user todos", () => {
     expect(rows[0]).toHaveTextContent("#22 Select migration window");
     expect(rows[1]).toHaveTextContent("#23 Receipt A");
     expect(rows[2]).toHaveTextContent("#24 Receipt B");
-    expect(rows[3]).toHaveTextContent("#25 Receipt C");
+    expect(rows[3]).toHaveTextContent("Fix CSV timezone export");
     expect(
       within(mixedSection).getByRole("button", {
         name: tr("menubar.priorityOverflow", { count: 1 }),
@@ -1301,5 +1330,213 @@ describe("menu bar popover P13 user todos", () => {
         name: tr("menubar.priorityOverflow", { count: 1 }),
       }),
     ).toBeInTheDocument();
+  });
+
+  it("reserves slot 4 for approvals when 4 todos exist, advances the next approval on Allow once, and preserves an expanded #4 draft on cold-start shrink", async () => {
+    const card = interactionCardCopy("en-US");
+    const makeTodoItem = (index: number) =>
+      todoEntry({
+        id: `todo-slot-${index}`,
+        number: 50 + index,
+        title: `Priority todo ${index}`,
+        urgency: "blocking",
+        updatedAt: `2026-12-06T09:0${5 - index}:00.000Z`,
+      });
+    const makeApprovalSession = (id: string, title: string) => ({
+      id,
+      workspace_id: "workspace",
+      agent: "codex" as const,
+      title,
+      updated_at: "2026-12-06T09:00:00.000Z",
+      availability: "readable" as const,
+      archived: false,
+      sidechain: false,
+      continuation: { status: "awaiting-approval" as const },
+    });
+    const makeApproval = (requestId: number, command: string): Approval => ({
+      requestId,
+      turnId: `turn-${requestId}`,
+      method: "item/commandExecution/requestApproval",
+      command,
+      cwd: "/work/northstar-api",
+      availableDecisions: ["accept", "decline"],
+      supported: true,
+    });
+
+    // Part 1: 4 todos + 2 approvals -> top 3 todos + approval-1 (auto-expanded in slot 4);
+    // approving approval-1 advances approval-2 into slot 4; approving approval-2 restores todo #4.
+    const fourTodos = [1, 2, 3, 4].map(makeTodoItem);
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [
+      makeApprovalSession("approval-1", "Approve build step"),
+      makeApprovalSession("approval-2", "Approve release push"),
+    ];
+    state.approvalsBySession.set("approval-1", [makeApproval(1, "pnpm build")]);
+    state.approvalsBySession.set("approval-2", [makeApproval(2, "pnpm release")]);
+
+    const seq = await renderPopoverWithTodos(fourTodos);
+    state.onAnswerChange = seq.rerenderPopover;
+
+    const seqSection = await screen.findByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(seqSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}6`,
+    );
+    let items = within(seqSection).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("#51 Priority todo 1");
+    expect(items[1]).toHaveTextContent("#52 Priority todo 2");
+    expect(items[2]).toHaveTextContent("#53 Priority todo 3");
+    expect(items[3]).toHaveTextContent("Approve build step");
+    expect(within(items[3]!).getByRole("button", { name: /Approve build step/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      within(seqSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 2 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Approve approval-1 -> approval-2 advances into slot 4, overflow drops to 1.
+    const allowFirst = await within(items[3]!).findByRole("button", { name: card.allowOnce });
+    fireEvent.click(allowFirst);
+    await waitFor(() =>
+      expect(within(seqSection).getAllByRole("listitem")[3]).toHaveTextContent(
+        "Approve release push",
+      ),
+    );
+    items = within(seqSection).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("#51 Priority todo 1");
+    expect(items[1]).toHaveTextContent("#52 Priority todo 2");
+    expect(items[2]).toHaveTextContent("#53 Priority todo 3");
+    expect(items[3]).toHaveTextContent("Approve release push");
+    expect(
+      within(seqSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Expand and approve approval-2 -> no approvals remain, all 4 todos appear with 0 overflow.
+    fireEvent.click(within(items[3]!).getByRole("button", { name: /Approve release push/ }));
+    const allowSecond = await within(items[3]!).findByRole("button", { name: card.allowOnce });
+    fireEvent.click(allowSecond);
+    await waitFor(() =>
+      expect(screen.getByRole("region", { name: todoCopy.groupTitle })).toBeInTheDocument(),
+    );
+    const todoOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
+    const restoredItems = within(todoOnlySection).getAllByRole("listitem");
+    expect(restoredItems).toHaveLength(4);
+    expect(restoredItems[3]).toHaveTextContent("#54 Priority todo 4");
+    expect(
+      within(todoOnlySection).queryByRole("button", { name: /View in main window/i }),
+    ).not.toBeInTheDocument();
+
+    // Part 2: Cold-start draft protection when user expands todo #4 and selects a draft option
+    // before catalog finishes loading with approvals -> keeps #1, #2, #4 + approval-1 with draft intact.
+    cleanup();
+    state.usable = false;
+    state.refreshing = true;
+    state.sessions = [];
+    state.answered.clear();
+    state.approvalsBySession.clear();
+    state.onAnswerChange = undefined;
+
+    const coldStart = await renderPopoverWithTodos(fourTodos);
+    const todoFourBtn = await screen.findByRole("button", { name: /#54 Priority todo 4/ });
+    fireEvent.click(todoFourBtn);
+    expect(todoFourBtn).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Catalog arrives with 2 approvals -> shrinks to 3 todos + 1 approval keeping #1, #2, #4 + approval-1.
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [
+      makeApprovalSession("approval-cold-1", "Approve cold build"),
+      makeApprovalSession("approval-cold-2", "Approve cold deploy"),
+    ];
+    coldStart.rerenderPopover();
+
+    const coldSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const coldItems = within(coldSection).getAllByRole("listitem");
+    expect(coldItems).toHaveLength(4);
+    expect(coldItems[0]).toHaveTextContent("#51 Priority todo 1");
+    expect(coldItems[1]).toHaveTextContent("#52 Priority todo 2");
+    expect(coldItems[2]).toHaveTextContent("#54 Priority todo 4");
+    expect(coldItems[3]).toHaveTextContent("Approve cold build");
+    expect(
+      within(coldItems[2]!).getByRole("button", { name: /#54 Priority todo 4/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(coldItems[2]!).getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      within(coldItems[3]!).getByRole("button", { name: /Approve cold build/ }),
+    ).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(coldSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 2 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Folding #4 cleanly restores #1, #2, #3 + approval-1.
+    fireEvent.click(within(coldItems[2]!).getByRole("button", { name: /#54 Priority todo 4/ }));
+    const settledItems = within(coldSection).getAllByRole("listitem");
+    expect(settledItems[0]).toHaveTextContent("#51 Priority todo 1");
+    expect(settledItems[1]).toHaveTextContent("#52 Priority todo 2");
+    expect(settledItems[2]).toHaveTextContent("#53 Priority todo 3");
+    expect(settledItems[3]).toHaveTextContent("Approve cold build");
+
+    // Part 3: Cold-start zero displacement for top 3 todos when #3 is expanded before catalog arrives.
+    cleanup();
+    state.usable = false;
+    state.refreshing = true;
+    state.sessions = [];
+    const topThreeCold = await renderPopoverWithTodos(fourTodos);
+    const todoThreeBtn = await screen.findByRole("button", { name: /#53 Priority todo 3/ });
+    fireEvent.click(todoThreeBtn);
+    expect(todoThreeBtn).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    state.usable = true;
+    state.refreshing = false;
+    state.sessions = [
+      makeApprovalSession("approval-top3-1", "Approve top3 build"),
+      makeApprovalSession("approval-top3-2", "Approve top3 deploy"),
+    ];
+    topThreeCold.rerenderPopover();
+
+    const topThreeSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    const topThreeItems = within(topThreeSection).getAllByRole("listitem");
+    expect(topThreeItems).toHaveLength(4);
+    expect(topThreeItems[0]).toHaveTextContent("#51 Priority todo 1");
+    expect(topThreeItems[1]).toHaveTextContent("#52 Priority todo 2");
+    expect(topThreeItems[2]).toHaveTextContent("#53 Priority todo 3");
+    expect(topThreeItems[3]).toHaveTextContent("Approve top3 build");
+    expect(
+      within(topThreeItems[2]!).getByRole("button", { name: /#53 Priority todo 3/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(topThreeItems[2]!).getByRole("button", { name: /Merge changes/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(topThreeItems[3]!).getByRole("button", { name: /Approve top3 build/ }),
+    ).toHaveAttribute("aria-expanded", "false");
   });
 });

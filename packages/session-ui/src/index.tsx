@@ -139,7 +139,10 @@ export { compareUserTodos, UserTodoHome, UserTodoList } from "./user-todo/user-t
 export { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 export { userTodoCopy } from "./user-todo/user-todo-copy";
 export { publishUserTodoUpdate } from "./user-todo/user-todo-observation";
-export { SessionDetailsDialog } from "./conversation/catalog/session-details-dialog";
+export {
+  SessionDetailsDialog,
+  SessionInfoGroup,
+} from "./conversation/catalog/session-details-dialog";
 export {
   SessionManagementRowMenu,
   SessionPinnedMark,
@@ -336,9 +339,24 @@ export {
   type InteractionDockProps,
   type InteractionNotice,
   type InteractionNoticeTone,
+  type InteractionStaleState,
   type QuestionDockItem,
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
+export {
+  createTerminalGoneStore,
+  TERMINAL_GONE_DURATION_MS,
+  terminalGoneAuthScope,
+  TerminalGoneStoreProvider,
+  useOptionalTerminalGoneStore,
+  useTerminalGoneInteractions,
+  useTerminalGoneStore,
+  type TerminalGoneBucketSnapshot,
+  type TerminalGoneInteractions,
+  type TerminalGoneInteractionsOptions,
+  type TerminalGoneState,
+  type TerminalGoneStore,
+} from "./interaction-terminal-gone";
 export {
   answerProblem,
   answerRequestBody,
@@ -503,10 +521,12 @@ export {
 } from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
+  classifyInteractionRefusal,
   sessionControlRefusalReason,
   createSessionControl,
   type ControlKind,
   type ControlNotice,
+  type InteractionRefusalCardState,
   type NotDispatchedReason,
 } from "./session-control";
 export {
@@ -564,7 +584,11 @@ export { SessionActivitiesProvider, SessionActivityButton } from "./session-acti
 export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
-export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";
+export {
+  formatShortRelativeTime,
+  projectAgentCopy,
+  type ProjectAgentCopy,
+} from "./project-agent-copy";
 export {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,

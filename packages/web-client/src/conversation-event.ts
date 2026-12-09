@@ -6,6 +6,7 @@ import type {
   ConversationSentAttachment,
   ConversationToolDetail,
   ConversationTurnMeta,
+  WorkerDispatchView,
   WorkerReportView,
 } from "@agentkib/runtime-protocol";
 
@@ -51,6 +52,8 @@ export interface ConversationEvent {
   questionnaire?: ConversationQuestionnaire;
   /** Structured display fields for a recorded Worker report delivery. */
   worker_reports?: WorkerReportView;
+  /** Compatibility: Older hosts omit the Worker dispatch projection. */
+  worker_dispatch?: WorkerDispatchView;
   turn_meta?: ConversationTurnMeta;
   /**
    * Text the CLI wrote itself (a Claude Code local command's output, an API or failed-turn error

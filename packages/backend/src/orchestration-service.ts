@@ -15,6 +15,10 @@ import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
+import {
+  WorkerDispatchLedger,
+  workerTaskRegistrationFailure,
+} from "./orchestration/worker-dispatch-ledger";
 import { workerRoleDelivery, workerRoleGeneration } from "./orchestration/worker-role-delivery";
 import {
   clearLeadAutoTurns,
@@ -33,7 +37,6 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
-  REMOTE_CONTROL_OUTCOMES,
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
@@ -247,6 +250,7 @@ export interface WorkerObserver {
     turnId?: string,
     updateTitle?: boolean,
     continuation?: boolean,
+    queueItemId?: string,
   ): void;
   turnEnded(
     sessionId: string,
@@ -345,6 +349,7 @@ export class OrchestrationService {
   #notifications: OrchestrationNotifications;
   #reportPumps = new LeadReportPumps();
   #reportTransfers?: LeadReportTransfers;
+  #dispatches: WorkerDispatchLedger;
   #reservingReportTurn = new Set<string>();
   #readyUsageHolds = new Map<string, boolean>();
   #endedUsageHolds = new Set<string>();
@@ -386,6 +391,7 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
         this.#kickReports(id),
@@ -812,6 +818,7 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
+    this.#dispatches.removeLead(sessionId);
     return completeSessionDeletion(this, sessionId);
   }
 
@@ -1224,6 +1231,7 @@ export class OrchestrationService {
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
         if (this.#closed) return;
+        this.#dispatches.reconcile();
         this.userTodos.reconcile(now);
         return this.#reviews.pump.run();
       })
@@ -1242,7 +1250,9 @@ export class OrchestrationService {
     turnId?: string,
     updateTitle?: boolean,
     continuation?: boolean,
+    queueItemId?: string,
   ): void {
+    if (turnId) this.#dispatches.started(sessionId, requestId, queueItemId);
     if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
       return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -2116,6 +2126,7 @@ export class OrchestrationService {
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#catchUp);
+    this.#dispatches.close();
     this.#workerWatch.clear();
     this.#workerSamples.clear();
     this.#reportWake.clear();
@@ -2555,29 +2566,24 @@ export class OrchestrationService {
         ? "desktop-owner-handoff"
         : undefined;
     const reply = await workerControl(this.registry.dataDir, request, async () => {
-      try {
-        if (review) revalidate();
-        this.registry.rememberWorkerTask(
-          lead.sessionId,
-          lane.id,
-          request.requestId,
-          title,
-          review ? "host-forwarded" : "worker-send",
-          delivery,
-        );
-      } catch {
-        return {
-          accepted: false,
-          controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-          reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
-        };
-      }
+      const remember = this.#dispatches.registerTask(
+        lead,
+        assigned,
+        request,
+        title,
+        body.length,
+        delivery,
+        review ? revalidate : undefined,
+      );
+      if (!remember) return workerTaskRegistrationFailure;
+      if (!resumeWait) remember();
       if (defer)
         return defer.call(
           this.lanes,
           request,
           this.#deferredCodexOwner(lead, lane),
           desktopOwnerHandoff,
+          ...(resumeWait ? [remember] : []),
         );
       if (intent) return this.lanes.control(request, intent);
       if (operation === "send" && live.executionMode === "acp-managed")
@@ -2591,6 +2597,7 @@ export class OrchestrationService {
       );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
+    this.#dispatches.initial(request, result, isObject(reply.raw) ? reply.raw.status : undefined);
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);
     recordWorkerControl(
       this.registry,

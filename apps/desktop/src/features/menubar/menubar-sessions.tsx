@@ -6,10 +6,13 @@ import {
   CompactApprovalCard,
   homeSessionCopy,
   interactionCardCopy,
+  interactionKey,
   LoadingSkeleton,
   readStateCopy,
   sessionInteractionItems,
+  terminalGoneAuthScope,
   userTodoCopy,
+  useTerminalGoneInteractions,
   type ApprovalDockItem,
   type HomeListGroups,
   type HomeListNeed,
@@ -556,7 +559,7 @@ function MenuBarApproval({
   const [live, setLive] = useState<Live>();
   const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{ key: string; text: string }>();
   const { client, access } = replies;
   useEffect(() => {
     const controller = new AbortController();
@@ -585,36 +588,73 @@ function MenuBarApproval({
     }
   }, [client, session.id]);
 
+  const built =
+    live && access
+      ? sessionInteractionItems(live, access, {
+          locale,
+          sessionId: session.id,
+          agent: agentName(session.agent),
+          workspacePath,
+          connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
+          canStop: false,
+          ready: !busy,
+          uncertain: false,
+        })
+      : undefined;
+  const approvalItems = built
+    ? built.items.filter((entry): entry is ApprovalDockItem => entry.kind === "approval")
+    : [];
+  const terminalGone = useTerminalGoneInteractions(approvalItems, {
+    store: replies.terminalGone,
+    authScope: terminalGoneAuthScope(client.origin, access),
+    sessionId: session.id,
+    onEmpty: ({ deferredAnswered }) => {
+      if (deferredAnswered) replies.markAnswered(session.id);
+      onClose();
+    },
+  });
+
   if (state === "loading" || (state === "ready" && !access))
     return <LoadingSkeleton label={copy.loadingRequest} />;
-  if (state !== "ready" || !live || !access)
-    return (
-      <p role="status" className="text-xs text-[var(--mb-ink-muted)]">
-        {state === "failed" ? copy.readFailed : copy.requestGone}
-      </p>
-    );
-  const { items, approvals } = sessionInteractionItems(live, access, {
-    locale,
-    sessionId: session.id,
-    agent: agentName(session.agent),
-    workspacePath,
-    connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
-    canStop: false,
-    ready: !busy,
-    uncertain: false,
-  });
-  const item = items.find((entry): entry is ApprovalDockItem => entry.kind === "approval");
+  if (!terminalGone.items.length) {
+    if (terminalGone.closedAfterExpiry) return null;
+    if (state !== "ready" || !live || !access || terminalGone.lastStale) {
+      return (
+        <p role="status" className="text-xs text-[var(--mb-ink-muted)]">
+          {state === "failed"
+            ? copy.readFailed
+            : terminalGone.lastStale === "handled-elsewhere"
+              ? copy.requestHandledElsewhere
+              : copy.requestGone}
+        </p>
+      );
+    }
+    return null;
+  }
+  if (!built) return null;
+  const { approvals } = built;
+  const item =
+    terminalGone.items.find((entry) => entry.key === terminalGone.focusKey) ??
+    terminalGone.items[0];
   if (!item) return null;
-  const send = async (reply: InteractionReply) => {
+  const send = async (target: ApprovalDockItem, reply: InteractionReply) => {
+    if (terminalGone.isGone(target.key)) return false;
     setBusy(true);
     setFailure(undefined);
     try {
       const result = await replies.reply(session, reply);
       if (result.status === "accepted") {
         const next = await load();
-        if (!next?.approvals.length) {
-          replies.markAnswered(session.id);
-          onClose();
+        const remaining = (next?.approvals ?? [])
+          .map((approval) => interactionKey(approval))
+          .filter((key) => !terminalGone.isGone(key));
+        if (!remaining.length) {
+          if (terminalGone.isActiveGone()) {
+            terminalGone.deferAnswered();
+          } else {
+            replies.markAnswered(session.id);
+            onClose();
+          }
         }
         return true;
       }
@@ -623,18 +663,21 @@ function MenuBarApproval({
         return false;
       }
       if (result.status === "gone") {
+        terminalGone.markGone(target, result.stale ?? "expired");
         await load();
-        setFailure(copy.requestGone);
-        return false;
+        return true;
       }
       const reason =
         result.status === "not-dispatched"
           ? sessionReason(locale, result.reason.replaceAll("_", "-"))
           : undefined;
-      setFailure(reason && !reason.technical ? reason.text : card.sendFailed);
+      setFailure({
+        key: target.key,
+        text: reason && !reason.technical ? reason.text : card.sendFailed,
+      });
       return false;
     } catch {
-      setFailure(card.sendFailed);
+      setFailure({ key: target.key, text: card.sendFailed });
       return false;
     } finally {
       setBusy(false);
@@ -645,16 +688,20 @@ function MenuBarApproval({
       locale={locale}
       item={item}
       busy={busy}
-      failure={failure}
+      failure={failure?.key === item.key ? failure.text : undefined}
       onMore={onMore}
       onChoose={(choice) => {
         const approval = approvals.get(item.key);
         if (!approval) return false;
         if (choice.nativeDecision !== undefined)
-          return send({ kind: "approve", approval, nativeDecision: choice.nativeDecision });
+          return send(item, {
+            kind: "approve",
+            approval,
+            nativeDecision: choice.nativeDecision,
+          });
         return choice.decision === undefined
           ? false
-          : send({ kind: "approve", approval, decision: choice.decision });
+          : send(item, { kind: "approve", approval, decision: choice.decision });
       }}
     />
   );

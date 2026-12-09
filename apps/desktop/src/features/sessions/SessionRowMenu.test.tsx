@@ -5,7 +5,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { MANAGED_AGENTS, sessionResumeCommandScope } from "@agentkib/runtime-protocol";
-import { sessionContinuationRegistration } from "@agentkib/session-ui";
+import {
+  createSessionMenuCapabilitiesCache,
+  sessionContinuationRegistration,
+  SessionMenuCapabilitiesCacheProvider,
+} from "@agentkib/session-ui";
 import { ApiError } from "@agentkib/web-client";
 import { initializeI18n } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
@@ -2351,6 +2355,87 @@ describe("a session row's menu on the desktop", () => {
       }
     },
   );
+
+  it("disables Copy resume command on 403 workspace_not_authorized and clears cached commands without blocking transient retry", async () => {
+    const writeText = vi.fn(async () => {});
+    const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      // 1. Initial read returns 403 workspace_not_authorized -> item disables without retry alert.
+      features({ rename: { available: true }, delete: { available: false } });
+      client.managedResumeCommand.mockRejectedValueOnce(
+        new ApiError(403, "workspace_not_authorized"),
+      );
+      open(summary("devin"), { sidebar: { local: true } });
+
+      const firstItem = await screen.findByRole("menuitem", { name: "Copy resume command" });
+      await waitFor(() => expect(firstItem).toHaveAttribute("aria-disabled", "true"));
+      expect(firstItem).not.toHaveAttribute("aria-busy");
+      expect(firstItem).not.toHaveAttribute("data-capability-error");
+      expect(screen.queryByRole("menuitem", { name: /Retry/ })).not.toBeInTheDocument();
+      fireEvent.click(firstItem);
+      expect(writeText).not.toHaveBeenCalled();
+
+      // 2. Previously cached command -> reopen gets 403 workspace_not_authorized -> disables and evicts cache.
+      cleanup();
+      const cache = createSessionMenuCapabilitiesCache();
+      const command = "cd '/workspace/devin' && devin --resume 'brisk-otter'";
+      client.managedResumeCommand
+        .mockResolvedValueOnce({
+          available: true,
+          command,
+          shell: "posix",
+          runOn: "host",
+        })
+        .mockRejectedValueOnce(new ApiError(403, "workspace_not_authorized"))
+        .mockRejectedValueOnce(new ApiError(503, "codex_context_unavailable", "not-dispatched"));
+
+      render(
+        <AppDialogProvider>
+          <SessionMenuCapabilitiesCacheProvider value={cache}>
+            <SessionRowMenu session={summary("devin")} sidebar={{ local: true }} />
+          </SessionMenuCapabilitiesCacheProvider>
+        </AppDialogProvider>,
+      );
+
+      const trigger = screen.getByRole("button", { name: copy.rowMenu });
+      fireEvent.click(trigger);
+      const cachedItem = await screen.findByRole("menuitem", { name: "Copy resume command" });
+      await waitFor(() => expect(cachedItem).not.toHaveAttribute("aria-busy"));
+      expect(cachedItem).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(cachedItem);
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(command));
+
+      // Reopen after workspace revocation -> 403 disables item and clears cached command.
+      fireEvent.click(trigger);
+      const revokedItem = await screen.findByRole("menuitem", { name: "Copy resume command" });
+      await waitFor(() => expect(revokedItem).toHaveAttribute("aria-disabled", "true"));
+      expect(screen.queryByRole("menuitem", { name: /Retry/ })).not.toBeInTheDocument();
+      fireEvent.click(revokedItem);
+      expect(writeText).toHaveBeenCalledTimes(1);
+
+      // Close and reopen when host has a transient 503 -> stale command must not return from cache; retry path shows.
+      fireEvent.keyDown(revokedItem, { key: "Escape" });
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("menuitem", { name: "Copy resume command" }),
+        ).not.toBeInTheDocument(),
+      );
+      fireEvent.click(trigger);
+      const retryItem = await screen.findByRole("menuitem", { name: /Retry/ });
+      expect(retryItem).toBeInTheDocument();
+      const transientItem = screen.getByRole("menuitem", { name: "Copy resume command" });
+      expect(transientItem).toHaveAttribute("data-capability-error", "true");
+      fireEvent.click(transientItem);
+      expect(writeText).toHaveBeenCalledTimes(1);
+    } finally {
+      if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
 
   it("aligns continuation resume command scopes with the host provider policy", () => {
     for (const agent of MANAGED_AGENTS) {

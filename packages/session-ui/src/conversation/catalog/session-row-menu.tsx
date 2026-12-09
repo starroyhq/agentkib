@@ -30,6 +30,7 @@ import {
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
+  REMOTE_ERROR_CODES,
   managedAgentOf,
   runSessionManagement,
   sessionDetailCapabilities,
@@ -58,6 +59,14 @@ import {
   type SessionMenuCapabilitiesCache,
   type SessionMenuCapabilityView,
 } from "./session-menu-capabilities";
+
+function isResumeCommandScopeRefusal(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    error.code === REMOTE_ERROR_CODES.workspaceNotAuthorized
+  );
+}
 
 const pinCopy = {
   "zh-CN": {
@@ -562,9 +571,14 @@ export function SessionManagementRowMenu({
         effectiveCache.setResumeCommand(capKey, command);
         setResumeState({ key: capKey, status: "ready", command });
       },
-      () => {
+      (error) => {
         clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
+        if (isResumeCommandScopeRefusal(error)) {
+          effectiveCache.delete(capKey);
+          setResumeState({ key: capKey, status: "ready", command: null });
+          return;
+        }
         if (cached !== undefined) return;
         setResumeState({ key: capKey, status: "error" });
       },

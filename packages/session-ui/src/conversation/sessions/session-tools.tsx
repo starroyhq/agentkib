@@ -54,6 +54,7 @@ export type SessionToolsProps = {
   showTrigger?: boolean;
   ownership?: ReactNode;
   shortcuts?: ReactNode;
+  sessionInfo?: ReactNode;
 };
 
 type SessionToolsSession = {
@@ -88,6 +89,7 @@ export function SessionTools({
   showTrigger = true,
   ownership,
   shortcuts,
+  sessionInfo,
 }: SessionToolsProps & { session: SessionToolsSession; onNavigate(sessionId?: string): void }) {
   const {
     kind,
@@ -430,7 +432,8 @@ export function SessionTools({
           title={layout.actions}
           closeLabel={copy.close}
           onClose={() => setOpen(false)}
-          bodyClassName="space-y-5 leading-5"
+          className="sm:max-w-[520px] md:max-w-[520px]"
+          bodyClassName="space-y-4 leading-5"
         >
           {shortcuts}
 
@@ -709,9 +712,10 @@ export function SessionTools({
               })}
             </OperationGroup>
           )}
+          {sessionInfo}
           <OperationDisclosure
             title={layout.diagnostics}
-            className="overflow-hidden rounded-xl border border-border/70"
+            className="overflow-hidden rounded-xl border border-border/75 bg-card"
           >
             <div className="grid gap-1">
               <h3>{copy.capabilities}</h3>

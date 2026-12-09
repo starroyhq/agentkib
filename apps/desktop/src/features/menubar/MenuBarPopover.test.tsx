@@ -2,16 +2,32 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, Live } from "@agentkib/web-client";
-import { homeSessionCopy, interactionCardCopy, readStateCopy } from "@agentkib/session-ui";
+import type { Approval, Live, UserTodoEntry } from "@agentkib/web-client";
+import {
+  createTerminalGoneStore,
+  homeSessionCopy,
+  interactionCardCopy,
+  readStateCopy,
+  sessionInteractionItems,
+  terminalGoneAuthScope,
+  userTodoCopy,
+} from "@agentkib/session-ui";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
+import { computeScrollFade } from "./MenuBarPopover";
 import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
+import {
+  countActionableMenuBarTodos,
+  isInlinePopoverTodo,
+  selectMenuBarTodos,
+  type MenuBarTodosModel,
+} from "./menubar-todos";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import { usePopoverMaterial } from "./use-popover";
 import type { PopoverMaterial } from "../../../electron/api";
@@ -94,6 +110,7 @@ function replies(extra: Partial<HomeReplies> = {}) {
     reply: vi.fn(async () => ({ status: "accepted" as const, requestId: "r" })),
     stop: vi.fn(async () => ({ status: "accepted" as const, requestId: "s" })),
     markAnswered: vi.fn(),
+    terminalGone: createTerminalGoneStore(),
     ...extra,
   };
   return { value, live };
@@ -480,6 +497,269 @@ describe("menu bar sessions", () => {
     renderSessions([appRunSession], { value, runningExpanded: true });
     expect(screen.queryByRole("button", { name: tr("menubar.stop") })).not.toBeInTheDocument();
   });
+
+  it("locks submitted approval A for 5s in menu bar without retry when refresh still contains A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const stalePill = screen.getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      const allow = screen.getByRole("button", { name: card.allowOnce });
+      const deny = screen.getByRole("button", { name: card.deny });
+      expect(allow).toBeDisabled();
+      expect(deny).toBeDisabled();
+      fireEvent.click(allow);
+      expect(value.reply).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(screen.queryByText("pnpm test --filter auth")).not.toBeInTheDocument();
+      expect(props.onExpand).toHaveBeenCalledWith(undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps vanished approval A locked for 5s in menu bar before revealing clean approval B", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint --filter web",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approval, approvalB] })
+        .mockResolvedValueOnce({ ...waiting, revision: 4, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 5, approvals: [] });
+      vi.mocked(value.reply)
+        .mockResolvedValueOnce({ status: "gone", stale: "expired" })
+        .mockResolvedValueOnce({ status: "accepted", requestId: "r-b" });
+
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // A stays visible and locked for 5s; B does not inherit A's refusal as a retryable error.
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+      const stalePill = screen.getByText("Expired");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: card.allowOnce })).toBeDisabled();
+      expect(screen.getByRole("button", { name: card.deny })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Expired")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(props.onExpand).not.toHaveBeenCalled();
+      expect(screen.getByText("pnpm lint --filter web")).toBeVisible();
+      const allowB = screen.getByRole("button", { name: card.allowOnce });
+      expect(allowB).toBeEnabled();
+      fireEvent.click(allowB);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(value.reply).toHaveBeenCalledTimes(2);
+      expect(value.reply).toHaveBeenLastCalledWith(approvalSession, {
+        kind: "approve",
+        approval: approvalB,
+        decision: "accept",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps approval A blocked in menu bar after 5s auto-collapse and reopening when stale live still returns A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const groups = homeSessionGroups([approvalSession], { recent: 0 });
+      function StatefulMenuBar() {
+        const [expanded, setExpanded] = useState<string | undefined>("approval");
+        return (
+          <MenuBarSessions
+            groups={groups}
+            describe={(session) => ({ title: session.title ?? "", workspace: "AgentKib" })}
+            replies={value}
+            workspacePath={() => "/tmp/agentkib"}
+            expanded={expanded}
+            onExpand={setExpanded}
+            onOpen={vi.fn()}
+          />
+        );
+      }
+      render(<StatefulMenuBar />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Wait 5s -> row auto-folds and unmounts MenuBarApproval.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5100);
+      });
+      const rowBtn = screen.getByRole("button", { name: /Fix the login timeout/ });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "false");
+
+      // Reopen row while live STILL returns stale A -> A must stay non-actionable, submit count remains 1.
+      fireEvent.click(rowBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByRole("button", { name: card.allowOnce })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: card.deny })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps approval A's 5s terminal window open and defers markAnswered when approval B is accepted early in menu bar", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint --filter web",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 4, approvals: [] });
+      let settleReplyB!: (result: { status: "accepted"; requestId: string }) => void;
+      vi.mocked(value.reply).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            settleReplyB = resolve;
+          }),
+      );
+      const groups = homeSessionGroups([approvalSession], { recent: 0 });
+      function StatefulMenuBar() {
+        const [expanded, setExpanded] = useState<string | undefined>("approval");
+        return (
+          <MenuBarSessions
+            groups={groups}
+            describe={(session) => ({ title: session.title ?? "", workspace: "AgentKib" })}
+            replies={value}
+            workspacePath={() => workspace.path}
+            expanded={expanded}
+            onExpand={setExpanded}
+            onOpen={vi.fn()}
+          />
+        );
+      }
+      render(<StatefulMenuBar />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm lint --filter web")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Record approval A as terminally gone in the same session's store while B's accept finishes.
+      const builtA = sessionInteractionItems(waiting, value.access!, {
+        locale: "en-US",
+        sessionId: approvalSession.id,
+        agent: "Codex",
+        workspacePath: workspace.path,
+        canStop: false,
+        ready: true,
+        uncertain: false,
+      }).items[0]!;
+      act(() => {
+        value.terminalGone!.markGone(
+          terminalGoneAuthScope(value.client.origin, value.access),
+          approvalSession.id,
+          builtA,
+          "handled-elsewhere",
+          0,
+        );
+        settleReplyB({ status: "accepted", requestId: "r-b" });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Row stays expanded showing A's terminal badge for 5s; markAnswered is deferred.
+      const rowBtn = screen.getByRole("button", { name: /Fix the login timeout/ });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "true");
+      expect(value.markAnswered).not.toHaveBeenCalled();
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+      expect(screen.getByRole("button", { name: card.allowOnce })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.markAnswered).not.toHaveBeenCalled();
+
+      // Once A's 5s badge expires, row folds and deferred markAnswered fires.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(rowBtn).toHaveAttribute("aria-expanded", "false");
+      expect(value.markAnswered).toHaveBeenCalledExactlyOnceWith(approvalSession.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 function remoteStatus(
@@ -789,5 +1069,481 @@ describe("popover material hook", () => {
       expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
       expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
+    expect(contrastLight).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
+    expect(contrastDark).toMatch(/--mb-footer-border:\s*var\(--mb-shell-border\);/);
+
+    // Design calibration (D26 §2.1 / 2026-12-08 real-device audit): waiting & danger text tokens.
+    const baseLight = css.match(/\n\.menubar-popover\s*\{([\s\S]*?)\}/)?.[1];
+    const baseDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(baseLight).toMatch(/--mb-waiting:\s*#92400e;/);
+    expect(baseLight).toMatch(/--mb-danger:\s*#b91c1c;/);
+    expect(baseDark).toMatch(/--mb-danger:\s*#fca5a5;/);
+
+    // U273 §4 / §6: high-contrast disabled ink targets ~4.2-4.8:1 on actual solid disabled
+    // surfaces and keeps clear luminance separation from enabled titles and detail lines.
+    const hexColor = (value: string) =>
+      [1, 3, 5].map((offset) => Number.parseInt(value.slice(offset, offset + 2), 16) / 255);
+    const luminance = (rgb: number[]) =>
+      [0.2126, 0.7152, 0.0722].reduce(
+        (sum, weight, index) =>
+          sum +
+          weight *
+            (rgb[index]! <= 0.04045 ? rgb[index]! / 12.92 : ((rgb[index]! + 0.055) / 1.055) ** 2.4),
+        0,
+      );
+    const ratio = (firstHex: string, secondHex: string) => {
+      const [low, high] = [luminance(hexColor(firstHex)), luminance(hexColor(secondHex))].sort(
+        (a, b) => a - b,
+      );
+      return (high + 0.05) / (low + 0.05);
+    };
+    const tokenHex = (block: string | undefined, name: string) => {
+      const value = block?.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6});`))?.[1];
+      expect(value, `${name} hex`).toBeTruthy();
+      return value!;
+    };
+    for (const [mode, baseBlock, solidBlock, contrastBlockSlice] of [
+      ["light", baseLight, solidLight, contrastLight],
+      ["dark", baseDark, solidDark, contrastDark],
+    ] as const) {
+      const disabledFg = tokenHex(contrastBlockSlice, "--mb-disabled-fg");
+      const disabledRowBg = tokenHex(baseBlock, "--mb-disabled-row-bg");
+      const disabledBtnBg = tokenHex(baseBlock, "--mb-disabled-bg");
+      const enabledTitle = tokenHex(solidBlock, "--mb-ink");
+      const enabledDetail = tokenHex(solidBlock, "--mb-ink-muted");
+
+      const vsRow = ratio(disabledFg, disabledRowBg);
+      const vsBtn = ratio(disabledFg, disabledBtnBg);
+      const vsTitle = ratio(disabledFg, enabledTitle);
+      const vsDetail = ratio(disabledFg, enabledDetail);
+
+      expect(vsRow, `${mode} disabled vs option row`).toBeGreaterThanOrEqual(4.2);
+      expect(vsRow, `${mode} disabled vs option row`).toBeLessThanOrEqual(4.8);
+      expect(vsBtn, `${mode} disabled vs button`).toBeGreaterThanOrEqual(4.2);
+      expect(vsBtn, `${mode} disabled vs button`).toBeLessThanOrEqual(4.8);
+      expect(vsTitle, `${mode} disabled vs enabled title`).toBeGreaterThanOrEqual(3);
+      expect(vsDetail, `${mode} disabled vs enabled detail`).toBeGreaterThanOrEqual(1.9);
+    }
+
+    // MB-2 / MB-3 / MB-4: near-solid content cards (88% light / 86% dark), lightly translucent
+    // header pills, and 100% solid overflow menu in glass mode.
+    const glassLight = css.match(
+      /\n\n\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const glassDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(glassLight).toMatch(/--mb-tile-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.88\);/);
+    expect(glassLight).toMatch(/--mb-pill-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.72\);/);
+    expect(glassLight).toMatch(/--mb-menu-bg:\s*#ffffff;/);
+    expect(glassDark).toMatch(/--mb-tile-bg:\s*rgba\(28,\s*31,\s*38,\s*0\.86\);/);
+    expect(glassDark).toMatch(/--mb-pill-bg:\s*rgba\(38,\s*41,\s*50,\s*0\.28\);/);
+    expect(glassDark).toMatch(/--mb-menu-bg:\s*#1e2128;/);
+
+    // U273 / D26 §2.1: solid primary hover & solid disabled tokens (no whole-control opacity).
+    expect(css).toMatch(/--mb-primary-hover:\s*color-mix\(/);
+    expect(css).toMatch(/--mb-disabled-bg:\s*#[0-9a-fA-F]{6};/);
+    expect(css).toMatch(/--mb-disabled-row-bg:\s*#[0-9a-fA-F]{6};/);
+    expect(css).toMatch(/--mb-disabled-fg:\s*#[0-9a-fA-F]{6};/);
+
+    // MB-5: solid and reduced-transparency/high-contrast modes disable mask-image and separate the footer with a 1px solid line
+    // that switches to the strengthened outer frame border color under prefers-contrast: more.
+    expect(css).toMatch(
+      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
+    );
+    expect(css).toMatch(
+      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-footer-border,\s*var\(--mb-divider\)\);/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-footer-border,\s*var\(--mb-divider\)\);/,
+    );
+  });
+});
+
+function makeTodo(id: string, number: number, extra: Partial<UserTodoEntry> = {}): UserTodoEntry {
+  return {
+    id,
+    workspaceId: workspace.id,
+    number,
+    revision: 1,
+    title: `Todo #${number}`,
+    kind: "decision",
+    body: "Choose how to resolve conflict",
+    options: [
+      { id: "a", label: "Merge changes" },
+      { id: "b", label: "Keep local" },
+    ],
+    urgency: "blocking",
+    source: { state: "active", sessionId: "lead-1", turnId: "turn-4" },
+    state: "open",
+    deferred: false,
+    createdAt: "2026-12-06T09:00:00.000Z",
+    updatedAt: "2026-12-06T09:00:00.000Z",
+    ...extra,
+  };
+}
+
+describe("menu bar P13 todos selector and priority group", () => {
+  beforeAll(() => initializeI18n("en-US"));
+  afterEach(cleanup);
+
+  it("filters out deferred and closed todos, prioritizes open todos before chosen receipts, then blocking and newest first", () => {
+    const normalOld = makeTodo("normal-old", 10, {
+      urgency: "normal",
+      updatedAt: "2026-12-06T08:00:00.000Z",
+    });
+    const normalNew = makeTodo("normal-new", 11, {
+      urgency: "normal",
+      updatedAt: "2026-12-06T10:00:00.000Z",
+    });
+    const blockingOld = makeTodo("blocking-old", 12, {
+      urgency: "blocking",
+      updatedAt: "2026-12-06T08:30:00.000Z",
+    });
+    const blockingChosen = makeTodo("blocking-chosen", 13, {
+      urgency: "blocking",
+      state: "chosen",
+      delivery: { state: "unknown" },
+      updatedAt: "2026-12-06T11:00:00.000Z",
+    });
+    const deferredTodo = makeTodo("deferred", 14, { deferred: true });
+    const doneTodo = makeTodo("done", 15, { state: "done" });
+
+    const all = [normalOld, deferredTodo, doneTodo, blockingOld, normalNew, blockingChosen];
+    expect(selectMenuBarTodos(all).map(({ id }) => id)).toEqual([
+      "blocking-old",
+      "normal-new",
+      "normal-old",
+      "blocking-chosen",
+    ]);
+    expect(countActionableMenuBarTodos(all)).toBe(3);
+
+    expect(isInlinePopoverTodo(blockingOld)).toBe(true);
+    expect(isInlinePopoverTodo(blockingChosen)).toBe(false);
+    expect(isInlinePopoverTodo(makeTodo("act", 16, { kind: "action", options: undefined }))).toBe(
+      false,
+    );
+    expect(isInlinePopoverTodo(makeTodo("no-opts", 17, { options: [] }))).toBe(false);
+  });
+
+  it("merges approvals and P13 todos into one priority section with combined count and ordering", () => {
+    const blockingTodo = makeTodo("t-block", 12, {
+      title: "Offline merge strategy",
+      urgency: "blocking",
+      updatedAt: "2026-12-06T09:00:00.000Z",
+    });
+    const normalTodo = makeTodo("t-normal", 13, {
+      title: "Run database migration",
+      kind: "action",
+      options: undefined,
+      urgency: "normal",
+      updatedAt: "2026-12-06T10:00:00.000Z",
+    });
+    const todosModel: MenuBarTodosModel = {
+      entries: selectMenuBarTodos([normalTodo, blockingTodo]),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    };
+    const groups = homeSessionGroups([approvalSession], { recent: 0 });
+    render(
+      <MenuBarSessions
+        groups={groups}
+        todos={todosModel}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+
+    const prioritySection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}3`,
+    );
+    const items = within(prioritySection).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent("#12 Offline merge strategy");
+    expect(items[1]).toHaveTextContent("#13 Run database migration");
+    expect(items[2]).toHaveTextContent("Fix the login timeout");
+  });
+
+  it("caps the priority group at 4 items with P13 todos first, keeps real total count, and opens home on overflow click", () => {
+    const onOpenHome = vi.fn();
+    const todos = [1, 2].map((index) =>
+      makeTodo(`t-${index}`, 10 + index, {
+        title: `Todo item ${index}`,
+        urgency: index === 1 ? "blocking" : "normal",
+        updatedAt: `2026-12-06T09:0${index}:00.000Z`,
+      }),
+    );
+    const todosModel: MenuBarTodosModel = {
+      entries: selectMenuBarTodos(todos),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    };
+    const extraApprovalA = session("approval-extra-a", "Approve release build", {
+      continuation: { status: "awaiting-approval" },
+    });
+    const extraApprovalB = session("approval-extra-b", "Approve deploy script", {
+      continuation: { status: "awaiting-approval" },
+    });
+    const groups = homeSessionGroups(
+      [approvalSession, questionSession, extraApprovalA, extraApprovalB],
+      { recent: 0 },
+    );
+    render(
+      <MenuBarSessions
+        groups={groups}
+        todos={todosModel}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+        onOpenHome={onOpenHome}
+      />,
+    );
+
+    const prioritySection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}6`,
+    );
+    const items = within(prioritySection).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("#11 Todo item 1");
+    expect(items[1]).toHaveTextContent("#12 Todo item 2");
+    expect(items[2]).toHaveTextContent("Fix the login timeout");
+    expect(items[3]).toHaveTextContent("Write the API docs");
+
+    const overflowButton = within(prioritySection).getByRole("button", {
+      name: tr("menubar.priorityOverflow", { count: 2 }),
+    });
+    fireEvent.click(overflowButton);
+    expect(onOpenHome).toHaveBeenCalledOnce();
+  });
+
+  it("uses dynamic three-way priority headings and hides overflow when at or below 4 items", () => {
+    const todoCopy = userTodoCopy("en-US");
+    const todos = [1, 2, 3, 4, 5].map((index) =>
+      makeTodo(`only-${index}`, 20 + index, {
+        title: `Only todo ${index}`,
+        updatedAt: `2026-12-06T09:0${index}:00.000Z`,
+      }),
+    );
+    const makeModel = (entries: UserTodoEntry[]): MenuBarTodosModel => ({
+      entries: selectMenuBarTodos(entries),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    });
+
+    // Todos only with 5 entries -> "To-dos" heading, count 5, 4 visible items, singular overflow ("1 more item ...").
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([], { recent: 0 })}
+        todos={makeModel(todos)}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const todoOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
+    expect(within(todoOnlySection).getByRole("heading")).toHaveTextContent(
+      `${todoCopy.groupTitle}5`,
+    );
+    expect(within(todoOnlySection).getAllByRole("listitem")).toHaveLength(4);
+    expect(
+      within(todoOnlySection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Exactly 4 items -> no overflow button.
+    cleanup();
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalSession], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 3))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const exactFourSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(exactFourSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}4`,
+    );
+    expect(within(exactFourSection).getAllByRole("listitem")).toHaveLength(4);
+    expect(
+      within(exactFourSection).queryByRole("button", { name: /View in main window/i }),
+    ).not.toBeInTheDocument();
+
+    // 1 todo + 5 approvals -> todo keeps slot 0, approvals take remaining 3 slots, real count is 6, overflow is 2.
+    cleanup();
+    const fiveApprovals = [1, 2, 3, 4, 5].map((index) =>
+      session(`app-${index}`, `Approval ${index}`, {
+        continuation: { status: "awaiting-approval" },
+      }),
+    );
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups(fiveApprovals, { recent: 0 })}
+        todos={makeModel(todos.slice(0, 1))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const heavyApprovalSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(heavyApprovalSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}6`,
+    );
+    const heavyItems = within(heavyApprovalSection).getAllByRole("listitem");
+    expect(heavyItems).toHaveLength(4);
+    expect(heavyItems[0]).toHaveTextContent("#21 Only todo 1");
+    expect(heavyItems[1]).toHaveTextContent("Approval 1");
+    expect(heavyItems[2]).toHaveTextContent("Approval 2");
+    expect(heavyItems[3]).toHaveTextContent("Approval 3");
+    expect(
+      within(heavyApprovalSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 2 }),
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("excludes result-unknown chosen todos from the badge while capping and overflowing by actual row count (M769)", () => {
+    const todoCopy = userTodoCopy("en-US");
+    const onOpenSource = vi.fn();
+    const openBlocking = makeTodo("open-block", 31, {
+      title: "Approve release branch",
+      urgency: "blocking",
+      updatedAt: "2026-12-06T09:00:00.000Z",
+    });
+    const openNormal = makeTodo("open-normal", 32, {
+      title: "Pick staging region",
+      urgency: "normal",
+      updatedAt: "2026-12-06T09:05:00.000Z",
+    });
+    const chosenNewer = makeTodo("chosen-1", 33, {
+      title: "Unconfirmed cache flush",
+      urgency: "blocking",
+      state: "chosen",
+      choice: { optionId: "merge" },
+      delivery: { state: "unknown" },
+      updatedAt: "2026-12-06T11:00:00.000Z",
+    });
+    const chosenOlder = makeTodo("chosen-2", 34, {
+      title: "Unconfirmed index rebuild",
+      urgency: "normal",
+      state: "chosen",
+      choice: { optionId: "merge" },
+      delivery: { state: "unknown" },
+      updatedAt: "2026-12-06T10:30:00.000Z",
+    });
+    const makeModel = (entries: UserTodoEntry[]): MenuBarTodosModel => ({
+      entries: selectMenuBarTodos(entries),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource,
+    });
+
+    // Mixed list: 1 approval + 2 open todos + 2 chosen receipts = 5 actual rows, badge = 3.
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalSession], { recent: 0 })}
+        todos={makeModel([chosenOlder, openNormal, chosenNewer, openBlocking])}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const mixedSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(mixedSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}3`,
+    );
+    const mixedItems = within(mixedSection).getAllByRole("listitem");
+    expect(mixedItems).toHaveLength(4);
+    expect(mixedItems[0]).toHaveTextContent("#31 Approve release branch");
+    expect(mixedItems[1]).toHaveTextContent("#32 Pick staging region");
+    expect(mixedItems[2]).toHaveTextContent("#33 Unconfirmed cache flush");
+    expect(mixedItems[3]).toHaveTextContent("#34 Unconfirmed index rebuild");
+    expect(
+      within(mixedSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Chosen receipt only: section stays visible with no count badge, row remains clickable to jump to source.
+    cleanup();
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([], { recent: 0 })}
+        todos={makeModel([chosenNewer])}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const receiptOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
+    expect(within(receiptOnlySection).getByRole("heading")).toHaveTextContent(
+      new RegExp(`^${todoCopy.groupTitle}$`),
+    );
+    const receiptRow = within(receiptOnlySection).getByRole("button", {
+      name: /#33 Unconfirmed cache flush/,
+    });
+    expect(receiptRow).toHaveTextContent(todoCopy.chosenUnconfirmed);
+    fireEvent.click(receiptRow);
+    expect(onOpenSource).toHaveBeenCalledWith(chosenNewer);
+  });
+
+  it("computes scroll fade mask states for non-overflow, top, middle, and bottom positions", () => {
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 0, scrollHeight: 0 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 360 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 361 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 520 })).toBe(
+      "bottom",
+    );
+    expect(computeScrollFade({ scrollTop: 40, clientHeight: 360, scrollHeight: 520 })).toBe("both");
+    expect(computeScrollFade({ scrollTop: 160, clientHeight: 360, scrollHeight: 520 })).toBe("top");
+    expect(computeScrollFade({ scrollTop: 159.5, clientHeight: 360, scrollHeight: 520 })).toBe(
+      "top",
+    );
   });
 });

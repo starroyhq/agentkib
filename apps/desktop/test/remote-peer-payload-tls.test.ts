@@ -55,6 +55,27 @@ it("carries each indexed Agent through TLS to the catalog parser", async () => {
   ).toEqual(expected.sort((a, b) => a.id.localeCompare(b.id)));
 });
 
+it("keeps both verified alias fields through TLS without replacing the peer session ID", async () => {
+  const f = await peerFixture();
+  const read = f.index.read.bind(f.index);
+  vi.spyOn(f.index, "read").mockImplementation(async (...args) =>
+    (await read(...args)).map((row) =>
+      row.id === f.sessionId
+        ? {
+            ...row,
+            indexedSessionId: "legacy",
+            indexedSessionIds: ["another-legacy", f.sessionId],
+          }
+        : row,
+    ),
+  );
+
+  const catalog = await f.exchange({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  expect(parseRemoteCatalog(catalog).sessions).toMatchObject([
+    { id: f.sessionId, indexedSessionId: "legacy", indexedSessionIds: ["another-legacy"] },
+  ]);
+});
+
 it("carries all conversation event kinds from native history through TLS to the history parser", async () => {
   const f = await peerFixture();
   const { transcript } = await f.readers.resolve(f.sessionId);

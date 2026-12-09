@@ -1,17 +1,23 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Approval, UserQuestionRequest } from "@agentkib/web-client";
+import { ApiError, type Approval, type UserQuestionRequest } from "@agentkib/web-client";
 import {
   answerRequestBody,
   approvalCardModel,
+  classifyInteractionRefusal,
+  CompactApprovalCard,
+  createTerminalGoneStore,
   displayCommand,
+  interactionCardCopy,
   InteractionDock,
   sessionInteractionItems,
+  terminalGoneAuthScope,
   type AnswerContext,
   type InteractionDockItem,
   type InteractionLocale,
   type InteractionNotice,
 } from "@agentkib/session-ui";
+import interactionRefusalFixture from "../../../../../packages/runtime-protocol/test/fixtures/interaction-refusals.json";
 
 afterEach(cleanup);
 
@@ -1047,14 +1053,372 @@ describe("approval card", () => {
     expect(within(card).getByRole("button", { name: "允许" })).toBeEnabled();
   });
 
-  it("says on the card when the host refused its decision", async () => {
-    renderApprovals([command], {
-      result: undefined,
-      failure: "未能发送你的决定。请检查网络连接后重试。",
+  it("shows inline '未送达' on the failed approval choice without a red banner, allows retry, and clears on choosing another option", async () => {
+    const onChoose = renderApprovals([command], {
+      result: false,
+      failure: "未送达",
     });
-    fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("未能发送你的决定");
-    expect(screen.getByRole("button", { name: "拒绝" })).toBeEnabled();
+    const deny = screen.getByRole("button", { name: "拒绝" });
+    const allow = screen.getByRole("button", { name: "允许一次" });
+    fireEvent.click(deny);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("未送达");
+    expect(deny.contains(alert)).toBe(true);
+    expect(allow.contains(alert)).toBe(false);
+    expect(alert.tagName).not.toBe("P");
+    expect(deny).toBeEnabled();
+    expect(allow).toBeEnabled();
+
+    // Clicking the same option resends that decision.
+    fireEvent.click(deny);
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(2));
+    expect(onChoose.mock.calls[1]?.[1]).toMatchObject({ key: "decline" });
+
+    // Clicking another option moves/clears the failed marker from the old row.
+    onChoose.mockReturnValueOnce(true);
+    fireEvent.click(allow);
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["zh-CN", "未送达", "已失效", "已在别处处理", "核对中", "结果未确认"],
+    ["zh-Hant", "未送達", "已失效", "已在別處處理", "核對中", "結果未確認"],
+    ["ja-JP", "未送信", "期限切れ", "他で対応済み", "確認中", "結果未確認"],
+    ["en-US", "Not delivered", "Expired", "Handled elsewhere", "Checking", "Outcome unconfirmed"],
+  ] as const)(
+    "provides U211 four-locale interaction status copy for %s",
+    (locale, sendFailed, requestExpired, handledElsewhere, uncertain, outcomeUnconfirmed) => {
+      const t = interactionCardCopy(locale);
+      expect(t.sendFailed).toBe(sendFailed);
+      expect(t.requestExpired).toBe(requestExpired);
+      expect(t.handledElsewhere).toBe(handledElsewhere);
+      expect(t.uncertain).toBe(uncertain);
+      expect(t.outcomeUnconfirmed).toBe(outcomeUnconfirmed);
+    },
+  );
+
+  it("shows inline '未送达' on the chosen single-select question option and beside Send for button-submitted questions", async () => {
+    const onAnswer = vi.fn().mockResolvedValue(false);
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[{ kind: "question", key: "q-single", request: single, enabled: true }]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    const optA = screen.getByRole("button", { name: "方案 A" });
+    const optB = screen.getByRole("button", { name: "方案 B" });
+    fireEvent.click(optA);
+    const inlineAlert = await screen.findByRole("alert");
+    expect(inlineAlert).toHaveTextContent("未送达");
+    expect(optA.contains(inlineAlert)).toBe(true);
+    expect(optB.contains(inlineAlert)).toBe(false);
+    expect(optA).toBeEnabled();
+
+    // Clicking the failed single-select option again retries it.
+    fireEvent.click(optA);
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(2));
+
+    // Clicking another option clears the old row marker and submits the new choice.
+    onAnswer.mockResolvedValueOnce(true);
+    fireEvent.click(optB);
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    view.unmount();
+
+    // Multi-select question (button-submitted): places '未送达' beside the Send button.
+    const onMultiAnswer = vi.fn().mockResolvedValue(false);
+    const multiOnly: UserQuestionRequest = {
+      ...request,
+      requestId: "q-multi",
+      questions: [request.questions[1]],
+    };
+    render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[{ kind: "question", key: "q-multi", request: multiOnly, enabled: true }]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onMultiAnswer}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "搜索" }));
+    const sendButton = screen.getByRole("button", { name: "发送" });
+    fireEvent.click(sendButton);
+    const footerAlert = await screen.findByRole("alert");
+    expect(footerAlert).toHaveTextContent("未送达");
+    expect(footerAlert.tagName).not.toBe("P");
+    expect(sendButton).toBeEnabled();
+    expect(sendButton).toHaveTextContent("发送");
+    expect(sendButton.parentElement?.contains(footerAlert)).toBe(true);
+
+    // Clicking Send again resends the exact same answers.
+    fireEvent.click(sendButton);
+    await waitFor(() => expect(onMultiAnswer).toHaveBeenCalledTimes(2));
+    expect(onMultiAnswer.mock.calls[1]?.[1]).toEqual({ two: ["搜索"] });
+  });
+
+  it("dims stale approval and question cards in place with a neutral top-right pill", () => {
+    const onChoose = vi.fn();
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[
+          {
+            kind: "approval",
+            key: "a-expired",
+            model: model(command, "zh-CN"),
+            enabled: false,
+            stale: "expired",
+          },
+        ]}
+        busy={false}
+        onChoose={onChoose}
+        onAnswer={vi.fn()}
+      />,
+    );
+    const approvalCard = screen.getByRole("region", { name: "等待审批" });
+    const badge = within(approvalCard).getByRole("status");
+    expect(badge).toHaveTextContent("已失效");
+    expect(badge).toHaveAttribute("data-interaction-stale");
+    const allow = within(approvalCard).getByRole("button", { name: "允许一次" });
+    expect(allow).toBeVisible();
+    expect(allow).toBeDisabled();
+    expect(within(approvalCard).queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(allow);
+    expect(onChoose).not.toHaveBeenCalled();
+    view.unmount();
+
+    const onAnswer = vi.fn();
+    render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[
+          {
+            kind: "question",
+            key: "q-elsewhere",
+            request: single,
+            enabled: false,
+            stale: "handled-elsewhere",
+          },
+        ]}
+        busy={false}
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    const questionCard = screen.getByRole("region", { name: "有问题待回答" });
+    expect(within(questionCard).getByRole("status")).toHaveTextContent("已在别处处理");
+    const optA = within(questionCard).getByRole("button", { name: "方案 A" });
+    expect(optA).toBeVisible();
+    expect(optA).toBeDisabled();
+    fireEvent.click(optA);
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  it("shows U118 outcome checking (>=300ms) and static unconfirmed status inline on the chosen option without auto-retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const onChoose = vi.fn().mockResolvedValue(undefined);
+      const baseItem: InteractionDockItem = {
+        kind: "approval",
+        key: "a-u118",
+        model: model(command, "zh-CN"),
+        enabled: true,
+      };
+      const view = render(
+        <InteractionDock
+          locale="zh-CN"
+          items={[baseItem]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      const allow = screen.getByRole("button", { name: "允许一次" });
+      fireEvent.click(allow);
+      await vi.waitFor(() => expect(onChoose).toHaveBeenCalledTimes(1));
+
+      // Transition to checking: silent before 300ms, then shows inline '核对中' on the chosen option.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...baseItem, enabled: false, outcome: "checking" }]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(320);
+      });
+      const checkingStatus = screen.getByText("核对中");
+      expect(screen.getByRole("button", { name: "允许一次" }).contains(checkingStatus)).toBe(true);
+      expect(screen.getByRole("button", { name: "允许一次" })).toBeDisabled();
+
+      // Transition to unconfirmed: static amber indicator inline on the chosen option, no retry button, no replay.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...baseItem, enabled: false, outcome: "unconfirmed" }]}
+          busy={false}
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      const unconfirmedStatus = screen.getByText("结果未确认");
+      expect(screen.getByRole("button", { name: "允许一次" }).contains(unconfirmedStatus)).toBe(
+        true,
+      );
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /重试|核对|刷新/ })).not.toBeInTheDocument();
+      expect(onChoose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies every host response in interaction-refusals.json identically to the shared contract", () => {
+    for (const scenario of interactionRefusalFixture.scenarios) {
+      const error = new ApiError(
+        scenario.response.httpStatus,
+        scenario.response.error,
+        scenario.response.controlOutcome as ConstructorParameters<typeof ApiError>[2],
+        (scenario.response.reason ?? undefined) as ConstructorParameters<typeof ApiError>[3],
+      );
+      expect(classifyInteractionRefusal(error), scenario.id).toBe(scenario.expected.cardState);
+    }
+  });
+
+  it("keeps a clicked card visible for 5 seconds as a dimmed ghost when refusedStale is reported", async () => {
+    vi.useFakeTimers();
+    try {
+      const onAnswer = vi.fn().mockResolvedValue(undefined);
+      const item: InteractionDockItem = {
+        kind: "question",
+        key: "q-refused-expired",
+        request: single,
+        enabled: true,
+      };
+      const view = render(
+        <InteractionDock
+          locale="zh-CN"
+          items={[item]}
+          busy={false}
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+      await vi.waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+
+      // Host drops item on refresh and reports interaction_expired via refusedStale.
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[]}
+          busy={false}
+          refusedStale="expired"
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      const stalePill = screen.getByText("已失效");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "方案 A" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("已失效")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByRole("region", { name: "有问题待回答" })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never renders '未送达' on approval or question cards whose outcome is unknown even when failure text is supplied", async () => {
+    const onChoose = vi.fn().mockResolvedValue(undefined);
+    const approvalItem: InteractionDockItem = {
+      kind: "approval",
+      key: "a-unknown-no-fail",
+      model: model(command, "zh-CN"),
+      enabled: true,
+    };
+    const view = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[approvalItem]}
+        busy={false}
+        failure="未送达"
+        onChoose={onChoose}
+        onAnswer={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "允许一次" }));
+    await waitFor(() => expect(onChoose).toHaveBeenCalledTimes(1));
+
+    for (const outcome of ["checking", "unconfirmed"] as const) {
+      view.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...approvalItem, enabled: false, outcome }]}
+          busy={false}
+          failure="未送达"
+          onChoose={onChoose}
+          onAnswer={vi.fn()}
+        />,
+      );
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(document.querySelector("[data-interaction-failure]")).toBeNull();
+    }
+    view.unmount();
+
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    const questionItem: InteractionDockItem = {
+      kind: "question",
+      key: "q-unknown-no-fail",
+      request: single,
+      enabled: true,
+    };
+    const qView = render(
+      <InteractionDock
+        locale="zh-CN"
+        items={[questionItem]}
+        busy={false}
+        failure="未送达"
+        onChoose={vi.fn()}
+        onAnswer={onAnswer}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+
+    for (const outcome of ["checking", "unconfirmed"] as const) {
+      qView.rerender(
+        <InteractionDock
+          locale="zh-CN"
+          items={[{ ...questionItem, enabled: false, outcome }]}
+          busy={false}
+          failure="未送达"
+          onChoose={vi.fn()}
+          onAnswer={onAnswer}
+        />,
+      );
+      expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+      expect(document.querySelector("[data-interaction-failure]")).toBeNull();
+    }
   });
 });
 
@@ -1249,5 +1613,237 @@ describe("approval card model", () => {
     const allow = screen.getByRole("button", { name: "允许一次" });
     expect(allow).toBeDisabled();
     expect(allow).toHaveClass("disabled:opacity-50");
+  });
+
+  it("renders stale pill, suppresses failure alert, and disables decisions on CompactApprovalCard", () => {
+    const approvalModel = model({
+      requestId: "compact-stale",
+      turnId: "t",
+      method: "item/commandExecution/requestApproval",
+      command: "pnpm test",
+      availableDecisions: ["accept", "decline"],
+      supported: true,
+    });
+    const onChoose = vi.fn();
+    const onMore = vi.fn();
+    render(
+      <CompactApprovalCard
+        locale="zh-CN"
+        item={{
+          kind: "approval",
+          key: "a-compact-stale",
+          model: approvalModel,
+          enabled: false,
+          stale: "handled-elsewhere",
+        }}
+        busy={false}
+        failure="未送达"
+        onChoose={onChoose}
+        onMore={onMore}
+      />,
+    );
+    const pill = screen.getByText("已在别处处理");
+    expect(pill).toHaveAttribute("data-interaction-stale");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("未送达")).not.toBeInTheDocument();
+    const allow = screen.getByRole("button", { name: "允许一次" });
+    const deny = screen.getByRole("button", { name: "拒绝" });
+    expect(allow).toBeDisabled();
+    expect(deny).toBeDisabled();
+    fireEvent.click(allow);
+    fireEvent.click(deny);
+    expect(onChoose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "更多选项" }));
+    expect(onMore).toHaveBeenCalledOnce();
+  });
+
+  it("scopes terminal-gone records by authorization scope, session, and request key while 5s only collapses the badge", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scopeA = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const scopeRebooted = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-2",
+        device: { id: "dev-1" },
+      });
+      const scopeOtherDevice = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-2" },
+      });
+      const itemA: InteractionDockItem = {
+        kind: "approval",
+        key: "approval:7",
+        model: model({
+          requestId: 7,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: "pnpm test",
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      };
+
+      store.markGone(scopeA, "session-1", itemA, "handled-elsewhere", 0, 5000);
+      expect(store.isGone(scopeA, "session-1", "approval:7")).toBe(true);
+      expect(store.hasActiveGone(scopeA, "session-1")).toBe(true);
+      // Isolated across different request, session, host boot, and paired device.
+      expect(store.isGone(scopeA, "session-1", "approval:8")).toBe(false);
+      expect(store.isGone(scopeA, "session-2", "approval:7")).toBe(false);
+      expect(store.isGone(scopeRebooted, "session-1", "approval:7")).toBe(false);
+      expect(store.isGone(scopeOtherDevice, "session-1", "approval:7")).toBe(false);
+
+      // After 5s, badge closes (hasActiveGone becomes false), but terminal record stays blocked.
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scopeA, "session-1")).toBe(false);
+      expect(store.isGone(scopeA, "session-1", "approval:7")).toBe(true);
+      expect(store.snapshot(scopeA, "session-1").dismissedKeys.has("approval:7")).toBe(true);
+      expect(store.snapshot(scopeA, "session-1").activeGhosts).toHaveLength(0);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves dismissed request locks past 128 sessions in the same authorization scope", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scope = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --shard ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      store.markGone(scope, "session-0", makeItem(0), "handled-elsewhere", 0, 5000);
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scope, "session-0")).toBe(false);
+      expect(store.isGone(scope, "session-0", "approval:0")).toBe(true);
+
+      for (let i = 1; i <= 130; i += 1) {
+        store.markGone(scope, `session-${i}`, makeItem(i), "expired", 0, 5000);
+      }
+      vi.advanceTimersByTime(5000);
+
+      // Session 0's dismissed lock MUST remain intact so stale snapshots can never re-enable it.
+      expect(store.isGone(scope, "session-0", "approval:0")).toBe(true);
+      expect(store.snapshot(scope, "session-0").dismissedKeys.has("approval:0")).toBe(true);
+      expect(store.snapshot(scope, "session-0").activeGhosts).toHaveLength(0);
+      expect(store.isGone(scope, "session-130", "approval:130")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("never self-evicts a 129th newly created bucket when 128 earlier badges are simultaneously active", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scope = terminalGoneAuthScope("http://127.0.0.1:1430", {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1" },
+      });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --active ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      for (let i = 1; i <= 128; i += 1) {
+        store.markGone(scope, `active-${i}`, makeItem(1000 + i), "handled-elsewhere", 0, 5000);
+      }
+      store.markGone(scope, "active-129", makeItem(1129), "handled-elsewhere", 0, 5000);
+
+      expect(store.isGone(scope, "active-129", "approval:1129")).toBe(true);
+      expect(store.hasActiveGone(scope, "active-129")).toBe(true);
+      expect(store.snapshot(scope, "active-129").activeGhosts).toHaveLength(1);
+      expect(store.hasActiveGone(scope, "active-1")).toBe(true);
+
+      // After 5s all badges close independently while every request lock stays blocked.
+      vi.advanceTimersByTime(5000);
+      expect(store.hasActiveGone(scope, "active-129")).toBe(false);
+      expect(store.snapshot(scope, "active-129").activeGhosts).toHaveLength(0);
+      expect(store.isGone(scope, "active-129", "approval:1129")).toBe(true);
+      expect(store.snapshot(scope, "active-129").dismissedKeys.has("approval:1129")).toBe(true);
+      expect(store.isGone(scope, "active-1", "approval:1001")).toBe(true);
+      expect(store.snapshot(scope, "active-1").dismissedKeys.has("approval:1001")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("prunes only idle retired authorization scopes once past the scope limit while preserving active scopes and live badges", () => {
+    vi.useFakeTimers();
+    const store = createTerminalGoneStore();
+    try {
+      const scopeFor = (boot: number) =>
+        terminalGoneAuthScope("http://127.0.0.1:1430", {
+          status: "approved",
+          bootId: `boot-${boot}`,
+          device: { id: "dev-1" },
+        });
+      const makeItem = (requestId: number): InteractionDockItem => ({
+        kind: "approval",
+        key: `approval:${requestId}`,
+        model: model({
+          requestId,
+          turnId: "t",
+          method: "item/commandExecution/requestApproval",
+          command: `pnpm test --boot ${requestId}`,
+          availableDecisions: ["accept", "decline"],
+          supported: true,
+        }),
+        enabled: true,
+      });
+
+      // Boot 0 has an expired record; Boot 1 keeps an active 5s badge while Boots 2..18 arrive.
+      store.markGone(scopeFor(0), "session-1", makeItem(0), "expired", 0, 5000);
+      vi.advanceTimersByTime(5000);
+      store.markGone(scopeFor(1), "session-1", makeItem(1), "handled-elsewhere", 0, 5000);
+
+      for (let boot = 2; boot <= 18; boot += 1) {
+        store.markGone(scopeFor(boot), "session-1", makeItem(boot), "expired", 0, 100);
+        vi.advanceTimersByTime(100);
+      }
+
+      // Retired idle Boot 0 was pruned; Boot 1 (still active 5s badge) and latest Boot 18 remain.
+      expect(store.isGone(scopeFor(0), "session-1", "approval:0")).toBe(false);
+      expect(store.hasActiveGone(scopeFor(1), "session-1")).toBe(true);
+      expect(store.isGone(scopeFor(1), "session-1", "approval:1")).toBe(true);
+      expect(store.isGone(scopeFor(18), "session-1", "approval:18")).toBe(true);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
   });
 });

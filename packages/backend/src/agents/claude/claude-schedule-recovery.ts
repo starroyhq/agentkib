@@ -22,6 +22,7 @@ export type TaskStartObserver = (
   sessionId: string,
   requestId: string,
   continuation?: boolean,
+  queueItemId?: string,
 ) => void;
 
 export function scheduledWorkerStart(
@@ -30,9 +31,11 @@ export function scheduledWorkerStart(
   getObserver: () => WorkerObserver | undefined,
 ) {
   return (requestId: string, turnId?: string) =>
-    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
+    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation, queueItemId) => {
       const observer = getObserver();
-      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+      if (queueItemId)
+        observer?.taskStarted?.(id, origin, turnId, undefined, continuation, queueItemId);
+      else if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
       else observer?.taskStarted?.(id, origin, turnId);
     });
 }
@@ -47,11 +50,10 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(
-      sessionId,
-      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
-      ...(scheduled?.kind === "continue" ? [true] : []),
-    );
+    const origin = scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId;
+    if (scheduled?.kind === "queue") notify(sessionId, origin, undefined, scheduled.id);
+    else if (scheduled?.kind === "continue") notify(sessionId, origin, true);
+    else notify(sessionId, origin);
   });
 }
 
@@ -859,6 +861,7 @@ export function normalizeSchedulePause(
   database: DatabaseSync,
   sessionId: string,
   state: ClaudeHostState,
+  onQueueDelivery: (id: string) => void,
 ): void {
   for (const work of state.work) {
     if (work.status !== "unknown" && !isSchedulePaused(state)) continue;
@@ -880,6 +883,7 @@ export function normalizeSchedulePause(
       receiptProvesScheduleDelivery(result)
     ) {
       retireScheduleWork(state, work, true);
+      if (work.kind === "queue") onQueueDelivery(work.id);
     } else if (work.status === "pending") {
       // Without matching delivery or refusal evidence, a pending item is unsafe to retry.
       work.status = "unknown";

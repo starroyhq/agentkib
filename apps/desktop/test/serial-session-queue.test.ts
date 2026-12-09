@@ -1,4 +1,5 @@
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
+import { observeCodexStart } from "../../../packages/backend/src/agents/codex/codex-worker-command";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
@@ -11,6 +12,7 @@ import {
   retainReturnedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../../../packages/backend/src/orchestration/queued-lead-report";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   initializeProviderWork,
@@ -20,6 +22,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
   readManagedUsageLimit,
   saveManagedUsageLimit,
 } from "../../../packages/backend/src/managed-ledger";
@@ -96,7 +99,11 @@ async function fixture(
   const queue = open("boot");
   const control =
     (owner = queue) =>
-    (operation: string, fields = {}, report?: Parameters<SerialSessionQueue["control"]>[2]) =>
+    (
+      operation: string,
+      fields = {},
+      delegatedOrReport?: boolean | Parameters<SerialSessionQueue["control"]>[2],
+    ) =>
       owner.control(
         {
           operation,
@@ -108,8 +115,8 @@ async function fixture(
           experimentalEnabled: true,
           ...fields,
         },
-        false,
-        report,
+        delegatedOrReport === true,
+        typeof delegatedOrReport === "object" ? delegatedOrReport : undefined,
       );
   const prepare = async (owner = queue) => {
     const [session] = await owner.scheduleList();
@@ -189,6 +196,8 @@ function registerWorker(f: Awaited<ReturnType<typeof fixture>>, agent: SerialQue
     null,
   );
   return {
+    registry,
+    leadId,
     register: (requestId: string) => registry.rememberWorkerTask(leadId, laneId, requestId),
     hold: (paused: boolean) =>
       registry.update(leadId, (lead) => {
@@ -542,34 +551,99 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
-  it("retires a missing Codex add with its original IDs and waits for manual resume", async () => {
+  it("retires a missing Codex delegation and keeps its card unconfirmed", async () => {
     const reconcile = vi.fn(async () => ({ outcome: "retired-unconfirmed" as const }));
     const f = await fixture("codex", { reconcile });
-    await f.control()("queue-add", { text: "Unconfirmed native add" });
-    await f.control()("queue-add", { text: "Next" });
-    const first = await f.prepare();
-    f.send.mockImplementationOnce(async (_request, dispatch) => {
-      dispatch();
-      throw new Error("lost reply after the native add");
-    });
-    expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
-    const reopened = f.open("new-boot");
-    expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
-    expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
-    const scope = reopened.scope(f.sessionId)!;
-    expect(reopened.stateStore.peek(scope.key)?.work).toMatchObject([
-      {
-        id: first.itemId,
-        requestId: first.requestId,
-        status: "cancelled",
-        outcomeUnconfirmed: true,
-      },
-      { status: "pending" },
-    ]);
-    expect(f.requests).toEqual([]);
-    expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
-    expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
-    expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
+    const { registry, leadId } = registerWorker(f, "codex");
+    const lead = registry.get(leadId)!;
+    const ledger = new WorkerDispatchLedger(registry);
+    const task = {
+      requestId: randomUUID(),
+      operation: "queue-add" as const,
+      text: "Unconfirmed native add",
+    };
+    try {
+      ledger.registerTask(lead, lead.lanes[0]!, task, undefined, task.text.length, undefined)!();
+      const queue = new CodexHostQueue(
+        f.directory,
+        f.queue.bootId,
+        () => ({ agent: "codex", workspaceId: "workspace", nativeId: "native", enabled: true }),
+        async () => ({
+          sessionId: f.sessionId,
+          workspaceId: "workspace",
+          runtimeBootId: f.queue.bootId,
+          revision: 4,
+          status: "idle",
+          sendEnabled: true,
+        }),
+        f.send,
+        () => {},
+        { reconcile },
+        async () => ({ complete: true, data: [] }),
+      );
+      const added = await queue.control(
+        {
+          ...task,
+          sessionId: f.sessionId,
+          deviceId: "device-a",
+          runtimeBootId: f.queue.bootId,
+          expectedRevision: 4,
+          experimentalEnabled: true,
+        },
+        true,
+        () => {},
+      );
+      expect(added).toMatchObject({ accepted: true });
+      ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+      const card = () => {
+        const db = openManagedLedger(f.directory)!;
+        try {
+          return db
+            .prepare(`SELECT dispatch.status, dispatch.reason, item.work_id
+            FROM worker_dispatches dispatch JOIN worker_dispatch_queue_items item ON item.dispatch_id=dispatch.request_id
+            WHERE dispatch.request_id=?`)
+            .get(task.requestId);
+        } finally {
+          db.close();
+        }
+      };
+      expect(card()).toMatchObject({
+        status: "queued",
+        work_id: f.queue.list(f.sessionId).data[0]!.id,
+      });
+      await f.control()("queue-add", { text: "Next" });
+      const first = await f.prepare();
+      f.send.mockImplementationOnce(async (_request, dispatch) => {
+        dispatch();
+        throw new Error("lost reply after the native add");
+      });
+      expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+      const reopened = f.open("new-boot");
+      expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+      expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.sessionId, first.requestId);
+      ledger.readReceipt(task.requestId);
+      expect(card()).toMatchObject({
+        status: "unknown",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        work_id: first.itemId,
+      });
+      const scope = reopened.scope(f.sessionId)!;
+      expect(reopened.stateStore.peek(scope.key)?.work).toMatchObject([
+        {
+          id: first.itemId,
+          requestId: first.requestId,
+          status: "cancelled",
+          outcomeUnconfirmed: true,
+        },
+        { status: "pending" },
+      ]);
+      expect(f.requests).toEqual([]);
+      expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+      expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Next"]);
+    } finally {
+      ledger.close();
+    }
   });
 
   it.each(["before native write", "after a confirmed withdrawal"] as const)(
@@ -679,16 +753,130 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     const observed = vi.fn();
     f.send.mockImplementationOnce(async (_request, dispatch) => {
       dispatch();
-      f.queue.observeTaskStart(f.sessionId, attempt.requestId as string, observed);
+      observeCodexStart(
+        { observeLane: (notify) => notify({ taskStarted: observed }) },
+        { isAutomaticContinue: () => false, observeHostQueueStart: () => {} },
+        f.sessionId,
+        "native",
+        {
+          method: "item/started",
+          params: {
+            threadId: "native",
+            turnId: "turn",
+            item: { type: "userMessage", clientId: attempt.requestId },
+          },
+        },
+        (id, notify) => f.queue.observeTaskStart(f.sessionId, id, notify),
+      );
       throw new Error("lost response");
     });
     await expect(f.queue.schedule(attempt)).resolves.toMatchObject({
       accepted: true,
       controlOutcome: "accepted",
     });
-    expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(
+      f.sessionId,
+      originRequestId,
+      "turn",
+      undefined,
+      undefined,
+      attempt.itemId,
+    );
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
   });
+
+  it.each([
+    ["devin", "retry", "sent"],
+    ["antigravity", "delete", "not-dispatched"],
+    ["deepseek-harness", "forget unknown", "queued"],
+  ] as const)(
+    "projects a %s queue item's verified outcome after an edit (%s)",
+    async (agent, delivery, expectedStatus) => {
+      const f = await fixture(agent);
+      const registry = new LeadRegistry(f.directory, f.queue.bootId);
+      const changed = vi.fn();
+      const ledger = new WorkerDispatchLedger(registry, changed);
+      try {
+        const lead = registry.create({
+          sessionId: randomUUID(),
+          deviceId: "device-a",
+          createdAt: new Date().toISOString(),
+          paused: false,
+          reason: null,
+          scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+        });
+        const worker = {
+          id: randomUUID(),
+          sessionId: f.sessionId,
+          name: "worker-1",
+          agent,
+          workspaceId: "workspace",
+          policyId: null,
+          title: null,
+          createdAt: lead.createdAt,
+          reportedTurns: [],
+          lastReport: null,
+        };
+        registry.registerWorkers(lead.sessionId, () => [worker], null);
+        const request = {
+          requestId: randomUUID(),
+          operation: "queue-add" as const,
+          text: "Assigned task",
+        };
+        ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+        const control = f.control();
+        const added = await control(request.operation, request, true);
+        expect(added).toMatchObject({ accepted: true });
+        ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+        const [{ id: queuedSubmissionId }] = f.queue.list(f.sessionId).data;
+        const status = () => {
+          const db = openManagedLedger(f.directory)!;
+          try {
+            return db
+              .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+              .get(request.requestId)?.status;
+          } finally {
+            db.close();
+          }
+        };
+        expect(status()).toBe("queued");
+        changed.mockClear();
+        const updated = await control("queue-update", { queuedSubmissionId, text: "Edited task" });
+        expect(updated).toMatchObject({ accepted: true });
+        if (delivery === "retry") {
+          const first = await f.prepare();
+          f.send.mockRejectedValueOnce(new Error("synthetic pre-dispatch rejection"));
+          expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "not-dispatched" });
+          expect(status()).toBe("queued");
+          await control("queue-resume");
+          const next = await f.prepare();
+          expect(next).toMatchObject({ itemId: first.itemId });
+          expect(next.requestId).not.toBe(first.requestId);
+          expect(await f.queue.schedule(next)).toMatchObject({ accepted: true });
+          expect(f.requests).toMatchObject([{ text: "Edited task", requestId: next.requestId }]);
+        } else {
+          if (delivery === "forget unknown") {
+            f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+              beforeDispatch();
+              throw new Error("synthetic missing ack after dispatch");
+            });
+            expect(await f.queue.schedule(await f.prepare())).toMatchObject({
+              controlOutcome: "unknown",
+            });
+          }
+          expect(await control("queue-delete", { queuedSubmissionId })).toMatchObject({
+            accepted: true,
+          });
+          expect(f.queue.list(f.sessionId).data).toEqual([]);
+        }
+        expect(status()).toBe(expectedStatus);
+        if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
+        else expect(changed).toHaveBeenCalledExactlyOnceWith(lead.sessionId);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
 
   it.each([
     ["antigravity", "release"],
@@ -1387,7 +1575,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await f.queue.schedule(dispatch)).toMatchObject({ accepted: true });
     expect(started).not.toHaveBeenCalled();
     f.queue.observeTaskStart(f.sessionId, dispatch.requestId, started);
-    expect(started).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(started).toHaveBeenCalledExactlyOnceWith(requestId, dispatch.itemId);
   });
 
   it.each([

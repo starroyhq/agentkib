@@ -1303,7 +1303,7 @@ describe("desktop embedded conversation", () => {
         await missingReceipt(1, secondKind === "answer" ? "Option B" : "Allow");
         fireEvent.click(action("Previous"));
         expect(within(card()).getByText("Outcome unconfirmed")).toBeVisible();
-        expect(within(card()).queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+        expect(within(card()).getByRole("button", { name: "Allow" })).toBeDisabled();
         expect(writes.map(({ kind, body }) => [kind, body.approvalId ?? body.questionId])).toEqual([
           ["approve", 17],
           [secondKind, secondKind === "answer" ? 17 : "17"],

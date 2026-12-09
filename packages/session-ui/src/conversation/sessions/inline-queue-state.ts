@@ -20,6 +20,8 @@ export interface InlineQueueSnapshot {
   error?: string;
   fresh: boolean;
   retryRead: boolean;
+  /** Monotonic read sequence from SessionSendQueue; undefined when unsequenced. */
+  readVersion?: number;
 }
 
 export interface QueueResumableInput {
@@ -118,33 +120,55 @@ export function useStopToResumeGuard({
   showResume,
   settledWithoutResume,
   draftEmpty,
+  snapshotReadVersion,
 }: {
   sessionId: string;
   activeTurn: boolean;
   showResume: boolean;
   settledWithoutResume: boolean;
   draftEmpty: boolean;
+  snapshotReadVersion?: number;
 }) {
   const tokenRef = useRef(0);
-  const [guard, setGuard] = useState<{ sessionId: string; token: number }>();
+  const latestReadVersionRef = useRef(snapshotReadVersion);
+  latestReadVersionRef.current = snapshotReadVersion;
+  const [guard, setGuard] = useState<{
+    sessionId: string;
+    token: number;
+    minReadVersion?: number;
+  }>();
   const [tracked, setTracked] = useState({
     sessionId,
     activeTurn,
     showResume,
     settledWithoutResume,
     draftEmpty,
+    snapshotReadVersion,
   });
   if (
     tracked.sessionId !== sessionId ||
     tracked.activeTurn !== activeTurn ||
     tracked.showResume !== showResume ||
     tracked.settledWithoutResume !== settledWithoutResume ||
-    tracked.draftEmpty !== draftEmpty
+    tracked.draftEmpty !== draftEmpty ||
+    tracked.snapshotReadVersion !== snapshotReadVersion
   ) {
     const leftResume = tracked.showResume && !showResume;
     const startedNewTurn = !tracked.activeTurn && activeTurn;
-    const settledIdleWithoutResume = !activeTurn && !showResume && settledWithoutResume;
-    setTracked({ sessionId, activeTurn, showResume, settledWithoutResume, draftEmpty });
+    const postStopReadSettled =
+      guard?.minReadVersion === undefined ||
+      snapshotReadVersion === undefined ||
+      snapshotReadVersion >= guard.minReadVersion;
+    const settledIdleWithoutResume =
+      !activeTurn && !showResume && settledWithoutResume && postStopReadSettled;
+    setTracked({
+      sessionId,
+      activeTurn,
+      showResume,
+      settledWithoutResume,
+      draftEmpty,
+      snapshotReadVersion,
+    });
     if (
       guard &&
       (tracked.sessionId !== sessionId ||
@@ -154,6 +178,15 @@ export function useStopToResumeGuard({
         settledIdleWithoutResume)
     ) {
       setGuard(undefined);
+    } else if (
+      guard &&
+      activeTurn &&
+      snapshotReadVersion !== undefined &&
+      guard.minReadVersion !== undefined &&
+      snapshotReadVersion >= guard.minReadVersion
+    ) {
+      // Reads completed while the stopped turn is still active remain pre-idle snapshots.
+      setGuard({ ...guard, minReadVersion: snapshotReadVersion + 1 });
     }
   }
   const activeGuard = guard?.sessionId === sessionId ? guard : undefined;
@@ -170,7 +203,12 @@ export function useStopToResumeGuard({
 
   const arm = useCallback(() => {
     tokenRef.current += 1;
-    setGuard({ sessionId, token: tokenRef.current });
+    const baseVersion = latestReadVersionRef.current;
+    setGuard({
+      sessionId,
+      token: tokenRef.current,
+      minReadVersion: baseVersion !== undefined ? baseVersion + 1 : undefined,
+    });
   }, [sessionId]);
 
   const disarm = useCallback(() => {
@@ -235,7 +273,10 @@ export function resolveComposerQueueResume({
   const composerOwnsQueueRecovery =
     stopPausesQueue &&
     composerRendered &&
-    (queueResumable || Boolean(activeSnapshot?.retryRead) || (queueReadableNow && !snapshotFresh));
+    (queueResumable ||
+      Boolean(activeSnapshot?.error) ||
+      Boolean(activeSnapshot?.retryRead) ||
+      (queueReadableNow && !snapshotFresh));
   const sessionStatus =
     selectedLive?.status ??
     (capabilities?.sessionId === sessionId ? capabilities.status : undefined);
@@ -248,13 +289,26 @@ export function resolveComposerQueueResume({
     !writeLockLabel &&
     queueResumable &&
     hasConfirmedSnapshot;
-  const queuePausedHint = Boolean(
-    selectedSchedule?.paused ||
-    activeSnapshot?.queue?.paused ||
-    activeSnapshot?.queue?.requiresResume,
-  );
+  const autoContinueBlocked =
+    selectedSchedule?.reason === "usage-limit" && selectedLive?.usageLimit?.continueAt != null;
+  const queuePaused =
+    !autoContinueBlocked &&
+    selectedSchedule?.reason !== "released" &&
+    !selectedSchedule?.requiresReconcile &&
+    selectedLive?.state?.lease.reason !== "takeover-unconfirmed" &&
+    Boolean(
+      selectedSchedule?.paused === true ||
+      activeSnapshot?.queue?.paused === true ||
+      activeSnapshot?.queue?.requiresResume === true,
+    );
+  const queueNeedsResume =
+    queuePaused &&
+    (!queueReadableNow ||
+      activeSnapshot?.hasPendingItems === true ||
+      selectedSchedule?.reason === "scheduled-input-unconfirmed");
   const settledWithoutResume =
-    !queuePausedHint || Boolean(activeSnapshot?.fresh && !activeSnapshot.error && !queueResumable);
+    !queueNeedsResume &&
+    (!queueReadableNow || Boolean(activeSnapshot?.fresh && !activeSnapshot.error));
   return {
     stopPausesQueue,
     composerOwnsQueueRecovery,

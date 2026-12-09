@@ -428,37 +428,32 @@ export function SessionReader({
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
     !noticeExternallyHandled;
-  const inlineQueueOwnsRecovery = inlineQueueRecovery === selected;
   const slotNotDispatchedIsQueueResume = session.noticeSource === "queue-resume";
   const slotNotDispatchedIsSend =
     session.noticeSource === "send" ||
     session.noticeSource === "steer" ||
     session.noticeSource === "queue-add";
   const slotNotDispatchedText =
-    slotNotDispatched && slotNotDispatchedIsQueueResume && inlineQueueOwnsRecovery
-      ? undefined
-      : slotNotDispatched && (session.actionUnavailableReason || noticeReason)
-        ? explainReason((session.actionUnavailableReason || noticeReason)!)
-        : slotNotDispatched && slotNotDispatchedIsSend
-          ? t.notDispatched
-          : undefined;
+    slotNotDispatched && (session.actionUnavailableReason || noticeReason)
+      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+      : slotNotDispatched && slotNotDispatchedIsSend
+        ? t.notDispatched
+        : undefined;
   const retryNotDispatched =
-    slotNotDispatched && slotNotDispatchedIsQueueResume && inlineQueueOwnsRecovery
-      ? undefined
-      : slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
+    slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
+      ? async () => {
+          await session.retryNotDispatchedAction?.();
+        }
+      : slotNotDispatched &&
+          (session.noticeSource === "send" ||
+            session.actionUnavailableReason === "steer-turn-ended")
         ? async () => {
-            await session.retryNotDispatchedAction?.();
+            if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
+              await refreshRefusedSend(session.refresh);
+            else if (composerSurface === "managed") await retrySendRef.current?.();
+            else if (composerSurface === "basic") await control("send");
           }
-        : slotNotDispatched &&
-            (session.noticeSource === "send" ||
-              session.actionUnavailableReason === "steer-turn-ended")
-          ? async () => {
-              if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
-                await refreshRefusedSend(session.refresh);
-              else if (composerSurface === "managed") await retrySendRef.current?.();
-              else if (composerSurface === "basic") await control("send");
-            }
-          : undefined;
+        : undefined;
   const messageReceiptPhases = new Map<string, MessageReceiptPhase>();
   for (const outcome of session.selectedOutcomes ?? []) {
     if (outcome.sessionId === selected && isSessionInputControl(outcome.kind)) {

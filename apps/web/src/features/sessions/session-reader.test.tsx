@@ -3,7 +3,7 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationEvent } from "@agentkib/web-client";
+import { ApiError, type ConversationEvent } from "@agentkib/web-client";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
@@ -1650,21 +1650,44 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     view.unmount();
 
-    // 3. First queue read fails (no cached rows): inline queue shows Retry and Slot B does NOT show Resume.
-    let rejectFirst!: (error: Error) => void;
-    const failedRead = new Promise<never>((_, reject) => {
-      rejectFirst = reject;
+    // 3. First queue read fails with retryable 503 (no cached rows): inline queue shows Retry and Slot B does NOT show Resume.
+    let rejectRetryable!: (error: Error) => void;
+    const retryableRead = new Promise<never>((_, reject) => {
+      rejectRetryable = reject;
     });
     state = baseState({
-      client: { sessionQueue: vi.fn(() => failedRead) },
+      client: { sessionQueue: vi.fn(() => retryableRead) },
     });
-    render(<SessionReader />);
+    const retryView = render(<SessionReader />);
     await act(async () => {
-      rejectFirst(new Error("queue unreachable"));
-      await failedRead.catch(() => undefined);
+      rejectRetryable(new ApiError(503, "unavailable"));
+      await retryableRead.catch(() => undefined);
     });
     expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    retryView.unmount();
+
+    // 4. First queue read fails with non-retryable 409 queue_too_large: composer stays disabled ↑ and Slot B MUST NOT expose Resume.
+    let rejectOversized!: (error: Error) => void;
+    const oversizedRead = new Promise<never>((_, reject) => {
+      rejectOversized = reject;
+    });
+    state = baseState({
+      client: { sessionQueue: vi.fn(() => oversizedRead) },
+    });
+    const oversizedView = render(<SessionReader />);
+    await act(async () => {
+      rejectOversized(new ApiError(409, "queue_too_large"));
+      await oversizedRead.catch(() => undefined);
+    });
+    const oversizedPrimary = oversizedView.container.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(oversizedPrimary).toHaveAttribute("data-kind", "send");
+    expect(oversizedPrimary).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
   });
 });
 

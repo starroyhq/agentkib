@@ -2100,7 +2100,7 @@ describe("DeepSeek Harness bridge", () => {
       await until(() => [...plugin.hosts.values()].some((host) => host.watch.has("session-a")));
 
       const sessionId = store.sessions.id("deepseek-harness", "session-a");
-      expect(store.sessions.get(sessionId)).toBeUndefined();
+      expect(store.sessions.get(sessionId)).toBeNull();
       expect(store.getWorkspace("child")).toMatchObject({ id: "child", path: child });
     },
   );

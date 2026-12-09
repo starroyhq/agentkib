@@ -12,7 +12,7 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { isSessionOperation, sessionQuerySchema } from "../../sessions/routing";
 import { validateDeepSeekHarnessControl } from "../../sessions/validate/deepseek-harness";
-import type { BackendStore } from "../../store";
+import type { SessionStore } from "../../session-store";
 import { isDshHostQueueOperation } from "./dsh-host-queue";
 import type { DshBridge } from "./dsh-bridge";
 
@@ -30,28 +30,23 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   readonly typed = this;
   readonly #routes = new Map<string, Route>();
 
-  indexCatalogReports(
-    store: Pick<BackendStore, "workspaces" | "sessions">,
-    workspaceIds: readonly string[],
-  ): boolean {
+  indexCatalogReports(store: SessionStore, workspaceIds: readonly string[]): boolean {
     const bridge = this.bridge;
     if (!bridge) return false;
-    // Reports carry binding IDs. Restrict the placement of indexed sessions to visible roots.
-    const registered = new Map(store.workspaces.registrations().map(({ id, path }) => [id, path]));
-    const roots = store.sessions.attributableWorkspaces();
-    const synced = new Set<string>();
-    for (const workspaceId of workspaceIds) {
+    // The report's binding determines ownership. Only visible registrations are refreshed.
+    const visible = new Map(store.attributableWorkspaces().map(({ id, path }) => [id, path]));
+    let changed = false;
+    for (const workspaceId of new Set(workspaceIds)) {
+      const directory = visible.get(workspaceId);
+      if (!directory) continue;
       try {
-        const directory = registered.get(workspaceId);
-        const target = directory && store.sessions.attributableWorkspaceFor(directory, roots);
-        if (!target || synced.has(target.id)) continue;
-        store.sessions.sync(target.id, this.agent, bridge.list(target.path).sessions, true);
-        synced.add(target.id);
+        store.sync(workspaceId, this.agent, bridge.list(directory).sessions, true);
+        changed = true;
       } catch {
         // A vanished workspace or closed store can be reconciled by the next scan.
       }
     }
-    return synced.size > 0;
+    return changed;
   }
 
   runningSessionIds(): Iterable<string> {

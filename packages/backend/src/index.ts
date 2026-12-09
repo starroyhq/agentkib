@@ -901,7 +901,7 @@ export class TypeScriptBackend {
           sessionsChanged: (workspaceIds) => {
             if (this.#store !== store || readPreferences(dataDir).session_index_enabled === false)
               return;
-            if (dshProvider.indexCatalogReports(store, workspaceIds))
+            if (dshProvider.indexCatalogReports(store.sessions, workspaceIds))
               this.#catalogChanged("source", false);
           },
           publish: (id, type, payload, live) => {

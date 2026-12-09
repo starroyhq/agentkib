@@ -308,7 +308,7 @@ describe("energy-aware refresh scheduling", () => {
       deadline,
     );
   });
-  it.each(["discovery", "insights", "quota"] as const)(
+  it.each(["discovery", "quota"] as const)(
     "retries %s after a runtime outage without provider backoff",
     async (kind) => {
       const { coordinator, request, state } = setup(undefined, true);
@@ -337,20 +337,25 @@ describe("energy-aware refresh scheduling", () => {
       await vi.advanceTimersByTimeAsync(2100);
       const method = {
         discovery: M.refreshDiscovery,
-        insights: M.refreshInsights,
         quota: M.refreshQuota,
       }[kind];
       expect(calls(request, method)).toBe(2);
     },
   );
-  it("keeps the foreground discovery and statistics intervals", async () => {
-    const { request } = setup();
-    await vi.advanceTimersByTimeAsync(14 * 60_000);
-    expect(calls(request, M.refreshDiscovery)).toBe(0);
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(calls(request, M.refreshDiscovery)).toBe(1);
+  it("keeps discovery scheduled and runs insights only on direct request", async () => {
+    const { coordinator, request } = setup(undefined, true);
+    await vi.advanceTimersByTimeAsync(35 * 60_000);
+    coordinator.activityChanged();
+    await vi.advanceTimersByTimeAsync(2_000);
+    coordinator.setSuspended(true);
+    coordinator.setSuspended(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await coordinator.requestAll(true);
+
+    expect(calls(request, M.refreshDiscovery)).toBeGreaterThan(0);
     expect(calls(request, M.refreshInsights)).toBe(0);
-    await vi.advanceTimersByTimeAsync(15 * 60_000);
+
+    await coordinator.request("insights");
     expect(calls(request, M.refreshInsights)).toBe(1);
   });
   it("honors both failed-quota backoff and the background minimum after runtime recovery", async () => {
@@ -374,7 +379,7 @@ describe("energy-aware refresh scheduling", () => {
     state.failLocal = true;
     await vi.advanceTimersByTimeAsync(35 * 60_000);
     expect(calls(request, M.refreshDiscovery)).toBe(1);
-    expect(calls(request, M.refreshInsights)).toBe(1);
+    expect(calls(request, M.refreshInsights)).toBe(0);
   });
   it.each([false, true])(
     "upgrades queued automatic work for manual requests (force=%s)",
@@ -427,7 +432,7 @@ describe("energy-aware refresh scheduling", () => {
     await vi.advanceTimersByTimeAsync(1_999);
     expect(calls(request, M.refreshInsights)).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
-    expect(calls(request, M.refreshInsights)).toBe(1);
+    expect(calls(request, M.refreshInsights)).toBe(0);
     expect(calls(request, M.refreshDiscovery)).toBe(1);
   });
   it("stops timers during suspension while allowing explicit manual refresh", async () => {
@@ -451,8 +456,8 @@ describe("energy-aware refresh scheduling", () => {
     coordinator.setSuspended(true);
     coordinator.setSuspended(false);
     await vi.advanceTimersByTimeAsync(31_000);
-    // 五类定时任务各一个 interval（其余一次性计时器都已触发完）。
-    expect(vi.getTimerCount()).toBe(5);
+    // 四类定时任务各一个 interval（其余一次性计时器都已触发完）。
+    expect(vi.getTimerCount()).toBe(4);
   });
   it("restores backoff and last attempt across coordinator restarts", async () => {
     const { coordinator, request, state, save } = setup({

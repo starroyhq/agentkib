@@ -129,7 +129,7 @@ describe("useAppNavigation guards", () => {
       ),
     });
     await act(async () => result.current.refreshCurrentView());
-    expect(refresh.mock.calls.map(([kind]) => kind)).toEqual(["discovery", "insights", "gateways"]);
+    expect(refresh.mock.calls.map(([kind]) => kind)).toEqual(["discovery", "gateways"]);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home", "installations"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home", "catalog"] });
     queryClient.clear();

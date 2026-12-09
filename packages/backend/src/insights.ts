@@ -49,11 +49,9 @@ const special = [
   "first-changeset",
   "first-memory",
   "shared-workspace",
-  "exact-attribution",
   "remote-handshake",
   "night-owl",
   "comeback",
-  "same-day-delivery",
 ];
 export class Insights {
   constructor(readonly sql: Sql) {}
@@ -170,10 +168,9 @@ export class Insights {
     const [from, to, agent, workspace, repository] = this.values(query);
     return [
       ...new Set(
-        [
-          ...this.rows(Q.activeUsage, [from, to, agent, workspace, repository]),
-          ...this.rows(Q.activeCommits, [from, to, repository, agent]),
-        ].map((row) => date(String(row.k0))),
+        this.rows(Q.activeUsage, [from, to, agent, workspace, repository]).map((row) =>
+          date(String(row.k0)),
+        ),
       ),
     ].sort();
   }
@@ -330,7 +327,6 @@ export class Insights {
     const tracks: [string, number[], number][] = [
       ["token", [1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12], summary.total_tokens],
       ["session", [10, 50, 100, 500, 1000, 5000, 10000], summary.session_count],
-      ["commit", [1, 10, 100, 1000, 5000, 10000], summary.my_commits],
       ["active-days", [7, 30, 100, 365, 1000], summary.active_days],
       ["streak", [3, 7, 14, 30, 60, 100, 180, 365], summary.longest_streak],
       ["workspaces", [1, 5, 10, 25, 50, 100], workspaceCount],
@@ -406,12 +402,6 @@ export class Insights {
     );
     const shared = this.firstSharedWorkspaceDay();
     if (shared) unlock("special-shared-workspace", startOfDay(shared));
-    unlock(
-      "special-exact-attribution",
-      first(
-        "SELECT MIN(c.authored_at) AS value FROM commit_attributions a JOIN git_commits c ON c.repository_group_id=a.repository_group_id AND c.commit_hash=a.commit_hash WHERE a.confidence='exact'",
-      ),
-    );
     const night = this.sql
       .rows(
         "SELECT occurred_at AS value FROM usage_events WHERE occurred_at IS NOT NULL AND date_precision='exact' AND (total_tokens>0 OR session_count>0) ORDER BY occurred_at",
@@ -427,10 +417,6 @@ export class Insights {
           31 * 86400000,
     );
     if (comeback) unlock("special-comeback", startOfDay(comeback));
-    const delivery = this.sql.one(
-      "SELECT MIN(d.day) AS value FROM usage_daily d WHERE (d.total_tokens>0 OR d.session_count>0) AND EXISTS(SELECT 1 FROM git_commits c WHERE c.day=d.day AND c.is_mine=1)",
-    )?.value;
-    if (typeof delivery === "string") unlock("special-same-day-delivery", startOfDay(delivery));
   }
   private achievementThresholdDay(category: string, threshold: number): string | null {
     if (category === "active-days") return this.active({})[threshold - 1] ?? null;
@@ -467,18 +453,9 @@ export class Insights {
       const day = rows[threshold - 1]?.day;
       return typeof day === "string" ? day : null;
     }
-    const column =
-      category === "token"
-        ? "total_tokens"
-        : category === "session"
-          ? "session_count"
-          : category === "commit"
-            ? "is_mine"
-            : null;
-    if (!column) return null;
-    const table = category === "commit" ? "git_commits" : "usage_daily";
+    const column = category === "token" ? "total_tokens" : "session_count";
     const rows = this.sql.rows(
-      `SELECT day,SUM(${column}) AS amount FROM ${table} GROUP BY day ORDER BY day`,
+      `SELECT day,SUM(${column}) AS amount FROM usage_daily GROUP BY day ORDER BY day`,
     );
     let cumulative = 0;
     for (const row of rows) {

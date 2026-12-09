@@ -40,7 +40,61 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
   const auditCount = () =>
     store.sql.one("SELECT COUNT(*) AS value FROM audit_events WHERE action='insights.refresh'")
       ?.value;
+  const storedGit = () => ({
+    commits: store.sql.rows("SELECT * FROM git_commits"),
+    attributions: store.sql.rows("SELECT * FROM commit_attributions"),
+    identities: store.sql.rows("SELECT * FROM git_identities"),
+    unlocks: store.sql.rows("SELECT * FROM achievement_unlocks WHERE code LIKE 'commit-%'"),
+    cursors: store.sql.rows("SELECT * FROM insight_cursors WHERE provider LIKE 'git:%'"),
+    schema: store.sql.one("SELECT value FROM schema_meta WHERE key='schema_version'"),
+  });
   try {
+    store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,repository_group_id,status,last_discovered_at) VALUES(?,?,?,?,?,?)",
+      "workspace",
+      directory,
+      "Fixture",
+      "repo",
+      "active",
+      day,
+    );
+    store.sql.run(
+      "INSERT INTO git_commits(repository_group_id,commit_hash,authored_at,day,author_identity_hash,is_mine) VALUES(?,?,?,?,?,1)",
+      "repo",
+      "old-commit",
+      day,
+      "2026-11-28",
+      "identity",
+    );
+    store.sql.run(
+      "INSERT INTO commit_attributions(repository_group_id,commit_hash,agent,confidence,method) VALUES(?,?,?,?,?)",
+      "repo",
+      "old-commit",
+      "codex",
+      "estimated",
+      "time-correlation",
+    );
+    store.sql.run(
+      "INSERT INTO git_identities(id,identity_hash,source,label,enabled,created_at) VALUES(?,?,?,?,0,?)",
+      "author",
+      "identity",
+      "manual",
+      "Fixture identity",
+      day,
+    );
+    store.sql.run(
+      "INSERT INTO insight_cursors(provider,cursor_json,available,quality,imported_events,updated_at) VALUES(?,?,1,'exact',1,?)",
+      "git:repo",
+      "old-fingerprint",
+      day,
+    );
+    store.sql.run(
+      "INSERT INTO achievement_unlocks(code,unlocked_at,rule_version) VALUES('commit-1',?,0)",
+      day,
+    );
+    const before = storedGit();
+    expect(before.schema?.value).toBe("15");
+
     await mkdir(folder, { recursive: true });
     await append({ type: "session_meta", payload: { cwd: directory } }, usage(17));
     const [first, same] = await Promise.all([worker.refresh(), worker.refresh()]);
@@ -53,6 +107,7 @@ it("coalesces concurrent requests and publishes incremental usage from the bundl
     await expect(worker.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
     expect(totals()).toEqual([{ total_tokens: 40n, session_count: 1n }]);
     expect(auditCount()).toBe(2n);
+    expect(storedGit()).toEqual(before);
   } finally {
     await worker.close();
     store.close();

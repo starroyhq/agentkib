@@ -5,8 +5,8 @@ import { InsightsSkeleton } from "./InsightsSkeleton";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { useEffect, useMemo, useState } from "react";
 import { DelayedSpinner, useDelayedBusy } from "@agentkib/session-ui";
-import { CalendarDays, CircleAlert, Flame, GitCommitHorizontal, Sparkles } from "lucide-react";
-import type { AgentKind, HeatmapPoint, InsightsQuery, WorkspaceSummary } from "@/core/types";
+import { CalendarDays, CircleAlert, Flame, Sparkles } from "lucide-react";
+import type { AgentKind, InsightsQuery, WorkspaceSummary } from "@/core/types";
 import { agentSupportsInsights } from "@/features/insights/insights";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
@@ -18,7 +18,6 @@ import {
   AgentUsageSummary,
   BreakdownPanel,
   heatmapCellClass,
-  RankingLimit,
   TokenTrendCard,
 } from "./InsightsComponents";
 import { AchievementWall } from "./InsightsAchievements";
@@ -42,35 +41,29 @@ export function InsightsPage({
   section: InsightsSection;
   workspaces: WorkspaceSummary[];
 }) {
-  const { formatCompactNumber, formatNumber, locale, localizeMessage, tr } = useI18n();
+  const { formatCompactNumber, formatNumber, localizeMessage, tr } = useI18n();
   const [agent, setAgent] = useState<"all" | AgentKind>("all");
   const [workspaceId, setWorkspaceId] = useState("all");
-  const [repository, setRepository] = useState("all");
   const [selection, setSelection] = useState(() => readInsightsRange(localDate(new Date())));
   const range = selection.range;
   const [customDraft, setCustomDraft] = useState(selection.custom);
   const setRange = (range: InsightsRange) => setSelection((previous) => ({ ...previous, range }));
   useEffect(() => saveInsightsRange(selection), [selection]);
   const [metric, setMetric] = useState<HeatmapMetric>("tokens");
-  // 选中的工作区/仓库被移除后，标签会回落成"全部"；查询也必须按"全部"发，不能继续带着旧 id。
+  // 选中的工作区被移除后，标签会回落成"全部"；查询也必须按"全部"发，不能继续带着旧 id。
   const activeWorkspaceId = workspaces.some((value) => value.id === workspaceId)
     ? workspaceId
-    : "all";
-  const activeRepository = workspaces.some((value) => value.repository_group_id === repository)
-    ? repository
     : "all";
   const day = useLocalDay();
   const query = useMemo<InsightsQuery>(() => {
     const dates = insightsDates(range, day, selection.custom);
     const tokenView = section === "overview" || section === "tokens";
-    const commitView = section === "overview" || section === "commits";
     return {
       ...dates,
       agent: tokenView && agent !== "all" ? agent : undefined,
       workspace_id: tokenView && activeWorkspaceId !== "all" ? activeWorkspaceId : undefined,
-      repository_group_id: commitView && activeRepository !== "all" ? activeRepository : undefined,
     };
-  }, [agent, activeWorkspaceId, activeRepository, range, section, day, selection.custom]);
+  }, [agent, activeWorkspaceId, range, section, day, selection.custom]);
   const viewQuery = useInsightsView(query);
   const refreshJobQuery = useInsightsRefreshJob();
   const view = viewQuery.data;
@@ -79,7 +72,6 @@ export function InsightsPage({
   const agents = view?.agents ?? [];
   const models = view?.models ?? [];
   const workspaceUsage = view?.workspaces ?? [];
-  const repositories = view?.repositories ?? [];
   const achievements = view?.achievements ?? [];
   const status = view?.status;
   // 换了筛选条件、新数据还没到时，显示的是上一组条件的数据（keepPreviousData）。
@@ -96,9 +88,6 @@ export function InsightsPage({
     (refreshJobQuery.error ? localizeMessage(refreshJobQuery.error) : "");
   const metricLabels: Record<HeatmapMetric, string> = {
     tokens: tr("insights.tokens"),
-    my_commits: tr("insights.myCommits"),
-    all_commits: tr("insights.allCommits"),
-    attributed_commits: tr("insights.attributedCommits"),
     sessions: tr("common.sessions"),
   };
   const showRange = !["milestones", "sources"].includes(section);
@@ -171,8 +160,6 @@ export function InsightsPage({
           onAgentChange={setAgent}
           workspaceId={activeWorkspaceId}
           onWorkspaceChange={setWorkspaceId}
-          repository={activeRepository}
-          onRepositoryChange={setRepository}
           range={range}
           onRangeChange={setRange}
           custom={customDraft}
@@ -206,22 +193,13 @@ export function InsightsPage({
       {summary && section === "overview" && (
         <>
           <div className="grid gap-4">
-            <div className="grid grid-cols-4 gap-3 max-[900px]:grid-cols-2 max-[560px]:grid-cols-1">
+            <div className="grid grid-cols-3 gap-3 max-[900px]:grid-cols-2 max-[560px]:grid-cols-1">
               <AchievementMetric
                 icon={Sparkles}
                 tone="blue"
                 label={tr("insights.periodTokens")}
                 value={formatCompactNumber(summary.total_tokens)}
                 detail={`${query.from} — ${query.to}`}
-              />
-              <AchievementMetric
-                icon={GitCommitHorizontal}
-                tone="violet"
-                label={tr("insights.myCommits")}
-                value={formatCompactNumber(summary.my_commits)}
-                detail={tr("insights.allActivity", {
-                  count: formatCompactNumber(summary.all_commits),
-                })}
               />
               <AchievementMetric
                 icon={CalendarDays}
@@ -393,42 +371,6 @@ export function InsightsPage({
           </div>
         </>
       )}
-      {summary && section === "commits" && (
-        <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
-          <CardHeader className="flex min-h-[58px] items-center border-b border-border px-5 py-4">
-            <h2 className="m-0 text-base font-semibold">{tr("insights.repositoryCommits")}</h2>
-          </CardHeader>
-          <CardContent className="p-0">
-            <div className="divide-y divide-border">
-              {repositories.slice(0, 20).map((value) => (
-                <div
-                  className="flex items-center justify-between gap-4 px-4 py-3"
-                  key={value.repository_group_id}
-                >
-                  <span className="grid min-w-0 gap-0.5">
-                    <strong className="truncate text-sm" title={value.name}>
-                      {value.name}
-                    </strong>
-                    <small className="text-xs text-muted-foreground">
-                      {tr("insights.repositoryDetail", {
-                        all: formatNumber(value.all_commits),
-                        attributed: formatNumber(value.attributed_commits),
-                      })}
-                    </small>
-                  </span>
-                  <strong className="text-sm tabular-nums">{formatNumber(value.my_commits)}</strong>
-                </div>
-              ))}
-              <RankingLimit shown={20} total={repositories.length} />
-              {!repositories.length && (
-                <p className="px-4 py-6 text-sm text-muted-foreground">
-                  {tr("insights.noCommits")}
-                </p>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      )}
       {section === "milestones" && (
         <>
           <AchievementWall achievements={achievements} preparing={preparing || refreshing} />
@@ -487,65 +429,4 @@ function useLocalDay() {
     return () => window.clearInterval(timer);
   }, []);
   return day;
-}
-function achievementTranslationKey(code: string) {
-  return (
-    (
-      {
-        "token-100000": "token_100k",
-        "token-1000000": "token_1m",
-        "token-10000000": "token_10m",
-        "token-100000000": "token_100m",
-        "token-1000000000": "token_1b",
-        "token-10000000000": "token_10b",
-        "token-100000000000": "token_100b",
-        "token-1000000000000": "token_1t",
-        "session-10": "session_10",
-        "session-50": "session_50",
-        "session-100": "session_100",
-        "session-500": "session_500",
-        "session-1000": "session_1000",
-        "session-5000": "session_5000",
-        "session-10000": "session_10000",
-        "commit-1": "commit_1",
-        "commit-10": "commit_10",
-        "commit-100": "commit_100",
-        "commit-1000": "commit_1000",
-        "commit-5000": "commit_5000",
-        "commit-10000": "commit_10000",
-        "active-days-7": "active_days_7",
-        "active-days-30": "active_days_30",
-        "active-days-100": "active_days_100",
-        "active-days-365": "active_days_365",
-        "active-days-1000": "active_days_1000",
-        "streak-3": "streak_3",
-        "streak-7": "streak_7",
-        "streak-14": "streak_14",
-        "streak-30": "streak_30",
-        "streak-60": "streak_60",
-        "streak-100": "streak_100",
-        "streak-180": "streak_180",
-        "streak-365": "streak_365",
-        "workspaces-1": "workspaces_1",
-        "workspaces-5": "workspaces_5",
-        "workspaces-10": "workspaces_10",
-        "workspaces-25": "workspaces_25",
-        "workspaces-50": "workspaces_50",
-        "workspaces-100": "workspaces_100",
-        "agents-1": "agents_1",
-        "agents-2": "agents_2",
-        "agents-3": "agents_3",
-        "agents-4": "agents_4",
-        "agents-5": "agents_5",
-        "special-first-changeset": "special_first_changeset",
-        "special-first-memory": "special_first_memory",
-        "special-shared-workspace": "special_shared_workspace",
-        "special-exact-attribution": "special_exact_attribution",
-        "special-remote-handshake": "special_remote_handshake",
-        "special-night-owl": "special_night_owl",
-        "special-comeback": "special_comeback",
-        "special-same-day-delivery": "special_same_day_delivery",
-      } as Record<string, string>
-    )[code] ?? code
-  );
 }

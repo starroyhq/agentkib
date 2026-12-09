@@ -9,7 +9,7 @@ import { useTranslation } from "react-i18next";
 import { useI18n } from "@/core/useI18n";
 import { useMemo, useState, type ReactNode } from "react";
 import { useOptionalQueryClient } from "@/features/home/home-query";
-import { settingsKeys, useGitIdentities, useIndexedWorkspaceCount } from "./settings-query";
+import { settingsKeys, useIndexedWorkspaceCount } from "./settings-query";
 import {
   Check,
   CircleAlert,
@@ -17,14 +17,12 @@ import {
   ExternalLink,
   FolderGit2,
   FolderPlus,
-  GitCommitHorizontal,
   History,
   LoaderCircle,
   Trash2,
   X,
 } from "lucide-react";
 import { Label } from "@/components/ui/label";
-import { Input } from "@agentkib/ui/input";
 import { NativeSelect, NativeSelectOption } from "@agentkib/ui/native-select";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -71,7 +69,6 @@ import type {
   CloseBehavior,
   DiscoveryReport,
   ExcludedWorkspace,
-  GitIdentitySummary,
   InsightsStatus,
   LocalePreference,
   QuotaCollectorStatus,
@@ -409,9 +406,6 @@ export function GlobalSettings({
             onChanged={onLocaleChanged}
             onIndexCleared={onSessionIndexCleared}
           />
-        </SettingsAnchor>
-        <SettingsAnchor target="privacy-git">
-          <GitIdentitySettings />
         </SettingsAnchor>
       </SettingsPage>
     );
@@ -1118,87 +1112,5 @@ function CloseBehaviorSelect({
         </SelectGroup>
       </SelectContent>
     </Select>
-  );
-}
-
-function GitIdentitySettings() {
-  const { t: tr } = useTranslation();
-  const queryClient = useOptionalQueryClient();
-  const identitiesQuery = useGitIdentities();
-  const identities: GitIdentitySummary[] = identitiesQuery.data ?? [];
-  const [email, setEmail] = useState("");
-  const [actionError, setError] = useState("");
-  const error =
-    actionError || (identitiesQuery.error ? localizeMessage(identitiesQuery.error) : "");
-  const reload = () => queryClient.invalidateQueries({ queryKey: settingsKeys.gitIdentities() });
-  const add = async () => {
-    if (!email.trim()) return;
-    try {
-      setError("");
-      await api.addGitIdentityAlias(email);
-      setEmail("");
-      await reload();
-    } catch (reason) {
-      setError(localizeMessage(reason));
-    }
-  };
-  const setEnabled = async (id: string, enabled: boolean) => {
-    try {
-      setError("");
-      await api.setGitIdentityEnabled(id, enabled);
-      await reload();
-    } catch (reason) {
-      setError(localizeMessage(reason));
-    }
-  };
-  return (
-    <SettingsSection title={tr("settings.gitIdentity")}>
-      {error && (
-        <SettingsNotice tone="error" role="alert">
-          {error}
-        </SettingsNotice>
-      )}
-      <div className="flex flex-col gap-2.5 border-b border-border/60 p-5 sm:flex-row">
-        <Input
-          aria-label={tr("settings.gitAliasPlaceholder")}
-          className="min-w-0 flex-1"
-          type="email"
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void add();
-          }}
-          placeholder={tr("settings.gitAliasPlaceholder")}
-        />
-        <Button className="shrink-0" onClick={() => void add()}>
-          {tr("settings.addAlias")}
-        </Button>
-      </div>
-      <div className="divide-y divide-border/60">
-        {identities.map((identity) => (
-          <Label
-            className="grid min-h-16 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-5 py-3"
-            key={identity.id}
-          >
-            <GitCommitHorizontal size={15} className="text-muted-foreground" />
-            <span className="min-w-0">
-              <strong className="block break-all text-sm font-medium">{tr(identity.label)}</strong>
-              <small className="mt-1 block text-xs text-muted-foreground">
-                {identity.source} · {identity.id.slice(0, 10)}…
-              </small>
-            </span>
-            <Switch
-              checked={identity.enabled}
-              onCheckedChange={(checked) => void setEnabled(identity.id, checked)}
-            />
-          </Label>
-        ))}
-        {!identities.length && (
-          <p className="px-5 py-5 text-sm text-muted-foreground">
-            {tr("settings.gitIdentityEmpty")}
-          </p>
-        )}
-      </div>
-    </SettingsSection>
   );
 }

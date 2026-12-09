@@ -116,7 +116,7 @@ function SettingsRoute() {
   const refreshDiagnostics = () =>
     run(async () => {
       await Promise.all(
-        (["discovery", "insights", "gateways", "quota"] satisfies RefreshKind[]).map((kind) =>
+        (["discovery", "gateways", "quota"] satisfies RefreshKind[]).map((kind) =>
           api.requestRefresh(kind, true),
         ),
       );

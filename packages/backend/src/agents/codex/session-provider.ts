@@ -38,7 +38,7 @@ import {
 import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
-import { codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
+import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason } from "./control-reasons";
 import {
@@ -6080,7 +6080,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             )
           ) {
             const turn = params.turn;
-            const outcome = codexTurnMeta(turn)?.outcome;
+            const outcome = codexObservedTurnOutcome(turn, current.limitedTurn?.turnId);
             // Paginated resume reads public history from the rollout, which may not have
             // this item yet. The bridge already persisted the completed reply before this callback.
             this.host.observeLane((observer) => {

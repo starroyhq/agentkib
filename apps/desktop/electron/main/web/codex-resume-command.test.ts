@@ -15,7 +15,10 @@ const command = {
   runOn: "host",
 };
 
-describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) => {
+describe.each([
+  { agent: "codex", otherWorkspaceProvider: "claude-code", checkDevin: true },
+  { agent: "claude-code", otherWorkspaceProvider: "codex", checkDevin: false },
+] as const)("$agent resume command", ({ agent, otherWorkspaceProvider, checkDevin }) => {
   describe.each(["local", "lan"] as const)("%s read-only resume-command authorization", (mode) => {
     let dir: string,
       root: string,
@@ -179,7 +182,7 @@ describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) =>
       },
     );
 
-    it.each(["revoke", "rebind", "replace-directory"])(
+    it.each(["revoke", "rebind", "rebind-provider", "replace-directory"])(
       "rechecks %s before disclosing the command",
       async (change) => {
         await pair();
@@ -199,6 +202,7 @@ describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) =>
         await started;
         if (change === "revoke") await service.request({ operation: "revoke", id: deviceId });
         if (change === "rebind") registered = [{ ...registered[0]!, path: dir }];
+        if (change === "rebind-provider") sessions[0]!.agent = otherWorkspaceProvider;
         if (change === "replace-directory") {
           await rename(root, `${root}-old`);
           await mkdir(root);
@@ -235,5 +239,21 @@ describe.each(["codex", "claude-code"] as const)("%s resume command", (agent) =>
         expect(await service.localRequest(endpoint)).toEqual({ status: 200, body: command });
       else expect((await http(endpoint, "OPTIONS")).status).toBe(204);
     });
+
+    if (checkDevin)
+      it("discloses Devin's resume command only to the desktop IPC caller", async () => {
+        sessions[0]!.agent = "devin";
+        if (mode === "local") {
+          expect(await service.localRequest(endpoint)).toEqual({ status: 200, body: command });
+          expect(resume).toHaveBeenCalledExactlyOnceWith({
+            operation: "resume-command",
+            sessionId: "session",
+          });
+          resume.mockClear();
+        }
+        await pair();
+        expect((await http(endpoint)).status).toBe(403);
+        expect(resume).not.toHaveBeenCalled();
+      });
   });
 });

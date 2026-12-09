@@ -12,7 +12,7 @@ import {
   type SessionScopeClaim,
 } from "@agentkib/runtime-protocol";
 import { projectQueueActionAck } from "../session-control-reasons";
-import { isFinishedReceipt } from "../control-receipt-observation";
+import { isFinishedReceipt, type OutcomeReceipt } from "../control-receipt-observation";
 import { HttpError } from "../http-error";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
@@ -36,7 +36,7 @@ import {
   historyScope,
   approvalAuditPage,
   approvalRuleRequest,
-  codexResumeCommandScope,
+  resumeCommandScope,
   historyCall,
   assertHistoryScope,
   historyRead,
@@ -467,18 +467,7 @@ export function matchSessionRead(
       const result = (await svc.runtime(
         { operation: "receipt" },
         svc.options.receiptRequest({ requestId, deviceId: device.id }),
-      )) as {
-        found: boolean;
-        requestId: string;
-        sessionId?: string;
-        workspaceId?: string;
-        operation?: string;
-        executionMode?: string;
-        status?: string;
-        recovery?: unknown;
-        completionObserved?: unknown;
-        ack?: unknown;
-      };
+      )) as OutcomeReceipt & { recovery?: unknown };
       svc.grant(hash);
       if (result.recovery !== undefined) {
         if (
@@ -550,6 +539,13 @@ export function matchSessionRead(
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         const current = svc.grant(hash, permission);
+        const observed = svc.receiptObservation.get(requestId);
+        const finished =
+          current.id === device.id && isFinishedReceipt(result, observed, requestId, current.id);
+        if (finished && result.status === "accepted" && observed.deletedUploads) {
+          await observed.deletedUploads.remove();
+          svc.grant(hash, permission);
+        }
         if (
           result.operation === "open-model-picker" &&
           result.status === "accepted" &&
@@ -563,12 +559,7 @@ export function matchSessionRead(
             ) !== "accepted")
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.receiptUnavailable);
-        const observed = svc.receiptObservation.get(requestId);
-        if (
-          current.id === device.id &&
-          isFinishedReceipt(result, observed, requestId, current.id) &&
-          !svc.active.has(observed.sessionId)
-        ) {
+        if (finished && !svc.active.has(observed.sessionId)) {
           settleOutcome(svc, observed.sessionId, requestId);
         }
         if (
@@ -642,14 +633,14 @@ export function matchSessionRead(
   if (path === REMOTE_ROUTE.managedResumeCommand)
     return async () => {
       const sessionId = svc.field(url.searchParams.get("sessionId"));
-      const scope = await codexResumeCommandScope(svc, sessionId, hash);
+      const scope = await resumeCommandScope(svc, sessionId, hash);
       const result = (await svc.runtime({ operation: "resume-command", sessionId })) as {
         available?: unknown;
         command?: unknown;
         shell?: unknown;
         runOn?: unknown;
       } | null;
-      if ((await codexResumeCommandScope(svc, sessionId, hash)) !== scope)
+      if ((await resumeCommandScope(svc, sessionId, hash)) !== scope)
         throw new HttpError(
           REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
           REMOTE_ERROR_CODES.accessChanged,

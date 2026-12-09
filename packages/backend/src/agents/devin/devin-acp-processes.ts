@@ -4,11 +4,12 @@ import type { AntigravityAcp } from "../antigravity/antigravity-acp";
 
 export const DEVIN_EXIT_WAIT_MS = 2_000;
 
-type DevinProcess = {
+export type DevinProcess = {
   client: AntigravityAcp;
   startedAt: number;
   isAlive(): boolean;
   waitForExit(maxMs: number): Promise<boolean>;
+  onExit(listener: () => void): void;
 };
 const children = new Map<number, DevinProcess>();
 
@@ -17,7 +18,7 @@ export function acpStartTime(observation: string | null): number | undefined {
   return Number.isFinite(start) ? start : undefined;
 }
 
-export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProcess): void {
+export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProcess) {
   const pid = child.pid;
   if (pid === undefined) return;
   const waiters = new Set<() => void>();
@@ -27,6 +28,10 @@ export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProc
     // The child already exists when spawn returns, even before a process table read completes.
     startedAt: Date.now(),
     isAlive: () => child.exitCode === null && child.signalCode === null,
+    onExit(listener) {
+      if (exited) listener();
+      else waiters.add(listener);
+    },
     waitForExit(maxMs) {
       if (exited) return Promise.resolve(true);
       if (maxMs <= 0) return Promise.resolve(false);
@@ -57,6 +62,7 @@ export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProc
         if (children.get(pid) === entry && startedAt !== undefined) entry.startedAt = startedAt;
       })
       .catch(() => undefined);
+  return entry;
 }
 
 export function devinAcpProcess(pid: number): DevinProcess | undefined {

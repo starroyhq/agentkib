@@ -33,11 +33,11 @@ import type { CursorBridge } from "./cursor-bridge";
 import { readOpenClawSqliteDocument, readOpenClawSqliteEvents } from "./openclaw-sqlite-sessions";
 import { SessionPaging } from "./session-paging";
 import type { ClaudeBlockScopeProof } from "./agents/claude/claude-block-identity";
-import {
+import type {
   SessionSubagents,
-  type CodexSubagentSource,
-  type SubagentObservation,
-  type SubagentParent,
+  CodexSubagentSource,
+  SubagentObservation,
+  SubagentParent,
 } from "./session-subagents";
 import { readHermesEvents } from "./hermes-events";
 import { readGrokDocument, readHermesDocument } from "./native-chat-documents";
@@ -60,7 +60,7 @@ import {
   type SessionHistoryContext,
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
-import { getSessionProviderReader } from "./sessions/providers";
+import { createSessionSubagents, getSessionProviderReader } from "./sessions/providers";
 import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
@@ -164,7 +164,7 @@ export class SessionReaders {
     readonly nativeHistory?: NativeHistoryWork,
     private readonly providerPolicy?: Pick<ProviderPolicy, "dataDir" | "launchRevision">,
   ) {
-    this.#subagents = new SessionSubagents(store.identitySalt());
+    this.#subagents = createSessionSubagents(store.identitySalt());
     this.#codex = new CodexSessions(env, { retainDatabase: true });
     this.#claude = new ClaudeSessions(env);
     this.#grok = new GrokSessions(env);
@@ -413,6 +413,15 @@ export class SessionReaders {
     return this.nativeHistory
       ? this.nativeHistory.read("devin-model", [this.#devin.database(), nativeRef])
       : this.#devin.model(nativeRef);
+  }
+  devinManagementSnapshot(nativeRef: string, workspace: string) {
+    return this.nativeHistory
+      ? this.nativeHistory.read("devin-managementSnapshot", [
+          this.#devin.database(),
+          nativeRef,
+          workspace,
+        ])
+      : this.#devin.managementSnapshot(nativeRef, workspace);
   }
   devinLastContextInput(nativeRef: string, workspace: string, model: string) {
     return this.nativeHistory

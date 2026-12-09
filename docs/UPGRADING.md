@@ -43,6 +43,18 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0380"></a>
+
+### Updating to 0.38.0
+
+Use the normal update path from 0.37.10. After updating, review any paused Claude Code queue. An item blocked by a workspace permission change stays paused after reopening AgentKib. Restore the needed access, then choose **Resume** for that queue.
+
+On desktop and paired Web, file previews and cited lines stay within the workspace access you granted. Paired Web continues to use the host for local page previews.
+
+#### Going back to 0.37.10
+
+Let active turns and pending Worker reports finish, then quit AgentKib and back up its data before reinstalling 0.37.10. Conversation links to local files return to the copyable path label, and the activity panel returns to its earlier layout. Live Activity devices receive the compatible details or counts supported by their host and client.
+
 <a id="updating-to-03710"></a>
 
 ### Updating to 0.37.10
@@ -54,7 +66,7 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 #### Known limitations
 
 - **Existing Codex Project Agents.** If a Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating. Delivery resumes and any waiting reports are delivered once.
-- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.38.0. To stop receiving reports, pause or cancel the Project Agent.
+- **Handing back an idle Codex Project Agent.** In 0.37.10, AgentKib rejects handback after retiring the idle process. From 0.38.0, you can hand back the conversation after retirement finishes. Pending reports stay queued and delivery resumes when you take over that conversation again.
 
 <a id="updating-to-0379"></a>
 
@@ -197,6 +209,18 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0380"></a>
+
+### 更新至 0.38.0
+
+从 0.37.10 按常规方式更新。升级后请查看已暂停的 Claude Code 待发队列。因工作区权限变化停住的条目在重新打开 AgentKib 后仍保持暂停。恢复所需权限后，在对应队列点「恢复」。
+
+桌面和配对 Web 的文件预览和行号定位都沿用你已授予的工作区权限。配对 Web 继续通过宿主机预览本地网页。
+
+#### 降级至 0.37.10
+
+先等正在执行的轮次和待投 Worker 汇报结束，再退出 AgentKib，备份应用数据后安装 0.37.10。会话里的本地文件链接会恢复为可复制的路径标签，会话活动也恢复原有布局。实时活动会按宿主和客户端共同支持的格式提供详情或计数。
 
 <a id="更新至-03710"></a>
 

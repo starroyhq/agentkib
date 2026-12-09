@@ -185,6 +185,70 @@ test("artifact-only jobs do not receive Apple signing credentials", () => {
   assert.equal(retained.with.path, "apps/desktop/resources/quota/");
 });
 
+test("Windows releases sign both NSIS architectures before staging update metadata", () => {
+  const desktop = jobs.desktop;
+  const signOnWindows = "runner.os == 'Windows' && env.SHOULD_PUBLISH == 'true'";
+  assert.equal(
+    expression(desktop.environment),
+    `matrix.name == 'Windows' && ${shouldPublish} && 'certum-signing' || ''`,
+  );
+  for (const name of [
+    "Connect to Certum SimplySign",
+    "Configure Certum signatures for the NSIS build",
+    "Verify signed Windows installation and update assets",
+  ]) {
+    assert.equal(expression(named(desktop, name).if), signOnWindows);
+  }
+  const orderedSteps = [
+    "Configure Certum signatures for the NSIS build",
+    "Build Electron bundles",
+    "Verify signed Windows installation and update assets",
+    "Stage release artifacts",
+  ].map((name) => desktop.steps.findIndex((step) => step.name === name));
+  assert.deepEqual(
+    orderedSteps,
+    [...orderedSteps].sort((a, b) => a - b),
+  );
+  const build = named(desktop, "Build Electron bundles");
+  assert.match(build.run, /args\+=\(--config electron-builder\.certum\.json\)/);
+  assert.equal(
+    expression(desktop["runs-on"]),
+    `matrix.artifact == 'windows-arm64-preview' && ${shouldPublish} && 'windows-2025' || matrix.os`,
+  );
+  const install = named(desktop, "Install dependencies");
+  assert.match(install.run, /pnpm install --frozen-lockfile --cpu x64,arm64/);
+  assert.match(install.run, /AGENTKIB_PACKAGE_ARCH=arm64/);
+  const nativeSmoke = jobs["windows-arm64-signed-smoke"];
+  assert.equal(nativeSmoke["runs-on"], "windows-11-arm");
+  assert.deepEqual(nativeSmoke.needs, ["preflight", "desktop"]);
+  assert.equal(expression(nativeSmoke.if), shouldPublish);
+  assert.deepEqual(checkout(nativeSmoke).with["sparse-checkout"].trim().split("\n"), [
+    ".github/scripts",
+    "apps/desktop/scripts",
+  ]);
+  assert.equal(
+    named(nativeSmoke, "Download signed ARM64 installer").with.name,
+    "agentkib-desktop-windows-arm64-preview",
+  );
+  const assets = named(jobs["publish-release"], "Validate release assets and checksums").run;
+  for (const arch of ["x64", "arm64"]) {
+    assert.ok(assets.includes(`_windows-${arch}.exe.blockmap\n`));
+    assert.ok(assets.includes(`_windows-${arch}.exe.blockmap.sha256\n`));
+  }
+});
+
+test("the ARM64 candidate smoke test checks out the startup probe dependencies", async () => {
+  const candidate = parseDocument(
+    await readFile(new URL("../workflows/certum-signing-smoke.yml", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(candidate.errors, []);
+  const nativeSmoke = candidate.toJS().jobs["native-arm64-smoke"];
+  assert.deepEqual(checkout(nativeSmoke).with["sparse-checkout"].trim().split("\n"), [
+    ".github/scripts",
+    "apps/desktop/scripts",
+  ]);
+});
+
 test("publishing requires successful tests, verified platform packages and an unchanged tag", () => {
   assert.deepEqual(workflow.permissions, { contents: "read" });
   for (const [id, job] of Object.entries(jobs)) {
@@ -199,6 +263,7 @@ test("publishing requires successful tests, verified platform packages and an un
     "preflight",
     "release-helpers",
     "selected-tests",
+    "windows-arm64-signed-smoke",
   ]);
   assert.equal(
     expression(publish.if),

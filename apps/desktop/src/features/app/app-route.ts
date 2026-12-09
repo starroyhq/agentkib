@@ -29,6 +29,7 @@ export type AppSearch = {
   gitSubview?: GitSubview;
   doctorVerification?: "applied";
   sessionId?: string;
+  turnId?: string;
   handoffSession?: string;
   handoffTarget?: AgentKind;
   handoffBudget?: 64_000 | 120_000 | 180_000;

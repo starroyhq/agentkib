@@ -65,6 +65,7 @@ export const appSearchSchema = z.object({
   configure: z.boolean().optional().catch(undefined),
   doctorVerification: z.enum(["applied"]).optional().catch(undefined),
   sessionId: z.string().optional().catch(undefined),
+  turnId: z.string().min(1).max(256).optional().catch(undefined),
   handoffSession: z.string().optional().catch(undefined),
   handoffTarget: z.custom<AgentKind>().optional().catch(undefined),
   handoffBudget: z

@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
 import { managedControlSchema } from "../../sessions/control-admission";
@@ -108,6 +109,8 @@ export class CodexHostQueue {
   ): void {
     if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
       Object.assign(features, this.serial.features(id, live, controls));
+    if (this.serial.hasWork(id))
+      features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
   }
 
   retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): void {

@@ -2879,6 +2879,11 @@ describe("Codex queued messages", () => {
     async (writer) => {
       const { f, sessionId, server, itemId } = await pausedHostQueue();
       const web = writer === "cold" ? await reopenHostQueue(f) : f.web;
+      expect(
+        await web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+      ).toMatchObject({
+        features: { release: { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending } },
+      });
       const release = {
         operation: "release",
         sessionId,

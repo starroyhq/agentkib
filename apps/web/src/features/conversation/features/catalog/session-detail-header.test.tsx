@@ -36,7 +36,7 @@ it("omits unresolved sources in Session info and shows readable titles", () => {
     </SessionPlatformProvider>
   );
   const { rerender } = render(info(() => undefined));
-  fireEvent.click(screen.getByRole("button", { name: "More details" }));
+  fireEvent.click(screen.getByText("More details", { selector: "summary" }));
   expect(screen.queryByText("Forked from")).not.toBeInTheDocument();
   expect(screen.queryByText("Spawned from")).not.toBeInTheDocument();
   expect(screen.queryByText(/fixture-(fork|spawn)-source/)).not.toBeInTheDocument();

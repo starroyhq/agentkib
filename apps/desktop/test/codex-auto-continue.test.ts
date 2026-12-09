@@ -5947,12 +5947,12 @@ describe("Codex automatic CLI continuation", () => {
       f.servers[0]!.complete();
       await f.live();
       await f.web.closeAsync();
-      const legacy = readManagedRecord(f.root, f.summary.id)!;
-      delete legacy.cwd;
-      legacy.released = true;
+      const retiredRecord = readManagedRecord(f.root, f.summary.id)!;
+      delete retiredRecord.cwd;
+      retiredRecord.released = true;
       // Match the idle retirement snapshot written before strong ownership.
-      legacy.snapshot = { revision: 0, status: "idle" };
-      saveManagedRecord(f.root, legacy);
+      retiredRecord.snapshot = { revision: 0, status: "idle" };
+      saveManagedRecord(f.root, retiredRecord);
       if (!proof) vi.spyOn(f.readers, "verifiedCodexControlDirectory").mockReturnValue(undefined);
       const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
         CODEX_HOME: f.home,

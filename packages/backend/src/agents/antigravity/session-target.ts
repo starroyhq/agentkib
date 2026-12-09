@@ -216,7 +216,7 @@ export class AntigravityTargets {
       (listedVersion.cliDatabaseIdentity !== hintedVersion.cliDatabaseIdentity ||
         listedVersion.cli !== hintedVersion.cli)
     )
-      throw new Error("session-open-elsewhere");
+      throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, listedVersion };
   }
 

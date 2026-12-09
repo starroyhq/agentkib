@@ -4,7 +4,10 @@ import {
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
-import { AntigravityLocalStore } from "./antigravity-local-store";
+import {
+  AntigravityLocalStore,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
@@ -880,16 +883,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       : null;
     const leadUrl = leadTools?.url ?? null;
     let target = settingsReadTarget;
+    let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
       // Reuse the result of preflight. A resident invalidated while awaiting lead tools
       // needs a fresh directory proof before we can reconnect or send.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
-      if (
-        resident &&
-        (resident.leadUrl !== leadUrl || !this.#targets.canReuseForSend(sessionId, resident))
-      )
-        target = await this.#targets.lookup(sessionId, false, "send-reload");
+      if (resident) {
+        if (resident.leadUrl === leadUrl && this.#targets.canReuseForSend(sessionId, resident)) {
+          residentVersion = this.#residentSendVersion(resident);
+        }
+        if (!residentVersion) target = await this.#targets.lookup(sessionId, false, "send-reload");
+      }
     }
     target ??= await this.#targets.lookup(
       sessionId,
@@ -912,7 +917,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     if (cached && current) {
       const latest = current.sendEnabled
-        ? this.#trajectoryVersion(nativeId)
+        ? (residentVersion ?? this.#trajectoryVersion(nativeId))
         : cached.idleCliVersion;
       const sameDatabase = latest.cliDatabaseIdentity === cached.idleCliVersion.cliDatabaseIdentity;
       if (cached.idleCliVersion.cli !== latest.cli) cached.reloadBeforeNextTurn = true;
@@ -942,6 +947,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (this.#runnerFlights.get(sessionId) === flight) this.#runnerFlights.delete(sessionId);
     }
   }
+  #residentSendVersion(resident: AntigravityRunnerRecord) {
+    const baseline = resident.idleCliVersion;
+    if (!resident.runner.snapshot().sendEnabled) return baseline;
+    try {
+      const version = this.#trajectoryVersion(resident.nativeId);
+      if (
+        version.cliDatabaseIdentity === baseline.cliDatabaseIdentity &&
+        version.cli === baseline.cli
+      )
+        return version;
+    } catch {
+      // Without the resident's file evidence, resolve the target through the native list again.
+    }
+  }
+
   #inactiveRevision(sessionId: string, cached?: AntigravityRunnerRecord): number {
     const last = cached?.runner.snapshot().revision ?? this.#retiredRevisions.get(sessionId);
     return Number.isSafeInteger(last) ? Number(last) + 1 : this.#initialRevision;
@@ -971,7 +991,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const verifyAttachment = () => {
       this.#targets.verifyBinding(sessionId, target);
       if (this.host.launchRevision?.() !== launchRevision)
-        throw new Error("stale-or-disabled-control");
+        throw new AcpUndispatchedError("stale-or-disabled-control");
       const current = this.#trajectoryVersion(nativeId);
       // Resume can change the database's contents, but must stay on the same file.
       if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity)
@@ -1140,7 +1160,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: "not-dispatched",
-        reason: error instanceof Error ? error.message : "control-preflight-rejected",
+        reason:
+          error instanceof AcpUndispatchedError
+            ? error.reason
+            : error instanceof Error
+              ? error.message
+              : "control-preflight-rejected",
         requestId: request.requestId,
         runtimeBootId,
       };

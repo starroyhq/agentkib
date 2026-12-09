@@ -11,11 +11,15 @@ import {
   type SessionActionSnapshot,
 } from "../electron/main/web/session-control-reasons";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
-import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  AcpUndispatchedError,
+  AntigravityAcp,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
+import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -1049,6 +1053,72 @@ it.each([
   },
 );
 
+it.each(["missing", "present"] as const)(
+  "rechecks a resident target's listing after the last local proof changes (%s)",
+  async (listed) => {
+    const f = await fixture({ offlineLead: true });
+    const { list, listing } = f.useNativeResolution();
+    const run = f.makeRuntime("worker-last-resident-check", async () => {
+      let reads = 0;
+      f.trajectory.mockImplementation(() => ({
+        cli: ++reads <= 3 ? "fixture-v1" : "fixture-replaced",
+        cliDatabaseIdentity: "fixture-cli-db",
+        appIde: null,
+      }));
+    });
+    await run.assign();
+    await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
+    const resident = f.peer("test-worker");
+    list
+      .mockClear()
+      .mockResolvedValue(listed === "present" ? listing : { sessions: [], incomplete: false });
+
+    const result = await run.invoke("worker_send", {
+      ...worker,
+      text: "Send only after relisting",
+    });
+    expect.soft(list).toHaveBeenCalledOnce();
+    expect(resident.prompts()).toEqual([]);
+    const prompts = f.peers.flatMap((peer) => peer.prompts());
+    if (listed === "missing") {
+      expect.soft(prompts).toEqual([]);
+      expect(result).toMatchObject({
+        accepted: false,
+        reason: "session-unavailable",
+        controlOutcome: "not-dispatched",
+      });
+    } else {
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(prompts.map(promptText)).toEqual(["Send only after relisting"]);
+      f.peer("test-worker").finish(prompts[0]!.id);
+    }
+  },
+);
+
+it("carries a structured refusal when the native database changes during listing", async () => {
+  const f = await fixture();
+  const targets = new AntigravityTargets(
+    {
+      store: f.store,
+      sessions: f.readers,
+    },
+    {
+      enabled: () => true,
+      runner: () => undefined,
+      checkWritable: async () => {},
+      checkTrajectory: vi
+        .fn()
+        .mockReturnValueOnce({ cli: "before", cliDatabaseIdentity: "fixture-db", appIde: null })
+        .mockReturnValue({ cli: "after", cliDatabaseIdentity: "fixture-db", appIde: null }),
+    },
+  );
+
+  const result = targets.lookup(f.workerId, false, "send");
+  await expect(result).rejects.toBeInstanceOf(AcpUndispatchedError);
+  await expect(result).rejects.toMatchObject({ reason: "session-open-elsewhere" });
+  expect(f.peers).toEqual([]);
+});
+
 it.each([
   ["registration", "session-unavailable"],
   ["catalog workdir", "session-unavailable"],
@@ -1066,27 +1136,47 @@ it.each([
     const run = f.makeRuntime("worker-cold-local-check");
     await run.assign();
     const before = directory.frames().length;
-    f.afterNextAttachment(() => {
-      if (change === "registration")
-        f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
-      if (change === "catalog workdir")
-        f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", f.root, f.workerId);
-      if (change === "catalog classification")
-        f.store.sql.run("UPDATE conversation_sessions SET sidechain=1 WHERE id=?", f.workerId);
-      if (change === "CLI database identity") f.updateCliVersion("fixture-v2", "replacement");
-      if (change === "policy") revision++;
-      if (change === "App trajectory")
-        f.trajectory.mockReturnValue({
-          cli: "fixture-v1",
-          cliDatabaseIdentity: "fixture-cli-db",
-          appIde: "fixture-pb",
-        });
-    });
+    let bindingCheck: Promise<unknown> | undefined;
+    if (change === "policy") {
+      const connect = AntigravityManagedRunner.connect.bind(AntigravityManagedRunner);
+      vi.spyOn(AntigravityManagedRunner, "connect").mockImplementationOnce((...args) => {
+        const options = args[8]!;
+        const beforeConfigure = options.beforeConfigure!;
+        options.beforeConfigure = (nativeId) => {
+          revision++;
+          bindingCheck = Promise.resolve().then(() => beforeConfigure(nativeId));
+          return bindingCheck.then(() => undefined);
+        };
+        return connect(...args);
+      });
+    } else {
+      f.afterNextAttachment(() => {
+        if (change === "registration")
+          f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
+        if (change === "catalog workdir")
+          f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", f.root, f.workerId);
+        if (change === "catalog classification")
+          f.store.sql.run("UPDATE conversation_sessions SET sidechain=1 WHERE id=?", f.workerId);
+        if (change === "CLI database identity") f.updateCliVersion("fixture-v2", "replacement");
+        if (change === "App trajectory")
+          f.trajectory.mockReturnValue({
+            cli: "fixture-v1",
+            cliDatabaseIdentity: "fixture-cli-db",
+            appIde: "fixture-pb",
+          });
+      });
+    }
     expect(await run.invoke("worker_send", { ...worker, text: "Do not dispatch" })).toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
       reason,
     });
+
+    if (change === "policy") {
+      expect(bindingCheck).toBeDefined();
+      await expect(bindingCheck).rejects.toBeInstanceOf(AcpUndispatchedError);
+      await expect(bindingCheck).rejects.toMatchObject({ reason: "stale-or-disabled-control" });
+    }
     expect(directory.frames().length - before).toBe(2);
     expect(f.peer("test-worker").prompts()).toEqual([]);
     expect(f.peer("test-worker").client.transportOpen).toBe(false);

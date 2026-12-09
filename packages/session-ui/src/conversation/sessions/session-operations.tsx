@@ -54,7 +54,7 @@ export function SessionOperations({
       current?: ConversationSessionSummary;
       currentWorkspace?: ConversationWorkspaceSummary;
       sessions?: readonly ConversationSessionSummary[];
-      sourceTitle?: (id: string) => string;
+      sourceTitle?: (id: string) => string | undefined;
       liveText?: string;
       client?: Pick<WebClient, "claudeResumeCommand" | "managedAction" | "receipt" | "request">;
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];

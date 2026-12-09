@@ -809,6 +809,28 @@ it("projects catalog totals from visible assignments and fully attributed batche
   expect(prefiltered.sessions).toEqual(rows.slice(0, 2));
 });
 
+it("keeps deletion protected for both catalog claims to a Worker alias without attributing either", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const workspaces = [{ id: "w1", name: "Fixture", path: "/fixtures/workspace" }];
+  const rows = [
+    { id: LEAD, agent: "claude-code", workspace_id: "w1" },
+    { id: "worker-first", indexedSessionId: WORKER, agent: "codex", workspace_id: "w1" },
+    { id: "worker-second", indexedSessionIds: [WORKER], agent: "codex", workspace_id: "w1" },
+    { id: "unassigned", indexedSessionId: "other-indexed", agent: "codex", workspace_id: "w1" },
+  ];
+  const catalog = { workspaces, ...projectCatalogRoles(rows, subject) };
+  const scoped = projectCatalog(catalog, { workspaces: new Set(["w1"]) }, workspaces);
+  expect(scoped.sessions[0]?.orchestration).toMatchObject({ role: "lead", workers: 0 });
+  for (const [index, id] of ["worker-first", "worker-second"].entries()) {
+    expect(catalog.sessions[index + 1]).not.toHaveProperty("orchestration");
+    expect(sessionDeleteRequiresManage(catalog, id, "w1")).toBe(true);
+    expect(scoped.sessions[index + 1]).not.toHaveProperty("orchestrationDeleteProtected");
+  }
+  expect(sessionDeleteRequiresManage(catalog, "unassigned", "w1")).toBe(false);
+});
+
 it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {
   const { lanes } = host();
   const subject = service(lanes);

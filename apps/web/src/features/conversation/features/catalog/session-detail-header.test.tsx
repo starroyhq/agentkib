@@ -7,6 +7,7 @@ import {
   DelegationPausedSlot,
   isDelegationPaused,
   SessionDetailHeader,
+  SessionInfoGroup,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
@@ -22,6 +23,29 @@ const renderSlot = (onResume?: () => void, failure?: string) =>
       <DelegationPausedSlot locale="zh-CN" delegation={{ onResume, busy: false, failure }} />
     </SessionPlatformProvider>,
   );
+
+it("omits unresolved sources in Session info and shows readable titles", () => {
+  const current = {
+    ...session(undefined),
+    forked_from_session_id: "fixture-fork-source",
+    spawned_by_session_id: "fixture-spawn-source",
+  };
+  const info = (sourceTitle: (id: string) => string | undefined) => (
+    <SessionPlatformProvider platform={webSessionPlatform}>
+      <SessionInfoGroup session={{ current, locale: "en-US", online: true, sourceTitle }} />
+    </SessionPlatformProvider>
+  );
+  const { rerender } = render(info(() => undefined));
+  fireEvent.click(screen.getByRole("button", { name: "More details" }));
+  expect(screen.queryByText("Forked from")).not.toBeInTheDocument();
+  expect(screen.queryByText("Spawned from")).not.toBeInTheDocument();
+  expect(screen.queryByText(/fixture-(fork|spawn)-source/)).not.toBeInTheDocument();
+
+  rerender(info((id) => (id === current.forked_from_session_id ? "Visible source" : undefined)));
+  expect(screen.getByText("Forked from")).toBeVisible();
+  expect(screen.getByText("Visible source")).toBeVisible();
+  expect(screen.queryByText("Spawned from")).not.toBeInTheDocument();
+});
 
 describe("paused delegation on the session page", () => {
   it("shows 委派已暂停 with 恢复, which resumes it", () => {

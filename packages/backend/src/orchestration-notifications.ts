@@ -75,8 +75,16 @@ export function projectCatalogRoles(
       if (identity) leadRows.set(assignment, leadRows.has(assignment) ? null : identity);
       return { ...session, orchestration: role };
     }
-    if (ids.some((id) => hiddenAssignments.has(id)))
+    // An ambiguous identity cannot establish a role, but must preserve the deletion gate.
+    if (
+      ids.some((id) => hiddenAssignments.has(id)) ||
+      indexedSessionAliases(session).some(
+        (alias) =>
+          aliases.get(alias) === null && (roles.has(alias) || hiddenAssignments.has(alias)),
+      )
+    ) {
       return { ...session, orchestrationDeleteProtected: true };
+    }
     return session;
   });
   const summaries = leadRows.size

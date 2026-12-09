@@ -54,7 +54,7 @@ type SessionInfoInput = {
   current?: ConversationSessionSummary;
   currentWorkspace?: ConversationWorkspaceSummary;
   formatCatalogTime?: (value?: string | null) => string;
-  sourceTitle?: (id: string) => string;
+  sourceTitle?: (id: string) => string | undefined;
   online?: boolean;
   liveText?: string;
   live?: Live;
@@ -236,6 +236,8 @@ export function SessionInfoGroup({
   });
   if (!current?.id) return null;
 
+  const forkTitle = current.forked_from_session_id && sourceTitle?.(current.forked_from_session_id);
+  const parentTitle = current.spawned_by_session_id && sourceTitle?.(current.spawned_by_session_id);
   const currentLive = live?.sessionId === current.id ? live : undefined;
   const agentLabel =
     resolveAgentName?.(current.agent) ??
@@ -366,20 +368,16 @@ export function SessionInfoGroup({
           </dd>
           <dt className="text-muted-foreground">{c.source}</dt>
           <dd className="mb-0 min-w-0 text-foreground">{originText}</dd>
-          {current.forked_from_session_id && sourceTitle && (
+          {forkTitle && (
             <>
               <dt className="text-muted-foreground">{c.fork}</dt>
-              <dd className="mb-0 min-w-0 break-words text-foreground">
-                {sourceTitle(current.forked_from_session_id)}
-              </dd>
+              <dd className="mb-0 min-w-0 break-words text-foreground">{forkTitle}</dd>
             </>
           )}
-          {current.spawned_by_session_id && sourceTitle && (
+          {parentTitle && (
             <>
               <dt className="text-muted-foreground">{c.spawned}</dt>
-              <dd className="mb-0 min-w-0 break-words text-foreground">
-                {sourceTitle(current.spawned_by_session_id)}
-              </dd>
+              <dd className="mb-0 min-w-0 break-words text-foreground">{parentTitle}</dd>
             </>
           )}
           {liveText !== undefined && (

@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { builtinEnvironments } from "vitest/runtime";
 import {
   WebClient,
   type ConversationClientBridge,
@@ -288,6 +289,10 @@ describe("a Codex thread started by AgentKib before its first message", () => {
   });
 
   it("replaces only the subscriber that receives a new verified host source", async () => {
+    // Keep Vite's Node environment for the real SQLite provider. Only the
+    // selected-reader fixture needs a document.
+    const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+    cleanups.push(() => dom.teardown(globalThis));
     const f = fixture();
     const sessionId = await f.create();
     f.writeThread(

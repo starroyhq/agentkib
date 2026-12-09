@@ -111,7 +111,7 @@ export function AppSidebar(props: {
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
   const workerDrawerFocusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
   const handledDrawerFocusTickRef = useRef(workerDrawerFocusTick);
-  const pendingDrawerFocusRef = useRef(false);
+  const pendingDrawerFocusRef = useRef<"idle" | "expanding" | "waiting">("idle");
   const expandedWorkspaces = useSidebarViewStore((state) => state.expandedWorkspaces);
   const setWorkspaceExpanded = useSidebarViewStore((state) => state.setWorkspaceExpanded);
   const platform = currentAppPlatform();
@@ -159,11 +159,12 @@ export function AppSidebar(props: {
           'button:not(:disabled), input, [tabindex="0"], a[href]',
         ) ?? [],
       ).filter((element) => element.getClientRects().length > 0);
-    const workerDrawerToggle = pendingDrawerFocusRef.current
-      ? asideRef.current?.querySelector<HTMLElement>(
-          "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
-        )
-      : null;
+    const workerDrawerToggle =
+      pendingDrawerFocusRef.current !== "idle"
+        ? asideRef.current?.querySelector<HTMLElement>(
+            "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
+          )
+        : null;
     if (workerDrawerToggle) {
       workerDrawerToggle.focus();
     } else {
@@ -203,11 +204,12 @@ export function AppSidebar(props: {
     if (workerDrawerFocusTick <= handledDrawerFocusTickRef.current) return;
     handledDrawerFocusTickRef.current = workerDrawerFocusTick;
     if (active !== "sessions") return;
-    pendingDrawerFocusRef.current = true;
     const isDesktop =
       typeof window.matchMedia === "function"
         ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
         : window.innerWidth >= 1024;
+    const needsExpand = isDesktop ? collapsed : !mobileOpen;
+    pendingDrawerFocusRef.current = needsExpand ? "expanding" : "waiting";
     if (isDesktop) {
       if (collapsed) {
         setSidebarCollapsed(false);
@@ -227,9 +229,9 @@ export function AppSidebar(props: {
   ]);
 
   useEffect(() => {
-    if (!pendingDrawerFocusRef.current) return;
+    if (pendingDrawerFocusRef.current === "idle") return;
     if (active !== "sessions") {
-      pendingDrawerFocusRef.current = false;
+      pendingDrawerFocusRef.current = "idle";
       return;
     }
     const isDesktop =
@@ -237,7 +239,13 @@ export function AppSidebar(props: {
         ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
         : window.innerWidth >= 1024;
     const sidebarVisible = isDesktop ? !collapsed : mobileOpen;
-    if (!sidebarVisible) return;
+    if (!sidebarVisible) {
+      if (pendingDrawerFocusRef.current === "waiting") {
+        pendingDrawerFocusRef.current = "idle";
+      }
+      return;
+    }
+    pendingDrawerFocusRef.current = "waiting";
 
     let raf = 0;
     let cancelled = false;
@@ -245,25 +253,25 @@ export function AppSidebar(props: {
     const MAX_ATTEMPTS = 12;
 
     const tryFocus = () => {
-      if (cancelled || !pendingDrawerFocusRef.current) return;
+      if (cancelled || pendingDrawerFocusRef.current === "idle") return;
       const dialogOpen = Boolean(document.querySelector('[data-slot="dialog-content"]'));
       const target = asideRef.current?.querySelector<HTMLElement>(
         "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
       );
       if (!dialogOpen && !target) {
-        pendingDrawerFocusRef.current = false;
+        pendingDrawerFocusRef.current = "idle";
         return;
       }
       if (!dialogOpen && target && !target.closest("[inert]")) {
         target.focus();
         if (document.activeElement === target) {
-          pendingDrawerFocusRef.current = false;
+          pendingDrawerFocusRef.current = "idle";
           return;
         }
       }
       attempts += 1;
       if (attempts >= MAX_ATTEMPTS) {
-        pendingDrawerFocusRef.current = false;
+        pendingDrawerFocusRef.current = "idle";
         return;
       }
       raf = requestAnimationFrame(tryFocus);

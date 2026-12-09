@@ -743,8 +743,48 @@ describe("AppSidebar v8 navigation", () => {
     },
   );
 
+  let nextControllableRafId = 1;
+
+  function createControllableRaf() {
+    const queued = new Map<number, FrameRequestCallback>();
+    const requestSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextControllableRafId++;
+        queued.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id: number) => {
+      queued.delete(id);
+    });
+    const flushNext = () => {
+      const entries = [...queued.entries()];
+      queued.clear();
+      for (const [, cb] of entries) cb(performance.now());
+    };
+    return {
+      get pendingCount() {
+        return queued.size;
+      },
+      flushNext,
+      flushAll(limit = 20) {
+        let count = 0;
+        while (queued.size > 0 && count < limit) {
+          flushNext();
+          count += 1;
+        }
+        return count;
+      },
+      restore() {
+        requestSpy.mockRestore();
+        cancelSpy.mockRestore();
+      },
+    };
+  }
+
   it("keeps focus on the Worker drawer after closing the real session actions Dialog (not stolen back to trigger)", async () => {
     const restore = mockDesktopLayout(true);
+    const raf = createControllableRaf();
     try {
       useAppStore.getState().setSidebarCollapsed(true);
       function DialogJumpHarness() {
@@ -793,16 +833,152 @@ describe("AppSidebar v8 navigation", () => {
       fireEvent.click(jumpButton);
 
       await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
-      // Wait past Dialog unmount microtasks and post-paint rAF focus handoff.
+      expect(raf.pendingCount).toBeGreaterThan(0);
+
       await act(async () => {
         await Promise.resolve();
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        raf.flushAll();
       });
 
+      expect(raf.pendingCount).toBe(0);
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "Worker (2)" }));
       expect(document.activeElement).not.toBe(trigger);
     } finally {
+      raf.restore();
+      restore();
+    }
+  });
+
+  it("cancels a pending wide-window drawer focus request when the sidebar collapses before the first frame", async () => {
+    const restore = mockDesktopLayout(true);
+    const raf = createControllableRaf();
+    try {
+      useAppStore.getState().setSidebarCollapsed(true);
+      function ShellHarness() {
+        const collapsed = useAppStore((state) => state.sidebarCollapsed);
+        return (
+          <div>
+            <button type="button">Outside control</button>
+            <AppSidebar
+              active="sessions"
+              entries={createGlobalNavigation(0)}
+              onNavigate={() => undefined}
+              onSettings={() => undefined}
+              collapsed={collapsed}
+              context={{ kind: "sessions" }}
+            />
+          </div>
+        );
+      }
+
+      render(<ShellHarness />);
+      act(() => {
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().sidebarCollapsed).toBe(false));
+      expect(raf.pendingCount).toBeGreaterThan(0);
+
+      // Collapse before the first animation frame fires -> cancels pending focus request.
+      act(() => {
+        useAppStore.getState().setSidebarCollapsed(true);
+      });
+      expect(raf.pendingCount).toBe(0);
+
+      const outside = screen.getByRole("button", { name: "Outside control" });
+      outside.focus();
+      expect(document.activeElement).toBe(outside);
+
+      // Manual re-expand must not revive the cancelled focus request.
+      act(() => {
+        useAppStore.getState().setSidebarCollapsed(false);
+      });
+      expect(raf.pendingCount).toBe(0);
+      act(() => {
+        raf.flushAll();
+      });
+
+      expect(document.activeElement).toBe(outside);
+      expect(document.activeElement).not.toBe(screen.getByRole("button", { name: "Worker (2)" }));
+    } finally {
+      raf.restore();
+      restore();
+    }
+  });
+
+  it("cancels a pending narrow-window drawer focus request when closed via Escape while a Dialog still blocks focus", async () => {
+    const restore = mockDesktopLayout(false);
+    const rects = vi
+      .spyOn(HTMLElement.prototype, "getClientRects")
+      .mockReturnValue([new DOMRect(0, 0, 100, 32)] as unknown as DOMRectList);
+    const raf = createControllableRaf();
+    try {
+      function NarrowHarness() {
+        const [mobileOpen, setMobileOpen] = useState(false);
+        const [dialogOpen, setDialogOpen] = useState(true);
+        return (
+          <div>
+            <button type="button" onClick={() => setMobileOpen(true)}>
+              Open navigation
+            </button>
+            <AppSidebar
+              active="sessions"
+              entries={createGlobalNavigation(0)}
+              onNavigate={() => undefined}
+              onSettings={() => undefined}
+              collapsed
+              mobileDrawer={{ open: mobileOpen, setOpen: setMobileOpen }}
+              context={{ kind: "sessions" }}
+            />
+            {dialogOpen && (
+              <Dialog
+                title="Blocking dialog"
+                closeLabel="Close"
+                onClose={() => setDialogOpen(false)}
+              >
+                <p>Still open</p>
+              </Dialog>
+            )}
+          </div>
+        );
+      }
+
+      const { container } = render(<NarrowHarness />);
+      expect(document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+      act(() => {
+        useSessionViewStore.getState().openWorkerDrawer({ focus: true });
+      });
+      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).not.toBeNull());
+      expect(raf.pendingCount).toBeGreaterThan(0);
+
+      // First frame runs while the dialog is still blocking focus, so request stays waiting.
+      act(() => {
+        raf.flushNext();
+      });
+      expect(raf.pendingCount).toBeGreaterThan(0);
+
+      // Close narrow sidebar via Escape while waiting -> cancels pending focus request.
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).toBeNull());
+      expect(raf.pendingCount).toBe(0);
+
+      // Dismiss the dialog via its own Close button, then manually reopen the narrow sidebar.
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() =>
+        expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull(),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+      await waitFor(() => expect(container.querySelector(".app-sidebar-open")).not.toBeNull());
+      act(() => {
+        raf.flushAll();
+      });
+
+      const workerButton = screen.getByRole("button", { name: "Worker (2)" });
+      expect(document.activeElement).not.toBe(workerButton);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Home" }));
+    } finally {
+      raf.restore();
+      rects.mockRestore();
       restore();
     }
   });

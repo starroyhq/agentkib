@@ -129,7 +129,12 @@ const coverageExamples = JSON.parse(
     "utf8",
   ),
 ) as Record<
-  "providerDeadline" | "providerPartial" | "unknownCoverageWithProviderFailure" | "recovered",
+  | "providerDeadline"
+  | "providerPartial"
+  | "unattributedIncomplete"
+  | "mixedAttribution"
+  | "unknownCoverageWithProviderFailure"
+  | "recovered",
   Pick<Catalog, "complete" | "incompleteSources" | "sourceIssues">
 >;
 afterEach(async () => {
@@ -1960,8 +1965,47 @@ describe("managed directory ownership", () => {
     },
   );
 
-  it("publishes unknown coverage even with a known source failure", async () => {
+  it.each(["unattributedIncomplete", "mixedAttribution"] as const)(
+    "publishes the %s example after an interrupted first scan through both catalogs",
+    async (scenario) => {
+      const f = fixture();
+      const started = Promise.withResolvers<void>();
+      const waiting = Promise.withResolvers<NativeListing>();
+      const empty = { sessions: [], incomplete: false };
+      const listings: Partial<Record<SessionAgent, () => Promise<NativeListing>>> = {
+        devin: () => {
+          started.resolve();
+          return waiting.promise;
+        },
+        ...(scenario === "mixedAttribution" && {
+          "claude-code": async () => {
+            throw new BackendTaskError("deadline-exceeded");
+          },
+        }),
+      };
+      vi.spyOn(f.readers, "list").mockImplementation(async (agent) => listings[agent]?.() ?? empty);
+
+      const scan = f.index.refresh({ workspaceId: "workspace", force: true });
+      const interrupted = expect(scan).rejects.toThrow("session-index-stale");
+      await started.promise;
+      f.index.invalidate();
+      waiting.resolve(empty);
+      await interrupted;
+
+      const readPeer = await f.startRemote();
+      for (const catalog of [await f.localCatalog(), await readPeer()]) {
+        expect(catalog).toMatchObject(coverageExamples[scenario]);
+        expect(catalog.incompleteSources).toEqual(coverageExamples[scenario].incompleteSources);
+        if (scenario === "unattributedIncomplete")
+          expect(catalog).not.toHaveProperty("sourceIssues");
+      }
+    },
+  );
+
+  it("reports unknown managed coverage locally and keeps known peer coverage", async () => {
     const f = fixture();
+    vi.spyOn(f.readers, "list").mockResolvedValue({ sessions: [], incomplete: false });
+    await f.index.refresh({ workspaceId: "workspace", force: true });
     f.saveOwners(f.inactiveOwners(20_001));
     f.store.sessions.failure(
       "workspace",
@@ -1972,6 +2016,8 @@ describe("managed directory ownership", () => {
     const catalog = await f.localCatalog();
     expect(catalog).toMatchObject(coverageExamples.unknownCoverageWithProviderFailure);
     expect(catalog).not.toHaveProperty("incompleteSources");
+    const readPeer = await f.startRemote();
+    expect(await readPeer()).toMatchObject(coverageExamples.providerPartial);
   });
 
   it("reads pending classifications through SessionIndex for both directories", async () => {

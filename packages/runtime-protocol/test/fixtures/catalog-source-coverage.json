@@ -13,6 +13,20 @@
       { "workspaceId": "workspace", "agent": "devin", "reasons": ["source-partial"] }
     ]
   },
+  "unattributedIncomplete": {
+    "complete": false,
+    "incompleteSources": [{ "workspaceId": "workspace", "agent": "devin" }]
+  },
+  "mixedAttribution": {
+    "complete": false,
+    "incompleteSources": [
+      { "workspaceId": "workspace", "agent": "claude-code" },
+      { "workspaceId": "workspace", "agent": "devin" }
+    ],
+    "sourceIssues": [
+      { "workspaceId": "workspace", "agent": "claude-code", "reasons": ["deadline-exceeded"] }
+    ]
+  },
   "unknownCoverageWithProviderFailure": {
     "complete": false,
     "sourceIssues": [

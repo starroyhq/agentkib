@@ -220,11 +220,7 @@ import {
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
-import {
-  observeManagedCommandResolutions,
-  retainManagedLedgerReaders,
-  startManagedCommandRetention,
-} from "./managed-ledger";
+import { observeManagedCommandResolutions, startManagedCommandRetention } from "./managed-ledger";
 import { projectCatalogRoles } from "./orchestration-notifications";
 import {
   finishCatalogReadStage,
@@ -260,15 +256,17 @@ import {
   parseQuotaPreferences,
   normalizeQuotaPreferences,
 } from "./preferences";
-import {
-  refreshReceipt,
-  type NativeContext,
-  type WorkspacePlan,
-  type WorkspaceInspection,
-  type DiscoverySnapshot,
-  type DiscoveryPlan,
-  type InspectedWorkspace,
+import type {
+  NativeContext,
+  WorkspacePlan,
+  WorkspaceInspection,
+  DiscoverySnapshot,
 } from "./workspaces";
+import {
+  explicitWorkspaceRuntimeMethods,
+  explicitWorkspaceRuntimeRequest,
+} from "./workspaces/explicit-workspace-runtime";
+import { retainManualWorkspaceProjection } from "./workspaces/explicit-workspace-manual";
 
 import {
   BACKEND_INITIALIZE,
@@ -744,7 +742,16 @@ export class TypeScriptBackend {
         this.#sentAttachments = sentAttachments;
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
-        this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
+        const manualWorkspaces = retainManualWorkspaceProjection(dataDir, store, {
+          environment,
+          changed: () => {
+            this.#scope.registryChanged();
+            this.#catalogChanged("registration");
+          },
+          workspaceOfLead: (id) =>
+            this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+        });
+        this.#releaseManagedLedgerReaders = manualWorkspaces.close;
         this.#stopManagedCommandRetention = startManagedCommandRetention(dataDir);
         this.#nativeMemory = new NativeMemoryOwner({
           store,
@@ -815,12 +822,7 @@ export class TypeScriptBackend {
           this.#mcpOAuth,
           network,
         );
-        this.#mcpManagement = new McpManagement(
-          store,
-          { ...process.env, ...this.environment },
-          dataDir,
-          this.#mcp,
-        );
+        this.#mcpManagement = new McpManagement(store, environment, dataDir, this.#mcp);
         this.#mcpConnections = new McpConnectionBatch(
           store,
           dataDir,
@@ -1162,8 +1164,11 @@ export class TypeScriptBackend {
           lead: claudeProjectAgentBridge(claudeOwner, () => this.#orchestration),
           target: (id, nativeId, activeWorkspace, acquiring) =>
             claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
-          acquireTerminal: (target, claim, accept) =>
-            claudeOwner.acquireNativeTerminal(target, claim, accept),
+          acquireTerminal: async (target, claim, accept) => {
+            await claudeOwner.acquireNativeTerminal(target, claim, accept);
+            if (claim.source === "pair")
+              manualWorkspaces.terminalPair(target.workspaceId, target.registeredWorkspace);
+          },
           discoveryFile: path.join(
             this.environment.AGENTKIB_HOME ??
               path.join(
@@ -1308,6 +1313,7 @@ export class TypeScriptBackend {
               reason,
             ),
         });
+        manualWorkspaces.reconcile();
         this.#claudeBridge.observeWorkers(this.#workerObserver);
         this.#claudeBridge.initialize();
         dshBridge.initialize();
@@ -1485,6 +1491,15 @@ export class TypeScriptBackend {
       return scheduled
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
+    if (explicitWorkspaceRuntimeMethods.has(method))
+      return explicitWorkspaceRuntimeRequest(
+        method,
+        params,
+        this.#store,
+        this.#dataDir!,
+        this.environment,
+        () => this.#catalogChanged("registration"),
+      );
     if (isQuitWorkRoute(method)) return handleQuitWorkRoute(method, params, this.#quitWork!, this);
     if (method === RUNTIME_METHODS.nativeMemoryList)
       return this.#nativeMemory!.snapshot(parameters(nativeMemoryQuerySchema, params));
@@ -1783,21 +1798,6 @@ export class TypeScriptBackend {
       case RUNTIME_METHODS.removeScanRoot:
         this.#store.workspaces.removeScanRoot(string(params, "id"));
         return null;
-      case RUNTIME_METHODS.refreshDiscovery: {
-        const plan = object(params._plan) as unknown as DiscoveryPlan;
-        const snapshot = object(params._snapshot) as unknown as DiscoverySnapshot;
-        if (!Array.isArray(params._inspections)) invalid("Missing workspace inspections");
-        const queued = string(params, "_queuedAt");
-        const started = string(params, "_startedAt");
-        this.#store.workspaces.syncDiscovery(
-          plan,
-          snapshot,
-          params._inspections as InspectedWorkspace[],
-          started,
-        );
-        this.#catalogChanged("registration");
-        return refreshReceipt(queued, started);
-      }
       case RUNTIME_METHODS.cancelStorage:
         return this.#storage!.cancel();
       case RUNTIME_METHODS.refreshQuota:

@@ -24,12 +24,17 @@ import {
   deleteManagedSessionRecord,
   saveManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
-import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
+import {
+  BACKEND_INITIALIZE,
+  BACKEND_PLAN_WORKSPACE,
+  BACKEND_REMOVE_SIDEBAR_WORKSPACE,
+} from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { explicitWorkspacePrefillKey } from "../../../packages/backend/src/workspace-store";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -65,12 +70,20 @@ async function fixture({
   sourceAgent = native.agent,
   nativeRef = native.native_ref,
   skipIndexed = false,
+  nested = false,
+  registerChild = nested,
 } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-backend-scope-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
-  for (const directory of ["origin", "destination", "data", "empty-bin"])
-    mkdirSync(path.join(root, directory));
+  const destination = nested ? path.join(root, "origin", "child") : path.join(root, "destination");
+  for (const directory of [
+    path.join(root, "origin"),
+    destination,
+    data,
+    path.join(root, "empty-bin"),
+  ])
+    mkdirSync(directory);
   writeFileSync(
     path.join(data, "preferences.json"),
     JSON.stringify({ session_index_enabled: true, session_content_search_enabled: false }),
@@ -78,17 +91,34 @@ async function fixture({
   const seed = new BackendStore(path.join(data, "agentkib.db"));
   let sessionId: string;
   try {
-    for (const workspace of ["origin", "destination"])
+    const registrations = nested && !registerChild ? ["origin"] : ["origin", "destination"];
+    for (const workspace of registrations)
       seed.sql.run(
         "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES (?,?,?,?,'healthy',0)",
         workspace,
-        path.join(root, workspace),
+        workspace === "origin" ? path.join(root, "origin") : destination,
         workspace,
         collidingManifest && workspace === "destination" ? "origin" : null,
       );
+    if (nested) {
+      seed.sql.run(
+        "INSERT INTO schema_meta(key,value) VALUES (?,'complete')",
+        explicitWorkspacePrefillKey,
+      );
+      for (const id of registrations)
+        seed.sql.run(
+          "INSERT INTO workspace_sources(workspace_id,agent,evidence,session_count) VALUES (?,'','manual',0)",
+          id,
+        );
+    }
     if (!skipIndexed)
-      seed.sessions.sync("origin", sourceAgent, [
-        { ...native, agent: sourceAgent, native_ref: nativeRef },
+      seed.sessions.sync(registerChild ? "destination" : "origin", sourceAgent, [
+        {
+          ...native,
+          agent: sourceAgent,
+          native_ref: nativeRef,
+          ...(nested ? { cwd: destination } : {}),
+        },
       ]);
     sessionId = seed.sessions.id(sourceAgent, nativeRef);
   } finally {
@@ -231,6 +261,98 @@ describe("host scope route coverage", () => {
 });
 
 describe("backend session scope proofs", () => {
+  it("does not copy the parent's scope when a new child claims previously indexed sessions", async () => {
+    const f = await fixture({ nested: true, registerChild: false });
+    const parent = { workspaces: ["origin"] };
+    const cwd = path.join(f.root, "origin", "child");
+    vi.spyOn(ConversationReadStates.prototype, "get").mockResolvedValue(readState);
+    expect((await f.request(f.read, parent)).result).toMatchObject({ result: { readState } });
+
+    const plan = await f.rpc(BACKEND_PLAN_WORKSPACE, {
+      operation: "add",
+      path: cwd,
+      context: { agent_homes: [], agentkib_home: null },
+    });
+    const child = (plan.result as { id: string }).id;
+    expect(child).not.toBe("origin");
+    const added = await f.rpc(RUNTIME_METHODS.addWorkspace, {
+      path: cwd,
+      _plan: plan.result,
+      _inspection: { summary: null, assets: [], error: null },
+    });
+    expect(added.error).toBeUndefined();
+
+    const index = new BackendStore(path.join(f.data, "agentkib.db"));
+    try {
+      index.sessions.sync(child, native.agent, [{ ...native, cwd }]);
+      index.sessions.sync("origin", native.agent, [{ ...native, cwd }]);
+    } finally {
+      index.close();
+    }
+    expect((await f.request({ operation: "catalog" }, parent)).result).toMatchObject({
+      result: { sessions: [] },
+    });
+    expect((await f.request(f.read, parent)).error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+    });
+    expect((await f.request(f.read, { workspaces: [child] })).result).toMatchObject({
+      result: { readState },
+    });
+  });
+
+  it.each([BACKEND_REMOVE_SIDEBAR_WORKSPACE, RUNTIME_METHODS.excludeWorkspace])(
+    "preserves the child's scope through %s, a parent scan and adding it again",
+    async (remove) => {
+      const f = await fixture({ nested: true });
+      const parent = { workspaces: ["origin"] };
+      const child = { workspaces: ["destination"] };
+      const cwd = path.join(f.root, "origin", "child");
+      vi.spyOn(ConversationReadStates.prototype, "get").mockResolvedValue(readState);
+      const catalog = (scope?: typeof parent) => f.request({ operation: "catalog" }, scope);
+      const lookup = () => f.request({ operation: "catalog-scope", sessionId: f.sessionId });
+      expect((await catalog(child)).result).toMatchObject({
+        result: { sessions: [expect.objectContaining({ id: f.sessionId })] },
+      });
+      expect((await f.rpc(remove, { id: "destination" })).error).toBeUndefined();
+
+      const indexing = new BackendStore(path.join(f.data, "agentkib.db"));
+      try {
+        indexing.sessions.sync("origin", native.agent, [
+          { ...native, cwd },
+          { ...native, native_ref: "new-child", cwd },
+        ]);
+      } finally {
+        indexing.close();
+      }
+      expect((await catalog()).result).toMatchObject({ sessions: [] });
+      expect((await catalog(parent)).result).toMatchObject({ result: { sessions: [] } });
+      expect((await catalog(child)).result).toMatchObject({ result: { sessions: [] } });
+      expect((await f.request(f.read, parent)).error?.data).toMatchObject({
+        detail: "workspace_not_authorized",
+      });
+      expect((await lookup()).result).toMatchObject({
+        session: { id: f.sessionId, workspace_id: "destination" },
+      });
+      expect((await f.request(f.read, child)).result).toMatchObject({ result: { readState } });
+
+      const plan = await f.rpc(BACKEND_PLAN_WORKSPACE, {
+        operation: "add",
+        path: cwd,
+        context: { agent_homes: [], agentkib_home: null },
+      });
+      expect(plan.result).toMatchObject({ id: "destination" });
+      const added = await f.rpc(RUNTIME_METHODS.addWorkspace, {
+        path: cwd,
+        _plan: plan.result,
+        _inspection: { summary: null, assets: [], error: null },
+      });
+      expect(added.error).toBeUndefined();
+      expect((await catalog(child)).result).toMatchObject({
+        result: { sessions: [expect.objectContaining({ id: f.sessionId })] },
+      });
+    },
+  );
+
   it("proves the same identity and workspace as the current catalog-scope result", async () => {
     const f = await fixture();
     vi.spyOn(ConversationReadStates.prototype, "get").mockResolvedValue(readState);

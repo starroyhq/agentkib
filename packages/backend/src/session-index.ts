@@ -169,6 +169,7 @@ export class SessionIndex {
       !this.#closed &&
       this.enabled() &&
       this.store.codexClassificationPending(workspaceId) &&
+      this.store.canAttributeTo(workspaceId) &&
       Date.now() >= (this.#classificationRetryAfter.get(workspaceId) ?? 0) &&
       !this.#classification.has(workspaceId) &&
       !this.#refreshes.has(workspaceId)
@@ -323,9 +324,7 @@ export class SessionIndex {
     return refresh.promise;
   }
   #observationWorkspaces() {
-    return this.store.sql
-      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
-      .map(({ id, canonical_path }) => ({ id: String(id), root: String(canonical_path) }));
+    return this.store.attributableWorkspaces().map(({ id, path }) => ({ id, root: path }));
   }
   #observeCatalog(changes: readonly CatalogSourceChange[]) {
     if (this.#closed || !this.enabled()) return;
@@ -443,6 +442,7 @@ export class SessionIndex {
     refresh: Refresh,
   ) {
     this.#assertCurrent(epoch);
+    if (!this.store.canAttributeTo(workspaceId)) return this.store.list(workspaceId);
     const collection = sessionCollection(workspaceId);
     const pendingClassification = this.store.codexClassificationPending(workspaceId);
     if (codexOnly && !pendingClassification) return this.store.list(workspaceId);
@@ -488,6 +488,7 @@ export class SessionIndex {
             : await this.readers.list(agent, workspace);
       } catch (error) {
         this.#assertCurrent(epoch);
+        if (!this.store.canAttributeTo(workspaceId)) return this.store.list(workspaceId);
         const reason =
           error instanceof BackendTaskError && isCatalogSourceReason(error.reason)
             ? error.reason
@@ -504,6 +505,7 @@ export class SessionIndex {
         continue;
       }
       this.#assertCurrent(epoch);
+      if (!this.store.canAttributeTo(workspaceId)) return this.store.list(workspaceId);
       this.#reportSkippedRecords(listing.issues);
       if (!listing.sourceFailed) {
         const owner = ["open-claw", "hermes", "grok-build"].includes(agent)

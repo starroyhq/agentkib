@@ -13,6 +13,7 @@ import {
   TYPESCRIPT_NATIVE_MEMORY_METHODS,
   BACKEND_PLAN_WORKSPACE,
   BACKEND_PLAN_DISCOVERY,
+  BACKEND_SUGGESTED_WORKSPACES,
   NATIVE_CONTEXT,
   NATIVE_SCAN_ROOT_DISCOVERY,
   NATIVE_CONFIGURED_DISCOVERY,
@@ -444,7 +445,8 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
         _inspection: scans[0].inspection,
       });
     }
-    if (method === RUNTIME_METHODS.refreshDiscovery) {
+    if (method === RUNTIME_METHODS.refreshDiscovery || method === BACKEND_SUGGESTED_WORKSPACES) {
+      const suggestions = method === BACKEND_SUGGESTED_WORKSPACES ? { suggestions: true } : {};
       const queuedAt = new Date().toISOString().replace(".000Z", "Z");
       const startedAt = new Date().toISOString().replace(".000Z", "Z");
       const roots = await retryRuntimeQueueRead(() => {
@@ -461,7 +463,7 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       const [scanRoots, configured] = await Promise.all([
         this.typescript.request<
           Pick<DiscoverySnapshot, "candidates" | "errors" | "source_diagnostics">
-        >(NATIVE_SCAN_ROOT_DISCOVERY, { roots: enabledRoots }),
+        >(NATIVE_SCAN_ROOT_DISCOVERY, { roots: enabledRoots, ...suggestions }),
         this.typescript.request<
           Pick<
             DiscoverySnapshot,
@@ -472,7 +474,7 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
             | "installations"
             | "non_workspace_paths"
           >
-        >(NATIVE_CONFIGURED_DISCOVERY, {}),
+        >(NATIVE_CONFIGURED_DISCOVERY, suggestions),
       ]);
       const snapshot: DiscoverySnapshot = {
         non_workspace_paths: configured.non_workspace_paths,
@@ -485,6 +487,8 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       current();
       const context = await this.typescript.request<NativeContext>(NATIVE_CONTEXT, {});
       current();
+      if (method === BACKEND_SUGGESTED_WORKSPACES)
+        return this.typescript.request<TResult>(method, { snapshot, context });
       const plan = await this.typescript.request<DiscoveryPlan>(BACKEND_PLAN_DISCOVERY, {
         snapshot,
         context,

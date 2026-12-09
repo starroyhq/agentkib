@@ -12,7 +12,10 @@ import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
-import { isDirectory } from "./paths";
+import {
+  workspaceCanLeaveSidebar,
+  workspaceRelations,
+} from "./workspaces/explicit-workspace-relations";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -67,7 +70,13 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
+      this.workspaces = new WorkspaceStore(
+        this.#database,
+        onWorkspaceRegistryChanged,
+        (id) =>
+          databasePath === ":memory:" ||
+          workspaceCanLeaveSidebar(path.dirname(databasePath), this, id),
+      );
       this.sql = new Sql(this.#database);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
@@ -79,6 +88,18 @@ export class BackendStore {
           ? (workspace, candidates) =>
               newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
           : undefined,
+        {
+          explicitCatalog: () => this.workspaces.explicitCatalog(),
+          nonProjectDirectory: (location) => this.workspaces.isNonProjectDirectory(location),
+          attributableWorkspaces: () => {
+            const visible = this.workspaces.catalogWorkspaceIds();
+            return this.workspaces.registrations().filter(({ id }) => visible.has(id));
+          },
+          pinnedWorkspaces: () =>
+            databasePath !== ":memory:" && this.workspaces.explicitCatalog()
+              ? workspaceRelations(path.dirname(databasePath), this, false).pinned
+              : new Map(),
+        },
       );
     } catch (error) {
       this.#database.close();
@@ -145,11 +166,10 @@ export class BackendStore {
       "SELECT agent, evidence, session_count, last_active_at, session_cwds FROM workspace_sources WHERE workspace_id = ? ORDER BY last_active_at DESC",
       String(row.id),
     );
-    // Project a missing manual directory at read time so remounting restores
-    // the last inspection status without having to rediscover the workspace.
+    // Discovery samples availability separately from the stored inspection.
     const unavailable =
       sources.some(({ evidence }) => evidence === "manual") &&
-      !isDirectory(String(row.canonical_path));
+      this.workspaces.directoryUnavailable(String(row.canonical_path));
     return {
       id: row.id,
       path: row.canonical_path,

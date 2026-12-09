@@ -1,6 +1,7 @@
 export interface NativeContext {
   agent_homes: string[];
   agentkib_home: string | null;
+  user_home?: string;
 }
 
 export interface DiscoveryCandidate {

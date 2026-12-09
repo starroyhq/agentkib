@@ -2,7 +2,7 @@ import { timestamp } from "./timestamps";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { ScopeWorkspace } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { linkedWorkspaceCheckouts } from "./git-checkouts";
 import {
   canonicalize,
@@ -12,6 +12,11 @@ import {
   pathIdentity,
 } from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
+import {
+  explicitWorkspacePrefillKey,
+  prefillExplicitWorkspaces,
+  type ExplicitWorkspacePrefillOptions,
+} from "./workspaces/explicit-prefill";
 import {
   compareTimes,
   compareUtf8,
@@ -28,8 +33,15 @@ import {
 } from "./workspaces";
 
 type Row = Record<string, unknown>;
+type WorkspaceFilesystem = {
+  observedAt: string;
+  identities: ReadonlyMap<string, string>;
+  unavailable: ReadonlySet<string>;
+  nonProjects: ReadonlySet<string>;
+  checkouts: ReadonlyMap<string, ReturnType<typeof linkedWorkspaceCheckouts>>;
+};
 
-export const explicitWorkspacePrefillKey = "explicit_workspace_prefill";
+export { explicitWorkspacePrefillKey };
 const manualSource = `EXISTS (
   SELECT 1 FROM workspace_sources WHERE workspace_id = workspaces.id AND evidence = 'manual'
 )`;
@@ -54,9 +66,13 @@ const unambiguousRegistration = `NOT EXISTS (
 
 /** Own workspace/discovery writes while the remaining modules continue to share schema 15. */
 export class WorkspaceStore {
+  #freshPrefill?: ExplicitWorkspacePrefillOptions;
+  #filesystem?: WorkspaceFilesystem;
+
   constructor(
     readonly database: DatabaseSync,
     private readonly onRegistryChanged?: (removed: boolean) => void,
+    private readonly canExclude = (_id: string) => true,
   ) {}
 
   registrations({ unambiguous = false } = {}): ScopeWorkspace[] {
@@ -80,32 +96,83 @@ export class WorkspaceStore {
     );
   }
 
+  directoryUnavailable(location: string): boolean {
+    return this.#filesystem?.unavailable.has(location) ?? false;
+  }
+
+  isNonProjectDirectory(location: string): boolean {
+    const filesystem = this.#filesystem;
+    return (
+      filesystem?.nonProjects.has(
+        filesystem.identities.get(location) ?? lexicalPathIdentity(location),
+      ) ?? false
+    );
+  }
+
   /** Visibility drives enumeration. Registration and permission checks keep their full view. */
   catalogWorkspaceIds(authorized?: ReadonlySet<string>): Set<string> {
     const rows = this.#rows(
-      `SELECT id, canonical_path, repository_group_id, ${manualSource} AS manual FROM workspaces`,
+      `SELECT id, canonical_path, repository_group_id, ${manualSource} AS manual,
+        EXISTS (SELECT 1 FROM excluded_workspaces
+          WHERE excluded_workspaces.canonical_path = workspaces.canonical_path) AS excluded
+       FROM workspaces`,
     );
     if (!this.explicitCatalog())
       return new Set(
         rows.map(({ id }) => String(id)).filter((id) => !authorized || authorized.has(id)),
       );
     // A grant for a primary checkout does not grant any of its linked checkouts.
-    const manual = rows.filter((row) => row.manual === 1n);
-    const { groups, linked } = linkedWorkspaceCheckouts(
-      manual.map(({ canonical_path }) => String(canonical_path)),
-    );
+    const groups = new Set<string>();
+    const linked = new Set<string>();
+    for (const row of rows) {
+      if (row.manual !== 1n) continue;
+      const checkout = this.#filesystem?.checkouts.get(String(row.canonical_path));
+      if (!checkout) continue;
+      for (const group of checkout.groups) groups.add(group);
+      for (const location of checkout.linked.keys()) linked.add(location);
+    }
     return new Set(
       rows.flatMap((row) => {
         const id = String(row.id);
         if (authorized && !authorized.has(id)) return [];
+        if (row.excluded === 1n && row.manual !== 1n) return [];
         const location = String(row.canonical_path);
         return row.manual === 1n ||
-          linked.has(pathIdentity(location)) ||
-          (groups.has(String(row.repository_group_id)) && !isDirectory(location))
+          linked.has(this.#filesystem?.identities.get(location) ?? lexicalPathIdentity(location)) ||
+          (groups.has(String(row.repository_group_id)) && this.directoryUnavailable(location))
           ? [id]
           : [];
       }),
     );
+  }
+
+  prefillExplicitCatalog(options: ExplicitWorkspacePrefillOptions): boolean {
+    if (options.mode === "fresh") {
+      this.#freshPrefill = options;
+      return false;
+    }
+    const changed = prefillExplicitWorkspaces(this.database, options);
+    if (changed) this.onRegistryChanged?.(false);
+    return changed;
+  }
+
+  removableSidebarWorkspaces(inUse: ReadonlySet<string>): Set<string> {
+    if (!this.explicitCatalog()) return new Set();
+    return new Set(
+      this.#rows(`SELECT id FROM workspaces WHERE ${manualSource}`).flatMap(({ id }) =>
+        typeof id === "string" && !inUse.has(id) ? [id] : [],
+      ),
+    );
+  }
+
+  removeFromSidebar(id: string, canRemove: () => boolean): void {
+    this.#writeRegistry(() => {
+      if (!this.explicitCatalog() || !canRemove()) throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+      return this.#run(
+        "DELETE FROM workspace_sources WHERE workspace_id=? AND evidence='manual'",
+        id,
+      );
+    }, Boolean);
   }
 
   /** A false result denotes an exact ID whose manifest alias can resolve elsewhere. */
@@ -145,6 +212,12 @@ export class WorkspaceStore {
       throw new Error("Workspace does not exist");
     }
     const identity = pathIdentity(resolved);
+    if (
+      this.explicitCatalog() &&
+      (identity === pathIdentity(path.parse(resolved).root) ||
+        (context.user_home && identity === pathIdentity(context.user_home)))
+    )
+      throw new Error("Workspace must be a project directory");
     if (context.agent_homes.some((home) => pathIdentity(home) === identity))
       throw new Error(
         "Agent Home cannot be added as a workspace; manage its files in the global asset catalog",
@@ -194,18 +267,29 @@ export class WorkspaceStore {
   }
 
   excludeWorkspace(id: string): void {
-    const workspace = this.#rows(
-      "SELECT canonical_path FROM workspaces WHERE id = ? OR manifest_workspace_id = ? LIMIT 1",
-      id,
-      id,
-    )[0];
-    if (!workspace) throw new Error("Workspace does not exist");
     this.#writeRegistry(() => {
+      const workspace = this.#rows(
+        "SELECT id, canonical_path FROM workspaces WHERE id = ? OR manifest_workspace_id = ? ORDER BY id <> ? LIMIT 1",
+        id,
+        id,
+        id,
+      )[0];
+      if (!workspace) throw new Error("Workspace does not exist");
+      const explicit = this.explicitCatalog();
+      if (explicit && !this.canExclude(String(workspace.id)))
+        throw new Error(REMOTE_ERROR_CODES.sessionBusy);
       this.#run(
         "INSERT OR REPLACE INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?)",
         String(workspace.canonical_path),
         storedTime(utcNow()),
       );
+      if (explicit) {
+        this.#run(
+          "DELETE FROM workspace_sources WHERE workspace_id=? AND evidence='manual'",
+          String(workspace.id),
+        );
+        return false;
+      }
       return this.#run("DELETE FROM workspaces WHERE id = ?", id);
     }, Boolean);
   }
@@ -251,7 +335,26 @@ export class WorkspaceStore {
     this.#run("DELETE FROM scan_roots WHERE id = ?", id);
   }
 
-  prepareDiscovery(snapshot: DiscoverySnapshot, context: NativeContext): DiscoveryPlan {
+  suggestedWorkspaces(snapshot: DiscoverySnapshot, context: NativeContext) {
+    const visible = this.catalogWorkspaceIds();
+    const invalidRoots = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
+    if (context.user_home) invalidRoots.add(pathIdentity(context.user_home));
+    return this.prepareDiscovery(snapshot, context, true)
+      .workspaces.flatMap((workspace) => {
+        if (visible.has(workspace.id) || invalidRoots.has(pathIdentity(workspace.path))) return [];
+        const first = workspace.sources
+          .filter((source) => source.session_count > 0)
+          .sort((a, b) => compareTimes(b.last_active_at ?? "", a.last_active_at ?? ""))[0];
+        return first ? [first] : [];
+      })
+      .sort((a, b) => compareTimes(b.last_active_at ?? "", a.last_active_at ?? ""));
+  }
+
+  prepareDiscovery(
+    snapshot: DiscoverySnapshot,
+    context: NativeContext,
+    suggestions = false,
+  ): DiscoveryPlan {
     const managed = snapshot.installations.flatMap((installation) =>
       installation.home ? [pathIdentity(installation.home)] : [],
     );
@@ -262,7 +365,7 @@ export class WorkspaceStore {
         pathIdentity(String(row.canonical_path)),
       ),
     );
-    const explicit = this.explicitCatalog();
+    const explicit = !suggestions && this.explicitCatalog();
     const manual = explicit ? this.#manualPaths() : [];
     const { linked } = linkedWorkspaceCheckouts(manual);
     const manualPaths = new Set(manual.map(pathIdentity));
@@ -279,7 +382,7 @@ export class WorkspaceStore {
         !isDirectory(candidate.path) ||
         isProbeWorkspace(candidate.path) ||
         homes.has(identity) ||
-        excluded.has(identity)
+        (excluded.has(identity) && !manualPaths.has(identity))
       )
         continue;
       let group = grouped.get(identity);
@@ -324,11 +427,12 @@ export class WorkspaceStore {
     const identity = (location: string) =>
       identities.get(location) ?? lexicalPathIdentity(location);
     const probePaths = new Set([...paths].filter(isProbeWorkspace));
-    const missingPaths = new Set(
-      explicitAtProbe ? [] : [...paths].filter((value) => !isDirectory(value)),
-    );
+    const unavailable = new Set([...paths].filter((value) => !isDirectory(value)));
     const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
     const planned = new Set(plan.workspaces.map((workspace) => identity(workspace.path)));
+    // Discovery owns these file facts. Reads and writes use the last complete observation.
+    const nonProjects = new Set([...plan.managed_homes, ...[...probePaths].map(identity)]);
+    this.#filesystem = { observedAt: utcNow(), identities, unavailable, checkouts, nonProjects };
     return this.#writeRegistry(
       () => {
         const errors = [...snapshot.errors];
@@ -336,17 +440,44 @@ export class WorkspaceStore {
         const manual = explicit ? this.#manualPaths() : [];
         const manualPaths = new Set(manual.map(identity));
         const linked = new Map(manual.flatMap((root) => [...(checkouts.get(root)?.linked ?? [])]));
+        const excluded = new Set(
+          explicit
+            ? this.#rows("SELECT canonical_path FROM excluded_workspaces").map(
+                ({ canonical_path }) => identity(String(canonical_path)),
+              )
+            : [],
+        );
         for (const workspace of plan.workspaces) {
           // Plans can outlive a sidebar removal. Only a currently manual or
           // independently verified linked checkout may commit an inspection.
           const location = identity(workspace.path);
           const isManual = manualPaths.has(location);
-          if (explicit && !isManual && !linked.has(location)) continue;
+          if (explicit && !isManual) {
+            const currentCheckout = linked.get(location);
+            if (
+              excluded.has(location) ||
+              !currentCheckout ||
+              !workspace.sources.some(
+                ({ repository_group_id }) => repository_group_id === currentCheckout.group,
+              )
+            )
+              continue;
+          }
           const id =
             explicit && isManual ? workspace.id : this.#upsert(workspace, !explicit, identity);
           const error = this.#applyInspection(id, inspections.get(workspace.id)!);
           if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
         }
+        if (!explicit && this.#freshPrefill && snapshot.errors.length === 0)
+          prefillExplicitWorkspaces(this.database, {
+            ...this.#freshPrefill,
+            now: new Date(),
+            nonWorkspacePaths: [
+              ...(this.#freshPrefill.nonWorkspacePaths ?? []),
+              ...(snapshot.non_workspace_paths ?? []),
+              ...plan.managed_homes,
+            ],
+          });
         const homes = new Set(plan.managed_homes);
         const registered = this.#rows(
           `SELECT id, canonical_path, EXISTS (
@@ -373,7 +504,7 @@ export class WorkspaceStore {
             )
               return true;
           }
-          return !row.manual && missingPaths.has(value);
+          return !row.manual && unavailable.has(value);
         });
         for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
         this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");

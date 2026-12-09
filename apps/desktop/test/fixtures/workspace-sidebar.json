@@ -1,0 +1,23 @@
+{
+  "workspaceList": {
+    "workspaces": [
+      {
+        "id": "workspace",
+        "path": "/fixture/project",
+        "name": "project",
+        "status": "healthy",
+        "removeAvailable": false
+      }
+    ]
+  },
+  "suggestions": [
+    {
+      "path": "/fixture/other",
+      "source_agent": "codex",
+      "evidence": "session-cwd",
+      "last_active_at": "2026-12-09T00:00:00Z",
+      "session_count": 3,
+      "repository_group_id": null
+    }
+  ]
+}

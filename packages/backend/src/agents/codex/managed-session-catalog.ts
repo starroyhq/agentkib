@@ -281,7 +281,10 @@ export async function projectPairedManagedSessions(
   readers: SessionReaders,
   dataDir: string,
   sessions: IndexedSession[],
-): Promise<{ sessions: IndexedSession[]; complete: boolean }> {
+): Promise<{
+  sessions: (IndexedSession & { indexedSessionIds?: string[] })[];
+  complete: boolean;
+}> {
   if (!sessions.some((session) => session.agent === "codex" && session.origin !== "auxiliary"))
     return { sessions, complete: true };
   const catalog = readManagedCatalog(dataDir);
@@ -291,17 +294,36 @@ export async function projectPairedManagedSessions(
   for (const record of catalog.records)
     for (const alias of aliases.get(record.id) ?? [])
       owners.set(JSON.stringify([record.workspace_id, alias]), record.id);
-  // Finish all fallible ownership reads before producing the changed catalog.
+  const ownerOf = (session: IndexedSession) =>
+    session.agent === "codex" && session.origin !== "auxiliary"
+      ? owners.get(JSON.stringify([session.workspace_id, session.id]))
+      : undefined;
+  const nativeIds = new Map<string, Set<string>>();
+  for (const session of sessions) {
+    const owner = ownerOf(session);
+    if (!owner) continue;
+    const ids = nativeIds.get(owner) ?? new Set<string>();
+    ids.add(session.id);
+    nativeIds.set(owner, ids);
+  }
+  // Keep the existing peer-visible native ID. Only suppressed native rows from
+  // the same verified owner can become display aliases.
   const seen = new Set<string>();
   return {
     complete,
     sessions: sessions.flatMap((session) => {
-      if (session.agent !== "codex" || session.origin === "auxiliary") return [session];
-      const owner = owners.get(JSON.stringify([session.workspace_id, session.id]));
+      const owner = ownerOf(session);
       if (!owner) return [session];
       if (seen.has(owner)) return [];
       seen.add(owner);
-      return [session.origin === "execution" ? { ...session, origin: "interactive" } : session];
+      const indexedSessionIds = [...(nativeIds.get(owner) ?? [])].filter((id) => id !== session.id);
+      return [
+        {
+          ...session,
+          ...(session.origin === "execution" && { origin: "interactive" as const }),
+          ...(indexedSessionIds.length > 0 && { indexedSessionIds }),
+        },
+      ];
     }),
   };
 }

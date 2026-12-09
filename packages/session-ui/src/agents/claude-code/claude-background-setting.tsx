@@ -1,3 +1,4 @@
+import type { Live } from "@agentkib/web-client";
 import { useEffect, useState } from "react";
 import { useDelayedBusy } from "../../delayed-busy";
 import type { InteractionLocale as Locale } from "../../interaction-model";
@@ -7,6 +8,7 @@ import {
   OperationGroup,
   OperationRow,
 } from "../../conversation/sessions/operation-layout";
+import { webLayoutCopy } from "../../conversation/sessions/web-layout-copy";
 
 type BackgroundTasksStatus = {
   enabled: boolean;
@@ -20,24 +22,24 @@ const copy: Record<
   Locale,
   {
     toggle: string;
-    hint: string;
+    appliesNextStart: string;
   }
 > = {
   "zh-CN": {
     toggle: "允许 Claude Code 在后台运行任务",
-    hint: "命令、子代理和 /loop 这类定时任务可以在后台运行，结束或到点后 Claude Code 会自己接着处理；退出 AgentKib 会停止它们。改动在 Claude Code 下次启动时生效。",
+    appliesNextStart: "下次启动生效",
   },
   "zh-Hant": {
     toggle: "允許 Claude Code 在背景執行工作",
-    hint: "命令、子代理和 /loop 這類排程工作可以在背景執行，結束或到時間後 Claude Code 會自己接著處理；結束 AgentKib 會停止它們。變更在 Claude Code 下次啟動時生效。",
+    appliesNextStart: "下次啟動生效",
   },
   "ja-JP": {
     toggle: "Claude Code にバックグラウンドでの実行を許可",
-    hint: "コマンドやサブエージェント、/loop などの定期実行をバックグラウンドで実行し、終わったり時間になったりすると Claude Code が自動で続けます。AgentKib を終了すると停止します。変更は Claude Code の次回起動時に反映されます。",
+    appliesNextStart: "次回起動時に反映",
   },
   "en-US": {
     toggle: "Let Claude Code run tasks in the background",
-    hint: "Commands, subagents and scheduled prompts such as /loop can run in the background, and Claude Code picks them up by itself when they finish or come due. Quitting AgentKib stops them. Changes apply the next time Claude Code starts.",
+    appliesNextStart: "Applies on next start",
   },
 };
 
@@ -69,16 +71,20 @@ function statusOf(value: unknown): BackgroundTasksStatus | undefined {
 export function ClaudeBackgroundSetting({
   locale,
   unavailableReason,
+  live,
 }: {
   locale: Locale;
   unavailableReason?: string;
+  live?: Pick<Live, "executionMode"> | null;
 }) {
   const { desktop } = useSessionPlatform();
+  const isResident = live?.executionMode === "claude-managed";
   return desktop ? (
     <ClaudeBackgroundTasks
       locale={locale}
       desktop={desktop}
       unavailableReason={unavailableReason}
+      residentManagedProcess={isResident}
     />
   ) : null;
 }
@@ -87,18 +93,22 @@ function ClaudeBackgroundTasks({
   desktop,
   locale,
   unavailableReason,
+  residentManagedProcess,
 }: {
   desktop: NonNullable<SessionPlatform["desktop"]>;
   locale: Locale;
   unavailableReason?: string;
+  residentManagedProcess: boolean;
 }) {
   const {
     components: { Switch },
     requestBridge,
   } = desktop;
   const text = copy[locale] ?? copy["en-US"];
+  const layout = webLayoutCopy[locale] ?? webLayoutCopy["en-US"];
   const [status, setStatus] = useState<BackgroundTasksStatus | null>();
   const [switching, setSwitching] = useState(false);
+  const [toggledWhileResident, setToggledWhileResident] = useState(false);
   const loading = !unavailableReason && status === undefined;
   const loadingSlowly = useDelayedBusy(loading || switching);
   useEffect(() => {
@@ -118,26 +128,43 @@ function ClaudeBackgroundTasks({
   const blocked = Boolean(
     unavailableReason || switching || status === undefined || !status?.available,
   );
+  const cliTooOldTitle =
+    !unavailableReason && status?.reason === "claude-cli-too-old" && status.minimumVersion
+      ? `≥ ${status.minimumVersion}`
+      : undefined;
   const toggle = (enabled: boolean) => {
     if (blocked) return;
     setSwitching(true);
     void Promise.resolve()
       .then(() => requestBridge({ operation: "background-tasks", enabled }))
       .then(
-        (value) => setStatus((previous) => statusOf(value) ?? previous),
+        (value) => {
+          const next = statusOf(value);
+          if (next) {
+            setStatus(next);
+            if (residentManagedProcess && next.available) setToggledWhileResident(true);
+          }
+        },
         () => undefined,
       )
       .finally(() => setSwitching(false));
   };
+  const showNextStartNotice =
+    toggledWhileResident && residentManagedProcess && !unavailableReason && status?.available;
   return (
-    <OperationGroup title="Claude Code">
-      <OperationRow>
-        <OperationCopy title={text.toggle}>
-          {!unavailableReason && status?.available && text.hint}
+    <OperationGroup title={layout.controls}>
+      <OperationRow title={cliTooOldTitle}>
+        <OperationCopy
+          title={
+            <span className={blocked ? "text-muted-foreground" : undefined}>{text.toggle}</span>
+          }
+        >
+          {showNextStartNotice ? <span role="status">{text.appliesNextStart}</span> : null}
         </OperationCopy>
         <Switch
           checked={!unavailableReason && status?.available === true && status.enabled}
           disabled={blocked}
+          title={cliTooOldTitle}
           aria-busy={loading || switching || undefined}
           className={loadingSlowly ? "motion-safe:animate-pulse" : undefined}
           aria-label={text.toggle}

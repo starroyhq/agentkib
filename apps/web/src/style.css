@@ -521,6 +521,80 @@
   }
 }
 
+[data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+[data-solid-action-menu] [role="menuitem"][data-disabled] {
+  opacity: 1;
+  color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-operation-card],
+  [data-worker-hover-card],
+  [data-solid-action-menu] {
+    border-color: #64748b;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  [data-operation-row],
+  [data-operation-disclosure-body] {
+    border-color: #64748b;
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  [data-operation-card],
+  [data-worker-hover-card],
+  [data-solid-action-menu] {
+    border-width: 1.5px;
+    border-color: #475569;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .dark [data-operation-card],
+  .dark [data-worker-hover-card],
+  .dark [data-solid-action-menu] {
+    border-color: #94a3b8;
+  }
+  [data-operation-row],
+  [data-operation-disclosure-body] {
+    border-color: #475569;
+  }
+  .dark [data-operation-row],
+  .dark [data-operation-disclosure-body] {
+    border-color: #94a3b8;
+  }
+  [data-operation-group] .text-muted-foreground,
+  [data-project-agent-panel] .text-muted-foreground,
+  [data-worker-hover-card] .text-muted-foreground {
+    color: var(--foreground);
+  }
+}
+
+@media (prefers-contrast: more) {
+  [data-solid-action-menu] {
+    --solid-action-menu-foreground: #111318;
+    --solid-action-menu-disabled-foreground: #64748b;
+    color: var(--solid-action-menu-foreground);
+  }
+  .dark [data-solid-action-menu] {
+    --solid-action-menu-foreground: #ffffff;
+    --solid-action-menu-disabled-foreground: #7c8a9e;
+  }
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: var(--solid-action-menu-disabled-foreground);
+  }
+}
+
+@media (forced-colors: active) {
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: GrayText;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

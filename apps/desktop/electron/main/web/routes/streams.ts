@@ -25,6 +25,7 @@ import {
 } from "../stream-termination";
 import type { ConversationTaskSummary } from "@agentkib/web-client";
 import { readUserTodos } from "./user-todos";
+import { prepareWorkerDispatchLinks } from "../worker-dispatch-links";
 import { projectTaskSummary } from "../task-summary";
 import { catalogDeadline, type CatalogHttpProjection } from "../catalog-read";
 import {
@@ -241,12 +242,12 @@ export async function handleStreams(
     };
     const stopBackpressure = () => unavailable(REMOTE_ERROR_CODES.streamBackpressure, true);
     svc.streams.set(res, { hash, sessionId, evict: unavailable });
-    const write = async (frame: string) => {
+    const write = async (frame: string | (() => string)) => {
       let notice: Promise<void> | undefined;
       while ((notice = svc.options.scopeReplica?.()?.pendingRegistrationNotice)) await notice;
       authorized();
       if (closed || res.destroyed || res.writableEnded) return;
-      if (res.write(frame)) return;
+      if (res.write(typeof frame === "string" ? frame : frame())) return;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(stopBackpressure, 30_000);
         const drained = () => {
@@ -402,8 +403,15 @@ export async function handleStreams(
           const value = await project(
             claudeUpdates ? event : withoutClaudeUpdateStreamSummary(event),
           );
+          const payloadAtWrite =
+            sessionId &&
+            !trustedLocal &&
+            (value.type === "snapshot" || value.type === "item-upsert")
+              ? await prepareWorkerDispatchLinks(svc, hash, value.payload)
+              : () => value.payload;
           await write(
-            `id: ${value.cursor}\nevent: session-event\ndata: ${JSON.stringify(value)}\n\n`,
+            () =>
+              `id: ${value.cursor}\nevent: session-event\ndata: ${JSON.stringify({ ...value, payload: payloadAtWrite() })}\n\n`,
           );
           // Backpressure can append newer notifications while replay drains.
           // Readiness must name the last frame preceding the marker.
@@ -645,6 +653,10 @@ export async function handleStreams(
   }
   if (!historyFailure) svc.requestTraces.get(res)?.markDispatched();
   const device = svc.grant(hash);
+  const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
+  // Resolve alias conflicts before hiding other workspaces or auxiliary rows.
+  if (readCatalog && !wantsTaskSummary)
+    result = projectCatalogForClient(result, remoteCatalog, svc.options.projectAgentPlatform);
   if (
     readCatalog &&
     !wantsTaskSummary &&
@@ -677,6 +689,11 @@ export async function handleStreams(
     readCatalog && wantsTaskSummary
       ? await readCatalog(() => svc.taskSummary(hash, catalogProjection ?? { result }))
       : undefined;
+  if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
+  const dispatchLinksAtWrite =
+    eventsRead && !localEvents && !historyFailure
+      ? await prepareWorkerDispatchLinks(svc, hash, result)
+      : undefined;
   if (recheckReadScope && (await recheckReadScope(!!historyFailure).catch(scopedDenial)) === null)
     return svc.json(res, 200, unavailableLive(sessionId!));
   const current = svc.grant(hash);
@@ -704,15 +721,13 @@ export async function handleStreams(
       return svc.json(res, 200, unavailableLive(sessionId!));
     throw mapReadFailure(error);
   }
-  const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
   const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
   // Large task snapshots remain readable independently of the legacy directory size.
   if (wantsTaskSummary) {
     const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
     return svc.json(res, 200, { taskSummary: taskSummary?.() }, options);
   }
-  if (readCatalog)
-    result = projectCatalogForClient(result, remoteCatalog, svc.options.projectAgentPlatform);
-  if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
-  return svc.json(res, 200, result, { compress: gzip });
+  return svc.json(res, 200, dispatchLinksAtWrite ? dispatchLinksAtWrite() : result, {
+    compress: gzip,
+  });
 }

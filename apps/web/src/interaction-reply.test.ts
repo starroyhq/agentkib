@@ -228,6 +228,50 @@ describe("replyToInteraction", () => {
     expect(unknown.log).toEqual(["remember:approve"]);
   });
 
+  it("classifies host interaction_expired into expired vs handled-elsewhere and forgets the receipt", async () => {
+    const expired = client({
+      send: async () => {
+        throw new ApiError(
+          409,
+          "interaction_expired",
+          "not-dispatched",
+          "interaction-state-changed",
+        );
+      },
+    });
+    const expiredStore = store();
+    expect(
+      await replyToInteraction(
+        expired.value,
+        { id: "s1", agent: "codex" },
+        { kind: "approve", approval, decision: "accept" },
+        expiredStore.pending,
+      ),
+    ).toEqual({ status: "gone", stale: "expired" });
+    expect(expiredStore.log).toEqual(["remember:approve", "forget"]);
+
+    const elsewhere = client({
+      send: async () => {
+        throw new ApiError(
+          409,
+          "interaction_expired",
+          "not-dispatched",
+          "interaction-handled-elsewhere",
+        );
+      },
+    });
+    const elsewhereStore = store();
+    expect(
+      await replyToInteraction(
+        elsewhere.value,
+        { id: "s1", agent: "codex" },
+        { kind: "approve", approval, decision: "accept" },
+        elsewhereStore.pending,
+      ),
+    ).toEqual({ status: "gone", stale: "handled-elsewhere" });
+    expect(elsewhereStore.log).toEqual(["remember:approve", "forget"]);
+  });
+
   it("builds answers with the shared body and keeps no identity for Agents without receipts", async () => {
     const { value, request } = client({
       state: live({ executionMode: "acp-managed" }),

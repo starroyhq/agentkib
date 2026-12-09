@@ -114,10 +114,19 @@ describe("DeepSeek Harness controls", () => {
         onOpenChange={vi.fn()}
         session={{ ...state, t: dictionaries["en-US"] }}
         projectAgentClient={projectAgentClient}
-        ExecutionControls={({ shortcuts }) => <section>{shortcuts}</section>}
+        ExecutionControls={({ shortcuts, sessionInfo }) => (
+          <section>
+            {shortcuts}
+            {sessionInfo}
+          </section>
+        )}
       />,
     );
-    expect(screen.getByRole("button", { name: dictionaries["en-US"].details })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: dictionaries["en-US"].details }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Session info" })).toBeVisible();
+    expect(screen.getByRole("button", { name: dictionaries["en-US"].preferences })).toBeVisible();
     expect(
       screen.queryByRole("button", { name: dictionaries["en-US"].refresh }),
     ).not.toBeInTheDocument();

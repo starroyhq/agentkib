@@ -4,11 +4,19 @@ import {
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
-  type WorkerModelSettings,
   type WorkerRoleInput,
 } from "@agentkib/web-client";
-import { LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ChevronRight,
+  ListTodo,
+  LoaderCircle,
+  Network,
+  Pause,
+  Play,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   isWorkspaceResumeRefusal,
   type WorkspaceResumeTickets,
@@ -18,7 +26,6 @@ import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
   projectAgentLocale,
-  workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
 import {
@@ -34,13 +41,20 @@ import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
 import { resolveWorkerRoleChangeName, useWorkerDisplayNames } from "../../worker-display-name";
-import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
-import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
 import {
-  ProjectAgentReviewLoops,
-  projectReviewLoops,
-  WorkerReviewBadge,
-} from "./project-agent-review-loops";
+  OperationCopy,
+  OperationDisclosure,
+  OperationGroup,
+  OperationRow,
+  TOUCH_TARGET,
+} from "./operation-layout";
+import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
+import { ProjectAgentReviewLoops, projectReviewLoops } from "./project-agent-review-loops";
+import {
+  ProjectAgentWorkerRow,
+  SolidActionMenu,
+  type SolidActionMenuItem,
+} from "./project-agent-worker-row";
 import { WorkerRoleEditor } from "./worker-role-editor";
 
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
@@ -108,50 +122,6 @@ function StallThreshold({
         />
       </label>
     </OperationRow>
-  );
-}
-
-function WorkerSettingsChip({
-  locale,
-  settings,
-}: {
-  locale: string;
-  settings?: WorkerModelSettings;
-}) {
-  const summary = settings && workerModelSummary(locale, settings);
-  return summary ? (
-    <span className="mt-1 inline-flex max-w-full items-center rounded-md border border-border/65 bg-[var(--surface-subtle,var(--muted))] px-1.5 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
-      {summary}
-    </span>
-  ) : null;
-}
-
-function WorkerStatusIndicator({ status }: { status: string }) {
-  const mark =
-    status === "awaiting-approval" || status === "waiting-input" ? (
-      <span
-        data-worker-status-tone="waiting"
-        className="inline-block size-2 rounded-full bg-amber-500"
-      />
-    ) : status === "running" || status === "starting" ? (
-      <span
-        data-worker-status-tone="running"
-        className="inline-block size-2 animate-spin rounded-full border-[1.5px] border-primary border-t-transparent motion-reduce:animate-none"
-      />
-    ) : status === "unavailable" ? (
-      <span
-        data-worker-status-tone="unavailable"
-        className="inline-block size-2 rounded-full bg-muted-foreground/70"
-      />
-    ) : null;
-  return (
-    <span
-      aria-hidden="true"
-      data-worker-status-slot=""
-      className="mt-1.5 inline-grid size-2 shrink-0 place-items-center"
-    >
-      {mark}
-    </span>
   );
 }
 
@@ -293,7 +263,11 @@ export function ProjectAgentPanel({
   client,
   device,
   providerDisabled = false,
+  sessions,
+  workerAgent,
   todoSource,
+  onOpenTodos,
+  onBeforeOpenTodos,
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -305,8 +279,13 @@ export function ProjectAgentPanel({
   client: ProjectAgentPanelClient;
   device?: Access["device"];
   providerDisabled?: boolean;
+  /** Local catalog sessions used to resolve each Worker's Agent icon without extra protocol data. */
+  sessions?: readonly { id: string; agent?: string }[];
+  workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
+  onOpenTodos?: () => void;
+  onBeforeOpenTodos?: () => void;
   onConnectTerminal?: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
@@ -314,17 +293,14 @@ export function ProjectAgentPanel({
   const {
     kind,
     desktop: desktopOperations,
-    components: { Button, Input, NativeCheckbox },
+    components: { Button, Input, NativeCheckbox, mergeClassNames },
   } = useSessionPlatform();
   const desktop = kind === "desktop";
   const touchTarget = desktop ? undefined : TOUCH_TARGET;
-  const mutedButtonClass = desktop
-    ? "text-muted-foreground"
-    : `${TOUCH_TARGET} text-muted-foreground`;
   const text = projectAgentCopy(locale);
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
   const workerDisplayNames = useWorkerDisplayNames();
-  const hasTodos = useUserTodos()?.summary !== undefined;
+  const todosSummary = useUserTodos()?.summary;
   const [agent, setAgent] = useState<ProjectAgent | null>();
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
@@ -340,6 +316,8 @@ export function ProjectAgentPanel({
     stallMinutes: string;
   }>(null);
   const [editingRoleWorkerId, setEditingRoleWorkerId] = useState<string | null>(null);
+  const [expandedWorkers, setExpandedWorkers] = useState<ReadonlySet<string>>(() => new Set());
+  const [inlineTodosOpen, setInlineTodosOpen] = useState(false);
   const [busyOperation, setBusyOperation] = useState<ProjectAgentCommand["operation"]>();
   const busy = busyOperation !== undefined;
   const [releasing, setReleasing] = useState(false);
@@ -348,6 +326,14 @@ export function ProjectAgentPanel({
   const [failure, setFailure] = useState<ProjectAgentFailure | null>(null);
   const resumeBusy = !!agent?.paused && (agent.recovering === true || busyOperation === "resume");
   const showResumeSpinner = useDelayedBusy(resumeBusy);
+
+  const agentBySessionId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of sessions ?? []) {
+      if (item.id && item.agent) map.set(item.id, item.agent);
+    }
+    return map;
+  }, [sessions]);
 
   const applyStatus = useCallback((value: unknown) => {
     const nextLead = projectAgentOf(value);
@@ -639,18 +625,13 @@ export function ProjectAgentPanel({
     // Only a device that may do what a Project Agent does in its name sets one up.
     return (
       <OperationGroup title={text.title}>
-        <OperationRow className="flex-wrap">
-          {!providerDisabled && !designateBlocked && !designateWithResume && (
-            <OperationCopy className="basis-64">
-              {text.hint}
-              <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            </OperationCopy>
-          )}
-          {designateBlocked && leadEligibility && (
-            <div className="min-w-0 flex-1 basis-52">
-              <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            </div>
-          )}
+        <OperationRow className="min-h-12 flex-wrap justify-between gap-2 py-2.5">
+          {leadEligibility &&
+            (!leadEligibility.availability.available || leadEligibility.toolsReady === false) && (
+              <div className="min-w-0 flex-1 basis-52">
+                <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+              </div>
+            )}
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {leadRecovery !== "none" && (
               <RecoveryActionButton
@@ -666,6 +647,7 @@ export function ProjectAgentPanel({
             )}
             <Button
               variant="outline"
+              size="sm"
               className={touchTarget}
               disabled={providerDisabled || designateBlocked}
               onClick={() => !providerDisabled && !designateBlocked && setForm(formOf("designate"))}
@@ -689,200 +671,326 @@ export function ProjectAgentPanel({
   const mayStop = desktop || (full && !!device?.send);
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
   const { loops, workerBadges } = projectReviewLoops(agent);
+  const runningCount = agent.workers.filter(
+    (worker) => worker.status === "running" || worker.status === "starting",
+  ).length;
+  const summarySubtitleParts = [
+    agent.pendingReports > 0 ? text.pendingReportsLine(agent.pendingReports) : null,
+    decided.length > 0 ? text.decided(decided) : null,
+  ].filter(Boolean);
+
+  const leadTodos =
+    todosSummary && todoSource?.id === agent.sessionId
+      ? todosSummary.entries.filter(
+          ({ source }) => source.state === "active" && source.sessionId === agent.sessionId,
+        )
+      : [];
+  const todoLabel = userTodoCopy(locale).groupTitle;
+
+  const openLeadTodos = () => {
+    if (onOpenTodos) {
+      onOpenTodos();
+      return;
+    }
+    const trigger = document.querySelector<HTMLButtonElement>(
+      "[data-conversation-pending-trigger]",
+    );
+    if (trigger) {
+      onBeforeOpenTodos?.();
+      trigger.click();
+      return;
+    }
+    setInlineTodosOpen((current) => !current);
+  };
+
+  const leadMenuItems: SolidActionMenuItem[] = [
+    ...(mayTakeOver
+      ? [
+          {
+            id: "edit",
+            label: text.edit,
+            icon: <SlidersHorizontal aria-hidden="true" className="size-3.5" />,
+            disabled: providerDisabled,
+            onSelect: () => {
+              setFailure(null);
+              setRemoving(null);
+              setForm(formOf("update", agent.scope));
+            },
+          },
+        ]
+      : []),
+    ...(mayRelease
+      ? [
+          {
+            id: "release",
+            label: text.release,
+            icon: <Trash2 aria-hidden="true" className="size-3.5" />,
+            variant: "destructive" as const,
+            separatorBefore: mayTakeOver,
+            onSelect: () => setReleasing(true),
+          },
+        ]
+      : []),
+  ];
+
+  const toggleWorkerDetails = (sessionId: string) => {
+    setExpandedWorkers((previous) => {
+      const next = new Set(previous);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  };
 
   return (
-    <OperationGroup title={text.title}>
-      <OperationRow>
-        <OperationCopy title={text.summary(agent.workers.length, agent.pendingReports)}>
-          <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-          {decided.length > 0 && <p>{text.decided(decided)}</p>}
-          {agent.paused && !recovering ? (
-            !agent.reason || agent.reason === "user-paused" ? (
-              <span className="inline-flex rounded-full bg-muted px-2 py-0.5 text-xs">
-                {text.pausedBadge}
+    <section aria-label={text.title} data-project-agent-panel="" className="grid gap-3">
+      <div className="flex min-h-8 items-center justify-between gap-2 px-0.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <Network aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <h3 className="truncate text-[13px] leading-5 font-semibold text-foreground">
+            {text.title}
+          </h3>
+          <span
+            data-project-agent-count=""
+            className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground"
+          >
+            {agent.workers.length}
+          </span>
+        </div>
+        {leadMenuItems.length > 0 && (
+          <SolidActionMenu
+            label={text.leadMoreActions}
+            items={leadMenuItems}
+            triggerClassName={touchTarget}
+          />
+        )}
+      </div>
+
+      <div
+        data-operation-card=""
+        data-project-agent-summary=""
+        data-paused={agent.paused ? "true" : undefined}
+        className={mergeClassNames(
+          "overflow-hidden rounded-xl border bg-card [&>*:last-child]:border-b-0",
+          agent.paused
+            ? "border-amber-500/45 border-l-[3px] border-l-amber-500"
+            : "border-border/75",
+        )}
+      >
+        <OperationRow
+          className={mergeClassNames(
+            "min-h-14 justify-between gap-3 py-3 hover:bg-transparent",
+            agent.paused ? "bg-amber-500/[0.08] dark:bg-amber-500/[0.12]" : undefined,
+          )}
+        >
+          <OperationCopy
+            title={
+              <span className="text-[13px] font-semibold text-foreground">
+                {agent.paused
+                  ? text.pausedSummary(agent.workers.length)
+                  : text.summaryWithRunning(agent.workers.length, runningCount)}
               </span>
-            ) : (
-              <p className="text-amber-700 dark:text-amber-300">
-                {text.paused[agent.reason] ?? text.paused["user-paused"]}
+            }
+          >
+            <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+            {agent.paused && !recovering ? (
+              <p className="text-amber-800 dark:text-amber-300">
+                {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
               </p>
-            )
-          ) : null}
-          {!recovering && !agent.workers.length && <p>{text.none}</p>}
-        </OperationCopy>
-      </OperationRow>
-      {agent.notice && (
-        <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
-      )}
-      {hasTodos && todoSource?.id === agent.sessionId && (
-        <OperationRow className="block">
-          <section className="grid min-w-0 gap-2" aria-label={userTodoCopy(locale).groupTitle}>
-            <h4 className="text-xs font-medium">{userTodoCopy(locale).groupTitle}</h4>
-            <UserTodoList
-              locale={locale}
-              sourceSessionId={agent.sessionId}
-              sessions={[todoSource]}
-              onNavigate={(id) => void choose(id)}
-              compact
-              showEmpty
-            />
-          </section>
+            ) : summarySubtitleParts.length > 0 ? (
+              <p className="truncate" title={summarySubtitleParts.join(" · ")}>
+                {summarySubtitleParts.join(" · ")}
+              </p>
+            ) : null}
+            {!agent.paused && !recovering && !agent.workers.length && <p>{text.none}</p>}
+          </OperationCopy>
+          {mayToggle && (
+            <Button
+              type="button"
+              variant={agent.paused ? "default" : "outline"}
+              size="sm"
+              className={mergeClassNames(
+                agent.paused
+                  ? "shrink-0 border-transparent bg-amber-500 text-slate-950 hover:bg-amber-400"
+                  : "shrink-0",
+                touchTarget,
+              )}
+              disabled={busy || recovering || providerDisabled}
+              aria-busy={resumeBusy}
+              onClick={() => void run({ operation: agent.paused ? "resume" : "pause" })}
+            >
+              <span className="inline-grid place-items-center">
+                <span
+                  className={`col-start-1 row-start-1 inline-flex items-center gap-1.5${showResumeSpinner ? " opacity-0" : ""}`}
+                >
+                  {agent.paused ? (
+                    <Play aria-hidden="true" className="size-3 fill-current" />
+                  ) : (
+                    <Pause aria-hidden="true" className="size-3" />
+                  )}
+                  <span>{agent.paused ? text.resume : text.pause}</span>
+                </span>
+                {showResumeSpinner && (
+                  <span
+                    data-resume-spinner=""
+                    className="col-start-1 row-start-1 grid place-items-center"
+                    aria-hidden="true"
+                  >
+                    <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+                  </span>
+                )}
+              </span>
+            </Button>
+          )}
         </OperationRow>
-      )}
-      <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
-      {!mayTakeOver && (
-        <StallThreshold
-          label={text.stallMinutes}
-          value={agent.scope.stallMinutes ?? DEFAULT_STALL_MINUTES}
-        />
-      )}
-      {agent.workers.map((worker) => {
-        const reviewBadge = workerBadges.get(worker.sessionId);
-        const stopAction =
-          worker.eligibility?.actions && "stop" in worker.eligibility.actions
-            ? worker.eligibility.actions.stop
-            : undefined;
-        const showStop =
-          mayStop &&
-          (worker.stopEnabled === true ||
-            (worker.stopEnabled === undefined && stopAction !== undefined));
-        const stopDisabled =
-          busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
-        const workerUnavailable =
-          worker.eligibility && !worker.eligibility.availability.available
-            ? projectAgentReasonPhrase(locale, worker.eligibility.availability.reason)
-            : undefined;
-        const executionBadge =
-          worker.eligibility?.executionSide === "terminal"
-            ? text.executionTerminal
-            : worker.eligibility?.executionSide === "external"
-              ? text.executionExternal
-              : undefined;
-        return removing === worker.sessionId ? (
-          <OperationRow key={worker.sessionId} className="flex-wrap gap-2">
-            <p className="min-w-0 flex-1 basis-full text-xs leading-5">
-              {text.removeConfirm(worker.name)}
-            </p>
-            <Button
-              variant="destructive"
-              size="sm"
-              className={touchTarget}
-              disabled={busy}
-              onClick={() =>
-                void run({ operation: "remove-worker", worker: worker.sessionId }).then(
-                  (done) => done && setRemoving(null),
-                )
-              }
-            >
-              {text.removeWorker}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className={touchTarget}
-              onClick={() => setRemoving(null)}
-            >
-              {text.cancel}
-            </Button>
-          </OperationRow>
-        ) : (
-          <OperationRow key={worker.sessionId} className="items-start">
-            <WorkerStatusIndicator status={worker.status} />
-            <div className="min-w-0 flex-1 space-y-0.5 text-xs leading-5 text-muted-foreground">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <p className="text-sm leading-5 font-medium text-foreground">
-                  {`${worker.name} · ${text.status[worker.status] ?? text.status.unavailable}`}
-                </p>
-                {worker.role?.label && (
-                  <span
-                    data-worker-role-badge=""
-                    className="inline-flex max-w-44 items-center truncate rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-primary-text"
-                  >
-                    {worker.role.label}
-                  </span>
-                )}
-                {executionBadge && (
-                  <span className="inline-flex items-center rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground">
-                    {executionBadge}
-                  </span>
-                )}
-                {reviewBadge && <WorkerReviewBadge badge={reviewBadge} copy={text} />}
-                {workerUnavailable && (
-                  <span
-                    data-worker-availability-reason=""
-                    className="inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
-                  >
-                    {workerUnavailable}
-                  </span>
-                )}
-              </div>
-              {(worker.title || worker.lastReportAt) && (
-                <p className="truncate">
-                  {[
-                    worker.title,
-                    worker.lastReportAt
-                      ? text.reported(formatCatalogTime(worker.lastReportAt))
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
-              )}
-              <WorkerSettingsChip locale={locale} settings={worker.settings} />
-            </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {showStop && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className={touchTarget}
-                  disabled={stopDisabled}
-                  onClick={() => void run({ operation: "stop-worker", worker: worker.sessionId })}
-                >
-                  {text.stopWorker}
-                </Button>
-              )}
-              {supportsRoleEditing && mayTakeOver && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className={touchTarget}
-                  disabled={busy || providerDisabled}
-                  onClick={() => {
-                    setFailure(null);
-                    setRemoving(null);
-                    setEditingRoleWorkerId(worker.sessionId);
-                  }}
-                >
-                  {text.roleEdit}
-                </Button>
-              )}
+
+        {releasing && (
+          <div
+            data-operation-row=""
+            data-lead-release-confirm=""
+            className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
+          >
+            <p className="text-xs leading-5 text-foreground">{text.releaseConfirm}</p>
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <Button
+                type="button"
                 variant="outline"
                 size="sm"
                 className={touchTarget}
-                onClick={() => void choose(worker.sessionId)}
+                disabled={busy}
+                onClick={() => setReleasing(false)}
               >
-                {text.open}
+                {text.cancel}
               </Button>
-              {mayRelease && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className={mutedButtonClass}
-                  onClick={() => setRemoving(worker.sessionId)}
-                >
-                  {text.removeWorker}
-                </Button>
-              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className={touchTarget}
+                disabled={busy}
+                onClick={() =>
+                  void run({ operation: "release" }).then((done) => done && setReleasing(false))
+                }
+              >
+                {text.release}
+              </Button>
             </div>
+          </div>
+        )}
+
+        {failure && (
+          <OperationRow className="min-h-0 py-2.5 hover:bg-transparent">
+            {renderFailure(failure)}
           </OperationRow>
-        );
-      })}
+        )}
+
+        {agent.notice && (
+          <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
+        )}
+
+        {leadTodos.length > 0 && (
+          <div data-operation-row="" className="border-b border-border/60">
+            <button
+              type="button"
+              data-project-agent-todos-jump=""
+              aria-expanded={inlineTodosOpen || undefined}
+              className={mergeClassNames(
+                "flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-4 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted/35 focus-visible:bg-muted/50 focus-visible:outline-none",
+                touchTarget,
+              )}
+              onClick={openLeadTodos}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <ListTodo aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>{todoLabel}</span>
+                <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-amber-500/15 px-1.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300">
+                  {leadTodos.length}
+                </span>
+              </span>
+              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+            </button>
+            {inlineTodosOpen && todoSource && (
+              <div className="border-t border-border/60 px-4 py-3">
+                <section aria-label={todoLabel}>
+                  <UserTodoList
+                    locale={locale}
+                    sourceSessionId={agent.sessionId}
+                    sessions={[todoSource]}
+                    onNavigate={(id) => void choose(id)}
+                    compact
+                  />
+                </section>
+              </div>
+            )}
+          </div>
+        )}
+
+        <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
+      </div>
+
+      {agent.workers.length > 0 && (
+        <OperationGroup title={text.workersSectionTitle}>
+          {agent.workers.map((worker) => {
+            const reviewBadge = workerBadges.get(worker.sessionId);
+            const stopAction =
+              worker.eligibility?.actions && "stop" in worker.eligibility.actions
+                ? worker.eligibility.actions.stop
+                : undefined;
+            const showStop =
+              mayStop &&
+              (worker.stopEnabled === true ||
+                (worker.stopEnabled === undefined && stopAction !== undefined));
+            const stopDisabled =
+              busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
+            const resolvedAgent =
+              workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
+            return (
+              <ProjectAgentWorkerRow
+                key={worker.sessionId}
+                worker={worker}
+                agent={resolvedAgent}
+                locale={locale}
+                copy={text}
+                formatCatalogTime={formatCatalogTime}
+                reviewBadge={reviewBadge}
+                showStop={showStop}
+                stopDisabled={stopDisabled}
+                canEditRole={supportsRoleEditing && mayTakeOver}
+                roleDisabled={busy || providerDisabled}
+                canRemove={mayRelease}
+                removing={removing === worker.sessionId}
+                expanded={expandedWorkers.has(worker.sessionId)}
+                busy={busy}
+                touchTarget={touchTarget}
+                onOpen={(sessionId) => void choose(sessionId)}
+                onStop={() => void run({ operation: "stop-worker", worker: worker.sessionId })}
+                onEditRole={() => {
+                  setFailure(null);
+                  setRemoving(null);
+                  setEditingRoleWorkerId(worker.sessionId);
+                }}
+                onRequestRemove={() => setRemoving(worker.sessionId)}
+                onConfirmRemove={() =>
+                  void run({ operation: "remove-worker", worker: worker.sessionId }).then(
+                    (done) => done && setRemoving(null),
+                  )
+                }
+                onCancelRemove={() => setRemoving(null)}
+                onToggleDetails={() => toggleWorkerDetails(worker.sessionId)}
+              />
+            );
+          })}
+        </OperationGroup>
+      )}
+
       {roleChanges.length > 0 && (
-        <OperationRow className="block">
-          <div data-role-changes="" className="space-y-1.5">
-            <p className="text-xs font-medium text-muted-foreground">{text.roleChangesTitle}</p>
-            <ul className="space-y-1 text-xs leading-5 text-muted-foreground">
+        <div
+          data-role-changes=""
+          data-operation-card=""
+          className="overflow-hidden rounded-xl border border-border/75 bg-card"
+        >
+          <OperationDisclosure title={text.roleChangesHeading(roleChanges.length)}>
+            <ul className="space-y-1.5 text-xs leading-5 text-muted-foreground">
               {roleChanges.map((change, index) => {
                 const actor =
                   change.updatedBy === "project-agent"
@@ -903,7 +1011,7 @@ export function ProjectAgentPanel({
                     key={`${change.workerSessionId}:${change.updatedAt}:${index}`}
                     className="flex items-baseline justify-between gap-2"
                   >
-                    <span className="min-w-0 break-words text-foreground/90">{summary}</span>
+                    <span className="min-w-0 break-words text-foreground">{summary}</span>
                     <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
                       {formatCatalogTime(change.updatedAt)}
                     </span>
@@ -911,83 +1019,9 @@ export function ProjectAgentPanel({
                 );
               })}
             </ul>
-          </div>
-        </OperationRow>
+          </OperationDisclosure>
+        </div>
       )}
-      {(releasing || mayToggle || mayTakeOver || mayRelease || failure) && (
-        <OperationRow className="flex-wrap gap-2">
-          {releasing ? (
-            <>
-              <p className="min-w-0 flex-1 basis-full text-xs leading-5">{text.releaseConfirm}</p>
-              <Button
-                variant="destructive"
-                className={touchTarget}
-                disabled={busy}
-                onClick={() =>
-                  void run({ operation: "release" }).then((done) => done && setReleasing(false))
-                }
-              >
-                {text.release}
-              </Button>
-              <Button variant="outline" className={touchTarget} onClick={() => setReleasing(false)}>
-                {text.cancel}
-              </Button>
-            </>
-          ) : (
-            <>
-              {mayToggle && (
-                <Button
-                  variant="outline"
-                  className={touchTarget}
-                  disabled={busy || recovering || providerDisabled}
-                  aria-busy={resumeBusy}
-                  onClick={() => void run({ operation: agent.paused ? "resume" : "pause" })}
-                >
-                  <span className="inline-grid place-items-center">
-                    <span
-                      className={`col-start-1 row-start-1${showResumeSpinner ? " opacity-0" : ""}`}
-                    >
-                      {agent.paused ? text.resume : text.pause}
-                    </span>
-                    {showResumeSpinner && (
-                      <span
-                        className="col-start-1 row-start-1 grid place-items-center"
-                        aria-hidden="true"
-                      >
-                        <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-                      </span>
-                    )}
-                  </span>
-                </Button>
-              )}
-              {mayTakeOver && (
-                <Button
-                  variant="outline"
-                  className={touchTarget}
-                  disabled={providerDisabled}
-                  onClick={() => {
-                    setFailure(null);
-                    setRemoving(null);
-                    setForm(formOf("update", agent.scope));
-                  }}
-                >
-                  {text.edit}
-                </Button>
-              )}
-              {mayRelease && (
-                <Button
-                  variant="ghost"
-                  className={mutedButtonClass}
-                  onClick={() => setReleasing(true)}
-                >
-                  {text.release}
-                </Button>
-              )}
-            </>
-          )}
-          {failure && <div className="basis-full">{renderFailure(failure)}</div>}
-        </OperationRow>
-      )}
-    </OperationGroup>
+    </section>
   );
 }

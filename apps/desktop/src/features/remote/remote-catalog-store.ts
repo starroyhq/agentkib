@@ -301,31 +301,37 @@ export function useRemoteCatalogEntries() {
     });
     const sessions = hosts.flatMap((host) => {
       const cached = state.catalogs[host.id];
-      return (cached?.sessions ?? []).map((session) => ({
-        ...session,
-        id: remoteRecordId(host.id, session.id),
-        workspace_id: remoteRecordId(host.id, session.workspace_id),
-        spawned_by_session_id: session.spawned_by_session_id
-          ? remoteRecordId(host.id, session.spawned_by_session_id)
-          : undefined,
-        forked_from_session_id: session.forked_from_session_id
-          ? remoteRecordId(host.id, session.forked_from_session_id)
-          : undefined,
-        orchestration:
-          session.orchestration?.role === "worker"
-            ? {
-                ...session.orchestration,
-                leadId: remoteRecordId(host.id, session.orchestration.leadId),
-              }
-            : session.orchestration,
-        remote: {
-          host_id: host.id,
-          host_name: host.name,
-          original_id: session.id,
-          online: host.status === "online",
-          last_synced_at: cached.syncedAt,
-        },
-      }));
+      const namespace = (id: string) => remoteRecordId(host.id, id);
+      return (cached?.sessions ?? []).map((session) => {
+        const { indexedSessionId, indexedSessionIds } = session;
+        const aliases = indexedSessionId
+          ? [...new Set([...(indexedSessionIds ?? []), indexedSessionId])]
+          : indexedSessionIds;
+        return {
+          ...session,
+          id: namespace(session.id),
+          workspace_id: namespace(session.workspace_id),
+          ...(indexedSessionId && { indexedSessionId: namespace(indexedSessionId) }),
+          ...(aliases && { indexedSessionIds: aliases.map(namespace) }),
+          spawned_by_session_id: session.spawned_by_session_id
+            ? namespace(session.spawned_by_session_id)
+            : undefined,
+          forked_from_session_id: session.forked_from_session_id
+            ? namespace(session.forked_from_session_id)
+            : undefined,
+          orchestration:
+            session.orchestration?.role === "worker"
+              ? { ...session.orchestration, leadId: namespace(session.orchestration.leadId) }
+              : session.orchestration,
+          remote: {
+            host_id: host.id,
+            host_name: host.name,
+            original_id: session.id,
+            online: host.status === "online",
+            last_synced_at: cached.syncedAt,
+          },
+        };
+      });
     });
     const readStateMarkHosts: Record<string, boolean> = Object.fromEntries(
       hosts.map((host) => [host.id, state.catalogs[host.id]?.readStateMarkVersion === 1]),

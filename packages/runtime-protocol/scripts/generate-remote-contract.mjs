@@ -89,6 +89,7 @@ const constants = {
   REMOTE_CONTROL_OUTCOMES: controlOutcomes,
   REMOTE_SEND_QUEUE_CONTRACT: contract.sendQueue,
   REMOTE_NOTIFICATION_POLICY_CONTRACT: contract.notificationPolicy,
+  REMOTE_WORKER_DISPATCH_CONTRACT: contract.workerDispatch,
   REMOTE_WORKER_REPORT_CONTRACT: contract.workerReport,
   REMOTE_WORKER_ROLE_CONTRACT: contract.workerRole,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT: contract.projectAgentAssignment,
@@ -165,10 +166,13 @@ function contractType(schema) {
 }
 
 const workerReportSchema = contract.workerReport.schema;
+const workerDispatchSchema = contract.workerDispatch.schema;
 const tsTypes =
   Object.entries({
     ...workerReportSchema.$defs,
     WorkerReportView: workerReportSchema,
+    ...workerDispatchSchema.$defs,
+    WorkerDispatchView: workerDispatchSchema,
     WorkerRoleInput: contract.workerRole.input,
     WorkerRole: contract.workerRole.view,
     WorkerRoleChange: contract.workerRole.change,

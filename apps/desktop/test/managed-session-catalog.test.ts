@@ -54,7 +54,11 @@ import {
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import type { RemoteTlsRequestHandler } from "../../../packages/backend/src/remote-tls";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
-import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import {
+  SessionReaders,
+  type NativeListing,
+  type SessionAgent,
+} from "../../../packages/backend/src/session-readers";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendStore } from "../../../packages/backend/src/store";
 import {
@@ -1926,14 +1930,17 @@ describe("managed directory ownership", () => {
       const hasCachedDevinRow = scenario === "providerPartial";
       if (hasCachedDevinRow) f.store.sessions.sync("workspace", "devin", [devin]);
       let degraded = true;
-      vi.spyOn(f.readers, "list").mockImplementation(async (agent) => {
-        if (agent === "codex")
-          return { sessions: sessions.map(({ session }) => session), incomplete: false };
-        if (agent !== "devin") return { sessions: [], incomplete: false };
-        if (!degraded) return { sessions: [devin], incomplete: false };
-        if (scenario === "providerDeadline") throw new BackendTaskError("deadline-exceeded");
-        return { sessions: [], incomplete: true };
-      });
+      const listings: Partial<Record<SessionAgent, () => NativeListing>> = {
+        codex: () => ({ sessions: sessions.map(({ session }) => session), incomplete: false }),
+        devin: () => {
+          if (!degraded) return { sessions: [devin], incomplete: false };
+          if (scenario === "providerDeadline") throw new BackendTaskError("deadline-exceeded");
+          return { sessions: [], incomplete: true };
+        },
+      };
+      vi.spyOn(f.readers, "list").mockImplementation(
+        async (agent) => listings[agent]?.() ?? { sessions: [], incomplete: false },
+      );
       const readPeer = await f.startRemote();
       await f.index.refresh({ workspaceId: "workspace", force: true });
       for (const catalog of [await f.localCatalog(), await readPeer()]) {

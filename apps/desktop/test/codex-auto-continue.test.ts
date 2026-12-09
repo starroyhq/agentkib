@@ -5863,6 +5863,7 @@ describe("Codex automatic CLI continuation", () => {
     ["paginated", "rollout-first"],
     ["paginated", "rollout-before-turn-start"],
     ["paginated", "late-preview"],
+    ["paginated", "queued-late-preview"],
     ["paginated", "preview-first"],
     ["legacy", "live-first"],
   ] as const)(
@@ -6002,7 +6003,45 @@ describe("Codex automatic CLI continuation", () => {
         ...(timing === "rollout-first" ? [["agent-message", unpersistedText]] : []),
       ];
       if (timing !== "live-first") {
-        const readBeforeLive = (await f.web.request(request)).events as ConversationEvent[];
+        const beforeQueuedPreview = previews.length;
+        let pendingHistory;
+        if (timing === "queued-late-preview") {
+          const nativeReadStarted = Promise.withResolvers<void>();
+          const releaseNativeRead = Promise.withResolvers<void>();
+          const eventsForNative = f.readers.eventsForNative.bind(f.readers);
+          // Hold the real rollout page before its identities reach the host cache.
+          vi.spyOn(f.readers, "eventsForNative").mockImplementationOnce(async (...args) => {
+            const page = await eventsForNative(...args);
+            nativeReadStarted.resolve();
+            await releaseNativeRead.promise;
+            return page;
+          });
+          pendingHistory = f.web.request(request);
+          await nativeReadStarted.promise;
+          // One burst can put other notifications in front of this delta.
+          for (let index = 0; index < 8; index++) {
+            server.emit("notification", {
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: nativeId,
+                turnId: "finished-turn",
+                itemId: "unrelated",
+                delta: "ignore",
+              },
+            });
+          }
+          server.emit("notification", {
+            method: "item/agentMessage/delta",
+            params: {
+              threadId: nativeId,
+              turnId,
+              itemId: "runtime-reply",
+              delta: replyText.slice(0, 10),
+            },
+          });
+          releaseNativeRead.resolve();
+        } else pendingHistory = f.web.request(request);
+        const readBeforeLive = (await pendingHistory).events as ConversationEvent[];
         expect(currentMessages(readBeforeLive)).toEqual(expected);
         expectedIds = readBeforeLive
           .filter((item) => item.turn_id === turnId)
@@ -6020,13 +6059,20 @@ describe("Codex automatic CLI continuation", () => {
             params: { threadId: nativeId, turn: { id: turnId, status: "inProgress" } },
           });
         }
-        if (timing === "late-preview" || timing === "preview-first") {
-          const beforePreview = previews.length;
-          const partial = replyText.slice(0, 10);
-          server.emit("notification", {
-            method: "item/agentMessage/delta",
-            params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: partial },
-          });
+        if (
+          timing === "late-preview" ||
+          timing === "preview-first" ||
+          timing === "queued-late-preview"
+        ) {
+          const beforePreview =
+            timing === "queued-late-preview" ? beforeQueuedPreview : previews.length;
+          if (timing !== "queued-late-preview") {
+            const partial = replyText.slice(0, 10);
+            server.emit("notification", {
+              method: "item/agentMessage/delta",
+              params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: partial },
+            });
+          }
           await f.live();
           const base = {
             protocolVersion: 2 as const,

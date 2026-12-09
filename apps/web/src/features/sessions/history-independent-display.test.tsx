@@ -1,4 +1,10 @@
 // @vitest-environment jsdom
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ManagedCodexHistory } from "../../../../../packages/backend/src/agents/codex/history-reader";
+import type { ConversationEvent } from "../../../../../packages/backend/src/session-events";
+import { SessionStreamHub } from "../../../../../packages/backend/src/session-stream";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -645,5 +651,100 @@ describe("independent history display", () => {
     expect(host.result.current.page?.events.map((event) => event.content)).toEqual([
       "first history",
     ]);
+  });
+
+  it("keeps the loaded Codex page and its older cursor when a history scan fills the alias cache", async () => {
+    const host = await fixture();
+    const root = mkdtempSync(join(tmpdir(), "ak-review941-page-"));
+    const managed = {
+      id: "first",
+      native_id: "thread",
+      workspace_id: "workspace",
+      home: root,
+      cwd: root,
+    };
+    let seq = 0;
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const hub = new SessionStreamHub(
+      "fixture",
+      async () => ({
+        live: { ...live(), executionMode: "codex-managed" },
+        items: [],
+        completeItems: false,
+      }),
+      (event) => {
+        emitted.push({ type: event.type, payload: event.payload });
+        host.emit(++seq, event.type, event.payload);
+      },
+    );
+    const history = new ManagedCodexHistory();
+    const event = (i: number) =>
+      ({
+        id: `event-${i}`,
+        kind: "agent-message",
+        content: `Synthetic row ${i}`,
+        turn_id: `turn-${i}`,
+        attachment_count: 0,
+        truncated: false,
+        codexManagedMessage: { itemId: `item-${i}`, turnId: `turn-${i}` },
+      }) as ConversationEvent;
+    const events = vi.spyOn(host.client, "events").mockImplementation(async (_id, cursor) => {
+      const indexes = cursor === "older-4" ? [4] : cursor === "older-1" ? [3, 2, 1] : [0];
+      return {
+        events: history
+          .rows(root, managed, indexes.map(event))
+          .map(({ timestamp, content, tool_name, tool_status, ...row }) => ({
+            ...row,
+            timestamp: timestamp ?? undefined,
+            content: content ?? undefined,
+            tool_name: tool_name ?? undefined,
+            tool_status: tool_status ?? undefined,
+          })),
+        warnings: [],
+        next_cursor:
+          cursor === "older-4" ? undefined : cursor === "older-1" ? "older-4" : "older-1",
+      };
+    });
+    try {
+      await act(async () => host.result.current.choose("first"));
+      const subscription = await hub.subscribe("first");
+      host.emit(seq, "snapshot", subscription.events[0]!.payload);
+      await act(async () => host.result.current.earlier());
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        "event-3",
+        "event-2",
+        "event-1",
+        "event-0",
+      ]);
+      expect(host.result.current.page?.next_cursor).toBe("older-4");
+      const { codexManagedMessage: _, ...pending } = event(5);
+      hub.publish("first", "item-upsert", { ...pending, id: "pending" });
+      expect(host.result.current.page?.events.at(-1)?.id).toBe("pending");
+      emitted.length = 0;
+
+      // A second reader has scanned this same native file. The aliases refer to real
+      // Codex history with no managed ledger record, as after importing a terminal thread.
+      history.rows(
+        root,
+        managed,
+        Array.from({ length: 4092 }, (_, i) => event(i + 10)),
+      );
+      expect(emitted).toHaveLength(0);
+      events.mockClear();
+      await act(async () => host.result.current.earlier());
+      expect(events).toHaveBeenNthCalledWith(1, "first", "older-4");
+      expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+        "event-4",
+        "event-3",
+        "event-2",
+        "event-1",
+        "event-0",
+        "pending",
+      ]);
+      expect(host.result.current.page?.next_cursor ?? null).toBeNull();
+    } finally {
+      hub.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

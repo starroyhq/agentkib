@@ -1,18 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
-import { mergeOrderedPersistedHistory } from "@agentkib/conversation-state";
+import { expect, it } from "vitest";
+import { mergeNativeCoverage, mergeOrderedPersistedHistory } from "@agentkib/conversation-state";
 import { ManagedCodexHistory } from "../../../packages/backend/src/agents/codex/history-reader";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
-import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 
-function cacheFixture(root: string, history: ManagedCodexHistory) {
+function cacheFixture(root: string, history: ManagedCodexHistory, kind = "agent-message") {
   const scope = { id: "host", workspace_id: "w", native_id: "thread", home: root, cwd: root };
   const row = {
     id: "event-offset",
-    kind: "agent-message",
+    kind,
     content: "Same completed message",
     turn_id: "earlier-turn",
     attachment_count: 0,
@@ -29,7 +28,7 @@ function cacheFixture(root: string, history: ManagedCodexHistory) {
   } finally {
     ledger.close();
   }
-  return { scope, read, first };
+  return { scope, read, first, row };
 }
 
 function addPreview(
@@ -37,7 +36,7 @@ function addPreview(
   scope: ReturnType<typeof cacheFixture>["scope"],
   i: number,
 ) {
-  history.previewItemId({ ...scope, id: `other-host-${i}` }, { itemId: "other", turnId: "other" });
+  history.preview({ ...scope, id: `other-host-${i}` }, { itemId: "other", turnId: "other" });
 }
 
 it("keeps the identity the reader just used when the cache fills", () => {
@@ -64,41 +63,39 @@ it("keeps the identity the reader just used when the cache fills", () => {
   }
 });
 
-it("retires an evicted alias without removing unrelated live items", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ak-cache-test-"));
-  const notify = vi.fn();
-  const pending = { id: "unpersisted", content: "Still live" };
-  let snapshotItems: Record<string, unknown>[] = [];
-  const hub = new SessionStreamHub(
-    "fixture-boot",
-    async () => ({ live: { status: "running" }, items: snapshotItems, completeItems: false }),
-    notify,
-  );
-  try {
-    const history = new ManagedCodexHistory(
-      () => (id, type, payload) => hub.publish(id, type, payload),
-    );
-    const { scope, read, first } = cacheFixture(root, history);
-    snapshotItems = [{ ...first[0] }, pending];
-    const subscription = await hub.subscribe(scope.id);
-    expect(subscription.events[0]?.payload.items).toEqual(snapshotItems);
-    for (let i = 0; i < 4096; i++) addPreview(history, scope, i);
+it.each(["agent-message", "user-message"])(
+  "reconciles an evicted %s alias at its loaded position",
+  (kind) => {
+    const root = mkdtempSync(join(tmpdir(), "ak-cache-test-"));
+    try {
+      const history = new ManagedCodexHistory();
+      const { scope, read, first, row } = cacheFixture(root, history, kind);
+      const older = { ...row, id: "older", content: "Read on an earlier page" };
+      const pending = { ...row, id: "pending", content: "Still live" };
+      delete older.codexManagedMessage;
+      delete pending.codexManagedMessage;
+      for (let i = 0; i < 4096; i++) addPreview(history, scope, i);
 
-    const retirement = notify.mock.calls.at(-1)?.[0];
-    expect(retirement).toMatchObject({
-      type: "snapshot",
-      payload: { items: [pending], historyCacheEpoch: expect.any(String) },
-    });
-    const fresh = read();
-    expect(fresh.map(({ id }) => id)).toEqual(["earlier-item"]);
-    hub.unsubscribe(subscription.subscriptionId);
-    snapshotItems = [{ ...fresh[0] }, pending];
-    const reconnected = await hub.subscribe(scope.id);
-    expect(reconnected.events[0]?.payload.historyCacheEpoch).toBe(
-      retirement.payload.historyCacheEpoch,
-    );
-  } finally {
-    hub.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+      const item = history.liveItem(scope, {
+        ...row,
+        id: "earlier-item",
+      }) as unknown as ConversationEvent;
+      const merged = mergeNativeCoverage([older, ...first, pending], {
+        items: [item],
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+        preserveItemsOutsideCoverage: true,
+      });
+      expect(merged.map(({ id }) => id)).toEqual(["older", "earlier-item", "pending"]);
+      const fresh = read();
+      expect(fresh.map(({ id }) => id)).toEqual(["earlier-item"]);
+      expect(
+        mergeOrderedPersistedHistory([older, ...first, pending], fresh, "latest", true).map(
+          ({ id }) => id,
+        ),
+      ).toEqual(["older", "earlier-item", "pending"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

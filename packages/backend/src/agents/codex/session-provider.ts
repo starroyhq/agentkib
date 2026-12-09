@@ -513,7 +513,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #usageLimits: CodexUsageLimits;
   /** The temporary threads that name managed Codex threads (`codex-thread-title.ts`). */
   #titleThreads = new CodexTitleThreads();
-  #managedHistory = new ManagedCodexHistory(() => this.host.publishConversationEvent);
+  #managedHistory = new ManagedCodexHistory();
   /**
    * The native threads AgentKib tried to name while it runs, at most once each, and whether the
    * person renamed one meanwhile: their name is never replaced.
@@ -6097,9 +6097,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const delta = typeof params.delta === "string" ? params.delta : "";
             const streamText = typeof live.streamText === "string" ? live.streamText : "";
             if (delta && streamText === previousStreamText + delta) {
-              const itemId = startingRunner?.usesNativeHistory
-                ? this.#managedHistory.previewItemId(managed, params)
-                : params.itemId;
+              const preview =
+                startingRunner?.usesNativeHistory && method === "item/agentMessage/delta"
+                  ? this.#managedHistory.preview(managed, params)
+                  : { itemId: typeof params.itemId === "string" ? params.itemId : undefined };
               this.host.publishConversationEvent?.(
                 record.id,
                 "text-delta",
@@ -6107,7 +6108,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   text: delta,
                   offset: previousStreamText.length,
                   ...(typeof params.turnId === "string" ? { turnId: params.turnId } : {}),
-                  ...(typeof itemId === "string" && { itemId }),
+                  ...preview,
                   ephemeral: true,
                 },
                 live,

@@ -1,7 +1,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
-import type { SessionCollection } from "@agentkib/runtime-protocol";
+import type { ConversationBlockIdentity, SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedEventIdentities } from "../../managed-ledger";
 import type { ConversationEvent } from "../../session-events";
@@ -28,18 +28,21 @@ async function withPlainRollout<T>(
 }
 
 const MAX_MANAGED_MESSAGE_CHOICES = 4096;
-type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count"> & {
-  sessionId?: string;
-};
-type PublishHistorySnapshot = (
-  sessionId: string,
-  type: "snapshot",
-  payload: Record<string, unknown>,
-) => void;
+type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count">;
 type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
 >;
+
+function managedMessageScope(record: ManagedMessageScope) {
+  return JSON.stringify([
+    record.id,
+    record.native_id,
+    record.workspace_id,
+    record.home,
+    record.cwd,
+  ]);
+}
 
 function managedMessageKey(
   record: ManagedMessageScope,
@@ -48,6 +51,7 @@ function managedMessageKey(
   kind: unknown,
 ) {
   if (
+    !record.native_id ||
     typeof id !== "string" ||
     id.length > 256 ||
     typeof turnId !== "string" ||
@@ -55,23 +59,32 @@ function managedMessageKey(
     (kind !== "user-message" && kind !== "agent-message")
   )
     return undefined;
-  return JSON.stringify([
-    record.id,
-    record.native_id,
-    record.workspace_id,
-    record.home,
-    record.cwd,
-    turnId,
-    kind,
-    id,
-  ]);
+  return JSON.stringify([managedMessageScope(record), turnId, kind, id]);
 }
 
 /** Continue using the ID already exposed by history or live preview in this runtime. */
 export class ManagedCodexHistory {
   #choices = new Map<string, ManagedMessageChoice | null>();
 
-  constructor(private readonly publish?: () => PublishHistorySnapshot | undefined) {}
+  #identitySecret = randomBytes(32);
+
+  #blockIdentity(record: ManagedMessageScope, key: string): ConversationBlockIdentity {
+    // The verified native thread and its managed binding define the scope.
+    // Separate UI identity from the row's transport ID, which may change on eviction.
+    const token = (purpose: string, value: string) =>
+      createHmac("sha256", this.#identitySecret)
+        .update(purpose)
+        .update(value)
+        .digest()
+        .subarray(0, 16)
+        .toString("base64url");
+    return {
+      scope: token("scope:", managedMessageScope(record)),
+      message: token("message:", key),
+      index: 0,
+      kind: "text",
+    };
+  }
 
   #choice(key: string): ManagedMessageChoice | null | undefined {
     const choice = this.#choices.get(key);
@@ -85,18 +98,8 @@ export class ManagedCodexHistory {
   #remember(key: string, value: ManagedMessageChoice | null): void {
     this.#choices.delete(key);
     this.#choices.set(key, value);
-    if (this.#choices.size <= MAX_MANAGED_MESSAGE_CHOICES) return;
-    const oldest = this.#choices.keys().next().value!;
-    const retired = this.#choices.get(oldest);
-    this.#choices.delete(oldest);
-    if (!retired?.sessionId) return;
-    // A loaded page may still contain this offset. Explicitly retire that
-    // window before subsequent pages can switch to the ledger's item ID.
-    this.publish?.()?.(retired.sessionId, "snapshot", {
-      items: [],
-      replaceItemIds: [retired.id],
-      historyCacheEpoch: randomUUID(),
-    });
+    if (this.#choices.size > MAX_MANAGED_MESSAGE_CHOICES)
+      this.#choices.delete(this.#choices.keys().next().value!);
   }
 
   rows(dataDir: string, record: ManagedMessageScope, rows: ConversationEvent[]) {
@@ -118,20 +121,22 @@ export class ManagedCodexHistory {
       if (key === undefined) return event;
       const choice = this.#choice(key);
       const identity = managed?.get(itemId);
-      // A malformed row or a conflicting identity is not absence of evidence.
-      if (identity && (identity.turn_id !== turnId || identity.kind !== event.kind)) return event;
-      if (choice) return { ...event, id: choice.id };
+      const block_identity = this.#blockIdentity(record, key);
+      // A corrupt or conflicting ledger entry cannot change the wire ID. The
+      // rollout's own proof still identifies this particular turn and role.
+      if (identity && (identity.turn_id !== turnId || identity.kind !== event.kind))
+        return { ...event, block_identity };
+      if (choice) return { ...event, id: choice.id, block_identity };
       // The rollout may be ahead of turn/started, or may already hold the
       // complete text for an item whose native ID was shown by a live preview.
       const id = choice === null || identity ? itemId : event.id;
       if (!identity || choice === null)
         this.#remember(key, {
-          ...(id !== itemId && { sessionId: record.id }),
           id,
           ...(event.images && { images: event.images }),
           attachment_count: event.attachment_count,
         });
-      return { ...event, id };
+      return { ...event, id, block_identity };
     });
   }
 
@@ -140,23 +145,25 @@ export class ManagedCodexHistory {
     if (key === undefined) return event;
     const choice = this.#choice(key);
     if (choice === null) this.#choices.delete(key); // A durable item has replaced the preview.
-    if (!choice || choice.id === event.id) return event;
+    const block_identity = this.#blockIdentity(record, key);
+    if (!choice || choice.id === event.id) return { ...event, block_identity };
     const { id, images, attachment_count } = choice;
     return {
       ...event,
       id,
+      block_identity,
       ...(images && { images }),
       attachment_count: Math.max(Number(event.attachment_count) || 0, attachment_count),
     };
   }
 
-  previewItemId(record: ManagedMessageScope, params: Record<string, unknown>): string | undefined {
-    const id = typeof params.itemId === "string" ? params.itemId : undefined;
-    const key = managedMessageKey(record, id, params.turnId, "agent-message");
-    if (key === undefined) return id;
+  preview(record: ManagedMessageScope, params: Record<string, unknown>) {
+    const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
+    const key = managedMessageKey(record, itemId, params.turnId, "agent-message");
+    if (key === undefined) return { itemId };
     const choice = this.#choice(key);
     if (choice === undefined) this.#remember(key, null);
-    return choice?.id ?? id;
+    return { itemId: choice?.id ?? itemId, block_identity: this.#blockIdentity(record, key) };
   }
 
   /** A full rollout message can arrive before the live preview for that same item. */

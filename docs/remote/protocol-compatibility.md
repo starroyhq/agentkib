@@ -83,6 +83,8 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 历史事件、快照行、`item-upsert` 和 `text-delta` 可带 `block_identity`。对象由当前运行时的转录代别名、这一代内的消息别名、从零开始的内容块位置和块种类组成。同一身份的原生行替换预览，已确认的行以原生历史为准。缺字段时沿用旧对账；实时预览的显式 `null` 表示证据不足，识别此字段的客户端撤回对应预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-block-identity.json)
 
+Codex 托管会话也用 `block_identity` 对齐已核验的原生用户消息和助手回复。身份作用域由本次宿主运行中的托管会话和原生线程绑定确定，逐条核对轮次、消息类型和原生条目 ID。传输行 ID 仍可沿用原生偏移。映射淘汰后，支持该身份的读者按同一条消息合并，保留已加载的历史和分页游标；仅按行 ID 对账的旧读者沿用原行为。
+
 历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
 
 Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历史事件仍以自己的 `id` 标识。设备绑定的发送或插话回执可带 `ack.nativeMessageId`（插件确认的原生行 UUID）。成功派发的托管命令或技能、以及已退役而未能核验的请求，会分别在即时回执或查询回执中返回 `nativeMessageId: null`，供客户端撤下该请求的乐观预览。`null` 只结束预览接手，原派发结果保持原义；普通在途回执和旧主机可省略字段。客户端不可通过正文或时间替换预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-input-correlation.json)

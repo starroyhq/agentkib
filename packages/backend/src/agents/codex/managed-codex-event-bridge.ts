@@ -28,8 +28,8 @@ export class ManagedCodexEventBridge {
       state: ManagedCodexState,
     ) => void,
     /**
-     * Messages of another thread on the same app-server that are none of the session's, such as
-     * the temporary thread that names it (`codex-thread-title.ts`): never applied or persisted.
+     * Exclude auxiliary threads at intake and recheck before application, since history
+     * can confirm the complete message while its preview waits in the queue.
      */
     readonly ignore?: (value: unknown) => boolean,
   ) {
@@ -108,7 +108,7 @@ export class ManagedCodexEventBridge {
   #enqueue(value: unknown, verified?: { current: () => boolean; replyText?: string }): void {
     if (this.#closed || this.ignore?.(value)) return;
     this.#queue(async () => {
-      if (verified && (this.#closed || !verified.current())) return;
+      if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) return;
       const result = this.state.apply(value);
       if (result.reply) this.#reply(result.reply);
       if (result.changed) {

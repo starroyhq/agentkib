@@ -369,6 +369,7 @@ it("holds only the stopped Lead's hosted queue items and checks again before dis
   expect(() => store.dispatched(sessionId, first.id)).toThrow("schedule-paused");
   store.releaseClaim(sessionId, first.id);
   expect(() => store.claim(sessionId, second.id, second.deviceId)).toThrow("schedule-paused");
+  expect(store.read(sessionId).paused).toBe(false);
 
   // A reboot while paused keeps the durable task origins and the original order.
   const reopened = new ClaudeHostStateStore(directory, "replacement-boot");

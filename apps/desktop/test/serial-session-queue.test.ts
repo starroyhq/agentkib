@@ -51,10 +51,10 @@ afterEach(async () => {
 async function fixture(
   agent: SerialQueueTarget["agent"] = "devin",
   codex?: ConstructorParameters<typeof SerialSessionQueue>[7],
+  sessionId = "indexed-session",
 ) {
   const directory = await mkdtemp(path.join(tmpdir(), "agentkib-serial-queue-"));
   directories.push(directory);
-  const sessionId = "indexed-session";
   let target: SerialQueueTarget = { agent, workspaceId: "workspace", nativeId: "native" };
   let state: Record<string, unknown> = {
     sessionId,
@@ -689,6 +689,92 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(observed).toHaveBeenCalledExactlyOnceWith(originRequestId);
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
   });
+
+  describe.each(["devin", "antigravity", "deepseek-harness"] as const)(
+    "%s Worker delegations",
+    (agent) => {
+      it.each(["selection", "claim", "dispatch"] as const)(
+        "holds only Lead work when the Lead stops before %s",
+        async (stage) => {
+          const f = await fixture(agent, undefined, "worker:with:colons");
+          const lead = registerWorker(f, agent);
+          const control = f.control();
+          const firstOrigin = randomUUID();
+          const secondOrigin = randomUUID();
+          lead.register(firstOrigin);
+          lead.register(secondOrigin);
+          await control("queue-add", { text: "Delegated first", requestId: firstOrigin });
+          await control("queue-add", { text: "Delegated second", requestId: secondOrigin });
+          await control("queue-add", { text: "Personal first" });
+          await control("queue-add", { text: "Personal second" });
+          const [first, second, personal] = f.queue.list(f.sessionId).data;
+          expect(
+            await control("queue-update", {
+              queuedSubmissionId: second!.id,
+              text: "Edited delegation",
+            }),
+          ).toMatchObject({ accepted: true });
+          const [ready] = await f.queue.scheduleList();
+          expect(ready?.next?.itemId).toBe(first!.id);
+
+          if (stage === "dispatch") {
+            const prepared = await f.prepare();
+            f.send.mockImplementationOnce(async (_request, start) => {
+              lead.hold(true);
+              start();
+              return { accepted: true };
+            });
+            expect(await f.queue.schedule(prepared)).toMatchObject({
+              controlOutcome: "not-dispatched",
+              reason: REMOTE_ERROR_CODES.delegationPaused,
+              schedulePaused: false,
+            });
+            expect(f.requests).toEqual([]);
+          } else {
+            lead.hold(true);
+            if (stage === "claim")
+              await expect(
+                f.queue.schedule({
+                  operation: "schedule-prepare",
+                  sessionId: f.sessionId,
+                  itemId: first!.id,
+                  requestId: ready!.next!.requestId,
+                  deviceId: ready!.next!.deviceId,
+                  expectedRevision: ready!.revision,
+                  runtimeBootId: f.queue.bootId,
+                }),
+              ).rejects.toThrow("schedule-paused");
+          }
+          expect(await f.queue.scheduleList()).toMatchObject([
+            {
+              paused: false,
+              pending: true,
+              next: { itemId: personal!.id },
+            },
+          ]);
+          await f.queue.schedule(await f.prepare());
+          await f.queue.schedule(await f.prepare());
+          expect(f.requests.map(({ text }) => text)).toEqual(["Personal first", "Personal second"]);
+          expect(await f.queue.scheduleList()).toMatchObject([
+            { paused: false, pending: true, next: null },
+          ]);
+          expect(f.queue.list(f.sessionId).data).toMatchObject([
+            { id: first!.id, text: "Delegated first", status: "pending" },
+            { id: second!.id, text: "Edited delegation", status: "pending" },
+          ]);
+          lead.hold(false);
+          await f.queue.schedule(await f.prepare());
+          await f.queue.schedule(await f.prepare());
+          expect(f.requests.map(({ text }) => text)).toEqual([
+            "Personal first",
+            "Personal second",
+            "Delegated first",
+            "Edited delegation",
+          ]);
+        },
+      );
+    },
+  );
 
   it.each([
     ["antigravity", "release"],

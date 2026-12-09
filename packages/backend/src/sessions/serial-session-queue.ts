@@ -258,7 +258,7 @@ export class SerialSessionQueue {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
       scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
-      ...(codex && { workerSessionId: sessionForQueueKey }),
+      workerSessionId: sessionForQueueKey,
     });
   }
 
@@ -285,9 +285,9 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  #codexWorkerTask(item: ClaudeHostWork): boolean {
+  #isWorkerTask(item: ClaudeHostWork): boolean {
     const origin = item.originRequestId;
-    if (!this.codex || !origin) return false;
+    if (!origin) return false;
     return (
       withManagedLedgerReader(
         this.#store.dataDir,
@@ -417,7 +417,7 @@ export class SerialSessionQueue {
 
   #scopes(keys = this.#store.keysWithPrefix(SERIAL_QUEUE_PREFIX)): QueueScope[] {
     return keys.flatMap((key) => {
-      const scope = this.scope(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":")));
+      const scope = this.scope(sessionForQueueKey(key));
       return scope?.key === key ? [scope] : [];
     });
   }
@@ -908,7 +908,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
-        ...(this.#codexWorkerTask(item) && { workerTask: true }),
+        ...(this.#isWorkerTask(item) && { workerTask: true }),
       });
       return {
         accepted: true,
@@ -975,7 +975,6 @@ export class SerialSessionQueue {
       )
         throw new Error("schedule-permit-unavailable");
       if (
-        codex &&
         !withManagedLedgerReader(this.#store.dataDir, (database) => {
           if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
             heldByLead = true;
@@ -991,7 +990,7 @@ export class SerialSessionQueue {
             )
           )
             throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-          checkReport(database, permit.item);
+          if (codex) checkReport(database, permit.item);
           return true;
         })
       )

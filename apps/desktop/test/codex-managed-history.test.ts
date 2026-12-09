@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { mergeNativeCoverage, mergeOrderedPersistedHistory } from "@agentkib/conversation-state";
+import {
+  conversationAddresses,
+  mergeNativeCoverage,
+  mergeOrderedPersistedHistory,
+  normalizeHistoryPage,
+  rememberLiveObservations,
+  type NativeCoverage,
+} from "@agentkib/conversation-state";
 import { ManagedCodexHistory } from "../../../packages/backend/src/agents/codex/history-reader";
 import { projectItem } from "../../../packages/backend/src/agents/codex/managed-codex-item";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
@@ -134,14 +141,18 @@ it("retains rollout image references when a user message changes wire IDs after 
     const liveItem = history.liveItem(scope, native) as unknown as ConversationEvent;
     expect(liveItem).toMatchObject({ id: "earlier-item", attachment_count: 1 });
     expect(liveItem).not.toHaveProperty("images");
-    const merged = mergeNativeCoverage(first, {
-      items: [liveItem],
+    const coverage: NativeCoverage = {
+      items: [],
       authoritativeTurnIds: [],
       removedTurnIds: [],
       preserveItemsOutsideCoverage: true,
-    });
+    };
+    const loaded = normalizeHistoryPage(coverage, { events: first, warnings: [] });
+    coverage.items = conversationAddresses(coverage).rows([liveItem]);
+    rememberLiveObservations(coverage, [], coverage.items, undefined, false);
+    const merged = mergeNativeCoverage(loaded.events, coverage);
     expect(merged).toHaveLength(1);
-    expect(merged[0]).toMatchObject({ id: "earlier-item", images });
+    expect(merged[0]).toMatchObject({ id: "event-offset", images });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

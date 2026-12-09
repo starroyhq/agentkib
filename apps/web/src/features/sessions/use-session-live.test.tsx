@@ -25,6 +25,7 @@ import {
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   recordLatestHistoryPage,
+  normalizeHistoryPage,
   beginHistoryRead,
   completeHistoryRead,
   failHistoryRead,
@@ -211,10 +212,25 @@ const blockReplay = conversationBlockReplay as {
   cases: Array<{ name: string; sessionId: string; steps: BlockReplayStep[] }>;
 };
 
+// Shared wire fixtures also run in clients that display the latest native
+// address. These Web-only expectations pin the first verified address.
+const firstDisplayAddresses: Record<string, Record<string, string>> = {
+  "identified blocks keep authority through out-of-order delivery, replay and stale previews": {
+    "fixture-native-block": "fixture-proven-preview",
+  },
+  "unverified new managed previews stay outside persisted conversation rows": {
+    "fixture-proven-preview-after-check": "fixture-proven-preview",
+  },
+  "adjacent tool confirmation keeps a proved text preview until its own confirmation": {
+    "native-answer": "live:turn:assistant:1",
+  },
+};
+
 describe("conversation block wire replay", () => {
   it.each(blockReplay.cases)("$name", async (fixture) => {
     expect(blockReplay.version).toBe(1);
     const view = setup(undefined, undefined, "web", fixture.sessionId);
+    const address = (id: string) => firstDisplayAddresses[fixture.name]?.[id] ?? id;
     const reads: Array<{
       complete: (page: ConversationEventPage) => void;
       resolved: boolean;
@@ -264,7 +280,15 @@ describe("conversation block wire replay", () => {
             const ticket = pageReads.get(step.read!);
             expect(ticket).toBeDefined();
             pageReads.delete(step.read!);
-            if (applyHistoryPagination(pagination, ticket!, step.page)) {
+            let page = step.page;
+            if (
+              applyHistoryPagination(
+                pagination,
+                ticket!,
+                page,
+                (raw) => (page = normalizeHistoryPage(coverage, raw)),
+              )
+            ) {
               await act(async () =>
                 view.result.current.setPage((previous) => ({
                   ...previous,
@@ -273,7 +297,7 @@ describe("conversation block wire replay", () => {
                   events: mergeNativeCoverage(
                     mergeOrderedPersistedHistory(
                       previous?.events ?? [],
-                      step.page.events,
+                      page.events,
                       "older",
                       coverage.preserveItemsOutsideCoverage,
                       ticket!.beforeItemIds,
@@ -327,7 +351,9 @@ describe("conversation block wire replay", () => {
           break;
         case "check": {
           const items = view.result.current.page?.events ?? [];
-          expect(items).toMatchObject(step.items);
+          expect(items).toMatchObject(
+            step.items.map((item) => ({ ...item, id: address(item.id) })),
+          );
           expect(new Set(items.map(({ id }) => id)).size).toBe(items.length);
           expect(duplicateConversationBlocks(items)).toBe(0);
           if (step.segments)
@@ -335,7 +361,9 @@ describe("conversation block wire replay", () => {
               groupConversationEvents(items).flatMap(({ segments }) =>
                 segments.map(({ kind, events }) => ({ kind, ids: events.map(({ id }) => id) })),
               ),
-            ).toEqual(step.segments);
+            ).toEqual(
+              step.segments.map((segment) => ({ ...segment, ids: segment.ids.map(address) })),
+            );
           if (step.cursor !== undefined)
             expect(view.result.current.page?.next_cursor).toBe(step.cursor);
           if (step.historyReads !== undefined)

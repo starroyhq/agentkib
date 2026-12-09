@@ -994,4 +994,98 @@ describe("independent history display", () => {
     ]);
     expect(host.result.current.page?.events[1]).toMatchObject(late);
   });
+  it.each([
+    "metadata added on read",
+    "image reference refreshed",
+    "attachment no longer available",
+    "explicit clear on read",
+  ])(
+    "preserves verified media freshness across a refresh and its concurrent live row (%s)",
+    async (scenario) => {
+      const host = await fixture(false, "codex");
+      const media = [{ id: "synthetic-image", mimeType: "image/png" }];
+      const original = {
+        ...page("Synthetic image input", "event-offset").events[0],
+        kind: "user-message" as const,
+        turn_id: "earlier",
+        attachment_count: 1,
+        block_identity: {
+          scope: "a".repeat(22),
+          message: "b".repeat(22),
+          index: 0,
+          kind: "text" as const,
+        },
+      };
+      const refreshed = [{ id: "fresh-synthetic-image", mimeType: "image/png" }];
+      const oldAttachment = {
+        name: "synthetic.png",
+        kind: "image" as const,
+        mimeType: "image/png",
+        size: 12,
+        available: true,
+        imageId: "cached-image",
+      };
+      const unavailable = {
+        name: oldAttachment.name,
+        kind: oldAttachment.kind,
+        mimeType: oldAttachment.mimeType,
+        size: oldAttachment.size,
+        available: false,
+      };
+      const first =
+        scenario === "metadata added on read"
+          ? original
+          : scenario === "attachment no longer available"
+            ? { ...original, attachments: [oldAttachment] }
+            : { ...original, images: media };
+      const explicit =
+        scenario === "attachment no longer available"
+          ? { attachments: [unavailable] }
+          : {
+              images:
+                scenario === "metadata added on read"
+                  ? media
+                  : scenario === "image reference refreshed"
+                    ? refreshed
+                    : [],
+            };
+      const events = vi
+        .spyOn(host.client, "events")
+        .mockResolvedValueOnce({ events: [first], warnings: [] });
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", {
+        live: { ...live(), executionMode: "codex-managed" },
+        items: [],
+        preserveItemsOutsideCoverage: true,
+      });
+      const started = deferred<void>();
+      const pending = deferred<ConversationEventPage>();
+      events.mockImplementationOnce(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      let refreshing!: Promise<void>;
+      act(() => {
+        refreshing = host.result.current.refresh();
+      });
+      await act(async () => started.promise);
+      host.emit(1, "item-upsert", { ...original, id: "native-item" });
+      await act(async () => {
+        pending.resolve({
+          warnings: [],
+          events: [
+            {
+              ...original,
+              id: "native-item",
+              ...explicit,
+            },
+          ],
+        });
+        await refreshing;
+      });
+      const [row] = host.result.current.page?.events ?? [];
+      expect(host.result.current.page?.events).toHaveLength(1);
+      expect(row).toMatchObject({ id: "event-offset", ...explicit });
+    },
+  );
 });

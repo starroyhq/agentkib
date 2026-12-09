@@ -24,6 +24,8 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   conversationAddresses,
+  rememberLiveObservations,
+  retireNativeObservations,
   normalizeHistoryPage,
   recordLatestHistoryPage,
   observeNativeHistorySource,
@@ -774,6 +776,13 @@ export function useSessionLive({
                 );
             }
             if (next.items !== previous.items && !foreignSource) {
+              rememberLiveObservations(
+                nativeCoverage.current,
+                previous.items,
+                next.items,
+                next.blockSourceScope,
+                runtimeChanged,
+              );
               if (event.type !== "snapshot" || next.cursor !== previous.cursor) itemGeneration++;
               if (historyRetry !== undefined) scheduleHistory();
               const replace = event.type === "snapshot" && event.payload.replaceItems === true;
@@ -810,10 +819,24 @@ export function useSessionLive({
                   : event.type === "text-delta" && event.payload.block_identity === null
                     ? event.payload.itemId
                     : undefined;
+              if (withdrawn)
+                nativeCoverage.current.observations?.withdrawPreview(addresses.address(withdrawn));
+              const removedBySnapshot =
+                event.type === "snapshot"
+                  ? retireNativeObservations(
+                      nativeCoverage.current,
+                      event.payload.items ?? [],
+                      removedTurns,
+                      event.payload.authoritativeTurnIds ?? [],
+                      replace && !preserveOutsideCoverage,
+                      event.payload.blockSourceScope ?? next.streamBlockSourceScope,
+                    )
+                  : undefined;
               sourceItems = next.items;
               nativeCoverage.current = {
                 items: next.items,
                 addresses,
+                observations: nativeCoverage.current.observations,
                 authoritativeTurnIds:
                   event.type === "snapshot"
                     ? (event.payload.authoritativeTurnIds ?? [])
@@ -847,7 +870,7 @@ export function useSessionLive({
                   events: mergeNativeCoverage(
                     (page?.events ?? []).filter(
                       (item) =>
-                        (!item.turn_id || !removedTurns.has(item.turn_id)) &&
+                        !removedBySnapshot?.(item) &&
                         (!item.ephemeral ||
                           !withdrawn ||
                           item.id !== addresses.address(withdrawn)) &&

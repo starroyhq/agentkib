@@ -8,6 +8,10 @@ import {
   mergePersistedHistory,
   mergeOrderedPersistedHistory,
   mergeNativeCoverage,
+  normalizeHistoryPage,
+  rememberLiveObservations,
+  conversationAddresses,
+  type NativeCoverage,
   recordLatestHistoryPage,
 } from "@agentkib/conversation-state";
 
@@ -60,30 +64,36 @@ it("preserves verified attachment references across a sparse update and a histor
       kind: "text",
     },
   };
-  const loaded = { ...update, id: "event-offset", attachments };
-  const coverage = {
+  const coverage: NativeCoverage = {
     authoritativeTurnIds: [],
     removedTurnIds: [],
+    items: [],
     preserveItemsOutsideCoverage: true,
   };
+  const loaded = { ...update, id: "event-offset", attachments };
+  const history = (row: ConversationEvent) =>
+    normalizeHistoryPage(coverage, { events: [row], warnings: [] }).events;
+  const showLive = (items: ConversationEvent[]) => {
+    const previous = coverage.items;
+    coverage.items = conversationAddresses(coverage).rows(items);
+    rememberLiveObservations(coverage, previous, coverage.items, undefined, false);
+  };
 
-  expect(mergeNativeCoverage([loaded], { ...coverage, items: [update] })).toEqual([
-    { ...update, attachments },
-  ]);
-  expect(mergeOrderedPersistedHistory([loaded], [update], "latest")).toEqual([
-    { ...update, attachments },
-  ]);
-  expect(
-    mergeLatestPage({ events: [loaded], warnings: [] }, { events: [update], warnings: [] }).events,
-  ).toEqual([{ ...update, attachments }]);
+  history(loaded);
+  showLive([update]);
+  expect(mergeNativeCoverage(history(update), coverage)).toEqual([loaded]);
+
   const cleared = { ...update, attachment_count: 0, attachments: [] };
-  expect(mergeNativeCoverage([loaded], { ...coverage, items: [cleared] })).toEqual([cleared]);
+  showLive([cleared]);
+  expect(mergeNativeCoverage([loaded], coverage)).toEqual([{ ...loaded, attachments: [] }]);
 
   const other = {
     ...update,
+    id: "another",
     block_identity: { ...update.block_identity!, message: "C".repeat(22) },
   };
-  expect(mergeNativeCoverage([loaded], { ...coverage, items: [other] })).toEqual([loaded, other]);
+  showLive([other]);
+  expect(mergeNativeCoverage([loaded], coverage)).toEqual([{ ...loaded, attachments: [] }, other]);
 });
 
 describe("ordered persisted history", () => {

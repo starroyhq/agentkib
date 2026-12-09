@@ -81,19 +81,23 @@ export function isOlderSourcePage(
 /** Keep ordering and the contents of updates received during a latest-page read. */
 export function mergeRefreshedHistoryEvents(
   merged: ConversationEvent[],
-  previous: ConversationEvent[],
   raw: ConversationEvent[],
   sameDelivery: boolean,
-  preserveOutsideCoverage?: boolean,
+  coverage: NativeCoverage,
 ) {
   const overlays = removePersistedOverlays(
-    sameDelivery ? previous.filter((item) => item.ephemeral) : previous,
+    sameDelivery ? coverage.items.filter((item) => item.ephemeral) : coverage.items,
     raw,
-    preserveOutsideCoverage,
+    coverage.preserveItemsOutsideCoverage,
   );
   const ordered = sameDelivery
     ? merged
-    : mergeOrderedPersistedHistory(overlays, merged, "older", preserveOutsideCoverage);
+    : mergeOrderedPersistedHistory(
+        overlays,
+        merged,
+        "older",
+        coverage.preserveItemsOutsideCoverage,
+      );
   return mergeConversationItems(ordered, overlays);
 }
 
@@ -378,7 +382,7 @@ export function createEarlierSessionHistory({
                       coverage.preserveItemsOutsideCoverage,
                     ),
                     removePersistedOverlays(
-                      retained.filter(
+                      coverage.items.filter(
                         (item) => delivered !== liveDelivery.current || item.ephemeral,
                       ),
                       page.events,

@@ -1303,7 +1303,7 @@ export function useSessionController<Words extends ControllerWords>(
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
               const merged =
-                preserveHistory || changedSource
+                preserveHistory || changedSource || coverage.preserveItemsOutsideCoverage
                   ? {
                       ...history,
                       events: mergeOrderedPersistedHistory(
@@ -1321,10 +1321,9 @@ export function useSessionController<Words extends ControllerWords>(
                 ...merged,
                 events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  previousItems,
                   history.events,
                   sameDelivery,
-                  coverage.preserveItemsOutsideCoverage,
+                  coverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(
@@ -1899,7 +1898,7 @@ export function useSessionController<Words extends ControllerWords>(
         cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
           ? warmStreams.peek(scope, id)
           : undefined;
-      setPage(cachedPage && normalizeHistoryPage(nativeCoverage.current, cachedPage));
+      setPage(cachedPage && normalizeHistoryPage(nativeCoverage.current, cachedPage, false));
       setLive(warm?.state.live, warm ? warmStreams.peekParkedLive(id) : undefined);
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
@@ -1947,7 +1946,11 @@ export function useSessionController<Words extends ControllerWords>(
               if (isOlderSourcePage(pagination, rawHistory, attempt)) return historyRead;
               const replacedSource =
                 !newerHistory && observeNativeHistorySource(nativeCoverage.current, rawHistory);
-              const history = normalizeHistoryPage(nativeCoverage.current, rawHistory);
+              const history = normalizeHistoryPage(
+                nativeCoverage.current,
+                rawHistory,
+                !newerHistory,
+              );
               const nextCursor = recordLatestHistoryPage(
                 pagination,
                 history,

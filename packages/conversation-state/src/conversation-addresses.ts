@@ -98,7 +98,9 @@ export class ConversationAddresses {
     return (ids ?? []).filter((id) => {
       const key = this.#aliases.get(id) ?? this.#retired.get(id);
       if (key !== undefined) this.#retire(id, key);
-      return key === undefined && !this.#displayOwners.has(id) && this.#unverifiedAddresses.has(id);
+      // A tombstone can precede an unverified history read.
+      // They are never sufficient to remove a verified native row.
+      return key === undefined && !this.#displayOwners.has(id);
     });
   }
 

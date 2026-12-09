@@ -12,6 +12,7 @@
 - Managed Codex loads the new account’s models after a file-backed login change and lets work already accepted by the old process finish. Claude Code keeps an explicitly paused personal queue paused around a usage-limit continuation.
 - When an approval or answer is confirmed on another surface, the losing request can show **Handled elsewhere**. Compatible phones show more detail in Live Activities. Older devices continue to receive the activity details or counts they support.
 - The macOS menu bar popover uses native Liquid Glass on supported systems. Disabled and historical cards are easier to read, and usage readings indicate when their data are stale.
+- The macOS menu bar popover keeps active to-dos above live approvals and questions. You can submit eligible decisions there or open the original turn in the main window.
 - Desktop and paired Web share six accent themes. Menus and cards use consistent light and dark surfaces, and session status colors stay distinct when you change the accent.
 - Session menus show when actions are loading and let you retry a failed lookup in place. You can rename a Codex conversation from desktop or paired Web while AgentKib is following it in Codex App.
 - You can rename or delete an idle Devin conversation from its session menu when the installed CLI supports the action.
@@ -32,6 +33,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 托管 Codex 检测到文件登录状态变更后会加载新账号的模型，已由旧进程接受的任务仍交给它结清。Claude Code 的额度续跑会保留用户主动暂停的个人队列。
 - 审批或提问已在另一端确认时，后到的请求可显示「已在别处处理」。支持新版实时活动的手机可查看更多详情，旧设备继续收到它支持的详情或计数。
 - 支持的 macOS 上，菜单栏弹窗使用系统原生液态玻璃。禁用和历史卡片的文字更易读，过期的额度读数会标明状态。
+- macOS 菜单栏弹窗将待办固定在实时审批和提问上方。符合条件的待办可就地作答，也可在主窗口查看原轮次。
 - 桌面与配对 Web 统一为六套主题色。菜单和卡片采用一致的浅色、深色底面，切换主题色后，会话状态仍用各自的固定颜色。
 - 会话菜单会提示操作还在读取，读取失败时可就地重试。AgentKib 正在跟随 Codex App 会话时，可以在桌面或配对 Web 为会话改名。
 - Devin CLI 支持相应操作时，可以从会话菜单重命名或删除空闲的 Devin 会话。
@@ -52,6 +54,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - 託管 Codex 偵測到檔案登入狀態變更後會載入新帳號的模型，已由舊程序接受的任務仍由它完成。Claude Code 的額度續跑會保留使用者主動暫停的個人佇列。
 - 核准或提問已在另一端確認時，稍後送達的請求可顯示「已在別處處理」。支援新版即時動態的手機可查看更多詳情，舊裝置仍會收到它支援的詳情或計數。
 - 支援的 macOS 上，選單列彈出視窗使用系統原生液態玻璃。停用和歷史卡片的文字更容易閱讀，過期的額度讀數會標示狀態。
+- macOS 選單列彈出視窗將待辦固定在即時核准和提問上方。符合條件的待辦可直接作答，也可在主視窗查看原輪次。
 - 桌面與配對 Web 統一為六套主題色。選單和卡片採用一致的淺色、深色底面，切換主題色後，對話狀態仍使用各自的固定顏色。
 - 對話選單會提示操作仍在讀取，讀取失敗時可就地重試。AgentKib 正在跟隨 Codex App 對話時，可以在桌面或配對 Web 為對話重新命名。
 - Devin CLI 支援相應操作時，可以從對話選單重新命名或刪除閒置的 Devin 對話。
@@ -72,6 +75,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0380) for rollback behavio
 - ファイルで管理される Codex のログインが変わると、新しいアカウントのモデルが読み込まれます。旧プロセスが受け付け済みの作業は、そのプロセスで完了します。Claude Code が利用上限の解除後に再開しても、手動で一時停止した個人キューは一時停止したままです。
 - 承認や回答が別の端末で確定している場合、後から届いたリクエストに「別の場所で処理済み」が表示されることがあります。対応するスマートフォンではライブアクティビティの詳細が増え、旧端末には対応している詳細や件数が引き続き届きます。
 - 対応する macOS では、メニューバーのポップオーバーがシステム標準の Liquid Glass を使います。無効なカードと履歴カードの文字を読みやすくし、利用上限の情報が古い場合は状態を表示します。
+- macOS のメニューバーポップオーバーでは、ToDo が進行中の承認や質問より上に固定されます。対応する ToDo にその場で回答したり、メインウィンドウで元のターンを開いたりできます。
 - デスクトップとペアリング済みの Web で 6 種類のアクセントテーマを使えます。メニューとカードの明暗の配色をそろえ、アクセントを変えてもセッションの状態色は一定です。
 - セッションのメニューに操作の読み込み状態が表示され、失敗したときはその場で再試行できます。AgentKib が Codex App の会話をフォロー中でも、デスクトップやペアリング済みの Web から会話名を変更できます。
 - Devin CLI が対応している場合、アイドル状態の Devin セッションをメニューから名前変更または削除できます。

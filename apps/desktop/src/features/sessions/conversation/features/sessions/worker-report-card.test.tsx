@@ -971,4 +971,67 @@ describe("Worker report cards in SessionTranscript", () => {
       screen.getByRole("region", { name: "Worker 汇报：代码审查 · 1111" }),
     ).toBeInTheDocument();
   });
+
+  it("does not disambiguate a visible non-team reporter against a current team member sharing title and role", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const makeSingle = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+      workerRoleLabel?: string,
+    ): ConversationEvent => ({
+      ...completed,
+      id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId,
+            workerName,
+            workerRoleLabel,
+          },
+        ],
+      },
+    });
+    const divider: ConversationEvent = {
+      id: "user-divider-non-team",
+      kind: "user-message",
+      content: "继续",
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    const { container } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "team-pay-1111",
+            title: "对接支付",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "former-pay-2222",
+            title: "对接支付",
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            makeSingle("single-member", "team-pay-1111", "worker-1", "后端"),
+            divider,
+            makeSingle("single-former", "former-pay-2222", "worker-2", "后端"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+
+    expect(screen.getAllByRole("region", { name: "Worker 汇报：对接支付" })).toHaveLength(2);
+    expect(container.querySelectorAll("[data-worker-disambiguator]")).toHaveLength(0);
+    expect(container.textContent).not.toContain("1111");
+    expect(container.textContent).not.toContain("2222");
+  });
 });

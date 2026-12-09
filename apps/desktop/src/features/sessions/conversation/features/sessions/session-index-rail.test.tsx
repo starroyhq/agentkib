@@ -615,5 +615,102 @@ describe("loaded session index", () => {
     );
     expect(rail.getAllByRole("button", { name: "worker-1 · Completed" })).toHaveLength(2);
     expect(rail.queryByRole("button", { name: /12aa|41bb/ })).not.toBeInTheDocument();
+
+    // Batched index heading compares only within the same batch, ignoring same-title team members outside it.
+    const batchedWithOutsideTeamPeer: ConversationEvent[] = [
+      first,
+      {
+        ...singleReport,
+        id: "batched-report-1",
+        worker_reports: {
+          reportId: "batch-1",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-batch-1111",
+              workerName: "worker-1",
+              workerRoleLabel: "Backend",
+            },
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-batch-2222",
+              workerName: "worker-2",
+              workerRoleLabel: "Frontend",
+            },
+          ],
+        },
+      },
+      event("lead-between-batch", "agent-message", "Checking outside peer."),
+      {
+        ...singleReport,
+        id: "outside-team-peer",
+        worker_reports: {
+          reportId: "outside-1",
+          parts: [
+            {
+              ...singleReport.worker_reports!.parts[0]!,
+              workerSessionId: "team-outside-3333",
+              workerName: "worker-3",
+              workerRoleLabel: "Backend",
+            },
+          ],
+        },
+      },
+      last,
+    ];
+    rerender(
+      <WorkerDisplayNameProvider
+        leadId="session"
+        untitled="Untitled session"
+        sessions={[
+          {
+            id: "team-batch-1111",
+            title: "Code review",
+            orchestration: { role: "worker", leadId: "session", name: "worker-1" },
+          },
+          {
+            id: "team-batch-2222",
+            title: "Frontend delivery",
+            orchestration: { role: "worker", leadId: "session", name: "worker-2" },
+          },
+          {
+            id: "team-outside-3333",
+            title: "Code review",
+            orchestration: { role: "worker", leadId: "session", name: "worker-3" },
+          },
+        ]}
+      >
+        <SessionDetail
+          layout="desktop"
+          sessionId="session"
+          locale="en-US"
+          labels={{
+            process: "Process",
+            tools: "tools",
+            failed: "Failed",
+            attachments: "Attachments",
+            truncated: "Truncated",
+            unknownTool: "Tool",
+            loading: "Loading",
+            warnings: "Warnings",
+            earlier: "Load earlier messages",
+          }}
+          jumpLabel="Jump to latest"
+          viewportRef={viewportRef}
+          history={{
+            page: { events: batchedWithOutsideTeamPeer, next_cursor: "earlier", warnings: [] },
+            loadEarlier: earlier,
+          }}
+          composer={<textarea aria-label="Message" />}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    expect(
+      rail.getByRole("button", { name: "Code review · 2 Worker reports" }),
+    ).toBeInTheDocument();
+    expect(
+      rail.getByRole("button", { name: "Code review · 3333 · Completed" }),
+    ).toBeInTheDocument();
+    expect(rail.queryByRole("button", { name: /Code review · 1111/ })).not.toBeInTheDocument();
   });
 });

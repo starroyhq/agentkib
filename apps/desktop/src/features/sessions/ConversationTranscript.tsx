@@ -7,7 +7,7 @@ import {
 } from "@agentkib/session-ui";
 import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
-import { unwrapRemoteRecordId } from "@/features/remote/remote-catalog-store";
+import { unwrapRemoteRecordId } from "@/features/remote/remote-record-id";
 
 export interface ConversationTranscriptProps {
   events: ConversationEvent[];

@@ -9,6 +9,7 @@ import type { ConversationEventPage, ConversationSessionSummary } from "@/core/t
 import { subscribeRemoteStatus, useRemoteStore } from "./remote-store";
 import { isRemoteViewActive } from "./visible-polling";
 import { parseRemoteCatalogResponse, parseRemoteEvents } from "./remote-payload";
+import { remoteRecordId, unwrapRemoteRecordId } from "./remote-record-id";
 import { withAsyncCleanup } from "@/lib/utils";
 
 interface CachedCatalog extends RemoteCatalog {
@@ -53,26 +54,7 @@ const blocked = new Set([
 const denied = /REMOTE_(REVOKED|SHARING_DISABLED|INDEX_DISABLED|IDENTITY_CHANGED)/;
 const historyKey = (host: string, id: string, cursor?: string) =>
   JSON.stringify([host, id, cursor ?? null]);
-export const remoteRecordId = (host: string, id: string) => `remote:${JSON.stringify([host, id])}`;
-
-/** Unwrap a host-prefixed remoteRecordId belonging to hostId back into that host's original ID. */
-export function unwrapRemoteRecordId(hostId: string, id: string): string {
-  if (!id.startsWith("remote:")) return id;
-  try {
-    const parsed = JSON.parse(id.slice("remote:".length)) as unknown;
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      parsed[0] === hostId &&
-      typeof parsed[1] === "string"
-    ) {
-      return parsed[1];
-    }
-  } catch {
-    // Leave non-matching or literal strings unchanged.
-  }
-  return id;
-}
+export { remoteRecordId, unwrapRemoteRecordId };
 
 function removeHistoryPage(key: string): void {
   const entry = history.get(key);

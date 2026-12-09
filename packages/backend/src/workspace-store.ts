@@ -4,7 +4,13 @@ import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { REMOTE_ERROR_CODES, type ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { linkedWorkspaceCheckouts } from "./git-checkouts";
-import { canonicalize, isDirectory, isProbeWorkspace, pathIdentity } from "./paths";
+import {
+  canonicalize,
+  isDirectory,
+  isProbeWorkspace,
+  lexicalPathIdentity,
+  pathIdentity,
+} from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import {
   explicitWorkspacePrefillKey,
@@ -106,7 +112,7 @@ export class WorkspaceStore {
         const location = String(row.canonical_path);
         return row.manual === 1n ||
           linked.has(pathIdentity(location)) ||
-          (!isDirectory(location) && groups.has(String(row.repository_group_id)))
+          (groups.has(String(row.repository_group_id)) && !isDirectory(location))
           ? [id]
           : [];
       }),
@@ -376,17 +382,37 @@ export class WorkspaceStore {
     // Validate before taking the write transaction: missing scans must never erase existing data.
     if (plan.workspaces.some((workspace) => !inspections.has(workspace.id)))
       throw new Error("Incomplete native workspace inspection");
+    const explicitAtProbe = this.explicitCatalog();
+    const manualAtProbe = explicitAtProbe ? this.#manualPaths() : [];
+    const checkouts = new Map(
+      manualAtProbe.map((root) => [root, linkedWorkspaceCheckouts([root])]),
+    );
+    const paths = new Set([
+      ...this.#rows("SELECT canonical_path FROM workspaces").map((row) =>
+        String(row.canonical_path),
+      ),
+      ...plan.workspaces.flatMap(({ path, stored_path }) => [path, stored_path]),
+    ]);
+    const identities = new Map([...paths].map((location) => [location, pathIdentity(location)]));
+    const identity = (location: string) =>
+      identities.get(location) ?? lexicalPathIdentity(location);
+    const probePaths = new Set([...paths].filter(isProbeWorkspace));
+    const missingPaths = new Set(
+      explicitAtProbe ? [] : [...paths].filter((value) => !isDirectory(value)),
+    );
+    const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
+    const planned = new Set(plan.workspaces.map((workspace) => identity(workspace.path)));
     return this.#writeRegistry(
       () => {
         const errors = [...snapshot.errors];
         const explicit = this.explicitCatalog();
         const manual = explicit ? this.#manualPaths() : [];
-        const manualPaths = new Set(manual.map(pathIdentity));
-        const { linked } = linkedWorkspaceCheckouts(manual);
+        const manualPaths = new Set(manual.map(identity));
+        const linked = new Map(manual.flatMap((root) => [...(checkouts.get(root)?.linked ?? [])]));
         for (const workspace of plan.workspaces) {
           // Plans can outlive a sidebar removal. Only a currently manual or
           // independently verified linked checkout may commit an inspection.
-          const location = pathIdentity(workspace.path);
+          const location = identity(workspace.path);
           const isManual = manualPaths.has(location);
           if (explicit && !isManual) {
             const currentCheckout = linked.get(location);
@@ -398,7 +424,8 @@ export class WorkspaceStore {
             )
               continue;
           }
-          const id = explicit && isManual ? workspace.id : this.#upsert(workspace, !explicit);
+          const id =
+            explicit && isManual ? workspace.id : this.#upsert(workspace, !explicit, identity);
           const error = this.#applyInspection(id, inspections.get(workspace.id)!);
           if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
         }
@@ -413,8 +440,6 @@ export class WorkspaceStore {
             ],
           });
         const homes = new Set(plan.managed_homes);
-        const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
-        const planned = new Set(plan.workspaces.map((workspace) => pathIdentity(workspace.path)));
         const registered = this.#rows(
           `SELECT id, canonical_path, EXISTS (
             SELECT 1 FROM workspace_sources
@@ -423,11 +448,11 @@ export class WorkspaceStore {
         );
         const stale = registered.filter((row) => {
           const value = String(row.canonical_path);
-          const identity = pathIdentity(value);
-          if (isProbeWorkspace(value) || homes.has(identity)) return true;
+          const location = identity(value);
+          if (probePaths.has(value) || homes.has(location)) return true;
           // Dormant rows need their original UUIDs and references when added again.
           if (explicit) return false;
-          if (nonWorkspaces.has(identity) && !planned.has(identity)) {
+          if (nonWorkspaces.has(location) && !planned.has(location)) {
             const sources = this.#rows(
               "SELECT agent,evidence FROM workspace_sources WHERE workspace_id=?",
               String(row.id),
@@ -440,7 +465,7 @@ export class WorkspaceStore {
             )
               return true;
           }
-          return !row.manual && !isDirectory(value);
+          return !row.manual && missingPaths.has(value);
         });
         for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
         this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");
@@ -514,8 +539,8 @@ export class WorkspaceStore {
     };
   }
 
-  #upsert(plan: WorkspacePlan, replaceSources = true): string {
-    const existing = this.#matchingWorkspace(plan.path);
+  #upsert(plan: WorkspacePlan, replaceSources = true, identify = pathIdentity): string {
+    const existing = this.#matchingWorkspace(plan.path, identify);
     if (existing && String(existing.id) !== plan.id)
       throw new Error("Workspace changed during native inspection");
     const latest =
@@ -602,10 +627,10 @@ export class WorkspaceStore {
     );
   }
 
-  #matchingWorkspace(value: string): Row | undefined {
-    const identity = pathIdentity(value);
+  #matchingWorkspace(value: string, identify = pathIdentity): Row | undefined {
+    const identity = identify(value);
     return this.#rows("SELECT id, canonical_path FROM workspaces").find(
-      (row) => pathIdentity(String(row.canonical_path)) === identity,
+      (row) => identify(String(row.canonical_path)) === identity,
     );
   }
 

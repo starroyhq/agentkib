@@ -37,7 +37,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function fixture() {
+function fixture(allowOriginalContinuation = false) {
   vi.spyOn(CodexRuntimePreflight.prototype, "check").mockResolvedValue({
     executable: "/fixture/codex",
     reason: null,
@@ -55,7 +55,13 @@ function fixture() {
   const skillPath = path.join(workspace, "fixture-skill.md");
   writeFileSync(skillPath, "fixture");
   const skillId = createHash("sha256").update(Buffer.from(skillPath)).digest("hex");
-  const environment = { CODEX_HOME: home, HOME: root, USERPROFILE: root, PATH: bin };
+  const environment = {
+    CODEX_HOME: home,
+    HOME: root,
+    USERPROFILE: root,
+    PATH: bin,
+    ...(allowOriginalContinuation && { AGENTKIB_CODEX_MANAGED_OWNERSHIP: "0" }),
+  };
   const store = new BackendStore(path.join(root, "agentkib.db"));
   cleanups.push(() => store.close());
   store.sql.run(
@@ -498,7 +504,7 @@ describe("Web managed control compaction barriers", () => {
   });
 });
 
-describe("Codex writer lock replaces Desktop ownership observations", () => {
+describe("Codex writer lock after restoring the prior ownership policy", () => {
   const resumeRequests = [
     "model/list",
     "collaborationMode/list",
@@ -511,7 +517,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   it.each(existingSessions)(
     "sends the first message to an %s without confirmation when the native writer is free",
     async (source) => {
-      const f = fixture();
+      const f = fixture(true);
       const request = await f.firstSend(source);
       const result = await f.web.managedControl(request);
       expect(result).toMatchObject({
@@ -527,7 +533,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   );
 
   it("sends to a released session with a saved compaction marker", async () => {
-    const f = fixture();
+    const f = fixture(true);
     const request = await f.firstSend("released session", {
       activity: "compacting",
       turnId: "old-manual-turn",
@@ -547,7 +553,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   it.each(existingSessions)(
     "sends to an %s once the writer releases a compacting follower",
     async (source) => {
-      const f = fixture();
+      const f = fixture(true);
       const request = await f.firstSend(source);
       vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(true);
       const release = f.holdWriter();
@@ -578,7 +584,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   it.each(existingSessions)(
     "reports a writer acquired before the first send to an %s as a definite native rejection",
     async (source) => {
-      const f = fixture();
+      const f = fixture(true);
       const request = await f.firstSend(source);
       f.rejectNativeWriter();
       const result = await f.web.managedControl(request);
@@ -599,7 +605,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   it.each(existingSessions)(
     "keeps the final writer rejection authoritative for an %s after model and goal reads",
     async (source) => {
-      const f = fixture();
+      const f = fixture(true);
       const request = await f.firstSend(source);
       f.app.beforeRequest = (method) => {
         if (method === "thread/goal/get") f.followerSnapshot(true);
@@ -620,7 +626,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   it.each(existingSessions)(
     "sends to an %s despite an unconnected follower stream reset",
     async (source) => {
-      const f = fixture();
+      const f = fixture(true);
       const request = await f.firstSend(source);
       f.app.beforeWrite = (method) => {
         if (method === "thread/resume") f.followerState.invalidate("disconnected");

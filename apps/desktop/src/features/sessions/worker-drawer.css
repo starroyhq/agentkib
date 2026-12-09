@@ -75,6 +75,13 @@
   --worker-drawer-remove-border-width: 2px;
 }
 
+/* Normal-mode solid disabled menu items; placed before @media blocks so high-contrast and forced-colors override it. */
+[data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"],
+[data-worker-drawer-menu] [role="menuitem"][data-disabled] {
+  opacity: 1;
+  color: var(--muted-foreground);
+}
+
 @media (prefers-reduced-transparency: reduce) {
   :root[data-theme="light"] {
     --worker-drawer-border: #94a3b8;
@@ -309,10 +316,4 @@
 .worker-remove-drop-banner {
   background-color: var(--worker-drawer-remove-banner-bg);
   color: var(--worker-drawer-remove-banner-fg);
-}
-
-[data-worker-drawer-menu] [role="menuitem"][aria-disabled="true"],
-[data-worker-drawer-menu] [role="menuitem"][data-disabled] {
-  opacity: 1;
-  color: var(--muted-foreground);
 }

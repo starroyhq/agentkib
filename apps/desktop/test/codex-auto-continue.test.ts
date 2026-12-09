@@ -5861,6 +5861,7 @@ describe("Codex automatic CLI continuation", () => {
   it.each([
     ["paginated", "live-first"],
     ["paginated", "rollout-first"],
+    ["paginated", "rollout-first-evicted"],
     ["paginated", "rollout-before-turn-start"],
     ["paginated", "late-preview"],
     ["paginated", "queued-late-preview"],
@@ -5870,6 +5871,7 @@ describe("Codex automatic CLI continuation", () => {
     "shows the resumed %s runner's active messages once across history and live events (%s)",
     async (resume, timing) => {
       const upserts: ConversationEvent[] = [];
+      const publishedSnapshots: Record<string, unknown>[] = [];
       const commentaryPublished = Promise.withResolvers<void>();
       const previewPublished = Promise.withResolvers<string>();
       const previews: Record<string, unknown>[] = [];
@@ -5878,7 +5880,8 @@ describe("Codex automatic CLI continuation", () => {
       const replyText = "Synthetic progress report.";
       const turnId = timing === "rollout-before-turn-start" ? "native-next-turn" : "new-turn";
       const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
-        if (state.turnId !== turnId) return;
+        if (type === "snapshot") publishedSnapshots.push(payload);
+        if (state?.turnId !== turnId) return;
         if (type === "text-delta") {
           previews.push(payload);
           previewPublished.resolve(String(payload.itemId));
@@ -6051,6 +6054,23 @@ describe("Codex automatic CLI continuation", () => {
           timing === "preview-first" ? "runtime-reply" : expect.stringMatching(/^event-/),
           expect.stringMatching(/^event-/),
         ]);
+        if (timing === "rollout-first-evicted") {
+          const nativeRow = readBeforeLive.find((item) => item.turn_id === turnId)!;
+          vi.spyOn(f.readers, "eventsForNative").mockResolvedValueOnce({
+            events: Array.from({ length: 4096 }, (_, i) => ({
+              ...nativeRow,
+              id: `event-${10000 + i}`,
+              turn_id: "already-read-turn",
+              codexManagedMessage: { itemId: `other-item-${i}`, turnId: "already-read-turn" },
+            })),
+            next_cursor: null,
+            warnings: [],
+          });
+          const beforeScan = publishedSnapshots.length;
+          await f.web.request(request);
+          expect(publishedSnapshots).toHaveLength(beforeScan);
+          expectedIds = ["runtime-user", "runtime-reply", "runtime-reply-2"];
+        }
         if (timing === "rollout-before-turn-start") {
           expect(await f.live()).toMatchObject({ turnId: "new-turn" });
           server.complete();

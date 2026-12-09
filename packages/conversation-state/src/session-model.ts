@@ -198,6 +198,29 @@ export function hasAppliedNewerHistory(
     !coverage.historyRecoveryFailed
   );
 }
+/** Partial stream updates with only per-row proof retain the loaded history order. */
+function replaceVisibleNativeRows(
+  visible: ConversationEvent[],
+  native: ConversationEvent[],
+  match: ReturnType<typeof historyLookup>["match"],
+) {
+  let visibleIds: Set<string> | undefined;
+  const replacements = new Map<string, ConversationEvent>();
+  const remaining = native.filter((item) => {
+    const key = conversationBlockKey(item);
+    if (item.ephemeral || key === undefined) return true;
+    const previous = match(item);
+    if (!previous || previous.ephemeral || conversationBlockKey(previous) !== key) return true;
+    visibleIds ??= new Set(visible.map(({ id }) => id));
+    if (!visibleIds.has(previous.id)) return true;
+    replacements.set(previous.id, item);
+    return false;
+  });
+  return replacements.size
+    ? { visible: visible.map((item) => replacements.get(item.id) ?? item), native: remaining }
+    : { visible, native };
+}
+
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
   const pagination = coverage.historyPagination;
   const scope = pagination?.nativeBlockScopes;
@@ -280,9 +303,13 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
   const nativeIds = pagination?.rawHistoryIds;
+  const rebound =
+    coverage.preserveItemsOutsideCoverage && source === undefined && snapshotSource === undefined
+      ? replaceVisibleNativeRows(visible, native, loaded.match)
+      : { visible, native };
   const ordered = coverage.preserveItemsOutsideCoverage
-    ? keepLateStreamToolsInPlace(visible, native, pagination)
-    : { visible, native };
+    ? keepLateStreamToolsInPlace(rebound.visible, rebound.native, pagination)
+    : rebound;
   const merged = mergeOrderedPersistedHistory(
     ordered.visible,
     ordered.native,

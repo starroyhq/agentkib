@@ -37,10 +37,6 @@ function eventKey(item: ConversationEvent): string {
   return block === undefined ? `wire:${item.id}` : `block:${block}`;
 }
 
-export function snapshotRowKeys(items: readonly ConversationEvent[]): ReadonlySet<string> {
-  return new Set(items.map(eventKey));
-}
-
 function historyLookup(rows: readonly ConversationEvent[]) {
   const byId = new Map(rows.map((item) => [item.id, item]));
   let byBlock: Map<string, ConversationEvent> | undefined;
@@ -154,8 +150,6 @@ export interface NativeCoverage {
   /** Witnesses carried by the snapshot that declared this coverage. */
   authoritativeBlockScopes?: NativeBlockScopes;
   snapshotBlockSourceScope?: string;
-  /** Rows whose ordering came from the last partial snapshot. */
-  orderedSnapshotRows?: ReadonlySet<string>;
   removedTurnIds: string[];
   removedItemIds?: string[];
   preserveItemsOutsideCoverage?: boolean;
@@ -209,7 +203,6 @@ export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: st
     coverage.authoritativeTurnIds = [];
     coverage.authoritativeBlockScopes = undefined;
     coverage.snapshotBlockSourceScope = undefined;
-    coverage.orderedSnapshotRows = undefined;
     coverage.removedTurnIds = [];
     coverage.removedItemIds = undefined;
   }
@@ -246,59 +239,85 @@ export function hasAppliedNewerHistory(
     !coverage.historyRecoveryFailed
   );
 }
-/** Partial stream updates with only per-row proof retain the loaded history order. */
-function replaceVisibleNativeRows(
-  visible: ConversationEvent[],
-  native: ConversationEvent[],
-  match: ReturnType<typeof historyLookup>["match"],
-) {
-  let visibleIds: Set<string> | undefined;
-  const replacements = new Map<string, ConversationEvent>();
-  const remaining = native.filter((item) => {
-    const key = conversationBlockKey(item);
-    if (item.ephemeral || key === undefined) return true;
-    const previous = match(item);
-    if (!previous || previous.ephemeral || conversationBlockKey(previous) !== key) return true;
-    visibleIds ??= new Set(visible.map(({ id }) => id));
-    if (!visibleIds.has(previous.id)) return true;
-    replacements.set(previous.id, item);
-    return false;
-  });
-  return replacements.size
-    ? { visible: visible.map((item) => replacements.get(item.id) ?? item), native: remaining }
-    : { visible, native };
+/** A bounded stream window can update an anchor but cannot move it. */
+function mergeUnorderedCoverage(visible: ConversationEvent[], native: ConversationEvent[]) {
+  const positions = new Map(visible.map(({ id }, index) => [id, index]));
+  const updates = new Map(native.map((item) => [item.id, item]));
+  const verifiedTurns = rememberCoverageTurns(visible, native);
+  const turnEnds = new Map<string, number>();
+  const turnKey = (item: ConversationEvent) => {
+    if (!item.turn_id) return;
+    const scopes = verifiedTurns.get(item.turn_id);
+    const verified =
+      conversationBlockKey(item) && conversationBlockIdentity(item.block_identity)?.scope;
+    const scope = verified ?? (scopes?.size === 1 ? scopes.values().next().value : undefined);
+    if (scope !== undefined) return JSON.stringify([scope, item.turn_id]);
+  };
+  for (const [index, item] of visible.entries()) {
+    const turn = turnKey(item);
+    if (turn !== undefined) turnEnds.set(turn, index);
+  }
+
+  const gaps = new Map<number, ConversationEvent[]>();
+  let previous = visible.length - 1;
+  for (const item of native) {
+    const position = positions.get(item.id);
+    if (position !== undefined) {
+      previous = position;
+      continue;
+    }
+    const turn = turnKey(item);
+    const anchor =
+      turn !== undefined
+        ? (turnEnds.get(turn) ?? visible.length - 1)
+        : item.turn_id
+          ? visible.length - 1
+          : previous;
+    const after = gaps.get(anchor);
+    if (after) after.push(item);
+    else gaps.set(anchor, [item]);
+  }
+  const projected = historyResult([
+    ...(gaps.get(-1) ?? []),
+    ...visible.flatMap((item, index) => [updates.get(item.id) ?? item, ...(gaps.get(index) ?? [])]),
+  ]);
+  assertUnorderedCoverageOrder(visible, projected);
+  return projected;
 }
 
-function mergePartialConversationUpdates(
-  visible: ConversationEvent[],
-  native: ConversationEvent[],
-  coverage: NativeCoverage,
-  match: ReturnType<typeof historyLookup>["match"],
-) {
-  const keys = coverage.orderedSnapshotRows;
-  const snapshot = keys?.size ? native.filter((row) => keys.has(eventKey(row))) : [];
-  // Keep matched blocks as ordered anchors for adjacent snapshot rows. Later
-  // single-item updates carry their own payload but do not order that window.
-  const hasAnchor = snapshot.some((row) => {
-    const key = conversationBlockKey(row);
-    return key !== undefined && key === conversationBlockKey(match(row) ?? {});
+function rememberCoverageTurns(visible: ConversationEvent[], incoming: ConversationEvent[]) {
+  const turns = new Map<string, Set<string>>();
+  for (const item of [...visible, ...incoming]) {
+    const scope = conversationBlockIdentity(item.block_identity)?.scope;
+    if (!item.turn_id || !scope || !conversationBlockKey(item)) continue;
+    const scopes = turns.get(item.turn_id);
+    if (scopes) scopes.add(scope);
+    else turns.set(item.turn_id, new Set([scope]));
+  }
+  return turns;
+}
+
+function assertUnorderedCoverageOrder(before: ConversationEvent[], after: ConversationEvent[]) {
+  if ((import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV !== true) return;
+  const keys = new Map(
+    before.map((item) => {
+      const identity = conversationBlockIdentity(item.block_identity);
+      // Sibling blocks can still be ordered by their native indexes.
+      const key =
+        identity && conversationBlockKey(item)
+          ? JSON.stringify([item.turn_id, identity.scope, identity.message])
+          : item.id;
+      return [eventKey(item), key];
+    }),
+  );
+  const surviving = new Set(after.map(eventKey));
+  const prior = [...keys].flatMap(([id, key]) => (surviving.has(id) ? [key] : []));
+  const current = after.flatMap((item) => {
+    const key = keys.get(eventKey(item));
+    return key === undefined ? [] : [key];
   });
-  const history = hasAnchor
-    ? mergeOrderedPersistedHistory(visible, snapshot, "latest", true)
-    : visible;
-  const sparse = hasAnchor ? native.filter((row) => !keys?.has(eventKey(row))) : native;
-  if (hasAnchor && !sparse.length) return history;
-  const rebound = replaceVisibleNativeRows(
-    history,
-    sparse,
-    hasAnchor ? historyLookup(history).match : match,
-  );
-  const ordered = keepLateStreamToolsInPlace(
-    rebound.visible,
-    rebound.native,
-    coverage.historyPagination,
-  );
-  return mergeOrderedPersistedHistory(ordered.visible, ordered.native, "latest", true);
+  if (prior.some((key, index) => current[index] !== key))
+    console.warn("conversation-partial-order-changed");
 }
 
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
@@ -380,12 +399,13 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
       return [{ ...projected, content: existing.content, truncated: existing.truncated }];
     return [projected];
   });
-  // The native projection is ordered even when its bounded window does not
-  // cover an entire turn. Identity-only appends would move older recovered
-  // rows behind the tail and move new live rows ahead of covered history.
+  if (
+    coverage.preserveItemsOutsideCoverage &&
+    (visible.some(conversationBlockKey) || native.some(conversationBlockKey))
+  )
+    return mergeUnorderedCoverage(visible, native);
+  // Sources without verified rows retain the existing window semantics.
   const nativeIds = pagination?.rawHistoryIds;
-  if (coverage.preserveItemsOutsideCoverage && source === undefined && snapshotSource === undefined)
-    return mergePartialConversationUpdates(visible, native, coverage, loaded.match);
   const ordered = coverage.preserveItemsOutsideCoverage
     ? keepLateStreamToolsInPlace(visible, native, pagination)
     : { visible, native };

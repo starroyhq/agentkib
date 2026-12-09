@@ -807,4 +807,191 @@ describe("independent history display", () => {
     });
     expect(host.result.current.page?.events).toEqual([first]);
   });
+  it("retains older rows and cursor while retiring an alias and a genuinely deleted row", async () => {
+    const host = await fixture(false, "codex");
+    const original = {
+      ...page("Synthetic user input", "event-offset").events[0],
+      kind: "user-message" as const,
+      turn_id: "earlier",
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    const pending = {
+      ...page("A newer reply absent from the bounded snapshot", "pending").events[0],
+      turn_id: "later",
+    };
+    const recovered = {
+      ...page("A tool result recovered with the older input", "recovered").events[0],
+      kind: "tool-summary" as const,
+      turn_id: "earlier",
+      tool_name: "shell",
+      tool_status: "completed",
+    };
+    const snapshot = {
+      live: { ...live(), executionMode: "codex-managed" },
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    };
+    const retained = page("An already loaded older row", "previous").events[0];
+    const deleted = {
+      ...page("An actually deleted row", "deleted").events[0],
+      turn_id: "earlier",
+    };
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({
+      events: [retained, original, deleted],
+      warnings: [],
+      next_cursor: "older",
+    });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { ...snapshot, items: [original] });
+    host.emit(1, "item-upsert", pending);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "previous",
+      "event-offset",
+      "deleted",
+      "pending",
+    ]);
+    host.emit(2, "snapshot", {
+      ...snapshot,
+      items: [{ ...original, id: "native-item" }, recovered],
+      removedItemIds: [original.id, deleted.id],
+    });
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "previous",
+      "event-offset",
+      "recovered",
+      "pending",
+    ]);
+    expect(host.result.current.page?.events[2]).toMatchObject(recovered);
+    expect(host.result.current.page?.events[3]?.content).toBe(pending.content);
+    expect(host.result.current.page?.next_cursor).toBe("older");
+
+    // The next sparse update must retain the snapshot's old tool and the still
+    // unrecorded reply that was outside the snapshot window.
+    const later = {
+      ...page("A subsequent live reply", "subsequent").events[0],
+      turn_id: "subsequent-turn",
+    };
+    host.emit(3, "item-upsert", later);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "previous",
+      "event-offset",
+      "recovered",
+      "pending",
+      "subsequent",
+    ]);
+  });
+
+  it("updates an already displayed old tool in place when a Codex snapshot also rebinds a message", async () => {
+    const host = await fixture(false, "codex");
+    const original = {
+      ...page("Old input", "event-offset").events[0],
+      kind: "user-message" as const,
+      turn_id: "earlier",
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    const tool = {
+      ...page("Running tool", "background-tool").events[0],
+      kind: "tool-summary" as const,
+      turn_id: "earlier",
+      tool_name: "shell",
+      tool_status: "running",
+    };
+    const next = {
+      ...page("Next input", "next").events[0],
+      kind: "user-message" as const,
+      turn_id: "later",
+    };
+    const snapshot = {
+      live: { ...live(), executionMode: "codex-managed" },
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    };
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({ events: [original], warnings: [] });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", snapshot);
+    host.emit(1, "item-upsert", tool);
+    host.emit(2, "item-upsert", next);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "event-offset",
+      "background-tool",
+      "next",
+    ]);
+    const late = { ...tool, content: "Tool completed", tool_status: "completed" };
+    host.emit(3, "snapshot", {
+      ...snapshot,
+      items: [{ ...original, id: "native-item" }, next, late],
+    });
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "event-offset",
+      "background-tool",
+      "next",
+    ]);
+    expect(host.result.current.page?.events[1]).toMatchObject(late);
+  });
+
+  it("updates an already displayed old tool in place when a partial snapshot also contains a verified message", async () => {
+    const host = await fixture();
+    const original = {
+      ...page("Old input", "event-offset").events[0],
+      kind: "user-message" as const,
+      turn_id: "earlier",
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    const tool = {
+      ...page("Running tool", "background-tool").events[0],
+      kind: "tool-summary" as const,
+      turn_id: "earlier",
+      tool_name: "shell",
+      tool_status: "running",
+    };
+    const next = {
+      ...page("Next input", "next").events[0],
+      kind: "user-message" as const,
+      turn_id: "later",
+    };
+    const snapshot = {
+      live: { ...live(), executionMode: "claude-managed" },
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+    };
+    vi.spyOn(host.client, "events").mockResolvedValueOnce({ events: [original], warnings: [] });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", snapshot);
+    host.emit(1, "item-upsert", tool);
+    host.emit(2, "item-upsert", next);
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "event-offset",
+      "background-tool",
+      "next",
+    ]);
+    const late = { ...tool, content: "Tool completed", tool_status: "completed" };
+    host.emit(3, "snapshot", {
+      ...snapshot,
+      items: [original, next, late],
+    });
+    expect(host.result.current.page?.events.map(({ id }) => id)).toEqual([
+      "event-offset",
+      "background-tool",
+      "next",
+    ]);
+    expect(host.result.current.page?.events[1]).toMatchObject(late);
+  });
 });

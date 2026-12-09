@@ -194,12 +194,27 @@ afterEach(() => {
 });
 describe("actual desktop reader read-state integration", () => {
   it.each([
-    { agent: "claude-code", mode: "claude-managed", address: "live:turn:assistant:0" },
-    { agent: "codex", mode: "codex-managed", address: "event-441" },
+    {
+      agent: "claude-code",
+      mode: "claude-managed",
+      address: "live:turn:assistant:0",
+      startsWithPreview: true,
+      source: "agentkib",
+      turnId: "managed-turn",
+      outcome: "ended",
+    },
+    {
+      agent: "codex",
+      mode: "codex-managed",
+      address: "event-441",
+      startsWithPreview: false,
+      source: "codex-native",
+      turnId: "turn",
+      outcome: "completed",
+    },
   ] as const)(
     "acknowledges a completed $agent result at its original display address",
-    async ({ agent, mode, address }) => {
-      const claude = agent === "claude-code";
+    async ({ agent, mode, address, startsWithPreview, source, turnId, outcome }) => {
       const block_identity = {
         scope: "a".repeat(22),
         message: "b".repeat(22),
@@ -209,12 +224,12 @@ describe("actual desktop reader read-state integration", () => {
       const answer = { ...event, id: "native-answer", block_identity };
       const final: ConversationReadState = {
         ...state,
-        source: claude ? "agentkib" : "codex-native",
+        source,
         latestResult: {
           ...state.latestResult!,
-          turnId: claude ? "managed-turn" : "turn",
+          turnId,
           itemId: answer.id,
-          outcome: claude ? "ended" : "completed",
+          outcome,
         },
       };
       const running: Live = {
@@ -236,12 +251,12 @@ describe("actual desktop reader read-state integration", () => {
           latestResult: null,
         },
         live: running,
-        events: claude ? [] : [{ ...answer, id: address }],
+        events: startsWithPreview ? [] : [{ ...answer, id: address }],
       });
       const { container, focus, viewport } = await conversation(f.client);
       act(() => {
         f.emit("snapshot", { live: running, items: [], preserveItemsOutsideCoverage: true });
-        if (claude)
+        if (startsWithPreview)
           f.emit("text-delta", {
             text: answer.content,
             offset: 0,
@@ -263,7 +278,7 @@ describe("actual desktop reader read-state integration", () => {
           live: { ...running, revision: 2, status: "idle", turnId: undefined },
           items: [answer],
           blockSourceScope: block_identity.scope,
-          removedItemIds: claude ? [address] : [],
+          removedItemIds: startsWithPreview ? [address] : [],
           preserveItemsOutsideCoverage: true,
         });
         f.emit("invalidate", { domains: ["read-state"] });

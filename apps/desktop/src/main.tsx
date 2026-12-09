@@ -5,6 +5,8 @@ import { RouterProvider } from "@tanstack/react-router";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { MenuBarPopover } from "@/features/menubar/MenuBarPopover";
 import { WebPairingPrompt } from "@/features/remote/WebPairingPrompt";
+import { DesktopConversationWindowProvider } from "@/features/sessions/DesktopConversationWindow";
+import { DesktopUserTodoProvider } from "@/features/sessions/DesktopUserTodoProvider";
 import { cachedEffectiveLocale, initializeI18n } from "./core/i18n";
 import { applyPlatformAttribute } from "./core/platform";
 import { desktopApi } from "./core/desktop";
@@ -58,7 +60,15 @@ async function bootstrap() {
     document.addEventListener("click", openLink);
     document.addEventListener("auxclick", openLink);
   }
-  const app = popover ? <MenuBarPopover /> : <RouterProvider router={createAppRouter()} />;
+  const app = popover ? (
+    <DesktopConversationWindowProvider>
+      <DesktopUserTodoProvider>
+        <MenuBarPopover />
+      </DesktopUserTodoProvider>
+    </DesktopConversationWindowProvider>
+  ) : (
+    <RouterProvider router={createAppRouter()} />
+  );
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>

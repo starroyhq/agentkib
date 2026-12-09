@@ -1,3 +1,4 @@
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import type { DatabaseSync } from "node:sqlite";
 import { holdUsageLimit, type UsageLimitHit } from "../../usage-limit";
 import { claudeTurnTokens } from "./claude-context-usage";
@@ -8,7 +9,6 @@ import {
   active,
   claudeScheduleBlocksWork,
   noteClaudeAutomaticWorkCompletion,
-  resetScheduleWork,
   setClaudeSchedulePause,
 } from "./claude-schedule-recovery";
 
@@ -43,7 +43,7 @@ export function completeClaudeHostWork(
       result.authFailure === "before-execution" &&
       item?.status === "dispatched"
     ) {
-      resetScheduleWork(database, sessionId, item, true);
+      resetQueuedDispatchAttempt(database, sessionId, item, true);
       state.work.splice(state.work.indexOf(item), 1);
       state.work.unshift(item);
       if (state.goal?.status === "active" && state.reason === claudeAuthPause) {

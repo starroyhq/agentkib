@@ -4,6 +4,7 @@
 @import "@fontsource-variable/geist";
 @import "./theme-tokens.css";
 @import "./features/sessions/conversation/conversation.css";
+@import "./features/sessions/worker-drawer.css";
 @import "../../../packages/ui/src/material-accessibility.css";
 @source "../../../packages/session-ui/src";
 @source "../../../packages/ui/src";

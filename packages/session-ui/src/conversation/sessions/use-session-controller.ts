@@ -2943,6 +2943,7 @@ export function useSessionController<Words extends ControllerWords>(
     current,
     currentWorkspace,
     currentTitle,
+    displaySessionTitle,
     formatCatalogTime,
     sourceTitle,
     canSend,

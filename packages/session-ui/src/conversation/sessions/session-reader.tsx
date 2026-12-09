@@ -54,6 +54,7 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
+import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
@@ -90,6 +91,7 @@ type ReaderSession = ReadState["session"] &
     setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
     sessions?: ConversationSessionSummary[];
     choose?: (sessionId: string) => Promise<void> | void;
+    displaySessionTitle?: (title: string | null | undefined, untitled: string) => string;
     sourceTitle: (id: string) => string | undefined;
     earlier?: History["loadEarlier"];
     historyDetailTurnId?: string;
@@ -139,6 +141,7 @@ type SessionReaderProps = {
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
+  displaySessions?: readonly WorkerDisplaySession[];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
   Composer: ComponentType<
@@ -169,6 +172,7 @@ export function SessionReader({
   queue,
   agentMark,
   onOpenSession,
+  displaySessions,
   Transcript,
   Operations,
   Composer,
@@ -504,265 +508,277 @@ export function SessionReader({
     />
   );
   return (
-    <ArtifactWorkspace
-      onOpenFile={fileLinks}
-      onOpenWeb={openWeb}
-      canPreviewWeb={canPreviewWeb}
-      webPreviewOpen={Boolean(linkRequest && !selectedActivity)}
-      browser={
-        <SessionActivitySidebar
-          session={session}
-          key={selected}
-          open={filesOpen}
-          onOpenChange={setFilesOpen}
-          reference={fileReference}
-          linkRequest={linkRequest}
-        />
-      }
+    <WorkerDisplayNameProvider
+      sessions={displaySessions ?? session.sessions ?? []}
+      leadId={selected}
+      untitled={t.untitled}
+      displayTitle={session.displaySessionTitle}
     >
-      <SessionDetail
-        layout={kind}
-        sessionId={selected}
-        locale={locale}
-        labels={t}
-        jumpLabel={webLayoutCopy[locale].jumpToLatest}
-        viewportRef={scroll}
-        sourceJumpEnabled
-        agentMark={agentMark}
-        onOpenSession={onOpenSession ?? session.choose}
-        Transcript={Transcript}
-        history={{
-          page,
-          live: selectedLive,
-          observesTerminalQuestions:
-            !!selectedLive &&
-            sessionApprovalRuntime(
-              selectedLive,
-              resolveSessionProvider(current, session.capabilities)?.connection?.kind,
-            )?.owner === "terminal",
-          turnLive: displayLive,
-          online,
-          externalTurn: current?.id === selected ? current.externalTurn : undefined,
-          liveContentVersion,
-          pending: pendingMessage,
-          pendingMessagePreviews: session.pendingMessagePreviews,
-          sendPreviewCorrelation: session.sendPreviewCorrelation,
-          messageReceiptPhases,
-          detailTurnId: historyDetailTurnId,
-          loadingEarlier: busy || loadingEarlier,
-          paginationReady: session.historyPaginationReady,
-          loadEarlier: earlier,
-          onRetryHistory: () => void session.refresh(true, true),
-          imageLoader,
-          readObservation,
-        }}
-        operations={
-          <Operations
-            key={`operations-${selected}`}
-            open={panels?.actionsOpen ?? false}
-            onOpenChange={(open) => panels?.setActionsOpen(open)}
+      <ArtifactWorkspace
+        onOpenFile={fileLinks}
+        onOpenWeb={openWeb}
+        canPreviewWeb={canPreviewWeb}
+        webPreviewOpen={Boolean(linkRequest && !selectedActivity)}
+        browser={
+          <SessionActivitySidebar
+            session={session}
+            key={selected}
+            open={filesOpen}
+            onOpenChange={setFilesOpen}
+            reference={fileReference}
+            linkRequest={linkRequest}
           />
         }
-        statusBar={
-          // One Slot A at a time: a lost connection outranks a paused delegation.
-          connectionLost ? (
-            <SessionStatusSlot
-              slot="A"
-              tone="amber"
-              busy
-              busyImmediate
-              className="mx-auto w-full max-w-3xl"
-              label={webLayoutCopy[locale].connectionLost}
+      >
+        <SessionDetail
+          layout={kind}
+          sessionId={selected}
+          locale={locale}
+          labels={t}
+          jumpLabel={webLayoutCopy[locale].jumpToLatest}
+          viewportRef={scroll}
+          sourceJumpEnabled
+          agentMark={agentMark}
+          onOpenSession={onOpenSession ?? session.choose}
+          Transcript={Transcript}
+          history={{
+            page,
+            live: selectedLive,
+            observesTerminalQuestions:
+              !!selectedLive &&
+              sessionApprovalRuntime(
+                selectedLive,
+                resolveSessionProvider(current, session.capabilities)?.connection?.kind,
+              )?.owner === "terminal",
+            turnLive: displayLive,
+            online,
+            externalTurn: current?.id === selected ? current.externalTurn : undefined,
+            liveContentVersion,
+            pending: pendingMessage,
+            pendingMessagePreviews: session.pendingMessagePreviews,
+            sendPreviewCorrelation: session.sendPreviewCorrelation,
+            messageReceiptPhases,
+            detailTurnId: historyDetailTurnId,
+            loadingEarlier: busy || loadingEarlier,
+            paginationReady: session.historyPaginationReady,
+            loadEarlier: earlier,
+            onRetryHistory: () => void session.refresh(true, true),
+            imageLoader,
+            readObservation,
+          }}
+          operations={
+            <Operations
+              key={`operations-${selected}`}
+              open={panels?.actionsOpen ?? false}
+              onOpenChange={(open) => panels?.setActionsOpen(open)}
             />
-          ) : delegationPaused ? (
-            <DelegationPausedSlot
-              locale={locale}
-              delegation={{
-                onResume: mayResumeDelegation ? resumeDelegation : undefined,
-                busy: delegationState.busy,
-                failure: delegationState.failure,
-              }}
-            />
-          ) : undefined
-        }
-        beforeTranscript={
-          <SessionDetailHeader
-            locale={locale}
-            session={current}
-            forkTitle={
-              forkSource
-                ? session.sourceTitle(forkSource.id)
-                : kind === "desktop"
-                  ? t.untitled
-                  : undefined
-            }
-            sourceTitle={session.sourceTitle}
-            banner={inlineBanner}
-            executionMode={selectedLive?.executionMode}
-            workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
-            delegationInStatusBar
-          />
-        }
-        composer={
-          <div className="relative flex flex-col gap-2">
-            {!writerRestart && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
-                {unavailableSlot()}
-              </div>
-            )}
-            <SessionDetailComposerNotices
-              agent={current?.agent}
-              accessMode={access.device?.accessMode}
-              banner={
-                !writerRestart && composerBanner && !session.pendingSend ? banner?.body : undefined
-              }
-              interactions={
-                <SessionInteractionDock
-                  session={session}
-                  agent={agent}
-                  explainReason={explainReason}
-                  history={page?.events}
-                  surface={kind}
-                />
-              }
-              live={selectedLive}
-              notice={
-                writerRestart
-                  ? undefined
-                  : turnStartError
-                    ? "notDispatched"
-                    : codexFollowUnavailable && notice === "notDispatched"
-                      ? undefined
-                      : slotNotDispatched || notice === "uncertain"
-                        ? undefined
-                        : notice
-              }
-              noticeSource={session.noticeSource}
-              noticeReason={turnStartError?.reason ?? noticeReason}
-              noticeText={
-                turnStartError
-                  ? [codexTurnStartRejected[locale], turnStartError.message]
-                      .filter(Boolean)
-                      .join(" ")
-                  : notice === "notDispatched" && (session.actionUnavailableReason || noticeReason)
-                    ? explainReason((session.actionUnavailableReason || noticeReason)!)
-                    : notice === "notDispatched" || notice === "uncertain" || notice === "accepted"
-                      ? t[notice]
-                      : undefined
-              }
-              hasSeparateBanner={!!banner}
-            />
-            {composerSurface === "managed" ? (
-              <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
-                <Composer
-                  connectionStatusInBanner={!!banner && !composerBanner}
-                  connectionNoticeInToolbar={connectionNoticeInToolbar}
-                  writeLockLabel={writeLockLabel}
-                  renderWriteLock={
-                    writerRestart
-                      ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
-                      : undefined
-                  }
-                  retryRef={retrySendRef}
-                  key={selected}
-                />
-              </InlineQueueRecoveryContext>
-            ) : writerRestart ? (
-              (readOnlyDuringRestart ?? unavailableSlot())
-            ) : composerSurface === "basic" ? (
-              <BasicSessionComposer
-                key={selected}
-                sessionId={selected}
+          }
+          statusBar={
+            // One Slot A at a time: a lost connection outranks a paused delegation.
+            connectionLost ? (
+              <SessionStatusSlot
+                slot="A"
+                tone="amber"
+                busy
+                busyImmediate
+                className="mx-auto w-full max-w-3xl"
+                label={webLayoutCopy[locale].connectionLost}
+              />
+            ) : delegationPaused ? (
+              <DelegationPausedSlot
                 locale={locale}
-                labels={{ ...t, addContext: addContextLabel }}
-                value={message}
-                busy={busy}
-                canSend={
-                  online &&
-                  !busy &&
-                  canSend &&
-                  selectedLive?.activity !== "compacting" &&
-                  validHistoryMessage(
-                    message,
-                    historyReferences,
-                    false,
-                    sessionMessageLimit(
-                      access?.messageTextLimitBytes,
-                      selectedLive?.messageTextLimitBytes,
-                    ),
-                  )
+                delegation={{
+                  onResume: mayResumeDelegation ? resumeDelegation : undefined,
+                  busy: delegationState.busy,
+                  failure: delegationState.failure,
+                }}
+              />
+            ) : undefined
+          }
+          beforeTranscript={
+            <SessionDetailHeader
+              locale={locale}
+              session={current}
+              forkTitle={
+                forkSource
+                  ? session.sourceTitle(forkSource.id)
+                  : kind === "desktop"
+                    ? t.untitled
+                    : undefined
+              }
+              sourceTitle={session.sourceTitle}
+              banner={inlineBanner}
+              executionMode={selectedLive?.executionMode}
+              workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
+              delegationInStatusBar
+            />
+          }
+          composer={
+            <div className="relative flex flex-col gap-2">
+              {!writerRestart && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
+                  {unavailableSlot()}
+                </div>
+              )}
+              <SessionDetailComposerNotices
+                agent={current?.agent}
+                accessMode={access.device?.accessMode}
+                banner={
+                  !writerRestart && composerBanner && !session.pendingSend
+                    ? banner?.body
+                    : undefined
                 }
-                canStop={canStop}
-                onChange={setMessage}
-                onSend={async () => control("send")}
-                onStop={() => void control("stop")}
-                primaryAction={(action) => (
-                  <>
-                    <SessionOutcomeAction
-                      session={session}
-                      actions={
-                        canStop ? ["send", "approve", "answer"] : ["stop", "approve", "answer"]
-                      }
-                    />
-                    {canStop ? (
-                      action
-                    ) : writeLockLabel ? (
-                      <ComposerPrimaryStatus label={writeLockLabel} />
-                    ) : (
-                      <SessionOutcomeAction
-                        session={session}
-                        actions={["send"]}
-                        fallback={action}
-                      />
-                    )}
-                  </>
-                )}
-                beforeComposer={
-                  <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
-                    {queue.list}
-                  </InlineQueueRecoveryContext>
-                }
-                actions={queue.action}
-                references={
-                  <HistoryReferenceChips
-                    access={access}
-                    locale={locale}
-                    references={historyReferences}
-                    message={message}
-                    disabled={busy}
-                    onRemove={(item) =>
-                      session.setHistoryReferences(
-                        historyReferences.filter((entry) => entry !== item),
-                      )
-                    }
+                interactions={
+                  <SessionInteractionDock
+                    session={session}
+                    agent={agent}
+                    explainReason={explainReason}
+                    history={page?.events}
+                    surface={kind}
                   />
                 }
-                contextUsage={<ContextUsage />}
-              />
-            ) : (
-              <SessionDetailReadOnlyFooter
-                contextUsage={
-                  access.protocolVersion === 2 &&
-                  access.device?.accessMode === "full" &&
-                  access.device.advancedControl &&
-                  showReadOnlyUsage && (
-                    <ContextUsage source={contextUsageSource} capacity={contextLimit} />
-                  )
+                live={selectedLive}
+                notice={
+                  writerRestart
+                    ? undefined
+                    : turnStartError
+                      ? "notDispatched"
+                      : codexFollowUnavailable && notice === "notDispatched"
+                        ? undefined
+                        : slotNotDispatched || notice === "uncertain"
+                          ? undefined
+                          : notice
                 }
-                message={
-                  isLiveSessionAgent(current?.agent) &&
-                  access.experimentalEnabled &&
-                  access.device?.approve
-                    ? t.noSendPermission
-                    : access.protocolVersion !== 2
-                      ? t.lanIncompatible
-                      : t.readOnly
+                noticeSource={session.noticeSource}
+                noticeReason={turnStartError?.reason ?? noticeReason}
+                noticeText={
+                  turnStartError
+                    ? [codexTurnStartRejected[locale], turnStartError.message]
+                        .filter(Boolean)
+                        .join(" ")
+                    : notice === "notDispatched" &&
+                        (session.actionUnavailableReason || noticeReason)
+                      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+                      : notice === "notDispatched" ||
+                          notice === "uncertain" ||
+                          notice === "accepted"
+                        ? t[notice]
+                        : undefined
                 }
+                hasSeparateBanner={!!banner}
               />
-            )}
-          </div>
-        }
-      />
-    </ArtifactWorkspace>
+              {composerSurface === "managed" ? (
+                <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                  <Composer
+                    connectionStatusInBanner={!!banner && !composerBanner}
+                    connectionNoticeInToolbar={connectionNoticeInToolbar}
+                    writeLockLabel={writeLockLabel}
+                    renderWriteLock={
+                      writerRestart
+                        ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
+                        : undefined
+                    }
+                    retryRef={retrySendRef}
+                    key={selected}
+                  />
+                </InlineQueueRecoveryContext>
+              ) : writerRestart ? (
+                (readOnlyDuringRestart ?? unavailableSlot())
+              ) : composerSurface === "basic" ? (
+                <BasicSessionComposer
+                  key={selected}
+                  sessionId={selected}
+                  locale={locale}
+                  labels={{ ...t, addContext: addContextLabel }}
+                  value={message}
+                  busy={busy}
+                  canSend={
+                    online &&
+                    !busy &&
+                    canSend &&
+                    selectedLive?.activity !== "compacting" &&
+                    validHistoryMessage(
+                      message,
+                      historyReferences,
+                      false,
+                      sessionMessageLimit(
+                        access?.messageTextLimitBytes,
+                        selectedLive?.messageTextLimitBytes,
+                      ),
+                    )
+                  }
+                  canStop={canStop}
+                  onChange={setMessage}
+                  onSend={async () => control("send")}
+                  onStop={() => void control("stop")}
+                  primaryAction={(action) => (
+                    <>
+                      <SessionOutcomeAction
+                        session={session}
+                        actions={
+                          canStop ? ["send", "approve", "answer"] : ["stop", "approve", "answer"]
+                        }
+                      />
+                      {canStop ? (
+                        action
+                      ) : writeLockLabel ? (
+                        <ComposerPrimaryStatus label={writeLockLabel} />
+                      ) : (
+                        <SessionOutcomeAction
+                          session={session}
+                          actions={["send"]}
+                          fallback={action}
+                        />
+                      )}
+                    </>
+                  )}
+                  beforeComposer={
+                    <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                      {queue.list}
+                    </InlineQueueRecoveryContext>
+                  }
+                  actions={queue.action}
+                  references={
+                    <HistoryReferenceChips
+                      access={access}
+                      locale={locale}
+                      references={historyReferences}
+                      message={message}
+                      disabled={busy}
+                      onRemove={(item) =>
+                        session.setHistoryReferences(
+                          historyReferences.filter((entry) => entry !== item),
+                        )
+                      }
+                    />
+                  }
+                  contextUsage={<ContextUsage />}
+                />
+              ) : (
+                <SessionDetailReadOnlyFooter
+                  contextUsage={
+                    access.protocolVersion === 2 &&
+                    access.device?.accessMode === "full" &&
+                    access.device.advancedControl &&
+                    showReadOnlyUsage && (
+                      <ContextUsage source={contextUsageSource} capacity={contextLimit} />
+                    )
+                  }
+                  message={
+                    isLiveSessionAgent(current?.agent) &&
+                    access.experimentalEnabled &&
+                    access.device?.approve
+                      ? t.noSendPermission
+                      : access.protocolVersion !== 2
+                        ? t.lanIncompatible
+                        : t.readOnly
+                  }
+                />
+              )}
+            </div>
+          }
+        />
+      </ArtifactWorkspace>
+    </WorkerDisplayNameProvider>
   );
 }

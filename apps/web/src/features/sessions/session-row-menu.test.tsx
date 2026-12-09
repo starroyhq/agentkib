@@ -17,6 +17,7 @@ vi.mock("@/features/conversation/web-session-context", () => ({
 const copy = sessionCopyForSurface("en-US", "web");
 const client = {
   sessionCapabilities: vi.fn(),
+  managedResumeCommand: vi.fn(),
   access: vi.fn(),
   live: vi.fn(),
   sessionAction: vi.fn(),
@@ -568,5 +569,47 @@ describe("a session row's menu in the browser", () => {
     render(<SessionRowMenu session={{ ...summary("codex"), pinned: false }} />);
     openMenu();
     expect(screen.queryByRole("menuitem", { name: /pin session/i })).not.toBeInTheDocument();
+  });
+
+  it("omits Copy resume command for a Devin session on paired Web", async () => {
+    const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => {}) },
+    });
+    try {
+      vi.mocked(useSession).mockReturnValue({
+        ...context,
+        access: {
+          status: "approved",
+          bootId: "boot",
+          device: { id: "dev-1", organize: true },
+        },
+      } as unknown as ReturnType<typeof useSession>);
+      features({
+        rename: { available: true },
+        delete: { available: false, reason: "unsupported-operation" },
+      });
+      render(<SessionRowMenu session={summary("devin")} sidebar />);
+      await act(async () => openMenu());
+      expect(await screen.findByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(
+        screen.getByRole("menuitem", { name: /Copy AgentKib session ID/ }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("menuitem", { name: "Copy resume command" }),
+      ).not.toBeInTheDocument();
+      expect(client.managedResumeCommand).not.toHaveBeenCalled();
+    } finally {
+      if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

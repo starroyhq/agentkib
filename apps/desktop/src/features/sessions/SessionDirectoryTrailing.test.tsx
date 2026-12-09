@@ -16,6 +16,7 @@ const { client, select, changed, deleted } = vi.hoisted(() => ({
   client: {
     sessionCapabilities: vi.fn(),
     codexResumeCommand: vi.fn().mockResolvedValue({ available: false }),
+    managedResumeCommand: vi.fn().mockResolvedValue({ available: false }),
     access: vi.fn(),
     live: vi.fn(),
     sessionAction: vi.fn(),
@@ -272,10 +273,10 @@ describe("the desktop directory's shared trailing status slot", () => {
     const mark = view.container.querySelector<HTMLElement>('[data-orchestration="worker"]')!;
     // Not in the part of the row kept for screen readers only: it is there to be seen.
     expect(mark.closest(".sr-only")).toBeNull();
-    expect(mark).toHaveAttribute(
-      "title",
-      tr("sessions.workerOf", { name: "api", lead: "Plan the release" }),
-    );
+    const expectedWorkerOf = tr("sessions.workerOf", { lead: "Plan the release" });
+    expect(expectedWorkerOf).not.toContain("api");
+    expect(expectedWorkerOf).not.toContain("{{");
+    expect(mark).toHaveAttribute("title", expectedWorkerOf);
     expect(visualIndicator(view.container).querySelector("[data-unread]")).not.toBeNull();
     expect(visualIndicator(view.container).querySelector("[data-orchestration]")).toBeNull();
 
@@ -294,5 +295,46 @@ describe("the desktop directory's shared trailing status slot", () => {
     );
     expect(view.container.querySelector("[data-unread]")).not.toBeNull();
     expect(screen.getByRole("img", { name: worktreeLabel(worktree, tr) })).toBeVisible();
+  });
+
+  it("shows Copy resume command on right click for a local Devin row and hides it when not local", async () => {
+    const writeText = vi.fn(async () => {});
+    const clipboardBefore = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const command =
+        "cd -- '/fixture/project' && DEVIN_SESSIONS_DIR='/fixture/sessions' '/fixture/bin/devin' --resume 'brisk-otter'";
+      client.managedResumeCommand.mockResolvedValueOnce({
+        available: true,
+        command,
+        shell: "posix",
+        runOn: "host",
+      });
+      const devin = summary({ agent: "devin" });
+      render(<Row session={devin} local />);
+      const entry = screen.getByRole("button", { name: /^Synthetic session/ });
+      expect(fireEvent.contextMenu(entry, { clientX: 91, clientY: 57 })).toBe(false);
+      const copyItem = await screen.findByRole("menuitem", { name: "Copy resume command" });
+      await waitFor(() => expect(copyItem).not.toHaveAttribute("aria-busy"));
+      fireEvent.click(copyItem);
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(command));
+
+      cleanup();
+      client.managedResumeCommand.mockClear();
+      render(<Row session={devin} local={false} />);
+      const nonLocalEntry = screen.getByRole("button", { name: /^Synthetic session/ });
+      expect(fireEvent.contextMenu(nonLocalEntry, { clientX: 91, clientY: 57 })).toBe(false);
+      expect(await screen.findByRole("menu")).toBeVisible();
+      expect(
+        screen.queryByRole("menuitem", { name: "Copy resume command" }),
+      ).not.toBeInTheDocument();
+      expect(client.managedResumeCommand).not.toHaveBeenCalled();
+    } finally {
+      if (clipboardBefore) Object.defineProperty(navigator, "clipboard", clipboardBefore);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

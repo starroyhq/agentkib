@@ -94,10 +94,10 @@ export async function dispatchCodexQuitContinuation(
   claimDispatch: () => void,
   assertDispatchable: () => void,
   assertSameTarget: () => void,
-  auth: () => Promise<void>,
+  auth: (retryStartupTimeout?: boolean) => Promise<void>,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
-  await auth();
+  await auth(true);
   if (!queued.length) return session.request("turn/start", params, claimDispatch);
 
   const clientUserMessageId = params.clientUserMessageId;

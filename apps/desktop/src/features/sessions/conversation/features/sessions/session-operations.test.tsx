@@ -14,8 +14,21 @@ let session: SessionController;
 vi.mock("../../desktop-session-context", () => ({ useSession: () => session }));
 vi.mock("@agentkib/session-ui", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@agentkib/session-ui")>()),
-  SessionTools: ({ open, shortcuts }: { open: boolean; shortcuts: ReactNode }) =>
-    open ? <section>{shortcuts}</section> : null,
+  SessionTools: ({
+    open,
+    shortcuts,
+    sessionInfo,
+  }: {
+    open: boolean;
+    shortcuts: ReactNode;
+    sessionInfo?: ReactNode;
+  }) =>
+    open ? (
+      <section>
+        {shortcuts}
+        {sessionInfo}
+      </section>
+    ) : null,
 }));
 const navigate = vi.hoisted(() => vi.fn());
 vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => navigate }));
@@ -40,6 +53,7 @@ function View({ revision = 0 }: { revision?: number }) {
       }}
     >
       <button onClick={() => setTerminalOpen(true)}>Open terminal directly</button>
+      <button onClick={() => setOpen((value) => !value)}>Toggle actions panel</button>
       <DesktopSessionOperations
         open={open}
         onOpenChange={(value) => {
@@ -265,5 +279,241 @@ describe("registered host settings", () => {
     view.rerender(<View revision={1} />);
     expect(screen.getByRole("switch", { name: backgroundLabel })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
+  });
+
+  it("replaces the orphan info button with an inlined Session info group and collapsed More details", async () => {
+    session.locale = "zh-CN";
+    session.t = conversationWords("zh-CN");
+    session.current = {
+      id: "sess_01j9k8m4p2x7",
+      agent: "claude-code",
+      git_branch: "main",
+      workspace_id: "ws-1",
+      created_at: "2026-12-07T08:00:00Z",
+      updated_at: "2026-12-07T09:00:00Z",
+      origin: "interactive",
+    } as SessionController["current"];
+    session.selected = "sess_01j9k8m4p2x7";
+    session.currentWorkspace = {
+      id: "ws-1",
+      name: "agentkib",
+      path: "/workspace/agentkib",
+    } as SessionController["currentWorkspace"];
+    session.live = {
+      sessionId: "sess_01j9k8m4p2x7",
+      executionMode: "claude-managed",
+      cliVersion: "2.1.325",
+      model: "Opus 5.5",
+    } as SessionController["live"];
+    session.formatCatalogTime = (value) => value ?? "";
+    render(<View />);
+    expect(screen.queryByRole("button", { name: session.t.details })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行与控制" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "会话信息" })).toBeVisible();
+    expect(screen.getByText("Claude Code · 2.1.325")).toBeVisible();
+    expect(screen.getByText("Opus 5.5")).toBeVisible();
+    expect(screen.getByText("/workspace/agentkib")).toBeVisible();
+    expect(screen.getByText("main")).toBeVisible();
+    expect(screen.getByText("sess_01j9k8m4p2x7")).toBeVisible();
+    const more = screen.getByRole("button", { name: "更多详情" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("ws-1")).toBeVisible();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
+  });
+
+  it("derives resident Claude managed status from live through SessionOperations when toggling background tasks", async () => {
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.live = {
+      sessionId: session.selected,
+      executionMode: "claude-managed",
+    } as SessionController["live"];
+    requestBridge.mockImplementation(
+      async ({ operation, enabled }: { operation: string; enabled?: boolean }) => {
+        if (operation === "background-tasks") {
+          return {
+            backgroundTasks: {
+              available: true,
+              enabled: enabled ?? true,
+              minimumVersion: "2.1.299",
+            },
+          };
+        }
+        return {};
+      },
+    );
+
+    const managedView = render(<View />);
+    const toggle = screen.getByRole("switch", { name: backgroundLabel });
+    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+    expect(screen.queryByText("Applies on next start")).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Applies on next start")).toBeVisible();
+    managedView.unmount();
+
+    session.live = {
+      sessionId: session.selected,
+      executionMode: "claude-follower",
+    } as SessionController["live"];
+    render(<View />);
+    const followerToggle = screen.getByRole("switch", { name: backgroundLabel });
+    await waitFor(() => expect(followerToggle).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(followerToggle);
+    await waitFor(() =>
+      expect(requestBridge).toHaveBeenCalledWith({
+        operation: "background-tasks",
+        enabled: false,
+      }),
+    );
+    expect(screen.queryByText("Applies on next start")).not.toBeInTheDocument();
+  });
+
+  it("requests managed/context for Claude only when More details is expanded", async () => {
+    const clientRequest = vi.fn(async () => ({
+      available: true,
+      sourceFile: "/home/user/.claude/projects/demo/session.jsonl",
+    }));
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = {
+      id: "session",
+      agent: "claude-code",
+      git_branch: "main",
+    } as SessionController["current"];
+    session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+    render(<View />);
+    expect(screen.getByRole("heading", { name: "Session info" })).toBeVisible();
+    expect(clientRequest).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "More details" }));
+    await waitFor(() =>
+      expect(clientRequest).toHaveBeenCalledWith(
+        "managed/context?sessionId=session",
+        undefined,
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("/home/user/.claude/projects/demo/session.jsonl")).toBeVisible();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
+  });
+
+  it("requests managed/context once for Codex on open, keeps it at one across More details toggles, and stops after closing", async () => {
+    const clientRequest = vi.fn(async () => ({
+      available: true,
+      branchAtCreation: "feat/codex-branch",
+      cwd: "/repo/worktree",
+      projectId: "proj-codex-1",
+      sourceFile: "/home/user/.codex/session.jsonl",
+    }));
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = { id: "session", agent: "codex" } as SessionController["current"];
+    session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+    render(<View />);
+    await waitFor(() => expect(clientRequest).toHaveBeenCalledTimes(1));
+    expect(clientRequest).toHaveBeenCalledWith(
+      "managed/context?sessionId=session",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText("Branch at creation")).toBeVisible();
+    expect(screen.getByText("feat/codex-branch")).toBeVisible();
+
+    const more = screen.getByRole("button", { name: "More details" });
+    fireEvent.click(more);
+    expect(await screen.findByText("/repo/worktree")).toBeVisible();
+    expect(screen.getByText("proj-codex-1")).toBeVisible();
+    expect(screen.queryByText(/native Codex thread metadata/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(more);
+    fireEvent.click(more);
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle actions panel" }));
+    expect(screen.queryByRole("heading", { name: "Session info" })).not.toBeInTheDocument();
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["unavailable", "rejected"] as const)(
+    "omits the Codex creation-branch row without error copy or retry when managed/context is %s",
+    async (failureKind) => {
+      const clientRequest = vi.fn(async () => {
+        if (failureKind === "rejected") throw new Error("busy");
+        return { available: false };
+      });
+      session.locale = "en-US";
+      session.t = conversationWords("en-US");
+      session.current = { id: "session", agent: "codex" } as SessionController["current"];
+      session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+      render(<View />);
+      await waitFor(() => expect(clientRequest).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.queryByText("Branch at creation")).not.toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "More details" }));
+      expect(screen.queryByText("Branch at creation")).not.toBeInTheDocument();
+      expect(screen.queryByText(/native Codex thread metadata/i)).not.toBeInTheDocument();
+      expect(clientRequest).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("disables workspace and session ID copy buttons without throwing when Clipboard API is unavailable, and ignores write rejections", async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const restoreClipboard = () => {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    };
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.selected = "sess_copy_01";
+    session.current = {
+      id: "sess_copy_01",
+      agent: "claude-code",
+      workspace_id: "ws-1",
+    } as SessionController["current"];
+    session.currentWorkspace = {
+      id: "ws-1",
+      name: "agentkib",
+      path: "/workspace/agentkib",
+    } as SessionController["currentWorkspace"];
+
+    try {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      const unavailableView = render(<View />);
+      expect(screen.getByText("/workspace/agentkib")).toBeVisible();
+      expect(screen.getByText("sess_copy_01")).toBeVisible();
+
+      const copyWorkspace = screen.getByRole("button", { name: "Copy Workspace" });
+      const copySessionId = screen.getByRole("button", { name: "Copy Session ID" });
+      expect(copyWorkspace).toBeDisabled();
+      expect(copySessionId).toBeDisabled();
+      expect(copyWorkspace).not.toHaveAttribute("title");
+      expect(copySessionId).not.toHaveAttribute("title");
+      expect(() => fireEvent.click(copyWorkspace)).not.toThrow();
+      expect(() => fireEvent.click(copySessionId)).not.toThrow();
+      expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+      unavailableView.unmount();
+
+      const writeText = vi.fn().mockRejectedValueOnce(new Error("Clipboard permission denied"));
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      render(<View />);
+      const activeCopySessionId = screen.getByRole("button", { name: "Copy Session ID" });
+      expect(activeCopySessionId).toBeEnabled();
+      fireEvent.click(activeCopySessionId);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("sess_copy_01"));
+      expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+    } finally {
+      restoreClipboard();
+    }
   });
 });

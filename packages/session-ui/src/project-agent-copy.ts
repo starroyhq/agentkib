@@ -22,8 +22,21 @@ export type ProjectAgentCopy = {
   confirm: string;
   cancel: string;
   summary: (workers: number, pending: number) => string;
+  summaryWithRunning: (workers: number, running: number) => string;
+  pausedSummary: (workers: number) => string;
+  pendingReportsLine: (pending: number) => string;
+  workersSectionTitle: string;
   none: string;
   open: string;
+  openSession: string;
+  workerDetails: string;
+  workerMoreActions: (name: string) => string;
+  leadMoreActions: string;
+  detailModel: string;
+  detailLocation: string;
+  detailLastReport: string;
+  detailTask: string;
+  detailRole: string;
   pause: string;
   resume: string;
   pausedBadge: string;
@@ -49,6 +62,7 @@ export type ProjectAgentCopy = {
   executionTerminal: string;
   executionExternal: string;
   roleEdit: string;
+  setRole: string;
   roleEditTitle: (workerName: string) => string;
   rolePresetsLabel: string;
   roleLabelField: string;
@@ -57,6 +71,7 @@ export type ProjectAgentCopy = {
   roleDescriptionPlaceholder: string;
   roleClear: string;
   roleChangesTitle: string;
+  roleChangesHeading: (count: number) => string;
   roleActorUser: string;
   roleActorProjectAgent: string;
   roleChangedSet: (actor: string, worker: string, label: string) => string;
@@ -92,8 +107,22 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "取消",
     summary: (workers, pending) =>
       `${workers} 个 Worker${pending ? ` · ${pending} 条汇报待送达` : ""}`,
+    summaryWithRunning: (workers, running) =>
+      `${workers} 个 Worker${running > 0 ? ` · ${running} 运行中` : ""}`,
+    pausedSummary: (workers) => `${workers} 个 Worker · 委派已暂停`,
+    pendingReportsLine: (pending) => `${pending} 条汇报待送达`,
+    workersSectionTitle: "Worker 名单",
     none: "在桌面会话目录中指派 Worker。",
     open: "打开",
+    openSession: "打开会话",
+    workerDetails: "查看详情",
+    workerMoreActions: (name) => `${name} 更多操作`,
+    leadMoreActions: "项目 Agent 更多操作",
+    detailModel: "模型与档位",
+    detailLocation: "运行位置",
+    detailLastReport: "最近汇报",
+    detailTask: "当前任务",
+    detailRole: "职责说明",
     pause: "暂停委派",
     resume: "恢复委派",
     pausedBadge: "已暂停",
@@ -118,6 +147,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     executionTerminal: "终端",
     executionExternal: "外部",
     roleEdit: "职责",
+    setRole: "设置职责…",
     roleEditTitle: (workerName) => `${workerName} · 职责`,
     rolePresetsLabel: "预设",
     roleLabelField: "标签",
@@ -126,6 +156,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     roleDescriptionPlaceholder: "描述该 Worker 的职责边界",
     roleClear: "清除职责",
     roleChangesTitle: "职责变更记录",
+    roleChangesHeading: (count) => `职责变更记录（${count}）`,
     roleActorUser: "你",
     roleActorProjectAgent: "项目 Agent",
     roleChangedSet: (actor, worker, label) =>
@@ -183,8 +214,22 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "取消",
     summary: (workers, pending) =>
       `${workers} 個 Worker${pending ? ` · ${pending} 則回報待送達` : ""}`,
+    summaryWithRunning: (workers, running) =>
+      `${workers} 個 Worker${running > 0 ? ` · ${running} 執行中` : ""}`,
+    pausedSummary: (workers) => `${workers} 個 Worker · 委派已暫停`,
+    pendingReportsLine: (pending) => `${pending} 則回報待送達`,
+    workersSectionTitle: "Worker 名單",
     none: "在桌面對話目錄中指派 Worker。",
     open: "開啟",
+    openSession: "開啟對話",
+    workerDetails: "檢視詳情",
+    workerMoreActions: (name) => `${name} 更多操作`,
+    leadMoreActions: "專案 Agent 更多操作",
+    detailModel: "模型與檔位",
+    detailLocation: "執行位置",
+    detailLastReport: "最近回報",
+    detailTask: "目前工作",
+    detailRole: "職責說明",
     pause: "暫停委派",
     resume: "恢復委派",
     pausedBadge: "已暫停",
@@ -209,6 +254,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     executionTerminal: "終端",
     executionExternal: "外部",
     roleEdit: "職責",
+    setRole: "設定職責…",
     roleEditTitle: (workerName) => `${workerName} · 職責`,
     rolePresetsLabel: "預設",
     roleLabelField: "標籤",
@@ -217,6 +263,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     roleDescriptionPlaceholder: "描述該 Worker 的職責邊界",
     roleClear: "清除職責",
     roleChangesTitle: "職責變更記錄",
+    roleChangesHeading: (count) => `職責變更紀錄（${count}）`,
     roleActorUser: "你",
     roleActorProjectAgent: "專案 Agent",
     roleChangedSet: (actor, worker, label) =>
@@ -276,8 +323,22 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "キャンセル",
     summary: (workers, pending) =>
       `ワーカー ${workers} 件${pending ? ` · 未送信の報告 ${pending} 件` : ""}`,
+    summaryWithRunning: (workers, running) =>
+      `ワーカー ${workers} 件${running > 0 ? ` · ${running} 件実行中` : ""}`,
+    pausedSummary: (workers) => `ワーカー ${workers} 件 · 委任を一時停止中`,
+    pendingReportsLine: (pending) => `未送信の報告 ${pending} 件`,
+    workersSectionTitle: "ワーカー一覧",
     none: "デスクトップの会話一覧でワーカーを割り当ててください。",
     open: "開く",
+    openSession: "会話を開く",
+    workerDetails: "詳細を表示",
+    workerMoreActions: (name) => `${name} のその他の操作`,
+    leadMoreActions: "プロジェクト Agent のその他の操作",
+    detailModel: "モデルと設定",
+    detailLocation: "実行場所",
+    detailLastReport: "最終報告",
+    detailTask: "現在のタスク",
+    detailRole: "役割の説明",
     pause: "委任を一時停止",
     resume: "委任を再開",
     pausedBadge: "一時停止中",
@@ -302,6 +363,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     executionTerminal: "ターミナル",
     executionExternal: "外部",
     roleEdit: "役割",
+    setRole: "役割を設定…",
     roleEditTitle: (workerName) => `${workerName} · 役割`,
     rolePresetsLabel: "プリセット",
     roleLabelField: "役割名",
@@ -310,6 +372,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     roleDescriptionPlaceholder: "このワーカーの担当範囲を記述",
     roleClear: "役割をクリア",
     roleChangesTitle: "役割の変更履歴",
+    roleChangesHeading: (count) => `役割の変更履歴（${count}）`,
     roleActorUser: "あなた",
     roleActorProjectAgent: "プロジェクト Agent",
     roleChangedSet: (actor, worker, label) => `${actor}が ${worker} の役割を「${label}」に設定`,
@@ -368,8 +431,23 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     cancel: "Cancel",
     summary: (workers, pending) =>
       `${workers} ${workers === 1 ? "worker" : "workers"}${pending ? ` · ${pending} ${pending === 1 ? "report" : "reports"} waiting` : ""}`,
+    summaryWithRunning: (workers, running) =>
+      `${workers} ${workers === 1 ? "worker" : "workers"}${running > 0 ? ` · ${running} running` : ""}`,
+    pausedSummary: (workers) =>
+      `${workers} ${workers === 1 ? "worker" : "workers"} · Delegation paused`,
+    pendingReportsLine: (pending) => `${pending} ${pending === 1 ? "report" : "reports"} waiting`,
+    workersSectionTitle: "Workers",
     none: "Assign workers from the desktop session directory.",
     open: "Open",
+    openSession: "Open session",
+    workerDetails: "Details",
+    workerMoreActions: (name) => `More actions for ${name}`,
+    leadMoreActions: "Project Agent actions",
+    detailModel: "Model",
+    detailLocation: "Execution",
+    detailLastReport: "Last report",
+    detailTask: "Task",
+    detailRole: "Role",
     pause: "Pause delegation",
     resume: "Resume delegation",
     pausedBadge: "Paused",
@@ -394,6 +472,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     executionTerminal: "Terminal",
     executionExternal: "External",
     roleEdit: "Role",
+    setRole: "Set role…",
     roleEditTitle: (workerName) => `${workerName} · Role`,
     rolePresetsLabel: "Presets",
     roleLabelField: "Label",
@@ -402,6 +481,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     roleDescriptionPlaceholder: "Describe this Worker's responsibilities and boundaries",
     roleClear: "Clear role",
     roleChangesTitle: "Role activity",
+    roleChangesHeading: (count) => `Role changes (${count})`,
     roleActorUser: "You",
     roleActorProjectAgent: "Project Agent",
     roleChangedSet: (actor, worker, label) => `${actor} set ${worker}'s role to “${label}”`,
@@ -451,6 +531,30 @@ function projectAgentLocale(locale: string) {
 
 export function projectAgentCopy(locale: string): ProjectAgentCopy {
   return copy[projectAgentLocale(locale)];
+}
+
+/** Compact relative time for Worker rows (`刚刚`/`3m`/`1h`/`2d` etc.), without absolute dates. */
+export function formatShortRelativeTime(locale: string, iso: string, nowMs = Date.now()): string {
+  const timestamp = Date.parse(iso);
+  if (!Number.isFinite(timestamp)) return "";
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
+  const resolved = projectAgentLocale(locale);
+  if (elapsedSeconds < 60) {
+    if (resolved === "zh-CN") return "刚刚";
+    if (resolved === "zh-Hant") return "剛剛";
+    if (resolved === "ja-JP") return "たった今";
+    return "now";
+  }
+  const minutes = Math.floor(elapsedSeconds / 60);
+  if (minutes < 60) {
+    return resolved === "ja-JP" ? `${minutes}分` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return resolved === "ja-JP" ? `${hours}時間` : `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  return resolved === "ja-JP" ? `${days}日` : `${days}d`;
 }
 
 export function workerModelSummary(locale: string, settings: WorkerModelSettings) {

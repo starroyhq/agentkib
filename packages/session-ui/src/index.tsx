@@ -128,11 +128,21 @@ export {
 } from "./conversation/sessions/session-composer-controls";
 export { PendingCenter, type PendingCenterCopy } from "./conversation/sessions/pending-center";
 export { UserTodoProvider, useUserTodos } from "./user-todo/use-user-todos";
-export { UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
+export {
+  useUserTodoItemState,
+  userTodoReceiptWord,
+  type UserTodoAction,
+  type UserTodoFeedback,
+} from "./user-todo/use-user-todo-item-state";
+export { UserTodoCard } from "./user-todo/user-todo-card";
+export { compareUserTodos, UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
 export { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 export { userTodoCopy } from "./user-todo/user-todo-copy";
 export { publishUserTodoUpdate } from "./user-todo/user-todo-observation";
-export { SessionDetailsDialog } from "./conversation/catalog/session-details-dialog";
+export {
+  SessionDetailsDialog,
+  SessionInfoGroup,
+} from "./conversation/catalog/session-details-dialog";
 export {
   SessionManagementRowMenu,
   SessionPinnedMark,
@@ -557,7 +567,11 @@ export { SessionActivitiesProvider, SessionActivityButton } from "./session-acti
 export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 
-export { projectAgentCopy, type ProjectAgentCopy } from "./project-agent-copy";
+export {
+  formatShortRelativeTime,
+  projectAgentCopy,
+  type ProjectAgentCopy,
+} from "./project-agent-copy";
 export {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,

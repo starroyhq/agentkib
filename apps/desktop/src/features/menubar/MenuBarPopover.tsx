@@ -1,9 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Button } from "@agentkib/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, MoreHorizontal, Plus, Power, Settings } from "lucide-react";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
-import { homeSessionCopy } from "@agentkib/session-ui";
+import {
+  homeSessionCopy,
+  publishUserTodoUpdate,
+  useUserTodos,
+  type HomeListGroups,
+} from "@agentkib/session-ui";
+import type { UserTodoEntry } from "@agentkib/web-client";
 import { cn } from "cn";
 import { Skeleton } from "@/components/ui/skeleton";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
@@ -23,12 +37,18 @@ import {
   useQuotaSnapshot,
 } from "@/features/quota/quota-query";
 import { useConversationCatalog } from "@/features/sessions/conversation-catalog";
+import { useDesktopConversationWindow } from "@/features/sessions/DesktopConversationWindow";
 import { sessionGroupLabels } from "@/features/sessions/session-catalog";
 import { sessionTitlePreview } from "@/features/sessions/session-preview-titles";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
 import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
-import { filterMenuBarReview, MenuBarSessions } from "./menubar-sessions";
+import {
+  filterMenuBarReview,
+  MAX_POPOVER_PRIORITY_ITEMS,
+  MenuBarSessions,
+} from "./menubar-sessions";
+import { selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
 import {
   usePopoverHeight,
   usePopoverMaterial,
@@ -39,10 +59,67 @@ import "./menubar-popover.css";
 
 type Session = ConversationSessionSummary;
 
+const EMPTY_SESSION_GROUPS: HomeListGroups<Session> = {
+  needsYou: [],
+  running: [],
+  review: [],
+  recent: [],
+};
+
 const openMain = (request?: AppNavigationRequest) =>
   void desktopApi()
     .shell.openMain(request)
     .catch(() => undefined);
+
+export type ScrollFade = "none" | "top" | "bottom" | "both";
+
+export function computeScrollFade({
+  scrollTop,
+  clientHeight,
+  scrollHeight,
+}: {
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): ScrollFade {
+  if (clientHeight <= 0 || scrollHeight <= clientHeight + 1) return "none";
+  const top = scrollTop > 1;
+  const bottom = scrollTop + clientHeight < scrollHeight - 1;
+  if (top && bottom) return "both";
+  if (top) return "top";
+  if (bottom) return "bottom";
+  return "none";
+}
+
+function useScrollFade(
+  scrollRef: RefObject<HTMLDivElement | null>,
+  contentRef: RefObject<HTMLDivElement | null>,
+  opened: number,
+): ScrollFade {
+  const [fade, setFade] = useState<ScrollFade>("none");
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const sync = () => {
+      const next = computeScrollFade(scroller);
+      setFade((current) => (current === next ? current : next));
+    };
+    sync();
+    scroller.addEventListener("scroll", sync, { passive: true });
+    window.addEventListener("resize", sync);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : undefined;
+    observer?.observe(scroller);
+    if (contentRef.current) observer?.observe(contentRef.current);
+    return () => {
+      scroller.removeEventListener("scroll", sync);
+      window.removeEventListener("resize", sync);
+      observer?.disconnect();
+    };
+  }, [scrollRef, contentRef, opened]);
+
+  return fade;
+}
 
 /**
  * Slim menu bar popover (P24 Option 1 + D26):
@@ -60,6 +137,8 @@ export function MenuBarPopover() {
   const controlled = hasDesktopConversation();
   const catalog = useConversationCatalog(open && indexEnabled, indexEnabled);
   const replies = useHomeReplies(catalog.sessions);
+  const userTodos = useUserTodos();
+  const windowClient = useDesktopConversationWindow()?.client;
   const queryClient = useQueryClient();
   const workspacesQuery = useHomeWorkspaces();
   const workspaces = useMemo(() => workspacesQuery.data ?? [], [workspacesQuery.data]);
@@ -90,12 +169,13 @@ export function MenuBarPopover() {
     },
   );
 
-  // Each opening reads workspaces and remote status again; sessions follow the catalog while open.
+  // Each opening reads workspaces, remote status, and user todos again; sessions follow the catalog while open.
   useEffect(() => {
     if (!open) return;
     void queryClient.invalidateQueries({ queryKey: homeKeys.workspaces() });
     void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() });
-  }, [open, queryClient]);
+    if (windowClient) publishUserTodoUpdate(windowClient, "refresh");
+  }, [open, queryClient, windowClient]);
 
   // Escape closes nested overlays (`⋯` menu, then quota panel) before hiding the popover.
   useEffect(() => {
@@ -157,6 +237,10 @@ export function MenuBarPopover() {
   }, [catalog.sessions, replies.unconfirmed, replies.answered]);
 
   const filteredReview = useMemo(() => filterMenuBarReview(groups.review), [groups.review]);
+  const activeTodos = useMemo(
+    () => selectMenuBarTodos(userTodos?.summary?.entries ?? []),
+    [userTodos?.summary?.entries],
+  );
 
   const labels = useMemo(
     () =>
@@ -170,10 +254,27 @@ export function MenuBarPopover() {
       ]),
     [catalog.sessions, workspaces, tr],
   );
-  // The first approval opens as a card each time the popover opens, until the person folds it or
-  // opens another; a choice holds for the opening it was made in.
+  const sessionNotice: ReactNode = !indexEnabled ? (
+    <Notice text={tr("menubar.indexOff")} />
+  ) : !catalog.usable ? (
+    catalog.error !== undefined && !catalog.refreshing ? (
+      <Notice text={localizeMessage(catalog.error) || tr("home.continuationsError")} />
+    ) : (
+      <Placeholder />
+    )
+  ) : undefined;
+
+  // The first visible approval (below pinned todos) opens as a card each time the popover opens,
+  // until the person folds it or opens another; a choice holds for the opening it was made in.
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
-  const firstApproval = groups.needsYou.find(({ need }) => need === "approval")?.session.id;
+  const visibleNeedsYouSlots = Math.max(
+    0,
+    MAX_POPOVER_PRIORITY_ITEMS - Math.min(activeTodos.length, MAX_POPOVER_PRIORITY_ITEMS),
+  );
+  const firstApproval = sessionNotice
+    ? undefined
+    : groups.needsYou.slice(0, visibleNeedsYouSlots).find(({ need }) => need === "approval")
+        ?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const describe = (session: Session) => ({
     title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
@@ -187,25 +288,53 @@ export function MenuBarPopover() {
   const quotaBusy = refreshJob?.state === "queued" || refreshJob?.state === "running";
 
   const top = useRef<HTMLDivElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const bottom = useRef<HTMLElement>(null);
   usePopoverHeight(top, list, bottom, menuRef, menuOpen);
+  const scrollFade = useScrollFade(scroll, list, opened);
+  const effectiveScrollFade: ScrollFade = material === "solid" ? "none" : scrollFade;
 
   const openSession = (session: Session) =>
     openMain({ page: "sessions", session_id: session.id, configure_popover: false });
-  const attention = groups.needsYou.length + groups.running.length + filteredReview.length;
+  const openTodoSource = (todo: UserTodoEntry) => {
+    if (todo.source.state !== "deleted" && todo.source.sessionId) {
+      const turnId = todo.source.turnId?.trim();
+      openMain({
+        page: "sessions",
+        session_id: todo.source.sessionId,
+        ...(turnId ? { turn_id: turnId } : {}),
+        configure_popover: false,
+      });
+      return;
+    }
+    openMain({ page: "home", configure_popover: false });
+  };
+  const todosModel: MenuBarTodosModel | undefined =
+    userTodos && activeTodos.length > 0
+      ? {
+          entries: activeTodos,
+          canWrite: userTodos.canWrite,
+          busy: userTodos.busy,
+          feedback: userTodos.feedback,
+          sourceSession: (todo) =>
+            todo.source.sessionId
+              ? catalog.sessions.find(({ id }) => id === todo.source.sessionId)
+              : undefined,
+          workspaceName: (todo) => workspaces.find(({ id }) => id === todo.workspaceId)?.name,
+          onChoose: (todo, optionId) => {
+            void userTodos.mutate(todo, { action: "choose", optionId });
+          },
+          onOpenSource: openTodoSource,
+        }
+      : undefined;
+  const attention =
+    groups.needsYou.length + activeTodos.length + groups.running.length + filteredReview.length;
 
   let content: ReactNode;
   if (!runtime) content = <Placeholder />;
-  else if (!indexEnabled) content = <Notice text={tr("menubar.indexOff")} />;
-  else if (!catalog.usable)
-    content =
-      catalog.error !== undefined && !catalog.refreshing ? (
-        <Notice text={localizeMessage(catalog.error) || tr("home.continuationsError")} />
-      ) : (
-        <Placeholder />
-      );
-  else if (!attention)
+  else if (sessionNotice && !todosModel) content = sessionNotice;
+  else if (!sessionNotice && !attention)
     content = (
       <div className="grid justify-items-center gap-2 px-6 py-5 text-center">
         <span className="menubar-badge-success grid size-9 place-items-center rounded-full">
@@ -216,17 +345,24 @@ export function MenuBarPopover() {
     );
   else
     content = (
-      <MenuBarSessions
-        groups={groups}
-        describe={describe}
-        replies={controlled ? replies : undefined}
-        workspacePath={(session) => workspaces.find(({ id }) => id === session.workspace_id)?.path}
-        expanded={shownExpanded}
-        runningExpanded={runningExpanded}
-        onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
-        onExpand={(id) => setExpanded({ opened, id })}
-        onOpen={openSession}
-      />
+      <>
+        <MenuBarSessions
+          groups={sessionNotice ? EMPTY_SESSION_GROUPS : groups}
+          todos={todosModel}
+          describe={describe}
+          replies={controlled ? replies : undefined}
+          workspacePath={(session) =>
+            workspaces.find(({ id }) => id === session.workspace_id)?.path
+          }
+          expanded={shownExpanded}
+          runningExpanded={runningExpanded}
+          onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
+          onExpand={(id) => setExpanded({ opened, id })}
+          onOpen={openSession}
+          onOpenHome={() => openMain({ page: "home", configure_popover: false })}
+        />
+        {sessionNotice}
+      </>
     );
 
   const canCreateNewSession = indexEnabled && controlled;
@@ -353,11 +489,15 @@ export function MenuBarPopover() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div
+        ref={scroll}
+        data-scroll-fade={effectiveScrollFade}
+        className="menubar-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      >
         <div ref={list}>{content}</div>
       </div>
 
-      <footer ref={bottom} className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+      <footer ref={bottom} className="menubar-footer flex items-center gap-2 px-3 pb-2.5 pt-1">
         <Button
           variant="bare"
           size="content"

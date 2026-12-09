@@ -24,6 +24,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_METHODS } from "../electron/generated/runtime-protocol";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
+import { parseRemoteCatalog } from "../src/features/remote/remote-payload";
 import { WebAccessService } from "../electron/main/web/service";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -1408,7 +1409,9 @@ describe("managed directory ownership", () => {
     const paired = await f.pairedCatalog();
     const aliases = new Set(managed.indexedSessionIds);
     expect(paired.filter((record) => aliases.has(record.id))).toHaveLength(1);
-    expect(paired.find((record) => aliases.has(record.id))?.origin).toBe("interactive");
+    const pairedRow = paired.find((record) => aliases.has(record.id));
+    expect(pairedRow?.origin).toBe("interactive");
+    expect(pairedRow?.indexedSessionIds).toEqual([...aliases].filter((id) => id !== pairedRow?.id));
     expect(
       paired.find((record) => record.id === f.store.sessions.id("codex", fork))
         ?.forked_from_session_id,
@@ -1422,7 +1425,6 @@ describe("managed directory ownership", () => {
       "private-parent",
       "private-snapshot",
       "executionMode",
-      "indexedSessionIds",
     ])
       expect(encoded).not.toContain(privateField);
     expect(
@@ -1496,7 +1498,12 @@ describe("managed directory ownership", () => {
     const [visible] = displayed;
     const hidden = ids.find((id) => id !== visible.id)!;
 
-    await f.startRemote();
+    const peerCatalog = await f.startRemote();
+    const reply = await peerCatalog();
+    expect(JSON.stringify(reply)).not.toContain(f.owner.id);
+    expect(parseRemoteCatalog(reply).sessions.find(({ id }) => id === visible.id)).toMatchObject({
+      indexedSessionIds: [hidden],
+    });
     const readIndex = vi.spyOn(f.index, "read");
     const listIndex = vi.spyOn(f.store.sessions, "list");
     const readEvents = vi.spyOn(f.readers, "events");

@@ -1084,6 +1084,7 @@ export class SessionReaders {
       codexDirectory: string;
       imageScanBudget?: { remainingBytes: number };
       codexManagedMessageIds?: boolean;
+      codexRolloutVerified?: (identity: string) => void;
     },
     retain = true,
   ): Promise<ConversationEventPage> {
@@ -1098,6 +1099,7 @@ export class SessionReaders {
         options.codexDirectory,
         "session-unavailable",
       );
+      const verifyTranscript = options.codexRolloutVerified && source.captureTranscriptIdentity?.();
       const page = await this.#readEvents(
         { ...source.native, cwd: source.cwd },
         workspace,
@@ -1109,6 +1111,7 @@ export class SessionReaders {
         options.codexManagedMessageIds,
       );
       source.verify();
+      if (verifyTranscript) options.codexRolloutVerified?.(verifyTranscript());
       return page;
     }
     if (reader?.nativeWorkspaceSource) {

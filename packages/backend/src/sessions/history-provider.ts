@@ -88,6 +88,7 @@ type NativeSource = {
 type DirectorySource = NativeSource & {
   cwd: string;
   verify(): void;
+  captureTranscriptIdentity?(): () => string;
 };
 
 type IndexedImageSource = HistorySource & {

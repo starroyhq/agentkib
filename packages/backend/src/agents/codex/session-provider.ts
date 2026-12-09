@@ -8170,6 +8170,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const nativePrefix = "codex-native-v1:";
     if (request.cursor && nativeHistory !== request.cursor.startsWith(nativePrefix))
       throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    let nativeScope: string | undefined;
     let events: {
       events: Array<Record<string, unknown>>;
       next_cursor: string | null;
@@ -8189,12 +8190,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workspace,
         request.cursor?.slice(nativePrefix.length) ?? null,
         request.limit,
-        { codexDirectory: cwd, codexManagedMessageIds: true },
+        {
+          codexDirectory: cwd,
+          codexManagedMessageIds: true,
+          codexRolloutVerified: (file) => {
+            nativeScope = this.#managedHistory.observeRollout(managed, file);
+          },
+        },
         request.retainCursor !== false,
       );
       events = {
         ...page,
-        events: this.#managedHistory.rows(this.host.dataDir, managed, page.events),
+        events: this.#managedHistory.rows(this.host.dataDir, managed, page.events, nativeScope),
         next_cursor: page.next_cursor ? nativePrefix + page.next_cursor : null,
       };
     } else {
@@ -8302,7 +8309,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     )
       throw new Error("session-unavailable");
     this.#assertManagedHome(latest);
-    const scope = managed.native_id && this.#managedHistory.sourceScope(managed);
+    const scope = managed.native_id && (nativeScope ?? this.#managedHistory.sourceScope(managed));
     return scope ? { ...events, block_source_scope: scope } : events;
   }
 

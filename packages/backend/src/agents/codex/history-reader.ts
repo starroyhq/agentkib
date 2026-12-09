@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import type { ConversationBlockIdentity, SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedEventIdentities } from "../../managed-ledger";
+import { isReparseOrSymlink } from "../../native-files";
 import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
@@ -34,6 +35,7 @@ type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
 >;
+type ManagedRolloutScope = { binding: string; scope: string; identity?: string };
 
 function managedMessageScope(record: ManagedMessageScope) {
   return JSON.stringify([
@@ -46,13 +48,14 @@ function managedMessageScope(record: ManagedMessageScope) {
 }
 
 function managedMessageKey(
-  record: ManagedMessageScope,
+  nativeId: ManagedMessageScope["native_id"],
+  sourceScope: string,
   id: unknown,
   turnId: unknown,
   kind: unknown,
 ) {
   if (
-    !record.native_id ||
+    !nativeId ||
     typeof id !== "string" ||
     id.length > 256 ||
     typeof turnId !== "string" ||
@@ -60,12 +63,21 @@ function managedMessageKey(
     (kind !== "user-message" && kind !== "agent-message")
   )
     return undefined;
-  return JSON.stringify([managedMessageScope(record), turnId, kind, id]);
+  return JSON.stringify([sourceScope, turnId, kind, id]);
+}
+
+function rolloutFileIdentity(file: string): string {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || isReparseOrSymlink(file, stat))
+    throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+  return JSON.stringify([pathIdentity(file), `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`]);
 }
 
 /** Continue using the ID already exposed by history or live preview in this runtime. */
 export class ManagedCodexHistory {
   #choices = new Map<string, ManagedMessageChoice | null>();
+  #rollouts = new Map<string, ManagedRolloutScope>();
+  #rolloutRevision = 0;
 
   #identitySecret = randomBytes(32);
 
@@ -78,15 +90,35 @@ export class ManagedCodexHistory {
       .toString("base64url");
   }
 
-  sourceScope(record: ManagedMessageScope): string {
-    return this.#token("scope:", managedMessageScope(record));
+  #rollout(record: ManagedMessageScope): ManagedRolloutScope {
+    const binding = managedMessageScope(record);
+    const previous = this.#rollouts.get(record.id);
+    if (previous?.binding === binding) return previous;
+    const rollout = { binding, scope: this.#token("scope:", binding) };
+    this.#rollouts.set(record.id, rollout);
+    return rollout;
   }
 
-  #blockIdentity(record: ManagedMessageScope, key: string): ConversationBlockIdentity {
-    // The verified native thread and its managed binding define the scope.
+  sourceScope(record: ManagedMessageScope): string {
+    return this.#rollout(record).scope;
+  }
+
+  observeRollout(record: ManagedMessageScope, identity: string): string {
+    const rollout = this.#rollout(record);
+    // The first indexed rollout belongs to the same history as the live ledger.
+    if (rollout.identity !== undefined && rollout.identity !== identity)
+      rollout.scope = this.#token(
+        "scope:",
+        JSON.stringify([rollout.binding, ++this.#rolloutRevision]),
+      );
+    rollout.identity = identity;
+    return rollout.scope;
+  }
+
+  #blockIdentity(scope: string, key: string): ConversationBlockIdentity {
     // Separate UI identity from the row's transport ID, which may change on eviction.
     return {
-      scope: this.sourceScope(record),
+      scope,
       message: this.#token("message:", key),
       index: 0,
       kind: "text",
@@ -109,7 +141,12 @@ export class ManagedCodexHistory {
       this.#choices.delete(this.#choices.keys().next().value!);
   }
 
-  rows(dataDir: string, record: ManagedMessageScope, rows: ConversationEvent[]) {
+  rows(
+    dataDir: string,
+    record: ManagedMessageScope,
+    rows: ConversationEvent[],
+    scope = this.sourceScope(record),
+  ) {
     const candidates = rows.flatMap(({ codexManagedMessage }) =>
       codexManagedMessage ? [codexManagedMessage.itemId] : [],
     );
@@ -124,11 +161,11 @@ export class ManagedCodexHistory {
     return rows.map(({ codexManagedMessage, ...event }) => {
       if (!codexManagedMessage || codexManagedMessage.turnId !== event.turn_id) return event;
       const { itemId, turnId } = codexManagedMessage;
-      const key = managedMessageKey(record, itemId, turnId, event.kind);
+      const key = managedMessageKey(record.native_id, scope, itemId, turnId, event.kind);
       if (key === undefined) return event;
       const choice = this.#choice(key);
       const identity = managed?.get(itemId);
-      const block_identity = this.#blockIdentity(record, key);
+      const block_identity = this.#blockIdentity(scope, key);
       // Older readers still get the verified image references in live upserts.
       // A newer history read can renew an expired reference or explicitly clear it.
       if (choice && event.images !== undefined) {
@@ -154,11 +191,12 @@ export class ManagedCodexHistory {
   }
 
   liveItem(record: ManagedMessageScope, event: Record<string, unknown>) {
-    const key = managedMessageKey(record, event.id, event.turn_id, event.kind);
+    const scope = this.sourceScope(record);
+    const key = managedMessageKey(record.native_id, scope, event.id, event.turn_id, event.kind);
     if (key === undefined) return event;
     const choice = this.#choice(key);
     if (choice === null) this.#choices.delete(key); // A durable item has replaced the preview.
-    const block_identity = this.#blockIdentity(record, key);
+    const block_identity = this.#blockIdentity(scope, key);
     if (!choice || choice.id === event.id) return { ...event, block_identity };
     const { id, images, attachment_count } = choice;
     return {
@@ -172,11 +210,12 @@ export class ManagedCodexHistory {
 
   preview(record: ManagedMessageScope, params: Record<string, unknown>) {
     const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
-    const key = managedMessageKey(record, itemId, params.turnId, "agent-message");
+    const scope = this.sourceScope(record);
+    const key = managedMessageKey(record.native_id, scope, itemId, params.turnId, "agent-message");
     if (key === undefined) return { itemId };
     const choice = this.#choice(key);
     if (choice === undefined) this.#remember(key, null);
-    return { itemId: choice?.id ?? itemId, block_identity: this.#blockIdentity(record, key) };
+    return { itemId: choice?.id ?? itemId, block_identity: this.#blockIdentity(scope, key) };
   }
 
   /** A full rollout message can arrive before the live preview for that same item. */
@@ -193,7 +232,13 @@ export class ManagedCodexHistory {
       return false;
     const params = value.params as Record<string, unknown>;
     if (params.threadId !== record.native_id) return false;
-    const key = managedMessageKey(record, params.itemId, params.turnId, "agent-message");
+    const key = managedMessageKey(
+      record.native_id,
+      this.sourceScope(record),
+      params.itemId,
+      params.turnId,
+      "agent-message",
+    );
     return key !== undefined && !!this.#choice(key);
   }
 }
@@ -294,15 +339,31 @@ export function createCodexHistoryReader({
           throw new Error("unverified-session-identity");
       };
       verify();
-      const source = codex
-        .list(null, { nativeRefs: [nativeRef] })
-        .sessions.find(
-          (candidate) =>
-            candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase() &&
-            candidate.session.origin !== "auxiliary",
-        );
+      const lookup = () =>
+        codex
+          .list(null, { nativeRefs: [nativeRef] })
+          .sessions.find(
+            (candidate) =>
+              candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase() &&
+              candidate.session.origin !== "auxiliary",
+          );
+      const source = lookup();
       if (!source) throw new Error(unavailable);
-      return { native: source.session, transcript: source.transcript, cwd, verify };
+      return {
+        native: source.session,
+        transcript: source.transcript,
+        cwd,
+        verify,
+        captureTranscriptIdentity() {
+          const before = rolloutFileIdentity(source.transcript);
+          return () => {
+            const current = lookup();
+            if (!current || rolloutFileIdentity(current.transcript) !== before)
+              throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+            return before;
+          };
+        },
+      };
     },
     async events({
       native,

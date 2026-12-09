@@ -1,7 +1,17 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +21,7 @@ import { builtinEnvironments } from "vitest/runtime";
 import {
   WebClient,
   type ConversationClientBridge,
+  type ConversationEventPage,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
 import { useSessionController } from "../src/features/sessions/conversation/desktop-session-controller";
@@ -21,6 +32,7 @@ import { ConversationReadStates } from "../../../packages/backend/src/conversati
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { readManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -132,9 +144,9 @@ function fixture() {
   }
   /** What Codex writes with the first message: the state row and the rollout header. */
   const rollout = path.join(home, "rollout.jsonl");
-  function writeRollout(headerId: string, entries: Record<string, unknown>[]) {
+  function writeRollout(headerId: string, entries: Record<string, unknown>[], file = rollout) {
     writeFileSync(
-      rollout,
+      file,
       [{ type: "session_meta", payload: { id: headerId, cwd: workspace } }, ...entries]
         .map((entry) => JSON.stringify(entry) + "\n")
         .join(""),
@@ -164,6 +176,16 @@ function fixture() {
     web,
     create,
     writeThread,
+    appendRollout(entry: Record<string, unknown>) {
+      appendFileSync(rollout, JSON.stringify(entry) + "\n");
+    },
+    replaceRollout(entries: Record<string, unknown>[], samePath: boolean) {
+      const replacement = path.join(home, "replacement.jsonl");
+      writeRollout(threadId, entries, replacement);
+      if (samePath) renameSync(replacement, rollout);
+      else
+        database.prepare("UPDATE threads SET rollout_path=? WHERE id=?").run(replacement, threadId);
+    },
     clearRollout: () => writeRollout(threadId, []),
     readStates,
     reopen() {
@@ -286,6 +308,174 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     await expect(
       f.web.request({ operation: "events", sessionId, limit: 50 }),
     ).resolves.toMatchObject({ events: expect.any(Array) });
+  });
+
+  it("keeps already displayed history when the rollout skips a damaged row", async () => {
+    const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+    cleanups.push(() => dom.teardown(globalThis));
+    const f = fixture();
+    const sessionId = await f.create();
+    const message = (id: string) => ({
+      type: "response_item",
+      payload: {
+        type: "message",
+        id,
+        role: "assistant",
+        phase: "final_answer",
+        content: [{ type: "output_text", text: id }],
+        internal_chat_message_metadata_passthrough: { turn_id: `turn-${id}` },
+      },
+    });
+    f.writeThread(threadId, [message("visible in snapshot"), message("previously verified")]);
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const reader = await selectedReader(sessionId, runtime);
+    const loaded = () => reader.view.result.current.page?.events.map(({ content }) => content);
+    expect(loaded()).toEqual(["previously verified"]);
+    const initialScope = reader.view.result.current.page?.block_source_scope;
+    expect(initialScope).toEqual(expect.any(String));
+
+    const rollout = path.join(f.root, "home", "rollout.jsonl");
+    const [header, kept] = readFileSync(rollout, "utf8").split("\n");
+    writeFileSync(rollout, `${header}\n${kept}\n{"type":"response_item","payload":\n`);
+    const partial = (await runtime.request({
+      operation: "events",
+      sessionId,
+      limit: 50,
+    })) as ConversationEventPage;
+    expect(partial).toMatchObject({
+      block_source_scope: initialScope,
+      next_cursor: null,
+      warnings: expect.arrayContaining(["TRANSCRIPT_DAMAGED_LINES"]),
+      events: [{ content: "visible in snapshot" }],
+    });
+
+    const hub = new SessionStreamHub(
+      "same-runtime",
+      async () => ({
+        live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
+        ...snapshotHistoryFromPage(partial, f.root, sessionId),
+      }),
+      () => {},
+    );
+    cleanups.push(() => hub.close());
+    const snapshot = await reader.receive(hub);
+    expect(loaded()).toContain("previously verified");
+    expect(loaded()).toContain("visible in snapshot");
+    expect(snapshot).toMatchObject({
+      blockSourceScope: initialScope,
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: [],
+    });
+  });
+
+  it.each(["different path", "same path"] as const)(
+    "retains history on append and retires the source when the rollout is replaced at a %s",
+    async (replacement) => {
+      const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+      cleanups.push(() => dom.teardown(globalThis));
+      const f = fixture();
+      const sessionId = await f.create();
+      const message = (label: string, index: number) => ({
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: `item-${index}`,
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: `${label} ${index}` }],
+          internal_chat_message_metadata_passthrough: { turn_id: `turn-${index}` },
+        },
+      });
+      const rows = (label: string) => Array.from({ length: 7 }, (_, i) => message(label, i + 1));
+      f.writeThread(threadId, rows("Old"));
+      await f.web.closeAsync();
+      const runtime = f.reopen();
+      const hub = new SessionStreamHub(
+        "same-runtime",
+        async () => ({
+          live: await runtime.request({ operation: "live", sessionId, experimentalEnabled: true }),
+          ...snapshotHistoryFromPage(
+            await runtime.request({ operation: "events", sessionId, limit: 1 }),
+            f.root,
+            sessionId,
+          ),
+        }),
+        () => {},
+      );
+      cleanups.push(() => hub.close());
+      const reader = await selectedReader(sessionId, runtime);
+      const first = await reader.receive(hub);
+      expect(first).toMatchObject({ preserveItemsOutsideCoverage: true });
+      await act(async () => reader.view.result.current.earlier());
+      const oldCursor = reader.view.result.current.page?.next_cursor;
+      expect(oldCursor).toEqual(expect.any(String));
+
+      f.appendRollout(message("Old", 8));
+      const appended = await reader.receive(hub);
+      expect(appended.blockSourceScope).toBe(first.blockSourceScope);
+      expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual(
+        expect.arrayContaining(["Old 7", "Old 8"]),
+      );
+
+      f.replaceRollout(rows("New"), replacement === "same path");
+      const reread = Promise.withResolvers<void>();
+      const request = runtime.request.bind(runtime);
+      vi.spyOn(runtime, "request").mockImplementation(async (input) => {
+        const value = await request(input);
+        if (input.operation === "events" && input.cursor === null) reread.resolve();
+        return value;
+      });
+      const next = await reader.receive(hub);
+      expect(next).toMatchObject({ preserveItemsOutsideCoverage: true });
+      expect(next.blockSourceScope).not.toBe(first.blockSourceScope);
+      await act(async () => reread.promise);
+      expect(reader.view.result.current.page?.block_source_scope).toBe(next.blockSourceScope);
+      expect(reader.view.result.current.page?.next_cursor).not.toBe(oldCursor);
+      expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual([
+        "New 7",
+      ]);
+      await act(async () => reader.view.result.current.earlier());
+      expect(reader.view.result.current.page?.events.map(({ content }) => content)).toEqual([
+        "New 4",
+        "New 5",
+        "New 6",
+        "New 7",
+      ]);
+    },
+  );
+
+  it("does not publish a native page if its indexed rollout changes during the read", async () => {
+    const f = fixture();
+    const sessionId = await f.create();
+    f.writeThread();
+    await f.web.closeAsync();
+    const runtime = f.reopen();
+    const request = { operation: "events", sessionId, limit: 1 };
+    const original = (await runtime.request(request)) as ConversationEventPage;
+    expect(original.block_source_scope).toEqual(expect.any(String));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = SessionPaging.prototype.readTranscript;
+    vi.spyOn(SessionPaging.prototype, "readTranscript").mockImplementationOnce(async function (
+      this: SessionPaging,
+      ...args
+    ) {
+      const page = await read.apply(this, args);
+      entered.resolve();
+      await release.promise;
+      return page;
+    });
+    const outdated = runtime.request(request);
+    const refused = expect(outdated).rejects.toThrow("history-source-changed");
+    await entered.promise;
+    f.replaceRollout([], false);
+    release.resolve();
+    await refused;
+    const latest = (await runtime.request(request)) as ConversationEventPage;
+    expect(latest.events).toEqual([]);
+    expect(latest.block_source_scope).toEqual(expect.any(String));
+    expect(latest.block_source_scope).not.toBe(original.block_source_scope);
   });
 
   it("replaces only the subscriber that receives a new verified host source", async () => {

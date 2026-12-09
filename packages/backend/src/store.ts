@@ -81,6 +81,7 @@ export class BackendStore {
               newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
           : undefined,
         {
+          explicitCatalog: () => this.workspaces.explicitCatalog(),
           attributableWorkspaces: () => {
             const visible = this.workspaces.catalogWorkspaceIds();
             return this.workspaces.registrations().filter(({ id }) => visible.has(id));

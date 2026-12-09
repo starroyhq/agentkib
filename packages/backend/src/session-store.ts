@@ -13,7 +13,7 @@ import type { IndexedCodexCandidate } from "./agents/codex/indexed-scope-change"
 import { agentSchema, parameters, type AGENTS } from "./rpc";
 import { canRetrySessionSource, parseSessionSourceReasons } from "./session-source-reasons";
 import { Sql, positive, type Row } from "./sql";
-import { canonicalize, isDirectory, pathIdentity } from "./paths";
+import { canonicalize, isDirectory, lexicalPathIdentity, pathIdentity } from "./paths";
 import { exists, withinLexical } from "./files";
 import { timestamp } from "./timestamps";
 import { compareUtf8, storedTime, utcNow } from "./workspaces";
@@ -30,6 +30,7 @@ export interface SessionOwner {
 type AttributableWorkspace = { id: string; path: string };
 export interface SessionStoreOwnership {
   attributableWorkspaces?: () => readonly AttributableWorkspace[];
+  explicitCatalog?: () => boolean;
   /** The currently assigned owner for each pinned indexed session ID. */
   pinnedWorkspaces?: () => ReadonlyMap<string, string>;
 }
@@ -397,11 +398,18 @@ export class SessionStore {
       ? [...this.ownership.attributableWorkspaces()].sort(
           (a, b) => b.path.length - a.path.length || compareUtf8(a.id, b.id),
         )
-      : this.sql
-          .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
-          .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }));
+      : this.registeredWorkspaces();
+  }
+  explicitCatalog(): boolean {
+    return this.ownership.explicitCatalog?.() === true;
+  }
+  registeredWorkspaces(): readonly AttributableWorkspace[] {
+    return this.sql
+      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
+      .map(({ id, canonical_path }) => ({ id: String(id), path: String(canonical_path) }));
   }
   owner(workspace: string, attributable?: readonly AttributableWorkspace[]): SessionOwner {
+    if (this.explicitCatalog()) return { id: workspace, aliases: [] };
     const root = sessionWorkspaceRoot(this.workspacePath(workspace));
     if (!root) return { id: workspace, aliases: [] };
     const rootIdentity = pathIdentity(root);
@@ -459,6 +467,12 @@ export class SessionStore {
       };
     });
     const indexed = storedTime(utcNow());
+    const explicit = this.explicitCatalog();
+    const directories = new Map<string, string>();
+    if (explicit && !collection)
+      for (const { cwd } of indexedSessions)
+        if (cwd && path.isAbsolute(cwd) && !directories.has(cwd))
+          directories.set(cwd, pathIdentity(cwd));
     const isCodex = agent === "codex";
     const probe = this.newlyIndexedChangesScope;
     const observers = [...this.#activityObservers].filter(([, agents]) => agents.has(agent));
@@ -471,7 +485,14 @@ export class SessionStore {
       // sidebar. Leave the old rows for reattachment or a live owner's scan.
       if (!collection && attributableIds && !attributableIds.has(workspace)) return false;
       const pinned = this.ownership.pinnedWorkspaces?.();
+      const registered = explicit
+        ? this.registeredWorkspaces().map(({ id, path }) => ({
+            id,
+            path: lexicalPathIdentity(path),
+          }))
+        : undefined;
       const ownerStillAttributable =
+        !explicit &&
         normalizedOwner &&
         (!attributableIds ||
           (attributableIds.has(normalizedOwner.id) &&
@@ -484,25 +505,45 @@ export class SessionStore {
       // One role snapshot governs every write in this scan, including rows the
       // provider omitted and rows that would otherwise move across tables.
       const pinnedIds = JSON.stringify(pinned ? [...pinned.keys()] : []);
-      prepared = indexedSessions.filter(({ id }) => {
+      const observedOwners = new Map<string, string | undefined>();
+      const observedOwner = (cwd: string | null | undefined) => {
+        if (!registered || !cwd) return undefined;
+        const directory = directories.get(cwd);
+        if (!directory) return undefined;
+        if (!observedOwners.has(directory))
+          observedOwners.set(
+            directory,
+            registered.find(({ path }) => withinLexical(directory, path))?.id,
+          );
+        return observedOwners.get(directory);
+      };
+      prepared = indexedSessions.filter(({ id, cwd }) => {
         const assignment = pinned?.get(id);
-        return assignment === undefined || assignment === owner.id || assignment === workspace;
+        if (assignment !== undefined) return assignment === owner.id || assignment === workspace;
+        const observed = observedOwner(cwd);
+        return observed === undefined || observed === owner.id;
       });
       // The deepest registered workspace owns a session. An enclosing workspace (such as the
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
       const nestedWorkspaces = collection
         ? []
-        : (catalog?.nestedWorkspaces?.filter((id) => !attributableIds || attributableIds.has(id)) ??
-          this.#nestedWorkspaces(workspace, owner, attributable));
+        : registered
+          ? this.#nestedWorkspaces(workspace, owner, registered, lexicalPathIdentity)
+          : (catalog?.nestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner, attributable));
       const nested = JSON.stringify(nestedWorkspaces);
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
       // Only a verified delta can explicitly move its previous nested row to
       // the enclosing workspace. Ordinary scans retain the nested-owner guard.
       const reparented = new Map<string, string>();
       if (catalog && nestedWorkspaces.length) {
-        for (const { id } of prepared) {
+        for (const { id, cwd } of prepared) {
           const previous = catalog.previous.get(id)?.workspace_id;
-          if (previous && nestedWorkspaces.includes(previous)) reparented.set(id, previous);
+          if (
+            previous &&
+            nestedWorkspaces.includes(previous) &&
+            (!explicit || observedOwner(cwd) === workspace)
+          )
+            reparented.set(id, previous);
         }
       }
       const priorActivity =
@@ -786,15 +827,16 @@ export class SessionStore {
     this.sql.run(`DELETE FROM ${table} WHERE ${replaceable}`, ...values, pinnedIds);
     return !!missing;
   }
-  /** Attributable workspaces strictly inside this one, except those merged into its owner. */
+  /** Registered workspaces strictly inside this one, except those merged into its owner. */
   #nestedWorkspaces(
     workspace: string,
     owner: SessionOwner,
     attributable?: readonly AttributableWorkspace[],
+    identity = pathIdentity,
   ): string[] {
     let base: string;
     try {
-      base = pathIdentity(this.workspacePath(workspace));
+      base = identity(this.workspacePath(workspace));
     } catch {
       return [];
     }
@@ -802,7 +844,7 @@ export class SessionStore {
     return (attributable ?? this.attributableWorkspaces())
       .filter(({ id, path }) => {
         if (merged.has(id)) return false;
-        const candidate = pathIdentity(path);
+        const candidate = identity(path);
         return candidate !== base && withinLexical(candidate, base);
       })
       .map(({ id }) => id);

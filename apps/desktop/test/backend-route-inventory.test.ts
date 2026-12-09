@@ -115,7 +115,7 @@ const probes: Record<string, Record<string, unknown>> = {
 };
 
 it("keeps the initialized method inventory complete during a split", () => {
-  expect(methods).toHaveLength(206);
+  expect(methods).toHaveLength(210);
 });
 
 it.each(methods)("routes %s to a handler", async (method) => {

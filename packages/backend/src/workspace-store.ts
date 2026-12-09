@@ -84,7 +84,10 @@ export class WorkspaceStore {
   /** Visibility drives enumeration. Registration and permission checks keep their full view. */
   catalogWorkspaceIds(authorized?: ReadonlySet<string>): Set<string> {
     const rows = this.#rows(
-      `SELECT id, canonical_path, repository_group_id, ${manualSource} AS manual FROM workspaces`,
+      `SELECT id, canonical_path, repository_group_id, ${manualSource} AS manual,
+        EXISTS (SELECT 1 FROM excluded_workspaces
+          WHERE excluded_workspaces.canonical_path = workspaces.canonical_path) AS excluded
+       FROM workspaces`,
     );
     if (!this.explicitCatalog())
       return new Set(
@@ -99,6 +102,7 @@ export class WorkspaceStore {
       rows.flatMap((row) => {
         const id = String(row.id);
         if (authorized && !authorized.has(id)) return [];
+        if (row.excluded === 1n && row.manual !== 1n) return [];
         const location = String(row.canonical_path);
         return row.manual === 1n ||
           linked.has(pathIdentity(location)) ||
@@ -230,18 +234,26 @@ export class WorkspaceStore {
   }
 
   excludeWorkspace(id: string): void {
-    const workspace = this.#rows(
-      "SELECT canonical_path FROM workspaces WHERE id = ? OR manifest_workspace_id = ? LIMIT 1",
-      id,
-      id,
-    )[0];
-    if (!workspace) throw new Error("Workspace does not exist");
     this.#writeRegistry(() => {
+      const workspace = this.#rows(
+        "SELECT id, canonical_path FROM workspaces WHERE id = ? OR manifest_workspace_id = ? ORDER BY id <> ? LIMIT 1",
+        id,
+        id,
+        id,
+      )[0];
+      if (!workspace) throw new Error("Workspace does not exist");
       this.#run(
         "INSERT OR REPLACE INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?)",
         String(workspace.canonical_path),
         storedTime(utcNow()),
       );
+      if (this.explicitCatalog()) {
+        this.#run(
+          "DELETE FROM workspace_sources WHERE workspace_id=? AND evidence='manual'",
+          String(workspace.id),
+        );
+        return false;
+      }
       return this.#run("DELETE FROM workspaces WHERE id = ?", id);
     }, Boolean);
   }
@@ -334,7 +346,7 @@ export class WorkspaceStore {
         !isDirectory(candidate.path) ||
         isProbeWorkspace(candidate.path) ||
         homes.has(identity) ||
-        excluded.has(identity)
+        (excluded.has(identity) && !manualPaths.has(identity))
       )
         continue;
       let group = grouped.get(identity);

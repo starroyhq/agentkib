@@ -128,6 +128,18 @@ export function queueActionGranted(
   );
 }
 
+/** Device grant for per-session host-advertised `queue-resume` on a managed inline queue. */
+export function queueResumeAccessGranted(
+  panel: SessionQueuePanel | undefined,
+  access?: Access | null,
+) {
+  return (
+    panel?.surface === "managed" &&
+    queueAccessGranted(access) &&
+    (!panel.serial || access?.device?.send === true)
+  );
+}
+
 export function canReadSessionQueue(
   panel: SessionQueuePanel | undefined,
   selected: string,

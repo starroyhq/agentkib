@@ -956,4 +956,38 @@ describe("P31 inline queue without whole-queue bay when stop-pauses-queue is ava
     expect(container.querySelector(".inline-queue-control")).not.toBeNull();
     expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
   });
+
+  it("keeps paused amber tone and disabled Resume queue button on older hosts when experimentalEnabled is false", async () => {
+    const read = deferred<SessionQueue>();
+    state = session({
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-pause": available,
+      "queue-resume": available,
+    });
+    state.access = { ...state.access!, experimentalEnabled: false };
+    state.live = {
+      ...state.live!,
+      status: "idle",
+      schedule: { paused: true, reason: "user", revision: 2 },
+    } as Session["live"];
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(read.promise);
+
+    const { container } = render(<SessionSendQueue session={state} agent="devin" />);
+    const payload: SessionQueue = {
+      sessionId: "session",
+      paused: true,
+      requiresResume: true,
+      data: [{ id: "item-1", status: "pending", text: "Paused older host row" }],
+    };
+    await act(async () => {
+      read.resolve(payload);
+      await read.promise;
+    });
+
+    const region = screen.getByRole("region", { name: "Queued messages" });
+    expect(region).toHaveAttribute("data-tone", "paused");
+    expect(container.querySelector(".inline-queue-control")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Resume queue" })).toBeDisabled();
+  });
 });

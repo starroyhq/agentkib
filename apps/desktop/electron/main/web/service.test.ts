@@ -1457,16 +1457,16 @@ describe("WebAccessService loopback security boundary", () => {
       workspaces: [...catalog.workspaces, { id: "other", name: "Other", path: "/projects/other" }],
       sessions: [
         {
-          ...catalog.sessions[0],
-          indexedSessionIds: ["withheld", "claimed-twice"],
-        },
-        { id: "withheld", workspace_id: "other", origin: "interactive" },
-        {
           id: "auxiliary",
           workspace_id: "workspace",
           origin: "auxiliary",
           indexedSessionId: "claimed-twice",
         },
+        {
+          ...catalog.sessions[0],
+          indexedSessionIds: ["withheld", "claimed-twice"],
+        },
+        { id: "withheld", workspace_id: "other", origin: "interactive" },
       ],
     };
     const events = {

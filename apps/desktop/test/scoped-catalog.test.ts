@@ -2,6 +2,7 @@
 import type { ScopeRegistry, ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import { catalogAliasOwners } from "../../../packages/backend/src/sessions/catalog-aliases";
 import {
   projectCatalog,
   readScopedCatalog,
@@ -172,6 +173,15 @@ describe("catalog scope proofs", () => {
   });
 });
 
+it("keeps a multiply claimed alias invalid in either catalog order", () => {
+  const first = { id: "first", indexedSessionId: "shared" };
+  const second = { id: "second", indexedSessionIds: ["shared"] };
+
+  expect(catalogAliasOwners([first, second]).get("shared")).toBeNull();
+  expect(catalogAliasOwners([second, first]).get("shared")).toBeNull();
+  expect(catalogAliasOwners([first, second, first]).get("shared")).toBeNull();
+});
+
 it("keeps only unambiguous aliases from the full peer catalog", () => {
   const registrations = [workspace("one"), workspace("two")];
   const lead = {
@@ -192,11 +202,11 @@ it("keeps only unambiguous aliases from the full peer catalog", () => {
     {
       workspaces: registrations,
       sessions: [
+        { ...session("different-agent", "one", "claude-code"), indexedSessionId: "claimed-twice" },
         lead,
         worker,
         hiddenWorker,
         { ...session("shadowed", "two"), indexedSessionId: "old-hidden-lead" },
-        { ...session("different-agent", "one", "claude-code"), indexedSessionId: "claimed-twice" },
       ],
     },
     { workspaces: new Set(["one"]), agents: new Set(["codex"]) },

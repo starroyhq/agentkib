@@ -2751,6 +2751,56 @@ describe("Codex queued messages", () => {
     },
   );
 
+  it("dispatches a person's stop once when saving the queue pause fails", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "Queued input" })).toMatchObject({
+      accepted: true,
+    });
+    const live = await f.live();
+    const stop = {
+      operation: "stop",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      turnId: live.turnId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    };
+    const pause = vi.spyOn(ClaudeHostStateStore.prototype, "stopUserSchedule");
+    pause.mockImplementation(() => {
+      throw new Error("synthetic queue pause write failure");
+    });
+    f.intercept((method) => {
+      if (method === "turn/interrupt") return {};
+    });
+    const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+    const notify = vi.fn();
+    const run = () => withPersonStop(stop, () => f.web.managedControl(stop), notify);
+    const result = await run();
+    expect(f.methods.filter((method) => method === "turn/interrupt")).toHaveLength(1);
+    expect(result).toMatchObject({ accepted: true });
+    expect(await run()).toEqual(result);
+    expect(pause).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(sessionId, "stop", true);
+    expect(f.methods.filter((method) => method === "turn/interrupt")).toHaveLength(1);
+    expect(await f.web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+      paused: false,
+      reason: null,
+      data: [{ text: "Queued input" }],
+    });
+    expect(trace).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        stage: "worker-bookkeeping",
+        outcome: "failed",
+        reason: "worker-control-record-failed",
+      }),
+    );
+  });
+
   async function mixedQueue() {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");

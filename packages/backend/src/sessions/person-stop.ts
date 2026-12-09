@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { recordLocalRuntimeTrace } from "../local-runtime-activity";
+import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../local-runtime-trace";
 
 type PersonStop = { requestId: string; dispatched(): void };
 const personStop = new AsyncLocalStorage<PersonStop>();
@@ -45,7 +48,21 @@ export function withPersonStopEffect<Result>(
     typeof request.requestId === "string" ? capturePersonStop(request.requestId) : undefined;
   return dispatch
     ? withPersonStop(request, run, (sessionId) => {
-        effect(sessionId);
+        const started = performance.now();
+        try {
+          effect(sessionId);
+        } catch {
+          // The native stop still has to be sent after its dispatch receipt is committed.
+          recordLocalRuntimeTrace({
+            kind: "request",
+            method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+            operation: "worker_stop",
+            stage: "worker-bookkeeping",
+            durationMs: performance.now() - started,
+            outcome: "failed",
+            reason: REMOTE_ERROR_CODES.workerControlRecordFailed,
+          });
+        }
         dispatch();
       })
     : run();

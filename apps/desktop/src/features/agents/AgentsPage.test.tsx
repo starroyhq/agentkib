@@ -698,6 +698,22 @@ describe("AgentsPage", () => {
     expect(refresh).toHaveBeenCalledExactlyOnceWith(false);
   });
 
+  it("replaces an older usage error with loading while a separate refresh job is active", () => {
+    const inputs = {
+      ...props(),
+      selectedAgent: "claude-code" as const,
+      insightsStatus: { running: false, providers: [unavailableClaudeUsage] },
+    };
+    const { rerender } = render(<AgentsPage {...inputs} />);
+    fireEvent.click(screen.getByRole("tab", { name: tr("agents.section.usage") }));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    for (const state of ["queued", "running"] as const) {
+      rerender(<AgentsPage {...inputs} insightsRefreshState={state} />);
+      expect(screen.getByRole("status", { name: tr("common.loading") })).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+  });
+
   it("uses the selected provider's timestamp and retries collection after a rejected request", async () => {
     const rejected = Promise.reject(new Error("runtime restarting"));
     const refresh = vi.fn().mockReturnValueOnce(rejected).mockResolvedValue(undefined);

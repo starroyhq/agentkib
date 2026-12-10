@@ -1,12 +1,15 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
-import { recordQuitWorkTrace } from "../../sessions/quit-work-trace";
+import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
+import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../../local-runtime-trace";
 import { CodexAppServerTimeout, type CodexAppServerSession } from "./codex-app-server";
 
 export const CODEX_AUTH_UNAVAILABLE = REMOTE_ERROR_CODES.accountUnavailable;
 export const CODEX_ACCOUNT_READ = "account/read";
 export const CODEX_ACCOUNT_READ_PARAMS = { refreshToken: false };
+
+export type CodexAccountStartupProbe = "quit-work" | "worker-send";
 
 export function codexCredentialVersion(home: string): string | undefined {
   try {
@@ -30,7 +33,7 @@ export async function assertCodexSendAccount(
   scope: object,
   home: string,
   read: (timeoutMs?: number) => Promise<unknown>,
-  retryStartupTimeout = false,
+  startupProbe?: CodexAccountStartupProbe,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
@@ -41,9 +44,15 @@ export async function assertCodexSendAccount(
     version === codexCredentialVersion(home) && generations.get(scope) === generation;
   const started = performance.now();
   const result = await read().catch((error: unknown) => {
-    if (!retryStartupTimeout || !(error instanceof CodexAppServerTimeout)) return null;
-    recordQuitWorkTrace(RUNTIME_METHODS.quitWorkResume, started, {
-      stage: "quit-work-account-timeout",
+    if (!startupProbe || !(error instanceof CodexAppServerTimeout)) return null;
+    recordLocalRuntimeTrace({
+      kind: "request",
+      method:
+        startupProbe === "quit-work"
+          ? RUNTIME_METHODS.quitWorkResume
+          : LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+      stage: startupProbe === "quit-work" ? "quit-work-account-timeout" : "worker-account-timeout",
+      durationMs: performance.now() - started,
       outcome: "failed",
       reason: CODEX_AUTH_UNAVAILABLE,
     });
@@ -71,13 +80,13 @@ export async function assertCodexSendAccount(
 export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
-  retryStartupTimeout = false,
+  startupProbe?: CodexAccountStartupProbe,
 ): Promise<void> {
   return assertCodexSendAccount(
     session,
     home,
     (timeoutMs = 2_500) =>
       session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
-    retryStartupTimeout,
+    startupProbe,
   );
 }

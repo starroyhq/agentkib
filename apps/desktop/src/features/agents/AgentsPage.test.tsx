@@ -643,6 +643,98 @@ describe("AgentsPage", () => {
     expect(screen.queryByText(tr("agents.provider"))).toBeNull();
   });
 
+  it("collects usage once on first open, displays progress, and skips a fresh reopen", async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const base = {
+      ...props(),
+      selectedAgent: "codex" as const,
+      onRefreshUsage: refresh,
+    };
+    const uncollected: ProviderStatus = {
+      agent: "codex",
+      available: false,
+      imported_events: 0,
+      quality: "incomplete",
+      refreshed_at: null,
+    };
+    const { rerender } = render(
+      <AgentsPage {...base} insightsStatus={{ running: false, providers: [uncollected] }} />,
+    );
+    expect(refresh).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: tr("agents.section.usage") }));
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(false);
+
+    for (const state of ["queued", "running"] as const) {
+      rerender(
+        <AgentsPage
+          {...base}
+          insightsStatus={{ running: false, providers: [uncollected] }}
+          insightsRefreshState={state}
+        />,
+      );
+      expect(screen.getByRole("status", { name: tr("common.loading") })).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+    const collected: ProviderStatus = {
+      ...uncollected,
+      available: true,
+      imported_events: 4,
+      coverage_from: "2026-10-20",
+      coverage_to: "2026-10-22",
+      refreshed_at: new Date(Date.now() - 14 * 60_000).toISOString(),
+    };
+    await act(async () =>
+      rerender(
+        <AgentsPage
+          {...base}
+          insightsStatus={{ running: false, providers: [collected] }}
+          insightsRefreshState="succeeded"
+        />,
+      ),
+    );
+    expect(screen.getByText("2026-10-20 — 2026-10-22")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: tr("agents.section.overview") }));
+    fireEvent.click(screen.getByRole("tab", { name: tr("agents.section.usage") }));
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("uses the selected provider's timestamp and retries collection after a rejected request", async () => {
+    const rejected = Promise.reject(new Error("runtime restarting"));
+    const refresh = vi.fn().mockReturnValueOnce(rejected).mockResolvedValue(undefined);
+    const now = new Date().toISOString();
+    const provider: ProviderStatus = {
+      agent: "codex",
+      available: false,
+      imported_events: 0,
+      quality: "incomplete",
+      refreshed_at: new Date(Date.now() - 16 * 60_000).toISOString(),
+    };
+    render(
+      <AgentsPage
+        {...props()}
+        selectedAgent="codex"
+        insightsStatus={{
+          running: false,
+          refreshed_at: now,
+          providers: [provider, { ...provider, agent: "claude-code", refreshed_at: now }],
+        }}
+        onRefreshUsage={refresh}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: tr("agents.section.usage") }));
+      await rejected.catch(() => undefined);
+    });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(false);
+    expect(screen.getByRole("alert")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: tr("runtime.retry") }));
+    });
+    expect(refresh.mock.calls).toEqual([[false], [true]]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(tr("insights.noData"))).toBeTruthy();
+  });
+
   it.each([
     { name: "loading", loading: { insights: true }, errors: {} },
     { name: "query error", loading: {}, errors: { insights: true } },

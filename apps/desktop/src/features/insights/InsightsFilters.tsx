@@ -32,8 +32,6 @@ export function InsightsFilters({
   onAgentChange,
   workspaceId,
   onWorkspaceChange,
-  repository,
-  onRepositoryChange,
   range,
   onRangeChange,
   custom,
@@ -50,8 +48,6 @@ export function InsightsFilters({
   onAgentChange: Dispatch<SetStateAction<InsightsAgentFilter>>;
   workspaceId: string;
   onWorkspaceChange: Dispatch<SetStateAction<string>>;
-  repository: string;
-  onRepositoryChange: Dispatch<SetStateAction<string>>;
   range: InsightsRange;
   onRangeChange: (value: InsightsRange) => void;
   custom: InsightsDates;
@@ -63,9 +59,6 @@ export function InsightsFilters({
   const { tr } = useI18n();
   const metricLabels: Record<HeatmapMetric, string> = {
     tokens: tr("insights.tokens"),
-    my_commits: tr("insights.myCommits"),
-    all_commits: tr("insights.allCommits"),
-    attributed_commits: tr("insights.attributedCommits"),
     sessions: tr("common.sessions"),
   };
   const rangeLabels = {
@@ -76,13 +69,6 @@ export function InsightsFilters({
     year: tr("insights.rangeYear"),
     custom: tr("insights.rangeCustom"),
   };
-  const repositoryOptions = [
-    ...new Map(
-      workspaces
-        .filter((value) => value.repository_group_id)
-        .map((value) => [value.repository_group_id!, value.name]),
-    ).entries(),
-  ];
   const agentItems = [
     { label: tr("workspace.allAgents"), value: "all" },
     ...insightsAgentKinds.map((value) => ({ label: agentLabels[value], value })),
@@ -91,13 +77,8 @@ export function InsightsFilters({
     { label: tr("workspace.all"), value: "all" },
     ...workspaces.map((value) => ({ label: value.name, value: value.id })),
   ];
-  const repositoryItems = [
-    { label: tr("insights.allRepositories"), value: "all" },
-    ...repositoryOptions.map(([value, label]) => ({ label, value })),
-  ];
   const rangeItems = Object.entries(rangeLabels).map(([value, label]) => ({ value, label }));
   const showTokenFilters = section === "overview" || section === "tokens";
-  const showCommitFilters = section === "overview" || section === "commits";
   const showRange = !["milestones", "sources"].includes(section);
   const showMetricTabs = section === "overview";
 
@@ -165,29 +146,6 @@ export function InsightsFilters({
               <SelectGroup>
                 <SelectLabel>{tr("insights.workspaceFilter")}</SelectLabel>
                 {workspaceItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        )}
-        {showCommitFilters && (
-          <Select
-            items={repositoryItems}
-            value={repository}
-            onValueChange={(value) => {
-              if (value !== null) onRepositoryChange(String(value));
-            }}
-          >
-            <SelectTrigger className="max-w-48" aria-label={tr("insights.repositoryFilter")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                <SelectLabel>{tr("insights.repositoryFilter")}</SelectLabel>
-                {repositoryItems.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
                     {item.label}
                   </SelectItem>

@@ -84,6 +84,7 @@ import {
   startIdlePrompt,
 } from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
+import { checkBridgeCallerWait } from "./fixtures/bridge-caller-wait";
 import activityProjections from "./fixtures/session-activities/dsh-projections.json";
 import {
   dshBridgeCompatibility,
@@ -6810,6 +6811,35 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
       },
     },
   ];
+
+  it.each(["disconnect", "after-reply"] as const)(
+    "tracks the DSH lead caller's lifetime on %s",
+    async (interruption) => {
+      const route = DSH_BRIDGE_PATHS.leadCall;
+      await checkBridgeCallerWait(route, interruption, async (call) => {
+        const f = await fixture({
+          lead: {
+            sessions: () => ["ak-session-a"],
+            tools: () => SPECS,
+            call: async (_sessionId, _name, _input, callerWait) => call(callerWait),
+          },
+        });
+        const host = [...f.plugin.hosts.values()][0]!;
+        return (signal) =>
+          post(
+            host.socketPath,
+            route,
+            {
+              token: host.token,
+              sessionId: "session-a",
+              name: "worker_send",
+              input: { worker: "worker-1", text: "Fixture" },
+            },
+            { signal },
+          );
+      });
+    },
+  );
 
   async function leading(waitForReply?: Promise<void>) {
     let leads = ["ak-session-a"];

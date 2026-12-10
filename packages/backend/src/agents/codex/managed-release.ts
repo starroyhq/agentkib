@@ -68,6 +68,7 @@ export function releaseInactiveManagedSession(
   observed: ManagedRecord,
   checkInactive: (current: ManagedRecord) => boolean,
   released: () => void,
+  hasHostQueueWork: () => boolean,
 ) {
   const { dataDir, runtimeBootId, store } = host;
   const refuse = (reason: string) => releaseRefusal(request, runtimeBootId, reason);
@@ -96,6 +97,11 @@ export function releaseInactiveManagedSession(
       return refuse("control-outcome-unconfirmed");
     const prior = claimManagedRelease(dataDir, request, fingerprint, current);
     if (prior) return prior;
+    if (hasHostQueueWork()) {
+      const result = refuse(REMOTE_ERROR_CODES.hostQueuePending);
+      finishManagedCommand(dataDir, request.requestId, result);
+      return result;
+    }
     const result = {
       sessionId: request.sessionId,
       released: true,

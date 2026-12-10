@@ -9,7 +9,6 @@ import {
   mayAttachClaudeTerminalLead,
   type VerifyClaudeTerminalLead,
 } from "./claude-terminal-lead";
-import type { ClaudeSendPhase } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -261,11 +260,13 @@ import {
   supportsClaudeVersion,
 } from "./claude-version";
 import {
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   claudeInputCommandRefusal,
   claudeModelOption,
   isClaudeCommandRefusal,
   type ClaudeCommandEntry,
+  type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import {
   claudeDesktopClaims,
@@ -6174,17 +6175,11 @@ export class ClaudeManagedReadOwner {
     const map: Record<string, boolean> = {
       send: version && controls && continuable && live.sendEnabled === true,
       stop: writable && live.stopEnabled === true,
+      [REMOTE_CAPABILITIES.session.stopPausesQueue]:
+        writable && supportsClaudeVersion(this.#version?.value ?? "", "2.1.286"),
       steer: writable && live.status === "running" && live.activity !== "compacting",
-      approve:
-        writable &&
-        !live.ownershipReason &&
-        Array.isArray(live.approvals) &&
-        live.approvals.length > 0,
-      answer:
-        writable &&
-        !live.ownershipReason &&
-        Array.isArray(live.questions) &&
-        live.questions.length > 0,
+      approve: writable && Array.isArray(live.approvals) && live.approvals.length > 0,
+      answer: writable && Array.isArray(live.questions) && live.questions.length > 0,
       attachments: (writable || inactiveDraft) && live.activity !== "compacting",
       files: true,
       release:

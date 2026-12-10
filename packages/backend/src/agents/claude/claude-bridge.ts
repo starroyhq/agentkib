@@ -40,7 +40,6 @@ import {
 import {
   bridgeIdentitySchema,
   bridgeEventsSchema,
-  bridgeLeadCallSchema,
   bridgePollSchema,
   bridgeResultSchema,
   AUTO_STATE_LIMIT,
@@ -84,6 +83,7 @@ import { readLegacyClaudeBindings } from "./claude-bridge-legacy-bindings";
 import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
+  callClaudeBridgeLead,
   ClaudeLeadToolsRegistration,
   offeredLeadTools,
   type BridgeLead,
@@ -2759,20 +2759,16 @@ export class ClaudeBridge {
         return;
       }
       if (request.url === CLAUDE_BRIDGE_PATHS.leadCall) {
-        const input = bridgeLeadCallSchema.parse(value);
-        if (
-          !connection.leadTools ||
-          !this.options.lead ||
-          !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
-        )
-          throw new Error("bridge-feature-unavailable");
-        // The binding must still be one AgentKib lets control this session.
-        if (!connection.leadOnly) this.options.validate(row.target, true, row.bindingId);
-        const answer = await this.options.lead.call(
+        const answer = await callClaudeBridgeLead(
+          this.options.lead,
+          connection,
           row.target.sessionId,
-          input.name,
-          input.input,
-          input.name === "worker_list" && input.leadHostResources === true,
+          value,
+          response,
+          () => {
+            // The binding must still be one AgentKib lets control this session.
+            if (!connection.leadOnly) this.options.validate(row.target, true, row.bindingId);
+          },
         );
         reply(200, { text: answer.text, isError: answer.isError === true });
         return;

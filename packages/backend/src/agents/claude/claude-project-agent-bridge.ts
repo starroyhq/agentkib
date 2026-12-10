@@ -18,7 +18,7 @@ export function claudeProjectAgentBridge(
       terminalLeadAllowed
         ? (current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null)
         : null,
-    call: async (sessionId, name, input, hostResources = false) => {
+    call: async (sessionId, name, input, hostResources = false, callerWait) => {
       const orchestration = current();
       if (!terminalLeadAllowed || !orchestration)
         return workerToolTransportFailure(
@@ -30,7 +30,7 @@ export function claudeProjectAgentBridge(
             ? REMOTE_ERROR_CODES.orchestrationUnavailable
             : REMOTE_ERROR_CODES.leadNotControllable,
         );
-      return orchestration.call(sessionId, name, input, { hostResources });
+      return orchestration.call(sessionId, name, input, { hostResources, callerWait });
     },
     userSpoke: (sessionId) => {
       const orchestration = current();

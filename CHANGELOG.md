@@ -18,6 +18,60 @@
 
 - Claude Code のプロジェクトエージェントと Worker は、既存の Claude 設定を使う管理セッションとして動作します。ターミナルに接続中の Claude Code セッションは Worker に割り当てられません。既存の割り当ては維持される一方、ターミナルへの書き込みと自動引き継ぎは無効になります。確認済みの外部履歴から管理セッションに分岐し、AgentKib で続行できます。
 
+## 0.38.1
+
+### English
+
+- On desktop, open the **Workers** drawer at the bottom of the sidebar to see your Project Agent’s team. Drag an eligible session into the drawer to assign it, or drag a Worker back to the session list to review its removal.
+- Worker reports, conversation subtitles, and index previews use the current conversation name when it is available. Earlier reports still show the original Worker name when the conversation can no longer be found.
+- Desktop and paired Web show more session information in **Session actions** and use more compact Worker rows in the Project Agent panel.
+- Approvals and questions that have expired or were handled elsewhere show their status in the original card. When AgentKib cannot confirm a submission, it checks the original request before offering another action.
+- In supported managed Codex sessions, queued messages can send automatically after the current turn, including from the desktop. Desktop and paired Web can read the pending list while Codex starts. If delegation is paused, its tasks in the AgentKib queue wait until delegation resumes, while your own queued messages can continue in order.
+- After an update, a managed Codex turn can resume if the first account check times out and a second check confirms the same account.
+- If AgentKib declines to resume an interrupted managed Claude Code turn, you can still send a new message in that conversation. The exported diagnostics show which check declined the continuation.
+- Copy a resume command from the menu of a local Devin conversation. The command opens the original conversation in Devin CLI.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0381).
+
+### 简体中文
+
+- 桌面侧栏底部的「Worker」抽屉可查看项目 Agent 的团队。把符合条件的会话拖入抽屉可以指派，把 Worker 拖回会话列表可以确认移出。
+- Worker 汇报、会话副标和索引预览会优先显示当前会话名称。找不到对应会话时，旧汇报仍显示原来的 Worker 名称。
+- 桌面和配对 Web 将更多信息收进「会话操作」，项目 Agent 面板的 Worker 行更紧凑。
+- 审批与提问已失效或已在别处处理时，原卡片会显示结果。暂时无法确认是否送达时，AgentKib 会核对原请求，再提供后续操作。
+- 支持的托管 Codex 会话可在当前轮结束后自动发送待发消息，桌面本机也适用。Codex 启动期间，桌面和配对 Web 仍可查看待发列表。暂停委派时，项目 Agent 的任务留在 AgentKib 待发队列里，自己的待发消息仍可按顺序继续。
+- 更新后，托管 Codex 首次核对账号超时时，如果第二次核对确认是同一账号，可以继续原来的轮次。
+- 如果 AgentKib 拒绝续跑被退出打断的托管 Claude Code 轮次，你仍可在同一会话发送新消息。导出的诊断会说明续跑被哪项检查拒绝。
+- 在本机 Devin 会话菜单里可复制恢复命令。用该命令可以在 Devin CLI 中打开原会话。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0381)。
+
+### 繁體中文
+
+- 桌面側欄底部的「Worker」抽屜可查看專案 Agent 的團隊。把符合條件的對話拖入抽屜即可指派，把 Worker 拖回對話清單即可確認移出。
+- Worker 回報、對話副標題和索引預覽會優先顯示目前的對話名稱。找不到對應對話時，舊回報仍會顯示原本的 Worker 名稱。
+- 桌面和配對 Web 將更多資訊收進「對話操作」，專案 Agent 面板的 Worker 列更精簡。
+- 核准與提問已失效或已在別處處理時，原卡片會顯示結果。暫時無法確認是否送達時，AgentKib 會核對原請求，再提供後續操作。
+- 支援的託管 Codex 對話可在目前輪次結束後自動傳送待發訊息，桌面本機也適用。Codex 啟動期間，桌面和配對 Web 仍可查看待發清單。暫停委派時，專案 Agent 的工作會留在 AgentKib 待發佇列中，自己的待發訊息仍可依序繼續。
+- 更新後，託管 Codex 首次核對帳號逾時時，如果第二次核對確認為同一個帳號，可以繼續原本的輪次。
+- 如果 AgentKib 拒絕接續因退出而中斷的託管 Claude Code 輪次，你仍可在同一個對話傳送新訊息。匯出的診斷會說明續跑被哪項檢查拒絕。
+- 在本機 Devin 對話選單中可複製恢復指令。用該指令可以在 Devin CLI 中開啟原對話。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0381)。
+
+### 日本語
+
+- デスクトップでは、サイドバー下部の「Worker」ドロワーでプロジェクト Agent のチームを確認できます。対応するセッションをドロワーにドラッグして割り当てたり、Worker をセッション一覧にドラッグして解除を確認したりできます。
+- Worker の報告、会話のサブタイトル、インデックスのプレビューに、取得できる場合は現在の会話名が表示されます。該当する会話が見つからない場合、以前の報告には元の Worker 名が残ります。
+- デスクトップとペアリング済みの Web では「セッション操作」で確認できる情報が増え、プロジェクト Agent パネルの Worker 行がコンパクトになりました。
+- 承認や質問が期限切れになったり別の場所で処理されたりした場合、元のカードに結果が表示されます。送信結果をすぐに確認できない場合、AgentKib は元のリクエストを確認してから次の操作を案内します。
+- 対応する管理中の Codex セッションでは、デスクトップでキューに入れたメッセージも、進行中のターンが終わると自動で送信できます。Codex の起動中もデスクトップとペアリング済みの Web から送信待ち一覧を確認できます。委任を一時停止すると、プロジェクト Agent が割り当てた AgentKib の送信待ちタスクは再開まで待機し、自分の送信待ちメッセージは順番どおりに処理できます。
+- 更新後、管理中の Codex で最初のアカウント確認がタイムアウトしても、再確認で同じアカウントと確認できれば元のターンを再開できます。
+- 終了で中断した管理中の Claude Code のターンを AgentKib が再開できない場合でも、同じ会話に新しいメッセージを送れます。書き出した診断で、どの確認で再開が止まったかを確認できます。
+- ローカルの Devin セッションのメニューから再開コマンドをコピーできます。Devin CLI で元のセッションを開けます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0381)をご覧ください。
+
 ## 0.38.0
 
 ### English

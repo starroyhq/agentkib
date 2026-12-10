@@ -23,7 +23,6 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
   validateSessionActionSnapshot,
@@ -48,6 +47,7 @@ import {
 } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
 import { CodexFollowerState } from "../../../packages/backend/src/agents/codex/codex-follower-state";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
@@ -66,6 +66,7 @@ import {
   readManagedUsageLimit,
   readUnknownManagedCommands,
   saveManagedRecord,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { ManagedCodexState } from "../../../packages/backend/src/agents/codex/managed-codex-state";
 import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
@@ -3356,6 +3357,154 @@ describe("Codex start probes", () => {
 });
 
 describe("Codex queued messages", () => {
+  it.each(["start reply", "start history", "recovery history"] as const)(
+    "settles an edited hosted Worker dispatch card from %s",
+    async (evidence) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const workerId = f.summary.id;
+      const leadId = "project-agent";
+      const lead = new OrchestrationService(
+        f.root,
+        "fixture-boot",
+        {
+          control: (request) => provider.workerTurnSend(request),
+          live: f.live,
+          events: async () => [],
+          session: (id) =>
+            id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === leadId,
+      );
+      cleanups.push(() => lead.close());
+      const taskStarted = vi.fn(lead.workerTaskStarted.bind(lead));
+      f.web.observeLanes({ taskStarted, turnEnded: () => {}, waiting: () => {} });
+      await lead.assignWorkers({
+        sessionId: leadId,
+        deviceId: "fixture",
+        workspaceId: "workspace",
+        workers: [workerId],
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const queued = JSON.parse(
+        (
+          await lead.call(leadId, "worker_send", {
+            worker: "worker-1",
+            mode: "queue",
+            text: "First draft",
+          })
+        ).text,
+      );
+      expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+      const card = () =>
+        withManagedLedgerReader(f.root, (database) =>
+          database
+            .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+            .get(queued.requestId),
+        );
+      expect(card()).toEqual({ status: "queued" });
+      const queue = () => provider.queue({ operation: "queue-list", sessionId: workerId });
+      const [item] = (await queue()).data;
+      const editRequest = randomUUID();
+      expect(
+        await f.send({
+          operation: "queue-update",
+          requestId: editRequest,
+          queuedSubmissionId: item!.id,
+          text: "Edited draft",
+        }),
+      ).toMatchObject({ accepted: true });
+      // Codex's structured edit keeps the original origin. Exercise a saved edit whose
+      // receipt is the display origin, so settling by request ID cannot find the card.
+      const store = new ClaudeHostStateStore(f.root, String((await f.live()).runtimeBootId));
+      const [stateKey] = store.keysWithPrefix(`serial-session-queue:${workerId}:`);
+      store.update(stateKey!, (state) => {
+        const work = state.work.find(({ id }) => id === item!.id)!;
+        expect(work.originRequestId).toBe(queued.requestId);
+        work.originRequestId = editRequest;
+      });
+      const writer = f.servers.at(-1)!;
+      writer.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row?.next).toMatchObject({ itemId: item!.id, originRequestId: editRequest });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: workerId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      const turn = {
+        id: "hosted-worker-turn",
+        status: "inProgress",
+        itemsView: "full",
+        items: [{ type: "userMessage", id: "native-worker-input", clientId: requestId }],
+      };
+      if (evidence === "start history") f.setReadTurns([turn]);
+      f.intercept((method) => {
+        if (evidence === "recovery history" && method === "thread/queue/add")
+          return new Error("lost native add reply");
+        if (method !== "thread/queue/start") return;
+        if (evidence === "start history")
+          return new CodexAppServerError({
+            code: -32600,
+            message: "queued submission not found: queued",
+          });
+        return { turn };
+      });
+      const dispatched = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+      const recover = evidence === "recovery history";
+      expect(dispatched).toMatchObject({ controlOutcome: recover ? "unknown" : "accepted" });
+      if (recover) {
+        expect(card()).toEqual({ status: "queued" });
+        expect(taskStarted).not.toHaveBeenCalled();
+        await writer.close();
+        f.setReadTurns([turn]);
+        await provider.ownerWaitScheduleList();
+      }
+      expect
+        .soft(taskStarted)
+        .toHaveBeenCalledExactlyOnceWith(
+          workerId,
+          editRequest,
+          turn.id,
+          undefined,
+          undefined,
+          itemId,
+        );
+      expect(card()).toEqual({ status: "sent" });
+      expect((await queue()).data).toEqual([]);
+      expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toMatchObject([
+        {
+          params: {
+            clientUserMessageId: requestId,
+            input: [{ type: "text", text: "Edited draft" }],
+          },
+        },
+      ]);
+      expect(f.methods.filter((method) => method === "thread/queue/start")).toHaveLength(
+        recover ? 0 : 1,
+      );
+    },
+  );
+
   it("does not advertise the stop behavior for a native-only queue", async () => {
     const f = fixture();
     const sessionId = f.summary.id;
@@ -3842,6 +3991,31 @@ describe("Codex queued messages", () => {
         expect((await queue()).data.map(({ id }) => id)).toEqual(ids);
     },
   );
+
+  it("rejects swapping native items in a mixed reorder before any write", async () => {
+    const { f, native, queue, ids } = await mixedQueue();
+    const [nativeId, firstHosted, secondHosted] = ids;
+    const secondNative = "second-legacy-item";
+    native.push({ id: secondNative });
+    expect(
+      await f.send({
+        operation: "queue-reorder",
+        text: undefined,
+        queuedSubmissionIds: [secondNative, nativeId, secondHosted, firstHosted],
+      }),
+    ).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-queue-order",
+    });
+    expect(f.methods).not.toContain("thread/queue/reorder");
+    expect((await queue()).data.map(({ id }) => id)).toEqual([
+      nativeId,
+      secondNative,
+      firstHosted,
+      secondHosted,
+    ]);
+  });
 
   it("are not offered by a CLI without thread/queue, such as 0.147.0", async () => {
     const f = fixture();
@@ -4529,7 +4703,7 @@ describe("Codex indexed native execution policy", () => {
     expect(f.methods).not.toContain("turn/start");
   });
 
-  it("returns a busy item to the head and waits for a native idle event before a second add", async () => {
+  it.each(["thread idle", "turn completed"])("retries a busy head after %s", async (signal) => {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");
     const provider = f.web.codexSessionProvider() as CodexSessionProvider;
@@ -4581,10 +4755,21 @@ describe("Codex indexed native execution policy", () => {
 
     busy = false;
     const server = f.servers.at(-1)!;
-    server.emit("notification", {
-      method: "thread/status/changed",
-      params: { threadId: nativeId, status: { type: "idle" } },
-    });
+    if (signal === "turn completed") {
+      const turnId = "native-pending-turn";
+      server.emit("notification", {
+        method: "turn/started",
+        params: { threadId: nativeId, turn: { id: turnId, status: "inProgress" } },
+      });
+      expect(await f.live()).toMatchObject({ status: "running", turnId });
+      server.complete({ id: turnId });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+    } else {
+      server.emit("notification", {
+        method: "thread/status/changed",
+        params: { threadId: nativeId, status: { type: "idle" } },
+      });
+    }
     expect(await dispatch()).toMatchObject({ accepted: true, controlOutcome: "accepted" });
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
     expect(

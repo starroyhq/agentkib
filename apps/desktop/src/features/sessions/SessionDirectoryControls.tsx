@@ -81,11 +81,12 @@ export function SessionDirectoryControls({
         selected: hub.selected,
         select: hub.select,
         workspaceId: activeWorkspaceId,
+        guard: appNav?.app.leaveWorkspaceIfActive,
       });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newSessionState, newSessionShortcut, hub.selected, hub.select, activeWorkspaceId]);
+  }, [newSessionState, newSessionShortcut, hub.selected, hub.select, activeWorkspaceId, appNav]);
   const view = useSessionViewStore(
     useShallow((state) => ({
       agent: state.agent,
@@ -170,6 +171,7 @@ export function SessionDirectoryControls({
               selected: hub.selected,
               select: hub.select,
               workspaceId: activeWorkspaceId,
+              guard: appNav?.app.leaveWorkspaceIfActive,
             })
           }
           className={cn(

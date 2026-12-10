@@ -113,6 +113,7 @@ type ReaderSession = ReadState["session"] &
     pendingMessagePreviews?: History["pendingMessagePreviews"];
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
+    readingPosition?: SessionDetailProps["readingPosition"];
   };
 
 export type ReaderContextUsageProps = {
@@ -537,6 +538,7 @@ export function SessionReader({
           labels={t}
           jumpLabel={webLayoutCopy[locale].jumpToLatest}
           viewportRef={scroll}
+          readingPosition={session.readingPosition}
           sourceJumpEnabled
           agentMark={agentMark}
           onOpenSession={onOpenSession ?? session.choose}

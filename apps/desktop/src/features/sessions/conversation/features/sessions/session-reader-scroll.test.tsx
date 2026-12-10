@@ -11,7 +11,10 @@ import {
   SessionActivitiesProvider,
   SessionActivityButton,
   SessionPanelsContext,
+  UserTodoProvider,
+  useUserTodos,
   webLayoutCopy,
+  type TranscriptReadingPosition,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
 import { contextUsageCopy } from "@agentkib/session-ui";
@@ -776,5 +779,153 @@ describe("reader compaction status belongs to the conversation", () => {
     };
     view.update();
     expect(screen.queryByText(contextUsageCopy["en-US"].compacting)).not.toBeInTheDocument();
+  });
+});
+
+describe("retained transcript reading position", () => {
+  it("restores an older reading position across unmount/remount once history is ready, while bottom-following sessions stay at the bottom", () => {
+    const retained = new Map<string, TranscriptReadingPosition>();
+    const readingPosition = {
+      read: (id: string) => retained.get(id),
+      write: (id: string, position: TranscriptReadingPosition | undefined) => {
+        if (position) retained.set(id, position);
+        else retained.delete(id);
+      },
+    };
+    const events = Array.from({ length: 6 }, (_, index) => ({
+      ...item(`evt-${index}`, `Turn ${index}`),
+      turn_id: `turn-${index}`,
+    }));
+    state = {
+      ...state,
+      selected: "s-scroll",
+      current: { ...state.current!, id: "s-scroll" },
+      page: { events, warnings: [], next_cursor: undefined },
+      live: { ...state.live!, sessionId: "s-scroll" },
+      readingPosition,
+    } as Session;
+
+    const first = reader();
+    expect(first.viewport.scrollTop).toBe(600);
+    fireEvent.wheel(first.viewport, { deltaY: -200 });
+    first.viewport.scrollTop = 220;
+    fireEvent.scroll(first.viewport);
+    first.unmount();
+
+    // Remount before history finishes loading, then deliver history page.
+    state = { ...state, page: undefined, readingPosition } as Session;
+    const returned = reader();
+    expect(returned.viewport.scrollTop).toBe(0);
+    state = {
+      ...state,
+      page: { events, warnings: [], next_cursor: undefined },
+      readingPosition,
+    } as Session;
+    returned.update();
+    flushFrames();
+    expect(returned.viewport.scrollTop).toBe(220);
+    expect(screen.getByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest })).toBeVisible();
+
+    // Resuming latest clears saved position so a subsequent return continues following.
+    fireEvent.click(screen.getByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest }));
+    flushFrames();
+    expect(returned.viewport.scrollTop).toBe(600);
+    returned.unmount();
+
+    const followingAgain = reader();
+    expect(followingAgain.viewport.scrollTop).toBe(600);
+    contentHeight = 1300;
+    reply();
+    followingAgain.update();
+    resize();
+    expect(followingAgain.viewport.scrollTop).toBe(900);
+  });
+
+  it("lets an active turn deep link override a previously saved reading position", () => {
+    const retained = new Map<string, TranscriptReadingPosition>([
+      ["s-deep", { following: false, scrollTop: 180, anchorEventId: "evt-1", anchorOffset: 10 }],
+    ]);
+    const events = [
+      { ...item("evt-1", "First turn", "user-message"), turn_id: "turn-1" },
+      { ...item("evt-2", "First answer"), turn_id: "turn-1" },
+      { ...item("evt-3", "Target turn", "user-message"), turn_id: "turn-target" },
+      { ...item("evt-4", "Target answer"), turn_id: "turn-target" },
+    ];
+    state = {
+      ...state,
+      selected: "s-deep",
+      current: { ...state.current!, id: "s-deep" },
+      page: { events, warnings: [], next_cursor: undefined },
+      live: { ...state.live!, sessionId: "s-deep" },
+      readingPosition: {
+        read: (id: string) => retained.get(id),
+        write: (id: string, position: TranscriptReadingPosition | undefined) => {
+          if (position) retained.set(id, position);
+          else retained.delete(id);
+        },
+      },
+    } as Session;
+    const client = new WebClient();
+    vi.spyOn(client, "taskSummary").mockResolvedValue({
+      version: "1",
+      groups: {
+        pendingApproval: { count: 0, entries: [] },
+        pendingAnswer: { count: 0, entries: [] },
+        running: { count: 0, entries: [] },
+        needsReview: { count: 0, entries: [] },
+        failed: { count: 0, entries: [] },
+        completed: { count: 0, entries: [] },
+      },
+      coverage: { complete: true, sources: [] },
+      userTodos: { count: 0, entries: [] },
+    });
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: Element) {
+        if (this.classList.contains("reader-composer")) return new DOMRect(0, 0, 0, composerHeight);
+        if (this.getAttribute("data-transcript-turn-id") === "turn-target") {
+          const viewport = this.closest("section.reader-scroll");
+          const scrollTop = viewport ? (positions.get(viewport) ?? 0) : 0;
+          return new DOMRect(0, 524 - scrollTop, 300, 60);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      },
+    );
+    function DeepLinkHarness() {
+      const todos = useUserTodos();
+      const [mounted, setMounted] = useState(false);
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              todos?.navigateToSource({ sessionId: "s-deep", turnId: "turn-target" });
+              setMounted(true);
+            }}
+          >
+            Jump to turn
+          </button>
+          {mounted && <SessionReader />}
+        </>
+      );
+    }
+    const view = render(
+      <UserTodoProvider
+        client={client}
+        access={{
+          status: "approved",
+          csrfToken: "csrf",
+          bootId: "boot",
+          experimentalEnabled: true,
+          taskSummaryVersion: 1,
+          device: { id: "owner", name: "Desktop", send: true, approve: true },
+        }}
+      >
+        <DeepLinkHarness />
+      </UserTodoProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Jump to turn" }));
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    flushFrames();
+    expect(viewport.scrollTop).toBe(500);
   });
 });

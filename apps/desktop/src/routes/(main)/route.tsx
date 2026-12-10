@@ -24,14 +24,8 @@ import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { SessionHubProvider } from "@/features/sessions/SessionHubContext";
 import { SessionWindowToolbar } from "@/features/sessions/SessionWindowToolbar";
 import { WindowToolbar } from "@/components/WindowToolbar";
-import {
-  isWorkbenchRoute,
-  workspaceSearchForPage,
-  type AppSearch,
-  type Page,
-} from "@/features/app/app-route";
+import { isWorkbenchRoute, type AppSearch } from "@/features/app/app-route";
 import { cn } from "cn";
-import { useAppDialogs } from "@/components/AppDialogProvider";
 import { AppMessageBanner } from "@/features/app/AppMessageBanner";
 import { useQuotaSnapshot } from "@/features/quota/quota-query";
 
@@ -39,14 +33,12 @@ function MainLayout() {
   const { app, history, searchOpen, onOpenSearch } = useAppNavigationContext();
   const { tr } = useI18n();
   const quota = useQuotaSnapshot();
-  const dialogs = useAppDialogs();
   const navigate = useNavigate();
   const locationKey = useLocation({ select: (location) => location.href });
   const search = useSearch({ strict: false }) as AppSearch;
   const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const favoriteWorkspaceIds = useAppStore((state) => state.favoriteWorkspaceIds);
-  const workspaceState = useWorkspaceStore();
+  const selectedWorkspace = useWorkspaceStore((state) => state.selectedWorkspace);
   const sidebarWidth = useSidebarWidthStore();
   const route = app.route;
   const active = app.globalPage;
@@ -68,20 +60,6 @@ function MainLayout() {
       search: (current) => ({ ...current, agentFilter: filter }) as never,
     });
   };
-  const navigateWorkspace = (page: Page) => {
-    if (route.kind !== "workspace") return;
-    if (useWorkspaceStore.getState().applyingChanges) {
-      void dialogs.notify(tr("workspace.changesApplying"));
-      return;
-    }
-    void navigate({
-      to: (page === "overview"
-        ? "/workspace/$workspaceId"
-        : `/workspace/$workspaceId/${page}`) as never,
-      params: { workspaceId: route.workspaceId } as never,
-      search: (current) => workspaceSearchForPage(current as AppSearch, page) as never,
-    });
-  };
 
   const entries = app.navigation;
   const sidebar = (
@@ -92,27 +70,6 @@ function MainLayout() {
       collapsed={sidebarCollapsed}
       entries={entries}
       quotaSnapshot={quota.data}
-      favoriteWorkspaceIds={favoriteWorkspaceIds}
-      workspaces={[...app.workspaces].sort((left, right) => {
-        const leftFavorite = favoriteWorkspaceIds.indexOf(left.id);
-        const rightFavorite = favoriteWorkspaceIds.indexOf(right.id);
-        if (leftFavorite >= 0 || rightFavorite >= 0) {
-          if (leftFavorite < 0) return 1;
-          if (rightFavorite < 0) return -1;
-          return leftFavorite - rightFavorite;
-        }
-        return left.name.localeCompare(right.name);
-      })}
-      workspacesPending={app.workspacesPending}
-      workspacesError={app.workspacesError}
-      onRetryWorkspaces={() => void app.retryWorkspaces()}
-      activeWorkspaceId={route.kind === "workspace" ? route.workspaceId : undefined}
-      workspacePage={route.kind === "workspace" ? route.page : undefined}
-      changeCount={
-        workspaceState.changeSet?.changes.length ?? (workspaceState.handoffLaunchRequest ? 1 : 0)
-      }
-      onWorkspaceNavigate={navigateWorkspace}
-      onOpenWorkspace={(workspace, page) => void app.openWorkspace(workspace, page)}
       onNavigate={app.navigateGlobal}
       onSettings={app.openSettings}
       onRemoteSettings={() => void app.openSettings("remote")}
@@ -127,7 +84,7 @@ function MainLayout() {
   );
   const breadcrumb = isWorkspace
     ? [
-        workspaceState.selectedWorkspace?.name ?? tr("nav.workspaces"),
+        selectedWorkspace?.name ?? tr("nav.workspaces"),
         tr(route.page === "assets" ? "workspace.tab.assets" : `nav.${route.page}`),
       ]
     : active === "home"

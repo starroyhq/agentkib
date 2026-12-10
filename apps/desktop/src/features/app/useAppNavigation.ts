@@ -486,16 +486,24 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     );
     return true;
   };
+  const leaveWorkspaceIfActive = (next: () => void): Promise<boolean> => {
+    const workspaceState = useWorkspaceStore.getState();
+    const hasWorkspaceState = Boolean(
+      workspaceState.selectedWorkspace ||
+      workspaceState.applyingChanges ||
+      (workspaceState.manifest && workspaceState.baselineManifest),
+    );
+    if (hasWorkspaceState) return leaveWorkspace(next, false);
+    workspaceOpenRequest.current += 1;
+    next();
+    return Promise.resolve(true);
+  };
   const openWorkbenchOverview = () => {
     const goOverview = () => {
       useSessionViewStore.getState().setCreatingConversation(false);
       void navigate({ to: "/" as never, search: {} as never });
     };
-    if (selectedWorkspace) void leaveWorkspace(goOverview, false);
-    else {
-      workspaceOpenRequest.current += 1;
-      goOverview();
-    }
+    void leaveWorkspaceIfActive(goOverview);
   };
   const navigateGlobalWithSearch = (nextPage: GlobalPage, patch: Partial<AppSearch> = {}) => {
     const path = nextPage === "home" ? "/" : `/${nextPage}`;
@@ -520,11 +528,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
           const goSession = () => {
             void navigate({ to: "/sessions" as never, search: { ...saved.search } as never });
           };
-          if (selectedWorkspace) void leaveWorkspace(goSession, false);
-          else {
-            workspaceOpenRequest.current += 1;
-            goSession();
-          }
+          void leaveWorkspaceIfActive(goSession);
           return;
         }
       }
@@ -547,11 +551,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
         nextPage,
         preserveQuotaSelection ? { quotaProvider, quotaWindow, ...searchPatch } : searchPatch,
       );
-    if (selectedWorkspace) void leaveWorkspace(next, false);
-    else {
-      workspaceOpenRequest.current += 1;
-      next();
-    }
+    void leaveWorkspaceIfActive(next);
   };
   const openSettings = (section?: SettingsSection, target?: SettingsTarget) => {
     if (useWorkspaceStore.getState().applyingChanges) {
@@ -734,6 +734,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     workspacesError: workspaceLoadError ? localizeMessage(workspaceLoadError) : undefined,
     retryWorkspaces,
     openWorkspace,
+    leaveWorkspaceIfActive,
     openWorkbenchOverview,
     navigateGlobal,
     openSettings,

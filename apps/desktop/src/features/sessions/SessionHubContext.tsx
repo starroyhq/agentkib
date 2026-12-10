@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useHomeWorkspaces } from "@/features/home/home-query";
+import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { dismissActiveOnboarding } from "@/features/home/onboarding-preference";
 import { useAppStore } from "@/stores/app-store";
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
@@ -36,6 +37,7 @@ const refreshControlledCatalog = (automatic = false) =>
 
 function useHub(active: boolean, sessionsRoute: boolean) {
   const { tr } = useI18n();
+  const appNav = useOptionalAppNavigationContext();
   const workspaceQuery = useHomeWorkspaces();
   const runtime = useAppStore((state) => state.runtime);
   const localEnabled = runtime?.session_index_enabled === true;
@@ -258,19 +260,26 @@ function useHub(active: boolean, sessionsRoute: boolean) {
   const selectionVersion = useCallback(() => selectionRevision.current, []);
   const select = useCallback(
     (id?: string, replace = false) => {
-      if (id) dismissActiveOnboarding();
-      selectionRevision.current += 1;
-      setHiddenSessionNotice(false);
-      setCreationSelection(
-        id && useSessionViewStore.getState().creatingConversation ? id : undefined,
-      );
-      void navigate({
-        to: "/sessions",
-        replace,
-        search: (current) => ({ ...current, sessionId: id }),
-      });
+      const commit = () => {
+        if (id) dismissActiveOnboarding();
+        selectionRevision.current += 1;
+        setHiddenSessionNotice(false);
+        setCreationSelection(
+          id && useSessionViewStore.getState().creatingConversation ? id : undefined,
+        );
+        void navigate({
+          to: "/sessions",
+          replace,
+          search: (current) => ({ ...current, sessionId: id }),
+        });
+      };
+      if (appNav?.app.leaveWorkspaceIfActive) {
+        void appNav.app.leaveWorkspaceIfActive(commit);
+        return;
+      }
+      commit();
     },
-    [navigate],
+    [appNav, navigate],
   );
   useLayoutEffect(() => {
     if (!creating) {

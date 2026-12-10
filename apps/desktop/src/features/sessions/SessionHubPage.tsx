@@ -7,6 +7,7 @@ import { Button } from "@agentkib/ui/button";
 import { useNavigate } from "@tanstack/react-router";
 import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
 import { api } from "@/core/api";
+import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionHub } from "./SessionHubContext";
 import { useSessionViewStore } from "./session-view-store";
@@ -28,6 +29,7 @@ import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
 export function SessionHubPage() {
   const { localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
+  const appNav = useOptionalAppNavigationContext();
   const navigate = useNavigate();
   const entry = useDesktopNewSessionEntry(hub);
   const creating = useSessionViewStore((state) => state.creatingConversation);
@@ -46,11 +48,15 @@ export function SessionHubPage() {
       )
         return;
       event.preventDefault();
-      startDesktopNewSession({ selected, select: hub.select });
+      startDesktopNewSession({
+        selected,
+        select: hub.select,
+        guard: appNav?.app.leaveWorkspaceIfActive,
+      });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [entry.state, selected, hub.select]);
+  }, [entry.state, selected, hub.select, appNav]);
   const continuation = useSessionViewStore((state) => state.historyContinuation);
   const continuationDialog = continuation ? (
     <SessionHistoryContinuationDialog request={continuation} />
@@ -73,7 +79,11 @@ export function SessionHubPage() {
     hub.selected?.workspace_id,
     hub.selected?.id,
   ]);
-  const { historyRef, loadEarlier } = useSessionHistoryScroll(sessionKey, history);
+  const { historyRef, loadEarlier } = useSessionHistoryScroll(
+    sessionKey,
+    history,
+    hub.selected?.remote ? undefined : hub.selected?.id,
+  );
   const viewingSession =
     hub.runtimeReady && !hub.workspacesLoading && hub.enabled && !creating && !hub.selected?.remote
       ? hub.selected?.id

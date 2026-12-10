@@ -1,0 +1,757 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+  useLocation,
+} from "@tanstack/react-router";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ConversationSessionSummary,
+  Manifest,
+  RuntimeInfo,
+  WorkspaceSummary,
+} from "@/core/types";
+import { initializeI18n, tr } from "@/core/i18n";
+import {
+  AppNavigationProvider,
+  type AppNavigationContextValue,
+} from "@/features/app/AppNavigationContext";
+import { isWorkbenchRoute, parseHistoryRoute } from "@/features/app/app-route";
+import { useAppNavigation } from "@/features/app/useAppNavigation";
+import { useWorkspaceStore } from "@/features/workspace/workspace-store";
+import { useAppStore } from "@/stores/app-store";
+import {
+  DesktopConversationWindowProvider,
+  useDesktopConversationWindow,
+} from "./DesktopConversationWindow";
+import { SessionHubProvider } from "./SessionHubContext";
+import { SessionHubPage } from "./SessionHubPage";
+import { SessionDirectory } from "./SessionDirectory";
+import { useSessionViewStore } from "./session-view-store";
+import type {
+  DesktopConversationBridge,
+  DesktopConversationResponse,
+} from "@/core/conversation-bridge";
+import { EmbeddedConversation } from "./conversation/desktop-embedded-conversation";
+
+const harness = vi.hoisted(() => ({
+  confirm: vi.fn(),
+  notify: vi.fn(),
+  bootId: "boot-1",
+  sessions: [] as ConversationSessionSummary[],
+  workspaces: [] as WorkspaceSummary[],
+  bridge: undefined as DesktopConversationBridge | undefined,
+  appNav: undefined as ReturnType<typeof useAppNavigation> | undefined,
+  windowConv: undefined as ReturnType<typeof useDesktopConversationWindow> | undefined,
+}));
+
+vi.mock("@/components/AppDialogProvider", () => ({
+  useAppDialogs: () => ({
+    confirm: harness.confirm,
+    notify: harness.notify,
+  }),
+  useOptionalAppDialogs: () => ({
+    confirm: harness.confirm,
+    notify: harness.notify,
+  }),
+}));
+
+vi.mock("@/core/api", () => ({
+  api: {
+    getWorkspaceScan: vi.fn().mockResolvedValue({}),
+    getWorkspaceManifest: vi.fn().mockResolvedValue({
+      version: 1,
+      workspace: { name: "Project" },
+      rules: [],
+      skills: [],
+      mcp: [],
+      agents: {},
+    }),
+    openWorkspaceStoragePath: vi.fn().mockResolvedValue(undefined),
+    workspaceSessions: vi.fn().mockResolvedValue([]),
+    refreshWorkspaceSessions: vi.fn().mockResolvedValue([]),
+  },
+}));
+
+vi.mock("@/features/home/home-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/home/home-query")>()),
+  homeKeys: { workspaces: ["workspaces"] },
+  useOptionalQueryClient: () => undefined,
+  useHomeWorkspaces: () => ({
+    data: harness.workspaces,
+    isPending: false,
+    isSuccess: true,
+    isError: false,
+    error: null,
+    dataUpdatedAt: 1,
+    errorUpdatedAt: 0,
+    refetch: vi.fn(),
+  }),
+  useHomeMemories: () => ({ data: [], isPending: false }),
+  useHomeRefreshJobs: () => ({ data: [], isPending: false }),
+  useHomeInstallations: () => ({
+    data: [{ agent: "codex", installed: true }],
+    isLoading: false,
+    isPending: false,
+  }),
+  useHomeDoctorSummaries: () => ({ data: {}, isPending: false }),
+  useHomeRemoteStatus: () => ({ data: undefined, isPending: false }),
+}));
+
+vi.mock("./useSessionCatalog", () => ({
+  useSessionCatalog: () => ({
+    sessions: [],
+    ready: true,
+    usable: true,
+    refreshing: false,
+    errors: {},
+    statuses: [],
+    refresh: vi.fn().mockResolvedValue(undefined),
+  }),
+}));
+
+vi.mock("./conversation-catalog", () => ({
+  useConversationCatalog: () => ({
+    sessions: harness.sessions,
+    ready: true,
+    usable: true,
+    refreshing: false,
+  }),
+  refreshConversationCatalog: vi.fn().mockResolvedValue([]),
+  cachedConversationCatalog: () => ({
+    indexEnabled: true,
+    sessions: harness.sessions,
+  }),
+  observeConversationCatalog: () => () => {},
+}));
+
+vi.mock("./new-session/NewSessionPane", () => ({
+  NewSessionPane: () => <div data-testid="new-session-pane">New session</div>,
+}));
+
+vi.mock("@/features/home/WorkbenchOverview", () => ({
+  WorkbenchOverview: () => <div data-testid="workbench-overview">Overview</div>,
+}));
+
+vi.mock("@/features/remote/remote-catalog-store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/remote/remote-catalog-store")>()),
+  useRemoteCatalogEntries: () => ({ hosts: [], sessions: [], workspaces: [], errors: {} }),
+  refreshRemoteCatalog: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("./DesktopConversationPane", () => ({
+  DesktopConversationPane: ({ sessionId }: { sessionId?: string }) => {
+    const windowConversation = useDesktopConversationWindow();
+    if (!windowConversation || !sessionId) return null;
+    return (
+      <EmbeddedConversation
+        client={windowConversation.client}
+        sessionId={sessionId}
+        locale="en-US"
+        readInitialCatalog={() => ({ indexEnabled: true, sessions: harness.sessions })}
+        observeCatalog={() => () => {}}
+        sidebarSessions={harness.sessions}
+        onSessionChange={() => {}}
+      />
+    );
+  },
+}));
+
+const projectWorkspace: WorkspaceSummary = {
+  id: "w1",
+  name: "Project Alpha",
+  path: "/work/alpha",
+  status: "healthy",
+  sources: [],
+  asset_count: 1,
+  warning_count: 0,
+};
+
+const leadSession: ConversationSessionSummary = {
+  id: "lead-1",
+  workspace_id: "w1",
+  agent: "codex",
+  title: "Lead session",
+  availability: "readable",
+  archived: false,
+  sidechain: false,
+  updated_at: "2026-12-10T01:00:00Z",
+  orchestration: {
+    role: "lead",
+    workers: 1,
+    paused: false,
+  },
+  projectAgent: { lead: true, worker: true },
+};
+
+const workerSession: ConversationSessionSummary = {
+  id: "worker-1",
+  workspace_id: "w1",
+  agent: "codex",
+  title: "Worker one",
+  availability: "readable",
+  archived: false,
+  sidechain: false,
+  updated_at: "2026-12-10T01:01:00Z",
+  orchestration: {
+    role: "worker",
+    leadId: "lead-1",
+    name: "Reviewer",
+  },
+};
+
+const baseManifest = {
+  version: 1,
+  workspace: { name: "Project Alpha" },
+  rules: [{ id: "r1", title: "Original rule", body: "Original" }],
+  skills: [],
+  mcp: [],
+  agents: {},
+} as unknown as Manifest;
+
+const dirtyManifest = {
+  version: 1,
+  workspace: { name: "Project Alpha" },
+  rules: [{ id: "r1", title: "Edited rule", body: "Modified unsaved content" }],
+  skills: [],
+  mcp: [],
+  agents: {},
+} as unknown as Manifest;
+
+const transcriptEvents = Array.from({ length: 12 }, (_, index) => ({
+  id: `evt-${index + 1}`,
+  kind: index % 2 === 0 ? "user-message" : "agent-message",
+  turn_id: `turn-${Math.floor(index / 2) + 1}`,
+  content: `Message ${index + 1}`,
+  attachment_count: 0,
+  truncated: false,
+}));
+
+function createBridge(): DesktopConversationBridge {
+  return {
+    request: vi.fn(async (path: string): Promise<DesktopConversationResponse> => {
+      const url = new URL(path, "https://desktop.invalid/");
+      if (url.pathname === "/access") {
+        return {
+          status: 200,
+          body: {
+            protocolVersion: 2,
+            status: "approved",
+            experimentalEnabled: true,
+            csrfToken: "local",
+            bootId: harness.bootId,
+            device: { id: "desktop-1", name: "Desktop", send: true, approve: true, manage: true },
+          },
+        };
+      }
+      if (url.pathname === "/catalog" || url.pathname === "/sessions") {
+        return {
+          status: 200,
+          body: { indexEnabled: true, sessions: harness.sessions },
+        };
+      }
+      if (url.pathname === "/events") {
+        return {
+          status: 200,
+          body: { events: transcriptEvents, warnings: [], next_cursor: null },
+        };
+      }
+      if (url.pathname === "/capabilities") {
+        return {
+          status: 200,
+          body: {
+            sessionId: url.searchParams.get("sessionId") ?? "lead-1",
+            revision: 1,
+            features: {},
+            provider: {
+              operations: { execution: false },
+              projectAgent: { lead: true, worker: true },
+            },
+          },
+        };
+      }
+      if (url.pathname === "/live") {
+        return {
+          status: 200,
+          body: {
+            sessionId: url.searchParams.get("sessionId") ?? "lead-1",
+            status: "idle",
+            revision: 1,
+            sendEnabled: true,
+            approvals: [],
+            questions: [],
+          },
+        };
+      }
+      if (url.pathname === "/settings") {
+        return {
+          status: 200,
+          body: {
+            sessionId: url.searchParams.get("sessionId") ?? "lead-1",
+            current: {},
+            available: {},
+          },
+        };
+      }
+      if (url.pathname === "/queue") {
+        return {
+          status: 200,
+          body: { sessionId: url.searchParams.get("sessionId") ?? "lead-1", data: [] },
+        };
+      }
+      if (url.pathname === "/task-summary") {
+        return {
+          status: 200,
+          body: {
+            version: "1",
+            groups: {
+              pendingApproval: { count: 0, entries: [] },
+              pendingAnswer: { count: 0, entries: [] },
+              running: { count: 0, entries: [] },
+              needsReview: { count: 0, entries: [] },
+              failed: { count: 0, entries: [] },
+              completed: { count: 0, entries: [] },
+            },
+            coverage: { complete: true, sources: [] },
+            userTodos: { count: 0, entries: [] },
+          },
+        };
+      }
+      return { status: 200, body: {} };
+    }),
+    upload: vi.fn().mockResolvedValue({ status: 200, body: {} }),
+    subscribe: vi.fn().mockResolvedValue({ subscriptionId: "sub-1", events: [] }),
+    acknowledge: vi.fn().mockResolvedValue(undefined),
+    unsubscribe: vi.fn().mockResolvedValue(undefined),
+    onEvent: () => () => {},
+    onUnavailable: () => () => {},
+    onControlChanged: () => () => {},
+  };
+}
+
+function WorkbenchShell() {
+  const location = useLocation();
+  const route = parseHistoryRoute(location.pathname);
+  const app = useAppNavigation(route);
+  const windowConv = useDesktopConversationWindow();
+  harness.appNav = app;
+  harness.windowConv = windowConv;
+  const workbench = isWorkbenchRoute(route);
+  const sessionsRoute = route.kind === "global" && route.page === "sessions";
+  return (
+    <AppNavigationProvider value={{ app } as AppNavigationContextValue}>
+      <SessionHubProvider active={workbench} sessionsRoute={sessionsRoute}>
+        <div className="workbench-test-shell">
+          {workbench && (
+            <aside data-testid="persistent-directory">
+              <SessionDirectory />
+            </aside>
+          )}
+          <main data-testid="workbench-main">
+            <Outlet />
+          </main>
+        </div>
+      </SessionHubProvider>
+    </AppNavigationProvider>
+  );
+}
+
+function buildRouter(initialEntry: string) {
+  const rootRoute = createRootRoute({ component: WorkbenchShell });
+  const homeRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/",
+    component: () => <div data-testid="overview-route">Overview</div>,
+  });
+  const sessionsRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/sessions",
+    validateSearch: (search: Record<string, unknown>) => ({
+      sessionId: typeof search.sessionId === "string" ? search.sessionId : undefined,
+    }),
+    component: SessionHubPage,
+  });
+  const catalogRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/catalog",
+    component: () => <div data-testid="catalog-route">Library</div>,
+  });
+  const workspaceRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/workspace/$workspaceId",
+    component: () => <div data-testid="workspace-route">Project config</div>,
+  });
+  const routeTree = rootRoute.addChildren([homeRoute, sessionsRoute, catalogRoute, workspaceRoute]);
+  return createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
+  });
+}
+
+async function waitForRoute(
+  router: ReturnType<typeof buildRouter>,
+  predicate: (pathname: string, search: Record<string, unknown>) => boolean,
+) {
+  const matches = () =>
+    predicate(
+      router.state.location.pathname,
+      router.state.location.search as Record<string, unknown>,
+    );
+  if (!matches()) {
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          const stop = router.subscribe("onResolved", () => {
+            if (!matches()) return;
+            stop();
+            resolve();
+          });
+        }),
+    );
+  }
+  await act(async () => {
+    await router.load();
+  });
+}
+
+let frames: Map<number, FrameRequestCallback>;
+let frameId: number;
+let positions: WeakMap<Element, number>;
+const viewportHeight = 400;
+const contentHeight = 1000;
+
+function flushFrames() {
+  act(() => {
+    for (let round = 0; frames.size && round < 20; round++) {
+      const pending = [...frames.values()];
+      frames.clear();
+      for (const callback of pending) callback(0);
+    }
+  });
+}
+
+describe("desktop workbench navigation regressions", () => {
+  beforeAll(() => initializeI18n("en-US"));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    frames = new Map();
+    frameId = 0;
+    positions = new WeakMap();
+    harness.workspaces = [projectWorkspace];
+    harness.sessions = [leadSession, workerSession];
+    harness.bootId = "boot-1";
+    harness.bridge = createBridge();
+    harness.confirm.mockResolvedValue(false);
+    harness.notify.mockResolvedValue(undefined);
+    Object.defineProperty(window, "desktopConversation", {
+      configurable: true,
+      value: harness.bridge,
+    });
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("reader-scroll") ? viewportHeight : 0;
+    });
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("reader-scroll") ? contentHeight : 0;
+    });
+    vi.spyOn(Element.prototype, "scrollTop", "get").mockImplementation(function (this: Element) {
+      return positions.get(this) ?? 0;
+    });
+    vi.spyOn(Element.prototype, "scrollTop", "set").mockImplementation(function (
+      this: Element,
+      next: number,
+    ) {
+      positions.set(this, Math.max(0, Math.min(next, contentHeight - viewportHeight)));
+    });
+    useAppStore.setState(useAppStore.getInitialState(), true);
+    useAppStore.setState({ runtime: { session_index_enabled: true } as RuntimeInfo });
+    useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true);
+    useSessionViewStore.setState(useSessionViewStore.getInitialState(), true);
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    delete (window as { desktopConversation?: unknown }).desktopConversation;
+  });
+
+  it("preserves transcript scroll position, unsent draft, directory tree node, and Worker drawer across Overview Back and Library ⌘1 returns, and clears on read-scope change", async () => {
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((callback: FrameRequestCallback) => {
+        frames.set(++frameId, callback);
+        return frameId;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => frames.delete(id)),
+    );
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let container!: HTMLElement;
+    await act(async () => {
+      ({ container } = render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      ));
+      await router.load();
+    });
+
+    // Wait for EmbeddedConversation to fetch access + history and render transcript + draft box.
+    const messageRow = await screen.findByText("Message 12");
+    expect(messageRow).toBeVisible();
+    flushFrames();
+
+    const viewport = container.querySelector<HTMLElement>("section.reader-scroll")!;
+    expect(viewport.scrollTop).toBe(600);
+
+    // Type an unsent draft and verify Worker drawer is open & bound to Worker one.
+    const composer = screen.getByRole("textbox");
+    fireEvent.change(composer, { target: { value: "Unsent lead draft" } });
+    expect(harness.windowConv?.getDraft("lead-1")).toBe("Unsent lead draft");
+    const workerDrawer = container.querySelector<HTMLElement>("[data-worker-drawer]");
+    expect(workerDrawer).not.toBeNull();
+    expect(within(workerDrawer!).getByText("Worker one")).toBeVisible();
+
+    // Scroll up away from bottom to middle of transcript.
+    fireEvent.wheel(viewport, { deltaY: -200 });
+    viewport.scrollTop = 240;
+    fireEvent.scroll(viewport);
+    const treeBefore = container.querySelector(".session-directory-tree");
+    expect(treeBefore).not.toBeNull();
+
+    // Navigate to Overview via top-row button; directory stays mounted, drawer hides.
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    expect(screen.getByTestId("overview-route")).toBeVisible();
+    expect(container.querySelector(".session-directory-tree")).toBe(treeBefore);
+    expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+
+    // Window Back returns to lead-1 with scroll position, draft, and Worker drawer restored.
+    await act(async () => {
+      router.history.back();
+    });
+    await waitForRoute(
+      router,
+      (path, search) => path === "/sessions" && search.sessionId === "lead-1",
+    );
+    await screen.findByText("Message 12");
+    flushFrames();
+    const viewportAfterBack = container.querySelector<HTMLElement>("section.reader-scroll")!;
+    expect(viewportAfterBack.scrollTop).toBe(240);
+    expect(screen.getByRole("textbox")).toHaveValue("Unsent lead draft");
+    expect(container.querySelector(".session-directory-tree")).toBe(treeBefore);
+    const drawerAfterBack = container.querySelector<HTMLElement>("[data-worker-drawer]");
+    expect(drawerAfterBack).not.toBeNull();
+    expect(within(drawerAfterBack!).getByText("Worker one")).toBeVisible();
+
+    // Navigate away to Library (/catalog), then return with ⌘1 (navigateGlobal("home")).
+    await act(async () => {
+      harness.appNav!.navigateGlobal("catalog");
+    });
+    await waitForRoute(router, (path) => path === "/catalog");
+    expect(screen.getByTestId("catalog-route")).toBeVisible();
+
+    await act(async () => {
+      harness.appNav!.navigateGlobal("home");
+    });
+    await waitForRoute(
+      router,
+      (path, search) => path === "/sessions" && search.sessionId === "lead-1",
+    );
+    await screen.findByText("Message 12");
+    flushFrames();
+    const viewportAfterWorkbenchReturn =
+      container.querySelector<HTMLElement>("section.reader-scroll")!;
+    expect(viewportAfterWorkbenchReturn.scrollTop).toBe(240);
+    expect(screen.getByRole("textbox")).toHaveValue("Unsent lead draft");
+    const drawerAfterWorkbenchReturn = container.querySelector<HTMLElement>("[data-worker-drawer]");
+    expect(drawerAfterWorkbenchReturn).not.toBeNull();
+    expect(within(drawerAfterWorkbenchReturn!).getByText("Worker one")).toBeVisible();
+
+    // Changing read scope clears retained reading position & draft so next visit follows bottom.
+    harness.bootId = "boot-2";
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    await act(async () => {
+      router.history.back();
+    });
+    await waitForRoute(
+      router,
+      (path, search) => path === "/sessions" && search.sessionId === "lead-1",
+    );
+    await screen.findByText("Message 12");
+    flushFrames();
+    const viewportAfterScopeReset = container.querySelector<HTMLElement>("section.reader-scroll")!;
+    expect(viewportAfterScopeReset.scrollTop).toBe(600);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("guards persistent directory session selection, top-row new session, project menu new session, and ⌘N with workspace leave confirmation and applyingChanges lock", async () => {
+    const user = userEvent.setup();
+    const router = buildRouter("/workspace/w1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    useWorkspaceStore.setState({
+      selectedWorkspace: projectWorkspace,
+      project: projectWorkspace.path,
+      manifest: dirtyManifest,
+      baselineManifest: JSON.stringify(baseManifest),
+      applyingChanges: false,
+    });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+
+    expect(screen.getByTestId("workspace-route")).toBeVisible();
+    // On a project config route, Overview must not show active page highlight.
+    const overviewButton = screen.getByRole("button", { name: tr("workbench.inboxOverview") });
+    expect(overviewButton).not.toHaveAttribute("aria-current", "page");
+
+    // 1) Cancelling unsaved draft confirmation keeps user on /workspace/w1 for all 4 entry points.
+    harness.confirm.mockResolvedValue(false);
+
+    // 1a. Session row click
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Lead session/ }));
+    });
+    expect(harness.confirm).toHaveBeenCalledTimes(1);
+    expect(harness.confirm).toHaveBeenLastCalledWith({
+      description: tr("workspace.leaveDraftConfirm"),
+      tone: "destructive",
+    });
+    expect(router.state.location.pathname).toBe("/workspace/w1");
+    expect(useWorkspaceStore.getState().manifest).toEqual(dirtyManifest);
+
+    // 1b. Top-row New session button
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: tr("sessions.newConversation") }));
+    });
+    expect(harness.confirm).toHaveBeenCalledTimes(2);
+    expect(router.state.location.pathname).toBe("/workspace/w1");
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+    expect(useWorkspaceStore.getState().manifest).toEqual(dirtyManifest);
+
+    // 1c. Project folder ⋯ menu New session
+    const projectMenuTrigger = document.querySelector<HTMLButtonElement>(
+      `[data-workspace-menu-trigger="${projectWorkspace.id}"]`,
+    )!;
+    await user.click(projectMenuTrigger);
+    const menu = await screen.findByRole("menu");
+    await user.click(within(menu).getByRole("menuitem", { name: tr("sessions.newConversation") }));
+    expect(harness.confirm).toHaveBeenCalledTimes(3);
+    expect(router.state.location.pathname).toBe("/workspace/w1");
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+    expect(useWorkspaceStore.getState().manifest).toEqual(dirtyManifest);
+
+    // 1d. ⌘N / Ctrl+N shortcut
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    });
+    expect(harness.confirm).toHaveBeenCalledTimes(4);
+    expect(router.state.location.pathname).toBe("/workspace/w1");
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+    expect(useWorkspaceStore.getState().manifest).toEqual(dirtyManifest);
+
+    // 2) applyingChanges blocks all 4 entry points with a notification instead of leaving.
+    useWorkspaceStore.setState({ applyingChanges: true });
+    harness.confirm.mockClear();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Lead session/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: tr("sessions.newConversation") }));
+    });
+    await user.click(projectMenuTrigger);
+    const menuApplying = await screen.findByRole("menu");
+    await user.click(
+      within(menuApplying).getByRole("menuitem", { name: tr("sessions.newConversation") }),
+    );
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    });
+    expect(harness.notify).toHaveBeenCalledTimes(4);
+    expect(harness.notify).toHaveBeenCalledWith(tr("workspace.changesApplying"));
+    expect(harness.confirm).not.toHaveBeenCalled();
+    expect(router.state.location.pathname).toBe("/workspace/w1");
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+
+    // 3) Confirming unsaved draft allows leaving to the chosen session and clears workspace draft.
+    useWorkspaceStore.setState({ applyingChanges: false });
+    harness.confirm.mockResolvedValue(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Lead session/ }));
+    });
+    await waitForRoute(
+      router,
+      (path, search) => path === "/sessions" && search.sessionId === "lead-1",
+    );
+    expect(useWorkspaceStore.getState().selectedWorkspace).toBeUndefined();
+    expect(useWorkspaceStore.getState().manifest).toBeUndefined();
+
+    // 4) Re-enter workspace with unsaved draft and confirm ⌘N: starts new session bound to w1.
+    await act(async () => {
+      await router.navigate({ to: "/workspace/$workspaceId", params: { workspaceId: "w1" } });
+    });
+    await waitForRoute(router, (path) => path === "/workspace/w1");
+    useWorkspaceStore.setState({
+      selectedWorkspace: projectWorkspace,
+      project: projectWorkspace.path,
+      manifest: dirtyManifest,
+      baselineManifest: JSON.stringify(baseManifest),
+      applyingChanges: false,
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    });
+    await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+    expect(useSessionViewStore.getState()).toMatchObject({
+      creatingConversation: true,
+      creatingFrom: { workspaceId: "w1" },
+    });
+    expect(useWorkspaceStore.getState().selectedWorkspace).toBeUndefined();
+  });
+
+  it("opens new session with Ctrl+N directly from the Overview route", async () => {
+    const router = buildRouter("/");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    expect(screen.getByTestId("overview-route")).toBeVisible();
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    });
+    await waitForRoute(router, (path) => path === "/sessions");
+    expect(useSessionViewStore.getState().creatingConversation).toBe(true);
+  });
+});

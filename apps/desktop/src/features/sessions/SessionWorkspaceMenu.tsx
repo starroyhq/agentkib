@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { FolderOpen, MoreHorizontal, SlidersHorizontal, SquarePen } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "cn";
 import { api } from "@/core/api";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
@@ -40,7 +41,7 @@ export function SessionWorkspaceMenu({
   onOpenChange?: (open: boolean) => void;
   onMenuOpenChange?: (open: boolean) => void;
 }) {
-  const { tr } = useI18n();
+  const { localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
   const appNav = useOptionalAppNavigationContext();
   const { state: newSessionState } = useDesktopNewSessionEntry(hub);
@@ -88,6 +89,7 @@ export function SessionWorkspaceMenu({
               selected: undefined,
               select: hub.select,
               workspaceId: workspace.id,
+              guard: appNav?.app.leaveWorkspaceIfActive,
             })
           }
         >
@@ -96,7 +98,11 @@ export function SessionWorkspaceMenu({
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
-          onClick={() => void api.openWorkspaceStoragePath(workspace.id, "").catch(() => undefined)}
+          onClick={() =>
+            void api
+              .openWorkspaceStoragePath(workspace.id, "")
+              .catch((error: unknown) => toast.error(localizeMessage(error)))
+          }
         >
           <FolderOpen size={14} aria-hidden="true" />
           {tr(revealWorkspaceLabelKey())}

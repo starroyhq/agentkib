@@ -3,7 +3,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState, useSyncExternalStore } from "react";
 import { UserTodoProvider } from "@agentkib/session-ui";
-import { WebClient } from "@agentkib/web-client";
+import { WebClient, type ConversationTaskSummary } from "@agentkib/web-client";
+import { deferred } from "@/test/deferred";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
@@ -290,38 +291,8 @@ describe("AppSidebar v8 navigation", () => {
       summary: `Approval ${index}`,
       agent: "codex" as const,
     }));
-    vi.spyOn(client, "taskSummary").mockResolvedValue({
-      version: "1",
-      groups: {
-        pendingApproval: { count: approvals.length, entries: approvals },
-        pendingAnswer: { count: 1, entries: [asking] },
-        running: empty,
-        needsReview: empty,
-        failed: empty,
-        completed: empty,
-      },
-      coverage: { complete: true, sources: [] },
-      userTodos: {
-        count: 1,
-        entries: [
-          {
-            id: "todo",
-            workspaceId: "w1",
-            number: 1,
-            revision: 1,
-            kind: "action",
-            title: "Confirm the test result",
-            body: "Test body",
-            urgency: "normal",
-            source: { state: "active", sessionId: "lead" },
-            state: "open",
-            deferred: false,
-            createdAt: "2026-12-05T12:00:00Z",
-            updatedAt: "2026-12-05T12:01:00Z",
-          },
-        ],
-      },
-    });
+    const summaryRequest = deferred<ConversationTaskSummary>();
+    vi.spyOn(client, "taskSummary").mockReturnValue(summaryRequest.promise);
     render(
       <UserTodoProvider
         client={client}
@@ -343,8 +314,43 @@ describe("AppSidebar v8 navigation", () => {
         />
       </UserTodoProvider>,
     );
+    await act(async () => {
+      summaryRequest.resolve({
+        version: "1",
+        groups: {
+          pendingApproval: { count: approvals.length, entries: approvals },
+          pendingAnswer: { count: 1, entries: [asking] },
+          running: empty,
+          needsReview: empty,
+          failed: empty,
+          completed: empty,
+        },
+        coverage: { complete: true, sources: [] },
+        userTodos: {
+          count: 1,
+          entries: [
+            {
+              id: "todo",
+              workspaceId: "w1",
+              number: 1,
+              revision: 1,
+              kind: "action",
+              title: "Confirm the test result",
+              body: "Test body",
+              urgency: "normal",
+              source: { state: "active", sessionId: "lead" },
+              state: "open",
+              deferred: false,
+              createdAt: "2026-12-05T12:00:00Z",
+              updatedAt: "2026-12-05T12:01:00Z",
+            },
+          ],
+        },
+      });
+      await summaryRequest.promise;
+    });
     const workbench = screen.getByRole("button", { name: tr("nav.workbench") });
-    await waitFor(() => expect(workbench.querySelector("em")?.textContent).toBe("99+"));
+    expect(workbench.querySelector("em")?.textContent).toBe("99+");
     expect(workbench.querySelector("em")?.classList.contains("workbench-pending-badge")).toBe(true);
     expect(workbench.getAttribute("aria-description")).toBe(tr("home.itemCount", { count: 101 }));
   });
@@ -409,7 +415,6 @@ describe("AppSidebar v8 navigation", () => {
     rerender(
       <AppSidebar
         active="home"
-        activeWorkspaceId="workspace-a"
         entries={createGlobalNavigation(0)}
         onNavigate={onNavigate}
         onSettings={() => undefined}

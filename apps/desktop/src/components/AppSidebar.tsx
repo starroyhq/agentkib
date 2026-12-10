@@ -15,9 +15,9 @@ import {
   getShortcutDefinition,
   type ShortcutId,
 } from "@/core/keyboard-shortcuts";
-import type { QuotaSnapshot, WorkspaceSummary } from "@/core/types";
+import type { QuotaSnapshot } from "@/core/types";
 import { QuotaNavigationButton } from "@/features/quota/QuotaNavigationButton";
-import type { GlobalPage, Page } from "@/features/app/app-route";
+import type { GlobalPage } from "@/features/app/app-route";
 import { useRetainedScroll } from "@/features/app/useRetainedScroll";
 import { SidebarPanelTarget } from "@/features/app/SidebarPanel";
 import {
@@ -64,17 +64,7 @@ export function AppSidebar(props: {
   searchOpen?: boolean;
   collapsed: boolean;
   context?: AppSidebarContext;
-  workspaces?: WorkspaceSummary[];
-  workspacesPending?: boolean;
-  workspacesError?: string;
-  onRetryWorkspaces?: () => void;
-  favoriteWorkspaceIds?: string[];
-  onOpenWorkspace?: (workspace: WorkspaceSummary, page?: Page) => void;
   onCollapsedChange?: (collapsed: boolean) => void;
-  activeWorkspaceId?: string;
-  workspacePage?: Page;
-  changeCount?: number;
-  onWorkspaceNavigate?: (page: Page) => void;
   secondary?: ReactNode;
   mobileDrawer?: { open: boolean; setOpen: (open: boolean) => void };
 }) {

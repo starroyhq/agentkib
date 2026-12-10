@@ -15,6 +15,8 @@ import {
 } from "@agentkib/session-ui";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { WebClient, type Access, type ConversationTaskSummary } from "@agentkib/web-client";
+import { toast } from "sonner";
+import { deferred } from "@/test/deferred";
 import { api } from "@/core/api";
 import {
   AppNavigationProvider,
@@ -1985,7 +1987,8 @@ describe("SessionDirectory", () => {
       coverage: { complete: true, sources: [] },
       userTodos: { count: 2, entries: [] },
     };
-    vi.spyOn(client, "taskSummary").mockResolvedValue(snapshot);
+    const summaryRequest = deferred<ConversationTaskSummary>();
+    vi.spyOn(client, "taskSummary").mockReturnValue(summaryRequest.promise);
     const openWorkbenchOverview = vi.fn();
     const appNav = {
       app: {
@@ -2020,7 +2023,11 @@ describe("SessionDirectory", () => {
       const overviewBtn = screen.getByRole("button", { name: tr("workbench.inboxOverview") });
       expect(overviewBtn).toHaveAttribute("aria-current", "page");
       expect(newSessionBtn).not.toHaveAttribute("aria-current", "page");
-      await waitFor(() => expect(overviewBtn.querySelector("em")?.textContent).toBe("99+"));
+      await act(async () => {
+        summaryRequest.resolve(snapshot);
+        await summaryRequest.promise;
+      });
+      expect(overviewBtn.querySelector("em")?.textContent).toBe("99+");
       expect(overviewBtn.querySelector("em")).toHaveClass("workbench-overview-badge");
 
       const treeBefore = container.querySelector(".session-directory-tree");
@@ -2113,9 +2120,54 @@ describe("SessionDirectory", () => {
       const menu3 = await screen.findByRole("menu");
       await user.click(within(menu3).getByRole("menuitem", { name: tr("storage.openLocation") }));
       expect(openStorage).toHaveBeenCalledExactlyOnceWith(workspaces[0].id, "");
+
+      const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+      const failedReveal = deferred<void>();
+      openStorage.mockReturnValueOnce(failedReveal.promise);
+      await user.click(menuTriggers[0]);
+      const menu4 = await screen.findByRole("menu");
+      await user.click(within(menu4).getByRole("menuitem", { name: tr("storage.openLocation") }));
+      await act(async () => {
+        failedReveal.reject(new Error("Folder unavailable"));
+        await failedReveal.promise.catch(() => undefined);
+      });
+      expect(toastError).toHaveBeenCalledWith(expect.stringContaining("Folder unavailable"));
+      toastError.mockRestore();
     } finally {
       openStorage.mockRestore();
       delete (window as { desktopConversation?: unknown }).desktopConversation;
     }
+  });
+
+  it("disables project folder menu New session when local session creation is unavailable", async () => {
+    const user = userEvent.setup();
+    useSessionViewStore.setState({ creatingConversation: false });
+    const appNav = {
+      app: {
+        route: { kind: "global", page: "sessions" },
+        openWorkbenchOverview: vi.fn(),
+        openWorkspace: vi.fn(),
+      },
+    } as unknown as AppNavigationContextValue;
+    hub.workspaces = [workspaces[0]];
+    hub.sessions = [first];
+    hub.enabled = false;
+    render(
+      <AppNavigationProvider value={appNav}>
+        <SessionDirectory />
+      </AppNavigationProvider>,
+    );
+    const trigger = document.querySelector<HTMLButtonElement>(
+      `[data-workspace-menu-trigger="${workspaces[0].id}"]`,
+    )!;
+    await user.click(trigger);
+    const menu = await screen.findByRole("menu");
+    const newSessionItem = within(menu).getByRole("menuitem", {
+      name: tr("sessions.newConversation"),
+    });
+    expect(newSessionItem).toHaveAttribute("aria-disabled", "true");
+    await user.click(newSessionItem);
+    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+    expect(hub.select).not.toHaveBeenCalled();
   });
 });

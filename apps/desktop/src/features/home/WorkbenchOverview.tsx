@@ -158,16 +158,27 @@ export function WorkbenchOverview({ hub }: { hub?: WorkbenchOverviewHub }) {
     await navigate({ to: path as never, params: { workspaceId: workspace.id } as never });
   };
   const { addRoot: addScanRoot } = scanSettingsActions(queryClient);
-  if (!hub && workspacesQuery.isPending) return <HomeSkeleton />;
+  const workspacesLoading = hub ? Boolean(hub.workspacesLoading) : workspacesQuery.isPending;
+  const workspacesError = hub
+    ? hub.workspacesError && workspaces.length === 0
+      ? hub.workspacesError
+      : undefined
+    : workspacesQuery.isError && !workspacesQuery.data
+      ? localizeMessage(workspacesQuery.error)
+      : undefined;
+  if (workspacesLoading) return <HomeSkeleton />;
   // A failed read is not an empty computer: say so once and offer the retry.
-  if (!hub && workspacesQuery.isError && !workspacesQuery.data)
+  if (workspacesError)
     return (
       <div
         role="alert"
         className="grid min-h-[200px] place-content-center justify-items-center gap-3 rounded-xl border border-dashed border-border/80 bg-card p-8 text-center"
       >
-        <p className="text-sm font-medium">{localizeMessage(workspacesQuery.error)}</p>
-        <Button variant="outline" onClick={() => void workspacesQuery.refetch()}>
+        <p className="text-sm font-medium">{workspacesError}</p>
+        <Button
+          variant="outline"
+          onClick={() => void (hub ? hub.retryWorkspaces?.() : workspacesQuery.refetch())}
+        >
           {tr("common.retry")}
         </Button>
       </div>

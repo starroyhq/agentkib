@@ -20,6 +20,7 @@ import {
   DropdownMenuTrigger,
 } from "@agentkib/ui/dropdown-menu";
 import { useI18n } from "@/core/useI18n";
+import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { useHistoryContinuation } from "./useHistoryContinuation";
@@ -35,6 +36,7 @@ import {
 export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible?: boolean } = {}) {
   const { locale, tr } = useI18n();
   const hub = useSessionHub();
+  const appNav = useOptionalAppNavigationContext();
   const selected = hub.selected;
   const workspace = hub.selectedWorkspace;
   const creating = useSessionViewStore((state) => state.creatingConversation);
@@ -98,7 +100,13 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
             title={tr("sessions.newConversation")}
             aria-keyshortcuts={ariaShortcut(getShortcutDefinition("new-session"))}
             disabled={!canCreate}
-            onClick={() => startDesktopNewSession(hub)}
+            onClick={() =>
+              startDesktopNewSession({
+                selected: hub.selected,
+                select: hub.select,
+                guard: appNav?.app.leaveWorkspaceIfActive,
+              })
+            }
           >
             <Plus size={17} />
           </Button>

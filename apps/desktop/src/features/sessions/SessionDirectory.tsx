@@ -739,15 +739,23 @@ export function SessionDirectory({
                                 }
                                 aria-current={selectedId === rowSession.id ? "page" : undefined}
                                 onClick={() => {
-                                  if (view.unreadOnly && rowSession.readState?.status === "unread")
-                                    requestReadReview(
-                                      rowSession.id,
-                                      rowSession.readState,
-                                      rowSession.remote
-                                        ? `remote:${rowSession.remote.host_id}`
-                                        : "desktop-local",
-                                    );
-                                  hub.select(rowSession.id);
+                                  const openSession = () => {
+                                    if (
+                                      view.unreadOnly &&
+                                      rowSession.readState?.status === "unread"
+                                    )
+                                      requestReadReview(
+                                        rowSession.id,
+                                        rowSession.readState,
+                                        rowSession.remote
+                                          ? `remote:${rowSession.remote.host_id}`
+                                          : "desktop-local",
+                                      );
+                                    hub.select(rowSession.id);
+                                  };
+                                  if (appNav?.app.leaveWorkspaceIfActive)
+                                    void appNav.app.leaveWorkspaceIfActive(openSession);
+                                  else openSession();
                                 }}
                                 aria-description={description}
                               >
@@ -810,10 +818,15 @@ export function SessionDirectory({
                                 void hub.refresh();
                               }}
                               onOpenFork={() => {
-                                useSessionViewStore
-                                  .getState()
-                                  .requestPanel(rowSession.id, "actions");
-                                if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                const open = () => {
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(rowSession.id, "actions");
+                                  if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                };
+                                if (appNav?.app.leaveWorkspaceIfActive)
+                                  void appNav.app.leaveWorkspaceIfActive(open);
+                                else open();
                               }}
                               onOpenWorkspace={
                                 !owner.remote && owner.path && owner.id === rowSession.workspace_id
@@ -823,10 +836,15 @@ export function SessionDirectory({
                                   : undefined
                               }
                               onConnectTerminal={() => {
-                                useSessionViewStore
-                                  .getState()
-                                  .requestPanel(rowSession.id, "terminal");
-                                if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                const open = () => {
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(rowSession.id, "terminal");
+                                  if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                };
+                                if (appNav?.app.leaveWorkspaceIfActive)
+                                  void appNav.app.leaveWorkspaceIfActive(open);
+                                else open();
                               }}
                               onOpenIntegrations={
                                 appNav ? () => appNav.app.openSettings("integrations") : undefined
@@ -835,15 +853,22 @@ export function SessionDirectory({
                                 appNav ? () => appNav.app.navigateGlobal("workspaces") : undefined
                               }
                               onOpenLeadPanel={(targetSessionId) => {
-                                const target = hub.sessions.find(
-                                  (item) =>
-                                    item.id === targetSessionId ||
-                                    item.indexedSessionIds?.includes(targetSessionId),
-                                );
-                                const resolvedId = target?.id ?? targetSessionId;
-                                if (target) useSessionViewStore.getState().revealSession(target);
-                                useSessionViewStore.getState().requestPanel(resolvedId, "actions");
-                                if (hub.selected?.id !== resolvedId) hub.select(resolvedId);
+                                const open = () => {
+                                  const target = hub.sessions.find(
+                                    (item) =>
+                                      item.id === targetSessionId ||
+                                      item.indexedSessionIds?.includes(targetSessionId),
+                                  );
+                                  const resolvedId = target?.id ?? targetSessionId;
+                                  if (target) useSessionViewStore.getState().revealSession(target);
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(resolvedId, "actions");
+                                  if (hub.selected?.id !== resolvedId) hub.select(resolvedId);
+                                };
+                                if (appNav?.app.leaveWorkspaceIfActive)
+                                  void appNav.app.leaveWorkspaceIfActive(open);
+                                else open();
                               }}
                               onDeleted={() => {
                                 if (hub.selected?.id === rowSession.id) hub.select(undefined, true);

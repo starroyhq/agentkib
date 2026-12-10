@@ -22,6 +22,7 @@ import {
   spawnVerifiedAcp,
   type AcpLaunchTicket,
 } from "../../../packages/backend/src/agents/acp/native-launch";
+import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 
@@ -44,6 +45,44 @@ function fixture() {
 }
 
 describe("ACP launch boundary", () => {
+  it.skipIf(process.platform !== "darwin")(
+    "rejects ACP preparation before signing during login",
+    async () => {
+      const { cwd, file } = fixture();
+      const environment = { HOME: cwd };
+      const login = antigravityLoginGate(environment);
+      const signing = vi.mocked(execFile);
+      signing.mockClear();
+      const entered = Promise.withResolvers<void>();
+      const done = Promise.withResolvers<void>();
+      const handoff = login.gate.launch(login, async () => {
+        entered.resolve();
+        await done.promise;
+        throw new Error("fixture ends without launching a terminal");
+      });
+      const rejected = expect(handoff).rejects.toThrow("fixture ends without launching a terminal");
+      try {
+        await entered.promise;
+        await expect(prepareAntigravityLaunch(file, undefined, false, environment)).rejects.toThrow(
+          "session-unavailable",
+        );
+        expect(signing).not.toHaveBeenCalled();
+      } finally {
+        done.resolve();
+        await rejected;
+      }
+      const unlock = login.reserve();
+      try {
+        await expect(prepareAntigravityLaunch(file, undefined, false, environment)).rejects.toThrow(
+          "session-managed-by-another-runtime",
+        );
+        expect(signing).not.toHaveBeenCalled();
+      } finally {
+        unlock();
+      }
+    },
+  );
+
   it("rejects a fabricated ticket", () => {
     const { cwd } = fixture();
     expect(() => spawnVerifiedAcp({} as AcpLaunchTicket, [], cwd, {})).toThrow(

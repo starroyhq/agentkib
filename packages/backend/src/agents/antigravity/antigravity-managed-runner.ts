@@ -206,7 +206,7 @@ export class AntigravityManagedRunner {
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     let retire: (() => (() => void) | undefined) | undefined;
     const client = AcpClient.spawn(
-      await prepareAntigravityControlLaunch(executable, options.launchRevision),
+      await prepareAntigravityControlLaunch(executable, options.launchRevision, env),
       antigravityAcpArgs(executable),
       workspace,
       env,

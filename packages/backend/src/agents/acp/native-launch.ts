@@ -142,29 +142,43 @@ function consume(ticket: AcpLaunchTicket): string {
 
 const initialPermit = () => 0;
 
+async function verifyAntigravityClaim(
+  candidate: string,
+  permit: ReadPermit,
+  traceList: boolean,
+): Promise<NativeLaunchClaim> {
+  const claim = identify(candidate, permit, traceList);
+  await verifyAntigravitySignature(claim.executable.path, traceList);
+  return { ...claim, antigravity: true };
+}
+
 export async function prepareAntigravityLaunch(
   candidate: string,
   permit: ReadPermit = initialPermit,
   traceList = false,
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<AcpLaunchTicket> {
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
-  const claim = identify(candidate, permit, traceList);
-  await verifyAntigravitySignature(claim.executable.path, traceList);
-  return issue({ ...claim, antigravity: true });
+  const login = antigravityLoginGate(environment);
+  login.gate.assertCanStart();
+  if (login.busy()) throw new Error("session-managed-by-another-runtime");
+  return issue(await verifyAntigravityClaim(candidate, permit, traceList));
 }
 
 /** The system terminal must verify the signature again before executing the command. */
 export async function prepareAntigravityTerminalLaunch(candidate: string, permit: ReadPermit) {
-  const executable = consume(await prepareAntigravityLaunch(candidate, permit));
+  if (process.platform !== "darwin") throw new Error("platform-unsupported");
+  const executable = assertClaim(await verifyAntigravityClaim(candidate, permit, false));
   return { executable, check: antigravitySignatureCheck(executable) };
 }
 
 export async function prepareAntigravityControlLaunch(
   candidate: string,
   permit?: ReadPermit,
+  environment?: NodeJS.ProcessEnv,
 ): Promise<AcpLaunchTicket> {
   if (!antigravityWriteEvidenceReady) throw new Error(ANTIGRAVITY_ACP_DISABLED);
-  return prepareAntigravityLaunch(candidate, permit);
+  return prepareAntigravityLaunch(candidate, permit, false, environment);
 }
 
 /** Devin retains its existing executable-selection, authentication and session ownership checks. */

@@ -91,7 +91,13 @@ export class AntigravityLoginHandoff {
           timer.unref();
         }),
       ]);
-      release = lease.reserve();
+      try {
+        release = lease.reserve();
+      } catch (error) {
+        if (error instanceof Error && error.message === "session-managed-by-another-runtime")
+          throw new Error("account_unavailable");
+        throw error;
+      }
       folder = mkdtempSync(path.join(tmpdir(), "agentkib-agy-login-"));
       pending = path.join(folder, "pending");
       mkdirSync(pending, { mode: 0o700 });
@@ -103,8 +109,8 @@ export class AntigravityLoginHandoff {
       }, RESERVATION_MS).unref();
       folder = undefined;
     } finally {
-      release?.();
       if (folder) removeReservation(folder, pending ?? path.join(folder, "pending"));
+      release?.();
       clearTimeout(timer);
       this.#handoff = false;
     }

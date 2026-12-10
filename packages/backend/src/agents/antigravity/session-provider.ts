@@ -776,7 +776,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return cached.support;
     cached?.client?.shutdown();
     const support = this.#checkWritable(true)
-      .then(() => prepareAntigravityLaunch(executable, this.host.launchRevision))
+      .then(() =>
+        prepareAntigravityLaunch(
+          executable,
+          this.host.launchRevision,
+          false,
+          this.host.environment,
+        ),
+      )
       .then(async (ticket) => {
         const probe = this.#attachmentProbe;
         if (probe?.support !== support) return undefined;

@@ -40,6 +40,37 @@ describe("Antigravity login handoff", () => {
     expect(launch).toHaveBeenCalledOnce();
   });
 
+  it("removes a failed reservation before releasing the account lock", async () => {
+    const gate = new AntigravityLoginHandoff();
+    let pending: string | undefined;
+    const unlock = vi.fn(() => {
+      expect(() => rmdirSync(pending!)).toThrow(expect.objectContaining({ code: "ENOENT" }));
+    });
+    const lease = { busy: () => false, reserve: () => unlock };
+    await expect(
+      gate.launch(lease, async (reservation) => {
+        pending = reservation;
+        throw new Error("terminal launch failed");
+      }),
+    ).rejects.toThrow("terminal launch failed");
+    expect(unlock).toHaveBeenCalledOnce();
+  });
+
+  it("reports unavailable if another host takes the account lock while the idle runner exits", async () => {
+    const gate = new AntigravityLoginHandoff();
+    const closed = Promise.withResolvers<void>();
+    gate.track({ closed: closed.promise, retire: () => closed.resolve });
+    const lease = {
+      busy: () => false,
+      reserve: () => {
+        throw new Error("session-managed-by-another-runtime");
+      },
+    };
+    const launch = vi.fn(async () => {});
+    await expect(gate.launch(lease, launch)).rejects.toThrow("account_unavailable");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
   it("leaves idle processes alone when another process is busy", async () => {
     const gate = new AntigravityLoginHandoff();
     const idle = vi.fn();

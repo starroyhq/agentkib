@@ -201,7 +201,12 @@ describe("Antigravity optional ACP history", () => {
         return ticket;
       });
     await expect(sessions.list(cwd)).rejects.toThrow("session-unavailable");
-    expect(prepare).toHaveBeenCalledExactlyOnceWith(process.execPath, expect.any(Function), true);
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(
+      process.execPath,
+      expect.any(Function),
+      true,
+      {},
+    );
   });
 
   it("refuses to load history when the host switch turns off during the writer check", async () => {

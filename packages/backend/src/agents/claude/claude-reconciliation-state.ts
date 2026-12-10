@@ -1,12 +1,16 @@
 import type { SessionReconciliation } from "@agentkib/runtime-protocol";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeRecord } from "./claude-managed-record";
-import {
-  claudeOwnedWriterUnconfirmed,
-  claudeWriterCleanupNeedsMachineRestart,
-} from "./claude-writer-cleanup";
+import { claudeOwnedWriterUnconfirmed } from "./claude-writer-cleanup";
 
 type Live = Record<string, unknown>;
+export type ClaudeConversationAliaser = (
+  sessionId: string,
+  previousId: string,
+  itemId: string,
+  live: Live,
+) => void;
+
 export type ClaudeConversationPublisher = (
   sessionId: string,
   type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
@@ -74,11 +78,12 @@ function claudeReconcileFailure(
     revision: Number(record.snapshot.revision ?? 0),
     turnId: turnId(live),
     status: String(live.status),
-    reason: claudeOwnedWriterUnconfirmed(record)
-      ? "writer-unconfirmed"
-      : reason === REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable
+    reason:
+      reason === REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable
         ? "state-unknown"
-        : "outcome-unknown",
+        : claudeOwnedWriterUnconfirmed(record)
+          ? "writer-unconfirmed"
+          : "outcome-unknown",
   };
 }
 
@@ -208,14 +213,17 @@ export class ClaudeReconciliationState {
 export function projectClaudeRecoveryFeatures(
   features: Record<string, { available: boolean; reason?: unknown }>,
   live: Live,
-  options: { canEndProcess: boolean; canFork: boolean; record: ClaudeRecord | null },
+  options: { canEndProcess: boolean; canFork: boolean },
 ): void {
   const stage = live.reconciliation as SessionReconciliation | null;
   if (stage?.phase === "reconciling")
     features.reconcile = { available: false, reason: "reconciling" };
   if (stage?.phase === "reconciling" || live.status !== "outcome-unknown") return;
+  if (
+    features.reconcile?.available &&
+    live.ownershipReason === REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable
+  )
+    features.reconcile = { available: true, reason: "state-unknown" };
   if (options.canEndProcess) features["end-process"] = { available: true };
   if (options.canFork) features["recovery-fork"] = { available: true };
-  if (!options.canEndProcess && claudeWriterCleanupNeedsMachineRestart(options.record))
-    features["writer-cleanup-restart"] = { available: true };
 }

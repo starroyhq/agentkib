@@ -226,6 +226,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    finishWithoutResult(frame.uuid);
    return;
   }
+  if(mode==='writer-cleanup-self-exit' && frame.message.content==='Unfinished native turn') {
+   afterInputGate(frame.uuid, () => process.exit(1));
+   return;
+  }
   if(mode==='foreground-queue-exit' && frame.message.content==='Run a queued foreground tool') {
    send({type:'assistant',parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',
      content:[{type:'tool_use',id:'toolu_foreground',name:'Bash',input:{command:'echo fixture'}}]}});
@@ -396,6 +400,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const capabilitiesInvalidated = vi.fn();
   const queueInvalidated = vi.fn();
   const conversationPublished = vi.fn<ClaudeConversationPublisher>();
+  const closedOwners = new WeakSet<ClaudeManagedReadOwner>();
+  const closeOwner = async (owner: ClaudeManagedReadOwner) => {
+    if (closedOwners.has(owner)) return;
+    closedOwners.add(owner);
+    await owner.shutdown();
+  };
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -435,7 +445,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         maintenanceIntervalMs,
       },
     );
-    cleanups.push(() => owner.shutdown());
+    cleanups.push(() => closeOwner(owner));
     return owner;
   };
   const frames = (): Array<Record<string, any>> =>
@@ -456,6 +466,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     nativeEvents,
     transcript,
     makeOwner,
+    closeOwner,
     owner: makeOwner(),
     frames,
     observeProcessTable: (observe: typeof observeProcessTable) => {
@@ -1113,7 +1124,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     ] as const)(
       "recovers an adopted Worker only with fenced writer exit evidence (%s)",
       async (scenario) => {
-        const locked = !["no-fence", "exited"].includes(scenario);
+        const locked =
+          !["no-fence", "exited"].includes(scenario) &&
+          (scenario !== "legacy" || process.platform !== "darwin");
         const f = handoverFixture();
         const { id } = f;
         await expect(
@@ -1221,7 +1234,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             cleanupExitObservation: null,
             isRetiring: false,
           });
-        if (scenario === "unknown-proof") record.writerCleanup.version = 2;
+        if (scenario === "unknown-proof") record.writerCleanup.version = 99;
         const observeExit = vi
           .spyOn(macOwnedProcesses, "macOwnedExitConfirmed")
           .mockImplementation((value) => value !== undefined && scenario !== "descendant-live");
@@ -1434,15 +1447,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           if (scenario === "stale proof") {
             const saved = JSON.parse(readFileSync(file, "utf8")).writerCleanup;
             expect(saved.scope).not.toBe(oldProof.scope);
-            expect(saved).not.toHaveProperty("identities");
+            expect(saved.identities).toEqual(oldProof.identities);
           }
           const features = (await first.capabilities(id, true)).features;
-          if (scenario === "stale proof from another Mac")
-            expect(features).not.toHaveProperty("writer-cleanup-restart");
-          else {
-            expect(features).toMatchObject({ "writer-cleanup-restart": { available: true } });
-            expect(features).not.toHaveProperty("end-process");
-          }
+          expect(features).not.toHaveProperty("writer-cleanup-restart");
+          expect(features).not.toHaveProperty("end-process");
           expect((await first.capabilities(id, false)).features).not.toHaveProperty(
             "writer-cleanup-restart",
           );
@@ -1900,7 +1909,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await persistedFence.promise;
         const recordFile = path.join(f.root, "claude-managed", f.id + ".json");
         expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({
-          writerCleanup: { version: 1, identities: [expect.any(Array)] },
+          writerCleanup: { version: 2, root: expect.any(Array), identities: [expect.any(Array)] },
           snapshot: { status: "outcome-unknown", terminalResult: { turnId, success: true } },
         });
         // Let the host's scheduled check run without a live request or a second user input.
@@ -1924,6 +1933,160 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ).toEqual([turnId]);
       },
       20_000,
+    );
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["idle", "background", "unreadable", "remainder"] as const)(
+      "checks a self-exited writer after a host restart with %s ownership",
+      async (observed) => {
+        const fenced = deferred<void>();
+        const f = handoverFixture("writer-cleanup-self-exit", "default", undefined, (live) => {
+          if (String(live.reason).includes("owned root exited before frozen capture"))
+            fenced.resolve();
+        });
+        const { id } = f;
+        await expect(
+          f.owner.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const requestId = randomUUID();
+        const record = () =>
+          JSON.parse(readFileSync(path.join(f.root, "claude-managed", id + ".json"), "utf8"));
+        await expect(
+          control(f.owner, id, "send", { requestId, text: "Unfinished native turn" }),
+        ).resolves.toMatchObject({ accepted: true });
+        await f.waitForResultGate(requestId);
+        const attached = record().writerCleanup;
+        expect(attached).toMatchObject({
+          version: 2,
+          root: expect.any(Array),
+          launch: expect.any(String),
+        });
+        expect(attached).not.toHaveProperty("fencedAt");
+        f.releaseResult(requestId);
+        await fenced.promise;
+        expect(record().writerCleanup).toMatchObject({
+          ...attached,
+          fencedAt: expect.any(Number),
+        });
+        expect(record().writerCleanup).not.toHaveProperty("identities");
+        // The input's outcome is still unknown. Settle only its command fence, as a
+        // prior receipt lookup can, so this fixture exercises the writer fence alone.
+        finishManagedCommand(f.root, requestId, {
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          requestId,
+          sessionId: id,
+        });
+        await expect(f.closeOwner(f.owner)).rejects.toThrow(
+          "Claude managed runner shutdown failed",
+        );
+        const owner = f.makeOwner();
+        const remainder = [1234, "1796890000", "452"] as const;
+        const scan = vi.spyOn(macOwnedProcesses, "macOwnedGroupRemainders");
+        let resumedProbe = false;
+        if (observed === "remainder") scan.mockReturnValue([[...remainder]]);
+        const check = ClaudeSessionOwnerProbe.prototype.check;
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(
+          async function (this: ClaudeSessionOwnerProbe, nativeId, ownedPid, share) {
+            if (nativeId === id && ownedPid === null && observed === "background")
+              return { kind: "background", pid: 1234, source: "ps" };
+            if (
+              nativeId === id &&
+              ownedPid === null &&
+              observed === "unreadable" &&
+              !resumedProbe &&
+              share &&
+              Object.keys(share).length === 0
+            )
+              throw new Error("claude-owner-check-unavailable");
+            return check.call(this, nativeId, ownedPid, share);
+          },
+        );
+        const locked = record().snapshot;
+        await expect(
+          owner.restartWorker({
+            sessionId: id,
+            requestId: randomUUID(),
+            deviceId: "desktop-local",
+            workspaceId: "workspace",
+            runtimeBootId: owner.bootId,
+            expectedRevision: locked.revision,
+            experimentalEnabled: true,
+            turnId: requestId,
+          }),
+        ).resolves.toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+        const live = await owner.request({
+          operation: "live",
+          sessionId: id,
+          experimentalEnabled: true,
+        });
+        const { features } = await owner.capabilities(id, true);
+        expect(features).not.toHaveProperty("writer-cleanup-restart");
+        if (observed === "idle") {
+          expect(live).toMatchObject({ status: "idle", sendEnabled: true });
+          expect(record()).not.toHaveProperty("writerCleanup");
+        } else if (observed === "remainder") {
+          expect(live).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+          expect(features).toMatchObject({ "end-process": { available: true } });
+          const endId = randomUUID();
+          const stop = vi
+            .spyOn(macOwnedProcesses, "stopMacOwnedGroupRemainders")
+            .mockImplementation(() => scan.mockReturnValue([]));
+          const end = {
+            operation: "reconcile",
+            sessionId: id,
+            deviceId: "desktop-local",
+            requestId: endId,
+            endOwnedProcess: true,
+            runtimeBootId: owner.bootId,
+            expectedRevision: (live as Record<string, unknown>).revision,
+          };
+          const response = await owner.request(end);
+          expect(response).toMatchObject({ accepted: true, reconciled: true });
+          expect(await owner.request(end)).toEqual(response);
+          expect(stop).toHaveBeenCalledExactlyOnceWith(attached.root, [remainder]);
+          expect(record()).not.toHaveProperty("writerCleanup");
+        } else {
+          expect(live).toMatchObject({
+            status: "outcome-unknown",
+            sendEnabled: false,
+            ownershipReason:
+              observed === "background"
+                ? "claude-background-session-running"
+                : "claude-owner-check-unavailable",
+          });
+          expect(record().writerCleanup).toMatchObject(attached);
+          if (observed === "unreadable") {
+            expect(features).toMatchObject({
+              reconcile: { available: true, reason: "state-unknown" },
+            });
+            resumedProbe = true;
+            await expect(
+              owner.request({
+                operation: "reconcile",
+                sessionId: id,
+                deviceId: "desktop-local",
+                requestId: randomUUID(),
+              }),
+            ).resolves.toMatchObject({ accepted: true, reconciled: true });
+            expect(record()).not.toHaveProperty("writerCleanup");
+          }
+        }
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([requestId]);
+      },
+      15_000,
     );
 
     it.skipIf(process.platform !== "darwin").each(writerCleanupSendScenarios)(
@@ -2013,7 +2176,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const recordFile = path.join(f.root, "claude-managed", id + ".json");
         const readRecord = () => JSON.parse(readFileSync(recordFile, "utf8"));
         await expect.poll(readRecord).toMatchObject({
-          writerCleanup: { version: 1, identities: [expect.any(Array)] },
+          writerCleanup: { version: 2, root: expect.any(Array), identities: [expect.any(Array)] },
           snapshot: { status: "outcome-unknown", turnId: priorId },
         });
         finishManagedCommand(f.root, priorId, {

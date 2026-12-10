@@ -257,6 +257,57 @@ const normalizedStart = (value: string) => value.trim().replace(/\s+/g, " ");
 const ownershipKind = (kind: unknown): "interactive" | "background" =>
   kind === "background" || kind === "bg" ? "background" : "interactive";
 
+function hasPrintOption(words: readonly string[]): boolean {
+  return words.some((word) => word === "--print" || word === "-p");
+}
+
+function namesSession(words: readonly string[], nativeId: string): boolean {
+  return words.some(
+    (word, index) =>
+      word === `--resume=${nativeId}` ||
+      word === `--session-id=${nativeId}` ||
+      (["--resume", "-r", "--session-id"].includes(word) && words[index + 1] === nativeId),
+  );
+}
+
+function identifiesPrintArgv(
+  row: Process | undefined,
+  nativeId: string,
+  executable: string | null,
+): boolean {
+  if (!row) return false;
+  const words = row.command.trim().split(/\s+/);
+  return (
+    namesSession(words, nativeId) &&
+    hasPrintOption(words) &&
+    claudeProcess(words, executable) === "claude"
+  );
+}
+
+function identifiesSdkProcess(
+  value: Record<string, unknown>,
+  pid: number,
+  row: Process | undefined,
+): boolean {
+  if (
+    !row ||
+    value.entrypoint !== "sdk-cli" ||
+    value.pid !== pid ||
+    value.pidDomain !== process.platform
+  )
+    return false;
+  if (typeof value.procStart === "string") return normalizedStart(value.procStart) === row.start;
+  // Compatibility: Current headless CLI rows omit the kernel birth time.
+  // This fallback can block a write, but cannot grant terminal ownership or identify a fork.
+  const birth = Date.parse(`${row.start} UTC`);
+  return (
+    value.procStart === undefined &&
+    typeof value.startedAt === "number" &&
+    value.startedAt >= birth &&
+    value.startedAt < birth + 5_000
+  );
+}
+
 function rememberIdentity(identities: ProcessIdentities, pid: number, sessionId: unknown): void {
   if (typeof sessionId !== "string" || !sessionId) return;
   const known = identities.get(pid) ?? new Set<string>();
@@ -392,6 +443,7 @@ export class ClaudeSessionOwnerProbe {
         value.pidDomain === process.platform &&
         value.sessionId === nativeId &&
         value.kind === "interactive" &&
+        value.entrypoint !== "sdk-cli" &&
         (workspace === undefined || value.cwd === workspace) &&
         typeof value.procStart === "string" &&
         normalizedStart(value.procStart) === processRow.start,
@@ -509,25 +561,42 @@ export class ClaudeSessionOwnerProbe {
       }
       if (owned(pid) || (processes && !processes.has(pid))) continue;
       rememberIdentity(identities, pid, agent.sessionId);
-      if (agent.sessionId === nativeId)
-        return { kind: ownershipKind(agent.kind), pid, source: "agents" };
+      if (agent.sessionId === nativeId) {
+        const row = processes?.get(pid);
+        const sdk =
+          agent.entrypoint === "sdk-cli" ||
+          identifiesPrintArgv(row, nativeId, resolvedExecutable) ||
+          observation.registry.entries.some(
+            (entry) =>
+              entry.pid === pid &&
+              object(entry.value) &&
+              entry.value.sessionId === nativeId &&
+              identifiesSdkProcess(entry.value, pid, row),
+          );
+        return {
+          kind: sdk ? "background" : ownershipKind(agent.kind),
+          pid,
+          source: "agents",
+        };
+      }
     }
 
     if (processes) {
-      const registry = this.#registryOwner(observation, nativeId, owned, identities, supplement);
+      const registry = this.#registryOwner(
+        observation,
+        nativeId,
+        owned,
+        identities,
+        resolvedExecutable,
+        supplement,
+      );
       if (registry.owner) return registry.owner;
       if (registry.failure) failure = preferFailure(failure, registry.failure);
       for (const [pid, row] of processes) {
         checkSupplementBudget(supplement);
         if (owned(pid)) continue;
         const words = row.command.trim().split(/\s+/);
-        const mentioned = words.some(
-          (word, index) =>
-            word === `--resume=${nativeId}` ||
-            word === `--session-id=${nativeId}` ||
-            (["--resume", "-r", "--session-id"].includes(word) && words[index + 1] === nativeId),
-        );
-        if (!mentioned) continue;
+        if (!namesSession(words, nativeId)) continue;
         const executable = claudeProcess(words, resolvedExecutable);
         if (executable === "other") continue;
         if (executable instanceof OwnershipUnavailable) {
@@ -536,11 +605,9 @@ export class ClaudeSessionOwnerProbe {
         }
         // ps flattens argv: fork-looking words may be user prompt text. Only a positive,
         // consistent agents/verified registry identity can prove this PID writes the child.
-        if (mentioned && !readsForkSource(words, nativeId, identities.get(pid)))
+        if (!readsForkSource(words, nativeId, identities.get(pid)))
           return {
-            kind: words.some((word) => word === "--print" || word === "-p")
-              ? "background"
-              : "interactive",
+            kind: hasPrintOption(words) ? "background" : "interactive",
             pid,
             source: "ps",
           };
@@ -686,6 +753,7 @@ export class ClaudeSessionOwnerProbe {
     nativeId: string,
     owned: (pid: number) => boolean,
     identities: ProcessIdentities,
+    executable: string | null,
     supplement?: ClaudeOwnerObservationShare["supplement"],
   ): { owner: ClaudeSessionOwnership | null; failure?: OwnershipUnavailable } {
     const { processes, registry } = observation;
@@ -706,6 +774,8 @@ export class ClaudeSessionOwnerProbe {
       const relevant = value.sessionId === nativeId;
       if (typeof value.pidDomain === "string" && value.pidDomain !== process.platform) continue;
       const pid = pidOf(value.pid);
+      if (relevant && identifiesSdkProcess(value, entry.pid, processes.get(entry.pid)))
+        return { owner: { kind: "background", pid: entry.pid, source: "registry" }, failure };
       if (pid !== entry.pid || typeof value.procStart !== "string" || !value.procStart.trim()) {
         if (relevant)
           failure = preferFailure(failure, new OwnershipUnavailable("identity-unverified"));
@@ -717,7 +787,13 @@ export class ClaudeSessionOwnerProbe {
       rememberIdentity(identities, pid, value.sessionId);
       if (!relevant) continue;
       return {
-        owner: { kind: ownershipKind(value.kind), pid, source: "registry" },
+        owner: {
+          kind: identifiesPrintArgv(processes.get(pid), nativeId, executable)
+            ? "background"
+            : ownershipKind(value.kind),
+          pid,
+          source: "registry",
+        },
         failure,
       };
     }

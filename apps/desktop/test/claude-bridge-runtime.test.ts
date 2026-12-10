@@ -5587,10 +5587,15 @@ describe.skipIf(process.platform !== "darwin")(
           snapshot: { ...unconfirmedStop, reason: "Claude process cleanup unconfirmed: fixture" },
         }),
       );
+      // macOS can retry a boot-only writer fence, but the outstanding stop still prevents
+      // it from settling. Platforms without this evidence path keep the control disabled.
       expect(await capabilities()).toMatchObject({
         body: {
           features: {
-            reconcile: { available: false, reason: REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable },
+            reconcile:
+              process.platform === "darwin"
+                ? { available: true }
+                : { available: false, reason: REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable },
           },
         },
       });

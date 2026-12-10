@@ -6,6 +6,8 @@ import { macBootIdentity } from "../../../packages/backend/src/mac-boot-identity
 import {
   MacOwnedProcessTree,
   macOwnedExitConfirmed,
+  macOwnedGroupRemainders,
+  stopMacOwnedGroupRemainders,
 } from "../../../packages/backend/src/mac-owned-process-tree";
 
 it.skipIf(process.platform !== "darwin")(
@@ -86,6 +88,32 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     await expect(tree.terminate(root)).rejects.toThrow("owned root exited before frozen capture");
     expect(tree.exitEvidence()).toBeUndefined();
     expect(macOwnedExitConfirmed(undefined)).toBe(false);
+  });
+
+  it("identifies a live same-group descendant after the root exits and stops only that identity", async () => {
+    const root = spawn("/bin/sh", ["-c", "/bin/sleep 30 & printf '%s\\n' $!; read -r stop"], {
+      detached: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    started.push(root);
+    const rootId = MacOwnedProcessTree.attach(root).rootIdentity();
+    const [data] = await once(root.stdout, "data");
+    const pid = Number(String(data).trim());
+    const exited = once(root, "exit");
+    const closed = once(root, "close");
+    try {
+      root.stdin.end("\n");
+      await exited;
+      expect(macOwnedExitConfirmed([rootId])).toBe(true);
+      const fence = Date.now();
+      const remaining = macOwnedGroupRemainders(rootId, fence);
+      expect(remaining.map(([pid]) => pid)).toEqual([pid]);
+      stopMacOwnedGroupRemainders(rootId, remaining);
+      await closed;
+      expect(macOwnedGroupRemainders(rootId, fence)).toEqual([]);
+    } finally {
+      if (running(pid)) process.kill(pid, "SIGKILL");
+    }
   });
 
   it("ends the children still running, next to one that has exited", async () => {

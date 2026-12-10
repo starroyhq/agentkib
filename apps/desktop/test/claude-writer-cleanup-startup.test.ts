@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
-import { claudeAdoptedRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import * as records from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import { recordClaudeWriterCleanup } from "../../../packages/backend/src/agents/claude/claude-writer-cleanup";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import * as macSystem from "../../../packages/backend/src/mac-boot-identity";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
@@ -15,7 +16,7 @@ import { BackendStore } from "../../../packages/backend/src/store";
 afterEach(() => vi.restoreAllMocks());
 
 it.skipIf(process.platform !== "darwin")(
-  "reobserves stale local cleanup proof and unlocks after reboot without opening the conversation",
+  "recovers local boot-only fences at startup without opening the conversation or rebooting",
   async () => {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-startup-boot-")));
     const dataDir = path.join(root, "data");
@@ -51,7 +52,7 @@ it.skipIf(process.platform !== "darwin")(
 
     const fixtureRecord = (revision: number) => {
       const id = randomUUID();
-      const record = claudeAdoptedRecord(
+      const record = records.claudeAdoptedRecord(
         id,
         null,
         { workspaceId: "workspace", workspace, nativeId: id, fingerprint: null },
@@ -68,11 +69,21 @@ it.skipIf(process.platform !== "darwin")(
       return record;
     };
     const old = fixtureRecord(3);
+    const bootOnly = fixtureRecord(10);
+    recordClaudeWriterCleanup(bootOnly, {
+      cleanupEvidence: undefined,
+      cleanupExitObservation: null,
+      isRetiring: false,
+    });
     const busy = fixtureRecord(4);
     const future = { ...fixtureRecord(5), writerCleanup: { version: 9, unchanged: true } };
     const stale = {
       ...fixtureRecord(6),
-      writerCleanup: { version: 1, scope: "old-scope", system: { ...firstBoot, boot: "d".repeat(64) } },
+      writerCleanup: {
+        version: 1,
+        scope: "old-scope",
+        system: { ...firstBoot, boot: "d".repeat(64) },
+      },
     };
     const unscopedMachine = {
       ...fixtureRecord(7),
@@ -85,7 +96,7 @@ it.skipIf(process.platform !== "darwin")(
     const unrelated = fixtureRecord(9);
     unrelated.snapshot.reason = "control-outcome-unconfirmed";
     const file = (id: string) => path.join(metadata, `${id}.json`);
-    for (const record of [old, busy, future, stale, unscopedMachine, foreign, unrelated])
+    for (const record of [old, bootOnly, busy, future, stale, unscopedMachine, foreign, unrelated])
       writeFileSync(file(record.id), JSON.stringify(record), { mode: 0o600 });
     const unlock = acquirePortableFileLease(path.join(metadata, `${busy.id}.lock`));
     const read = (id: string) => JSON.parse(readFileSync(file(id), "utf8"));
@@ -104,7 +115,16 @@ it.skipIf(process.platform !== "darwin")(
         method: "backend.initialize",
         params: { dataDir },
       });
-    let backend = start();
+    const backend = start();
+    const candidates = [old, bootOnly, stale, unscopedMachine];
+    const settled = new Map(candidates.map(({ id }) => [id, Promise.withResolvers<void>()]));
+    const save = records.writeClaudeRecord;
+    vi.spyOn(records, "writeClaudeRecord").mockImplementation((...args) => {
+      save(...args);
+      const record = args[1];
+      if (record.snapshot.status === "idle" && !record.writerCleanup)
+        settled.get(record.id)?.resolve();
+    });
     try {
       expect((await initialize(backend)).error).toBeUndefined();
       expect(read(old.id)).toMatchObject({
@@ -116,7 +136,6 @@ it.skipIf(process.platform !== "darwin")(
       expect(read(future.id)).toMatchObject({ writerCleanup: future.writerCleanup });
 
       expect(read(foreign.id).writerCleanup).toEqual(foreign.writerCleanup);
-      const candidates = [old, stale, unscopedMachine];
       const scopes = candidates.map(({ id, snapshot }) => {
         const current = read(id);
         expect(current.snapshot).toEqual(snapshot);
@@ -129,14 +148,8 @@ it.skipIf(process.platform !== "darwin")(
       });
       expect(new Set(scopes).size).toBe(candidates.length);
       expect(owner).not.toHaveBeenCalled();
-      await backend.closeAsync();
-
-      boot.mockReturnValue({ ...firstBoot, boot: "c".repeat(64) });
-      backend = start();
-      expect((await initialize(backend)).error).toBeUndefined();
-      await expect
-        .poll(() => candidates.map(({ id }) => read(id).snapshot.status), { timeout: 12_000 })
-        .toEqual(["idle", "idle", "idle"]);
+      await Promise.all([...settled.values()].map(({ promise }) => promise));
+      expect(boot).toHaveReturnedWith(firstBoot);
       for (const { id } of candidates) {
         expect(read(id)).not.toHaveProperty("writerCleanup");
         expect(owner.mock.calls.some(([nativeId]) => nativeId === id)).toBe(true);

@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
-import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
+import { MacOwnedProcessTree, type MacOwnedIdentity } from "../../mac-owned-process-tree";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
@@ -196,6 +196,7 @@ export type ClaudeRunnerOptions = {
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
+  onWriterTree?: (root: MacOwnedIdentity | null, launch: string) => void;
   /** Fresh proof from the last verified history source, independent of control admission. */
   blockScope?: () => Promise<ClaudeBlockScopeProof | undefined>;
   /** Persist cleanup proof before an undispatched startup publishes a retryable state. */
@@ -2723,6 +2724,10 @@ export class ClaudeManagedRunnerProcess {
     return this.#cleanupError ? (this.#tree?.exitObservation?.() ?? null) : null;
   }
 
+  get cleanupRootExited() {
+    return !!this.#cleanupError && MacOwnedProcessTree.rootExitConfirmed(this.#tree);
+  }
+
   #start(executable: string): ChildProcess {
     if (this.#child) throw new Error("Claude runner already started");
     this.#steeringCleanupPending = false;
@@ -2775,6 +2780,8 @@ export class ClaudeManagedRunnerProcess {
         (process.platform === "darwin"
           ? MacOwnedProcessTree.attach(child)
           : UnixProcessGroup.attach(child));
+      if (this.#tree instanceof MacOwnedProcessTree)
+        this.options.onWriterTree?.(this.#tree.rootIdentity(), this.#subagentEpoch);
     } catch (error) {
       // A failed spawn has no process identity or descendants. A running root whose tree
       // could not be captured must retain its lease and unknown-state protection.
@@ -3709,6 +3716,7 @@ export class ClaudeManagedRunnerProcess {
     try {
       await tree.terminate(child);
       const mac = tree instanceof MacOwnedProcessTree;
+      if (mac && !this.#cleanupError) this.options.onWriterTree?.(null, this.#subagentEpoch);
       this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
       this.dropExitedWorker();
       // Successful owned-tree termination supersedes the prior error. A process group is not proof.

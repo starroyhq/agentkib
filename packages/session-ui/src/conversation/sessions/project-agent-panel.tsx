@@ -41,6 +41,7 @@ import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
 import { resolveWorkerRoleChangeName, useWorkerDisplayNames } from "../../worker-display-name";
+import { ProjectAgentNarrowedPanel } from "./project-agent-narrowed-panel";
 import {
   OperationCopy,
   OperationDisclosure,
@@ -267,6 +268,8 @@ export function ProjectAgentPanel({
   sessions,
   workerAgent,
   todoSource,
+  compactDrawerMode = false,
+  onOpenWorkerDrawer,
   onOpenTodos,
   onBeforeOpenTodos,
   onConnectTerminal,
@@ -287,6 +290,9 @@ export function ProjectAgentPanel({
   workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
+  /** Desktop P29 drawer mode: omits the duplicate worker list and surfaces governance controls directly. */
+  compactDrawerMode?: boolean;
+  onOpenWorkerDrawer?: () => void;
   onOpenTodos?: () => void;
   onBeforeOpenTodos?: () => void;
   onConnectTerminal?: () => void;
@@ -709,6 +715,35 @@ export function ProjectAgentPanel({
   const recovering = agent.paused && agent.recovering === true;
   const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
   const mayStop = desktop || (full && !!device?.send);
+  if (compactDrawerMode) {
+    return (
+      <ProjectAgentNarrowedPanel
+        locale={locale}
+        text={text}
+        agent={agent}
+        noticeClock={noticeClock}
+        leadEligibility={leadEligibility}
+        leadStatusBadges={
+          <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+        }
+        choose={choose}
+        formatCatalogTime={formatCatalogTime}
+        busy={busy}
+        resumeBusy={resumeBusy}
+        showResumeSpinner={showResumeSpinner}
+        providerDisabled={providerDisabled}
+        mayToggle={mayToggle}
+        mayTakeOver={mayTakeOver}
+        mayApprove={mayApprove}
+        mayRelease={mayRelease}
+        todoSourceId={todoSource?.id}
+        failureNotice={renderFailure(failure)}
+        onRun={run}
+        onOpenWorkerDrawer={onOpenWorkerDrawer}
+        onOpenTodos={onOpenTodos ?? onBeforeOpenTodos}
+      />
+    );
+  }
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
   const { loops, workerBadges } = projectReviewLoops(agent);
   const runningCount = agent.workers.filter(

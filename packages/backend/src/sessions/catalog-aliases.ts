@@ -1,5 +1,5 @@
 type CatalogAliasFields = { indexedSessionId?: unknown; indexedSessionIds?: unknown };
-type CatalogAliasRow = CatalogAliasFields & { id: string };
+type CatalogAliasRow = CatalogAliasFields & Record<string, unknown> & { id: string };
 
 export function isCatalogAliasRow(row: unknown): row is CatalogAliasRow {
   return row !== null && typeof row === "object" && "id" in row && typeof row.id === "string";

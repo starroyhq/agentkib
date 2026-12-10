@@ -711,10 +711,50 @@ describe("WebAccessService loopback security boundary", () => {
       cwd: "/workspace",
       branchAtCreation: "main",
     });
-    expect(runtime).toHaveBeenLastCalledWith({ operation: "context", sessionId: "codex-session" });
     expect((await http("/api/web/v1/managed/context?sessionId=other-agent")).status).toBe(200);
-    expect(runtime).toHaveBeenLastCalledWith({ operation: "context", sessionId: "other-agent" });
     expect((await http("/api/web/v1/managed/context?sessionId=unknown")).status).toBe(403);
+    expect(
+      runtime.mock.calls
+        .flat()
+        .filter((params) => (params as { operation?: string }).operation === "context"),
+    ).toEqual([
+      { operation: "context", sessionId: "codex-session" },
+      { operation: "context", sessionId: "other-agent" },
+    ]);
+  });
+
+  it("withholds session context if the session moves outside the paired workspace scope during the read", async () => {
+    await bootstrap();
+    await pair();
+    detailScope.mockResolvedValue({ handled: false });
+    const workspaces = [
+      { id: "workspace", name: "Workspace", path: join(dir, "workspace") },
+      { id: "private", name: "Private", path: join(dir, "private") },
+    ];
+    let workspaceId = "workspace";
+    const started = deferred<void>();
+    const context = deferred<unknown>();
+    runtime.mockImplementation(async (value) => {
+      const { operation } = value as { operation: string };
+      if (operation === "catalog")
+        return {
+          workspaces,
+          sessions: [{ id: "context-session", workspace_id: workspaceId, agent: "codex" }],
+        };
+      if (operation === "context") {
+        started.resolve();
+        return context.promise;
+      }
+      return {};
+    });
+
+    const reading = http("/api/web/v1/managed/context?sessionId=context-session");
+    await started.promise;
+    workspaceId = "private";
+    context.resolve({ available: true, cwd: workspaces[1]!.path });
+    const result = await reading;
+    expect(result.status).toBe(403);
+    expect(result.json()).toEqual({ error: REMOTE_ERROR_CODES.workspaceNotAuthorized });
   });
 
   it.each(["revoke", "expire"])(
@@ -1460,6 +1500,80 @@ describe("WebAccessService loopback security boundary", () => {
       expect(result.json()).not.toHaveProperty("scope");
     });
 
+    it("filters proven lead metrics without exposing the internal catalog proof", async () => {
+      await bootstrap();
+      await pair();
+      const registrations = [
+        ...workspaces(),
+        { id: "other", name: "Other", path: join(dir, "other") },
+      ];
+      catalogRegistry.mockResolvedValue({
+        ...scope,
+        digest: "fixture",
+        indexEnabled: true,
+        workspaces: registrations,
+      });
+      registryForRead.mockReturnValue(catalogRegistry);
+      const key = (id: string, workspace: string) => JSON.stringify([id, workspace, "codex"]);
+      const shown = key("visible-worker", "workspace");
+      const restricted = key("restricted-worker", "other");
+      runtime.mockResolvedValueOnce({
+        scope,
+        result: {
+          workspaces: registrations,
+          sessions: [
+            {
+              ...catalog("lead").sessions[0],
+              indexedSessionId: "old-lead",
+              orchestration: {
+                role: "lead",
+                workers: 2,
+                paused: false,
+                reports: 3,
+                reportWait: { count: 2, since: 10 },
+              },
+            },
+            {
+              ...catalog("visible-worker").sessions[0],
+              orchestration: { role: "worker", leadId: "old-lead", name: "worker-1" },
+            },
+            { ...catalog("restricted-worker").sessions[0], workspace_id: "other" },
+          ],
+        },
+        leadSummaries: [
+          [
+            key("lead", "workspace"),
+            {
+              workers: [shown, restricted],
+              reportSources: [[shown], [restricted], [shown, restricted]],
+              waitTimings: [
+                { count: 1, since: 30, sourceLaneIds: [shown] },
+                { count: 1, since: 10, sourceLaneIds: [restricted] },
+              ],
+            },
+          ],
+        ],
+      });
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json()).toMatchObject({
+        sessions: [
+          {
+            id: "lead",
+            orchestration: {
+              role: "lead",
+              workers: 1,
+              reports: 1,
+              reportWait: { count: 1, since: 30 },
+            },
+          },
+          { id: "visible-worker", orchestration: { role: "worker", leadId: "old-lead" } },
+        ],
+      });
+      expect(result.json()).not.toHaveProperty("leadSummaries");
+      expect(result.body).not.toContain("restricted-worker");
+    });
+
     it("keeps revocation authoritative when the workspace read fails", async () => {
       await bootstrap();
       const id = await pair();
@@ -1641,6 +1755,198 @@ describe("WebAccessService loopback security boundary", () => {
     expect(revoked.status).toBe(401);
     expect(revoked.body).not.toContain("/projects/test");
     expect(runtime).toHaveBeenCalledTimes(calls);
+  });
+
+  describe("catalog relationship scope", () => {
+    const workspaceRows = () => [
+      {
+        id: "workspace",
+        name: "Visible workspace",
+        path: join(dir, "workspace"),
+        checkout: { primary_path: join(dir, "workspace", "private") },
+      },
+      { id: "private", name: "Private workspace", path: join(dir, "workspace", "private") },
+    ];
+    const row = (id: string, workspace_id = "workspace", origin = "interactive") => ({
+      id,
+      workspace_id,
+      agent: "codex",
+      title: id,
+      origin,
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+    });
+    const worktree = (name: string) => ({
+      repository_group_id: null,
+      name,
+      path: join(dir, "workspace", name),
+      branch: name,
+      status: "present",
+    });
+    const relatedRow = () => ({
+      ...row("visible-worker"),
+      forked_from_session_id: "private-parent",
+      spawned_by_session_id: "auxiliary-parent",
+      sourceSessionId: "private-parent",
+      orchestration: { role: "worker", leadId: "private-parent", name: "private-slot" },
+      worktree: worktree("private"),
+    });
+    const visibleRelations = () => ({
+      ...row("visible-related"),
+      forked_from_session_id: "visible-parent",
+      sourceSessionId: "visible-parent",
+      indexedSessionIds: ["visible-native-id"],
+      orchestration: { role: "worker", leadId: "visible-parent", name: "worker-1" },
+      worktree: worktree("visible-tree"),
+    });
+
+    beforeEach(async () => {
+      await bootstrap();
+    });
+
+    function catalogFixture() {
+      runtime.mockImplementation(async (input) =>
+        (input as { operation: string }).operation === "catalog"
+          ? {
+              workspaces: workspaceRows(),
+              sessions: [
+                relatedRow(),
+                visibleRelations(),
+                row("visible-parent"),
+                row("auxiliary-parent", "workspace", "auxiliary"),
+                { ...row("private-parent", "private"), title: "private-title" },
+              ],
+            }
+          : { events: [] },
+      );
+    }
+
+    it("scopes relationships, nested worktrees and checkout paths for a workspace-limited device", async () => {
+      await pair();
+      catalogFixture();
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      const { sessions, workspaces } = result.json();
+      expect(sessions.map(({ id }: { id: string }) => id)).toEqual([
+        "visible-worker",
+        "visible-related",
+        "visible-parent",
+      ]);
+      expect.soft(sessions[0]).toMatchObject({
+        forked_from_session_id: null,
+        spawned_by_session_id: null,
+        sourceSessionId: null,
+      });
+      expect.soft(sessions[0]).not.toHaveProperty("orchestration");
+      expect.soft(sessions[0]).not.toHaveProperty("worktree");
+      expect.soft(sessions[1]).toMatchObject(visibleRelations());
+      expect
+        .soft(workspaces)
+        .toMatchObject([{ id: "workspace", checkout: { primary_path: null } }]);
+      expect((await http("/api/web/v1/events?sessionId=private-parent")).status).toBe(403);
+    });
+
+    it("keeps registered cross-workspace links on a full-scope device, even with send disabled", async () => {
+      const id = await pairWithCode();
+      await service.request({ operation: "set-access", id, access: "read" });
+      catalogFixture();
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json().sessions[0]).toMatchObject({
+        ...relatedRow(),
+        spawned_by_session_id: null,
+      });
+      expect(result.json().workspaces).toMatchObject(workspaceRows());
+    });
+
+    const leadRow = () => ({
+      ...row("visible-parent"),
+      orchestration: {
+        role: "lead",
+        workers: 3,
+        paused: false,
+        reports: 5,
+        reportWait: { count: 4, since: 10 },
+      },
+    });
+
+    it.each(["verified", "claimed-twice", "canonical-collision"] as const)(
+      "uses only a %s lead identity with no report evidence",
+      async (kind) => {
+        await pair();
+        const relates = {
+          ...visibleRelations(),
+          orchestration: { role: "worker", leadId: "old-lead", name: "worker-1" },
+        };
+        const sessions: Record<string, unknown>[] = [
+          { ...leadRow(), indexedSessionId: "old-lead" },
+          relates,
+          { ...relates, id: "restricted-worker", workspace_id: "private" },
+          { ...relates, id: "auxiliary-worker", origin: "auxiliary" },
+        ];
+        if (kind === "claimed-twice")
+          sessions.push({ ...row("hidden-lead", "private"), indexedSessionId: "old-lead" });
+        if (kind === "canonical-collision") sessions.push(row("old-lead", "private"));
+        runtime.mockResolvedValue({ workspaces: workspaceRows(), sessions });
+        const result = await http("/api/web/v1/catalog");
+        expect(result.status).toBe(200);
+        const [lead, worker] = result.json().sessions;
+        expect(lead.orchestration).toEqual({
+          role: "lead",
+          workers: kind === "verified" ? 1 : 0,
+          paused: false,
+          reports: 0,
+          reportsUnavailable: true,
+        });
+        if (kind === "verified") {
+          expect(lead.indexedSessionId).toBe("old-lead");
+          expect(worker.orchestration).toEqual(relates.orchestration);
+        } else {
+          expect(lead).not.toHaveProperty("indexedSessionId");
+          expect(worker).not.toHaveProperty("orchestration");
+        }
+      },
+    );
+
+    it.each([
+      "forked_from_session_id",
+      "spawned_by_session_id",
+      "orchestration",
+      "worktree",
+      "lead-summary",
+    ] as const)(
+      "invalidates rather than emitting an unverified %s in a catalog patch",
+      async (field) => {
+        await pair();
+        catalogFixture();
+        const stream = openStream(cookie, "", undefined, false, 2);
+        try {
+          await stream.nextFrame("session-ready");
+          const changed = stream.nextFrame("catalog-invalidated");
+          const target =
+            field === "lead-summary"
+              ? leadRow()
+              : { ...row("visible-worker"), [field]: relatedRow()[field] };
+          pushEvent("invalidate", {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [
+                {
+                  sessionId: target.id,
+                  workspaceId: target.workspace_id,
+                  auxiliary: false,
+                  row: target,
+                },
+              ],
+            },
+          });
+          expect(await changed).toEqual({});
+        } finally {
+          stream.close();
+        }
+      },
+    );
   });
 
   it("omits unregistered workspaces from an in-flight scoped catalog", async () => {

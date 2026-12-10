@@ -3,12 +3,18 @@ import {
   isCatalogAliasRow,
   retainCatalogAliases,
 } from "@agentkib/backend/catalog-aliases";
+import {
+  catalogLinkScope,
+  catalogRowHasScopedLinks,
+  type CatalogLeadSummaries,
+} from "@agentkib/backend/catalog-link-scope";
 import { PROJECT_AGENT_HOST_PLATFORM } from "@agentkib/backend/project-agent-platform";
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import {
   projectCatalogSourceIssues,
   sessionProjectAgentPlatformSupported,
   sessionProviderDeclaration,
+  type ScopeRegistry,
 } from "@agentkib/runtime-protocol";
 import {
   conversationCatalogPatch,
@@ -70,20 +76,16 @@ export function scopeCatalogPatch(
   platform = PROJECT_AGENT_HOST_PLATFORM,
 ): ConversationCatalogPatch | undefined {
   const allowed = new Set(workspaceIds);
-  const updates = patch.updates
-    .filter(
-      (update) => allowed.has(update.workspaceId) && (trustedLocal || update.auxiliary === false),
-    )
-    .map((update) =>
-      update.row
-        ? {
-            ...update,
-            row: trustedLocal
-              ? projectLocalRow(update.row, platform)
-              : projectRemoteRow(update.row, platform),
-          }
-        : update,
-    );
+  const permitted = patch.updates.filter(
+    (update) => allowed.has(update.workspaceId) && (trustedLocal || update.auxiliary === false),
+  );
+  // A patch is not a full directory. Re-read the scoped catalog before showing links in a row.
+  if (!trustedLocal && permitted.some(({ row }) => row && catalogRowHasScopedLinks(row)))
+    return undefined;
+  const project = trustedLocal ? projectLocalRow : projectRemoteRow;
+  const updates = permitted.map((update) =>
+    update.row ? { ...update, row: project(update.row, platform) } : update,
+  );
   const scoped = { updates };
   // Legacy catalog patch v1 cannot represent all directory changes.
   if (version === 1 && needsCatalogPatchV2(scoped)) return undefined;
@@ -114,25 +116,42 @@ export function projectCatalogReadScope(
   catalog: unknown,
   workspaceIds: readonly string[],
   scopeRecords: boolean,
+  remoteRegistrations?: ScopeRegistry["workspaces"],
+  leadSummaries?: CatalogLeadSummaries,
 ): unknown {
   const visible = new Set(workspaceIds);
   const projection = {
     ...(catalog as {
-      workspaces?: { id: string }[];
-      sessions?: { workspace_id: string }[];
+      workspaces?: Record<string, unknown>[];
+      sessions?: Record<string, unknown>[];
       complete?: boolean;
       sourceIssues?: unknown;
       incompleteSources?: unknown;
     }),
   };
+  // The client projection has already dropped aliases that fail the whole-catalog check.
+  const aliases = remoteRegistrations ? catalogAliasOwners(projection.sessions ?? []) : undefined;
+  const visibleWorkspace = (id: unknown) => typeof id === "string" && visible.has(id);
   const sourceIssues = projectCatalogSourceIssues(projection.sourceIssues, visible);
   delete projection.sourceIssues;
   if (sourceIssues.length) projection.sourceIssues = sourceIssues;
-  if (scopeRecords) {
-    projection.workspaces = projection.workspaces?.filter(({ id }) => visible.has(id));
+  if (scopeRecords || remoteRegistrations) {
+    projection.workspaces = projection.workspaces?.filter(({ id }) => visibleWorkspace(id));
     projection.sessions = projection.sessions?.filter(({ workspace_id }) =>
-      visible.has(workspace_id),
+      visibleWorkspace(workspace_id),
     );
+  }
+  if (remoteRegistrations) {
+    const sessions = projection.sessions?.filter((row) => row.origin !== "auxiliary");
+    const links = catalogLinkScope(
+      sessions ?? [],
+      visible,
+      remoteRegistrations,
+      leadSummaries,
+      aliases,
+    );
+    projection.sessions = sessions?.map(links.session);
+    projection.workspaces = projection.workspaces?.map(links.workspace);
   }
   if (Array.isArray(projection.incompleteSources)) {
     const incompleteSources = projection.incompleteSources.flatMap((entry: unknown) => {

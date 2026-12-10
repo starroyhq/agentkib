@@ -427,6 +427,7 @@ export class OrchestrationService {
       workspace: (id) => this.lanes.session(id)?.workspaceId,
       leadEnabled: (id) => this.#enabledLead(id),
       workerEnabled: (agent) => this.#enabledProvider(agent),
+      matchesAssignedWorkspace: (lane) => this.#matchesAssignedWorkspace(lane),
       inAssignedWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
       leadReachable: (id) => this.isLeadCapable(id),
       leadLimitNeedsUser: (id) => this.#leadNeedsUser(id),
@@ -2004,6 +2005,10 @@ export class OrchestrationService {
 
   roles(hiddenAssignments?: Set<string>) {
     return this.#notifications.roles(hiddenAssignments);
+  }
+
+  catalogLeadSummaries(...args: Parameters<OrchestrationNotifications["catalogLeadSummaries"]>) {
+    return this.#notifications.catalogLeadSummaries(...args);
   }
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {

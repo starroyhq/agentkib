@@ -303,14 +303,25 @@ export async function localArtifactScope(
   return { scope: { deviceId: CLAUDE_LOCAL_OWNER, sessionId, workspaceId }, root };
 }
 
+function isLocalScheduledDevice(svc: WebAccessService, deviceId: string) {
+  return deviceId === svc.localDevice.id || deviceId === CLAUDE_LOCAL_OWNER;
+}
+
+function scheduledDeviceHash(svc: WebAccessService, deviceId: string) {
+  // Local queue items keep their original owner ID, but both use desktop authorization.
+  return isLocalScheduledDevice(svc, deviceId)
+    ? "desktop-local"
+    : svc.credentials.find((credential) => credential.device.id === deviceId)?.hash;
+}
+
 export function ownsScheduledDevice(
   svc: WebAccessService,
   deviceId: string,
   agent?: ClaudeScheduledSession["agent"],
 ) {
   if (svc.disposed || (svc.options.mode === "lan" && agent !== "codex")) return false;
-  if ([svc.localDevice.id, CLAUDE_LOCAL_OWNER].includes(deviceId))
-    return svc.sharedRuntimePrimary !== false;
+  if (isLocalScheduledDevice(svc, deviceId))
+    return svc.options.mode !== "lan" && svc.sharedRuntimePrimary !== false;
   if (!svc.server) return false;
   return (
     !svc.expiringDeviceIds.has(deviceId) &&
@@ -327,23 +338,19 @@ export async function authorizeScheduledWork(
   if (session.agent === "codex") {
     if (!work || !svc.options.verifiedCodex || !ownsScheduledDevice(svc, work.deviceId, "codex"))
       throw new Error("scheduled-control-unavailable");
-    const credential = svc.credentials.find((item) => item.device.id === work.deviceId);
-    if (!credential) throw new Error("scheduled-device-unavailable");
-    svc.grant(credential.hash, REMOTE_CAPABILITIES.device.send);
-    if (svc.options.mode !== "lan")
-      svc.grant(credential.hash, REMOTE_CAPABILITIES.device.advancedControl);
-    if (work.requiresAttachments)
-      svc.grant(credential.hash, REMOTE_CAPABILITIES.device.attachments);
-    if ((await queueScope(svc, session.sessionId, credential.hash, true)) !== session.workspaceId)
+    const hash = scheduledDeviceHash(svc, work.deviceId);
+    if (!hash) throw new Error("scheduled-device-unavailable");
+    svc.grant(hash, REMOTE_CAPABILITIES.device.send);
+    if (svc.options.mode !== "lan") svc.grant(hash, REMOTE_CAPABILITIES.device.advancedControl);
+    if (work.requiresAttachments) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
+    if ((await queueScope(svc, session.sessionId, hash)) !== session.workspaceId)
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     svc.checkCredentialExpiry();
     if (!ownsScheduledDevice(svc, work.deviceId, "codex"))
       throw new Error("scheduled-control-unavailable");
-    const current = svc.grant(credential.hash, REMOTE_CAPABILITIES.device.send);
-    if (svc.options.mode !== "lan")
-      svc.grant(credential.hash, REMOTE_CAPABILITIES.device.advancedControl);
-    if (work.requiresAttachments)
-      svc.grant(credential.hash, REMOTE_CAPABILITIES.device.attachments);
+    const current = svc.grant(hash, REMOTE_CAPABILITIES.device.send);
+    if (svc.options.mode !== "lan") svc.grant(hash, REMOTE_CAPABILITIES.device.advancedControl);
+    if (work.requiresAttachments) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     if (!svc.controlsEnabled(session.sessionId, current))
       throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
     return { restrictNativePolicy: !svc.isFullAccess(current) };
@@ -358,10 +365,7 @@ export async function authorizeScheduledWork(
   }[session.agent ?? "claude"];
   if (!work || !verified || !ownsScheduledDevice(svc, work.deviceId))
     throw new Error("scheduled-control-unavailable");
-  const local = [svc.localDevice.id, CLAUDE_LOCAL_OWNER].includes(work.deviceId);
-  const hash = local
-    ? "desktop-local"
-    : svc.credentials.find((c) => c.device.id === work.deviceId)?.hash;
+  const hash = scheduledDeviceHash(svc, work.deviceId);
   if (!hash) throw new Error("scheduled-device-unavailable");
   const device = svc.grant(hash, REMOTE_CAPABILITIES.device.send);
   svc.grant(hash, REMOTE_CAPABILITIES.device.advancedControl);

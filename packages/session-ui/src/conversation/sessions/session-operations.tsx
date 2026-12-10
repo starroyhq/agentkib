@@ -33,6 +33,8 @@ export function SessionOperations({
   onOpenChange,
   session,
   projectAgentClient,
+  compactDrawerMode = false,
+  onOpenWorkerDrawer,
   onOpenProjectAgentSession,
   ExecutionControls,
   onOpenIntegrations,
@@ -54,12 +56,14 @@ export function SessionOperations({
       current?: ConversationSessionSummary;
       currentWorkspace?: ConversationWorkspaceSummary;
       sessions?: readonly ConversationSessionSummary[];
-      sourceTitle?: (id: string) => string;
+      sourceTitle?: (id: string) => string | undefined;
       liveText?: string;
       client?: Pick<WebClient, "claudeResumeCommand" | "managedAction" | "receipt" | "request">;
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
     };
   projectAgentClient: ProjectAgentPanelClient;
+  compactDrawerMode?: boolean;
+  onOpenWorkerDrawer?: () => void;
   onOpenProjectAgentSession?: (sessionId: string) => Promise<void> | void;
   ExecutionControls: ComponentType<{
     open: boolean;
@@ -158,6 +162,12 @@ export function SessionOperations({
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}
+                  compactDrawerMode={compactDrawerMode && provider?.projectAgent?.lead === true}
+                  onOpenWorkerDrawer={
+                    compactDrawerMode && provider?.projectAgent?.lead === true
+                      ? onOpenWorkerDrawer
+                      : undefined
+                  }
                   onBeforeOpenTodos={() => onOpenChange(false)}
                   todoSource={
                     current?.id === selected &&

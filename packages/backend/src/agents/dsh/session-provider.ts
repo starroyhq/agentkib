@@ -113,7 +113,10 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     this.notePersonControl?.(sessionId, operation);
     return withPersonStop(
       value,
-      () => this.#requestHostQueue({ ...value, sessionId }) ?? native(value),
+      () =>
+        (operation === "stop"
+          ? this.hostQueue?.({ ...value, sessionId })
+          : this.#requestHostQueue({ ...value, sessionId })) ?? native(value),
       (id) => this.notePersonControl?.(id, "stop", true),
     );
   }

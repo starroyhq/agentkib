@@ -24,7 +24,14 @@ import {
   subscribeSessionInvalidation,
 } from "@agentkib/conversation-state";
 import { sessionDisplayState } from "@/features/conversation/web-session-display";
-import { pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
+import {
+  pendingScope,
+  readPending,
+  rememberPending,
+  SessionDetailsDialog,
+  SessionPlatformProvider,
+} from "@agentkib/session-ui";
+import { webSessionPlatform } from "@/features/conversation/session-platform";
 
 vi.mock("../../../../../packages/session-ui/src/conversation/preferences/use-appearance", () => ({
   useAppearance: () => {},
@@ -699,6 +706,35 @@ describe("stable capability observation", () => {
       await forking;
     });
     expect(host.request).toHaveBeenCalledOnce();
+  });
+
+  it("renders a visible related session title without showing unresolved IDs in details", async () => {
+    const host = baseFixture(baseIdle("original"), "codex");
+    host.sessions[0] = {
+      ...host.sessions[0]!,
+      forked_from_session_id: "private-parent",
+      spawned_by_session_id: "other",
+    };
+    host.sessions[1] = { ...host.sessions[1]!, title: "Visible source" };
+    const { result } = await open(host);
+    const details = () => (
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <SessionDetailsDialog
+          session={result.current}
+          onClose={vi.fn()}
+          agentName={() => "Codex"}
+        />
+      </SessionPlatformProvider>
+    );
+    const { rerender } = render(details());
+    expect(screen.getByText("Visible source")).toBeTruthy();
+    expect(screen.queryByText("private-parent")).toBeNull();
+
+    host.sessions.pop();
+    await act(async () => publishSessionInvalidation(host.client, "other", ["catalog"]));
+    rerender(details());
+    expect(screen.queryByText("Visible source")).toBeNull();
+    expect(screen.queryByText("other")).toBeNull();
   });
 
   it("refreshes list metadata after a different session's catalog invalidation", async () => {

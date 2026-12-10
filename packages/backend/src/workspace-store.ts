@@ -243,9 +243,16 @@ export class WorkspaceStore {
         const homes = new Set(plan.managed_homes);
         const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
         const planned = new Set(plan.workspaces.map((workspace) => pathIdentity(workspace.path)));
-        const stale = this.#rows("SELECT id, canonical_path FROM workspaces").filter((row) => {
+        const registered = this.#rows(
+          `SELECT id, canonical_path, EXISTS (
+            SELECT 1 FROM workspace_sources
+            WHERE workspace_id = workspaces.id AND evidence = 'manual'
+          ) AS manual FROM workspaces`,
+        );
+        const stale = registered.filter((row) => {
           const value = String(row.canonical_path);
-          if (nonWorkspaces.has(pathIdentity(value)) && !planned.has(pathIdentity(value))) {
+          const identity = pathIdentity(value);
+          if (nonWorkspaces.has(identity) && !planned.has(identity)) {
             const sources = this.#rows(
               "SELECT agent,evidence FROM workspace_sources WHERE workspace_id=?",
               String(row.id),
@@ -258,7 +265,9 @@ export class WorkspaceStore {
             )
               return true;
           }
-          return !isDirectory(value) || isProbeWorkspace(value) || homes.has(pathIdentity(value));
+          return (
+            isProbeWorkspace(value) || homes.has(identity) || (!row.manual && !isDirectory(value))
+          );
         });
         for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
         this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");

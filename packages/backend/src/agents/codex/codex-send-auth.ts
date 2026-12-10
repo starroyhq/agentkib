@@ -1,9 +1,14 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
-import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../../local-runtime-trace";
-import { CodexAppServerTimeout, type CodexAppServerSession } from "./codex-app-server";
+import type { CodexAccountReadFailure } from "../../local-runtime-trace";
+import {
+  CodexAppServerDisconnected,
+  CodexAppServerError,
+  CodexAppServerTimeout,
+  type CodexAppServerSession,
+} from "./codex-app-server";
 
 export const CODEX_AUTH_UNAVAILABLE = REMOTE_ERROR_CODES.accountUnavailable;
 export const CODEX_ACCOUNT_READ = "account/read";
@@ -28,6 +33,33 @@ export function invalidateCodexSendAccount(scope: object) {
   generations.set(scope, {});
 }
 
+async function accountReadFailure(
+  read: () => Promise<unknown>,
+): Promise<CodexAccountReadFailure | undefined> {
+  let result: unknown;
+  try {
+    result = await read();
+  } catch (error) {
+    if (error instanceof CodexAppServerTimeout) return { reason: "timeout" };
+    if (error instanceof CodexAppServerDisconnected) return { reason: "disconnected" };
+    if (error instanceof CodexAppServerError) return { reason: "rpc-error", rpcCode: error.code };
+    return { reason: "read-error" };
+  }
+  if (!result || typeof result !== "object" || !("account" in result))
+    return { reason: "invalid-response" };
+  const { account } = result;
+  if (account === null) return { reason: "not-logged-in" };
+  if (
+    !account ||
+    typeof account !== "object" ||
+    Array.isArray(account) ||
+    !("type" in account) ||
+    typeof account.type !== "string" ||
+    !account.type
+  )
+    return { reason: "invalid-response" };
+}
+
 /** Only successful official reads are reusable. Keychain changes may have no file watermark. */
 export async function assertCodexSendAccount(
   scope: object,
@@ -43,34 +75,46 @@ export async function assertCodexSendAccount(
   const sameCredentials = () =>
     version === codexCredentialVersion(home) && generations.get(scope) === generation;
   const started = performance.now();
-  const result = await read().catch((error: unknown) => {
-    if (!startupProbe || !(error instanceof CodexAppServerTimeout)) return null;
-    recordLocalRuntimeTrace({
-      kind: "request",
-      method:
-        startupProbe === "quit-work"
-          ? RUNTIME_METHODS.quitWorkResume
-          : LOCAL_RUNTIME_TRACE_WORKER_METHOD,
-      stage: startupProbe === "quit-work" ? "quit-work-account-timeout" : "worker-account-timeout",
-      durationMs: performance.now() - started,
-      outcome: "failed",
-      reason: CODEX_AUTH_UNAVAILABLE,
-    });
-    // Only a cold read timeout is retryable. Keep the original credential
-    // evidence until the retry completes so an account switch cannot authorize it.
-    if (version === undefined || !sameCredentials()) return null;
-    return read(4_000).catch(() => null);
-  });
-  const account = result && typeof result === "object" && "account" in result && result.account;
+  let failure = await accountReadFailure(read);
+  const trace = { kind: "codex-account-read" as const, startupProbe };
+  // Only a cold read timeout is retryable. Keep the original credential
+  // evidence until the retry completes so an account switch cannot authorize it.
   if (
-    !account ||
-    typeof account !== "object" ||
-    Array.isArray(account) ||
-    !("type" in account) ||
-    typeof account.type !== "string" ||
-    !account.type ||
-    !sameCredentials()
+    failure?.reason === "timeout" &&
+    startupProbe !== undefined &&
+    version !== undefined &&
+    sameCredentials()
   ) {
+    recordLocalRuntimeTrace({
+      ...trace,
+      durationMs: performance.now() - started,
+      attempt: 1,
+      outcome: "retrying",
+      reason: "timeout",
+    });
+    const retriedAt = performance.now();
+    failure = await accountReadFailure(() => read(4_000));
+    if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
+    recordLocalRuntimeTrace({
+      ...trace,
+      durationMs: performance.now() - retriedAt,
+      attempt: 2,
+      ...(failure
+        ? ({ outcome: "failed", ...failure } as const)
+        : ({ outcome: "recovered" } as const)),
+    });
+  } else {
+    if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
+    if (failure)
+      recordLocalRuntimeTrace({
+        ...trace,
+        durationMs: performance.now() - started,
+        attempt: 1,
+        outcome: "failed",
+        ...failure,
+      });
+  }
+  if (failure) {
     invalidateCodexSendAccount(scope);
     throw new Error(CODEX_AUTH_UNAVAILABLE);
   }

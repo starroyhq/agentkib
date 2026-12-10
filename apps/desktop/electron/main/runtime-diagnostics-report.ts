@@ -198,6 +198,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "event-loop-delay": 0,
     "claude-owner-probe": 0,
     "claude-quit-validation": 0,
+    "codex-account-read": 0,
     "claude-send-timing": 0,
     "devin-usage-probe": 0,
     "control-delivery": 0,

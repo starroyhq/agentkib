@@ -36,6 +36,8 @@ export class CodexAppServerTimeout extends Error {
   }
 }
 
+export class CodexAppServerDisconnected extends Error {}
+
 export function codexWriterBusy(error: unknown): boolean {
   return (
     error instanceof CodexAppServerError &&
@@ -73,12 +75,16 @@ export class CodexAppServerSession extends EventEmitter {
     this.#child = child;
     this.#tree = tree;
     child.stdout?.on("data", (chunk: Buffer) => this.#onData(chunk));
-    child.on("error", (error) => this.#fail(error));
-    child.stdin?.on("error", (error) => this.#fail(error));
+    const connectionError = (error: Error) =>
+      this.#fail(new CodexAppServerDisconnected(error.message, { cause: error }));
+    child.on("error", connectionError);
+    child.stdin?.on("error", connectionError);
     this.#exited = new Promise((resolve) => {
       child.once("close", (code) => {
         this.#didClose = true;
-        this.#fail(new Error(`Codex app-server exited (${code ?? "unknown"})`));
+        this.#fail(
+          new CodexAppServerDisconnected(`Codex app-server exited (${code ?? "unknown"})`),
+        );
         this.emit("close");
         resolve();
       });
@@ -148,7 +154,8 @@ export class CodexAppServerSession extends EventEmitter {
     onDispatch?: () => void,
     timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
-    if (!this.connected) throw this.#closed ?? new Error("Codex app-server is unavailable");
+    if (!this.connected)
+      throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
     if (this.#pending.size >= 128) throw new Error("Codex app-server is busy");
     const id = ++this.#nextId;
     if (!Number.isSafeInteger(id)) throw new Error("Codex app-server request limit reached");
@@ -195,7 +202,7 @@ export class CodexAppServerSession extends EventEmitter {
   }
 
   async #close(): Promise<void> {
-    this.#fail(new Error("Codex app-server session closed"));
+    this.#fail(new CodexAppServerDisconnected("Codex app-server session closed"));
     try {
       if (this.#didClose) return;
       this.#child.stdin?.end();
@@ -220,11 +227,13 @@ export class CodexAppServerSession extends EventEmitter {
   }
 
   #write(frame: Buffer): void {
-    if (!this.connected) throw this.#closed ?? new Error("Codex app-server is unavailable");
+    if (!this.connected)
+      throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
     if (frame.length > REQUEST_FRAME_LIMIT)
       throw new Error("Codex request exceeds the frame limit");
     const stdin = this.#child.stdin;
-    if (!stdin?.writable) throw new Error("Codex app-server stdin is unavailable");
+    if (!stdin?.writable)
+      throw new CodexAppServerDisconnected("Codex app-server stdin is unavailable");
     stdin.write(frame);
   }
 

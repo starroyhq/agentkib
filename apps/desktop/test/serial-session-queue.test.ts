@@ -2491,4 +2491,46 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.queue.list(f.sessionId).data).toHaveLength(99);
     expect((await control("queue-add", { text: "Fresh request" })).accepted).toBe(true);
   });
+
+  it.each(["delegation", "report"] as const)(
+    "keeps the previous stale-revision refusal for a Codex %s",
+    async (kind) => {
+      const f = await fixture("codex", unknownCodexAttempt);
+      const requestId = randomUUID();
+      const lead = registerWorker(f, "codex");
+      lead.register(requestId);
+      const control = f.control();
+      const origin = kind === "delegation" ? true : { beforeDispatch() {} };
+      f.live({ revision: 5 });
+      await expect(
+        control("queue-add", { text: "Stale", requestId, expectedRevision: 4 }, origin),
+      ).rejects.toThrow("stale-or-disabled-control");
+      expect(f.queue.list(f.sessionId).data).toEqual([]);
+      expect(f.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("records a refused Codex append when live revision advances after admission", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    const control = f.control();
+    expect(await control("queue-add", { text: "First" })).toMatchObject({ accepted: true });
+    f.live({ revision: 5 });
+    const fields = { text: "Stale", requestId: randomUUID(), expectedRevision: 4 };
+    const refused = await control("queue-add", fields);
+    expect(refused).toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.staleState,
+      requestId: fields.requestId,
+      sessionId: f.sessionId,
+      runtimeBootId: f.queue.bootId,
+    });
+    expect(
+      readControlReceipt(f.directory, { requestId: fields.requestId, deviceId: "device-a" }),
+    ).toMatchObject({ found: true, status: "not-dispatched", ack: refused });
+    expect(await control("queue-add", fields)).toEqual(refused);
+    expect(f.queue.list(f.sessionId).data.map(({ text }) => text)).toEqual(["First"]);
+    expect(f.send).not.toHaveBeenCalled();
+  });
 });

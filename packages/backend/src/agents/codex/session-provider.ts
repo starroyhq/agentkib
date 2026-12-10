@@ -4465,8 +4465,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
     }
     if (!record || !runner) throw new Error("session-unavailable");
-    if (hasConsent && !prepared) return reject("stale-or-disabled-control", record.workspace_id);
-    if (request.expectedSettingsScope !== undefined)
+    if ((hasConsent && !prepared) || request.expectedSettingsScope !== undefined)
       return reject("stale-or-disabled-control", record.workspace_id);
     let cwd: string;
     let snapshot: Record<string, unknown>;
@@ -4489,8 +4488,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         managedControlState(runner.state) === resumedControlState
       )
         request.expectedRevision = Number(snapshot.revision);
-      if (snapshot.reason || !matchesObservedControl(runner.state, snapshot))
+      if (snapshot.reason || !matchesObservedControl(runner.state, snapshot)) {
+        if (request.operation === "queue-add" && !prepared && !workerTurn && !snapshot.reason)
+          return reject(REMOTE_ERROR_CODES.staleState, record.workspace_id);
         throw new Error("stale-or-disabled-control");
+      }
     } catch (error) {
       if (prepared || workerTurn) return reject(codexControlReason(error), record.workspace_id);
       throw error;

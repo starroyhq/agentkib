@@ -67,6 +67,7 @@
   color-scheme: light;
   --radius: 0.625rem;
   --window-controls-right: 0px;
+  --window-toolbar-height: 0px;
   /* Layer 1: unified neutral surfaces & text (matches Desktop) */
   --background: #f7f8fa;
   --foreground: #111318;

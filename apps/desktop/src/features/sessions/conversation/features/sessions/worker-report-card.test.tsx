@@ -1034,4 +1034,83 @@ describe("Worker report cards in SessionTranscript", () => {
     expect(container.textContent).not.toContain("1111");
     expect(container.textContent).not.toContain("2222");
   });
+
+  it("applies containment deduplication for worker role labels across report cards", () => {
+    const completed = fixture.events.find((event) => event.id === "turn-ended-completed")!;
+    const makeSingle = (
+      id: string,
+      workerSessionId: string,
+      workerName: string,
+      workerRoleLabel: string,
+    ): ConversationEvent => ({
+      ...completed,
+      id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            ...completed.worker_reports!.parts[0],
+            workerSessionId,
+            workerName,
+            workerRoleLabel,
+          },
+        ],
+      },
+    });
+    const makeDivider = (id: string): ConversationEvent => ({
+      id,
+      kind: "user-message",
+      content: "继续",
+      attachment_count: 0,
+      truncated: false,
+    });
+    const { container } = render(
+      <WorkerDisplayNameProvider
+        leadId="lead-1"
+        untitled="未命名会话"
+        sessions={[
+          {
+            id: "w-arch",
+            title: "架构设计",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-1" },
+          },
+          {
+            id: "w-rev",
+            title: "代码审查",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-2" },
+          },
+          {
+            id: "w-fe",
+            title: "Frontend refactor",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-3" },
+          },
+          {
+            id: "w-distinct",
+            title: "修复登录鉴权超时问题",
+            orchestration: { role: "worker", leadId: "lead-1", name: "worker-4" },
+          },
+        ]}
+      >
+        <SessionTranscript
+          {...baseProps}
+          events={[
+            makeSingle("r-1", "w-arch", "worker-1", "架构"),
+            makeDivider("div-1"),
+            makeSingle("r-2", "w-rev", "worker-2", "审查"),
+            makeDivider("div-2"),
+            makeSingle("r-3", "w-fe", "worker-3", "frontend"),
+            makeDivider("div-3"),
+            makeSingle("r-4", "w-distinct", "worker-4", "前端"),
+          ]}
+        />
+      </WorkerDisplayNameProvider>,
+    );
+    const regions = screen.getAllByRole("region");
+    expect(regions).toHaveLength(4);
+    expect(within(regions[0]).queryByText("架构")).toBeNull();
+    expect(within(regions[1]).queryByText("审查")).toBeNull();
+    expect(within(regions[2]).queryByText("frontend")).toBeNull();
+    expect(within(regions[3]).getByText("前端")).toBeVisible();
+    expect(container.querySelectorAll("[data-worker-role-label]")).toHaveLength(1);
+  });
 });

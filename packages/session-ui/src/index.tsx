@@ -506,6 +506,7 @@ export {
   WorkerDisplayNameProvider,
   canonicalWorkerSessionId,
   createWorkerDisplayNameResolver,
+  deduplicateRoleLabel,
   resolveWorkerDisplayName,
   resolveWorkerRoleChangeName,
   useWorkerDisplayNames,

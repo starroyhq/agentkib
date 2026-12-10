@@ -337,4 +337,98 @@ describe("the desktop directory's shared trailing status slot", () => {
       else Reflect.deleteProperty(navigator, "clipboard");
     }
   });
+
+  it("keeps the lead Network icon strictly neutral gray even when delegation is paused and applies 6-tier priority to the single trailing slot", () => {
+    const leadPaused = summary({
+      id: "lead-1",
+      title: "Release lead",
+      orchestration: { role: "lead", workers: 2, paused: true },
+      continuation: { status: "running", executionLocation: "agentkib" },
+      readState: unread,
+    });
+    const view = render(<Row session={leadPaused} />);
+    const networkMark = view.container.querySelector<HTMLElement>('[data-orchestration="lead"]')!;
+    expect(networkMark).not.toBeNull();
+    expect(networkMark.className).toContain("text-muted-foreground");
+    expect(networkMark.className).not.toMatch(/amber/);
+    // Tier 1: paused lead outranks running & unread -> single amber dot, zero spinners.
+    const tier1 = visualIndicator(view.container);
+    expect(tier1.querySelector('[data-status-tone="waiting"]')).not.toBeNull();
+    expect(tier1.querySelector(".animate-spin")).toBeNull();
+
+    // Tier 2: error/offline outranks running, unread & terminal -> red dot.
+    view.rerender(
+      <Row
+        session={summary({
+          id: "lead-err",
+          orchestration: { role: "lead", workers: 1, paused: false },
+          continuation: { status: "failed", executionLocation: "agentkib" },
+          readState: unread,
+        })}
+      />,
+    );
+    expect(
+      visualIndicator(view.container).querySelector('[data-status-tone="error"]'),
+    ).not.toBeNull();
+
+    // Tier 2: offline remote session -> red dot.
+    view.rerender(
+      <Row
+        session={summary({
+          id: "remote-off",
+          remote: {
+            host_id: "h1",
+            host_name: "Peer",
+            original_id: "orig",
+            online: false,
+            last_synced_at: "",
+          },
+          readState: unread,
+        })}
+      />,
+    );
+    expect(
+      visualIndicator(view.container).querySelector('[data-status-tone="error"]'),
+    ).not.toBeNull();
+
+    // Tier 3: running outranks unread -> single spinner.
+    view.rerender(
+      <Row
+        session={summary({
+          id: "lead-run",
+          orchestration: { role: "lead", workers: 2, paused: false },
+          continuation: { status: "running", executionLocation: "agentkib" },
+          readState: unread,
+        })}
+      />,
+    );
+    expect(visualIndicator(view.container).querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    // Tier 5: terminal attached -> 8px hollow emerald ring.
+    view.rerender(
+      <Row
+        session={summary({
+          id: "lead-term",
+          agent: "claude-code",
+          orchestration: { role: "lead", workers: 1, paused: false },
+          continuation: { status: "idle", executionLocation: "terminal" },
+        })}
+      />,
+    );
+    expect(visualIndicator(view.container).querySelector('[data-terminal="true"]')).not.toBeNull();
+
+    // Tier 6: all idle -> completely blank.
+    view.rerender(
+      <Row
+        session={summary({
+          id: "lead-idle",
+          orchestration: { role: "lead", workers: 2, paused: false },
+          continuation: { status: "idle", executionLocation: "agentkib" },
+        })}
+      />,
+    );
+    expect(view.container.querySelector(".session-directory-trailing")).not.toHaveAttribute(
+      "data-has-indicator",
+    );
+  });
 });

@@ -188,9 +188,14 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(within(upperTree).queryByText("前端样式修复")).toBeNull();
     expect(within(upperTree).queryByText("审查接口")).toBeNull();
 
-    // Lead row in upper list keeps compact count badge & worker activity indicator.
-    expect(upperTree.querySelector('[data-lead-worker-count="2"]')).not.toBeNull();
-    expect(upperTree.querySelector("[data-lead-worker-activity]")).not.toBeNull();
+    // Lead row in upper list removes count pill & inner spinner; merges team activity into the single trailing slot.
+    expect(upperTree.querySelector("[data-lead-worker-count]")).toBeNull();
+    expect(upperTree.querySelector("[data-lead-worker-activity]")).toBeNull();
+    expect(
+      upperTree
+        .querySelector('[data-directory-anchor="session:lead-1"]')
+        ?.querySelector('[data-status-tone="waiting"]'),
+    ).not.toBeNull();
 
     // Bottom drawer is a regular flex sibling right after .session-directory-tree (NOT absolute overlay).
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
@@ -536,8 +541,16 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     await user.keyboard("{Enter}");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-    // Role chip arrives from lead-status without new backend fields.
-    await waitFor(() => expect(within(drawer).getByText("前端")).toBeVisible());
+    // Enrich via lead-status without new backend fields; Scheme A keeps unique custom title clean
+    // (no inline blue role pill) while full role details live in hover card / role dialog.
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledWith({
+        operation: "lead-status",
+        sessionId: lead.id,
+      }),
+    );
+    expect(drawer.querySelector("[data-worker-role-chip]")).toBeNull();
+    expect(drawer.querySelector("[data-worker-role]")).toBeNull();
 
     // Running stop button stops without navigating away from lead.
     const stopBtn = within(drawer).getByRole("button", { name: "停止" });
@@ -703,6 +716,50 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       4.5,
     );
     expect(hexContrast(hcDarkDisabled, hcDark["--worker-drawer-bg"]!)).toBeGreaterThanOrEqual(4.5);
+
+    // Sidebar cleanup §5: header summaries & red stop hover contrast across Light, Dark, HC Light, HC Dark.
+    expect(
+      hexContrast(light["--worker-drawer-summary-muted-fg"]!, light["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(light["--worker-drawer-summary-amber-fg"]!, light["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(dark["--worker-drawer-summary-muted-fg"]!, dark["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(dark["--worker-drawer-summary-amber-fg"]!, dark["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(hcLight["--worker-drawer-summary-muted-fg"]!, hcLight["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(hcLight["--worker-drawer-summary-amber-fg"]!, hcLight["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(hcDark["--worker-drawer-summary-muted-fg"]!, hcDark["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(hcDark["--worker-drawer-summary-amber-fg"]!, hcDark["--worker-drawer-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(light["--worker-drawer-stop-hover-fg"]!, light["--worker-drawer-stop-hover-bg"]!),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      hexContrast(dark["--worker-drawer-stop-hover-fg"]!, dark["--worker-drawer-stop-hover-bg"]!),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(
+        hcLight["--worker-drawer-stop-hover-fg"]!,
+        hcLight["--worker-drawer-stop-hover-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      hexContrast(
+        hcDark["--worker-drawer-stop-hover-fg"]!,
+        hcDark["--worker-drawer-stop-hover-bg"]!,
+      ),
+    ).toBeGreaterThanOrEqual(7);
 
     // Drawer action menu enforces solid disabled items (opacity: 1) and preserves high-contrast /
     // forced-colors disabled colors across the real styles.css cascade (not shadowed by later rules).
@@ -1785,5 +1842,262 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     ).getByRole("button", { name: /Worker \(0\)/ });
     expect(document.activeElement).toBe(outside);
     expect(document.activeElement).not.toBe(drawerToggle);
+  });
+
+  it("sidebar cleanup ①: removes lead count pill and merges Lead + Team into one trailing slot without duplicate spinners", () => {
+    const lead = makeSession({
+      id: "lead-merge",
+      agent: "claude-code",
+      title: "发布总控",
+      orchestration: { role: "lead", workers: 2, paused: false },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const workerRunning = makeSession({
+      id: "w-run",
+      agent: "codex",
+      title: "架构设计",
+      orchestration: { role: "worker", leadId: lead.id, name: "arch" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const workerIdle = makeSession({
+      id: "w-idle",
+      agent: "codex",
+      title: "桌面前端",
+      orchestration: { role: "worker", leadId: lead.id, name: "fe" },
+    });
+    hub.sessions = [lead, workerRunning, workerIdle];
+    hub.selected = lead;
+
+    const { container, rerender } = renderDirectory();
+    const upperTree = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    // No count capsule or embedded spinner in upper tree.
+    expect(upperTree.querySelector("[data-lead-worker-count]")).toBeNull();
+    expect(upperTree.querySelector("[data-lead-worker-activity]")).toBeNull();
+    // Lead running + Worker running -> strictly ONE visible spinner in the lead trailing slot.
+    const leadRow = upperTree.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:lead-merge"]',
+    )!;
+    expect(leadRow.querySelectorAll(".session-directory-indicator .animate-spin")).toHaveLength(1);
+
+    // Worker waiting outranks Lead running -> single amber dot, zero visible spinners on lead row.
+    hub.sessions = [
+      lead,
+      workerRunning,
+      {
+        ...workerIdle,
+        continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+      },
+    ];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    const updatedLeadRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:lead-merge"]',
+    )!;
+    expect(
+      updatedLeadRow.querySelectorAll(".session-directory-indicator .animate-spin"),
+    ).toHaveLength(0);
+    expect(
+      updatedLeadRow.querySelector('.session-directory-indicator [data-status-tone="waiting"]'),
+    ).not.toBeNull();
+  });
+
+  it("sidebar cleanup ②: keeps Worker (x) header summary identical across collapsed/expanded without spinners, supports 4 locales and right-click context menu", async () => {
+    const lead = makeSession({
+      id: "lead-summary",
+      agent: "claude-code",
+      title: "发布总控",
+      orchestration: { role: "lead", workers: 3, paused: false },
+    });
+    const wRun1 = makeSession({
+      id: "w-r1",
+      title: "架构设计",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const wRun2 = makeSession({
+      id: "w-r2",
+      title: "桌面前端",
+      orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const wWait = makeSession({
+      id: "w-w1",
+      title: "代码审查",
+      orchestration: { role: "worker", leadId: lead.id, name: "w3" },
+      continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+    });
+    hub.sessions = [lead, wRun1, wRun2, wWait];
+    hub.selected = lead;
+
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const summaryCollapsed = drawer.querySelector<HTMLElement>("[data-worker-drawer-summary]")!;
+    expect(summaryCollapsed).not.toBeNull();
+    // Header summary never draws a spinner; amber waiting comes before running.
+    expect(summaryCollapsed.querySelector(".animate-spin")).toBeNull();
+    expect(summaryCollapsed).toHaveTextContent("1 待处理 · 2 运行");
+    expect(summaryCollapsed.querySelector(".worker-drawer-summary-running-tail")).not.toBeNull();
+
+    // Expanding keeps the exact same header summary structure.
+    fireEvent.click(within(drawer).getByRole("button", { name: /Worker \(3\)/ }));
+    const summaryExpanded = drawer.querySelector<HTMLElement>("[data-worker-drawer-summary]")!;
+    expect(summaryExpanded).not.toBeNull();
+    expect(summaryExpanded.querySelector(".animate-spin")).toBeNull();
+    expect(summaryExpanded).toHaveTextContent("1 待处理 · 2 运行");
+
+    // Right-clicking drawer header exposes Assign & Settings menu items.
+    const header = drawer.querySelector<HTMLElement>(".worker-drawer-header")!;
+    fireEvent.contextMenu(header);
+    expect(
+      await screen.findByRole("menuitem", { name: workerDrawerCopy["zh-CN"].assignLabel }),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("menuitem", { name: workerDrawerCopy["zh-CN"].settingsLabel }),
+    ).toBeVisible();
+
+    // Running only -> "1 运行中" (never bare "1").
+    hub.sessions = [lead, wRun1];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 运行中");
+
+    // All idle -> completely blank right side (never "0 运行中").
+    hub.sessions = [
+      lead,
+      { ...wRun1, continuation: { status: "idle", executionLocation: "agentkib" } },
+    ];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toBeNull();
+  });
+
+  it("sidebar cleanup ③ & ④: drops blue role pills, applies Scheme A + containment dedupe, swaps status with actions in-place, and satisfies §5 CSS a11y/contrast/motion rules", async () => {
+    const lead = makeSession({
+      id: "lead-roles",
+      agent: "claude-code",
+      title: "发布总控",
+      orchestration: { role: "lead", workers: 5, paused: false },
+    });
+    const wArch = makeSession({
+      id: "w-arch",
+      title: "架构设计",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const wUnique = makeSession({
+      id: "w-unique",
+      title: "修复登录鉴权超时问题",
+      orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+    });
+    const wUntitled = makeSession({
+      id: "w-untitled",
+      title: "",
+      orchestration: { role: "worker", leadId: lead.id, name: "w3" },
+    });
+    const wDup1 = makeSession({
+      id: "w-dup-1",
+      title: "代码审查",
+      orchestration: { role: "worker", leadId: lead.id, name: "w4" },
+    });
+    const wDup2 = makeSession({
+      id: "w-dup-2",
+      title: "代码审查",
+      orchestration: { role: "worker", leadId: lead.id, name: "w5" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: lead.id,
+            workers: [
+              {
+                sessionId: wArch.id,
+                name: "w1",
+                status: "running",
+                stopEnabled: true,
+                role: { label: "架构", description: "协议边界评审" },
+              },
+              {
+                sessionId: wUnique.id,
+                name: "w2",
+                status: "idle",
+                role: { label: "前端", description: "桌面交互" },
+              },
+              {
+                sessionId: wUntitled.id,
+                name: "w3",
+                status: "idle",
+                role: { label: "测试", description: "端到端回归" },
+              },
+              {
+                sessionId: wDup1.id,
+                name: "w4",
+                status: "awaiting-approval",
+                role: { label: "主审" },
+              },
+              { sessionId: wDup2.id, name: "w5", status: "idle", role: { label: "复审" } },
+            ],
+          },
+        };
+      }
+      return { lead: null };
+    });
+    hub.sessions = [lead, wArch, wUnique, wUntitled, wDup1, wDup2];
+    hub.selected = wArch;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+
+    // Wait for lead-status enrichment to attach roles.
+    await screen.findByText(/· 测试/);
+
+    // Zero blue role pills anywhere.
+    expect(drawer.querySelector("[data-worker-role-chip]")).toBeNull();
+    expect(drawer.querySelector(".worker-drawer-role-chip")).toBeNull();
+
+    // Scheme A + containment dedupe:
+    // - 架构设计 (role 架构 contained) -> no inline role
+    const archRow = drawer.querySelector<HTMLElement>(`[data-worker-row="${wArch.id}"]`)!;
+    expect(archRow.querySelector("[data-worker-role]")).toBeNull();
+    // - 修复登录鉴权超时问题 (unique custom title, role 前端) -> Scheme A omits inline role
+    const uniqueRow = drawer.querySelector<HTMLElement>(`[data-worker-row="${wUnique.id}"]`)!;
+    expect(uniqueRow.querySelector("[data-worker-role]")).toBeNull();
+    // - 未命名会话 (untitled, role 测试) -> inline muted · 测试
+    const untitledRow = drawer.querySelector<HTMLElement>(`[data-worker-row="${wUntitled.id}"]`)!;
+    expect(untitledRow.querySelector("[data-worker-role]")).toHaveTextContent("· 测试");
+    // - 代码审查 × 2 (duplicate title, distinct roles 主审 / 复审) -> inline disambiguation
+    const dup1Row = drawer.querySelector<HTMLElement>(`[data-worker-row="${wDup1.id}"]`)!;
+    const dup2Row = drawer.querySelector<HTMLElement>(`[data-worker-row="${wDup2.id}"]`)!;
+    expect(dup1Row.querySelector("[data-worker-role]")).toHaveTextContent("· 主审");
+    expect(dup2Row.querySelector("[data-worker-role]")).toHaveTextContent("· 复审");
+
+    // Selected running Worker row separates status indicator and hover actions into overlay slots
+    // so spinner and stop button never display side-by-side.
+    expect(archRow).toHaveAttribute("data-active", "true");
+    expect(archRow.querySelector(".worker-drawer-row-indicator")).not.toBeNull();
+    expect(archRow.querySelector(".worker-drawer-row-actions")).not.toBeNull();
+
+    // Verify CSS rules for hover-swap, :focus-within, @media (hover: none), reduced-motion,
+    // <250px container query, and §5 contrast tokens.
+    const css = readFileSync(join(here, "worker-drawer.css"), "utf8");
+    expect(css).not.toContain(".worker-drawer-lead-count");
+    expect(css).not.toContain(".worker-drawer-role-chip");
+    expect(css).toContain("@container worker-drawer (max-width: 249px)");
+    expect(css).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(css).toContain("@media (hover: none)");
+    expect(css).toContain(":focus-within");
+    expect(css).toContain("--worker-drawer-summary-muted-fg");
+    expect(css).toContain("--worker-drawer-summary-amber-fg");
+    expect(css).toContain("--worker-drawer-stop-hover-fg");
   });
 });

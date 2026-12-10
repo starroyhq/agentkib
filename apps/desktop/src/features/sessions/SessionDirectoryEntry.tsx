@@ -63,7 +63,7 @@ export function SessionDirectoryEntry({
           title={delegation}
           data-orchestration={session.orchestration.role}
           data-paused={leadPaused ? "true" : undefined}
-          className={`inline-flex shrink-0 ${leadPaused ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}
+          className="inline-flex shrink-0 text-muted-foreground/75"
         >
           {/* The size class keeps the row button from enlarging the icon to its default. */}
           {session.orchestration.role === "lead" ? (

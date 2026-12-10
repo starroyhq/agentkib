@@ -229,7 +229,7 @@ export function SessionRowMenu({
               ? currentScope.key
               : ""
         }
-        triggerClassName="session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
+        triggerClassName="session-row-menu size-6 shrink-0 rounded-md p-0 text-muted-foreground opacity-0 transition-opacity motion-reduce:transition-none group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
         triggerSize="sm"
         iconSize={15}
         extraMenuItems={

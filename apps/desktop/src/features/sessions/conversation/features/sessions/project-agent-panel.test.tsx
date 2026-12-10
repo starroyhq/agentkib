@@ -1852,4 +1852,44 @@ describe("Project Agent panel on Web", () => {
       expect(setRoleItem.className).toContain("data-disabled:text-muted-foreground");
     },
   );
+
+  it("omits worker role badges in the panel when the title already contains the role label", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        roleChanges: [],
+        workers: [
+          {
+            name: "架构设计",
+            sessionId: "w-arch",
+            status: "idle",
+            title: "架构设计",
+            lastReportAt: null,
+            role: { label: "架构", description: "负责架构边界" },
+          },
+          {
+            name: "修复登录鉴权超时问题",
+            sessionId: "w-fe",
+            status: "idle",
+            title: "修复登录鉴权超时问题",
+            lastReportAt: null,
+            role: { label: "前端", description: "负责桌面交互" },
+          },
+        ],
+      }),
+    );
+    render(
+      <DesktopPanel
+        sessions={[
+          { id: "w-arch", agent: "codex" },
+          { id: "w-fe", agent: "codex" },
+        ]}
+      />,
+    );
+    await act(async () => undefined);
+
+    const archRow = document.querySelector<HTMLElement>('[data-worker-row="w-arch"]')!;
+    const feRow = document.querySelector<HTMLElement>('[data-worker-row="w-fe"]')!;
+    expect(within(archRow).queryByText("架构")).toBeNull();
+    expect(within(feRow).getByText("前端")).toBeVisible();
+  });
 });

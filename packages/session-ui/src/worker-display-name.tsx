@@ -87,13 +87,20 @@ function resolveCanonicalId(
   return sessionsById.get(normalized)?.id ?? normalized;
 }
 
-function deduplicateRoleLabel(
+/**
+ * Containment deduplication (P30 §3 / sidebar-cleanup §3): omit the role label whenever
+ * the conversation title already contains the role word (trimmed, case-insensitive).
+ */
+export function deduplicateRoleLabel(
   displayName: string,
   roleLabel: string | null | undefined,
 ): string | undefined {
   const trimmed = roleLabel?.trim();
   if (!trimmed) return undefined;
-  return normalizeIdentityKey(trimmed) === normalizeIdentityKey(displayName) ? undefined : trimmed;
+  const nameKey = normalizeIdentityKey(displayName);
+  const roleKey = normalizeIdentityKey(trimmed);
+  if (!roleKey) return undefined;
+  return nameKey.includes(roleKey) ? undefined : trimmed;
 }
 
 function collectSessionAliases(

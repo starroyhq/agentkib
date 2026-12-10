@@ -65,7 +65,7 @@ export function SessionWorkspaceMenu({
             title={tr("common.moreActions")}
             data-workspace-menu-trigger={workspace.id}
             className={cn(
-              "mr-1 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100",
+              "session-workspace-menu-trigger grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity motion-reduce:transition-none hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover/workspace:opacity-100 group-has-[:focus-visible]/workspace:opacity-100 data-[popup-open]:opacity-100",
               menuOpen && "bg-sidebar-accent text-foreground opacity-100",
             )}
           />

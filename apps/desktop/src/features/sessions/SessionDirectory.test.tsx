@@ -804,27 +804,29 @@ describe("SessionDirectory", () => {
       hub.selected = undefined;
       render(<SessionDirectory />);
       const heading = workspaceHeading(workspaces[0]);
+      const workspaceRow = heading.closest<HTMLElement>(".session-workspace-row")!;
       const projectName = heading.querySelector("strong")!.textContent!;
       const label = `${copy.groupWaiting(1)}, ${copy.groupRunning(1)}`;
       expect(heading.textContent).toBe(projectName);
-      expect(within(heading).queryByTitle(label)).toBeNull();
+      expect(within(workspaceRow).queryByTitle(label)).toBeNull();
 
       fireEvent.click(heading);
       expect(heading).toHaveAttribute("aria-expanded", "false");
-      expect(within(heading).getByTitle(label)).toHaveAttribute("aria-hidden", "true");
+      expect(within(workspaceRow).getByTitle(label)).toHaveAttribute("aria-hidden", "true");
       expect(heading).toHaveAccessibleName(expect.stringContaining(label));
-      expect(heading.querySelectorAll("i[title]")).toHaveLength(1);
+      expect(workspaceRow.querySelectorAll("i[title]")).toHaveLength(1);
 
       fireEvent.click(heading);
       expect(heading).toHaveAttribute("aria-expanded", "true");
-      expect(within(heading).queryByTitle(label)).toBeNull();
+      expect(within(workspaceRow).queryByTitle(label)).toBeNull();
       expect(heading.textContent).toBe(projectName);
       const idleHeading = workspaceHeading(workspaces[1]);
+      const idleRow = idleHeading.closest<HTMLElement>(".session-workspace-row")!;
       const idleName = idleHeading.querySelector("strong")!.textContent!;
       fireEvent.click(idleHeading);
       expect(idleHeading).toHaveAttribute("aria-expanded", "false");
       expect(idleHeading.textContent).toBe(idleName);
-      expect(idleHeading.querySelector("i[title]")).toBeNull();
+      expect(idleRow.querySelector("i[title]")).toBeNull();
       initializeI18n("en-US");
     },
   );
@@ -904,7 +906,7 @@ describe("SessionDirectory", () => {
     expect(screen.getByRole("img", { name: tr("sessions.projectAgent") })).toBeInTheDocument();
     expect(container.querySelector('[data-nested-worker="true"]')).toBeNull();
     expect(container.querySelector("[data-lead-workers-group]")).toBeNull();
-    expect(container.querySelector('[data-lead-worker-count="1"]')).not.toBeNull();
+    expect(container.querySelector("[data-lead-worker-count]")).toBeNull();
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
     expect(within(drawer).getByText("Frontend worker task")).toBeVisible();
   });

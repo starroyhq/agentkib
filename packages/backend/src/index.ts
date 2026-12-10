@@ -928,9 +928,9 @@ export class TypeScriptBackend {
                 .map((lead) => lead.sessionId)
                 .filter((sessionId) => dshBridge.handles(sessionId)),
             tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
-            call: async (sessionId, name, input) =>
+            call: async (sessionId, name, input, callerWait) =>
               this.#orchestration
-                ? this.#orchestration.call(sessionId, name, input)
+                ? this.#orchestration.call(sessionId, name, input, { callerWait })
                 : workerToolTransportFailure(
                     name,
                     input,

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { createLeadCallerWait, type LeadCallerWait } from "./orchestration/caller-wait";
 
 export type EndpointTool = {
   name: string;
@@ -57,7 +58,11 @@ export async function openLeadEndpoint(options: {
   serverName: string;
   instructions: string;
   tools: readonly EndpointTool[];
-  call: (name: string, input: Record<string, unknown>) => Promise<EndpointResult>;
+  call: (
+    name: string,
+    input: Record<string, unknown>,
+    callerWait: LeadCallerWait,
+  ) => Promise<EndpointResult>;
 }): Promise<LeadEndpoint> {
   const [
     { Server: McpServer },
@@ -156,17 +161,20 @@ export async function openLeadEndpoint(options: {
           },
         })),
       }));
-      server.setRequestHandler(CallToolRequestSchema, async (message) => {
+      server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
         const { name, arguments: args } = message.params;
         const input = isObject(args) ? args : {};
         const started = performance.now();
+        const callerWait = createLeadCallerWait(() => signal.aborted);
         let result: EndpointResult;
         try {
           result = closed
             ? workerToolTransportFailure(name, input, started, "not-dispatched")
-            : await options.call(name, input);
+            : await options.call(name, input, callerWait);
         } catch {
           result = workerToolTransportFailure(name, input, started, "unknown");
+        } finally {
+          callerWait.settle();
         }
         return {
           ...(result.isError ? { isError: true } : {}),

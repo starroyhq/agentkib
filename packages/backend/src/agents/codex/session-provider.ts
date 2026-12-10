@@ -38,7 +38,7 @@ import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
-import { codexControlReason } from "./control-reasons";
+import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexColdQueueReads,
   listManagedCodexNativeQueue,
@@ -161,6 +161,7 @@ import {
   CODEX_ACCOUNT_READ_PARAMS,
   CODEX_AUTH_UNAVAILABLE,
   invalidateCodexSendAccount,
+  type CodexAccountStartupProbe,
 } from "./codex-send-auth";
 import { legacySessionFields, sessionSettingsStateSchema } from "../../sessions/routing";
 import {
@@ -222,6 +223,8 @@ import {
   type ManagedModelOption,
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
+import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
+import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
   DeferredCodexSendResult,
@@ -837,7 +840,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
-    beforeNewSend?: () => void,
+    options: CodexWorkerSendOptions = {},
   ) {
     if (
       value.operation !== "send" ||
@@ -850,7 +853,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#codexControl(request, fingerprint, {
           desktopOwnerHandoff,
           workerOwner: owner,
-          beforeNewSend,
+          ...options,
         }),
       ),
     );
@@ -4101,17 +4104,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerRestart,
       workerOwner,
       beforeNewSend,
+      callerWait,
       ownerWaitDispatch,
       quitResume,
       report,
       beforeDecisionDispatch,
-    }: {
+    }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
       workerTurn?: boolean;
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
-      beforeNewSend?: () => void;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: { beforeDispatch(): void };
@@ -4137,22 +4140,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
         },
       );
-    const reject = (reason: string, workspaceId: string) => {
-      if (!prepared) {
-        const prior = claim(workspaceId);
-        if (prior) return prior;
-      }
-      const result = {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason,
-        sessionId: request.sessionId,
-        requestId: request.requestId,
-        runtimeBootId: this.host.runtimeBootId,
-      };
+    const refuse = (reason: string) => {
+      const result = codexControlRefusal(request, this.host.runtimeBootId, reason);
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
+    };
+    const reject = (reason: string, workspaceId: string) => {
+      const prior = prepared ? null : claim(workspaceId);
+      return prior ?? refuse(reason);
     };
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId) {
       if (workerTurn && record) return reject("stale-or-disabled-control", record.workspace_id);
@@ -4331,7 +4326,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          beforeDecisionDispatch,
+          callerWait?.assertWaiting ?? beforeDecisionDispatch,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4351,7 +4346,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         !ownerWaitDispatch &&
         request.operation === "send" &&
         (workerOwner || !desktopOwnerHandoff) &&
-        this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner);
+        (refuseAbandonedLeadCaller(callerWait, refuse) ??
+          this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner));
       const waitAfterFollower = () =>
         this.#codexWriterOwnership(inactive, true) === "codex-owner-busy" && wait();
       if (
@@ -4846,9 +4842,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
         assertSameTarget();
       };
+      const coldWorker = resumedControlState === undefined ? undefined : workerOwner;
       const beforeDispatch = () => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
+        if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        callerWait?.assertWaiting();
         assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
@@ -4886,14 +4886,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         try {
           const session = runner.session;
-          const verify = (retryTimeout?: boolean) =>
-            assertCodexRunnerAccount(session, this.#assertManagedHome(record), retryTimeout);
+          const verify = (startupProbe?: CodexAccountStartupProbe) =>
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), startupProbe);
           if (
             checkAuth &&
             !quitResume &&
             ["send", "steer", "queue-add"].includes(request.operation)
           )
-            await verify();
+            await verify(coldWorker && callerWait ? "worker-send" : undefined);
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(

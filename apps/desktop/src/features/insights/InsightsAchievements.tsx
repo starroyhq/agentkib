@@ -15,7 +15,6 @@ import {
   ChevronRight,
   Flame,
   FolderGit2,
-  GitCommitHorizontal,
   LockKeyhole,
   MessageSquareText,
   Moon,
@@ -24,7 +23,6 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
-  Workflow,
   X,
 } from "lucide-react";
 import type { Achievement } from "@/core/types";
@@ -44,7 +42,6 @@ import { useDelayedBusy } from "@agentkib/session-ui";
 const milestoneIcons: Record<AchievementCategory, typeof Activity> = {
   token: Sparkles,
   session: MessageSquareText,
-  commit: GitCommitHorizontal,
   "active-days": CalendarCheck2,
   streak: Flame,
   workspaces: FolderGit2,
@@ -54,11 +51,9 @@ const specialAchievementIcons: Record<string, typeof Activity> = {
   "special-first-changeset": ShieldCheck,
   "special-first-memory": Brain,
   "special-shared-workspace": Network,
-  "special-exact-attribution": GitCommitHorizontal,
   "special-remote-handshake": PlugZap,
   "special-night-owl": Moon,
   "special-comeback": RotateCcw,
-  "special-same-day-delivery": Workflow,
 };
 
 export function AchievementWall({
@@ -504,12 +499,6 @@ function achievementTranslationKey(code: string) {
         "session-1000": "session_1000",
         "session-5000": "session_5000",
         "session-10000": "session_10000",
-        "commit-1": "commit_1",
-        "commit-10": "commit_10",
-        "commit-100": "commit_100",
-        "commit-1000": "commit_1000",
-        "commit-5000": "commit_5000",
-        "commit-10000": "commit_10000",
         "active-days-7": "active_days_7",
         "active-days-30": "active_days_30",
         "active-days-100": "active_days_100",
@@ -537,11 +526,9 @@ function achievementTranslationKey(code: string) {
         "special-first-changeset": "special_first_changeset",
         "special-first-memory": "special_first_memory",
         "special-shared-workspace": "special_shared_workspace",
-        "special-exact-attribution": "special_exact_attribution",
         "special-remote-handshake": "special_remote_handshake",
         "special-night-owl": "special_night_owl",
         "special-comeback": "special_comeback",
-        "special-same-day-delivery": "special_same_day_delivery",
       } as Record<string, string>
     )[code] ?? code
   );

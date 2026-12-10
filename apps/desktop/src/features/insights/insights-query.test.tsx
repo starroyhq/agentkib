@@ -44,7 +44,7 @@ function Page() {
   useInsightsView({ from: "2026-01-01", to: "2026-03-01" });
   const { mutateAsync } = useInsightsRefreshMutation();
   useEffect(() => {
-    handles.mutate = mutateAsync;
+    handles.mutate = () => mutateAsync(true);
   });
   return null;
 }

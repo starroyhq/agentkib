@@ -28,6 +28,7 @@ import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 const doubles = vi.hoisted(() => ({ openWorkspace: vi.fn() }));
 vi.mock("@/features/app/AppNavigationContext", () => ({
   useAppNavigationContext: () => ({ app: { openWorkspace: doubles.openWorkspace } }),
+  useOptionalAppNavigationContext: () => ({ app: { openWorkspace: doubles.openWorkspace } }),
 }));
 vi.mock("@/features/home/home-query", async (original) => ({
   ...(await original<typeof import("@/features/home/home-query")>()),

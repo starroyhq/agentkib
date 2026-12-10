@@ -465,7 +465,10 @@ describe("session directory notices", () => {
 
     expandDetails();
     expect(directory().getByText("Workspace list unavailable")).toBeVisible();
-    expect(within(screen.getByRole("main")).queryByRole("alert")).toBeNull();
+    // When no session is open, WorkbenchOverview surfaces the failed workspace read with Retry instead of empty Home.
+    expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent(
+      "Workspace list unavailable",
+    );
     expect(screen.queryByTestId("conversation")).not.toBeInTheDocument();
     fireEvent.click(directory().getByRole("button", { name: tr("sessions.retry") }));
     expect(hub.retryWorkspaces).toHaveBeenCalledOnce();

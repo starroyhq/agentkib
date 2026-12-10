@@ -214,14 +214,6 @@ function WorkerAssignmentDialog({
   const { locale, tr } = useI18n();
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
-  const terminalCopy = devinTerminalCopy(locale);
-  const [openingTerminal, setOpeningTerminal] = useState(false);
-  const [terminalFeedback, setTerminalFeedback] = useState<{
-    sessionId: string;
-    text: string;
-  } | null>(null);
-  const activeTerminalFeedback =
-    terminalFeedback?.sessionId === session.id ? terminalFeedback.text : null;
   const dialogs = useAppDialogs();
   const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
@@ -396,7 +388,6 @@ function WorkerAssignmentDialog({
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
-    setTerminalFeedback(null);
     setBusy(true);
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
@@ -450,29 +441,27 @@ function WorkerAssignmentDialog({
     if (confirmed) await change({ operation: "lead-worker-remove", worker: candidate.sessionId });
   }
 
-  async function openTerminalRecovery(action: "login" | "trust") {
-    setOpeningTerminal(true);
-    setTerminalFeedback(null);
+  async function openDevinLogin() {
+    try {
+      await createDesktopConversationClient().devinTerminal({
+        action: "login",
+        sessionId: session.id,
+      });
+    } catch {
+      // Leave recovery action available without replacing the primary failure phrase.
+    }
+  }
+
+  async function openDevinTrust() {
     try {
       const client = createDesktopConversationClient();
       await client.access?.();
-      const result = await client.devinTerminal({
-        action,
+      await client.devinTerminal({
+        action: "trust",
         sessionId: session.id,
       });
-      if (action === "trust" && result?.terminal) {
-        setTerminalFeedback({
-          sessionId: session.id,
-          text: terminalCopy.opened.replace("{terminal}", result.terminal),
-        });
-      }
     } catch {
-      if (action === "trust") {
-        setTerminalFeedback({ sessionId: session.id, text: terminalCopy.failed });
-      }
       // Leave recovery action available without replacing the primary failure phrase.
-    } finally {
-      setOpeningTerminal(false);
     }
   }
 
@@ -636,25 +625,15 @@ function WorkerAssignmentDialog({
     }
     if (recovery === "devin-login") {
       return (
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={busy || openingTerminal}
-          onClick={() => void openTerminalRecovery("login")}
-        >
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => void openDevinLogin()}>
           {management.devinLogin}
         </Button>
       );
     }
     if (recovery === "devin-trust") {
       return (
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={busy || openingTerminal}
-          onClick={() => void openTerminalRecovery("trust")}
-        >
-          {terminalCopy.trust}
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => void openDevinTrust()}>
+          {devinTerminalCopy(locale).trust}
         </Button>
       );
     }
@@ -666,7 +645,6 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
-            setTerminalFeedback(null);
             reload();
           }}
         >
@@ -682,7 +660,6 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
-            setTerminalFeedback(null);
             reload();
           }}
         >
@@ -841,11 +818,6 @@ function WorkerAssignmentDialog({
               </div>
             )}
           </div>
-        )}
-        {activeTerminalFeedback && (
-          <p role="status" className="text-xs leading-5 text-muted-foreground">
-            {activeTerminalFeedback}
-          </p>
         )}
         <DialogFooter>
           {leadRecovery !== "none" && renderRecovery(leadRecovery, false, leadOwnerLeadId)}

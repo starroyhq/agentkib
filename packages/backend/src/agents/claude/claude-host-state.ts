@@ -876,6 +876,7 @@ export class ClaudeHostStateStore {
     reports: readonly { id: string; text: string; mergedIds?: readonly string[] }[],
     reportDeviceId: string | undefined,
     continuation?: { id: string; deviceId: string; text: string },
+    dedupeSettledReports = false,
   ): void {
     if (reports.length && !validClaudeDeviceId(reportDeviceId))
       throw new Error("claude-terminal-report-owner-unavailable");
@@ -899,8 +900,16 @@ export class ClaudeHostStateStore {
           usage: null,
         });
       }
-      if (reportDeviceId && reports.length)
-        importTerminalReportBatches(state, database, sessionId, reportDeviceId, reports);
+      if (reportDeviceId && reports.length) {
+        importTerminalReportBatches(
+          state,
+          database,
+          sessionId,
+          reportDeviceId,
+          reports,
+          dedupeSettledReports,
+        );
+      }
     });
   }
 

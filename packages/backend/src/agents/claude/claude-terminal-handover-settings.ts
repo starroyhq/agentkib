@@ -202,7 +202,14 @@ export function prepareClaudeHandoverCommit(
     if (source.lastLeaseId) record.terminalHandoverLeaseId = source.lastLeaseId;
     record.terminalHandoverInstanceId = source.lastInstanceId;
     record.terminalHandoverAt = new Date().toISOString();
-    host.importTerminalHandover(id, settings, source.reports, reportDeviceId, continuation);
+    host.importTerminalHandover(
+      id,
+      settings,
+      source.reports,
+      reportDeviceId,
+      continuation,
+      !!source.legacyLead,
+    );
     commit();
     finish(source);
   };

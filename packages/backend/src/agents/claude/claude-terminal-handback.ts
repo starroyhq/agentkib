@@ -72,6 +72,7 @@ export function importTerminalReportBatches(
   sessionId: string,
   reportDeviceId: string,
   reports: readonly ReturnedTerminalReport[],
+  dedupeSettledReports = false,
 ): boolean {
   let imported = false;
   const imports = (state.terminalReportImports ??= Object.create(null));
@@ -79,7 +80,7 @@ export function importTerminalReportBatches(
   for (const { id, text, mergedIds = [], independent } of reports) {
     const reportIds = [id, ...mergedIds];
     const alreadyImported = (reportId: string) =>
-      terminalReportReplay(state, reportId, reportDeviceId) !== undefined;
+      dedupeSettledReports && terminalReportReplay(state, reportId) !== undefined;
     if (reportIds.every((reportId) => owned.has(reportId) || alreadyImported(reportId))) continue;
     // A batch with settled and new IDs has no reliable boundary for trimming the original text.
     if (

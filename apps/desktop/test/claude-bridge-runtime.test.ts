@@ -14,7 +14,6 @@ import {
   rmSync,
   statSync,
   writeFileSync,
-  watch,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -36,11 +35,13 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import * as ledger from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import * as bridgeFiles from "../../../packages/backend/src/agents/claude/claude-bridge-files";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { ClaudeHandoverModelObservation } from "../../../packages/backend/src/agents/claude/claude-handover-model-observation";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import * as managedRecords from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
@@ -4317,17 +4318,20 @@ describe.skipIf(process.platform !== "darwin")(
       return call;
     }
 
-    async function waitForBridgeFile(file: string) {
-      if (existsSync(file)) return;
+    async function startAndAwaitDiscovery<T>(start: () => Promise<T>): Promise<T> {
+      const discovery = join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json");
       const ready = Promise.withResolvers<void>();
-      const watcher = watch(dirname(file), { persistent: false }, () => {
-        if (existsSync(file)) ready.resolve();
+      const write = bridgeFiles.privateJson;
+      const observer = vi.spyOn(bridgeFiles, "privateJson").mockImplementation((file, value) => {
+        write(file, value);
+        if (file === discovery) ready.resolve();
       });
       try {
-        if (existsSync(file)) ready.resolve();
-        await awaitBridgeEvent(ready.promise, "bridge file creation");
+        const started = await start();
+        await awaitBridgeEvent(ready.promise, "bridge discovery publication");
+        return started;
       } finally {
-        watcher.close();
+        observer.mockRestore();
       }
     }
 
@@ -4343,9 +4347,8 @@ describe.skipIf(process.platform !== "darwin")(
     }
 
     it("keeps discovery read-only until the user explicitly pairs a terminal", async () => {
-      await useStrictOwnership();
+      await startAndAwaitDiscovery(useStrictOwnership);
       const discovery = join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json");
-      await waitForBridgeFile(discovery);
       const { socketPath, autoKey } = JSON.parse(readFileSync(discovery, "utf8"));
       expect(
         await plugin(
@@ -4668,8 +4671,7 @@ describe.skipIf(process.platform !== "darwin")(
           );
         } else rmSync(provenancePath);
         backend = new TypeScriptBackend(environment);
-        await rpc("backend.initialize", { dataDir });
-        await waitForBridgeFile(ticket.socketPath);
+        await startAndAwaitDiscovery(() => rpc("backend.initialize", { dataDir }));
 
         expect(
           await plugin(CLAUDE_BRIDGE_PATHS.reconnect, {
@@ -4954,12 +4956,21 @@ describe.skipIf(process.platform !== "darwin")(
         });
       const runnerEnd = Promise.withResolvers<void>();
       const saved = Promise.withResolvers<void>();
-      const watcher = watch(dirname(managedRecord), { persistent: false }, () => {
-        const record = JSON.parse(readFileSync(managedRecord, "utf8"));
-        if (record.snapshot.status === "idle" && record.snapshot.lastOutcome === "cancelled")
-          saved.resolve();
-      });
-      onTestFinished(() => watcher.close());
+      const write = managedRecords.writeClaudeRecord;
+      const observer = vi
+        .spyOn(managedRecords, "writeClaudeRecord")
+        .mockImplementation((...args) => {
+          const written = write(...args);
+          const [, record] = args;
+          if (
+            record.id === sessionId &&
+            record.snapshot.status === "idle" &&
+            record.snapshot.lastOutcome === "cancelled"
+          )
+            saved.resolve();
+          return written;
+        });
+      onTestFinished(() => observer.mockRestore());
       const shutdown = ClaudeManagedRunnerProcess.prototype.shutdown;
       vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown").mockImplementation(
         async function (this: ClaudeManagedRunnerProcess) {

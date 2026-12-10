@@ -4230,9 +4230,8 @@ export class ClaudeManagedReadOwner {
   }
 
   #protectProjectAgentRecord({ id, nativeId }: Pick<ClaudeRecord, "id" | "nativeId">) {
-    const indexed = this.store.sessions.id("claude-code", nativeId);
     const member = this.continuation.isProjectAgentMember;
-    return member?.(id) || (indexed !== id && member?.(indexed));
+    return member?.(id) || member?.(this.store.sessions.id("claude-code", nativeId));
   }
 
   #missingHistoryBlocked(record: ClaudeRecord) {

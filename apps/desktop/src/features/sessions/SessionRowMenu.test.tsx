@@ -1258,6 +1258,320 @@ describe("a session row's menu on the desktop", () => {
     expect(client.devinTerminal).not.toHaveBeenCalled();
   });
 
+  it("does not authorize devinTerminal from cached eligibility while fresh options read is pending on reopen", async () => {
+    const devinLead = { ...summary("devin"), id: "devin-lead-cache", title: "Devin Lead Cache" };
+    const worker = { ...summary("codex"), id: "worker-cache", title: "Codex Worker" };
+    const trustCopy = devinTerminalCopy("en-US");
+    const options1 = deferred<unknown>();
+    const options2 = deferred<unknown>();
+    const options3 = deferred<unknown>();
+    const access3 = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const trust3Dispatched = deferred<void>();
+    const trust3 = deferred<{ terminal: string }>();
+
+    claudeRequest
+      .mockReturnValueOnce(options1.promise)
+      .mockReturnValueOnce(options2.promise)
+      .mockReturnValueOnce(options3.promise);
+    client.access.mockReturnValueOnce(access3.promise);
+    client.devinTerminal.mockImplementationOnce(() => {
+      trust3Dispatched.resolve();
+      return trust3.promise;
+    });
+
+    // First open populates assignmentCache with devin-workspace-untrusted.
+    const first = render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      options1.resolve({
+        capable: false,
+        remaining: 0,
+        reason: "devin-workspace-untrusted",
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: false, reason: "devin-workspace-untrusted" },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await options1.promise;
+    });
+    expect(
+      within(screen.getByRole("dialog")).getByRole("button", { name: trustCopy.trust }),
+    ).toBeVisible();
+    first.unmount();
+
+    // Reopen with fresh options2 still pending -> cached eligibility must NOT authorize trust button or terminal dispatch.
+    const second = render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const reopenedDialog = screen.getByRole("dialog");
+    expect(
+      within(reopenedDialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    expect(client.access).not.toHaveBeenCalled();
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+
+    // Fresh options2 returns unverified -> still no trust button and zero terminal calls.
+    await act(async () => {
+      options2.resolve({
+        capable: false,
+        remaining: 0,
+        reason: "devin-workspace-trust-unverified",
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: false, reason: "devin-workspace-trust-unverified" },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await options2.promise;
+    });
+    expect(
+      within(reopenedDialog).getByText("Unable to verify Devin workspace trust"),
+    ).toBeVisible();
+    expect(
+      within(reopenedDialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+    second.unmount();
+
+    // Reopen again -> fresh options3 confirms untrusted -> button appears only after fresh read completes.
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const thirdDialog = screen.getByRole("dialog");
+    expect(
+      within(thirdDialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      options3.resolve({
+        capable: false,
+        remaining: 0,
+        reason: "devin-workspace-untrusted",
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: false, reason: "devin-workspace-untrusted" },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await options3.promise;
+    });
+    fireEvent.click(within(thirdDialog).getByRole("button", { name: trustCopy.trust }));
+    await act(async () => {
+      access3.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await trust3Dispatched.promise;
+    });
+    expect(client.devinTerminal).toHaveBeenCalledTimes(1);
+    expect(client.devinTerminal).toHaveBeenCalledWith({
+      action: "trust",
+      sessionId: devinLead.id,
+    });
+    await act(async () => {
+      trust3.resolve({ terminal: "Terminal.app" });
+      await trust3.promise;
+    });
+    expect(within(thirdDialog).getByRole("status")).toHaveTextContent(
+      trustCopy.opened.replace("{terminal}", "Terminal.app"),
+    );
+  });
+
+  it("invalidates prior trust clicks and late feedback when eligibility is revoked and later re-confirmed for the same sessionId", async () => {
+    const devinLead = { ...summary("devin"), id: "devin-lead-aba", title: "Devin Lead ABA" };
+    const worker = { ...summary("codex"), id: "worker-aba", title: "Codex Worker" };
+    const trustCopy = devinTerminalCopy("en-US");
+    const options1 = deferred<unknown>();
+    const options2 = deferred<unknown>();
+    const options3 = deferred<unknown>();
+    const options4 = deferred<unknown>();
+    const options5 = deferred<unknown>();
+    const access1 = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const access2 = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const trust2Dispatched = deferred<void>();
+    const trust2 = deferred<{ terminal: string }>();
+
+    claudeRequest
+      .mockReturnValueOnce(options1.promise)
+      .mockReturnValueOnce(options2.promise)
+      .mockReturnValueOnce(options3.promise)
+      .mockReturnValueOnce(options4.promise)
+      .mockReturnValueOnce(options5.promise);
+    client.access.mockReturnValueOnce(access1.promise).mockReturnValueOnce(access2.promise);
+    client.devinTerminal.mockImplementationOnce(() => {
+      trust2Dispatched.resolve();
+      return trust2.promise;
+    });
+
+    const untrustedPayload = () => ({
+      capable: false,
+      remaining: 0,
+      reason: "devin-workspace-untrusted",
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: false, reason: "devin-workspace-untrusted" },
+        toolsReady: true,
+      },
+      candidates: [{ sessionId: worker.id, reason: null }],
+    });
+    const unverifiedPayload = () => ({
+      capable: false,
+      remaining: 0,
+      reason: "devin-workspace-trust-unverified",
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: false, reason: "devin-workspace-trust-unverified" },
+        toolsReady: true,
+      },
+      candidates: [{ sessionId: worker.id, reason: null }],
+    });
+
+    const { rerender } = render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    // Gen 1: confirmed untrusted -> click starts access1.
+    await act(async () => {
+      options1.resolve(untrustedPayload());
+      await options1.promise;
+    });
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: trustCopy.trust }));
+    expect(client.access).toHaveBeenCalledTimes(1);
+    expect(client.devinTerminal).toHaveBeenCalledTimes(0);
+
+    // Revoke via fresh read #2 (unverified).
+    rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[
+            devinLead,
+            { ...worker, continuation: { status: "running", executionLocation: "agentkib" } },
+          ]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      options2.resolve(unverifiedPayload());
+      await options2.promise;
+    });
+    expect(within(dialog).queryByRole("button", { name: trustCopy.trust })).not.toBeInTheDocument();
+
+    // Re-confirm same sessionId via fresh read #3 (untrusted) while access1 is still unsettled.
+    rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[
+            devinLead,
+            { ...worker, continuation: { status: "idle", executionLocation: "agentkib" } },
+          ]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      options3.resolve(untrustedPayload());
+      await options3.promise;
+    });
+    const reconfirmedBtn = within(dialog).getByRole("button", { name: trustCopy.trust });
+    expect(reconfirmedBtn).toBeEnabled();
+
+    // Resolving old access1 MUST NOT resurrect dispatch or show stale feedback.
+    await act(async () => {
+      access1.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await access1.promise;
+    });
+    expect(client.devinTerminal).toHaveBeenCalledTimes(0);
+    expect(within(dialog).queryByRole("status")).not.toBeInTheDocument();
+
+    // User clicks again under the re-confirmed generation -> dispatches once.
+    fireEvent.click(reconfirmedBtn);
+    expect(client.access).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      access2.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await trust2Dispatched.promise;
+    });
+    expect(client.devinTerminal).toHaveBeenCalledTimes(1);
+    expect(client.devinTerminal).toHaveBeenCalledWith({
+      action: "trust",
+      sessionId: devinLead.id,
+    });
+
+    // While trust2 is still pending, revoke (#4) and re-confirm (#5) -> late trust2 result must NOT display feedback on the new generation.
+    rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[
+            devinLead,
+            {
+              ...worker,
+              continuation: { status: "waiting_approval", executionLocation: "agentkib" },
+            },
+          ]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      options4.resolve(unverifiedPayload());
+      await options4.promise;
+    });
+    rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[
+            devinLead,
+            { ...worker, continuation: { status: "completed", executionLocation: "agentkib" } },
+          ]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      options5.resolve(untrustedPayload());
+      await options5.promise;
+    });
+    expect(within(dialog).getByRole("button", { name: trustCopy.trust })).toBeEnabled();
+
+    await act(async () => {
+      trust2.resolve({ terminal: "Terminal.app" });
+      await trust2.promise;
+    });
+    expect(within(dialog).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: trustCopy.trust })).toBeEnabled();
+  });
+
   it("never passes lead sessionId on cross-workspace assign refusal; hides button when attribution is unclear and targets the confirmed Worker sessionId when identified", async () => {
     const leadInA = {
       ...summary("claude-code"),

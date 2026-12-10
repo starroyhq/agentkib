@@ -215,22 +215,42 @@ function WorkerAssignmentDialog({
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
   const trustCopy = devinTerminalCopy(locale);
-  const [trustOpening, setTrustOpening] = useState(false);
+  const [trustOpeningOp, setTrustOpeningOp] = useState<{
+    opId: number;
+    evidenceKey: string;
+  } | null>(null);
   const [trustFeedback, setTrustFeedback] = useState<{
-    targetId: string;
+    evidenceKey: string;
     text: string;
   } | null>(null);
-  const trustOpeningRef = useRef(false);
+  const nextResponseIdRef = useRef(0);
+  const nextActionFailureIdRef = useRef(0);
+  const nextTrustOpIdRef = useRef(0);
+  const trustGenerationRef = useRef(0);
+  const lastTrustEvidenceKeyRef = useRef<string | null>(null);
+  const activeTrustGrantRef = useRef<{
+    targetId: string;
+    evidenceKey: string;
+    generation: number;
+  } | null>(null);
+  const inFlightTrustOpRef = useRef<{ opId: number; generation: number } | null>(null);
   const dialogOpenRef = useRef(true);
-  const validTrustTargetsRef = useRef<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     dialogOpenRef.current = true;
     return () => {
       dialogOpenRef.current = false;
+      trustGenerationRef.current += 1;
+      lastTrustEvidenceKeyRef.current = null;
+      activeTrustGrantRef.current = null;
+      inFlightTrustOpRef.current = null;
     };
   }, []);
   const closeDialog = () => {
     dialogOpenRef.current = false;
+    trustGenerationRef.current += 1;
+    lastTrustEvidenceKeyRef.current = null;
+    activeTrustGrantRef.current = null;
+    inFlightTrustOpRef.current = null;
     onClose();
   };
   const dialogs = useAppDialogs();
@@ -238,6 +258,7 @@ function WorkerAssignmentDialog({
   const [bridge] = useState(desktopApi);
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
+    id: number;
     key: string;
     value: AssignmentOptions | null;
     failure?: ProjectAgentFailure;
@@ -246,6 +267,7 @@ function WorkerAssignmentDialog({
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [actionFailure, setActionFailure] = useState<{
+    id: number;
     failure: ProjectAgentFailure;
     attemptedWorkers: string[];
     ownerLeadId?: string;
@@ -369,7 +391,7 @@ function WorkerAssignmentDialog({
     void request.promise.then((outcome) => {
       if (!active || pending.current !== request) return;
       pending.current = undefined;
-      setResponse({ key: requestKey, ...outcome });
+      setResponse({ id: ++nextResponseIdRef.current, key: requestKey, ...outcome });
       if (!outcome.value) return;
       const cached = assignmentCache.get(bridge) ?? new Map<string, AssignmentOptions>();
       cached.delete(scope);
@@ -444,7 +466,12 @@ function WorkerAssignmentDialog({
           findOwnerLeadId(freshSessions, session, parsed.code, attemptedWorkers) ??
           findOwnerLeadId(sessions, session, parsed.code, attemptedWorkers);
       }
-      setActionFailure({ failure: parsed, attemptedWorkers, ownerLeadId });
+      setActionFailure({
+        id: ++nextActionFailureIdRef.current,
+        failure: parsed,
+        attemptedWorkers,
+        ownerLeadId,
+      });
       if (sent) reload();
     } finally {
       setBusy(false);
@@ -473,51 +500,61 @@ function WorkerAssignmentDialog({
   }
 
   async function openTrustTerminal(targetSessionId: string) {
+    const grant = activeTrustGrantRef.current;
     if (
       busy ||
-      trustOpeningRef.current ||
       !dialogOpenRef.current ||
-      !validTrustTargetsRef.current.has(targetSessionId)
+      !grant ||
+      grant.targetId !== targetSessionId ||
+      inFlightTrustOpRef.current?.generation === grant.generation
     ) {
       return;
     }
-    trustOpeningRef.current = true;
-    setTrustOpening(true);
+    const opId = ++nextTrustOpIdRef.current;
+    inFlightTrustOpRef.current = { opId, generation: grant.generation };
+    setTrustOpeningOp({ opId, evidenceKey: grant.evidenceKey });
     setTrustFeedback(null);
-    const stillValidTarget = () =>
-      dialogOpenRef.current && validTrustTargetsRef.current.has(targetSessionId);
+    const stillValidGrant = () =>
+      dialogOpenRef.current &&
+      activeTrustGrantRef.current?.generation === grant.generation &&
+      activeTrustGrantRef.current.evidenceKey === grant.evidenceKey &&
+      activeTrustGrantRef.current.targetId === grant.targetId;
     try {
       const client = createDesktopConversationClient();
       const access = await client.access?.();
-      if (!stillValidTarget()) return;
+      if (!stillValidGrant()) return;
       if (
         access &&
         typeof access === "object" &&
         "status" in access &&
         access.status !== "approved"
       ) {
-        setTrustFeedback({ targetId: targetSessionId, text: trustCopy.failed });
+        setTrustFeedback({ evidenceKey: grant.evidenceKey, text: trustCopy.failed });
         return;
       }
       const opened = await client.devinTerminal({
         action: "trust",
-        sessionId: targetSessionId,
+        sessionId: grant.targetId,
       });
-      if (!stillValidTarget()) return;
+      if (!stillValidGrant()) return;
       const terminalName = typeof opened?.terminal === "string" ? opened.terminal.trim() : "";
       setTrustFeedback({
-        targetId: targetSessionId,
+        evidenceKey: grant.evidenceKey,
         text: terminalName
           ? trustCopy.opened.replace("{terminal}", terminalName)
           : trustCopy.failed,
       });
     } catch {
-      if (stillValidTarget()) {
-        setTrustFeedback({ targetId: targetSessionId, text: trustCopy.failed });
+      if (stillValidGrant()) {
+        setTrustFeedback({ evidenceKey: grant.evidenceKey, text: trustCopy.failed });
       }
     } finally {
-      trustOpeningRef.current = false;
-      if (dialogOpenRef.current) setTrustOpening(false);
+      if (inFlightTrustOpRef.current?.opId === opId) {
+        inFlightTrustOpRef.current = null;
+      }
+      if (dialogOpenRef.current) {
+        setTrustOpeningOp((current) => (current?.opId === opId ? null : current));
+      }
     }
   }
 
@@ -603,7 +640,8 @@ function WorkerAssignmentDialog({
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
   const isUntrustedWorkspace = (reason: string | null | undefined) =>
     reason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted;
-  const leadUntrusted = isUntrustedWorkspace(leadUnavailableReason);
+  // Authorize trust actions only from the current fresh options response, never cached `previous`.
+  const leadUntrusted = Boolean(result) && isUntrustedWorkspace(leadUnavailableReason);
   const leadTrustTargetId =
     leadRecovery === "devin-trust" && leadUntrusted ? session.id : undefined;
   const untrustedAttemptedWorkers =
@@ -623,17 +661,37 @@ function WorkerAssignmentDialog({
     untrustedAttemptedWorkers.length === 1
       ? untrustedAttemptedWorkers[0].row.id
       : undefined;
-  const validTrustTargets = useMemo(() => {
-    const ids = new Set<string>();
-    if (leadTrustTargetId) ids.add(leadTrustTargetId);
-    if (actionTrustTargetId) ids.add(actionTrustTargetId);
-    return ids;
-  }, [leadTrustTargetId, actionTrustTargetId]);
+  const activeTrustTargetId = leadTrustTargetId ?? actionTrustTargetId;
+  const activeTrustEvidenceKey =
+    currentResponse && leadTrustTargetId
+      ? `lead:${currentResponse.id}:${leadTrustTargetId}`
+      : currentResponse && actionFailure && actionTrustTargetId
+        ? `worker:${currentResponse.id}:${actionFailure.id}:${actionTrustTargetId}`
+        : null;
   useLayoutEffect(() => {
-    validTrustTargetsRef.current = validTrustTargets;
-  }, [validTrustTargets]);
+    if (lastTrustEvidenceKeyRef.current === activeTrustEvidenceKey) return;
+    lastTrustEvidenceKeyRef.current = activeTrustEvidenceKey;
+    trustGenerationRef.current += 1;
+    const generation = trustGenerationRef.current;
+    activeTrustGrantRef.current =
+      activeTrustEvidenceKey && activeTrustTargetId
+        ? {
+            targetId: activeTrustTargetId,
+            evidenceKey: activeTrustEvidenceKey,
+            generation,
+          }
+        : null;
+    inFlightTrustOpRef.current = null;
+    setTrustOpeningOp((current) => (current ? null : current));
+    setTrustFeedback((current) => (current ? null : current));
+  }, [activeTrustEvidenceKey, activeTrustTargetId]);
+  const trustOpening = Boolean(
+    activeTrustEvidenceKey && trustOpeningOp?.evidenceKey === activeTrustEvidenceKey,
+  );
   const activeTrustFeedback =
-    trustFeedback && validTrustTargets.has(trustFeedback.targetId) ? trustFeedback.text : null;
+    activeTrustEvidenceKey && trustFeedback?.evidenceKey === activeTrustEvidenceKey
+      ? trustFeedback.text
+      : null;
 
   const renderRecovery = (
     recovery: ProjectAgentRecoveryKind,

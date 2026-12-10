@@ -17,6 +17,7 @@ import {
 } from "../../sessions/control-admission";
 import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
+import type { LeadReportDispatch } from "../../message-lead-reports";
 import type { SessionReaders } from "../../session-readers";
 import { enrichLedgerImages } from "../../session-image-matching";
 import {
@@ -41,6 +42,7 @@ import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexColdQueueReads,
+  confirmManagedCodexQueueMutation,
   listManagedCodexNativeQueue,
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
@@ -818,7 +820,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   control(
     value: Record<string, unknown>,
     restrictNativePolicy = false,
-    report?: { beforeDispatch(): void },
+    report?: LeadReportDispatch,
     beforeDecisionDispatch?: () => void,
   ) {
     const enqueue = () =>
@@ -3901,7 +3903,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     inheritNativePolicy = false,
     resume?: { beforeResume: () => void; evidence?: CodexQuitEvidence; requestId?: string },
     ticket?: WorkspaceResumeTicket,
-    report?: { beforeDispatch(): void },
+    report?: LeadReportDispatch,
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -4117,7 +4119,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerOwner?: DeferredCodexSendOwner;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
-      report?: { beforeDispatch(): void };
+      report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
     } = {},
   ) {
@@ -4601,6 +4603,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           record.native_id!,
           runner.session,
           () => this.#managedInput(request, record, runner),
+          report?.expectedQueuedText,
         ));
       } else if (request.operation === "rename") {
         if (snapshot.status !== "idle") throw new Error("session-busy");
@@ -4852,7 +4855,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
-        report?.beforeDispatch();
+        if (report) this.#hostQueue.beforeReportDispatch(request, report);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
       };
       let response: unknown;
@@ -4894,6 +4897,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             ["send", "steer", "queue-add"].includes(request.operation)
           )
             await verify(coldWorker && callerWait ? "worker-send" : undefined);
+          if (report && request.operation === "send" && runner.queueVerified) {
+            const queue = await readManagedQueue(session, record.native_id!, 1);
+            if (!queue.complete || queue.data.length)
+              throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+          }
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(
@@ -5015,20 +5023,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (request.operation === "queue-add" && queued.clientUserMessageId !== request.requestId)
           throw new Error("unconfirmed-queue-mutation");
       }
-      if (request.operation === "queue-delete") {
-        const queue = await readManagedQueue(runner.session, record.native_id!, 100);
-        if (!queue.complete || queue.data.some((row) => row.id === request.queuedSubmissionId))
-          throw new Error("unconfirmed-queue-mutation");
-      }
-      if (request.operation === "queue-reorder") {
-        const queue = await readManagedQueue(runner.session, record.native_id!, 100);
-        if (
-          !queue.complete ||
-          queue.data.map((row) => row.id).join("\0") !==
-            (request.queuedSubmissionIds ?? []).join("\0")
-        )
-          throw new Error("unconfirmed-queue-mutation");
-      }
+      if (request.operation === "queue-delete" || request.operation === "queue-reorder")
+        await confirmManagedCodexQueueMutation(request, record.native_id!, runner.session);
 
       if (request.operation === "rename") {
         const verified = await runner.session.request("thread/read", {

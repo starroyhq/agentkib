@@ -8755,6 +8755,65 @@ describe("orchestration service", () => {
     }
   });
 
+  it.each([
+    { agent: "devin", stoppingStatus: "stopping" },
+    { agent: "antigravity", stoppingStatus: "running" },
+  ] as const)(
+    "preserves queue order and delegated task identity between turns for $agent",
+    async ({ agent, stoppingStatus }) => {
+      const { lanes, lives, calls } = host({
+        antigravityAcpEnabled: true,
+        session: (id) => (id === WORKER ? { agent, workspaceId: "w1", title: null } : null),
+        managed: async () => true,
+      });
+      const root = directory();
+      const orchestration = service(lanes, root);
+      await assignWorker(orchestration);
+      const send = (mode?: "steer") =>
+        orchestration
+          .call(LEAD, "worker_send", { worker: "worker-1", title: "Next", text: "next", mode })
+          .then(parse);
+      const idle = { status: "idle", sendEnabled: true, runtimeBootId: "boot", revision: 4 };
+      lives.set(WORKER, { ...idle, workerQueueBacklog: true });
+      for (const mode of [undefined, "steer"] as const) {
+        const result = await send(mode);
+        expect(result).toMatchObject({ accepted: true, operation: "queue-add" });
+        expect(dispatchRow(root, result.requestId)).toMatchObject({
+          worker_id: WORKER,
+          operation: "queue-add",
+          source: "worker-send",
+          status: "queued",
+        });
+      }
+      expect(calls).toHaveLength(2);
+
+      lives.set(WORKER, {
+        ...idle,
+        workerQueueBacklog: false,
+        workerQueue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
+      });
+      for (const mode of [undefined, "steer"] as const)
+        expect(await send(mode)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: codes.workerQueuePaused,
+        });
+      expect(calls).toHaveLength(2);
+
+      // Older hosts have no queue observation. An idle Worker still accepts direct sends.
+      lives.set(WORKER, idle);
+      expect(await send()).toMatchObject({ accepted: true, operation: "send" });
+      lives.set(WORKER, {
+        ...idle,
+        status: stoppingStatus,
+        cancelling: true,
+        sendEnabled: false,
+        turnId: "turn",
+      });
+      expect(await send()).toMatchObject({ accepted: true, operation: "queue-add" });
+    },
+  );
+
   it.each(["devin", "antigravity"] as const)(
     "queues work without attempting a native steer for %s",
     async (agent) => {

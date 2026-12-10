@@ -158,6 +158,24 @@ export class CodexHostQueue {
     return ids.every((id): id is string => typeof id === "string" && id.length > 0) ? ids : null;
   }
 
+  beforeReportDispatch(
+    request: { operation: string; sessionId: string },
+    report: LeadReportDispatch,
+  ) {
+    report.beforeDispatch();
+    const sending = request.operation === "send";
+    if (
+      (!sending && report.expectedQueuedText === undefined) ||
+      !this.serial.scope(request.sessionId)
+    )
+      return;
+    const host = this.serial.list(request.sessionId, 1);
+    if (host.data.length || (sending && host.paused))
+      throw new Error(
+        sending ? REMOTE_ERROR_CODES.sessionBusy : REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+      );
+  }
+
   canControl(request: QueueRequest) {
     if (!writes.has(String(request.operation)) || !this.serial.scope(request.sessionId))
       return false;

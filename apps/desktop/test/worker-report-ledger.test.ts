@@ -103,7 +103,9 @@ describe("Worker report delivery projection", () => {
       live: async () => ({ status: "running", executionMode: "codex-managed" }),
       receipt: async () => ({ found: false }),
       control: async () => ({ accepted: true }),
-      queue: async () => ({ data: [{ id: "fixture-queued", clientUserMessageId: "report-a" }] }),
+      queue: async () => ({
+        data: [{ id: "fixture-queued", clientUserMessageId: "report-a", input: first }],
+      }),
     });
     await expect(
       controller.send(lead, "fixture-device", first, () => true, "report-a"),

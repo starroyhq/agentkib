@@ -1,3 +1,4 @@
+import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
 import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
@@ -7,6 +8,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
+  ACP_SEND_QUEUE_CAPABILITY,
   REMOTE_FEATURE_VERSIONS,
   REMOTE_HEADERS,
   REMOTE_VERSIONS,
@@ -607,10 +609,17 @@ export class WebAccessService {
     return localRequest(this, path, body, upload, readSignal);
   }
 
-  sendQueueVersion() {
+  sendQueueVersion(executionMode?: string) {
     if (this.options.acceptanceSessionId) return;
     const scope = this.options.scopeRuntime;
-    if (!scope || scope()?.capabilities.includes(REMOTE_CAPABILITIES.access.sendQueueVersion))
+    const capabilities = scope?.()?.capabilities;
+    // Compatibility: Older runtimes advertise queued sends only for Claude and DSH.
+    const acp = isSerialQueueMode(executionMode);
+    if (
+      !scope ||
+      (capabilities?.includes(REMOTE_CAPABILITIES.access.sendQueueVersion) &&
+        (!acp || capabilities.includes(ACP_SEND_QUEUE_CAPABILITY)))
+    )
       return REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   }
 

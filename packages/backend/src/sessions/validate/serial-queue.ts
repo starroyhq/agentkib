@@ -9,7 +9,9 @@ const TEXT_QUEUE_OPERATIONS = [
   "queue-resume",
 ];
 
-export function serialQueueMode(mode: unknown): boolean {
+export function serialQueueMode(
+  mode: unknown,
+): mode is "devin-print" | "acp-managed" | "antigravity-acp-managed" {
   return ["devin-print", "acp-managed", "antigravity-acp-managed"].includes(String(mode));
 }
 

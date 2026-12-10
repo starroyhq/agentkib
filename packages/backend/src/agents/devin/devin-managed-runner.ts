@@ -275,10 +275,10 @@ function devinVariantControls(
   return {};
 }
 
-function parseDevinModelCatalog(listing: unknown): DevinModelCatalog {
-  const catalog = emptyDevinModelCatalog();
+function parseDevinModelCatalog(listing: unknown): DevinModelCatalog | undefined {
   const families = (listing as { families?: unknown } | null)?.families;
-  if (!Array.isArray(families)) return catalog;
+  if (!Array.isArray(families)) return;
+  const catalog = emptyDevinModelCatalog();
   for (const family of families.slice(0, 200)) {
     const entry = (family ?? {}) as {
       slug?: unknown;
@@ -327,19 +327,22 @@ function parseDevinModelCatalog(listing: unknown): DevinModelCatalog {
 export function devinModelCatalog(
   executable: string,
   environment: NodeJS.ProcessEnv,
-): Promise<DevinModelCatalog> {
+): Promise<DevinModelCatalog & { unavailable?: true }> {
   return new Promise((resolve) =>
     execFile(
       executable,
       ["models", "list", "--format", "json"],
       { env: environment, timeout: 15_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
       (error, stdout) => {
-        if (error) return resolve(emptyDevinModelCatalog());
-        try {
-          resolve(parseDevinModelCatalog(JSON.parse(String(stdout))));
-        } catch {
-          resolve(emptyDevinModelCatalog());
+        if (!error) {
+          try {
+            const catalog = parseDevinModelCatalog(JSON.parse(String(stdout)));
+            if (catalog) return resolve(catalog);
+          } catch {
+            // An incomplete or invalid listing can be retried like a failed command.
+          }
         }
+        resolve({ ...emptyDevinModelCatalog(), unavailable: true });
       },
     ),
   );

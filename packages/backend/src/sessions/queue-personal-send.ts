@@ -14,7 +14,7 @@ import {
 } from "./control-receipts";
 
 type PersonalSendReceiptEvidence = {
-  executionMode: "claude-managed" | "dsh-follower";
+  executionMode: "claude-managed" | "dsh-follower" | "devin-print" | "antigravity-acp-managed";
   historyInputHash?: string;
   publicInputHash?: string;
 };
@@ -34,9 +34,9 @@ export type PersonalSendQueuePolicy = {
   preservePause?: true;
   allowsWhilePaused?: (state: ClaudeHostState) => boolean;
   blocks?: (state: ClaudeHostState) => boolean;
-  requiresQueue?: (unpaused: ClaudeHostState, sessionId: string) => boolean;
+  requiresQueue?: (unpaused: ClaudeHostState, sessionId: string, wasPaused: boolean) => boolean;
   storageLimitReason?: string;
-  afterQueue?: (state: ClaudeHostState, wasPaused: boolean) => void;
+  afterQueue?: (state: ClaudeHostState, wasPaused: boolean, database: DatabaseSync) => void;
 };
 
 /** Binding already validated by the sending provider, before admitting its native operation. */
@@ -97,6 +97,15 @@ export function appendSessionQueueInput(
   };
 }
 
+export function hasEligibleQueueWork(
+  database: DatabaseSync,
+  sessionId: string,
+  work: readonly ClaudeHostWork[],
+) {
+  const held = pausedClaudeWorkerItems(database, sessionId, work);
+  return work.some((item) => !held.has(item.id));
+}
+
 export function enqueuePersonalSend(
   database: DatabaseSync,
   state: ClaudeHostState,
@@ -132,8 +141,10 @@ export function enqueuePersonalSend(
       (item.status === "pending" || item.status === "claimed") &&
       !item.requiresUpgradeResume,
   );
-  const held = pausedClaudeWorkerItems(database, sessionId, waiting);
-  if (!policy.requiresQueue?.(unpaused, sessionId) && !waiting.some(({ id }) => !held.has(id)))
+  if (
+    !policy.requiresQueue?.(unpaused, sessionId, wasPaused) &&
+    !hasEligibleQueueWork(database, sessionId, waiting)
+  )
     return;
   if (state.work.some(({ id }) => id === requestId))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
@@ -145,7 +156,7 @@ export function enqueuePersonalSend(
     { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
     policy.storageLimitReason,
   );
-  policy.afterQueue?.(state, wasPaused);
+  policy.afterQueue?.(state, wasPaused, database);
   state.revision++;
 
   const ack = {

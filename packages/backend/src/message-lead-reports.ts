@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, sessionTurnInProgress } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "./control-delivery-trace";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { LOCAL_RUNTIME_TRACE_REPORT_METHOD } from "./local-runtime-trace";
@@ -25,11 +25,25 @@ import {
 
 export type LeadReportDispatch = {
   queueRouting?: QueuedReportRouting;
+  /** A report may only extend the pending tail whose text it read. */
+  expectedQueuedText?: string;
   /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
   beforeDispatch(): void;
 };
 
-type LeadMessageQueue = { data?: Array<Record<string, unknown>>; nextCursor?: unknown };
+type LeadMessageQueue = {
+  data?: Array<Record<string, unknown>>;
+  nextCursor?: unknown;
+  complete?: boolean;
+  paused?: boolean;
+  requiresResume?: boolean;
+};
+
+function completeQueue(queue: LeadMessageQueue | null): queue is LeadMessageQueue & {
+  data: Array<Record<string, unknown>>;
+} {
+  return Array.isArray(queue?.data) && !queue.nextCursor && queue.complete !== false;
+}
 
 type LeadMessageReceipt = {
   found: boolean;
@@ -129,9 +143,8 @@ export function leadReportUsageHold(
 /**
  * The reports for Codex and DeepSeek Harness Project Agents (docs/agents/project-agent.md). A
  * report is a message AgentKib sends the lead in the name of the device that set it up: at once
- * when it is idle, else queued after its turn in the agent's own queue. A report still waiting in
- * that queue takes the next one in (`queue-update`, found by the request that queued it), as a
- * managed Claude Code lead's waiting report does.
+ * when it is idle with an empty, unpaused queue, else queued in arrival order. Consecutive
+ * reports can share an unedited pending row at the very end of a complete queue.
  */
 export class MessageLeadReports {
   /** The report each lead has waiting in Codex's queue, by the request that queued it. */
@@ -302,8 +315,13 @@ export class MessageLeadReports {
     canSend: LeadReportCanSend | undefined,
     reportId: string | undefined,
     options: LeadReportOptions | undefined,
+    appendAfter?: { requestId: string; reason: string },
   ): Promise<boolean> {
-    const control = async (live: Record<string, unknown>, value: Record<string, unknown>) => {
+    const control = async (
+      live: Record<string, unknown>,
+      value: Record<string, unknown>,
+      expectedQueuedText?: string,
+    ) => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
       const request = {
         sessionId,
@@ -317,6 +335,7 @@ export class MessageLeadReports {
       let refusal: { error: unknown } | undefined;
       const result = await this.controls.control(request, {
         queueRouting: canSend.queueRouting,
+        ...(expectedQueuedText !== undefined && { expectedQueuedText }),
         beforeDispatch() {
           try {
             if (canSend()) return;
@@ -358,20 +377,49 @@ export class MessageLeadReports {
       }
       return delivery.operation === "queue-update";
     }
+    // A rejected command ID cannot be reused for a different operation. Only append after
+    // the receipt ledger has confirmed the refusal and advanced to the next attempt.
+    if (appendAfter && delivery?.requestId === appendAfter.requestId)
+      throw new LeadReportNotDispatched(appendAfter.reason);
     const live = await this.controls.live(sessionId).catch((error: unknown) => {
       throw new LeadReportNotDispatched(String(error), { cause: error });
     });
     // A Codex automatic continue in flight still has its live limit; a queue-add would clear it.
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
-    const running = ["running", "awaiting-approval", "waiting-input"].includes(String(live.status));
+    const busy = sessionTurnInProgress(live.status);
     const independent = options?.independent || !!canSend?.queueRouting?.quitLaneId;
-    const waiting = running && !independent ? this.#waiting.get(sessionId) : undefined;
+    // Reading an idle Codex queue can start a separate process and acquire the writer lease.
+    // Its guarded send checks both queues on the authorized connection instead.
+    const codexAdmission =
+      !!canSend &&
+      !busy &&
+      !appendAfter &&
+      (live.executionMode === "codex-managed" || live.executionMode === "codex-follower");
+    const waiting =
+      independent || appendAfter || codexAdmission ? undefined : this.#waiting.get(sessionId);
+    const queue =
+      (!busy && !appendAfter && !codexAdmission) || waiting
+        ? await this.controls.queue(sessionId).catch(() => null)
+        : null;
+    const complete = completeQueue(queue);
+    const operation =
+      codexAdmission ||
+      (!busy && complete && !queue.data.length && !queue.paused && !queue.requiresResume)
+        ? "send"
+        : "queue-add";
     const dataDir = this.controls.dataDir?.();
-    if (waiting) {
-      const queue = await this.controls.queue(sessionId).catch(() => null);
-      const row = queue?.data?.find((item) => item.clientUserMessageId === waiting.requestId);
-      if (typeof row?.id === "string") {
+    const requestId = delivery?.requestId ?? randomUUID();
+    const append = (reason: string) =>
+      this.#send(sessionId, deviceId, text, canSend, reportId, options, { requestId, reason });
+    if (waiting && complete) {
+      const row = queue.data.at(-1);
+      if (
+        typeof row?.id === "string" &&
+        row.clientUserMessageId === waiting.requestId &&
+        (row.status === undefined || row.status === "pending") &&
+        messageText(row.input) === waiting.text
+      ) {
         const joined = `${waiting.text}\n\n${text}`;
         if (dataDir && reportId)
           appendWorkerReportMessage(
@@ -382,21 +430,27 @@ export class MessageLeadReports {
             options?.reportIds ?? [reportId],
             joined,
           );
-        const updated = await control(live, {
-          operation: "queue-update",
-          requestId: delivery?.requestId ?? randomUUID(),
-          queuedSubmissionId: row.id,
-          text: joined,
-        });
+        const updated = await control(
+          live,
+          {
+            operation: "queue-update",
+            requestId,
+            queuedSubmissionId: row.id,
+            text: joined,
+          },
+          waiting.text,
+        );
         if (updated?.accepted === true) {
           this.#waiting.set(sessionId, { requestId: waiting.requestId, text: joined });
           return true;
         }
         if (
           updated?.controlOutcome === "not-dispatched" &&
-          updated.reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
-        )
+          (updated.reason ?? updated.error) === REMOTE_ERROR_CODES.queueItemUnavailableDetail
+        ) {
           this.#waiting.delete(sessionId);
+          return append("report-queue-update-refused");
+        }
         if (updated?.accepted !== false || updated.controlOutcome === "unknown")
           throw new Error(String(updated?.reason ?? updated?.error ?? "report-undelivered"));
         if (delivery) {
@@ -404,9 +458,9 @@ export class MessageLeadReports {
             throw new LeadReportNotDispatched("report-queue-update-refused");
           throw new Error("control-outcome-unconfirmed");
         }
+        return append("report-queue-update-refused");
       }
     }
-    const requestId = delivery?.requestId ?? randomUUID();
     if (dataDir && reportId)
       bindWorkerReportMessage(
         dataDir,
@@ -417,13 +471,15 @@ export class MessageLeadReports {
       );
     const started = performance.now();
     const result = await control(live, {
-      operation: running ? "queue-add" : "send",
+      operation,
       requestId,
       text,
     });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
       if (result?.controlOutcome === "not-dispatched") {
+        if (operation === "send" && reason === REMOTE_ERROR_CODES.sessionBusy)
+          return append(reason);
         const codexOccupied =
           reason === REMOTE_ERROR_CODES.codexOwnerBusy ||
           reason === REMOTE_ERROR_CODES.codexWaitingForOwner;
@@ -431,7 +487,7 @@ export class MessageLeadReports {
           recordLocalRuntimeTrace({
             kind: "request",
             method: LOCAL_RUNTIME_TRACE_REPORT_METHOD,
-            operation: running ? "queue-add" : "send",
+            operation,
             stage: "report-delivery",
             durationMs: performance.now() - started,
             outcome: "refused",
@@ -446,7 +502,8 @@ export class MessageLeadReports {
       throw new Error(reason);
     }
     if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
-    if (running && !independent) this.#waiting.set(sessionId, { requestId, text });
+    if (operation === "queue-add" && !independent)
+      this.#waiting.set(sessionId, { requestId, text });
     else this.#waiting.delete(sessionId);
     return false;
   }

@@ -1,11 +1,13 @@
 import { z } from "zod";
 import {
   isAntigravityPermissionMode,
+  REMOTE_ERROR_CODES,
   SESSION_MESSAGE_LIMITS,
   sessionMessageFits,
 } from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
+import type { SerialSessionQueue } from "./serial-session-queue";
 import { admitControlReceipt } from "./control-receipts";
 
 const managedControlFields = z
@@ -117,6 +119,37 @@ export type ApplyManagedControl<Request = z.infer<typeof managedControlSchema>> 
   request: Request,
   fingerprint: string,
 ) => Promise<unknown>;
+
+/** The scheduler uses its own permit. New ACP sends recheck the queue at the native write. */
+export function admitAcpSend(
+  value: Record<string, unknown>,
+  sessionId: string,
+  queue: SerialSessionQueue,
+  personal: boolean,
+  beforeDispatch: (() => void) | undefined,
+  blocksQueueAdd: ((sessionId: string) => boolean) | undefined,
+  admit: (
+    direct: Record<string, unknown>,
+    execute: ApplyManagedControl<ManagedControlRequest>,
+  ) => Promise<unknown>,
+  send: (direct: Record<string, unknown>, guard?: () => void) => Promise<unknown>,
+) {
+  const guard = () => {
+    beforeDispatch?.();
+    const admission = queue.acpWorkerAdmission(sessionId);
+    if (!admission) throw new Error("session-unavailable");
+    if (admission.workerQueue || admission.workerQueueBacklog)
+      throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+  };
+  if (!personal) return send(value, guard);
+  if (value.allowQueue !== true) return send(value, beforeDispatch);
+  const { allowQueue: _allowQueue, ...direct } = value;
+  return admit(
+    direct,
+    async (request, fingerprint) =>
+      (await queue.tryQueueAcpSend(request, fingerprint, blocksQueueAdd)) ?? send(direct, guard),
+  );
+}
 
 type ControlAdmissionContext = {
   dataDir: string;

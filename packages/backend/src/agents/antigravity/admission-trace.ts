@@ -12,6 +12,44 @@ export function traceAntigravityAdmission(
   });
 }
 
+/** Only reuse an eligibility snapshot produced by this host for this send attempt. */
+export class AntigravityWorkerAdmission {
+  #snapshots = new WeakSet<Record<string, unknown>>();
+
+  async read(snapshot: () => Promise<Record<string, unknown>>) {
+    const started = performance.now();
+    let result: "refused" | "read" = "refused";
+    try {
+      const live = await snapshot();
+      this.#snapshots.add(live);
+      if (live.status !== "unsupported") result = "read";
+      return live;
+    } finally {
+      traceAntigravityAdmission({ stage: "initial-live", result }, started);
+    }
+  }
+
+  async refusal<T>(
+    live: Record<string, unknown> | null | undefined,
+    readFresh: () => Promise<T>,
+    recheck: (snapshot: Record<string, unknown>) => Promise<T>,
+  ) {
+    if (!live || !this.#snapshots.delete(live)) return readFresh();
+    const started = performance.now();
+    let ready = false;
+    try {
+      const refusal = await recheck(live);
+      ready = refusal === null;
+      return refusal;
+    } finally {
+      traceAntigravityAdmission(
+        { stage: "eligibility", result: ready ? "ready" : "refused" },
+        started,
+      );
+    }
+  }
+}
+
 export function traceAntigravityListCheck<T>(
   stage:
     | "list-permit"

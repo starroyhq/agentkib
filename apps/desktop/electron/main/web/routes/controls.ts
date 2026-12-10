@@ -1,7 +1,9 @@
+import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
+  sessionTurnInProgress,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_ROUTE,
@@ -355,12 +357,16 @@ export async function handleControlPost(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   }
   // Bridged and managed providers replay a receipted request from their own ledger.
-  const claudeReplay =
+  const receiptedReplay =
     prior?.found === true &&
     prior.sessionId === sessionId &&
-    ["claude-managed", "claude-follower", "dsh-follower"].includes(String(prior.executionMode));
+    (["claude-managed", "claude-follower", "dsh-follower"].includes(String(prior.executionMode)) ||
+      (operation === "send" &&
+        prior.operation === "send" &&
+        isSerialQueueMode(prior.executionMode) &&
+        snapshotField(prior.ack, "status") === "queued"));
   svc.grant(hash, permission);
-  if (!claudeReplay && svc.requests.has(requestId)) {
+  if (!receiptedReplay && svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
@@ -420,15 +426,20 @@ export async function handleControlPost(
     if (parallelStop && !managedStop)
       throw new WebAdmissionBusyError(svc.active.get(sessionId) ?? svc.admissionHolder);
     const semanticSend = usesClaudeSendAdmission(operation, snapshot);
+    const negotiatedQueue =
+      operation === "send" &&
+      body.allowQueue === true &&
+      svc.sendQueueVersion(snapshot.executionMode) === 1;
+    const acpQueue = negotiatedQueue && isSerialQueueMode(snapshot.executionMode);
     if (
       !snapshot?.runtimeBootId ||
       (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
-      (!claudeReplay &&
+      (!receiptedReplay &&
         !semanticSend &&
         !(managedStop && Number(body.expectedRevision) < Number(snapshot.revision)) &&
         snapshot.revision !== body.expectedRevision)
     ) {
-      if (managedStop && !claudeReplay) svc.requests.delete(requestId);
+      if (managedStop && !receiptedReplay) svc.requests.delete(requestId);
       if (approvalAudit && snapshot?.runtimeBootId)
         void recordExpiredApproval(
           svc,
@@ -445,10 +456,14 @@ export async function handleControlPost(
     }
     const workspaceResume =
       operation === "send" ? workspaceResumeConfirmation(body, operation, trustedLocal) : undefined;
-    if (!claudeReplay && operation === "send")
-      assertLegacySendPreflight(snapshot, semanticSend, workspaceResume);
+    if (!receiptedReplay && operation === "send")
+      assertLegacySendPreflight(
+        snapshot,
+        semanticSend || (acpQueue && sessionTurnInProgress(snapshot.status)),
+        workspaceResume,
+      );
     if (
-      !claudeReplay &&
+      !receiptedReplay &&
       operation === "stop" &&
       (snapshot.stopEnabled !== true || snapshot.turnId !== params.turnId)
     ) {
@@ -458,7 +473,7 @@ export async function handleControlPost(
         stopRefusal(snapshot, params.turnId),
       );
     }
-    if (!claudeReplay && operation === "answer") {
+    if (!receiptedReplay && operation === "answer") {
       const question = snapshot.questions?.find(
         (item) =>
           item.requestId === params.questionId &&
@@ -507,7 +522,7 @@ export async function handleControlPost(
               item.supported === true,
           )
         : undefined;
-    if (!claudeReplay && interactionDecisionId) {
+    if (!receiptedReplay && interactionDecisionId) {
       const device = svc.grant(hash, permission);
       const descriptions = await pendingInteractionDescriptions(
         svc,
@@ -553,7 +568,7 @@ export async function handleControlPost(
         params.decision = selected.nativeChoice;
       }
     }
-    if (!claudeReplay && operation === "approve" && !nativeApprovalOffered(approval, params)) {
+    if (!receiptedReplay && operation === "approve" && !nativeApprovalOffered(approval, params)) {
       throw HttpError.fromContract(
         REMOTE_ERROR_CONTRACT.approvalUnavailable,
         approval
@@ -581,9 +596,10 @@ export async function handleControlPost(
     if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
     if (
-      body.allowQueue === true &&
-      svc.sendQueueVersion() === 1 &&
-      (snapshot.executionMode === "claude-managed" || snapshot.executionMode === "dsh-follower")
+      negotiatedQueue &&
+      (acpQueue ||
+        snapshot.executionMode === "claude-managed" ||
+        snapshot.executionMode === "dsh-follower")
     )
       params.allowQueue = true;
     if (operation === "send" && body.attachmentIds !== undefined) {
@@ -594,10 +610,10 @@ export async function handleControlPost(
         sessionId,
         experimentalEnabled: true,
       })) as { features?: Record<string, AttachmentAvailability> };
-      if (!claudeReplay && capabilities.features?.attachments?.available !== true)
+      if (!receiptedReplay && capabilities.features?.attachments?.available !== true)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
       const mode = (snapshot as { executionMode?: string }).executionMode;
-      if (claudeReplay && body.resourceIds === undefined) {
+      if (receiptedReplay && body.resourceIds === undefined) {
         const previous = await replayClaudeAttachments(svc.attachmentStore, prior, {
           deviceId: device.id,
           sessionId,
@@ -707,7 +723,7 @@ export async function handleControlPost(
     svc.grant(hash, permission);
     if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
     if (historyScopeKey) await assertHistoryScope(svc, hash, historyScopeKey);
-    if (approvalAudit && !claudeReplay) {
+    if (approvalAudit && !receiptedReplay) {
       approvalAudit = {
         ...approvalAudit,
         ...(await readApprovalEvidence(svc, snapshot, params)),

@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ACP_SEND_QUEUE_CAPABILITY,
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_USER_TODO_CONTRACT,
@@ -36,6 +38,8 @@ describe("user todo conversation routes", () => {
   let web: WebAccessService;
   let received: Record<string, unknown>[];
   let busy: boolean;
+  let executionMode: "codex-managed" | "devin-print";
+  let runtimeCapabilities: string[];
   let loseReply: boolean;
   let catalogIncludesLead: boolean;
   let sourceWorkspace: string;
@@ -52,6 +56,8 @@ describe("user todo conversation routes", () => {
     root = mkdtempSync(join(tmpdir(), "agentkib-todo-route-"));
     received = [];
     busy = false;
+    executionMode = "codex-managed";
+    runtimeCapabilities = [SESSION_SCOPE_PROOF_CAPABILITY, SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY];
     loseReply = false;
     catalogIncludesLead = true;
     sourceWorkspace = "workspace";
@@ -86,7 +92,7 @@ describe("user todo conversation routes", () => {
       supportsCatalogScope: true,
       scopeRuntime: () => ({
         boot: stamp().boot,
-        capabilities: [SESSION_SCOPE_PROOF_CAPABILITY, SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY],
+        capabilities: runtimeCapabilities,
       }),
       scopeReplica: () => (hasScopeReplica ? scopeReplica : undefined),
       scopedSessionReads: async () => scoped,
@@ -146,12 +152,12 @@ describe("user todo conversation routes", () => {
               status: busy ? "running" : "idle",
               sendEnabled: !busy,
               queueEnabled: busy,
-              executionMode: "codex-managed",
+              executionMode,
               workspaceId: "workspace",
             };
           case "capabilities":
             return {
-              executionMode: "codex-managed",
+              executionMode,
               features: { "queue-add": { available: true } },
             };
           case "provider-validate-control":
@@ -164,7 +170,14 @@ describe("user todo conversation routes", () => {
             claimManagedCommand(root, id, session.id, "fixture", String(request.deviceId), {
               operation: request.operation,
             });
-            const ack = { accepted: true, controlOutcome: "accepted", requestId: id };
+            const ack = {
+              accepted: true,
+              controlOutcome: "accepted",
+              requestId: id,
+              ...(request.allowQueue === true && {
+                queuedSubmission: { id: randomUUID(), requestId: randomUUID() },
+              }),
+            };
             finishManagedCommand(root, id, ack);
             return ack;
           }
@@ -323,6 +336,36 @@ describe("user todo conversation routes", () => {
       expect(await web.localRequest("/user-todo?workspaceId=unregistered")).toMatchObject({
         status: 403,
       });
+    },
+  );
+
+  it.each([true, false])(
+    "preserves the todo receipt when the idle Devin host negotiates queued sends (%s)",
+    async (supported) => {
+      session.agent = "devin";
+      executionMode = "devin-print";
+      runtimeCapabilities.push(REMOTE_CAPABILITIES.access.sendQueueVersion);
+      if (supported) runtimeCapabilities.push(ACP_SEND_QUEUE_CAPABILITY);
+      const todo = decision();
+      const choice = {
+        action: "choose",
+        id: todo.id,
+        revision: 1,
+        requestId: randomUUID(),
+        optionId: "a",
+      };
+      const result = await web.localRequest("/user-todo", choice);
+      expect(result).toMatchObject({
+        status: 200,
+        body: { accepted: true, todo: { state: "done" } },
+      });
+      expect((result.body as UserTodoMutationResult).todo?.delivery).toEqual(
+        supported ? { state: "accepted", queued: true } : { state: "accepted" },
+      );
+      expect(await web.localRequest("/user-todo", choice)).toEqual(result);
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({ sessionId: session.id, operation: "send" });
+      expect(received[0]?.allowQueue).toBe(supported ? true : undefined);
     },
   );
 

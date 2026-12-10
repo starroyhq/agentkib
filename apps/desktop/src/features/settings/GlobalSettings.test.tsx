@@ -263,8 +263,8 @@ describe("GlobalSettings diagnostics health", () => {
         );
         expect(screen.getByRole("switch", { name: tr("conversations.indexSetting") })).toBeTruthy();
         expect(
-          screen.getByRole("textbox", { name: tr("settings.gitAliasPlaceholder") }),
-        ).toBeTruthy();
+          screen.queryByRole("textbox", { name: tr("settings.gitAliasPlaceholder") }),
+        ).toBeNull();
         privacy.unmount();
       }
     } finally {

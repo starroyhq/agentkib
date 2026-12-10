@@ -129,10 +129,24 @@ describe("useAppNavigation guards", () => {
       ),
     });
     await act(async () => result.current.refreshCurrentView());
-    expect(refresh.mock.calls.map(([kind]) => kind)).toEqual(["discovery", "insights", "gateways"]);
+    expect(refresh.mock.calls.map(([kind]) => kind)).toEqual(["discovery", "gateways"]);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home", "installations"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home", "catalog"] });
     queryClient.clear();
+  });
+
+  it("includes insights in the explicit diagnostics refresh", async () => {
+    const refresh = vi.spyOn(api, "requestRefresh").mockResolvedValue({
+      kind: "insights",
+      disposition: "queued",
+      request_id: "refresh",
+      status: { kind: "insights", state: "succeeded" },
+    });
+    testDoubles.location.pathname = "/settings";
+    testDoubles.search = { settingsSection: "diagnostics" };
+    const { result } = renderHook(() => useAppNavigation());
+    await act(async () => result.current.refreshCurrentView());
+    expect(refresh).toHaveBeenCalledWith("insights", true);
   });
 
   it("keeps the application notice when discovery is busy after a menu write", async () => {

@@ -890,7 +890,7 @@
   "menu.toggleSidebar": "展開/收合側邊欄",
   "menu.refreshCurrent": "重新整理目前頁面",
   "menu.refreshAll": "重新整理所有資料…",
-  "menu.refreshAllConfirm": "立即重新整理工作區探索、統計、遠端連線與額度？",
+  "menu.refreshAllConfirm": "立即重新整理工作區探索、遠端連線與額度？",
   "menu.fullscreen": "進入/離開全螢幕",
   "shortcuts.title": "鍵盤快速鍵",
   "shortcuts.group.navigation": "導覽",

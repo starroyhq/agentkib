@@ -25,6 +25,7 @@ import {
   useWorkbenchPendingCount,
 } from "@/features/app/workbench-badge";
 import { SessionDirectory } from "@/features/sessions/SessionDirectory";
+import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { RemoteConnectionPanel } from "@/features/remote/RemoteConnectionPanel";
 import logo from "../../resources/assets/agentkib-icon-mark.png";
 
@@ -85,6 +86,11 @@ export function AppSidebar(props: {
   const [localMobileOpen, setLocalMobileOpen] = useState(false);
   const mobileOpen = props.mobileDrawer?.open ?? localMobileOpen;
   const setMobileOpen = props.mobileDrawer?.setOpen ?? setLocalMobileOpen;
+  const [desktopLayout, setDesktopLayout] = useState(() =>
+    typeof window.matchMedia === "function"
+      ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+      : window.innerWidth >= 1024,
+  );
   const [remoteOpen, setRemoteOpen] = useState(false);
   const sidebarId = useId();
   const panelId = useId();
@@ -92,6 +98,9 @@ export function AppSidebar(props: {
   const [scrollOffsets] = useState(() => new Map<string, number>());
   const scrollRef = useRetainedScroll(active, scrollOffsets);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
+  const workerDrawerFocusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
+  const handledDrawerFocusTickRef = useRef(workerDrawerFocusTick);
+  const pendingDrawerFocusRef = useRef<"idle" | "expanding" | "waiting">("idle");
   const platform = currentAppPlatform();
 
   useEffect(() => {
@@ -99,13 +108,20 @@ export function AppSidebar(props: {
   }, [active, props.searchOpen, setMobileOpen]);
 
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
     const desktop = window.matchMedia(DESKTOP_LAYOUT_QUERY);
-    const closeOnDesktop = () => {
-      if (desktop.matches) setMobileOpen(false);
+    const syncDesktopLayout = (event?: MediaQueryListEvent) => {
+      const matches = event?.matches ?? desktop.matches;
+      setDesktopLayout(matches);
+      if (matches) setMobileOpen(false);
+      const visible = matches ? !collapsed : mobileOpen;
+      if (!visible && pendingDrawerFocusRef.current !== "idle") {
+        pendingDrawerFocusRef.current = "idle";
+      }
     };
-    desktop.addEventListener("change", closeOnDesktop);
-    return () => desktop.removeEventListener("change", closeOnDesktop);
-  }, [setMobileOpen]);
+    desktop.addEventListener("change", syncDesktopLayout);
+    return () => desktop.removeEventListener("change", syncDesktopLayout);
+  }, [collapsed, mobileOpen, setMobileOpen]);
 
   useEffect(() => {
     const aside = asideRef.current;
@@ -130,7 +146,17 @@ export function AppSidebar(props: {
           'button:not(:disabled), input, [tabindex="0"], a[href]',
         ) ?? [],
       ).filter((element) => element.getClientRects().length > 0);
-    getButtons()[0]?.focus();
+    const workerDrawerToggle =
+      pendingDrawerFocusRef.current !== "idle"
+        ? asideRef.current?.querySelector<HTMLElement>(
+            "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
+          )
+        : null;
+    if (workerDrawerToggle) {
+      workerDrawerToggle.focus();
+    } else {
+      getButtons()[0]?.focus();
+    }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -155,10 +181,96 @@ export function AppSidebar(props: {
     };
   }, [mobileOpen, setMobileOpen]);
 
+  const onCollapsedChange = props.onCollapsedChange;
   const expandPanel = () => {
     setSidebarCollapsed(false);
-    props.onCollapsedChange?.(false);
+    onCollapsedChange?.(false);
   };
+
+  useEffect(() => {
+    if (workerDrawerFocusTick <= handledDrawerFocusTickRef.current) return;
+    handledDrawerFocusTickRef.current = workerDrawerFocusTick;
+    if (active !== "sessions") return;
+    const isDesktop =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+        : window.innerWidth >= 1024;
+    const needsExpand = isDesktop ? collapsed : !mobileOpen;
+    pendingDrawerFocusRef.current = needsExpand ? "expanding" : "waiting";
+    if (isDesktop) {
+      if (collapsed) {
+        setSidebarCollapsed(false);
+        onCollapsedChange?.(false);
+      }
+    } else if (!mobileOpen) {
+      setMobileOpen(true);
+    }
+  }, [
+    workerDrawerFocusTick,
+    active,
+    collapsed,
+    mobileOpen,
+    onCollapsedChange,
+    setMobileOpen,
+    setSidebarCollapsed,
+  ]);
+
+  useEffect(() => {
+    if (pendingDrawerFocusRef.current === "idle") return;
+    if (active !== "sessions") {
+      pendingDrawerFocusRef.current = "idle";
+      return;
+    }
+    const isDesktop =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(DESKTOP_LAYOUT_QUERY).matches
+        : desktopLayout;
+    const sidebarVisible = isDesktop ? !collapsed : mobileOpen;
+    if (!sidebarVisible) {
+      if (pendingDrawerFocusRef.current === "waiting") {
+        pendingDrawerFocusRef.current = "idle";
+      }
+      return;
+    }
+    pendingDrawerFocusRef.current = "waiting";
+
+    let raf = 0;
+    let cancelled = false;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 12;
+
+    const tryFocus = () => {
+      if (cancelled || pendingDrawerFocusRef.current === "idle") return;
+      const dialogOpen = Boolean(document.querySelector('[data-slot="dialog-content"]'));
+      const target = asideRef.current?.querySelector<HTMLElement>(
+        "[data-worker-drawer] .worker-drawer-header-btn:not(:disabled)",
+      );
+      if (!dialogOpen && !target) {
+        pendingDrawerFocusRef.current = "idle";
+        return;
+      }
+      if (!dialogOpen && target && !target.closest("[inert]")) {
+        target.focus();
+        if (document.activeElement === target) {
+          pendingDrawerFocusRef.current = "idle";
+          return;
+        }
+      }
+      attempts += 1;
+      if (attempts >= MAX_ATTEMPTS) {
+        pendingDrawerFocusRef.current = "idle";
+        return;
+      }
+      raf = requestAnimationFrame(tryFocus);
+    };
+
+    // Defer past the commit and closing Dialog's return-focus microtask / modal inert teardown.
+    raf = requestAnimationFrame(tryFocus);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [workerDrawerFocusTick, collapsed, mobileOpen, active, desktopLayout]);
   const navigate = (page: GlobalPage) => {
     const needsPanel = ["home", "workspaces", "sessions", "agents", "catalog"].includes(page);
     if (needsPanel && active !== "settings") {

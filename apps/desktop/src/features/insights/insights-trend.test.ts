@@ -6,10 +6,10 @@ function point(date: string, tokens: number): HeatmapPoint {
   return {
     date,
     tokens,
-    my_commits: tokens * 2,
+    my_commits: 0,
     all_commits: 0,
     attributed_commits: 0,
-    sessions: 0,
+    sessions: tokens * 2,
     quality: "exact",
   };
 }
@@ -48,7 +48,7 @@ describe("insight trend aggregation", () => {
     ]);
   });
   it("keeps all months, including more than nine buckets, and selected metric totals", () => {
-    const result = buildTrendSeries(days("2025-12-30", "2026-11-02"), "my_commits", "month");
+    const result = buildTrendSeries(days("2025-12-30", "2026-11-02"), "sessions", "month");
     expect(result).toHaveLength(12);
     expect(result[0]).toEqual({ date: "2025-12-30", endDate: "2025-12-31", value: 4 });
     expect(result[1]).toEqual({ date: "2026-01-01", endDate: "2026-01-31", value: 62 });

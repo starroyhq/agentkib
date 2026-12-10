@@ -1459,6 +1459,7 @@ export async function manage(
         REMOTE_ERROR_CODES.claudeStartupModelsUnavailable,
         REMOTE_ERROR_CODES.sessionManagedByAnotherRuntime,
         REMOTE_ERROR_CODES.pauseOriginalGoalBeforeHandoff,
+        REMOTE_ERROR_CODES.hostQueuePending,
         REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
         REMOTE_ERROR_CODES.codexPolicyMismatch,
         REMOTE_ERROR_CODES.codexWorkspaceMismatch,

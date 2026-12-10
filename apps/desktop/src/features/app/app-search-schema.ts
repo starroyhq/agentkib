@@ -55,7 +55,7 @@ export const appSearchSchema = z.object({
   settingsAgent: z.enum(AGENT_KINDS).optional().catch(undefined),
   settingsAgentFilter: z.enum(["all", "enabled", "available"]).optional().catch(undefined),
   insightsSection: z
-    .enum(["overview", "tokens", "commits", "milestones", "sources"] satisfies InsightsSection[])
+    .enum(["overview", "tokens", "milestones", "sources"] satisfies InsightsSection[])
     .optional()
     .catch(undefined),
   quotaProvider: z.string().optional().catch(undefined),

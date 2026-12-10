@@ -998,6 +998,8 @@ export interface ProviderStatus {
   agent: AgentKind;
   available: boolean;
   quality: UsageQuality;
+  // Null means the host has a collector but has never recorded a result.
+  refreshed_at?: string | null;
   coverage_from?: string;
   coverage_to?: string;
   imported_events: number;

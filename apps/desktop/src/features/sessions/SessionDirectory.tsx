@@ -162,6 +162,20 @@ export function SessionDirectory({
       }),
     [hostAccess, selectedWithLive, sessionsWithLive, view.activeSessionProjectAgent],
   );
+  const drawerVisible = drawerModel.kind !== "hidden" && drawerModel.kind !== "disabled";
+  useEffect(() => {
+    useSessionViewStore
+      .getState()
+      .setWorkerDrawerAvailability(
+        selectedId ? { sessionId: selectedId, visible: drawerVisible } : undefined,
+      );
+  }, [drawerVisible, selectedId]);
+  useEffect(
+    () => () => {
+      useSessionViewStore.getState().setWorkerDrawerAvailability(undefined);
+    },
+    [],
+  );
   // Query host lead eligibility for a standalone candidate session so non-controllable sessions
   // (e.g. capable=false / lead-not-controllable) render disabled immediately (A1 / U16).
   const candidateLeadId =

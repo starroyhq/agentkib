@@ -663,14 +663,14 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
         }
       } else if (settingsSection === "integrations") {
         if (search.settingsTarget === "integrations-agents") {
-          await requestRefreshKinds(["discovery", "insights", "gateways"]);
+          await requestRefreshKinds(["discovery", "gateways"]);
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: homeKeys.installations() }),
             queryClient.invalidateQueries({ queryKey: homeKeys.catalog() }),
           ]);
         } else await requestRefreshKinds(["gateways"]);
       } else if (settingsSection === "diagnostics")
-        await requestRefreshKinds(["discovery", "insights", "gateways", "quota"]);
+        await requestRefreshKinds(["discovery", "gateways", "quota", "insights"]);
       else await loadGlobal();
       return;
     }
@@ -708,7 +708,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     else if (menuCommand.command === "refresh-current") void refreshCurrentView();
     else if (menuCommand.command === "refresh-all")
       void dialogs.confirm(tr("menu.refreshAllConfirm")).then((confirmed) => {
-        if (confirmed) void requestRefreshKinds(["discovery", "insights", "gateways", "quota"]);
+        if (confirmed) void requestRefreshKinds(["discovery", "gateways", "quota"]);
       });
   }, [
     dialogs,

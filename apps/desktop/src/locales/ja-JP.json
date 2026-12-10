@@ -890,7 +890,7 @@
   "menu.toggleSidebar": "サイドバーを切り替える",
   "menu.refreshCurrent": "現在のページを更新",
   "menu.refreshAll": "すべてのデータを更新…",
-  "menu.refreshAllConfirm": "ワークスペース探索、統計、リモート接続、クォータを今すぐ更新しますか？",
+  "menu.refreshAllConfirm": "ワークスペース探索、リモート接続、クォータを今すぐ更新しますか？",
   "menu.fullscreen": "フルスクリーンを切り替える",
   "shortcuts.title": "キーボードショートカット",
   "shortcuts.group.navigation": "ナビゲーション",

@@ -25,6 +25,9 @@ import {
 } from "@/features/home/home-query";
 import { clearOnboardingDismissal } from "@/features/home/onboarding-preference";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
+import { useInsightsRefreshJob } from "@/features/insights/insights-query";
+import { providerInsightsRefreshDue } from "@/features/insights/insights";
+import { useInsightsRefreshOnOpen } from "@/features/insights/useInsightsRefreshOnOpen";
 import { useQuotaStatus } from "@/features/quota/quota-query";
 import type { CloseBehavior, RefreshKind, RuntimeInfo } from "@/core/types";
 
@@ -32,6 +35,8 @@ type SettingsSearch = Pick<
   AppSearch,
   "settingsSection" | "settingsTarget" | "settingsAgent" | "settingsAgentFilter"
 >;
+
+const requestInsightsRefresh = (force: boolean) => api.requestRefresh("insights", force);
 
 function SettingsRoute() {
   const { localizeMessage, tr } = useI18n();
@@ -55,6 +60,12 @@ function SettingsRoute() {
   const { data: workspaces = [], isPending: workspacesPending } = useHomeWorkspaces();
   const { data: discovery, isError: discoveryFailed } = useHomeDiscovery();
   const { data: insightsStatus, isError: insightsFailed } = useHomeInsightsStatus();
+  const { data: insightsJob } = useInsightsRefreshJob(section === "diagnostics");
+  const { refresh: refreshInsights, state: insightsRequestState } = useInsightsRefreshOnOpen(
+    insightsStatus !== undefined,
+    insightsStatus?.providers.some(providerInsightsRefreshDue) ?? false,
+    section === "diagnostics" ? requestInsightsRefresh : undefined,
+  );
   const { data: quotaStatus, isError: quotaFailed, refetch: refetchQuota } = useQuotaStatus();
   const { data: remoteGateways = [] } = useHomeRemoteGateways();
   const { data: scanRoots = [] } = useHomeScanRoots();
@@ -118,11 +129,12 @@ function SettingsRoute() {
 
   const refreshDiagnostics = () =>
     run(async () => {
-      await Promise.all(
-        (["discovery", "insights", "gateways", "quota"] satisfies RefreshKind[]).map((kind) =>
+      await Promise.all([
+        ...(["discovery", "gateways", "quota"] satisfies RefreshKind[]).map((kind) =>
           api.requestRefresh(kind, true),
         ),
-      );
+        refreshInsights(true),
+      ]);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: homeKeys.discovery() }),
         queryClient.invalidateQueries({ queryKey: homeKeys.insightsStatus() }),
@@ -177,6 +189,7 @@ function SettingsRoute() {
           storageJob={storageJob}
           discovery={discovery}
           insightsStatus={insightsStatus}
+          insightsRefreshState={insightsRequestState ?? insightsJob?.state}
           quotaStatus={quotaStatus}
           remoteGateways={remoteGateways}
           scanRoots={scanRoots}

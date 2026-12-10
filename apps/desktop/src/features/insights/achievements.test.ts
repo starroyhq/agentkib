@@ -27,7 +27,7 @@ function achievement(
 describe("achievement milestone tracks", () => {
   it("groups milestones in a stable category and threshold order", () => {
     const tracks = buildAchievementTracks([
-      achievement("commit", 10, 12, true),
+      achievement("session", 10, 12, true),
       achievement("token", 1_000_000, 2_000_000, true),
       achievement("token", 100_000, 2_000_000, true),
       achievement("agents", 2, 1),
@@ -36,7 +36,6 @@ describe("achievement milestone tracks", () => {
     expect(tracks.map((track) => track.category)).toEqual([
       "token",
       "session",
-      "commit",
       "active-days",
       "streak",
       "workspaces",
@@ -72,8 +71,8 @@ describe("achievement milestone tracks", () => {
   });
 
   it("retains a permanently unlocked milestone if current progress drops", () => {
-    const milestones = [achievement("commit", 10, 5, true), achievement("commit", 100, 5)];
-    const track = buildAchievementTracks(milestones).find((value) => value.category === "commit")!;
+    const milestones = [achievement("session", 10, 5, true), achievement("session", 100, 5)];
+    const track = buildAchievementTracks(milestones).find((value) => value.category === "session")!;
     expect(track.completed).toBe(1);
     expect(track.next?.threshold).toBe(100);
   });
@@ -133,7 +132,7 @@ describe("achievement milestone tracks", () => {
   it("combines tracks and special achievements and sorts them by recent unlock", () => {
     const items = buildAchievementWallItems([
       { ...achievement("token", 100_000, 100_000, true), unlocked_at: "2026-01-02T00:00:00Z" },
-      { ...achievement("commit", 1, 1, true), unlocked_at: "2026-01-01T00:00:00Z" },
+      { ...achievement("session", 1, 1, true), unlocked_at: "2026-01-01T00:00:00Z" },
       achievement("agents", 1, 1),
       {
         code: "special-first-changeset",
@@ -148,7 +147,7 @@ describe("achievement milestone tracks", () => {
     expect(items.map((item) => item.id)).toEqual([
       "special:special-first-changeset",
       "track:token",
-      "track:commit",
+      "track:session",
       "track:agents",
       "special:special-night-owl",
     ]);
@@ -157,7 +156,7 @@ describe("achievement milestone tracks", () => {
   it("keeps unlocked items with unknown dates before locked items in stable order", () => {
     const items = buildAchievementWallItems([
       achievement("token", 100_000, 100_000),
-      achievement("commit", 1, 0),
+      achievement("session", 1, 0),
       { code: "special-first-memory", category: "special", threshold: 1, progress: 1 },
       { code: "special-night-owl", category: "special", threshold: 1, progress: 0 },
     ]);
@@ -165,7 +164,7 @@ describe("achievement milestone tracks", () => {
     expect(items.map((item) => item.id)).toEqual([
       "track:token",
       "special:special-first-memory",
-      "track:commit",
+      "track:session",
       "special:special-night-owl",
     ]);
   });

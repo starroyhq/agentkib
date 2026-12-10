@@ -133,9 +133,10 @@ function acquireWindowsLock(lockPath: string, fd: number): () => void {
 }
 
 /** Acquire a cross-process advisory lock on the whole file at a shared lock path. */
-export function acquirePortableFileLease(lockPath: string): () => void {
+export function acquirePortableFileLease(lockPath: string, shared = false): () => void {
   if (!["darwin", "linux", "win32"].includes(process.platform))
     throw new Error("platform-unsupported");
+  if (shared && process.platform === "win32") throw new Error("platform-unsupported");
   const directory = path.dirname(lockPath);
   const directoryStat = lstatSync(directory);
   if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory())
@@ -165,7 +166,8 @@ export function acquirePortableFileLease(lockPath: string): () => void {
         }
       };
     }
-    if (flockApi().lock(fd, 2 | 4) !== 0) throw new Error("session-managed-by-another-runtime");
+    if (flockApi().lock(fd, (shared ? 1 : 2) | 4) !== 0)
+      throw new Error("session-managed-by-another-runtime");
   } catch (error) {
     closeSync(fd);
     throw error;
@@ -190,9 +192,10 @@ export function acquireManagedSessionLease(dataDir: string, sessionId: string): 
 }
 
 /** Probe an existing third-party lock without creating, changing or deleting it. */
-export function existingFileLeaseBusy(lockPath: string): boolean {
+export function existingFileLeaseBusy(lockPath: string, shared = false): boolean {
   if (!["darwin", "linux", "win32"].includes(process.platform))
     throw new Error("platform-unsupported");
+  if (shared && process.platform === "win32") throw new Error("platform-unsupported");
   let fd: number;
   try {
     const directory = lstatSync(path.dirname(lockPath));
@@ -216,7 +219,7 @@ export function existingFileLeaseBusy(lockPath: string): boolean {
         throw error;
       }
     }
-    if (flockApi().lock(fd, 2 | 4) !== 0) {
+    if (flockApi().lock(fd, (shared ? 1 : 2) | 4) !== 0) {
       const code = nativeBindings().errno();
       if (code === 11 || code === 35) return true;
       throw new Error(`Cannot inspect existing writer lock (${code})`);

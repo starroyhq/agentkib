@@ -64,6 +64,7 @@ on:
       - "packages/backend/src/remote-tls.ts"
       - "packages/backend/src/session-sent-attachments.ts"
       - "packages/backend/src/sessions/quit-work*.ts"
+      - "packages/backend/src/sessions/native-login-handoff.ts"
       - "packages/backend/src/skills.ts"
       - "packages/backend/src/store.ts"
       - "packages/backend/src/store-migrations.ts"

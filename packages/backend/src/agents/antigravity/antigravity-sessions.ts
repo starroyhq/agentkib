@@ -432,7 +432,7 @@ export class AntigravitySessions {
   ): Promise<AntigravityAcp> {
     const timeout = Math.min(10_000, deadline - performance.now());
     if (timeout <= 0) throw new Error("Antigravity ACP operation timed out before connection");
-    const ticket = await prepareAntigravityLaunch(command.executable, permit, traceList);
+    const ticket = await prepareAntigravityLaunch(command.executable, permit, traceList, this.env);
     const spawnStarted = performance.now();
     let client: AntigravityAcp | undefined;
     try {

@@ -1096,7 +1096,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       [],
       workspace,
       expect.objectContaining({ HOME: join(root, "home") }),
-      { timeout: 15_000, version: "0.15.1" },
+      { timeout: 15_000, version: "0.15.1", beforeLoginRetirement: expect.any(Function) },
     );
     expect(acp.frames.map(({ method, params }) => ({ method, params }))).toEqual([
       {

@@ -15,6 +15,7 @@
   "apps/desktop/electron/main/runtime-diagnostics-report.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/electron/main/web/session-scope-rollout.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/acp-native-launch.test.ts": {"jobs": ["desktop", "macos"]},
+  "apps/desktop/test/antigravity-login-handoff.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/antigravity-local-store.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/antigravity-local-runtime.test.ts": {"jobs": ["desktop", "macos"], "prerequisites": {"!setGlobalProxyFromEnv": "macos"}},
   "apps/desktop/test/approval-audit.test.ts": {"jobs": ["desktop"]},

@@ -11,7 +11,7 @@ import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
   antigravityAccountLoginAvailable,
-  prepareAntigravityAccountLogin,
+  launchAntigravityAccountLogin,
 } from "../agents/antigravity/account-login";
 import { isClaudeConfigDirSet, resolveClaudeConfig } from "../agents/claude/claude-config";
 import { readClaudeLoginStatus } from "../agents/claude/claude-dispatch-auth";
@@ -237,13 +237,9 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       ),
     }),
     login: ({ commands, environment, policy }) =>
-      launchAccountTerminal(commands, environment, async () => ({
-        ...(await prepareAntigravityAccountLogin(environment, () =>
-          policy.launchRevision("antigravity"),
-        )),
-        arguments: [],
-        cwd: userHome(environment),
-      })),
+      launchAntigravityAccountLogin(commands, environment, () =>
+        policy.launchRevision("antigravity"),
+      ),
   },
   "deepseek-harness": {
     launcher: "application",

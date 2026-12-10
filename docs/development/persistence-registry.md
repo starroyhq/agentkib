@@ -74,6 +74,10 @@
 
 <!-- persistence-registry:end -->
 
+## 系统用户级运行锁
+
+macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供使用同一登录环境的 AGY 宿主进程和系统终端互斥。ACP 进程持共享锁到退出，登录终端持独占锁到官方 CLI 退出。文件内无状态，旧版忽略。新版不在使用中替换该文件。`native-login-handoff.ts` 管路径和租约。
+
 ## 托管和编排账本
 
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |

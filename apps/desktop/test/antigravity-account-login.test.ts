@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Commands } from "../../../packages/backend/src/commands";
 import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
 import { prepareAntigravityAccountLogin } from "../../../packages/backend/src/agents/antigravity/account-login";
+import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
 
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof import("node:child_process")>()),
@@ -113,6 +114,32 @@ describe("Antigravity interactive account login", () => {
       "session-unavailable",
     );
     expect(execFile).not.toHaveBeenCalled();
+  });
+
+  it("reports the login terminal unavailable while a non-retirable ACP client is active", async () => {
+    const { environment } = fixture();
+    const login = antigravityLoginGate(environment);
+    const closed = Promise.withResolvers<void>();
+    login.gate.track({ closed: closed.promise });
+    const commands = new Commands();
+    const terminal = vi.spyOn(commands, "run");
+    try {
+      await expect(
+        requestProviderAccount(
+          { agent: "antigravity", action: "status" },
+          {
+            commands,
+            environment,
+            policy: { isEnabled: () => true, launchRevision: () => 1 },
+            launchClaude: vi.fn(),
+          },
+        ),
+      ).resolves.toEqual({ state: "unsupported", loginAvailable: false });
+      expect(terminal).not.toHaveBeenCalled();
+      expect(execFile).not.toHaveBeenCalled();
+    } finally {
+      closed.resolve();
+    }
   });
 
   it("rejects when the policy generation changes during verification", async () => {

@@ -14,7 +14,7 @@ export function claudeProjectAgentBridge(
       current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
     endpointAttached: (id) => current()?.terminalLeadAttached(id),
     tools: (sessionId) => current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
-    call: async (sessionId, name, input, hostResources = false) => {
+    call: async (sessionId, name, input, hostResources = false, callerWait) => {
       const orchestration = current();
       if (!orchestration)
         return workerToolTransportFailure(
@@ -24,7 +24,7 @@ export function claudeProjectAgentBridge(
           "not-dispatched",
           REMOTE_ERROR_CODES.orchestrationUnavailable,
         );
-      return orchestration.call(sessionId, name, input, { hostResources });
+      return orchestration.call(sessionId, name, input, { hostResources, callerWait });
     },
     userSpoke: (sessionId) => {
       const orchestration = current();

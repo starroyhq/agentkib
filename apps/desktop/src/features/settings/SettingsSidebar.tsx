@@ -64,7 +64,6 @@ export const settingsTargets = [
   "integrations-obsidian",
   "privacy-local",
   "privacy-sessions",
-  "privacy-git",
   "diagnostics-overview",
   "diagnostics-quota",
   "diagnostics-providers",
@@ -288,12 +287,6 @@ const searchEntries: Array<{
     target: "privacy-sessions",
     label: "conversations.settingsTitle",
     keywords: ["conversations.indexSetting", "conversations.clearIndex"],
-  },
-  {
-    section: "privacy",
-    target: "privacy-git",
-    label: "settings.gitIdentity",
-    keywords: ["settings.addAlias"],
   },
   {
     section: "diagnostics",

@@ -434,6 +434,7 @@
     "claudeTranscriptMissing": "after-refresh",
     "controlOutcomeUnconfirmed": "reconcile-only",
     "outcomeUnknown": "reconcile-only",
+    "hostQueuePending": "after-user-action",
     "interactionNoLongerPending": "after-refresh",
     "interactionNotActionable": "after-user-action",
     "interactionStateChanged": "after-refresh",
@@ -3254,6 +3255,21 @@
         "body": {
           "error": "interaction_expired",
           "reason": "interaction-handled-elsewhere"
+        }
+      }
+    },
+    "hostQueuePending": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "host-queue-pending"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "host-queue-pending"
         }
       }
     },

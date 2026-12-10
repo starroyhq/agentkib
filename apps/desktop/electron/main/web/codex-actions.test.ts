@@ -1042,28 +1042,31 @@ it("keeps uploads when the backend did not delete", async () => {
   });
   expect((await http("/attachments?sessionId=session")).data.attachments).toHaveLength(1);
 });
-it("preserves the Codex release refusal when idle retirement wins", async () => {
-  await pair({ manage: true });
-  vi.spyOn(service.options, "managedRequest").mockImplementation(async (input) => {
-    expect(input).toMatchObject({ operation: "release", sessionId: "session" });
-    return {
-      accepted: false,
-      completed: false,
-      controlOutcome: "not-dispatched",
-      reason: "session-retiring",
-      requestId: (input as { requestId: string }).requestId,
-    };
-  });
-  const result = await http("/managed/release", {
-    sessionId: "session",
-    bootId,
-    requestId: randomUUID(),
-  });
-  expect(result).toMatchObject({
-    status: 409,
-    data: { error: "session-retiring", controlOutcome: "not-dispatched" },
-  });
-});
+it.each(["session-retiring", "host-queue-pending"])(
+  "preserves a definite Codex release refusal with reason %s",
+  async (reason) => {
+    await pair({ manage: true });
+    vi.spyOn(service.options, "managedRequest").mockImplementation(async (input) => {
+      expect(input).toMatchObject({ operation: "release", sessionId: "session" });
+      return {
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        reason,
+        requestId: (input as { requestId: string }).requestId,
+      };
+    });
+    const result = await http("/managed/release", {
+      sessionId: "session",
+      bootId,
+      requestId: randomUUID(),
+    });
+    expect(result).toMatchObject({
+      status: 409,
+      data: { error: reason, controlOutcome: "not-dispatched" },
+    });
+  },
+);
 it("deletes a Claude session through the generic action with its public input hash", async () => {
   await pair({ organize: true });
   executionMode = "claude-managed";

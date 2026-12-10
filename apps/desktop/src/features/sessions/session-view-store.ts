@@ -179,6 +179,7 @@ export const useSessionViewStore = create<{
   workerDrawerOpen: boolean;
   workerDrawerHeight?: number;
   workerDrawerFocusTick: number;
+  workerDrawerAvailability?: { sessionId: string; visible: boolean };
   activeSessionProjectAgent?: HostSessionProjectAgent;
   requestHistoryContinuation: (request: HistoryContinuationRequest) => void;
   closeHistoryContinuation: (request: HistoryContinuationRequest) => void;
@@ -194,6 +195,9 @@ export const useSessionViewStore = create<{
   setWorkerDrawerOpen: (open: boolean) => void;
   openWorkerDrawer: (options?: { focus?: boolean }) => void;
   setWorkerDrawerHeight: (height: number) => void;
+  setWorkerDrawerAvailability: (
+    availability: { sessionId: string; visible: boolean } | undefined,
+  ) => void;
   setActiveSessionProjectAgent: (info: HostSessionProjectAgent | undefined) => void;
   updateActiveSessionLeadStatus: (
     sessionId: string,
@@ -231,6 +235,7 @@ export const useSessionViewStore = create<{
   workerDrawerOpen: false,
   workerDrawerHeight: initialDrawerHeight,
   workerDrawerFocusTick: 0,
+  workerDrawerAvailability: undefined,
   activeSessionProjectAgent: undefined,
   requestHistoryContinuation: (historyContinuation) => set({ historyContinuation }),
   closeHistoryContinuation: (request) =>
@@ -261,6 +266,14 @@ export const useSessionViewStore = create<{
     persistWorkerDrawerHeight(clamped);
     set({ workerDrawerHeight: clamped });
   },
+  setWorkerDrawerAvailability: (next) =>
+    set((state) => {
+      const current = state.workerDrawerAvailability;
+      if (current?.sessionId === next?.sessionId && current?.visible === next?.visible) {
+        return state;
+      }
+      return { workerDrawerAvailability: next };
+    }),
   setActiveSessionProjectAgent: (next) =>
     set((state) => {
       if (!next) return { activeSessionProjectAgent: undefined };

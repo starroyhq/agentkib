@@ -63,14 +63,12 @@ describe("InsightsPage locale changes", () => {
 
     expect(screen.getByRole("combobox", { name: tr("insights.agentFilter") })).toBeTruthy();
     expect(screen.getByRole("combobox", { name: tr("insights.workspaceFilter") })).toBeTruthy();
-    expect(screen.getByRole("combobox", { name: tr("insights.repositoryFilter") })).toBeTruthy();
     expect(screen.getByRole("combobox", { name: tr("insights.range") })).toBeTruthy();
 
     await act(() => changeLocale("zh-CN"));
 
     expect(screen.getByRole("combobox", { name: tr("insights.agentFilter") })).toBeTruthy();
     expect(screen.getByRole("combobox", { name: tr("insights.workspaceFilter") })).toBeTruthy();
-    expect(screen.getByRole("combobox", { name: tr("insights.repositoryFilter") })).toBeTruthy();
     expect(screen.getByRole("combobox", { name: tr("insights.range") })).toBeTruthy();
   });
 
@@ -106,6 +104,5 @@ describe("InsightsPage filters", () => {
     expect(range.textContent).toContain(tr("insights.rangeYear"));
     expect(screen.getByRole("combobox", { name: tr("insights.agentFilter") })).toBeTruthy();
     expect(screen.getByRole("combobox", { name: tr("insights.workspaceFilter") })).toBeTruthy();
-    expect(screen.getByRole("combobox", { name: tr("insights.repositoryFilter") })).toBeTruthy();
   });
 });

@@ -38,7 +38,7 @@ import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
-import { codexControlReason } from "./control-reasons";
+import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexColdQueueReads,
   listManagedCodexNativeQueue,
@@ -161,6 +161,7 @@ import {
   CODEX_ACCOUNT_READ_PARAMS,
   CODEX_AUTH_UNAVAILABLE,
   invalidateCodexSendAccount,
+  type CodexAccountStartupProbe,
 } from "./codex-send-auth";
 import { legacySessionFields, sessionSettingsStateSchema } from "../../sessions/routing";
 import {
@@ -222,6 +223,8 @@ import {
   type ManagedModelOption,
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
+import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
+import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
   DeferredCodexSendResult,
@@ -242,7 +245,6 @@ import {
   startupUnconfirmed,
   type ManagedRecord,
 } from "./managed-records";
-import { persistIdleCodexRetirement } from "./idle-retirement";
 import {
   claimManagedRelease,
   rejectRetiringRelease,
@@ -665,10 +667,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
   }
 
+  stopUserQueue(id: string) {
+    this.#hostQueue.serial.stopUserQueue(id);
+  }
   #assertHostQueueEnqueue(id: string, restricted: boolean) {
     if (this.#restartingWorkers.has(id)) throw new Error("worker-restart-in-progress");
     const current = readCodexHostQueueRecord(this.host.dataDir, id);
-    if (restricted && current?.adopted) requireFullAccessForNativePolicy(current.policy_id);
+    if (!current || this.#managedRunners.get(id)?.retiring)
+      throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+    if (restricted && current.adopted) requireFullAccessForNativePolicy(current.policy_id);
   }
 
   async #hostQueueRunner(
@@ -833,7 +840,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
-    beforeNewSend?: () => void,
+    options: CodexWorkerSendOptions = {},
   ) {
     if (
       value.operation !== "send" ||
@@ -846,7 +853,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#codexControl(request, fingerprint, {
           desktopOwnerHandoff,
           workerOwner: owner,
-          beforeNewSend,
+          ...options,
         }),
       ),
     );
@@ -2086,6 +2093,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             return !this.#managedRunners.has(current.id) && !this.#startingRunners.has(current.id);
           },
           () => this.#workspaceResume.released(request.sessionId),
+          () => this.#hostQueue.serial.hasWork(request.sessionId),
         );
       if (!runner.session.connected || runner.retiring)
         return rejectRetiringRelease(this.host, request, fingerprint, record);
@@ -2111,6 +2119,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("session-busy");
         if (runner.retiring || this.#managedRunners.get(request.sessionId) !== runner)
           throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+        if (this.#hostQueue.serial.hasWork(request.sessionId))
+          throw new Error(REMOTE_ERROR_CODES.hostQueuePending);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         await this.#closeManagedRunner(request.sessionId, runner, () => {
           const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -3453,6 +3463,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           features.send = { available: true };
           features.attachments = { available: true };
         }
+        if (!waiting) this.#hostQueue.addCapabilities(features, source.id, live, allowed);
         return {
           sessionId: source.id,
           executionMode: "codex-managed",
@@ -3616,8 +3627,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         );
       for (const operation of ["queue-start", "worktree-create", "branch-switch"])
         set(operation, false, "native-operation-not-integrated");
-      if (this.#hostQueue.serial.scope(request.sessionId))
-        Object.assign(features, this.#hostQueue.serial.features(request.sessionId, live, controls));
+      this.#hostQueue.addCapabilities(features, request.sessionId, live, controls);
       set(
         "usage-limit-cancel",
         managed && this.#usageLimits.canCancel(record.id),
@@ -4094,17 +4104,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerRestart,
       workerOwner,
       beforeNewSend,
+      callerWait,
       ownerWaitDispatch,
       quitResume,
       report,
       beforeDecisionDispatch,
-    }: {
+    }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
       workerTurn?: boolean;
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
-      beforeNewSend?: () => void;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: { beforeDispatch(): void };
@@ -4130,22 +4140,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
         },
       );
-    const reject = (reason: string, workspaceId: string) => {
-      if (!prepared) {
-        const prior = claim(workspaceId);
-        if (prior) return prior;
-      }
-      const result = {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason,
-        sessionId: request.sessionId,
-        requestId: request.requestId,
-        runtimeBootId: this.host.runtimeBootId,
-      };
+    const refuse = (reason: string) => {
+      const result = codexControlRefusal(request, this.host.runtimeBootId, reason);
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
+    };
+    const reject = (reason: string, workspaceId: string) => {
+      const prior = prepared ? null : claim(workspaceId);
+      return prior ?? refuse(reason);
     };
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId) {
       if (workerTurn && record) return reject("stale-or-disabled-control", record.workspace_id);
@@ -4324,7 +4326,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          beforeDecisionDispatch,
+          callerWait?.assertWaiting ?? beforeDecisionDispatch,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4344,7 +4346,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         !ownerWaitDispatch &&
         request.operation === "send" &&
         (workerOwner || !desktopOwnerHandoff) &&
-        this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner);
+        (refuseAbandonedLeadCaller(callerWait, refuse) ??
+          this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner));
       const waitAfterFollower = () =>
         this.#codexWriterOwnership(inactive, true) === "codex-owner-busy" && wait();
       if (
@@ -4839,9 +4842,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
         assertSameTarget();
       };
+      const coldWorker = resumedControlState === undefined ? undefined : workerOwner;
       const beforeDispatch = () => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
+        if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
+          throw new Error(REMOTE_ERROR_CODES.accessChanged);
+        callerWait?.assertWaiting();
         assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
@@ -4879,14 +4886,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         try {
           const session = runner.session;
-          const verify = (retryTimeout?: boolean) =>
-            assertCodexRunnerAccount(session, this.#assertManagedHome(record), retryTimeout);
+          const verify = (startupProbe?: CodexAccountStartupProbe) =>
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), startupProbe);
           if (
             checkAuth &&
             !quitResume &&
             ["send", "steer", "queue-add"].includes(request.operation)
           )
-            await verify();
+            await verify(coldWorker && callerWait ? "worker-send" : undefined);
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(
@@ -7202,8 +7209,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
               (record) => record.id === id,
             );
-            if (latest)
-              persistIdleCodexRetirement(this.host.dataDir, latest, this.host.hasRegisteredLead);
+            if (latest) this.#hostQueue.retireIdle(latest, this.host.hasRegisteredLead);
           });
         } catch {
           // The closing runner stays fenced until its real process-close event.

@@ -10,7 +10,7 @@ import {
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import { managedTurnMode, managedTurnSettings } from "./managed-policy";
 import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
-import { CODEX_AUTH_UNAVAILABLE } from "./codex-send-auth";
+import { CODEX_AUTH_UNAVAILABLE, type CodexAccountStartupProbe } from "./codex-send-auth";
 import { readCodexRecoveryQueue } from "./codex-worker-restart";
 import type { ManagedRecord } from "./managed-records";
 
@@ -94,10 +94,10 @@ export async function dispatchCodexQuitContinuation(
   claimDispatch: () => void,
   assertDispatchable: () => void,
   assertSameTarget: () => void,
-  auth: (retryStartupTimeout?: boolean) => Promise<void>,
+  auth: (startupProbe?: CodexAccountStartupProbe) => Promise<void>,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
-  await auth(true);
+  await auth("quit-work");
   if (!queued.length) return session.request("turn/start", params, claimDispatch);
 
   const clientUserMessageId = params.clientUserMessageId;

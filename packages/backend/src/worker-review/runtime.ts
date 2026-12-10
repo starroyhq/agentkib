@@ -21,6 +21,7 @@ import {
 } from "../orchestration-worker-state";
 import type { reportKeyWriter } from "../orchestration-report-keys";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
+import { withInternalLeadCallerWait, type LeadCallerWait } from "../orchestration/caller-wait";
 import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
 import {
@@ -90,7 +91,12 @@ type WorkerReviewAccess = {
     id: string,
   ): Promise<{ live: Record<string, unknown> | null; reason?: RemoteErrorCode }>;
   refreshQuota?(id: string): Promise<boolean | undefined> | undefined;
-  send(lead: Lead, worker: string, review: WorkerReview): Promise<EndpointResult>;
+  send(
+    lead: Lead,
+    worker: string,
+    review: WorkerReview,
+    wait: LeadCallerWait,
+  ): Promise<EndpointResult>;
 };
 
 export class WorkerReviewRuntime {
@@ -258,7 +264,9 @@ export class WorkerReviewRuntime {
     if (lead.deviceId !== review.delivery.deviceId)
       return { outcome: "not-dispatched", reason: REMOTE_ERROR_CODES.delegationPaused };
     const lane = lead.lanes.find(({ id }) => id === worker.laneId)!;
-    const reply = await this.options.send(lead, lane.name, review).catch(workerCallRefusal);
+    const reply = await withInternalLeadCallerWait((wait) =>
+      this.options.send(lead, lane.name, review, wait),
+    ).catch(workerCallRefusal);
     const result: unknown = JSON.parse(reply.text);
     if (!isObject(result)) return { outcome: "unknown" };
     if (result.controlOutcome === "not-dispatched")

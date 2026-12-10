@@ -130,6 +130,7 @@ export function SessionUnavailableSlot({
   online,
   controlReady,
   hasPendingQueue,
+  queueReadError = false,
   inlineQueueRecovery = false,
   busy,
   locale,
@@ -155,6 +156,7 @@ export function SessionUnavailableSlot({
   online: boolean;
   controlReady: boolean;
   hasPendingQueue?: boolean;
+  queueReadError?: boolean;
   inlineQueueRecovery?: boolean;
   busy: boolean;
   locale: InteractionLocale;
@@ -212,6 +214,7 @@ export function SessionUnavailableSlot({
     live: selectedLive,
     capabilities,
     hasPendingQueue,
+    readError: queueReadError,
   });
   const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(

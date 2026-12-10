@@ -133,11 +133,7 @@ export function queueResumeAccessGranted(
   panel: SessionQueuePanel | undefined,
   access?: Access | null,
 ) {
-  return (
-    panel?.surface === "managed" &&
-    queueAccessGranted(access) &&
-    (!panel.serial || access?.device?.send === true)
-  );
+  return panel?.surface === "managed" && queueActionGranted(panel, "resume", access);
 }
 
 export function canReadSessionQueue(

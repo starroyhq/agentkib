@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Access, Live, SessionCapabilities, SessionQueue } from "@agentkib/web-client";
+import {
+  ApiError,
+  type Access,
+  type Live,
+  type SessionCapabilities,
+  type SessionQueue,
+} from "@agentkib/web-client";
 import {
   canReadSessionQueue,
   queueResumeAccessGranted,
@@ -42,6 +48,14 @@ export interface QueueResumableInput {
   readError?: boolean;
   /** Require `access.experimentalEnabled === true` (false keeps older-host disabled UI intact). */
   requireExperimental?: boolean;
+}
+
+/** Queue read errors that will not clear on retry (`409 queue_too_large`, `401`, `403`). */
+export function isNonRetryableQueueReadError(reason: unknown): boolean {
+  return (
+    reason instanceof ApiError &&
+    (reason.code === "queue_too_large" || reason.status === 401 || reason.status === 403)
+  );
 }
 
 /**

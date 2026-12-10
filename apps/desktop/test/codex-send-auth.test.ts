@@ -38,7 +38,7 @@ it.each([
       if (value instanceof Error) throw value;
       return value;
     });
-    await expect(assertCodexSendAccount({}, home, read, true)).rejects.toThrow(
+    await expect(assertCodexSendAccount({}, home, read, "worker-send")).rejects.toThrow(
       "account_unavailable",
     );
     expect(read).toHaveBeenCalledOnce();
@@ -64,7 +64,7 @@ it.each([true, false])(
       .mockRejectedValueOnce(new CodexAppServerTimeout());
     if (recovers) read.mockResolvedValueOnce(account);
     else read.mockRejectedValueOnce(new CodexAppServerTimeout());
-    const result = assertCodexSendAccount({}, home, read, true);
+    const result = assertCodexSendAccount({}, home, read, "quit-work");
     if (recovers) await expect(result).resolves.toBeUndefined();
     else await expect(result).rejects.toThrow("account_unavailable");
     expect(read.mock.calls).toEqual([[], [4_000]]);
@@ -74,6 +74,7 @@ it.each([true, false])(
         attempt: 1,
         outcome: "retrying",
         reason: "timeout",
+        startupProbe: "quit-work",
       }),
       expect.objectContaining({
         kind: "codex-account-read",
@@ -100,5 +101,23 @@ it("logs changed Codex credentials on ordinary reads without retrying", async ()
       outcome: "failed",
       reason: "credentials-changed",
     }),
+  ]);
+});
+
+it("refuses a successful retry when the credential file changes during the read", async () => {
+  const { home, rows } = await probe();
+  await writeFile(path.join(home, "auth.json"), "private-initial");
+  const read = vi.fn(async (timeout?: number) => {
+    if (timeout === undefined) throw new CodexAppServerTimeout();
+    await writeFile(path.join(home, "auth.json"), "private-replacement");
+    return account;
+  });
+  await expect(assertCodexSendAccount({}, home, read, "worker-send")).rejects.toThrow(
+    "account_unavailable",
+  );
+  expect(read.mock.calls).toEqual([[], [4_000]]);
+  expect(rows()).toMatchObject([
+    { attempt: 1, outcome: "retrying", reason: "timeout", startupProbe: "worker-send" },
+    { attempt: 2, outcome: "failed", reason: "credentials-changed", startupProbe: "worker-send" },
   ]);
 });

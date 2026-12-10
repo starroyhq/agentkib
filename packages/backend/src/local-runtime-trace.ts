@@ -106,6 +106,8 @@ const traceStages = [
   "worker-live-read",
   "worker-history-read",
   "worker-turn-scan",
+  "worker-account-timeout",
+  "worker-caller-abandoned",
   "worker-control",
   "worker-transport",
   "worker-bookkeeping",
@@ -368,6 +370,7 @@ export type CodexAccountReadFailure =
 type CodexAccountReadTrace = {
   kind: "codex-account-read";
   durationMs: number;
+  startupProbe?: "quit-work" | "worker-send";
 } & (
   | ({ attempt: 1 | 2; outcome: "failed" } & CodexAccountReadFailure)
   | { attempt: 1; outcome: "retrying"; reason: "timeout" }
@@ -592,9 +595,13 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "claude-quit-validation":
       return projectClaudeQuitValidationTrace(value);
     case "codex-account-read": {
-      const { attempt, outcome, rpcCode, durationMs } = value;
+      const { attempt, outcome, rpcCode, durationMs, startupProbe } = value;
       if (!duration(durationMs) || (attempt !== 1 && attempt !== 2)) break;
-      const event = { kind: "codex-account-read" as const, durationMs };
+      const event: Pick<CodexAccountReadTrace, "kind" | "durationMs" | "startupProbe"> = {
+        kind: "codex-account-read",
+        durationMs,
+        ...(startupProbe === "quit-work" || startupProbe === "worker-send" ? { startupProbe } : {}),
+      };
       if (attempt === 2 && outcome === "recovered") return { ...event, attempt, outcome };
       const reason = codexAccountReadFailures.find((candidate) => candidate === value.reason);
       if (attempt === 1 && outcome === "retrying" && reason === "timeout")

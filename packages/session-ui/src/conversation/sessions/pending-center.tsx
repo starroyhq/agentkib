@@ -1,6 +1,6 @@
 import { Popover } from "@base-ui/react/popover";
 import { Bell, ListTodo } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   Access,
   Approval,
@@ -30,6 +30,12 @@ type PendingCenterSession = {
   t: { untitled: string; approval: string; unknownTool: string };
   setModal(request: Approval | UserQuestionRequest): void;
 };
+
+const OPEN_PENDING_CENTER_EVENT = "agentkib:open-pending-center";
+
+export function requestOpenPendingCenter() {
+  window.dispatchEvent(new CustomEvent(OPEN_PENDING_CENTER_EVENT));
+}
 
 /** When supplied, the home's group controls which sessions the center counts and lists. */
 export function PendingCenter({
@@ -65,6 +71,11 @@ export function PendingCenter({
     setModal,
   } = session;
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const handleOpen = () => setOpen(true);
+    window.addEventListener(OPEN_PENDING_CENTER_EVENT, handleOpen);
+    return () => window.removeEventListener(OPEN_PENDING_CENTER_EVENT, handleOpen);
+  }, []);
   const approved = access?.status === "approved";
   const readable = new Map(
     sessions

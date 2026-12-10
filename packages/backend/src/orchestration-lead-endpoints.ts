@@ -27,9 +27,9 @@ export class LeadEndpointRegistry {
       const options = configure();
       endpoint = openLeadEndpoint({
         ...options,
-        call: (name, input) =>
+        call: (name, input, callerWait) =>
           this.#epochs.get(id) === epoch
-            ? options.call(name, input)
+            ? options.call(name, input, callerWait)
             : Promise.resolve(workerRefusal("lead-unavailable")),
       });
       this.#current.set(id, endpoint);

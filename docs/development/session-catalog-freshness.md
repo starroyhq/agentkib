@@ -31,6 +31,15 @@ Claude 有界读取未发现标题时保留同工作区同会话的已有标题�
 - 目录范围 `incompleteSources` 的条目可带 `progressOnly: true`，表示该工作区和 Agent 只在排队、扫描或等待分类。若同一范围仍有失败，条目省略此键。桌面和 Web 已有可用目录且所有未完整范围均带此键时，收起通用提示。合并旧行、判定会话缺失仍读原有 `complete`／`incompleteSources`。无范围的托管账本截断和旧宿主缺键沿用原提示。
 - 外部目录沿用同一工作区和 Agent 范围裁剪。宿主仅在被读到的扫描队列结清时合并发一次既有整目录失效，保证只见过中途快照的客户端也能更新覆盖状态。
 
+### 按来源显示读取失败
+
+- `sourceIssues` 按 `workspaceId` 和 `agent` 归属，只给已授权的读取范围下发已登记原因。一家超时或局部读取失败，只在该家的筛选或来源入口显示。该家还没有任何会话行时，入口也要可达。切换到其他家不回退为全局目录横幅。
+- `complete` 和 `incompleteSources` 继续给目录合并和缺失判断使用。出现在 `incompleteSources` 里的范围继续保留此前已读到的行。`progressOnly: true` 表示正在扫描或分类，沿用原有的进度处理。
+- `complete: false` 且已给出 `incompleteSources` 时，逐条检查未完整范围。范围未带 `progressOnly: true`，且 `sourceIssues` 中没有同一 `workspaceId + agent` 的条目，就保留通用覆盖提示。只有已归因的失败时，提示放在对应来源入口。两种范围同时存在时，通用提示覆盖未归因范围，已归因的失败仍在对应来源入口显示。
+- `complete: false` 且省略 `incompleteSources` 是覆盖不明的回包形状。此时保留通用覆盖提示，已知的 `sourceIssues` 仍在对应来源入口显示。整份目录请求失败照旧显示在目录级。
+- 本机或配对 HTTP 目录可因托管账本截断而出现覆盖不明。电脑互联的对端目录从原生索引投影行，托管账本用于合并别名。账本不完整时保留原生行。对端的完整目录回包总是给出 `incompleteSources`，没有覆盖不明的分支。
+- 共享样例覆盖单家超时、局部失败、未归因范围、归因混合、覆盖不明并存和恢复。UI 以当前响应为准，来源恢复后移除该来源提示。 [共享样例](../../packages/runtime-protocol/test/fixtures/catalog-source-coverage.json)
+
 ## 60 秒负载验证
 
 场景沿用 0.36.1 验收，打开侧栏和 800 MiB Claude 记录并让 5 个托管 Codex 并行写入。两个新测量窗口都执行 15 轮，最大并行数为 5。请求按桌面到后台的 `session.request` 操作统计。CPU 取同一后台进程的平均，停止写入后再记录 5 秒。

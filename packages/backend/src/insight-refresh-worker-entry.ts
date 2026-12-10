@@ -1,7 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 import { Commands } from "./commands";
-import { Git } from "./git";
 import { InsightRefresh } from "./insight-refresh";
 import { Insights } from "./insights";
 import { Sql } from "./sql";
@@ -23,17 +22,8 @@ async function run(port: NonNullable<typeof parentPort>) {
     database = new DatabaseSync(databasePath);
     database.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     const sql = new Sql(database);
-    const git = new Git(
-      commands,
-      (id) => {
-        const row = sql.one("SELECT canonical_path FROM workspaces WHERE id=?", id);
-        if (typeof row?.canonical_path !== "string") throw new Error("Workspace is unavailable");
-        return row.canonical_path;
-      },
-      process.env,
-    );
     const insights = new Insights(sql);
-    const receipt = await new InsightRefresh(sql, commands, git, process.env, () =>
+    const receipt = await new InsightRefresh(sql, commands, process.env, () =>
       insights.achievements(),
     ).refresh(checkpoint);
     port.postMessage({ receipt });

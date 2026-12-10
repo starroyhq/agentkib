@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
@@ -229,6 +230,12 @@ function isActionPause(state: Pick<ClaudeHostState, "paused" | "reason">): boole
   );
 }
 
+function clearResolvedPause(state: ClaudeHostState): void {
+  // Resolving a setting or an uncertain native attempt still leaves the person's stop in force.
+  state.paused = state.userScheduleStopped === true;
+  state.reason = state.paused ? "cancelled" : null;
+}
+
 function submission(item: ClaudeHostWork) {
   return {
     id: item.id,
@@ -389,8 +396,7 @@ export class SerialSessionQueue {
         !state.queueResumeRequired &&
         !state.work.some((work) => work.status === "unknown" || work.status === "dispatched")
       ) {
-        state.paused = false;
-        state.reason = null;
+        clearResolvedPause(state);
       }
     });
   }
@@ -450,7 +456,7 @@ export class SerialSessionQueue {
     return !!scope && this.#store.peek(scope.key)?.work.some(({ id }) => id === itemId) === true;
   }
 
-  features(sessionId: string, live: State, experimentalEnabled: boolean) {
+  features(sessionId: string, live: State, experimentalEnabled: boolean, stopPausesQueue = true) {
     const scope = this.scope(sessionId);
     const readable = !!scope && live.status !== "unsupported";
     const writable = readable && experimentalEnabled;
@@ -462,6 +468,8 @@ export class SerialSessionQueue {
       available ? { available: true } : { available: false, reason };
     return {
       queue: grant(writable),
+      ...(stopPausesQueue &&
+        writable && { [REMOTE_CAPABILITIES.session.stopPausesQueue]: { available: true } }),
       "queue-list": grant(readable),
       "queue-add": grant(writable),
       "queue-update": grant(writable),
@@ -511,6 +519,13 @@ export class SerialSessionQueue {
   hasWork(sessionId: string): boolean {
     const scope = this.scope(sessionId);
     return !!(scope && this.#state(scope)?.work.some(isPendingWork));
+  }
+
+  stopUserQueue(sessionId: string): void {
+    const scope = this.scope(sessionId);
+    if (!scope || !this.#state(scope)?.work.some(isPendingWork)) return;
+    this.#store.stopUserSchedule(scope.key);
+    this.#releasePermits(scope);
   }
 
   async control(
@@ -639,6 +654,7 @@ export class SerialSessionQueue {
           state.paused = false;
           state.reason = null;
           delete state.queueResumeRequired;
+          delete state.userScheduleStopped;
           for (const item of state.work) delete item.requiresUpgradeResume;
           return {};
         }
@@ -732,8 +748,7 @@ export class SerialSessionQueue {
           state.work.find(({ status }) => status === "pending") === item &&
           !state.queueResumeRequired
         ) {
-          state.paused = false;
-          state.reason = null;
+          clearResolvedPause(state);
         }
         recordActivationQueueItem(database, scope, item);
         return { completed: false, queuedSubmission: submission(item) };
@@ -865,8 +880,7 @@ export class SerialSessionQueue {
     )
       this.#store.update(scope.key, (state) => {
         if (!isActionPause(state) || state.queueResumeRequired) return;
-        state.paused = false;
-        state.reason = null;
+        clearResolvedPause(state);
       });
     return reply;
   }

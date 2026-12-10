@@ -665,18 +665,23 @@ export function matchSessionRead(
     return async () => {
       const id = svc.field(url.searchParams.get("sessionId"));
       const device = svc.grant(hash);
-      const catalog = (await svc.scopeCatalog()) as {
-        sessions: { id: string; workspace_id: string; agent: string }[];
+      const boot = svc.bootId;
+      const readerScope = svc.readerScope();
+      const checkAccess = () => {
+        if (svc.grant(hash).id !== device.id)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+        if (svc.bootId !== boot) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+        if (svc.readerScope() !== readerScope)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
       };
-      const session = catalog.sessions.find(
-        (entry) => entry.id === id && ["codex", "claude-code"].includes(entry.agent),
-      );
-      if (!session || !(await svc.workspaceAllowed(session.workspace_id, device)))
+      const session = await sessionScope(svc, id, hash, false);
+      if (!["codex", "claude-code"].includes(session.agent))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      checkAccess();
       const result = await svc.runtime({ operation: "context", sessionId: id });
-      if (svc.grant(hash).id !== device.id)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-      if (!(await svc.workspaceAllowed(session.workspace_id, device)))
+      const current = await sessionScope(svc, id, hash, false);
+      checkAccess();
+      if (current.agent !== session.agent || current.workspace_id !== session.workspace_id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       return svc.json(res, 200, result);
     };

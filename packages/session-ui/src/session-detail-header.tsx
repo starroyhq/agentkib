@@ -65,8 +65,8 @@ export function SessionDetailHeader({
 }: {
   session?: ConversationSessionSummary;
   locale: ComposerModelLocale;
-  forkTitle: string;
-  sourceTitle: (id: string) => string;
+  forkTitle?: string;
+  sourceTitle: (id: string) => string | undefined;
   banner?: { title: string; body: string };
   executionMode?: Live["executionMode"];
   workspaceResumeRestriction?: Live["workspaceResumeRestriction"];
@@ -75,7 +75,8 @@ export function SessionDetailHeader({
 }) {
   const orchestration = session?.orchestration;
   const paused = isDelegationPaused(session);
-  const leadTitle = orchestration?.role === "worker" ? sourceTitle(orchestration.leadId) : null;
+  const leadId = orchestration?.role === "worker" ? orchestration.leadId : undefined;
+  const leadTitle = leadId && sourceTitle(leadId);
   return (
     <>
       {banner && (
@@ -89,17 +90,15 @@ export function SessionDetailHeader({
           {workspaceResumeCopy(locale).restricted}
         </p>
       )}
-      {session?.forked_from_session_id && (
+      {forkTitle && session?.forked_from_session_id && (
         <p className="mx-auto mb-4 w-full max-w-3xl text-xs text-muted-foreground">
           {catalogCopy[locale].fork} {forkTitle}
         </p>
       )}
-      {orchestration && !(paused && delegationInStatusBar) && (
+      {orchestration && (!leadId || leadTitle) && !(paused && delegationInStatusBar) && (
         <OrchestrationNote
           orchestration={orchestration}
-          leadTitle={
-            orchestration.role === "worker" && leadTitle !== orchestration.leadId ? leadTitle : null
-          }
+          leadTitle={leadTitle && leadTitle !== leadId ? leadTitle : null}
           locale={locale}
         />
       )}

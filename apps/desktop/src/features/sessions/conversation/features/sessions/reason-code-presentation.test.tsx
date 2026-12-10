@@ -118,6 +118,15 @@ describe("reason-code presentation", () => {
     }
   });
 
+  it.each([
+    ["zh-CN", "队列中有待发消息"],
+    ["zh-Hant", "佇列中有待發訊息"],
+    ["en-US", "Queued messages pending"],
+    ["ja-JP", "送信待ちのメッセージがあります"],
+  ] as const)("presents a pending host queue release refusal in %s", (locale, phrase) => {
+    expect(presentReasonCode("host-queue-pending", locale)).toEqual({ phrase, action: "none" });
+  });
+
   it("maps unknown reason codes uniformly to 操作未完成 without exposing raw text", () => {
     for (const locale of LOCALES) {
       const unknown = presentReasonCode("unregistered_internal_xyz: /secret/path", locale);

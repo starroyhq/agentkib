@@ -240,6 +240,15 @@ const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
   },
 
   // after-user-action
+  "host-queue-pending": {
+    action: "none",
+    phrase: {
+      "zh-CN": "队列中有待发消息",
+      "zh-Hant": "佇列中有待發訊息",
+      "en-US": "Queued messages pending",
+      "ja-JP": "送信待ちのメッセージがあります",
+    },
+  },
   "devin-source-corrupt": {
     action: "none",
     phrase: {

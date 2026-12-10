@@ -15,6 +15,10 @@ import {
 import type { CatalogReadCaller } from "./catalog-read-trace";
 import { parameters } from "./rpc";
 import { catalogAliasOwners, indexedSessionAliases } from "./sessions/catalog-aliases";
+import {
+  CATALOG_LEAD_SUMMARIES,
+  type CatalogLeadSummaries,
+} from "./sessions/catalog-lead-summaries";
 
 const CATALOG_SETTLE_MS = 2_500;
 const CATALOG_ACTIVITY_WINDOW_MS = 100;
@@ -224,7 +228,21 @@ export class SessionCatalogRead {
           finishCatalogReadStage("projection", startedAt);
         }
         const scope = confirmScope();
-        return scope ? ({ result, scope } satisfies CatalogScopeProof) : result;
+        let leadSummaries: CatalogLeadSummaries | undefined;
+        if (isCatalogRecord(result) && CATALOG_LEAD_SUMMARIES in result) {
+          const { [CATALOG_LEAD_SUMMARIES]: summaries, ...catalog } = result as typeof result & {
+            [CATALOG_LEAD_SUMMARIES]?: CatalogLeadSummaries;
+          };
+          leadSummaries = summaries;
+          result = catalog;
+        }
+        return scope
+          ? ({
+              result,
+              scope,
+              ...(leadSummaries && { leadSummaries }),
+            } satisfies CatalogScopeProof & { leadSummaries?: CatalogLeadSummaries })
+          : result;
       },
       (error: unknown) => {
         confirmScope();
@@ -368,6 +386,13 @@ export function afterCatalogMutation(
 
 function code(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,127}$/.test(value);
+}
+
+function hasCatalogAssignment(row: RecordValue): boolean {
+  return (
+    row.orchestrationDeleteProtected === true ||
+    (isCatalogRecord(row.orchestration) && row.orchestration.role === "worker")
+  );
 }
 
 function rowUpdate<T extends Omit<CatalogUpdate, "sessionId" | "workspaceId" | "auxiliary">>(
@@ -772,7 +797,15 @@ export class SessionCatalogStream {
       const prior = byId.get(row.id);
       byId.delete(row.id);
       if (prior && isDeepStrictEqual(prior, row)) continue;
+      if (row.orchestrationDeleteProtected === true && prior?.orchestrationDeleteProtected !== true)
+        return CATALOG_DOMAIN;
       if (prior && (prior.origin === "auxiliary") !== (row.origin === "auxiliary"))
+        return CATALOG_DOMAIN;
+      if (
+        prior &&
+        hasCatalogAssignment(prior) &&
+        (prior.workspace_id !== row.workspace_id || !hasCatalogAssignment(row))
+      )
         return CATALOG_DOMAIN;
       if (prior && prior.workspace_id !== row.workspace_id) {
         const previous = rowUpdate(prior, { removed: true } as const);
@@ -788,6 +821,8 @@ export class SessionCatalogStream {
       if (updates.length > MAX_CATALOG_UPDATES) return patchLimit();
     }
     for (const row of byId.values()) {
+      // A removed Worker can alter a scoped lead summary even if the global lead row is unchanged.
+      if (hasCatalogAssignment(row)) return CATALOG_DOMAIN;
       // Omitted rows in an incomplete projection cannot prove deletion.
       if (
         live.complete === false &&

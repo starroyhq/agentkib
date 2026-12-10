@@ -12,6 +12,7 @@ import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
+import { isDirectory } from "./paths";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -90,9 +91,10 @@ export class BackendStore {
   }
 
   listWorkspaces(): unknown[] {
+    const sources = new Map<string, Row[]>();
+    let workspaces: Row[];
     this.#database.exec("BEGIN;");
     try {
-      const sources = new Map<string, Row[]>();
       for (const source of this.#rows(
         "SELECT workspace_id,agent,evidence,session_count,last_active_at,session_cwds FROM workspace_sources ORDER BY workspace_id,last_active_at DESC,agent,evidence",
       )) {
@@ -101,15 +103,15 @@ export class BackendStore {
         if (group) group.push(source);
         else sources.set(id, [source]);
       }
-      const result = this.#rows(
+      workspaces = this.#rows(
         "SELECT id, canonical_path, name, repository_group_id, manifest_workspace_id, status, asset_count, warning_count, last_active_at, last_scanned_at FROM workspaces ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC",
-      ).map((row) => this.#workspace(row, sources.get(String(row.id)) ?? []));
+      );
       this.#database.exec("COMMIT;");
-      return result;
     } catch (error) {
       this.#database.exec("ROLLBACK;");
       throw error;
     }
+    return workspaces.map((row) => this.#workspace(row, sources.get(String(row.id)) ?? []));
   }
 
   /** Registered workspace IDs, most recently active first, as the workspace list orders them. */
@@ -139,24 +141,27 @@ export class BackendStore {
   }
 
   #workspace(row: Row, sources?: Row[]) {
+    sources ??= this.#rows(
+      "SELECT agent, evidence, session_count, last_active_at, session_cwds FROM workspace_sources WHERE workspace_id = ? ORDER BY last_active_at DESC",
+      String(row.id),
+    );
+    // Project a missing manual directory at read time so remounting restores
+    // the last inspection status without having to rediscover the workspace.
+    const unavailable =
+      sources.some(({ evidence }) => evidence === "manual") &&
+      !isDirectory(String(row.canonical_path));
     return {
       id: row.id,
       path: row.canonical_path,
       name: row.name,
       repository_group_id: row.repository_group_id,
       manifest_workspace_id: row.manifest_workspace_id,
-      status: storedChoice(row.status, ["healthy", "attention"]),
+      status: unavailable ? "attention" : storedChoice(row.status, ["healthy", "attention"]),
       asset_count: Math.max(0, Number(row.asset_count)),
-      warning_count: Math.max(0, Number(row.warning_count)),
+      warning_count: Math.max(unavailable ? 1 : 0, Number(row.warning_count)),
       last_active_at: timestamp(row.last_active_at, true),
       last_scanned_at: timestamp(row.last_scanned_at, true),
-      sources: (
-        sources ??
-        this.#rows(
-          "SELECT agent, evidence, session_count, last_active_at, session_cwds FROM workspace_sources WHERE workspace_id = ? ORDER BY last_active_at DESC",
-          String(row.id),
-        )
-      ).map((source) => {
+      sources: sources.map((source) => {
         const cwds: unknown = JSON.parse(String(source.session_cwds));
         if (!Array.isArray(cwds) || cwds.some((cwd) => typeof cwd !== "string"))
           throw new Error("Invalid stored session working directories");

@@ -924,9 +924,9 @@ export class TypeScriptBackend {
                 .map((lead) => lead.sessionId)
                 .filter((sessionId) => dshBridge.handles(sessionId)),
             tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
-            call: async (sessionId, name, input) =>
+            call: async (sessionId, name, input, callerWait) =>
               this.#orchestration
-                ? this.#orchestration.call(sessionId, name, input)
+                ? this.#orchestration.call(sessionId, name, input, { callerWait })
                 : workerToolTransportFailure(
                     name,
                     input,
@@ -3362,16 +3362,17 @@ export class TypeScriptBackend {
           row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
       const projectionStartedAt = startCatalogReadStage();
-      const { sessions: withRoles, orchestrationUnavailable } = projectCatalogRoles(
+      const { sessions: withRoles, ...orchestration } = projectCatalogRoles(
         merged,
         this.#orchestration,
+        selection && new Map(),
       );
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
       finishCatalogReadStage("projection", projectionStartedAt);
       return {
         ...catalog,
-        ...(orchestrationUnavailable && { orchestrationUnavailable }),
+        ...orchestration,
         sessions: organized,
       };
     });

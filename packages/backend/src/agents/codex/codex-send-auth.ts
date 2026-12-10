@@ -14,6 +14,8 @@ export const CODEX_AUTH_UNAVAILABLE = REMOTE_ERROR_CODES.accountUnavailable;
 export const CODEX_ACCOUNT_READ = "account/read";
 export const CODEX_ACCOUNT_READ_PARAMS = { refreshToken: false };
 
+export type CodexAccountStartupProbe = "quit-work" | "worker-send";
+
 export function codexCredentialVersion(home: string): string | undefined {
   try {
     const file = statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false });
@@ -63,7 +65,7 @@ export async function assertCodexSendAccount(
   scope: object,
   home: string,
   read: (timeoutMs?: number) => Promise<unknown>,
-  retryStartupTimeout = false,
+  startupProbe?: CodexAccountStartupProbe,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
@@ -74,17 +76,17 @@ export async function assertCodexSendAccount(
     version === codexCredentialVersion(home) && generations.get(scope) === generation;
   const started = performance.now();
   let failure = await accountReadFailure(read);
-  const kind = "codex-account-read" as const;
+  const trace = { kind: "codex-account-read" as const, startupProbe };
   // Only a cold read timeout is retryable. Keep the original credential
   // evidence until the retry completes so an account switch cannot authorize it.
   if (
     failure?.reason === "timeout" &&
-    retryStartupTimeout &&
+    startupProbe !== undefined &&
     version !== undefined &&
     sameCredentials()
   ) {
     recordLocalRuntimeTrace({
-      kind,
+      ...trace,
       durationMs: performance.now() - started,
       attempt: 1,
       outcome: "retrying",
@@ -94,7 +96,7 @@ export async function assertCodexSendAccount(
     failure = await accountReadFailure(() => read(4_000));
     if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
     recordLocalRuntimeTrace({
-      kind,
+      ...trace,
       durationMs: performance.now() - retriedAt,
       attempt: 2,
       ...(failure
@@ -105,7 +107,7 @@ export async function assertCodexSendAccount(
     if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
     if (failure)
       recordLocalRuntimeTrace({
-        kind,
+        ...trace,
         durationMs: performance.now() - started,
         attempt: 1,
         outcome: "failed",
@@ -122,13 +124,13 @@ export async function assertCodexSendAccount(
 export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
-  retryStartupTimeout = false,
+  startupProbe?: CodexAccountStartupProbe,
 ): Promise<void> {
   return assertCodexSendAccount(
     session,
     home,
     (timeoutMs = 2_500) =>
       session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
-    retryStartupTimeout,
+    startupProbe,
   );
 }

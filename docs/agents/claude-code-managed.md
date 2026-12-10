@@ -1,6 +1,6 @@
 # Claude Code 桌面与 Web 托管执行
 
-已有终端可以使用独立的[连接终端插件](claude-code-terminal.md)，按最低版本与已验证能力开放，同一会话只保留一个执行者。AgentKib 后台续接与已连接终端自动按实际归属选择，用户不需要勾选交接。两种模式的发送、审批、附件及高级控制能力分别显示，不能互相外推。
+已有终端可以使用独立的[连接终端插件](claude-code-terminal.md)，按最低版本与已验证能力开放，同一会话只保留一个执行者。已连接的普通会话按终端能力控制，切换到受管需显式接管。两种模式的发送、审批、附件及高级控制能力分别显示，不能互相外推。
 
 桌面与 Web 共用会话界面。主机准入后经 `session.request` 交给 [Claude Code 的 SessionProvider](../../packages/backend/src/agents/claude/session-provider.ts)，托管执行使用本机 Claude CLI 的原生 `stream-json` 协议。原有 HTTP 路径保持兼容，旧的 `claude.managed` 由后端适配。
 历史由 [Claude Code 的历史读取器](../../packages/backend/src/agents/claude/history-reader.ts)读取。AgentKib 新建的会话和项目 Agent 的主控、Worker 默认在原 Claude 配置目录受管，继续加载原有设置、规则、Skills、MCP 和 hooks。创建只预留会话身份。模型与设置发现可初始化原生 CLI，用户消息由单独的发送请求派发。

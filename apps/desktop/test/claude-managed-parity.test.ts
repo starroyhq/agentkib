@@ -1322,7 +1322,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(await reopened.projectAgentControlRefusal(id)).toBeUndefined();
           expect((await reopened.capabilities(id, true)).features).toMatchObject({
             settings: { available: true },
-            release: { available: true },
+            release: { available: false, reason: "host-queue-pending" },
           });
           expect(f.frames().filter(({ type }) => type === "user")).toEqual(frames);
           expect(
@@ -1333,17 +1333,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
           if (scenario === "exited") {
             await expect.poll(async () => (await reopened.live(id, true)).status).toBe("idle");
+            const requestId = randomUUID();
+            const deviceId = "desktop-local";
+            const refusal = {
+              controlOutcome: "not-dispatched",
+              reason: "host-queue-pending",
+            };
             await expect(
               reopened.request({
                 operation: "release",
                 sessionId: id,
-                deviceId: "desktop-local",
-                requestId: randomUUID(),
+                deviceId,
+                requestId,
                 runtimeBootId: reopened.bootId,
                 expectedRevision: (await reopened.live(id, true)).revision,
               }),
-            ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
-            expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ released: true });
+            ).resolves.toMatchObject(refusal);
+            expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+              status: "not-dispatched",
+              ack: refusal,
+            });
+            expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ released: false });
           }
         }
       },
@@ -2406,6 +2416,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("keeps a manual release until a verified foreground terminal has come and gone", async () => {
       const f = handoverFixture();
+      f.source.reports = [];
       f.source.lastLeaseId = randomUUID();
       const take = () =>
         f.owner.adoptExitedTerminal(
@@ -8207,6 +8218,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("settles a committed release when the verified new terminal reconnects", async () => {
       const f = handoverFixture();
+      f.source.reports = [];
       const deviceId = "agentkib-local-owner";
       const { revision } = await f.owner.live(f.id, true);
       await expect(

@@ -94,7 +94,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           ? (value) => deleted(value, managedOperation(value))
           : managedOperation;
       const terminalRequest =
-        operation === "events" || operation === "resume-command"
+        operation === "events" || operation === "resume-command" || operation === "release"
           ? undefined
           : operation === "rename"
             ? (value: Record<string, unknown>) =>

@@ -13,6 +13,13 @@ export function claudeProjectAgentBridge(
   return {
     canAttachBound: ({ sessionId, workspaceId }) =>
       terminalLeadAllowed && current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
+    legacyLeadMigrationOwner: ({ sessionId, workspaceId }) => {
+      const orchestration = current();
+      if (terminalLeadAllowed || !orchestration?.canAttachTerminalLead(sessionId, workspaceId))
+        return;
+      const lead = orchestration.registry.get(sessionId);
+      if (lead) return { deviceId: lead.deviceId, createdAt: lead.createdAt };
+    },
     endpointAttached: (id) => current()?.terminalLeadAttached(id),
     tools: (sessionId) =>
       terminalLeadAllowed

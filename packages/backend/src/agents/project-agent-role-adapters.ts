@@ -248,10 +248,11 @@ export function projectAgentRoleAdapters(sources: RoleProviders): ProviderRolePr
         sources.claude?.strictManagedOwnership !== false &&
         sessionProviderDeclaration(sources.session(id)?.agent)?.connection?.kind ===
           "terminal-bridge" &&
-        bridge?.claimsExecution(id) &&
-        bridge.live(id, true).executionLocation === "terminal"
+        bridge?.claimsExecution(id)
       )
-        return codes.claudeOwnerBusy;
+        return bridge.live(id, true).reason === codes.controlOutcomeUnconfirmed
+          ? codes.controlOutcomeUnconfirmed
+          : codes.claudeOwnerBusy;
     },
   });
 }

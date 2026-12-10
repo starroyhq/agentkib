@@ -47,6 +47,9 @@ export interface BridgeLead {
     reports: readonly ReturnedTerminalReport[],
   ): boolean;
   canAttachBound?(target: ClaudeBridgeTarget): boolean;
+  legacyLeadMigrationOwner?(
+    target: ClaudeBridgeTarget,
+  ): { deviceId: string; createdAt: string } | undefined;
   endpointAttached?(sessionId: string): void;
 }
 

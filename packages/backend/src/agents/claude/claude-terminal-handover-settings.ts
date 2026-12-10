@@ -145,6 +145,8 @@ function assertCurrentClaudeHandoverBinding(
     current.bindingId !== source.bindingId ||
     current.lastLeaseId !== source.lastLeaseId ||
     current.lastInstanceId !== source.lastInstanceId ||
+    current.legacyLead?.createdAt !== source.legacyLead?.createdAt ||
+    current.legacyLead?.deviceId !== source.legacyLead?.deviceId ||
     current.target.nativeId !== source.target.nativeId ||
     current.target.workspaceId !== source.target.workspaceId ||
     current.target.workspace !== source.target.workspace ||

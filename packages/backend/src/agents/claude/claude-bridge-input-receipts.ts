@@ -139,7 +139,7 @@ function terminalHandoverBlockReason(
 ) {
   if (
     row.inflight ||
-    readUnknownManagedCommands(dataDir, row.target.sessionId).some(
+    readPendingManagedCommands(dataDir, row.target.sessionId).some(
       ({ requestId, evidence }) =>
         requestId !== handoverRequestId ||
         evidence?.operation !== "handover-terminal" ||

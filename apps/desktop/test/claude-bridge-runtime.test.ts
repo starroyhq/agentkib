@@ -14,6 +14,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  watch,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -33,6 +34,7 @@ import {
   observeManagedCommandResolutions,
   readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import * as ledger from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
@@ -608,6 +610,7 @@ describe.skipIf(process.platform !== "darwin")(
         {
           ...fixtureEnvironment,
           CODEX_HOME: join(home, ".codex"),
+          AGENTKIB_HOME: join(home, ".agentkib"),
           PATH: bin,
           AGENTKIB_CLAUDE_PLUGIN_DIR: join(directory, "plugin"),
           // Earlier bridge behavior is still the explicit rollback mode.
@@ -4314,6 +4317,20 @@ describe.skipIf(process.platform !== "darwin")(
       return call;
     }
 
+    async function waitForBridgeFile(file: string) {
+      if (existsSync(file)) return;
+      const ready = Promise.withResolvers<void>();
+      const watcher = watch(dirname(file), { persistent: false }, () => {
+        if (existsSync(file)) ready.resolve();
+      });
+      try {
+        if (existsSync(file)) ready.resolve();
+        await awaitBridgeEvent(ready.promise, "bridge file creation");
+      } finally {
+        watcher.close();
+      }
+    }
+
     async function useStrictOwnership() {
       const environment = { ...backend.environment };
       delete environment.AGENTKIB_CLAUDE_MANAGED_OWNERSHIP;
@@ -4328,7 +4345,7 @@ describe.skipIf(process.platform !== "darwin")(
     it("keeps discovery read-only until the user explicitly pairs a terminal", async () => {
       await useStrictOwnership();
       const discovery = join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json");
-      await vi.waitFor(() => expect(existsSync(discovery)).toBe(true));
+      await waitForBridgeFile(discovery);
       const { socketPath, autoKey } = JSON.parse(readFileSync(discovery, "utf8"));
       expect(
         await plugin(
@@ -4457,6 +4474,98 @@ describe.skipIf(process.platform !== "darwin")(
       return { data, registry };
     }
 
+    it("migrates an old terminal lead explicitly and delivers its undelivered report once", async () => {
+      const local = "agentkib-local-owner";
+      const data = join(directory, "data");
+      const reportText = "Synthetic terminal backlog";
+      const cli = installScriptedCli("ak-legacy-lead-migrate-");
+      cli.setPlan({ lifecycle: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.commands, {
+          ...lease(),
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+        }),
+      ).toMatchObject({ status: 200 });
+      const changed = vi.spyOn(ClaudeBridge.prototype, "leadChanged");
+      await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
+      const bridge = changed.mock.contexts[0] as ClaudeBridge;
+      const report = randomUUID();
+      expect(bridge.queueReport(sessionId, reportText, report)).toBe(false);
+      const originalLead = new LeadRegistry(data, (await live()).runtimeBootId).get(sessionId);
+      await disconnectTerminalForAdoption();
+      await useStrictOwnership();
+      const before = await live();
+      const state = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const adoption = {
+        operation: "adopt-terminal",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: local,
+        runtimeBootId: before.runtimeBootId,
+        expectedRevision: before.revision,
+        experimentalEnabled: true,
+      };
+      expect(
+        await rpc("claude.managed", {
+          operation: "capabilities",
+          sessionId,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ features: { "adopt-terminal": { available: true } } });
+      expect(state.peek(sessionId)?.work ?? []).toEqual([]);
+      const adopted = await rpc("claude.managed", adoption);
+      expect(adopted).toMatchObject({ accepted: true });
+      expect(await rpc("claude.managed", adoption)).toEqual(adopted);
+      expect(new LeadRegistry(data, before.runtimeBootId).get(sessionId)).toMatchObject({
+        deviceId: originalLead!.deviceId,
+        createdAt: originalLead!.createdAt,
+        scope: originalLead!.scope,
+        lanes: originalLead!.lanes,
+      });
+      expect(state.read(sessionId).work).toEqual([
+        expect.objectContaining({ kind: "report", deviceId: local, workerReportIds: [report] }),
+      ]);
+      const delivered = Promise.withResolvers<void>();
+      const complete = ClaudeHostStateStore.prototype.complete;
+      const observer = vi
+        .spyOn(ClaudeHostStateStore.prototype, "complete")
+        .mockImplementation(function (this: ClaudeHostStateStore, ...args) {
+          const result = complete.apply(this, args);
+          if (args[0] === sessionId && args[2].success) delivered.resolve();
+          return result;
+        });
+      try {
+        await tickScheduler();
+        await awaitBridgeEvent(delivered.promise, "legacy lead report delivery");
+        await useStrictOwnership();
+        const replay = await rpc("claude.managed", adoption);
+        expect(replay).toEqual(adopted);
+        expect((await live()).executionMode).toBe("claude-managed");
+        expect(
+          new ClaudeHostStateStore(data, (await live()).runtimeBootId).read(sessionId).work,
+        ).not.toContainEqual(
+          expect.objectContaining({ status: "pending", workerReportIds: [report] }),
+        );
+        expect(cli.frames().filter(({ args }) => Array.isArray(args))).toEqual([
+          expect.objectContaining({ args: expect.arrayContaining([`--resume=${nativeId}`]) }),
+        ]);
+        expect(
+          JSON.parse(readFileSync(join(data, "claude-managed", `${sessionId}.json`), "utf8")),
+        ).toMatchObject({ nativeId, released: false });
+        expect(
+          cli
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ message }) => message.content),
+        ).toEqual([reportText]);
+      } finally {
+        observer.mockRestore();
+      }
+    });
+
     it("does not automatically adopt a legacy Claude Worker after its terminal exits", async () => {
       await useStrictOwnership();
       await connect({ pluginVersion: "0.5.17", handover: true });
@@ -4485,13 +4594,23 @@ describe.skipIf(process.platform !== "darwin")(
         expectedRevision: before.revision,
         text: "Refuse before offering the command to the terminal",
       };
+      const prepared = Promise.withResolvers<void>();
+      const claim = ledger.claimManagedCommand;
+      const observer = vi.spyOn(ledger, "claimManagedCommand").mockImplementation((...args) => {
+        const result = claim(...args);
+        if (args[1] === requestId) prepared.resolve();
+        return result;
+      });
       const request = http("/send", operation);
       const dataDir = join(directory, "data");
-      await vi.waitFor(() =>
+      try {
+        await awaitBridgeEvent(prepared.promise, "terminal input receipt claim");
         expect(readPendingManagedCommands(dataDir, sessionId)).toMatchObject([
           { requestId, phase: "prepared" },
-        ]),
-      );
+        ]);
+      } finally {
+        observer.mockRestore();
+      }
       await seedLegacyTerminalWorker(before.runtimeBootId);
       expect(await commands()).toEqual([]);
       const refusal = {
@@ -4550,7 +4669,7 @@ describe.skipIf(process.platform !== "darwin")(
         } else rmSync(provenancePath);
         backend = new TypeScriptBackend(environment);
         await rpc("backend.initialize", { dataDir });
-        await vi.waitFor(() => expect(existsSync(ticket.socketPath)).toBe(true));
+        await waitForBridgeFile(ticket.socketPath);
 
         expect(
           await plugin(CLAUDE_BRIDGE_PATHS.reconnect, {
@@ -4717,7 +4836,10 @@ describe.skipIf(process.platform !== "darwin")(
           ...extra,
         });
       };
-      expect(await request("queue-add", { text: "Keep this pending" })).toMatchObject({
+      const queued = (await request("queue-add", { text: "Keep this pending" })) as {
+        queuedSubmission: { id: string };
+      };
+      expect(queued).toMatchObject({
         accepted: true,
       });
       const data = join(directory, "data");
@@ -4725,12 +4847,64 @@ describe.skipIf(process.platform !== "darwin")(
       expect(host.peek(managed.sessionId)?.work).toMatchObject([
         { status: "pending", input: "Keep this pending" },
       ]);
-      await expect(request("release")).rejects.toThrow(REMOTE_ERROR_CODES.sessionBusy);
+      expect(
+        await rpc("claude.managed", {
+          operation: "capabilities",
+          sessionId: managed.sessionId,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({
+        features: { release: { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending } },
+      });
+      const before = await rpc<LiveState>("claude.managed", {
+        operation: "live",
+        sessionId: managed.sessionId,
+        experimentalEnabled: true,
+      });
+      const requestId = randomUUID();
+      const fields = {
+        requestId,
+        expectedRevision: before.revision,
+        runtimeBootId: before.runtimeBootId,
+      };
+      const refusal = {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.hostQueuePending,
+      };
+      const webRequestId = randomUUID();
+      const webRelease = {
+        agent: "claude-code",
+        sessionId: managed.sessionId,
+        bootId,
+        expectedRevision: before.revision,
+        requestId: webRequestId,
+      };
+      expect(await http("/managed/release", webRelease)).toMatchObject({
+        status: 409,
+        body: { error: REMOTE_ERROR_CODES.hostQueuePending, controlOutcome: "not-dispatched" },
+      });
+      expect(await http(`/requests/${webRequestId}`)).toMatchObject({
+        body: { found: true, status: "not-dispatched" },
+      });
+      const refused = await request("release", fields);
+      expect(refused).toMatchObject(refusal);
+      expect(
+        await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId: local }),
+      ).toMatchObject({ found: true, status: "not-dispatched", ack: refusal });
       expect(host.peek(managed.sessionId)?.work).toMatchObject([
         { status: "pending", input: "Keep this pending" },
       ]);
       const record = join(data, "claude-managed", `${managed.sessionId}.json`);
       expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({ released: false });
+      expect(
+        await request("queue-delete", {
+          queuedSubmissionId: queued.queuedSubmission.id,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await request("release", fields)).toEqual(refused);
+      expect(await request("release")).toMatchObject({ accepted: true });
     });
 
     it("stops the managed CLI when the terminal takes the native lock without handing off", async () => {
@@ -4779,6 +4953,13 @@ describe.skipIf(process.platform !== "darwin")(
             : check.call(this, id, ...rest);
         });
       const runnerEnd = Promise.withResolvers<void>();
+      const saved = Promise.withResolvers<void>();
+      const watcher = watch(dirname(managedRecord), { persistent: false }, () => {
+        const record = JSON.parse(readFileSync(managedRecord, "utf8"));
+        if (record.snapshot.status === "idle" && record.snapshot.lastOutcome === "cancelled")
+          saved.resolve();
+      });
+      onTestFinished(() => watcher.close());
       const shutdown = ClaudeManagedRunnerProcess.prototype.shutdown;
       vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown").mockImplementation(
         async function (this: ClaudeManagedRunnerProcess) {
@@ -4803,12 +4984,11 @@ describe.skipIf(process.platform !== "darwin")(
       expect(resumed.status).toBe(409);
       try {
         await awaitBridgeEvent(runnerEnd.promise, "managed CLI exit under an external lock");
-        await vi.waitFor(() =>
-          expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
-            released: false,
-            snapshot: { status: "idle", lastOutcome: "cancelled" },
-          }),
-        );
+        await awaitBridgeEvent(saved.promise, "persisted cancelled turn");
+        expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+          released: false,
+          snapshot: { status: "idle", lastOutcome: "cancelled" },
+        });
         expect(
           new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId).peek(sessionId),
         ).toMatchObject({ paused: true, reason: "owner-opened-elsewhere" });
@@ -5778,7 +5958,10 @@ describe.skipIf(process.platform !== "darwin")(
           features: { settings: { available: false }, release: { available: false } },
         },
       });
-      await expect(release()).rejects.toThrow("control-outcome-unconfirmed");
+      await expect(release()).resolves.toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+      });
       expect(await assignment()).toMatchObject({
         candidates: [
           {
@@ -6162,19 +6345,24 @@ describe.skipIf(process.platform !== "darwin")(
       const releaseSettingsId = randomUUID();
       claim(releaseSettingsId, "settings", before.runtimeBootId);
       dispatchManagedCommand(data, releaseSettingsId);
+      const refusal = { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed };
       expect(await capabilities()).toMatchObject({
-        body: { returnToTerminal: true, features: { release: { available: true } } },
+        body: { returnToTerminal: true, features: { release: refusal } },
+      });
+      expect(await release()).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: refusal.reason,
+      });
+      expect(host.read(sessionId).work.find((entry) => entry.id === item)).toMatchObject({
+        status: "unknown",
+      });
+      finishManagedCommand(data, releaseSettingsId, { accepted: false, controlOutcome: "unknown" });
+      host.update(sessionId, (state) => {
+        const unknown = state.work.find((entry) => entry.id === item)!;
+        unknown.status = "cancelled";
+        unknown.outcomeUnconfirmed = true;
       });
       expect(await release()).toMatchObject({ accepted: true, completed: true });
-      expect(host.read(sessionId).work.find((entry) => entry.id === item)).toMatchObject({
-        status: "cancelled",
-        outcomeUnconfirmed: true,
-      });
-      expect(await receipt(releaseSettingsId)).toMatchObject({
-        status: "unknown",
-        completionObserved: false,
-        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
-      });
       expect(await plugin(CLAUDE_BRIDGE_PATHS.reconnect, reconnect)).toMatchObject({
         status: 409,
         body: { error: "bridge-lease-expired", reason: "session-already-managed" },

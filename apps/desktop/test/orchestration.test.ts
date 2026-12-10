@@ -8870,9 +8870,16 @@ describe("orchestration service", () => {
     function claudeTerminalWorker() {
       const workerId = "claude-other";
       const { lanes, calls, lives } = host();
+      let leasePending = false;
       const bridge = {
-        claimsExecution: (id: string) => lives.get(id)?.executionLocation === "terminal",
-        live: (id: string) => lives.get(id),
+        claimsExecution: (id: string) =>
+          (id === workerId && leasePending) || lives.get(id)?.executionLocation === "terminal",
+        live: (id: string) =>
+          lives.get(id) ?? {
+            executionLocation: null,
+            reason: "claude-terminal-disconnected",
+            status: "unsupported",
+          },
         terminalHandoverSource: () => undefined,
         leadToolsReady: () => null,
       } as unknown as ClaudeBridge;
@@ -8907,7 +8914,15 @@ describe("orchestration service", () => {
           queueEnabled: status === "running",
           terminalSend: true,
         });
-      return { workerId, lanes, calls, connect };
+      return {
+        workerId,
+        lanes,
+        calls,
+        connect,
+        claimBeforeSnapshot: () => {
+          leasePending = true;
+        },
+      };
     }
 
     it("omits a connected Claude terminal Worker and rejects direct assignment", async () => {
@@ -8921,8 +8936,8 @@ describe("orchestration service", () => {
       expect(orchestration.registry.leadOfLane(workerId)).toBeNull();
     });
 
-    it("rejects a Claude terminal Worker connected while assignment is being confirmed", async () => {
-      const { workerId, lanes, connect } = claudeTerminalWorker();
+    it("rejects a Claude terminal Worker with a newly claimed lease before the first snapshot while assignment is being confirmed", async () => {
+      const { workerId, lanes, claimBeforeSnapshot } = claudeTerminalWorker();
       const readRole = lanes.projectAgentRole!;
       const checkingLead = Promise.withResolvers<void>();
       const finish = Promise.withResolvers<void>();
@@ -8937,7 +8952,7 @@ describe("orchestration service", () => {
       const pending = assignWorker(orchestration, workerId);
       const rejected = expect(pending).rejects.toThrow(codes.claudeOwnerBusy);
       await checkingLead.promise;
-      connect();
+      claimBeforeSnapshot();
       finish.resolve();
       await rejected;
       expect(orchestration.registry.leadOfLane(workerId)).toBeNull();

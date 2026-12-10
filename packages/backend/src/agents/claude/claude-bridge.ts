@@ -491,11 +491,11 @@ export class ClaudeBridge {
     this.assertRegistryValid();
     this.#assertLegacySettled(id);
     const connection = this.#connections.get(id);
-    return projectTerminalHandoverSource(
+    const source = projectTerminalHandoverSource(
       this.options.dataDir,
       row,
       handoverRequestId,
-      !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
+      !row.revoked && this.holdsLeadEndpoint(id),
       this.#reportQueue(id),
       this.#revision,
       this.#lastConnectionLease.get(row),
@@ -503,6 +503,9 @@ export class ClaudeBridge {
         ? connection.snapshot?.model
         : this.#terminalExitModels.get(row.bindingId),
     );
+    // Compatibility: A bound legacy lead can migrate explicitly after its terminal exits.
+    if (!row.revoked) source.legacyLead = this.options.lead?.legacyLeadMigrationOwner?.(row.target);
+    return source;
   }
 
   remoteTerminalExitSource(id: string): ClaudeTerminalExitSource | undefined {

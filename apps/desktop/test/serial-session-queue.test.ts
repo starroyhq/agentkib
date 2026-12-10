@@ -46,6 +46,9 @@ import {
   DshHostQueue,
   routeDshHostQueue,
 } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import type { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
+import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
+import { capturePersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
   DshIdleAdmission,
   idlePromptReply,
@@ -281,6 +284,7 @@ function codexReports(
   );
   return {
     serial: queue.serial,
+    list: (quotaHeld: boolean) => queue.list(f.sessionId, 100, true, () => quotaHeld),
     queue: (text: string, report?: { beforeDispatch(): void }) =>
       queue.control(
         {
@@ -302,6 +306,160 @@ function codexReports(
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
   const unknownCodexAttempt = { reconcile: async () => ({ outcome: "unknown" as const }) };
+
+  it.each([
+    ["devin", undefined],
+    ["antigravity", undefined],
+    ["deepseek-harness", undefined],
+    ["codex", unknownCodexAttempt],
+  ] as const)(
+    "keeps %s pending work paused after a person stops and releases a prepared permit",
+    async (agent, codex) => {
+      const f = await fixture(agent, codex);
+      await f.control()("queue-add", { text: "First" });
+      await f.control()("queue-add", { text: "Second" });
+      const first = await f.prepare();
+
+      f.queue.stopUserQueue(f.sessionId);
+
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: true,
+        requiresResume: true,
+        reason: "cancelled",
+        data: [{ id: first.itemId, status: "pending" }, { status: "pending" }],
+      });
+      await expect(f.queue.schedule(first)).rejects.toThrow("schedule-permit-unavailable");
+      expect(f.requests).toEqual([]);
+      const reopened = f.open("new-boot");
+      expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+      expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+      const resumed = await f.prepare(reopened);
+      expect(resumed.itemId).toBe(first.itemId);
+      expect(resumed.permitId).not.toBe(first.permitId);
+      expect(await reopened.schedule(resumed)).toMatchObject({ accepted: true });
+      expect(await reopened.schedule(await f.prepare(reopened))).toMatchObject({ accepted: true });
+      expect(f.requests).toHaveLength(2);
+      expect(reopened.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
+    },
+  );
+
+  it("only pauses with pending work and preserves a stronger settings pause", async () => {
+    const f = await fixture();
+    const scope = f.queue.scope(f.sessionId)!;
+    f.queue.stopUserQueue(f.sessionId);
+    expect(f.queue.stateStore.peek(scope.key)).toBeNull();
+
+    await f.control()("queue-add", { text: "First" });
+    await f.queue.schedule({
+      operation: "schedule-pause",
+      sessionId: f.sessionId,
+      requestId: randomUUID(),
+      runtimeBootId: f.queue.bootId,
+      deviceId: "device-a",
+      reason: "unsupported-model",
+    });
+    f.queue.stopUserQueue(f.sessionId);
+    expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "unsupported-model" });
+    await f.queue.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
+    expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "cancelled" });
+    expect(await f.control()("queue-resume")).toMatchObject({ accepted: true });
+    expect(await f.queue.scheduleList()).toMatchObject([
+      { paused: false, next: expect.anything() },
+    ]);
+  });
+
+  it("keeps a fenced Codex add unconfirmed when the person stops before native start", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    await f.control()("queue-add", { text: "In flight" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, dispatch, _restrict, _item, assertCurrent) => {
+      dispatch();
+      f.queue.stopUserQueue(f.sessionId);
+      expect(assertCurrent).toThrow("schedule-paused");
+      return { accepted: false, controlOutcome: "unknown" };
+    });
+    expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "cancelled",
+      data: [{ id: first.itemId, requestId: first.requestId, status: "unknown" }],
+    });
+    await expect(f.control()("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
+  });
+
+  it("shows the stronger Codex quota hold and retains the stop after quota recovers", async () => {
+    const f = await fixture("codex", unknownCodexAttempt);
+    const { service } = reportPump(f, () => "workspace");
+    try {
+      const host = codexReports(f, service);
+      await host.queue("Next");
+      expect(await host.list(true)).toMatchObject({
+        paused: true,
+        reason: "usage-limit",
+        requiresResume: false,
+      });
+      host.serial.stopUserQueue(f.sessionId);
+      expect(await host.list(true)).toMatchObject({ paused: true, reason: "usage-limit" });
+      expect(await host.list(false)).toMatchObject({
+        paused: true,
+        reason: "cancelled",
+        requiresResume: true,
+      });
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("uses the DSH native stop's dispatch signal and skips forwarded stops", async () => {
+    const f = await fixture("deepseek-harness");
+    await f.control()("queue-add", { text: "Next" });
+    const atStop: Array<boolean> = [];
+    const native = vi.fn(async (value: Record<string, unknown>) => {
+      if (value.operation === "queue-list") return { data: [] };
+      capturePersonStop(String(value.requestId))?.();
+      atStop.push(f.queue.list(f.sessionId).paused);
+      return { accepted: true };
+    });
+    let capable = true;
+    const bridge = {
+      request: native,
+      handles: (id: string) => id === f.sessionId,
+      sessionOperations: new Map([["stop", native]]),
+      supportsIdlePrompt: () => capable,
+      live: () => ({ status: "idle", executionLocation: "terminal", queuedCount: 0 }),
+    } as unknown as DshBridge;
+    const dsh = new DshHostQueue(f.queue, bridge);
+    const forwarded = vi.fn();
+    const provider = new DshSessionProvider(bridge, forwarded, (request, delegated) =>
+      dsh.request(request, delegated),
+    );
+    const stop = (requestId: string) => ({
+      operation: "stop" as const,
+      sessionId: f.sessionId,
+      requestId,
+      turnId: "native-turn",
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: 4,
+      experimentalEnabled: true,
+    });
+    await provider.orchestrationRequest(stop(randomUUID()), true);
+    await provider.request(stop(randomUUID()));
+    expect(atStop).toEqual([false, true]);
+    expect(forwarded.mock.calls).toEqual([
+      [f.sessionId, "stop"],
+      [f.sessionId, "stop", true],
+    ]);
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "cancelled",
+      data: [{ text: "Next" }],
+    });
+    const list = () => dsh.request({ operation: "queue-list", sessionId: f.sessionId });
+    capable = false;
+    expect(await list()).toMatchObject({ paused: true, reason: "queue-unavailable" });
+    capable = true;
+    expect(await list()).toMatchObject({ paused: true, reason: "cancelled" });
+  });
 
   it.each([
     ["devin", undefined],
@@ -1663,9 +1821,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       text: "host input",
     });
     await expect(dsh.live(f.sessionId)).resolves.toEqual(live);
+    await expect(dsh.request(request("capabilities"))).resolves.toEqual({ features: {} });
     await expect(dsh.request(request("queue-add"))).resolves.toEqual({ native: true });
 
     supportsIdlePrompt.mockReturnValue(true);
+    await expect(dsh.request(request("capabilities"))).resolves.toMatchObject({
+      features: { "stop-pauses-queue": { available: true } },
+    });
     await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
       sendEnabled: true,
       queueEnabled: true,

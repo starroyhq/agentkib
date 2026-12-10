@@ -1,5 +1,6 @@
 import type {
   ClaudeCommandEntry,
+  REMOTE_CAPABILITIES,
   SessionCommandMenu,
   SessionExecution,
   SessionFeedback,
@@ -24,6 +25,7 @@ export interface SessionCapabilities {
   reason?: string;
   /** Use with the projected reconcile and queue-resume capabilities. */
   schedule?: SessionSchedule;
+  /** Compatibility: Older hosts omit the stop-pauses-queue feature. */
   features: Partial<
     Record<
       | SessionAction
@@ -41,6 +43,7 @@ export interface SessionCapabilities {
       | "resources"
       | "send"
       | "stop"
+      | typeof REMOTE_CAPABILITIES.session.stopPausesQueue
       | "files"
       | "usage",
       { available: boolean; reason?: string; attachmentKinds?: { image: boolean; files: boolean } }

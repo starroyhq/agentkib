@@ -2786,7 +2786,7 @@ export function useSessionController<Words extends ControllerWords>(
       : c.unknown;
   const sourceTitle = (id: string) => {
     const source = sessions.find((s) => s.id === id);
-    return source ? displaySessionTitle(source.title, t.untitled) : id;
+    return source ? displaySessionTitle(source.title, t.untitled) : desktop ? id : undefined;
   };
   const dshStatus =
     current?.agent === "deepseek-harness" && live?.sessionId === selected

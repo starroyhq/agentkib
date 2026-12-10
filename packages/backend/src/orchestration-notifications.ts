@@ -1,10 +1,22 @@
 import type { Lane, Lead } from "./orchestration-registry";
 import { isObject, type WorkerLimit } from "./orchestration-worker-state";
 import {
-  leadReportWait,
+  leadReportWaitTimings,
+  summarizeLeadReportWait,
   type LeadReportWait,
   type QueuedReportTiming,
 } from "./orchestration/lead-report-wait";
+import { pendingReportSources } from "./orchestration/report-sources";
+import {
+  catalogAliasOwners,
+  indexedSessionAliases,
+  isCatalogAliasRow,
+} from "./sessions/catalog-aliases";
+import {
+  CATALOG_LEAD_SUMMARIES,
+  catalogSummaryIdentity,
+  type CatalogLeadSummaries,
+} from "./sessions/catalog-lead-summaries";
 import { waitingItems } from "./worker-report-parts";
 
 /** A session's part in delegation, as session lists show it. */
@@ -27,8 +39,20 @@ export type SessionRole =
 /** Marks catalog rows that are Project Agents or their Workers; the rest pass unchanged. */
 export function projectCatalogRoles(
   rows: unknown[],
-  orchestration?: { roles(hiddenAssignments: Set<string>): Map<string, SessionRole> },
-): { sessions: unknown[]; orchestrationUnavailable?: true } {
+  orchestration?: {
+    roles(hiddenAssignments: Set<string>): Map<string, SessionRole>;
+    catalogLeadSummaries?(
+      rows: readonly unknown[],
+      leadRows: ReadonlyMap<string, string | null>,
+      aliases: ReadonlyMap<string, string | null>,
+    ): CatalogLeadSummaries;
+  },
+  verifiedAliases?: ReadonlyMap<string, string | null>,
+): {
+  sessions: unknown[];
+  orchestrationUnavailable?: true;
+  [CATALOG_LEAD_SUMMARIES]?: CatalogLeadSummaries;
+} {
   let roles: Map<string, SessionRole>;
   const hiddenAssignments = new Set<string>();
   try {
@@ -39,21 +63,61 @@ export function projectCatalogRoles(
     return { sessions: rows, orchestrationUnavailable: true };
   }
   if (!roles.size && !hiddenAssignments.size) return { sessions: rows };
+  const aliases = verifiedAliases ?? catalogAliasOwners(rows);
+  const leadRows = new Map<string, string | null>();
   const sessions = rows.map((session) => {
-    if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-    const row = session as Record<string, unknown>;
-    const ids = [
-      row.id,
-      row.indexedSessionId,
-      ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
-    ].filter((id): id is string => typeof id === "string");
-    const role = ids.map((id) => roles.get(id)).find(Boolean);
-    if (role) return { ...row, orchestration: role };
-    if (ids.some((id) => hiddenAssignments.has(id)))
-      return { ...row, orchestrationDeleteProtected: true };
-    return row;
+    if (!isObject(session) || !isCatalogAliasRow(session)) return session;
+    const ids = catalogRowIdentities(session, aliases);
+    const assignment = ids.find((id) => roles.has(id));
+    if (assignment !== undefined) {
+      const role = roles.get(assignment)!;
+      const identity = role.role === "lead" ? catalogSummaryIdentity(session) : undefined;
+      if (identity) leadRows.set(assignment, leadRows.has(assignment) ? null : identity);
+      return { ...session, orchestration: role };
+    }
+    // An ambiguous identity cannot establish a role, but must preserve the deletion gate.
+    if (
+      ids.some((id) => hiddenAssignments.has(id)) ||
+      indexedSessionAliases(session).some(
+        (alias) =>
+          aliases.get(alias) === null && (roles.has(alias) || hiddenAssignments.has(alias)),
+      )
+    ) {
+      return { ...session, orchestrationDeleteProtected: true };
+    }
+    return session;
   });
-  return { sessions };
+  const summaries = leadRows.size
+    ? orchestration.catalogLeadSummaries?.(rows, leadRows, aliases)
+    : undefined;
+  return { sessions, ...(summaries?.length && { [CATALOG_LEAD_SUMMARIES]: summaries }) };
+}
+
+function catalogRowIdentities(
+  row: { id: string; indexedSessionId?: unknown; indexedSessionIds?: unknown },
+  aliases: ReadonlyMap<string, string | null>,
+): string[] {
+  return [row.id, ...indexedSessionAliases(row).filter((alias) => aliases.get(alias) === row.id)];
+}
+
+function catalogWorkerBindings(
+  rows: readonly unknown[],
+  aliases: ReadonlyMap<string, string | null>,
+) {
+  const key = (id: string, agent: unknown, workspace: unknown) =>
+    JSON.stringify([id, agent, workspace]);
+  const bindings = new Map<string, string | null>();
+  for (const row of rows) {
+    if (!isObject(row) || !isCatalogAliasRow(row)) continue;
+    const identity = catalogSummaryIdentity(row);
+    if (!identity) continue;
+    for (const id of catalogRowIdentities(row, aliases)) {
+      const binding = key(id, row.agent, row.workspace_id);
+      const prior = bindings.get(binding);
+      bindings.set(binding, prior === undefined || prior === identity ? identity : null);
+    }
+  }
+  return (lane: Lane) => bindings.get(key(lane.sessionId, lane.agent ?? "codex", lane.workspaceId));
 }
 
 export type WorkerNotificationKind = "completed" | "failed" | "approval" | "question";
@@ -72,6 +136,7 @@ type NotificationSource = {
   leadEnabled(sessionId: string): boolean;
   workerEnabled(agent: Lane["agent"]): boolean;
   inAssignedWorkspace(lane: Lane, live?: Live): boolean;
+  matchesAssignedWorkspace(lane: Lane): boolean;
   leadReachable(sessionId: string): boolean;
   leadLimitNeedsUser(sessionId: string): boolean;
   managedLeadNeedsUser(sessionId: string): boolean | undefined;
@@ -224,6 +289,50 @@ export class OrchestrationNotifications {
     return roles;
   }
 
+  catalogLeadSummaries(
+    rows: readonly unknown[],
+    leadRows: ReadonlyMap<string, string | null>,
+    aliases: ReadonlyMap<string, string | null>,
+  ): CatalogLeadSummaries {
+    const bindWorker = catalogWorkerBindings(rows, aliases);
+    const summaries: CatalogLeadSummaries = [];
+    for (const [leadId, catalogId] of leadRows) {
+      if (!catalogId) continue;
+      const lead = this.source.lead(leadId);
+      if (!lead) continue;
+      const bindings = new Map<string, string>();
+      for (const lane of lead.lanes) {
+        const id = bindWorker(lane);
+        if (id && this.source.matchesAssignedWorkspace(lane)) bindings.set(lane.id, id);
+      }
+      const resolveSources = (laneIds?: readonly string[]) => {
+        if (!laneIds?.length) return;
+        const ids = new Set<string>();
+        for (const laneId of laneIds) {
+          const id = bindings.get(laneId);
+          if (!id) return;
+          ids.add(id);
+        }
+        return [...ids];
+      };
+      summaries.push([
+        catalogId,
+        {
+          workers: [...new Set(bindings.values())],
+          reportSources: pendingReportSources(lead).flatMap((sources) => {
+            const ids = resolveSources(sources);
+            return ids ? [ids] : [];
+          }),
+          waitTimings: this.reportWaitTimings(lead).flatMap((timing) => {
+            const ids = resolveSources(timing.sourceLaneIds);
+            return ids ? [{ ...timing, sourceLaneIds: ids }] : [];
+          }),
+        },
+      ]);
+    }
+    return summaries;
+  }
+
   authorizedReportWait(sessionId: string, workspaceIds?: readonly string[]) {
     const lead = this.source.lead(sessionId);
     if (!lead || !this.source.leadEnabled(sessionId)) return;
@@ -242,6 +351,10 @@ export class OrchestrationNotifications {
   }
 
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined {
+    return summarizeLeadReportWait(this.reportWaitTimings(lead), visibleLaneIds);
+  }
+
+  private reportWaitTimings(lead: Lead) {
     try {
       const id = lead.sessionId;
       const unavailableSince = this.source.leadReachable(id)
@@ -249,22 +362,18 @@ export class OrchestrationNotifications {
         : (this.#unavailableSince.get(id) ?? Date.now());
       if (unavailableSince === undefined) this.#unavailableSince.delete(id);
       else this.#unavailableSince.set(id, unavailableSince);
-      return leadReportWait(
-        lead,
-        {
-          unavailableSince,
-          manualQuota: () => this.source.leadLimitNeedsUser(lead.sessionId),
-          terminalWait: () =>
-            this.source.queuedReportTiming(
-              lead.sessionId,
-              new Set(lead.reportDeliveries?.map(({ reportId }) => reportId)),
-            ),
-        },
-        visibleLaneIds,
-      );
+      return leadReportWaitTimings(lead, {
+        unavailableSince,
+        manualQuota: () => this.source.leadLimitNeedsUser(lead.sessionId),
+        terminalWait: () =>
+          this.source.queuedReportTiming(
+            lead.sessionId,
+            new Set(lead.reportDeliveries?.map(({ reportId }) => reportId)),
+          ),
+      });
     } catch {
       // An unreadable report queue cannot establish that the Lead needs attention.
-      return undefined;
+      return [];
     }
   }
 

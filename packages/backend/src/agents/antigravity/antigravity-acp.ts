@@ -24,7 +24,7 @@ export interface AcpMcpServer {
   headers: { name: string; value: string }[];
 }
 export class AcpUndispatchedError extends Error {
-  constructor(reason = "session-compacting") {
+  constructor(readonly reason = "session-compacting") {
     super(reason);
   }
 }

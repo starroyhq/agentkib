@@ -92,7 +92,7 @@ type ReaderSession = ReadState["session"] &
     sessions?: ConversationSessionSummary[];
     choose?: (sessionId: string) => Promise<void> | void;
     displaySessionTitle?: (title: string | null | undefined, untitled: string) => string;
-    sourceTitle: (id: string) => string;
+    sourceTitle: (id: string) => string | undefined;
     earlier?: History["loadEarlier"];
     historyDetailTurnId?: string;
     loadingEarlier?: boolean;
@@ -599,7 +599,13 @@ export function SessionReader({
             <SessionDetailHeader
               locale={locale}
               session={current}
-              forkTitle={forkSource ? session.sourceTitle(forkSource.id) : t.untitled}
+              forkTitle={
+                forkSource
+                  ? session.sourceTitle(forkSource.id)
+                  : kind === "desktop"
+                    ? t.untitled
+                    : undefined
+              }
               sourceTitle={session.sourceTitle}
               banner={inlineBanner}
               executionMode={selectedLive?.executionMode}

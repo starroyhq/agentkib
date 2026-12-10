@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState, type ReactNode } from "react";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "../../desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopSessionOperations } from "./desktop-session-operations";
@@ -9,6 +9,7 @@ import { SessionPanelsContext } from "@agentkib/session-ui";
 import { claudeConnectionCopy } from "@agentkib/session-ui";
 import { sessionProviderDeclaration } from "@agentkib/web-client";
 import { conversationWords } from "@/core/i18n";
+import { useSessionViewStore } from "../../../session-view-store";
 import type { SessionController } from "../../desktop-session-controller";
 let session: SessionController;
 vi.mock("../../desktop-session-context", () => ({ useSession: () => session }));
@@ -71,6 +72,12 @@ function setManage(manage: boolean) {
 }
 beforeEach(() => {
   document.documentElement.dataset.platform = "macos";
+  useSessionViewStore.setState({
+    workerDrawerOpen: false,
+    workerDrawerFocusTick: 0,
+    workerDrawerAvailability: undefined,
+    activeSessionProjectAgent: undefined,
+  });
   vi.stubGlobal("agentkibDesktop", { claude: { request: requestBridge } });
   requestBridge.mockReset();
   navigate.mockReset();
@@ -515,5 +522,101 @@ describe("registered host settings", () => {
     } finally {
       restoreClipboard();
     }
+  });
+});
+
+describe("P28 compactDrawerMode drawer-visibility gate (P29 Row E / U140)", () => {
+  const leadWithWorker = {
+    lead: {
+      sessionId: "session",
+      paused: true,
+      reason: "user-paused",
+      scope: { approvals: [], answers: false, maxAutoTurns: 25, stallMinutes: 10 },
+      pendingReports: 0,
+      workers: [
+        {
+          sessionId: "w-1",
+          name: "worker-1",
+          title: "存量 Worker 任务",
+          status: "idle",
+        },
+      ],
+    },
+  };
+
+  it("enables compactDrawerMode and shows drawer jump row only when the bottom drawer is visible", async () => {
+    requestBridge.mockResolvedValue(leadWithWorker);
+    render(<View />);
+    const jump = await screen.findByRole("button", { name: /左侧抽屉查看/ });
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).not.toBeNull();
+    expect(document.querySelector('[data-worker-row="w-1"]')).toBeNull();
+
+    fireEvent.click(jump);
+    expect(useSessionViewStore.getState().workerDrawerOpen).toBe(true);
+    expect(useSessionViewStore.getState().workerDrawerFocusTick).toBe(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  async function renderLoadedLeadPanel() {
+    let resolveLead!: (value: typeof leadWithWorker) => void;
+    const leadPromise = new Promise<typeof leadWithWorker>((resolve) => {
+      resolveLead = resolve;
+    });
+    requestBridge.mockImplementation((input: { operation?: string }) =>
+      input?.operation === "lead-status" ? leadPromise : Promise.resolve({}),
+    );
+    render(<View />);
+    await act(async () => {
+      resolveLead(leadWithWorker);
+      await leadPromise;
+    });
+  }
+
+  async function expectFullWorkerRowWithRemoveAction() {
+    const workerRow = screen.getByRole("button", { name: "worker-1" });
+    expect(workerRow).toBeVisible();
+    expect(workerRow).toHaveAttribute("data-worker-row", "w-1");
+    expect(workerRow.querySelector("[data-worker-status-slot]")).toHaveTextContent("空闲");
+    expect(document.querySelector('[data-project-agent-narrowed="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+
+    const moreActions = screen.getByRole("button", { name: "worker-1 更多操作" });
+    expect(moreActions).toBeVisible();
+    await act(async () => {
+      fireEvent.click(moreActions);
+    });
+    const removeItem = screen.getByRole("menuitem", { name: "移出" });
+    expect(removeItem).toBeVisible();
+    expect(removeItem).not.toHaveAttribute("aria-disabled", "true");
+  }
+
+  it("omits compactDrawerMode and drawer jump row when current session projects projectAgent.lead === false (P29 Row E)", async () => {
+    session.current = {
+      ...session.current!,
+      agent: "antigravity",
+      projectAgent: { lead: false, worker: false },
+    } as SessionController["current"];
+
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
+  });
+
+  it("omits compactDrawerMode and drawer jump row when activeSessionProjectAgent reports lead === false", async () => {
+    session.current = { ...session.current!, agent: "antigravity" };
+    useSessionViewStore.setState({
+      activeSessionProjectAgent: { sessionId: session.selected, lead: false, worker: false },
+    });
+
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
+  });
+
+  it("omits compactDrawerMode and drawer jump row when SessionDirectory reports drawer is hidden", async () => {
+    useSessionViewStore.setState({
+      workerDrawerAvailability: { sessionId: session.selected, visible: false },
+    });
+
+    await renderLoadedLeadPanel();
+    await expectFullWorkerRowWithRemoveAction();
   });
 });

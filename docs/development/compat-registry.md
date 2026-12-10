@@ -262,8 +262,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- |
-| [client.dart 的限流等待](https://github.com/starroyhq/agentkib-flutter/blob/4a7eb09925ab602ddea60300b1fd2296e2c97bb0/packages/agentkib_client/lib/src/client.dart#L4430-L4441) | 老主机用尽请求配额后可能省略 `Retry-After`，手机用固定窗口等待。 | 0.35.0 以前的主机 | **可删。** 在 0.35.0 上核对 `rate_limited` 带 `Retry-After`，保留对代理或临时网络异常的安全退避。 |
-| [conversation_menu.dart 的旧主机菜单回退](https://github.com/starroyhq/agentkib-flutter/blob/4a7eb09925ab602ddea60300b1fd2296e2c97bb0/lib/conversations/conversation_menu.dart#L88-L100) | 会话目录省略 `projectAgent` 时，手机允许进入项目 Agent 页再向主机核对。 | 0.35.0 以前的主机 | **可删。** 核对 0.35.0 会话目录给受支持和不受支持的会话都提供能力声明，由手机按声明决定入口。 |
+| 手机仓库 `packages/agentkib_client/lib/src/client.dart` 的限流等待 | 老主机用尽请求配额后可能省略 `Retry-After`，手机用固定窗口等待。 | 0.35.0 以前的主机 | **可删。** 在 0.35.0 上核对 `rate_limited` 带 `Retry-After`，保留对代理或临时网络异常的安全退避。 |
+| 手机仓库 `lib/conversations/conversation_menu.dart` 的旧主机菜单回退 | 会话目录省略 `projectAgent` 时，手机允许进入项目 Agent 页再向主机核对。 | 0.35.0 以前的主机 | **可删。** 核对 0.35.0 会话目录给受支持和不受支持的会话都提供能力声明，由手机按声明决定入口。 |
 
 ## V1 interrupted-work records
 

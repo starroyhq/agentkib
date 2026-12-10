@@ -96,7 +96,7 @@ Cursor、OpenCode、OpenClaw、Hermes 和 Grok Build 也可查看本机已有的
 
 电脑分别限制实时连接、线路检测和普通请求，让手机远程访问更稳定，并在触发限流时告诉手机多久后再试。[手机访问指南](docs/remote/phone-access.md)
 
-使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 会话 → 通知」选择提醒类别、设置勿扰时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
+使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 会话 → 通知」选择提醒类别、设置安静时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
 
 iPhone 实时活动的会话标题只放在加密载荷中。[手机访问指南](docs/remote/phone-access.md)
 

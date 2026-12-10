@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { isLiveSessionAgent, type LiveSessionAgent } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   beginManagedLedgerWrite,
@@ -10,15 +11,19 @@ import {
 
 const slotIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 const timeSchema = z.number().int().nonnegative();
+const storageScopeSchema = z.enum(["provider-default", "session-slot"]);
+type ManagedBindingStorageScope = z.infer<typeof storageScopeSchema>;
+const absolutePath = z.string().refine((value) => path.isAbsolute(value) && !value.includes("\0"));
 const identityFields = z.object({
   sessionId: z.string().min(1),
-  provider: z.literal("antigravity"),
+  provider: z.custom<LiveSessionAgent>(isLiveSessionAgent),
   nativeId: z.string().min(1),
   slotId: slotIdSchema.nullable(),
-  verifiedCwd: z.string().refine((cwd) => path.isAbsolute(cwd) && !cwd.includes("\0")),
+  verifiedCwd: absolutePath,
   workspaceId: z.string().min(1),
+  workspaceRoot: absolutePath.nullable(),
   hostId: z.string().min(1),
-  storageScope: z.enum(["provider-default", "agy-slot"]),
+  storageScope: storageScopeSchema,
   ownershipMode: z.enum(["agentkib-managed", "imported-copy", "compat-default"]),
 });
 const validStorage = ({ storageScope, slotId }: z.infer<typeof identityFields>) =>
@@ -32,7 +37,8 @@ export type ManagedBinding = z.infer<typeof rowSchema>;
 type BindingScope = Pick<ManagedBindingIdentity, "sessionId" | "hostId" | "provider">;
 
 const columns = `session_id AS sessionId, provider, native_id AS nativeId, slot_id AS slotId,
-  verified_cwd AS verifiedCwd, workspace_id AS workspaceId, host_id AS hostId,
+  verified_cwd AS verifiedCwd, workspace_id AS workspaceId,
+  workspace_root AS workspaceRoot, host_id AS hostId,
   storage_scope AS storageScope, ownership_mode AS ownershipMode,
   created_at AS createdAt, retired_at AS retiredAt`;
 
@@ -44,6 +50,7 @@ const schema = `
     slot_id TEXT,
     verified_cwd TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
+    workspace_root TEXT,
     host_id TEXT NOT NULL,
     storage_scope TEXT NOT NULL,
     ownership_mode TEXT NOT NULL,
@@ -143,6 +150,7 @@ function sameIdentity(stored: ManagedBinding, incoming: ManagedBindingIdentity) 
     stored.slotId === incoming.slotId &&
     stored.verifiedCwd === incoming.verifiedCwd &&
     stored.workspaceId === incoming.workspaceId &&
+    stored.workspaceRoot === incoming.workspaceRoot &&
     stored.ownershipMode === incoming.ownershipMode
   );
 }
@@ -191,9 +199,9 @@ export function registerManagedBinding(
 
       database
         .prepare(`INSERT INTO managed_bindings (
-        session_id, provider, native_id, slot_id, verified_cwd, workspace_id, host_id,
+        session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
         storage_scope, ownership_mode, created_at, retired_at)
-        VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$hostId,
+        VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
           $storageScope,$ownershipMode,$createdAt,NULL)`)
         .run({ ...identity, createdAt });
       return { status: "created", binding: { ...identity, createdAt, retiredAt: null } };
@@ -204,12 +212,16 @@ export function registerManagedBinding(
 }
 
 /** Count every owner, including unknown future rows. Cleanup must protect unverifiable slots. */
-export function readManagedSlotOwners(dataDir: string, storageScope: string, slotId: string) {
+export function readManagedSlotOwners(
+  dataDir: string,
+  storageScope: ManagedBindingStorageScope,
+  slotId: string,
+) {
   const slot = slotIdSchema.parse(slotId);
-  const counts = { active: 0, retired: 0, unverified: 0 };
+  const counts = { status: "available" as const, active: 0, retired: 0, unverified: 0 };
   return (
     withManagedLedgerReader(dataDir, (database) => {
-      if (!tableExists(database)) return counts;
+      if (!tableExists(database)) return null;
       const rows = database
         .prepare(`SELECT ${columns} FROM managed_bindings
       WHERE storage_scope=? AND slot_id=?`)
@@ -221,7 +233,7 @@ export function readManagedSlotOwners(dataDir: string, storageScope: string, slo
         else counts.retired++;
       }
       return counts;
-    }) ?? counts
+    }) ?? { status: "unavailable" as const }
   );
 }
 

@@ -17,6 +17,7 @@ import {
   retireManagedBinding,
   type ManagedBindingIdentity,
 } from "../../../packages/backend/src/sessions/managed-bindings";
+import { canonicalize } from "../../../packages/backend/src/paths";
 import { BackendStore } from "../../../packages/backend/src/store";
 
 const roots: string[] = [];
@@ -32,8 +33,9 @@ function fixture() {
     slotId: "slot-a",
     verifiedCwd: cwd,
     workspaceId: "workspace-a",
+    workspaceRoot: cwd,
     hostId: managedBindingHostId("fixture-conversation-salt"),
-    storageScope: "agy-slot",
+    storageScope: "session-slot",
     ownershipMode: "agentkib-managed",
   };
   return { dir, binding, file: path.join(dir, "codex-managed", "executions.sqlite") };
@@ -45,15 +47,12 @@ afterEach(() => {
 it("leaves reads and the previous ledger format usable across upgrade and downgrade", () => {
   const { dir, binding, file } = fixture();
   expect(readManagedBinding(dir, binding)).toEqual({ status: "missing" });
-  expect(readManagedSlotOwners(dir, "agy-slot", "slot-a")).toEqual({
-    active: 0,
-    retired: 0,
-    unverified: 0,
-  });
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({ status: "unavailable" });
   expect(existsSync(file)).toBe(false);
 
   saveManagedRecord(dir, { id: "old-codex", title: "Before" });
   expect(readManagedBinding(dir, binding)).toEqual({ status: "missing" });
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({ status: "unavailable" });
   const previousLedger = openManagedLedger(dir)!;
   try {
     expect(previousLedger.prepare("PRAGMA table_info(managed_bindings)").all()).toEqual([]);
@@ -61,6 +60,12 @@ it("leaves reads and the previous ledger format usable across upgrade and downgr
     previousLedger.close();
   }
   expect(registerManagedBinding(dir, binding, 100).status).toBe("created");
+  expect(readManagedSlotOwners(dir, "session-slot", "unused-slot")).toEqual({
+    status: "available",
+    active: 0,
+    retired: 0,
+    unverified: 0,
+  });
   expect(readManagedRecord(dir, "old-codex")).toEqual({ id: "old-codex", title: "Before" });
   saveManagedRecord(dir, { id: "old-codex", title: "During downgrade" });
   expect(readManagedBinding(dir, binding)).toMatchObject({ status: "active", binding });
@@ -78,6 +83,7 @@ it("leaves reads and the previous ledger format usable across upgrade and downgr
       "slot_id",
       "verified_cwd",
       "workspace_id",
+      "workspace_root",
       "host_id",
       "storage_scope",
       "ownership_mode",
@@ -135,7 +141,8 @@ it("protects old-epoch slots even when their bindings reject writes in the new e
   expect(
     registerManagedBinding(dir, { ...newHost, sessionId: "session-b", nativeId: "native-b" }),
   ).toEqual({ status: "conflict" });
-  expect(readManagedSlotOwners(dir, "agy-slot", "slot-a")).toEqual({
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({
+    status: "available",
     active: 1,
     retired: 0,
     unverified: 0,
@@ -162,6 +169,7 @@ it("keeps registration immutable and one-slot-per-session, with a model-neutral 
   const defaultBinding = {
     ...binding,
     sessionId: "default",
+    workspaceRoot: null,
     slotId: null,
     storageScope: "provider-default",
   } as const;
@@ -182,14 +190,15 @@ it("keeps registration immutable and one-slot-per-session, with a model-neutral 
     // Simulate a later release choosing several sessions per slot, with a value unknown to K4.
     db.prepare(`
       INSERT INTO managed_bindings
-      SELECT 'later', provider, 'later-native', slot_id, verified_cwd, workspace_id,
+      SELECT 'later', provider, 'later-native', slot_id, verified_cwd, workspace_id, workspace_root,
              'later-host', storage_scope, 'later-ownership', created_at, 500
       FROM managed_bindings WHERE session_id = ?
     `).run(binding.sessionId);
   } finally {
     db.close();
   }
-  expect(readManagedSlotOwners(dir, "agy-slot", "slot-a")).toEqual({
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({
+    status: "available",
     active: 1,
     retired: 0,
     unverified: 1,
@@ -231,7 +240,8 @@ it("retirement is final before removing the catalog projection and retains slot 
     binding: { retiredAt: 200 },
   });
   expect(registerManagedBinding(dir, binding).status).toBe("retired");
-  expect(readManagedSlotOwners(dir, "agy-slot", "slot-a")).toEqual({
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({
+    status: "available",
     active: 0,
     retired: 1,
     unverified: 0,
@@ -276,6 +286,90 @@ it("pages only active bindings in the selected workspace and leaves schema 15 al
     expect(
       shared.sql.one("SELECT 1 FROM sqlite_master WHERE name='managed_bindings'"),
     ).toBeUndefined();
+  } finally {
+    shared.close();
+  }
+});
+
+it("refuses a binding owned by another live Provider without freeing its slot", () => {
+  const { dir, binding } = fixture();
+  const other = { ...binding, provider: "codex" as const };
+  expect(registerManagedBinding(dir, other).status).toBe("created");
+  expect(readManagedBinding(dir, other)).toMatchObject({ status: "active", binding: other });
+  expect(readManagedBinding(dir, binding)).toEqual({ status: "scope-mismatch" });
+  expect(retireManagedBinding(dir, binding)).toEqual({ status: "scope-mismatch" });
+  expect(registerManagedBinding(dir, { ...binding, sessionId: "second-provider" }).status).toBe(
+    "conflict",
+  );
+  expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toEqual({
+    status: "available",
+    active: 1,
+    retired: 0,
+    unverified: 0,
+  });
+});
+
+it("keeps an early retirement timestamp at or after creation", () => {
+  const { dir, binding } = fixture();
+  expect(registerManagedBinding(dir, binding, 100).status).toBe("created");
+  expect(retireManagedBinding(dir, binding, 90)).toMatchObject({
+    status: "retired",
+    binding: { createdAt: 100, retiredAt: 100 },
+  });
+  expect(readManagedBinding(dir, binding)).toMatchObject({ status: "retired" });
+});
+
+it("advances the workspace cursor past unknown rows, even when a page is empty", () => {
+  const { dir, binding, file } = fixture();
+  registerManagedBinding(dir, binding);
+  registerManagedBinding(dir, { ...binding, sessionId: "session-b", slotId: "slot-b" });
+  const database = new DatabaseSync(file);
+  try {
+    database
+      .prepare("UPDATE managed_bindings SET ownership_mode=? WHERE session_id=?")
+      .run("future-ownership", binding.sessionId);
+  } finally {
+    database.close();
+  }
+  expect(listActiveManagedBindings(dir, { ...binding, limit: 1 })).toEqual({
+    bindings: [],
+    nextSessionId: binding.sessionId,
+  });
+  expect(
+    listActiveManagedBindings(dir, { ...binding, limit: 1, afterSessionId: binding.sessionId }),
+  ).toMatchObject({
+    bindings: [{ sessionId: "session-b" }],
+    nextSessionId: null,
+  });
+});
+
+it("keeps an excluded workspace's binding and slot when fallback re-adds the folder under a new ID", () => {
+  const { dir, binding } = fixture();
+  const shared = new BackendStore(path.join(dir, "agentkib.db"));
+  const root = canonicalize(binding.verifiedCwd);
+  try {
+    const add = () =>
+      shared.workspaces.addWorkspace(
+        shared.workspaces.prepareWorkspace("add", root, { agent_homes: [], agentkib_home: null }),
+        { summary: null, assets: [], error: null },
+      );
+    const original = { ...binding, workspaceId: add(), workspaceRoot: root, verifiedCwd: root };
+    expect(registerManagedBinding(dir, original).status).toBe("created");
+    shared.workspaces.excludeWorkspace(original.workspaceId);
+    expect(shared.workspaces.scopeRegistration(original.workspaceId)).toBeUndefined();
+    const replacement = add();
+    expect(replacement).not.toBe(original.workspaceId);
+    expect(
+      listActiveManagedBindings(dir, { ...original, workspaceId: replacement, limit: 1 }).bindings,
+    ).toEqual([]);
+    expect(readManagedBinding(dir, original)).toMatchObject({
+      status: "active",
+      binding: original,
+    });
+    expect(readManagedSlotOwners(dir, "session-slot", "slot-a")).toMatchObject({
+      status: "available",
+      active: 1,
+    });
   } finally {
     shared.close();
   }

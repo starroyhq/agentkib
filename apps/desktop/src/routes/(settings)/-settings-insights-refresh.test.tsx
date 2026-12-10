@@ -8,6 +8,7 @@ import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { api } from "@/core/api";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { InsightsStatus, RefreshReceipt } from "@/core/types";
+import { insightsKeys } from "@/features/insights/insights-query";
 import { deferred } from "@/test/deferred";
 import { Route } from "./settings";
 
@@ -65,9 +66,8 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-async function renderSettings() {
+async function renderSettings(client = new QueryClient()) {
   await initializeI18n("en-US");
-  const client = new QueryClient();
   const Settings = Route.options.component!;
   if ("preload" in Settings && typeof Settings.preload === "function") await Settings.preload();
   const page = () => (
@@ -192,15 +192,18 @@ it("shows attention and retry when the refresh job fails without provider errors
       },
     ],
   };
-  vi.mocked(api.refreshStatus).mockResolvedValue([
-    {
-      kind: "insights",
-      state: "failed",
-      error: "fixture scan failed",
-    },
-  ]);
-  await renderSettings();
-  expect(await screen.findByText(tr("settings.diagnostics.needsAttention"))).toBeTruthy();
+  const status = deferred<Awaited<ReturnType<typeof api.refreshStatus>>>();
+  vi.mocked(api.refreshStatus).mockReturnValue(status.promise);
+  const client = new QueryClient();
+  const rerender = await renderSettings(client);
+  const completed = client.getQueryCache().find({ queryKey: insightsKeys.refreshJob() })?.promise;
+  expect(completed).toBeDefined();
+  await act(async () => {
+    status.resolve([{ kind: "insights", state: "failed", error: "fixture scan failed" }]);
+    await completed;
+    rerender();
+  });
+  expect(screen.getByText(tr("settings.diagnostics.needsAttention"))).toBeTruthy();
   expect(screen.getByRole("button", { name: tr("sessions.retry") })).toHaveProperty(
     "disabled",
     false,

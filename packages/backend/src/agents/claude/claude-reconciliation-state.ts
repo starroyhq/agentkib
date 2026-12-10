@@ -4,6 +4,13 @@ import type { ClaudeRecord } from "./claude-managed-record";
 import { claudeOwnedWriterUnconfirmed } from "./claude-writer-cleanup";
 
 type Live = Record<string, unknown>;
+export type ClaudeConversationAliaser = (
+  sessionId: string,
+  previousId: string,
+  itemId: string,
+  live: Live,
+) => void;
+
 export type ClaudeConversationPublisher = (
   sessionId: string,
   type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",

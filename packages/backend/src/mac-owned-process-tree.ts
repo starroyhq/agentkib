@@ -3,7 +3,7 @@ import { nativeBindings } from "./native-files";
 
 type Identity = { pid: number; seconds: bigint; micros: bigint };
 export type MacOwnedExitEvidence = Array<[pid: number, seconds: string, micros: string]>;
-type ProcessInfo = { identity: Identity; parent: number; status: number };
+type ProcessInfo = { identity: Identity; parent: number; group: number; status: number };
 const BSD_INFO_SIZE = 136;
 const MAX_PROCESSES = 4096;
 const SZOMB = 5;
@@ -13,6 +13,7 @@ let api:
   | {
       info: (pid: number, flavor: number, arg: bigint, buffer: Buffer, size: number) => number;
       children: (pid: number, buffer: Buffer, size: number) => number;
+      group: (type: number, group: number, buffer: Buffer, size: number) => number;
       errno: () => number;
       clearErrno: () => void;
     }
@@ -30,6 +31,9 @@ function procApi() {
       "int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize)",
     ),
     children: proc.func("int proc_listchildpids(int ppid, void *buffer, int buffersize)"),
+    group: proc.func(
+      "int proc_listpids(uint32_t type, uint32_t group, void *buffer, int buffersize)",
+    ),
     errno: () => ffi.decode(errnoAddress, "int"),
     clearErrno: () => ffi.encode(errnoAddress, "int", 0),
   };
@@ -58,6 +62,7 @@ function info(pid: number): ProcessInfo | null {
   return {
     identity: { pid: foundPid, seconds, micros },
     parent,
+    group: bytes.readUInt32LE(100),
     status,
   };
 }
@@ -71,6 +76,82 @@ function alive(identity: Identity): boolean {
   return current !== null && sameIdentity(current.identity, identity) && current.status !== SZOMB;
 }
 
+function groupLeaderIsReused(root: Identity): boolean {
+  const leader = info(root.pid);
+  return !!leader && leader.group === root.pid && !sameIdentity(leader.identity, root);
+}
+
+export type MacOwnedIdentity = MacOwnedExitEvidence[number];
+
+export function isMacOwnedIdentity(value: unknown): value is MacOwnedIdentity {
+  if (!Array.isArray(value) || value.length !== 3) return false;
+  const [pid, seconds, micros] = value;
+  return (
+    Number.isInteger(pid) &&
+    pid >= 2 &&
+    pid <= 0x7fffffff &&
+    typeof seconds === "string" &&
+    /^[1-9][0-9]{0,19}$/.test(seconds) &&
+    typeof micros === "string" &&
+    /^[0-9]{1,6}$/.test(micros)
+  );
+}
+
+function tuple({ pid, seconds, micros }: Identity): MacOwnedIdentity {
+  return [pid, String(seconds), String(micros)];
+}
+
+/** Read the leader's old process group by kernel identity, not by executable title. */
+export function macOwnedGroupRemainders(
+  root: MacOwnedIdentity,
+  fencedAt: number,
+): MacOwnedExitEvidence {
+  const [group, seconds, micros] = root;
+  const started = BigInt(seconds) * 1_000_000n + BigInt(micros);
+  const fence = BigInt(fencedAt) * 1_000n + 999n;
+  if (fence < started) throw new Error("process group fence predates root");
+  const native = procApi();
+  const buffer = Buffer.alloc(MAX_PROCESSES * 4);
+  native.clearErrno();
+  const bytes = native.group(2, group, buffer, buffer.length); // PROC_PGRP_ONLY
+  if (
+    bytes < 0 ||
+    bytes >= buffer.length ||
+    bytes % 4 !== 0 ||
+    (bytes === 0 && native.errno() !== 0)
+  )
+    throw new Error("process group observation unavailable");
+  const remaining: MacOwnedExitEvidence = [];
+  for (let offset = 0; offset < bytes; offset += 4) {
+    const pid = buffer.readInt32LE(offset);
+    if (pid < 2) throw new Error("invalid process group member");
+    const row = info(pid);
+    if (row?.group !== group || row.status === SZOMB) continue;
+    const birth = row.identity.seconds * 1_000_000n + row.identity.micros;
+    if (pid === group && birth !== started) throw new Error("process group identity changed");
+    if (birth >= started && birth <= fence) remaining.push(tuple(row.identity));
+  }
+  return remaining;
+}
+
+export function stopMacOwnedGroupRemainders(
+  root: MacOwnedIdentity,
+  remaining: MacOwnedExitEvidence,
+): void {
+  const [pid, seconds, micros] = root;
+  if (groupLeaderIsReused({ pid, seconds: BigInt(seconds), micros: BigInt(micros) }))
+    throw new Error("process group identity changed");
+  for (const [pid, seconds, micros] of remaining) {
+    const row = info(pid);
+    if (
+      row?.group === root[0] &&
+      row.identity.seconds === BigInt(seconds) &&
+      row.identity.micros === BigInt(micros)
+    )
+      signal(row.identity, "SIGKILL");
+  }
+}
+
 /** Only the captured kill set can be rechecked, including after the host restarts. */
 export function macOwnedExitConfirmed(value: unknown): boolean {
   if (
@@ -82,19 +163,9 @@ export function macOwnedExitConfirmed(value: unknown): boolean {
     return false;
   const seen = new Set<number>();
   return value.every((row) => {
-    if (!Array.isArray(row) || row.length !== 3) return false;
+    if (!isMacOwnedIdentity(row)) return false;
     const [pid, seconds, micros] = row;
-    if (
-      !Number.isInteger(pid) ||
-      pid < 2 ||
-      pid > 0x7fffffff ||
-      seen.has(pid) ||
-      typeof seconds !== "string" ||
-      !/^[1-9][0-9]{0,19}$/.test(seconds) ||
-      typeof micros !== "string" ||
-      !/^[0-9]{1,6}$/.test(micros)
-    )
-      return false;
+    if (seen.has(pid)) return false;
     seen.add(pid);
     return !alive({ pid, seconds: BigInt(seconds), micros: BigInt(micros) });
   });
@@ -155,8 +226,20 @@ export class MacOwnedProcessTree {
     }
   }
 
+  static rootExitConfirmed(tree: unknown): boolean {
+    try {
+      return tree instanceof MacOwnedProcessTree && !tree.rootRunning();
+    } catch {
+      return false;
+    }
+  }
+
   rootRunning(): boolean {
     return alive(this.#root);
+  }
+
+  rootIdentity(): MacOwnedIdentity {
+    return tuple(this.#root);
   }
 
   refresh(): void {
@@ -206,12 +289,7 @@ export class MacOwnedProcessTree {
         failure ??= error;
       }
       // Incomplete capture or a failed signal never supplies a proof for a later reader.
-      if (failure === undefined)
-        this.#exitEvidence = [...this.#known.values()].map(({ pid, seconds, micros }) => [
-          pid,
-          String(seconds),
-          String(micros),
-        ]);
+      if (failure === undefined) this.#exitEvidence = [...this.#known.values()].map(tuple);
     }
     try {
       await this.#confirmExit(child, Date.now() + 2000);

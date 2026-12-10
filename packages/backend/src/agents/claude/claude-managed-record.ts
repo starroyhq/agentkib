@@ -470,6 +470,10 @@ export function readClaudeRecord(file: string, id: string): ClaudeRecord | null 
   return parseClaudeRecord(JSON.parse(readFileSync(file, "utf8")), id);
 }
 
+export function claudeCatalogResumeSession(record: ClaudeRecord | null): string | undefined {
+  return record && !record.released && !record.fresh ? record.nativeId : undefined;
+}
+
 export function listClaudeRecordIds(directory: string): string[] {
   if (!existsSync(directory)) return [];
   verifyClaudeRecordDirectory(directory, false);

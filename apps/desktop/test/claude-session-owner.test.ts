@@ -440,22 +440,44 @@ describe.skipIf(process.platform === "win32")("Claude session ownership probe", 
     await expect(f.probe.check(nativeId)).resolves.toMatchObject({ source: "registry", pid: 105 });
   });
 
-  it("uses the current SDK registry entry when a live --print worker rewrites its title", async () => {
+  it.each(["agents", "registry"] as const)(
+    "identifies a retitled --print worker through %s",
+    async (source) => {
+      const f = fixture();
+      if (source === "agents") f.agents([{ pid: 105, sessionId: nativeId, kind: "interactive" }]);
+      else f.failAgents();
+      f.process(105, "claude");
+      f.record(105, {
+        entrypoint: "sdk-cli",
+        version: "2.1.337",
+        procStart: undefined,
+        startedAt: Date.parse("2026-10-19T04:52:14.250Z"),
+      });
+      await expect(f.probe.check(nativeId)).resolves.toEqual({
+        kind: "background",
+        pid: 105,
+        source,
+      });
+      await expect(f.probe.foregroundProcess(nativeId)).resolves.toBeUndefined();
+    },
+  );
+
+  it("does not treat an SDK entry left by a previous PID as a live writer", async () => {
     const f = fixture();
-    f.failAgents();
     f.process(105, "claude");
     f.record(105, {
       entrypoint: "sdk-cli",
-      version: "2.1.337",
       procStart: undefined,
-      startedAt: Date.parse("2026-10-19T04:52:14.250Z"),
+      startedAt: Date.parse("2026-10-19T04:00:00.000Z"),
     });
-    await expect(f.probe.check(nativeId)).resolves.toEqual({
-      kind: "background",
-      pid: 105,
-      source: "registry",
-    });
-    await expect(f.probe.foregroundProcess(nativeId)).resolves.toBeUndefined();
+    await expect(f.probe.check(nativeId)).rejects.toThrow("claude-owner-check-unavailable");
+  });
+
+  it("uses the --print argv while the SDK registry entry is unavailable", async () => {
+    const f = fixture();
+    f.process(105, `claude --session-id=${nativeId} --print`);
+    f.agents([{ pid: 105, sessionId: nativeId, kind: "interactive" }]);
+    await expect(f.probe.check(nativeId)).resolves.toMatchObject({ kind: "background", pid: 105 });
   });
 
   it("ignores dead, reused and foreign PID registry records", async () => {

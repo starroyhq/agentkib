@@ -51,6 +51,7 @@ type SessionStateEventKind =
   | ({ kind: "reconcile"; queueCause?: QueueCauseObservation } & ReceiptEvidence)
   | { kind: "reconcile-started" }
   | { kind: "reconcile-unconfirmed" }
+  | { kind: "writer-cleanup-observed"; writer: "absent" | "unknown" }
   | ({ kind: "write"; requestKnown: boolean } & WriteAdmission & ReceiptEvidence)
   | {
       kind: "handback";
@@ -364,6 +365,17 @@ export function transitionSessionState(
       return facts.reconciliation?.phase === "reconciling"
         ? applied(facts, { reconciliation: { phase: "unconfirmed" } })
         : refused(facts, "not-applicable");
+    case "writer-cleanup-observed":
+      if (facts.managedWriter !== "cleanup-unconfirmed") return refused(facts, "not-applicable");
+      if (
+        event.writer === "unknown" ||
+        facts.execution.owner !== "agentkib" ||
+        facts.execution.evidence !== "live" ||
+        facts.terminalConnection !== "none"
+      )
+        return refused(facts, "state-unknown");
+      // The host supplies this observation only after its lease and writer checks.
+      return applied(facts, { managedWriter: "absent" });
     case "reconcile":
       return reconcile(facts, event);
     case "write":

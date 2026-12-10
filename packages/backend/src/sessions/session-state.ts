@@ -513,6 +513,7 @@ function recoveryFor(
     case "writer-unconfirmed":
       if (allowed("endProcess")) return action("end-process");
       if (allowed("fork")) return action("fork");
+      if (hints.automaticReconcile) return automatic("state-probe");
       if (hints.hostRestart) return automatic("host-restart");
       break;
     case "connection-lost":

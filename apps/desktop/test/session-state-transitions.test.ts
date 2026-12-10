@@ -168,6 +168,50 @@ function shortestPath(
 }
 
 describe("session state transitions", () => {
+  it.each([
+    { surface: "desktop", canEndProcess: false },
+    { surface: "remote", canEndProcess: false },
+    { surface: "desktop", canEndProcess: true },
+    { surface: "remote", canEndProcess: true },
+  ] as const)("finds a V3 exit from a $surface writer fence (end=$canEndProcess)", (scenario) => {
+    const base = managed({
+      surface: scenario.surface,
+      managedWriter: "cleanup-unconfirmed",
+      turn: { phase: "outcome-unknown", turnId: "interrupted", cause: "writer-unconfirmed" },
+    });
+    const probe = (
+      facts: SessionStateFacts,
+    ): Extract<SessionStateEvent, { kind: "writer-cleanup-observed" }> => ({
+      kind: "writer-cleanup-observed",
+      writer: "absent",
+      expectedRevision: facts.revision,
+    });
+    for (const phase of [null, "reconciling", "unconfirmed"] as const) {
+      const start: SessionStateFacts = {
+        ...base,
+        recovery: { ...base.recovery, canEndProcess: scenario.canEndProcess },
+        reconciliation: phase ? { phase } : null,
+      };
+      assert.deepEqual(deriveSessionState(start).controls.send, {
+        state: "disabled",
+        reason: "writer-unconfirmed",
+        recoveries: scenario.canEndProcess
+          ? [{ kind: "action", action: "end-process" }]
+          : [{ kind: "automatic", signal: "state-probe" }],
+      });
+      assert.deepEqual(
+        transitionSessionState(start, {
+          ...probe(start),
+          writer: "unknown",
+        }),
+        { state: "refused", facts: start, reason: "state-unknown" },
+      );
+      assert.deepEqual(shortestPath(start, "send", [probe, reconcile]), [
+        "writer-cleanup-observed",
+      ]);
+    }
+  });
+
   it("publishes automatic receipt phases without introducing a write or a manual recovery", () => {
     const facts = managed({
       turn: { phase: "outcome-unknown", turnId: "old-turn", cause: "runner-lost" },

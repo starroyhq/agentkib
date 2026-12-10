@@ -28,6 +28,7 @@
 | `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
 | `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。U297 新增可选 `snapshot.backgroundTasks[].commandTitle`，为脱敏后的首段标题，最多 120 字。落盘只保留可识别的命令名和省略标记，避免保存命令全文、参数、路径和密钥。读取忽略无效值。旧记录缺少该字段、旧接管重建丢弃该字段时，继续用原有描述或空标题。 |
 | `runtime` | `claude-managed/{session-id}.lock`                | `claude-managed-read.ts`                                   | 每会话写入锁，影响该会话。                                                                     |
+| `runtime` | `claude-managed/{session-id}.json` 的 `writerCleanup` | `claude-writer-cleanup.ts` | 可选宿主内部证明。v2 附加启动批次、macOS 根进程 PID 与启动秒和微秒、开机摘要及围栏时间。保留可用的 v1 身份；未知版本或证据不全的围栏继续阻止写入。托管记录外层版本和公共协议不变。 |
 | `runtime` | `codex-managed/executions.sqlite{sqlite-sidecar}` | `managed-ledger.ts`、下表各模块                            | 单库多格式，往返检查现有 schema、回执、主控、报告和设置。                                      |
 | `runtime` | `remote/devices.json`                             | `remote-agent.ts`                                          | 根已知字段类型严格，条目未知键保留。失败可能使后台无法启动。                                   |
 | `runtime` | `remote/identity.json`                            | `remote-tls.ts`                                            | 校验设备身份字段。失败可能使对端或后台不可用。                                                 |

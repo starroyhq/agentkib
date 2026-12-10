@@ -21,6 +21,10 @@ import {
   isWorkspaceResumeRefusal,
   type WorkspaceResumeTickets,
 } from "../../agents/codex/workspace-resume";
+import {
+  terminalRecoveryAction,
+  terminalRecoveryCopy,
+} from "../../agents/devin/project-agent-recovery";
 import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
@@ -163,6 +167,7 @@ function LeadStatusBadges({
 function RecoveryActionButton({
   recovery,
   copy,
+  terminalCopy,
   busy,
   touchTarget,
   onRefresh,
@@ -170,9 +175,11 @@ function RecoveryActionButton({
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
+  onOpenTerminal,
 }: {
   recovery: ProjectAgentRecoveryKind;
   copy: ProjectAgentCopy;
+  terminalCopy: ReturnType<typeof terminalRecoveryCopy>;
   busy: boolean;
   touchTarget?: string;
   onRefresh: () => void;
@@ -180,6 +187,7 @@ function RecoveryActionButton({
   onConnectTerminal?: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
+  onOpenTerminal?: (action: "login" | "trust") => void;
 }) {
   const { Button } = useSessionPlatform().components;
   if (recovery === "refresh") {
@@ -252,6 +260,21 @@ function RecoveryActionButton({
       </Button>
     );
   }
+  const terminalAction = terminalRecoveryAction(recovery);
+  if (terminalAction && onOpenTerminal) {
+    return (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className={touchTarget}
+        disabled={busy}
+        onClick={() => onOpenTerminal(terminalAction)}
+      >
+        {terminalCopy[terminalAction]}
+      </Button>
+    );
+  }
   return null;
 }
 
@@ -296,14 +319,17 @@ export function ProjectAgentPanel({
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
 }) {
+  const platform = useSessionPlatform();
   const {
     kind,
     desktop: desktopOperations,
     components: { Button, Input, NativeCheckbox, mergeClassNames },
-  } = useSessionPlatform();
+  } = platform;
   const desktop = kind === "desktop";
+  const openTerminal = desktop ? platform.openTerminal : undefined;
   const touchTarget = desktop ? undefined : TOUCH_TARGET;
   const text = projectAgentCopy(locale);
+  const terminalCopy = terminalRecoveryCopy(locale);
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
   const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
@@ -330,6 +356,13 @@ export function ProjectAgentPanel({
   // The worker, by session, whose letting go waits for a confirmation.
   const [removing, setRemoving] = useState<string | null>(null);
   const [failure, setFailure] = useState<ProjectAgentFailure | null>(null);
+  const [openingTerminal, setOpeningTerminal] = useState(false);
+  const [terminalFeedback, setTerminalFeedback] = useState<{
+    sessionId: string;
+    text: string;
+  } | null>(null);
+  const activeTerminalFeedback =
+    terminalFeedback?.sessionId === selected ? terminalFeedback.text : null;
   const resumeBusy = !!agent?.paused && (agent.recovering === true || busyOperation === "resume");
   const showResumeSpinner = useDelayedBusy(resumeBusy);
 
@@ -401,6 +434,7 @@ export function ProjectAgentPanel({
     if (!selected) return false;
     setBusyOperation(params.operation);
     setFailure(null);
+    setTerminalFeedback(null);
     const command = { ...params, sessionId: selected };
     try {
       if (
@@ -459,6 +493,29 @@ export function ProjectAgentPanel({
     ? agent?.workers.find((worker) => worker.sessionId === editingRoleWorkerId)
     : undefined;
 
+  const handleOpenTerminal = openTerminal
+    ? async (action: "login" | "trust") => {
+        if (!selected) return;
+        setOpeningTerminal(true);
+        setTerminalFeedback(null);
+        try {
+          const result = await openTerminal({ action, sessionId: selected });
+          setTerminalFeedback(
+            result?.terminal
+              ? {
+                  sessionId: selected,
+                  text: terminalCopy.opened.replace("{terminal}", result.terminal),
+                }
+              : null,
+          );
+        } catch {
+          setTerminalFeedback({ sessionId: selected, text: terminalCopy.failed });
+        } finally {
+          setOpeningTerminal(false);
+        }
+      }
+    : undefined;
+
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
@@ -466,22 +523,37 @@ export function ProjectAgentPanel({
         ? () => void run({ operation: "resume" })
         : undefined;
     return (
-      <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive-text">
-        <span>{currentFailure.phrase}</span>
-        <RecoveryActionButton
-          recovery={currentFailure.recovery}
-          copy={text}
-          busy={busy}
-          touchTarget={touchTarget}
-          onRefresh={() => {
-            setFailure(null);
-            refreshStatus();
-          }}
-          onResume={resumeHandler}
-          onConnectTerminal={desktop ? onConnectTerminal : undefined}
-          onOpenIntegrations={desktop ? onOpenIntegrations : undefined}
-          onOpenWorkspaces={desktop ? onOpenWorkspaces : undefined}
-        />
+      <div className="space-y-1">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 text-xs text-destructive-text"
+        >
+          <span>{currentFailure.phrase}</span>
+          <RecoveryActionButton
+            recovery={currentFailure.recovery}
+            copy={text}
+            terminalCopy={terminalCopy}
+            busy={busy || openingTerminal}
+            touchTarget={touchTarget}
+            onRefresh={() => {
+              setFailure(null);
+              setTerminalFeedback(null);
+              refreshStatus();
+            }}
+            onResume={resumeHandler}
+            onConnectTerminal={desktop ? onConnectTerminal : undefined}
+            onOpenIntegrations={desktop ? onOpenIntegrations : undefined}
+            onOpenWorkspaces={desktop ? onOpenWorkspaces : undefined}
+            onOpenTerminal={
+              handleOpenTerminal ? (action) => void handleOpenTerminal(action) : undefined
+            }
+          />
+        </div>
+        {activeTerminalFeedback && (
+          <p role="status" className="text-xs leading-5 text-muted-foreground">
+            {activeTerminalFeedback}
+          </p>
+        )}
       </div>
     );
   };
@@ -643,12 +715,19 @@ export function ProjectAgentPanel({
               <RecoveryActionButton
                 recovery={leadRecovery}
                 copy={text}
-                busy={busy}
+                terminalCopy={terminalCopy}
+                busy={busy || openingTerminal}
                 touchTarget={touchTarget}
-                onRefresh={refreshStatus}
+                onRefresh={() => {
+                  setTerminalFeedback(null);
+                  refreshStatus();
+                }}
                 onConnectTerminal={desktop ? onConnectTerminal : undefined}
                 onOpenIntegrations={desktop ? onOpenIntegrations : undefined}
                 onOpenWorkspaces={desktop ? onOpenWorkspaces : undefined}
+                onOpenTerminal={
+                  handleOpenTerminal ? (action) => void handleOpenTerminal(action) : undefined
+                }
               />
             )}
             <Button
@@ -661,6 +740,11 @@ export function ProjectAgentPanel({
               {text.designate}
             </Button>
           </div>
+          {activeTerminalFeedback && (
+            <p role="status" className="w-full text-xs leading-5 text-muted-foreground">
+              {activeTerminalFeedback}
+            </p>
+          )}
         </OperationRow>
       </OperationGroup>
     );

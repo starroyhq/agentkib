@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { agentName } from "@agentkib/agent-identity";
 import { REMOTE_ERROR_CODES as codes, type UserTodoEntry } from "@agentkib/runtime-protocol";
 import {
+  devinTerminalCopy,
   formatShortRelativeTime,
   ProjectAgentPanel,
   SessionPlatformProvider,
@@ -77,11 +78,17 @@ function DesktopPanel({
   sessions,
   providerDisabled,
   platformComponents,
+  openTerminal,
 }: {
   locale?: string;
   sessions?: { id: string; agent: string }[];
   providerDisabled?: boolean;
   platformComponents?: Partial<typeof components>;
+  openTerminal?: SessionPlatform extends infer P
+    ? P extends { kind: "desktop"; openTerminal?: infer F }
+      ? F
+      : never
+    : never;
 }) {
   return (
     <SessionPlatformProvider
@@ -90,6 +97,7 @@ function DesktopPanel({
           kind: "desktop",
           components: platformComponents ? { ...components, ...platformComponents } : components,
           historySearch,
+          openTerminal,
         } as unknown as SessionPlatform
       }
     >
@@ -1852,4 +1860,73 @@ describe("Project Agent panel on Web", () => {
       expect(setRoleItem.className).toContain("data-disabled:text-muted-foreground");
     },
   );
+
+  it("offers Devin workspace trust terminal recovery with opened feedback on Desktop and shows short phrases without local terminal button on Web", async () => {
+    const openTerminal = vi.fn(async () => ({ terminal: "Terminal.app" }));
+    request
+      .mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }))
+      .mockRejectedValueOnce(new ApiError(409, "devin-workspace-untrusted"));
+
+    render(<DesktopPanel locale="zh-CN" openTerminal={openTerminal} />);
+    await act(async () => undefined);
+
+    fireEvent.click(screen.getByRole("button", { name: "恢复委派" }));
+    await act(async () => undefined);
+
+    const trustCopy = devinTerminalCopy("zh-CN");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("未信任");
+    const trustButton = within(alert).getByRole("button", { name: trustCopy.trust });
+
+    fireEvent.click(trustButton);
+    await act(async () => undefined);
+
+    expect(openTerminal).toHaveBeenCalledWith({ action: "trust", sessionId: "lead-1" });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      trustCopy.opened.replace("{terminal}", "Terminal.app"),
+    );
+
+    cleanup();
+
+    // Paired Web (same shared ProjectAgentPanel) displays short phrases without offering desktop-only terminal launch.
+    projectAgent.mockResolvedValueOnce({
+      lead: null,
+      capable: false,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: false, reason: "devin-workspace-untrusted" },
+        toolsReady: true,
+      },
+    });
+    render(
+      <WebPanel device={{ accessMode: "full", send: true, manage: true, advancedControl: true }} />,
+    );
+    await act(async () => undefined);
+
+    expect(screen.getByText("Untrusted")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: devinTerminalCopy("en-US").trust }),
+    ).not.toBeInTheDocument();
+
+    cleanup();
+
+    projectAgent.mockResolvedValueOnce({
+      lead: null,
+      capable: false,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: false, reason: "devin-workspace-trust-unverified" },
+        toolsReady: true,
+      },
+    });
+    render(
+      <WebPanel device={{ accessMode: "full", send: true, manage: true, advancedControl: true }} />,
+    );
+    await act(async () => undefined);
+
+    expect(screen.getByText("Trust unverified")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: devinTerminalCopy("en-US").trust }),
+    ).not.toBeInTheDocument();
+  });
 });

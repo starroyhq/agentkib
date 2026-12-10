@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { MANAGED_AGENTS, sessionResumeCommandScope } from "@agentkib/runtime-protocol";
 import {
   createSessionMenuCapabilitiesCache,
+  devinTerminalCopy,
   sessionContinuationRegistration,
   SessionMenuCapabilitiesCacheProvider,
 } from "@agentkib/session-ui";
@@ -35,6 +36,7 @@ const { client, claudeRequest, createConversationClient, getDesktop } = vi.hoist
     live: vi.fn(),
     sessionAction: vi.fn(),
     setSessionPinned: vi.fn(),
+    devinTerminal: vi.fn(),
   },
   claudeRequest: vi.fn(),
   createConversationClient: vi.fn(),
@@ -997,6 +999,165 @@ describe("a session row's menu on the desktop", () => {
       expect(within(candidate).getByText("Not controllable")).toBeVisible();
     },
   );
+
+  it("shows Untrusted with a Devin workspace trust button and opened feedback for an untrusted Devin lead, and no recovery button when unverified", async () => {
+    const devinLead = { ...summary("devin"), id: "devin-lead", title: "Devin Lead" };
+    const worker = { ...summary("codex"), id: "worker-1", title: "Codex Worker" };
+    const optionsDeferred = deferred<unknown>();
+    const trustDeferred = deferred<{ terminal: string }>();
+    claudeRequest.mockReturnValueOnce(optionsDeferred.promise);
+    client.devinTerminal.mockReturnValueOnce(trustDeferred.promise);
+
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    await act(async () => {
+      optionsDeferred.resolve({
+        capable: false,
+        remaining: 0,
+        reason: "devin-workspace-untrusted",
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: false, reason: "devin-workspace-untrusted" },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await Promise.resolve();
+    });
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("Untrusted")).toBeVisible();
+    const trustCopy = devinTerminalCopy("en-US");
+    const trustBtn = within(dialog).getByRole("button", { name: trustCopy.trust });
+    expect(trustBtn).toBeEnabled();
+
+    fireEvent.click(trustBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(client.access).toHaveBeenCalled();
+    expect(client.devinTerminal).toHaveBeenCalledWith({
+      action: "trust",
+      sessionId: devinLead.id,
+    });
+
+    await act(async () => {
+      trustDeferred.resolve({ terminal: "Terminal.app" });
+      await Promise.resolve();
+    });
+
+    expect(within(dialog).getByRole("status")).toHaveTextContent(
+      trustCopy.opened.replace("{terminal}", "Terminal.app"),
+    );
+
+    cleanup();
+
+    const unverifiedDeferred = deferred<unknown>();
+    claudeRequest.mockReturnValueOnce(unverifiedDeferred.promise);
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    await act(async () => {
+      unverifiedDeferred.resolve({
+        capable: false,
+        remaining: 0,
+        reason: "devin-workspace-trust-unverified",
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: false, reason: "devin-workspace-trust-unverified" },
+          toolsReady: true,
+        },
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await Promise.resolve();
+    });
+
+    const unverifiedDialog = screen.getByRole("dialog");
+    expect(within(unverifiedDialog).getByText("Trust unverified")).toBeVisible();
+    expect(
+      within(unverifiedDialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Action failure path: assigning fails with devin-workspace-untrusted -> alert shows Untrusted + trust button;
+    // terminal open failure shows copy.failed without clearing the primary reason.
+    const assignOptionsDeferred = deferred<unknown>();
+    const assignFailDeferred = deferred<unknown>();
+    const reloadDeferred = deferred<unknown>();
+    const trustFailDeferred = deferred<{ terminal: string }>();
+    claudeRequest
+      .mockReturnValueOnce(assignOptionsDeferred.promise)
+      .mockReturnValueOnce(assignFailDeferred.promise)
+      .mockReturnValueOnce(reloadDeferred.promise);
+    client.devinTerminal.mockReturnValueOnce(trustFailDeferred.promise);
+
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={devinLead}
+          sessions={[devinLead, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    await act(async () => {
+      assignOptionsDeferred.resolve({
+        capable: true,
+        remaining: 4,
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await Promise.resolve();
+    });
+
+    const assignDialog = screen.getByRole("dialog");
+    fireEvent.click(within(assignDialog).getByRole("button", { name: worker.title }));
+    fireEvent.click(within(assignDialog).getByRole("button", { name: "Assign" }));
+
+    await act(async () => {
+      assignFailDeferred.reject(new ApiError(409, "devin-workspace-untrusted"));
+      reloadDeferred.resolve({
+        capable: true,
+        remaining: 4,
+        candidates: [{ sessionId: worker.id, reason: null }],
+      });
+      await Promise.resolve();
+    });
+
+    const alert = within(assignDialog).getByRole("alert");
+    expect(alert).toHaveTextContent("Untrusted");
+    fireEvent.click(within(alert).getByRole("button", { name: trustCopy.trust }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(client.devinTerminal).toHaveBeenLastCalledWith({
+      action: "trust",
+      sessionId: devinLead.id,
+    });
+
+    await act(async () => {
+      trustFailDeferred.reject(new Error("terminal unavailable"));
+      await Promise.resolve();
+    });
+    expect(within(assignDialog).getByRole("status")).toHaveTextContent(trustCopy.failed);
+    expect(within(assignDialog).getByRole("alert")).toHaveTextContent("Untrusted");
+  });
 
   it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],

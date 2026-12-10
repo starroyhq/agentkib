@@ -9,26 +9,27 @@ import { ApiError } from "@agentkib/web-client";
 
 describe("project-agent-reasons Devin workspace trust codes", () => {
   it.each([
-    ["zh-CN", "Devin 未信任这个项目目录", "无法确认 Devin 的工作区信任"],
-    ["zh-Hant", "Devin 未信任這個專案目錄", "無法確認 Devin 的工作區信任"],
-    ["en-US", "Devin does not trust this project folder", "Unable to verify Devin workspace trust"],
-    [
-      "ja-JP",
-      "Devin はこのプロジェクトフォルダーを信頼していません",
-      "Devin のワークスペース信頼を確認できません",
-    ],
-  ] as const)("maps both Devin workspace trust reasons in %s", (locale, untrusted, unverified) => {
-    expect(projectAgentReasonPhrase(locale, "devin-workspace-untrusted")).toBe(untrusted);
-    expect(projectAgentReasonPhrase(locale, "devin-workspace-trust-unverified")).toBe(unverified);
-    expect(untrusted).not.toBe(projectAgentReasonPhrase(locale, "unknown"));
-    expect(unverified).not.toBe(projectAgentReasonPhrase(locale, "unknown"));
-    expect(untrusted).not.toMatch(/[。.!！]$/);
-    expect(unverified).not.toMatch(/[。.!！]$/);
-  });
+    ["zh-CN", "未信任", "信任状态无法确认"],
+    ["zh-Hant", "未信任", "信任狀態無法確認"],
+    ["en-US", "Untrusted", "Trust unverified"],
+    ["ja-JP", "未信頼", "信頼状態を確認できません"],
+  ] as const)(
+    "maps both Devin workspace trust reasons to U68 short phrases in %s",
+    (locale, untrusted, unverified) => {
+      expect(projectAgentReasonPhrase(locale, "devin-workspace-untrusted")).toBe(untrusted);
+      expect(projectAgentReasonPhrase(locale, "devin-workspace-trust-unverified")).toBe(unverified);
+      expect(untrusted).not.toBe(projectAgentReasonPhrase(locale, "unknown"));
+      expect(unverified).not.toBe(projectAgentReasonPhrase(locale, "unknown"));
+      expect(untrusted).not.toMatch(/[。.!！]$/);
+      expect(unverified).not.toMatch(/[。.!！]$/);
+    },
+  );
 
-  it("maps devin-workspace-untrusted to after-user-action and gives unverified no recovery action", () => {
+  it("maps devin-workspace-untrusted to devin-trust recovery and gives unverified no recovery action", () => {
     expect(projectAgentReasonRetry("devin-workspace-untrusted")).toBe("after-user-action");
-    expect(projectAgentRecoveryKind("devin-workspace-untrusted", "after-user-action")).toBe("none");
+    expect(projectAgentRecoveryKind("devin-workspace-untrusted", "after-user-action")).toBe(
+      "devin-trust",
+    );
 
     expect(projectAgentRecoveryKind("devin-workspace-trust-unverified", "after-user-action")).toBe(
       "none",
@@ -39,6 +40,9 @@ describe("project-agent-reasons Devin workspace trust codes", () => {
     expect(projectAgentRecoveryKind("devin-workspace-trust-unverified", "after-backoff")).toBe(
       "none",
     );
+    expect(projectAgentRecoveryKind("devin-workspace-untrusted", "after-user-action", true)).toBe(
+      "reconcile",
+    );
   });
 
   it("extracts both Devin workspace trust failures cleanly from API and IPC errors", () => {
@@ -46,9 +50,9 @@ describe("project-agent-reasons Devin workspace trust codes", () => {
       extractProjectAgentFailure(new ApiError(409, "devin-workspace-untrusted"), "zh-CN"),
     ).toEqual({
       code: "devin-workspace-untrusted",
-      phrase: "Devin 未信任这个项目目录",
+      phrase: "未信任",
       retry: "after-user-action",
-      recovery: "none",
+      recovery: "devin-trust",
       outcomeUnknown: false,
     });
 
@@ -56,7 +60,7 @@ describe("project-agent-reasons Devin workspace trust codes", () => {
       extractProjectAgentFailure({ reason: "devin-workspace-trust-unverified" }, "zh-CN"),
     ).toEqual({
       code: "devin-workspace-trust-unverified",
-      phrase: "无法确认 Devin 的工作区信任",
+      phrase: "信任状态无法确认",
       retry: "after-user-action",
       recovery: "none",
       outcomeUnknown: false,

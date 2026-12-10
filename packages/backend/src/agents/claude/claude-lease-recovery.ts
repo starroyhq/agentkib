@@ -86,11 +86,15 @@ export type ClaudeLeaseTarget = {
 export async function verifyPreviousManagedWriterExited(
   probe: ClaudeSessionOwnerProbe,
   record: Pick<ClaudeRecord, "nativeId" | "workspace">,
+  requireIdle = false,
 ): Promise<void> {
   const share = {};
   const owner = await probe.check(record.nativeId, null, share);
   if (owner.kind === "idle") return;
+  if (requireIdle && owner.kind === "background")
+    throw new Error(REMOTE_ERROR_CODES.claudeBackgroundSessionRunning);
   if (
+    !requireIdle &&
     owner.kind === "interactive" &&
     (await probe.foregroundProcess(record.nativeId, share, null, record.workspace))
   )

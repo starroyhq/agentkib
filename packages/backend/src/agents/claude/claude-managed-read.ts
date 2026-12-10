@@ -4723,7 +4723,8 @@ export class ClaudeManagedReadOwner {
     if (!record || !supportsClaudeReconcile(record)) return false;
     record = this.#recoverStartupCleanup(record);
     if (claudeStartupWriterUnconfirmed(this.dataDir, record)) return false;
-    if (claudeOwnedWriterUnconfirmed(record)) return this.#recoverWriterCleanup(record);
+    if (claudeOwnedWriterUnconfirmed(record))
+      return this.#recoverWriterCleanup(record, reconcileId);
     const runner = this.#runners.get(id);
     const pendingLease = !steeringOnly && hasClaudeLeaseReceipts(this.dataDir, id);
     const pendingSchedule = () => this.#hostState.peek(id);
@@ -4804,7 +4805,7 @@ export class ClaudeManagedReadOwner {
     return reconcileId !== undefined || !this.automaticReconciliationNeeded(id);
   }
 
-  async #recoverWriterCleanup(record: ClaudeRecord): Promise<boolean> {
+  async #recoverWriterCleanup(record: ClaudeRecord, reconcileId?: string): Promise<boolean> {
     const { id, nativeId } = record;
     const runner = this.#runners.get(id);
     const lease = this.#ownerLocks.get(id);
@@ -4821,7 +4822,9 @@ export class ClaudeManagedReadOwner {
       this.#hostState
         .peek(id)
         ?.work.some(({ status }) => status === "claimed" || status === "dispatched") ||
-      readPendingManagedCommands(this.dataDir, id).length > 0 ||
+      readPendingManagedCommands(this.dataDir, id).some(
+        ({ requestId }) => requestId !== reconcileId,
+      ) ||
       (Array.isArray(current.snapshot.pendingSteeringIds) &&
         current.snapshot.pendingSteeringIds.length > 0);
     this.#validate(record);
@@ -4829,9 +4832,9 @@ export class ClaudeManagedReadOwner {
       read: () => this.#load(id),
       save: (current) => this.#save(current),
       stillAllowed: (current) => !blocked(current),
-      verifyOwnership: async () => {
+      verifyOwnership: async (sessionOnly) => {
         this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
-        await verifyPreviousManagedWriterExited(this.#ownership, record);
+        await verifyPreviousManagedWriterExited(this.#ownership, record, sessionOnly);
         this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
       },
     });
@@ -6115,6 +6118,7 @@ export class ClaudeManagedReadOwner {
       record,
       live.status === "outcome-unknown" && claudeHasColdRecovery(this.dataDir, record, this.bootId),
     );
+    const retryWriter = !!record && canObserveClaudeWriterCleanup(record, this.#runners.get(id));
     const continuable = !live.ownershipReason && live.status !== "outcome-unknown";
     const host = owned ? this.#observedHostState(id) : null;
     const schedule = host && claudeScheduleView(host);
@@ -6166,7 +6170,7 @@ export class ClaudeManagedReadOwner {
         claudeReleaseOwnerAvailable(live.ownershipReason, returnToTerminal) &&
         !claudeReleaseHasPendingInput(this.dataDir, id, host?.work),
       inspect: true,
-      reconcile: owned && !checking && !reconcileBlock,
+      reconcile: owned && !checking && (!reconcileBlock || retryWriter),
       usage: true,
       context: readableResources,
       resources: readableResources,
@@ -6262,7 +6266,8 @@ export class ClaudeManagedReadOwner {
     const missingHistory = live.reason === CLAUDE_HISTORY_MISSING;
     if (missingHistory && record && !this.#protectProjectAgentRecord(record))
       features.archive = { available: controls };
-    if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
+    if (reconcileBlock && !retryWriter)
+      features.reconcile = { available: false, reason: reconcileBlock };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
     const desktopClaimed = this.#desktopClaimed(record?.nativeId ?? live.sourceSessionId);
@@ -6294,7 +6299,6 @@ export class ClaudeManagedReadOwner {
       : { available: true };
     if (controls)
       projectClaudeRecoveryFeatures(features, live, {
-        record,
         canEndProcess:
           this.#ownerLocks.has(id) && this.#runners.get(id)?.canEndOwnedProcess === true,
         canFork: recoveryFork && map.fork,

@@ -2723,6 +2723,18 @@ export class ClaudeManagedRunnerProcess {
     return this.#cleanupError ? (this.#tree?.exitObservation?.() ?? null) : null;
   }
 
+  get cleanupRootExited(): boolean {
+    try {
+      return (
+        !!this.#cleanupError &&
+        this.#tree instanceof MacOwnedProcessTree &&
+        !this.#tree.rootRunning()
+      );
+    } catch {
+      return false;
+    }
+  }
+
   #start(executable: string): ChildProcess {
     if (this.#child) throw new Error("Claude runner already started");
     this.#steeringCleanupPending = false;

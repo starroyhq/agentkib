@@ -510,7 +510,11 @@ export class ClaudeSessionOwnerProbe {
       if (owned(pid) || (processes && !processes.has(pid))) continue;
       rememberIdentity(identities, pid, agent.sessionId);
       if (agent.sessionId === nativeId)
-        return { kind: ownershipKind(agent.kind), pid, source: "agents" };
+        return {
+          kind: agent.entrypoint === "sdk-cli" ? "background" : ownershipKind(agent.kind),
+          pid,
+          source: "agents",
+        };
     }
 
     if (processes) {
@@ -706,6 +710,24 @@ export class ClaudeSessionOwnerProbe {
       const relevant = value.sessionId === nativeId;
       if (typeof value.pidDomain === "string" && value.pidDomain !== process.platform) continue;
       const pid = pidOf(value.pid);
+      // Current headless CLI rows carry a JS start timestamp instead of kernel lstart.
+      // This fallback only blocks a write. It cannot prove an interactive owner or a fork.
+      if (
+        relevant &&
+        pid === entry.pid &&
+        value.entrypoint === "sdk-cli" &&
+        value.procStart === undefined
+      ) {
+        const birth = Date.parse(`${processes.get(pid)!.start} UTC`);
+        if (
+          value.pidDomain === process.platform &&
+          typeof value.startedAt === "number" &&
+          Number.isFinite(birth) &&
+          value.startedAt >= birth &&
+          value.startedAt < birth + 5_000
+        )
+          return { owner: { kind: "background", pid, source: "registry" }, failure };
+      }
       if (pid !== entry.pid || typeof value.procStart !== "string" || !value.procStart.trim()) {
         if (relevant)
           failure = preferFailure(failure, new OwnershipUnavailable("identity-unverified"));

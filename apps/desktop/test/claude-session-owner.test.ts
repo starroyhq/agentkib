@@ -440,6 +440,24 @@ describe.skipIf(process.platform === "win32")("Claude session ownership probe", 
     await expect(f.probe.check(nativeId)).resolves.toMatchObject({ source: "registry", pid: 105 });
   });
 
+  it("uses the current SDK registry entry when a live --print worker rewrites its title", async () => {
+    const f = fixture();
+    f.failAgents();
+    f.process(105, "claude");
+    f.record(105, {
+      entrypoint: "sdk-cli",
+      version: "2.1.337",
+      procStart: undefined,
+      startedAt: Date.parse("2026-10-19T04:52:14.250Z"),
+    });
+    await expect(f.probe.check(nativeId)).resolves.toEqual({
+      kind: "background",
+      pid: 105,
+      source: "registry",
+    });
+    await expect(f.probe.foregroundProcess(nativeId)).resolves.toBeUndefined();
+  });
+
   it("ignores dead, reused and foreign PID registry records", async () => {
     const f = fixture();
     f.failAgents();

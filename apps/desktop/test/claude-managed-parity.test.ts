@@ -1437,12 +1437,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect(saved).not.toHaveProperty("identities");
           }
           const features = (await first.capabilities(id, true)).features;
-          if (scenario === "stale proof from another Mac")
-            expect(features).not.toHaveProperty("writer-cleanup-restart");
-          else {
-            expect(features).toMatchObject({ "writer-cleanup-restart": { available: true } });
-            expect(features).not.toHaveProperty("end-process");
-          }
+          expect(features).not.toHaveProperty("writer-cleanup-restart");
+          expect(features).not.toHaveProperty("end-process");
           expect((await first.capabilities(id, false)).features).not.toHaveProperty(
             "writer-cleanup-restart",
           );

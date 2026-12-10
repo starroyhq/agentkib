@@ -16,7 +16,9 @@ import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
 export type ClaudeCleanupRunner = Pick<
   ClaudeManagedRunnerProcess,
   "cleanupEvidence" | "cleanupExitObservation" | "isRetiring"
->;
+> & {
+  readonly cleanupRootExited?: boolean;
+};
 
 const runnerCleanupScopes = new WeakMap<ClaudeCleanupRunner, string>();
 
@@ -107,15 +109,13 @@ function previousTreeExited(proof: CleanupProof | undefined, system: MacBootIden
   );
 }
 
-export function claudeWriterCleanupNeedsMachineRestart(record: ClaudeRecord | null): boolean {
-  if (!record || record.released || !claudeOwnedWriterUnconfirmed(record)) return false;
-  const proof = capturedCleanup(record);
-  if (!proof?.system || proof.identities !== undefined) return false;
-  const system = macBootIdentity();
+function bootOnly(proof: CleanupProof | undefined, system: MacBootIdentity | undefined): boolean {
   return (
-    system !== undefined &&
-    proof.system.machine === system.machine &&
-    proof.system.boot === system.boot
+    !!system &&
+    proof?.system?.machine === system.machine &&
+    proof.system.boot === system.boot &&
+    (proof.identities === undefined ||
+      (Array.isArray(proof.identities) && !proof.identities.length))
   );
 }
 
@@ -138,10 +138,13 @@ export function canObserveClaudeWriterCleanup(
   record: ClaudeRecord,
   runner?: ClaudeCleanupRunner,
 ): boolean {
+  if (!legacyWriterFence(record)) return false;
   if (runner)
     return (
       runnerCleanupScopes.get(runner) === cleanupScope(record) &&
-      (runner.cleanupExitObservation !== null || runner.cleanupEvidence !== undefined)
+      (runner.cleanupExitObservation !== null ||
+        runner.cleanupEvidence !== undefined ||
+        runner.cleanupRootExited === true)
     );
   return canObserveColdCleanup(record, macBootIdentity);
 }
@@ -154,7 +157,10 @@ function canObserveColdCleanup(
   if (proof?.identities !== undefined) return true;
   const system = bootIdentity();
   return Boolean(
-    system && (needsBootObservation(record, system) || systemRestarted(proof?.system, system)),
+    system &&
+    (needsBootObservation(record, system) ||
+      systemRestarted(proof?.system, system) ||
+      bootOnly(proof, system)),
   );
 }
 
@@ -230,7 +236,7 @@ export async function recoverClaudeWriterCleanup(
     read: () => ClaudeRecord | null;
     save: (record: ClaudeRecord) => void;
     stillAllowed: (record: ClaudeRecord) => boolean;
-    verifyOwnership: () => Promise<void>;
+    verifyOwnership: (sessionOnly?: boolean) => Promise<void>;
   },
 ): Promise<boolean> {
   if (
@@ -241,12 +247,19 @@ export async function recoverClaudeWriterCleanup(
     return false;
   const system = runner ? undefined : macBootIdentity();
   if (system && needsBootObservation(original, system)) {
-    // Compatibility: Older records have no proof. A changed snapshot can also invalidate its
-    // proof. Observe the boot under the lease and wait for a subsequent restart.
+    // Compatibility: Older records have no proof. Record this boot under the lease
+    // before allowing the session-level recovery path.
     original.writerCleanup = bootObservation(original, system);
     options.save(original);
     return false;
   }
+  const sessionOnly = (record: ClaudeRecord) =>
+    runner
+      ? !runner.isRetiring &&
+        runnerCleanupScopes.get(runner) === cleanupScope(record) &&
+        runner.cleanupEvidence === undefined &&
+        runner.cleanupRootExited === true
+      : bootOnly(capturedCleanup(record), system);
   const exited = (record: ClaudeRecord) =>
     runner
       ? !runner.isRetiring &&
@@ -254,15 +267,17 @@ export async function recoverClaudeWriterCleanup(
         (runner.cleanupExitObservation === "exited" ||
           macOwnedExitConfirmed(runner.cleanupEvidence))
       : previousTreeExited(capturedCleanup(record), system);
-  if (!exited(original)) return false;
-  await options.verifyOwnership();
+  const sessionProof = !exited(original) && sessionOnly(original);
+  if (!sessionProof && !exited(original)) return false;
+  await options.verifyOwnership(sessionProof);
   const current = options.read();
   if (
     !current ||
     !claudeOwnedWriterUnconfirmed(current) ||
     cleanupScope(current) !== cleanupScope(original) ||
+    JSON.stringify(current.writerCleanup) !== JSON.stringify(original.writerCleanup) ||
     !options.stillAllowed(current) ||
-    !exited(current)
+    !(sessionProof ? sessionOnly(current) : exited(current))
   )
     return false;
   const { snapshot } = current;

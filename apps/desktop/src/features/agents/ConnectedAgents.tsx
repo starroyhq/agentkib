@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo } from "react";
+import { lazy, Suspense, useCallback, useMemo } from "react";
 import { useAgentProviderPolicy } from "./agent-provider-policy";
 import { useAgentTools } from "@/features/settings/agent-tools-query";
 import { AgentsSkeleton } from "@/features/agents/AgentsSkeleton";
@@ -14,6 +14,8 @@ import {
 import type { WorkspaceSummary } from "@/core/types";
 import type { AgentFilter } from "@/components/AppSidebar";
 import type { AgentKind } from "@/core/types";
+import { api } from "@/core/api";
+import { useInsightsRefreshJob } from "@/features/insights/insights-query";
 
 const AgentsPageLazy = lazy(() =>
   import("@/features/agents/AgentsPage").then(({ AgentsPage }) => ({ default: AgentsPage })),
@@ -45,6 +47,17 @@ export function ConnectedAgents({
   const workspacesQuery = useHomeWorkspaces();
   const gatewaysQuery = useHomeRemoteGateways();
   const insightsQuery = useHomeInsightsStatus();
+  const { refetch: refetchInsights } = insightsQuery;
+  const { data: insightsJob } = useInsightsRefreshJob();
+  const refreshUsage = useCallback(
+    async (force: boolean) => {
+      const receipt = await api.requestRefresh("insights", force);
+      // A joined refresh publishes its new status when the active job finishes.
+      if (force && receipt.disposition !== "already-running")
+        await refetchInsights({ cancelRefetch: false });
+    },
+    [refetchInsights],
+  );
   const installations = installationsQuery.data ?? [];
   const workspaces = workspacesQuery.data ?? [];
   const remoteGateways = gatewaysQuery.data ?? [];
@@ -74,6 +87,8 @@ export function ConnectedAgents({
           workspaces={workspaces}
           remoteGateways={remoteGateways}
           insightsStatus={insightsQuery.data}
+          insightsRefreshState={insightsJob?.state}
+          onRefreshUsage={refreshUsage}
           loading={{
             assets: catalogQuery.isPending,
             workspaces: workspacesQuery.isPending,

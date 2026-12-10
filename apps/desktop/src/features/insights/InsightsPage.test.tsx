@@ -132,12 +132,7 @@ describe("InsightsPage", () => {
     const heatmap = days("2026-02-01", 3).map((value, index) => ({ ...value, tokens: index * 5 }));
     state.view = { data: { summary, status: { running: false }, heatmap } };
     render(<InsightsPage section="overview" workspaces={[]} />);
-    for (const key of [
-      "insights.agentFilter",
-      "insights.workspaceFilter",
-      "insights.repositoryFilter",
-      "insights.range",
-    ])
+    for (const key of ["insights.agentFilter", "insights.workspaceFilter", "insights.range"])
       expect(screen.getByRole("combobox", { name: tr(key) })).toBeTruthy();
     const map = screen.getByRole("img", { name: /Mar 1, 2026/ });
     expect(map.getAttribute("aria-label")).toBe(

@@ -885,7 +885,7 @@
   "menu.toggleSidebar": "Toggle Sidebar",
   "menu.refreshCurrent": "Refresh Current Page",
   "menu.refreshAll": "Refresh All Data…",
-  "menu.refreshAllConfirm": "Refresh discovery, insights, remote connections, and quota now?",
+  "menu.refreshAllConfirm": "Refresh discovery, remote connections, and quota now?",
   "menu.fullscreen": "Enter/Exit Full Screen",
   "shortcuts.title": "Keyboard shortcuts",
   "shortcuts.group.navigation": "Navigation",

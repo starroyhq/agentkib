@@ -1,4 +1,4 @@
-import type { AgentKind, HeatmapPoint, RefreshJobStatus } from "@/core/types";
+import type { AgentKind, HeatmapPoint, ProviderStatus, RefreshJobStatus } from "@/core/types";
 
 export const insightsAgentKinds: AgentKind[] = [
   "codex",
@@ -13,6 +13,25 @@ export const insightsAgentKinds: AgentKind[] = [
 
 export function agentSupportsInsights(agent: AgentKind) {
   return insightsAgentKinds.includes(agent);
+}
+
+const INSIGHTS_REFRESH_MAX_AGE_MS = 15 * 60_000;
+
+export function providerInsightsRefreshDue(provider: ProviderStatus) {
+  const refreshedAt = provider.refreshed_at;
+  return (
+    refreshedAt === null ||
+    (refreshedAt !== undefined &&
+      Date.now() - Date.parse(refreshedAt) > INSIGHTS_REFRESH_MAX_AGE_MS)
+  );
+}
+
+export function providerInsightsFailed(provider: ProviderStatus) {
+  return Boolean(
+    provider.error ||
+    (provider.error_key &&
+      !["errors.providerUnavailable", "insights.providerUnavailable"].includes(provider.error_key)),
+  );
 }
 
 export interface HeatmapMonthMarker {

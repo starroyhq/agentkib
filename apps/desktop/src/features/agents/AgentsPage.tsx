@@ -14,6 +14,7 @@ import type {
   AgentToolStatus,
   CatalogAsset,
   InsightsStatus,
+  RefreshState,
   RemoteGatewaySummary,
   WorkspaceSummary,
 } from "@/core/types";
@@ -71,6 +72,8 @@ export function AgentsPage({
   workspaces,
   remoteGateways,
   insightsStatus,
+  insightsRefreshState,
+  onRefreshUsage,
   onOpen,
   filter,
   selectedAgent,
@@ -87,6 +90,8 @@ export function AgentsPage({
   workspaces: WorkspaceSummary[];
   remoteGateways: RemoteGatewaySummary[];
   insightsStatus?: InsightsStatus;
+  insightsRefreshState?: RefreshState;
+  onRefreshUsage?: (force: boolean) => Promise<unknown>;
   onOpen: (workspace: WorkspaceSummary) => Promise<void>;
   filter: AgentFilter;
   selectedAgent?: AgentKind;
@@ -544,11 +549,17 @@ export function AgentsPage({
             )}
             {section === "usage" && (
               <AgentUsagePanel
+                key={selected}
                 agent={selected}
                 provider={provider}
-                loading={loading.insights ?? false}
-                error={errors.insights ?? false}
+                loading={Boolean(
+                  loading.insights ||
+                  insightsRefreshState === "queued" ||
+                  insightsRefreshState === "running",
+                )}
+                error={Boolean(errors.insights || insightsRefreshState === "failed")}
                 onRetry={onRetry.insights ?? (() => undefined)}
+                onRefresh={onRefreshUsage}
               />
             )}
           </Card>

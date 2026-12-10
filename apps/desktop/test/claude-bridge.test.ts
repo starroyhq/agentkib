@@ -72,6 +72,7 @@ import {
   parseClaudeRecord as parseWithV0372,
 } from "./fixtures/claude-v0372-records";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import { checkBridgeCallerWait } from "./fixtures/bridge-caller-wait";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
@@ -4014,6 +4015,30 @@ describe.skipIf(process.platform === "win32")(
     }
     const leadPoll = (f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) =>
       f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true, ...extra });
+
+    it.each(["disconnect", "after-reply"] as const)(
+      "tracks the Claude lead caller's lifetime on %s",
+      async (interruption) => {
+        const route = CLAUDE_BRIDGE_PATHS.leadCall;
+        await checkBridgeCallerWait(route, interruption, async (call) => {
+          const f = await fixture(1000, {
+            tools: () => [{ name: "worker_send", inputSchema: {}, description: "Send a task" }],
+            call: async (_sessionId, _name, _input, _hostResources, callerWait) => call(callerWait),
+            userSpoke: () => {},
+          });
+          expect((await leadPoll(f)).status).toBe(200);
+          return async (signal) => {
+            const response = await f.post(
+              route,
+              { name: "worker_send", input: { worker: "worker-1", text: "Fixture" } },
+              signal,
+            );
+            expect(response.status).toBe(200);
+            return { text: response.body.text, isError: response.body.isError };
+          };
+        });
+      },
+    );
 
     function observePollTimer(waitMs: number) {
       const entered = Promise.withResolvers<void>();

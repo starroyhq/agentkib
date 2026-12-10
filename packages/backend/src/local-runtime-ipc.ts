@@ -19,6 +19,31 @@ export const QUIT_ADMISSION_TIMEOUT_MS = 2_000;
 export const QUIT_ADMISSION_LEASE_MS = 10_000;
 export const LOCAL_RUNTIME_PRESENCE = "localRuntime.presence";
 export const LOCAL_RUNTIME_PRESENCE_CHANGED = "localRuntime.presenceChanged";
+export const LOCAL_RUNTIME_AGENT_ACCOUNT = "localRuntime.agentAccount";
+const localAgentAccountProviders = [
+  "codex",
+  "claude-code",
+  "devin",
+  "antigravity",
+  "deepseek-harness",
+] as const;
+export type LocalAgentAccountProvider = (typeof localAgentAccountProviders)[number];
+export type LocalAgentAccountRequest = {
+  agent: LocalAgentAccountProvider;
+  action: "status" | "login";
+};
+export type LocalAgentAccountStatus = {
+  state: "signed-in" | "signed-out" | "external" | "unknown" | "unsupported";
+  loginAvailable: boolean;
+};
+export type LocalAgentAccountLaunch = { started: "terminal" | "application" };
+
+export function localAgentAccountRequest(input: unknown): LocalAgentAccountRequest | undefined {
+  if (!input || typeof input !== "object" || Object.keys(input).length !== 2) return;
+  const { agent, action } = input as Record<string, unknown>;
+  const supported = localAgentAccountProviders.find((candidate) => candidate === agent);
+  if (supported && (action === "status" || action === "login")) return { agent: supported, action };
+}
 /** A diagnostic-only method for the authenticated desktop runtime transport. */
 export const LOCAL_RUNTIME_SCOPE_SHADOW = "localRuntime.scopeShadow";
 /**

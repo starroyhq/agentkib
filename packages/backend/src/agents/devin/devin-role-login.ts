@@ -41,6 +41,13 @@ async function loginRefusal(binding: Binding, environment: NodeJS.ProcessEnv) {
     return codes.devinAuthProbeFailed;
 }
 
+export async function readDevinAccountState(executable: string, environment: NodeJS.ProcessEnv) {
+  const binding = bindDevinLaunch(executable);
+  const refusal = await loginRefusal(binding, devinChildEnvironment(environment));
+  binding.assertCurrent();
+  return refusal === codes.devinLoginRequired ? "signed-out" : refusal ? "unknown" : "signed-in";
+}
+
 /** Coalesce passive role checks. A dispatch still asks the selected CLI for fresh login proof. */
 export class DevinRoleLogin {
   #build?: { key: string; answer: ReturnType<typeof acpArguments>; cliVersion?: string };

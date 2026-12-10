@@ -727,6 +727,7 @@ function registerApplicationIpc(dataDir: string): void {
   startupBenchmark.registerIpc(handle, () => mainWindow);
   registerRuntimeIpc({
     runtime: requireRuntime,
+    mainWindow: () => mainWindow,
     assertTrustedRenderer,
     withRuntimeCapabilities: withElectronRuntimeCapabilities,
     dataDir,

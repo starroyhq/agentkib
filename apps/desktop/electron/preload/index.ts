@@ -8,6 +8,7 @@ import {
 import type { WebAdminReply } from "../main/web/admin-errors";
 import type { WebAdminRequest } from "../main/web/service";
 import type { DesktopAccountRequest, DesktopAccountStatus } from "../main/account/state";
+import type { LocalAgentAccountRequest } from "@agentkib/backend/local-runtime-ipc";
 import { contextBridge } from "electron";
 import { ipcRenderer } from "./ipc";
 import type {
@@ -495,6 +496,8 @@ const desktopApi = Object.freeze({
     providerPolicy: (request: ProviderPolicyRequest) =>
       ipcRenderer.invoke("agentkib:home:provider-policy", request),
     agentTools: (force?: boolean) => ipcRenderer.invoke("agentkib:home:agent-tools", force),
+    agentAccount: (input: LocalAgentAccountRequest) =>
+      ipcRenderer.invoke("agentkib:home:agent-account", input),
     executeAgentTool: (agent: string, actionId: string) =>
       ipcRenderer.invoke("agentkib:home:execute-agent-tool", agent, actionId),
     catalogAssets: (input: unknown) => ipcRenderer.invoke("agentkib:home:catalog-assets", input),

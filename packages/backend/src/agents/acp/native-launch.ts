@@ -85,18 +85,26 @@ function assertClaim(claim: NativeLaunchClaim): string {
   );
 }
 
+function antigravitySignatureCheck(file: string) {
+  return {
+    executable: "/usr/bin/codesign",
+    arguments: [
+      "--verify",
+      "--strict",
+      `--arch=${process.arch === "arm64" ? "arm64" : "x86_64"}`,
+      `-R=${googleRequirement}`,
+      file,
+    ],
+  };
+}
+
 function verifyAntigravitySignature(file: string, traceList: boolean): Promise<void> {
+  const check = antigravitySignatureCheck(file);
   const started = performance.now();
   return new Promise((resolve, reject) => {
     execFile(
-      "/usr/bin/codesign",
-      [
-        "--verify",
-        "--strict",
-        `--arch=${process.arch === "arm64" ? "arm64" : "x86_64"}`,
-        `-R=${googleRequirement}`,
-        file,
-      ],
+      check.executable,
+      check.arguments,
       { timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
       (error) => {
         if (traceList) {
@@ -137,6 +145,12 @@ export async function prepareAntigravityLaunch(
   const claim = identify(candidate, permit, traceList);
   await verifyAntigravitySignature(claim.executable.path, traceList);
   return issue(claim);
+}
+
+/** The system terminal must verify the signature again before executing the command. */
+export async function prepareAntigravityTerminalLaunch(candidate: string, permit: ReadPermit) {
+  const executable = consume(await prepareAntigravityLaunch(candidate, permit));
+  return { executable, check: antigravitySignatureCheck(executable) };
 }
 
 export async function prepareAntigravityControlLaunch(

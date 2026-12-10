@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { NativeQuotaReader, NativeQuotaSample, NativeQuotaWindow } from "../../native-quota";
+import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
 import { CodexAppServerError, CodexAppServerSession } from "./codex-app-server";
 import { codexExecutable } from "./codex-executable";
 import { codexSessionHome } from "./codex-sessions";
@@ -18,6 +19,7 @@ const account = z.object({
     })
     .nullable(),
 });
+const accountState = account.extend({ requiresOpenaiAuth: z.boolean().optional() });
 const window = z.object({
   usedPercent: z.number(),
   windowDurationMins: z.number().int().positive().nullish(),
@@ -137,36 +139,61 @@ export async function readCodexQuota(
   }
 }
 
+async function withCodexAccountServer<T>(
+  executable: string,
+  environment: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  read: (server: CodexAppServerSession) => Promise<T>,
+): Promise<T> {
+  let directory: string | undefined;
+  let server: CodexAppServerSession | undefined;
+  const stop = () => void server?.close().catch(() => undefined);
+  try {
+    signal.throwIfAborted();
+    directory = await mkdtemp(path.join(tmpdir(), "agentkib-codex-quota-"));
+    signal.throwIfAborted();
+    signal.addEventListener("abort", stop, { once: true });
+    server = await CodexAppServerSession.start(
+      executable,
+      directory,
+      codexSessionHome(environment),
+      environment,
+      undefined,
+      (started) => {
+        server = started;
+      },
+    );
+    return await read(server);
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await server?.close().catch(() => undefined);
+    if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 export function createCodexQuotaReader(environment: NodeJS.ProcessEnv): NativeQuotaReader {
   return async (cancel) => {
     const signal = AbortSignal.any([cancel, AbortSignal.timeout(15_000)]);
     const executable = codexExecutable(environment);
     if (!executable) return { state: "unavailable", reason: "not-installed" };
-    let directory: string | undefined;
-    let server: CodexAppServerSession | undefined;
-    const stop = () => void server?.close().catch(() => undefined);
-    try {
-      signal.throwIfAborted();
-      directory = await mkdtemp(path.join(tmpdir(), "agentkib-codex-quota-"));
-      signal.throwIfAborted();
-      signal.addEventListener("abort", stop, { once: true });
-      server = await CodexAppServerSession.start(
-        executable,
-        directory,
-        codexSessionHome(environment),
-        environment,
-        undefined,
-        (started) => {
-          server = started;
-        },
-      );
-      return await readCodexQuota(server, signal);
-    } catch {
-      return { state: "unavailable", reason: "read-failed" };
-    } finally {
-      signal.removeEventListener("abort", stop);
-      await server?.close().catch(() => undefined);
-      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-    }
+    return withCodexAccountServer(executable, environment, signal, (server) =>
+      readCodexQuota(server, signal),
+    ).catch(() => ({ state: "unavailable", reason: "read-failed" }));
   };
+}
+
+/** Account-only desktop probe. Do not read limits, workspace selections or return account details. */
+export async function readCodexAccountState(
+  executable: string,
+  environment: NodeJS.ProcessEnv,
+): Promise<LocalAgentAccountStatus["state"]> {
+  const signal = AbortSignal.timeout(5_000);
+  return withCodexAccountServer(executable, environment, signal, async (server) => {
+    const { account: profile, requiresOpenaiAuth } = accountState.parse(
+      await server.request("account/read", { refreshToken: false }),
+    );
+    signal.throwIfAborted();
+    if (profile === null) return requiresOpenaiAuth === false ? "external" : "signed-out";
+    return profile.type === "chatgpt" ? "signed-in" : "external";
+  }).catch(() => "unknown");
 }

@@ -27,6 +27,8 @@ import type { LocalRuntimeRequestObservation } from "./local-runtime-request-res
 import {
   assertPrivateRuntimePath,
   createLocalRuntimeServer,
+  LOCAL_RUNTIME_AGENT_ACCOUNT,
+  localAgentAccountRequest,
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
@@ -506,6 +508,15 @@ export async function serveLocalRuntime(
     }
     if (method === LOCAL_RUNTIME_PRESENCE)
       return respond({ jsonrpc: "2.0", id, result: presence(client) });
+    if (method === LOCAL_RUNTIME_AGENT_ACCOUNT) {
+      const input = localAgentAccountRequest(params);
+      if (!input) return respond(failure(id, -32602, "invalid_agent_account_request"));
+      try {
+        return respond({ jsonrpc: "2.0", id, result: await backend.requestAgentAccount(input) });
+      } catch {
+        return respond(failure(id, -32001, "account_unavailable"));
+      }
+    }
     if (method === RUNTIME_METHODS.quitWorkPrepare) {
       const input = quitWorkPrepareSchema.safeParse(params).data;
       if (input?.cancelAdmission) {

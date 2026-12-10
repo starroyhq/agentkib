@@ -1,6 +1,9 @@
 import { EventEmitter } from "node:events";
 import { CATALOG_SCOPE_PROOF_CAPABILITY } from "@agentkib/runtime-protocol";
-import { LOCAL_RUNTIME_PRESENCE } from "@agentkib/backend/local-runtime-ipc";
+import {
+  LOCAL_RUNTIME_AGENT_ACCOUNT,
+  LOCAL_RUNTIME_PRESENCE,
+} from "@agentkib/backend/local-runtime-ipc";
 import {
   BACKEND_INITIALIZE,
   TYPESCRIPT_READ_METHODS,
@@ -227,7 +230,8 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       method === RUNTIME_METHODS.quitWorkPrepare ||
       method === RUNTIME_METHODS.quitWorkList ||
       method === RUNTIME_METHODS.quitWorkResume ||
-      method === LOCAL_RUNTIME_PRESENCE
+      method === LOCAL_RUNTIME_PRESENCE ||
+      method === LOCAL_RUNTIME_AGENT_ACCOUNT
     )
       return this.typescript.request<TResult>(method, params);
     if (method === NATIVE_CONTEXT) return this.typescript.request<TResult>(method, params);

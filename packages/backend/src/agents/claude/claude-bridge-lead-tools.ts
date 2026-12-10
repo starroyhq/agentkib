@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
+import type { ServerResponse } from "node:http";
 import { OPTIONAL_LEAD_TOOLS, type ClaudeBridgeCommandsRequest } from "@agentkib/runtime-protocol";
+import {
+  withLeadCallerWaitForResponse,
+  type LeadCallerWait,
+} from "../../orchestration/caller-wait";
+import type { Connection } from "./claude-bridge-connection";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
+import { bridgeLeadCallSchema } from "./claude-bridge-schema";
 
 /** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
 export interface BridgeLead {
@@ -16,6 +23,7 @@ export interface BridgeLead {
     name: string,
     input: Record<string, unknown>,
     hostResources?: boolean,
+    callerWait?: LeadCallerWait,
   ): Promise<{ text: string; isError?: boolean }>;
   /** The person wrote to it, in the terminal or from AgentKib. */
   userSpoke(sessionId: string): void;
@@ -40,6 +48,33 @@ export interface BridgeLead {
   ): boolean;
   canAttachBound?(target: ClaudeBridgeTarget): boolean;
   endpointAttached?(sessionId: string): void;
+}
+
+export async function callClaudeBridgeLead(
+  lead: BridgeLead | undefined,
+  connection: Pick<Connection, "leadTools" | "leadOptionalTools">,
+  sessionId: string,
+  value: unknown,
+  response: ServerResponse,
+  validate: () => void,
+) {
+  const input = bridgeLeadCallSchema.parse(value);
+  if (
+    !connection.leadTools ||
+    !lead ||
+    !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
+  )
+    throw new Error("bridge-feature-unavailable");
+  validate();
+  return withLeadCallerWaitForResponse(response, (callerWait) =>
+    lead.call(
+      sessionId,
+      input.name,
+      input.input,
+      input.name === "worker_list" && input.leadHostResources === true,
+      callerWait,
+    ),
+  );
 }
 
 export function offeredLeadTools(

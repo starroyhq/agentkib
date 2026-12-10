@@ -1,7 +1,8 @@
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
-import type { LaneHost } from "./orchestration/lane-host";
+import { codexWorkerSendOwner, type LaneHost } from "./orchestration/lane-host";
+import type { LeadCallerWait } from "./orchestration/caller-wait";
 export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
@@ -414,8 +415,8 @@ export class OrchestrationService {
         inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
         readState: (id) => this.#readState(id, "send"),
         refreshQuota: (id) => this.lanes.refreshWorkerUsageLimit?.(id),
-        send: (lead, worker, review) =>
-          this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review),
+        send: (lead, worker, review, wait) =>
+          this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review, wait),
       },
       (id) => this.#kickReports(id),
       (lead, keys, report) => this.#appendLiveReportDetails(lead, keys, report),
@@ -2119,7 +2120,7 @@ export class OrchestrationService {
       serverName: SERVER_NAME,
       instructions: leadInstructions(scope),
       tools: [...this.tools(scope), workerNotices.workerNoticeTool, userTodoTool],
-      call: (name, input) => this.call(sessionId, name, input),
+      call: (name, input, callerWait) => this.call(sessionId, name, input, { callerWait }),
     }));
   }
 
@@ -2146,7 +2147,7 @@ export class OrchestrationService {
     leadId: string,
     name: string,
     input: Record<string, unknown>,
-    options: { hostResources?: boolean } = {},
+    options: { hostResources?: boolean; callerWait?: LeadCallerWait } = {},
   ): Promise<EndpointResult> {
     return observeWorkerTool(name, input, () => this.#call(leadId, name, input, options));
   }
@@ -2155,7 +2156,7 @@ export class OrchestrationService {
     leadId: string,
     name: string,
     input: Record<string, unknown>,
-    options: { hostResources?: boolean },
+    options: { hostResources?: boolean; callerWait?: LeadCallerWait },
   ): Promise<EndpointResult> {
     try {
       // Older CLI contexts can call names that are no longer offered.
@@ -2187,7 +2188,7 @@ export class OrchestrationService {
             withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
           );
         case "worker_send":
-          return await this.#send(lead, input);
+          return await this.#send(lead, input, undefined, options.callerWait);
         case "worker_read":
           return await this.#authorizedWorkerRead(lead, name, () => this.#read(lead, input));
         case "worker_settings":
@@ -2411,6 +2412,7 @@ export class OrchestrationService {
     lead: Lead,
     input: Record<string, unknown>,
     review?: WorkerReview,
+    callerWait?: LeadCallerWait,
   ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     const revalidate = () => {
@@ -2581,9 +2583,11 @@ export class OrchestrationService {
         return defer.call(
           this.lanes,
           request,
-          this.#deferredCodexOwner(lead, lane),
+          codexWorkerSendOwner(lead, lane),
           desktopOwnerHandoff,
-          ...(resumeWait ? [remember] : []),
+          ...(resumeWait || callerWait
+            ? [{ beforeNewSend: resumeWait ? remember : undefined, callerWait }]
+            : []),
         );
       if (intent) return this.lanes.control(request, intent);
       if (operation === "send" && live.executionMode === "acp-managed")
@@ -2611,15 +2615,6 @@ export class OrchestrationService {
       operation,
       ...(waiting && { status: "waiting-for-owner", reason: CODEX_OWNER_WAIT_REASON }),
     });
-  }
-  #deferredCodexOwner(lead: Lead, lane: Lane, deviceId = lead.deviceId): DeferredCodexSendOwner {
-    return {
-      leadId: lead.sessionId,
-      laneId: lane.id,
-      sessionId: lane.sessionId,
-      workspaceId: lane.workspaceId,
-      deviceId,
-    };
   }
   async #read(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
@@ -3089,7 +3084,7 @@ export class OrchestrationService {
           delegated,
         );
       const cancelled = await this.lanes
-        .cancelDeferredCodexSend?.(this.#deferredCodexOwner(lead, lane, deviceId), wait.requestId)
+        .cancelDeferredCodexSend?.(codexWorkerSendOwner(lead, lane, deviceId), wait.requestId)
         .catch((error: unknown) => ({ error }));
       if (cancelled === "dismissed" || typeof cancelled === "object")
         return workerStopCancellationUnknown(wait.requestId, cancelled, delegated);

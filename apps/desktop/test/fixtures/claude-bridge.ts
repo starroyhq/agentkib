@@ -18,6 +18,7 @@ export function requestClaudeBridge(
   url: string,
   value: unknown,
   token?: string,
+  signal?: AbortSignal,
 ): Promise<{ status: number; body: Record<string, any> }> {
   return new Promise((resolve, reject) => {
     const req = request(
@@ -25,6 +26,7 @@ export function requestClaudeBridge(
         socketPath,
         path: url,
         method: "POST",
+        signal,
         headers: {
           Host: "localhost",
           "Content-Type": "application/json",
@@ -122,8 +124,8 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
         ],
       },
     };
-    const http = (url: string, value: unknown, token?: string) =>
-      requestClaudeBridge(ticket.socketPath, url, value, token);
+    const http = (url: string, value: unknown, token?: string, signal?: AbortSignal) =>
+      requestClaudeBridge(ticket.socketPath, url, value, token, signal);
     const pair = await http("/v1/pair", { ...hello, ticket: ticket.ticket });
     expect(pair.status).toBe(200);
     let connection = pair.body;
@@ -134,8 +136,8 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
       cwd: workspace,
       instanceId: hello.instanceId,
     });
-    const post = (url: string, value: object) =>
-      http(url, { ...lease(), ...value }, connection.token);
+    const post = (url: string, value: object, signal?: AbortSignal) =>
+      http(url, { ...lease(), ...value }, connection.token, signal);
     let seq = 0;
     const snapshot: ClaudeBridgeSnapshot = {
       ...hello,

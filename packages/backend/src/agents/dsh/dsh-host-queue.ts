@@ -4,6 +4,7 @@ import {
   type DshIdlePromptSource,
 } from "@agentkib/runtime-protocol";
 import type { SerialSessionQueue } from "../../sessions/serial-session-queue";
+import { withPersonStopEffect } from "../../sessions/person-stop";
 import type { ClaudeHostWork } from "../claude/claude-host-state";
 import {
   MessageLeadReports,
@@ -63,7 +64,9 @@ export async function routeDshHostQueue(
     return {
       ...original,
       ...scheduled,
-      ...(dispatchBlocked && !scheduled.paused && capabilityPause),
+      ...(dispatchBlocked &&
+        (!scheduled.paused || scheduled.reason === "cancelled") &&
+        capabilityPause),
       available: true,
       data: [
         ...original.data.map((item) => ({ ...item, queueSource: "native" })),
@@ -126,6 +129,12 @@ export class DshHostQueue {
 
   async request(request: Record<string, unknown> & { sessionId: string }, delegated = false) {
     const { sessionId, operation } = request;
+    if (operation === "stop")
+      return withPersonStopEffect(
+        request,
+        () => this.bridge.request(request),
+        (id) => this.serial.stopUserQueue(id),
+      );
     if (operation === "send" && request.allowQueue === true) {
       const { allowQueue: _allowQueue, ...value } = request;
       const scope = !delegated && this.#scope(sessionId);
@@ -161,7 +170,12 @@ export class DshHostQueue {
     const result = await this.bridge.request(request);
     if (!result || typeof result !== "object") return result;
     const caps = result as Record<string, unknown>;
-    const queue = this.serial.features(sessionId, live, request.experimentalEnabled === true);
+    const queue = this.serial.features(
+      sessionId,
+      live,
+      request.experimentalEnabled === true,
+      !host.dispatchBlocked,
+    );
     const native = caps.features as Record<string, unknown> | undefined;
     return {
       ...caps,
@@ -195,7 +209,10 @@ export class DshHostQueue {
       ...((queue.paused || dispatchBlocked) && {
         workerQueue: {
           paused: true,
-          reason: queue.reason === "user-paused" ? "user" : "system",
+          reason:
+            queue.reason === "user-paused" || (!dispatchBlocked && queue.reason === "cancelled")
+              ? "user"
+              : "system",
           requiresResume: true,
           canQueue: false,
         },

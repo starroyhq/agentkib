@@ -7,14 +7,14 @@ import type { ManagedRecord } from "./managed-records";
 export function persistIdleCodexRetirement(
   dataDir: string,
   record: ManagedRecord,
-  hasRegisteredLead?: (sessionId: string) => boolean,
+  retainsOwnership: (sessionId: string) => boolean,
   strongOwnership = false,
 ): void {
   const started = performance.now();
   try {
-    if (!strongOwnership) record.released ||= !hasRegisteredLead?.(record.id);
+    if (!strongOwnership) record.released ||= !retainsOwnership(record.id);
   } catch {
-    // Preserve the durable ownership when the registry cannot be read.
+    // Preserve the durable ownership when the records needed to decide cannot be read.
     recordLocalRuntimeTrace({
       kind: "request",
       method: LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD,

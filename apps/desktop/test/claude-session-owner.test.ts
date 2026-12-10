@@ -871,9 +871,9 @@ describe.skipIf(process.platform === "win32")("Claude session ownership probe", 
         f.record(201);
       }
       await expect(f.probe.check(nativeId, 200)).resolves.toEqual({ kind: "idle" });
-      // Without an owned worker, the same child is an ordinary owner.
+      // Without the managed PID, the same child is a background writer.
       await expect(f.probe.check(nativeId, null)).resolves.toEqual({
-        kind: "interactive",
+        kind: "background",
         pid: 201,
         source,
       });

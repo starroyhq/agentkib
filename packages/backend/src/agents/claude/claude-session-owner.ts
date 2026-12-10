@@ -270,6 +270,20 @@ function namesSession(words: readonly string[], nativeId: string): boolean {
   );
 }
 
+function identifiesPrintArgv(
+  row: Process | undefined,
+  nativeId: string,
+  executable: string | null,
+): boolean {
+  if (!row) return false;
+  const words = row.command.trim().split(/\s+/);
+  return (
+    namesSession(words, nativeId) &&
+    hasPrintOption(words) &&
+    claudeProcess(words, executable) === "claude"
+  );
+}
+
 function identifiesSdkProcess(
   value: Record<string, unknown>,
   pid: number,
@@ -549,13 +563,9 @@ export class ClaudeSessionOwnerProbe {
       rememberIdentity(identities, pid, agent.sessionId);
       if (agent.sessionId === nativeId) {
         const row = processes?.get(pid);
-        const argv = row?.command.trim().split(/\s+/);
         const sdk =
           agent.entrypoint === "sdk-cli" ||
-          (argv &&
-            namesSession(argv, nativeId) &&
-            hasPrintOption(argv) &&
-            claudeProcess(argv, resolvedExecutable) === "claude") ||
+          identifiesPrintArgv(row, nativeId, resolvedExecutable) ||
           observation.registry.entries.some(
             (entry) =>
               entry.pid === pid &&
@@ -572,7 +582,14 @@ export class ClaudeSessionOwnerProbe {
     }
 
     if (processes) {
-      const registry = this.#registryOwner(observation, nativeId, owned, identities, supplement);
+      const registry = this.#registryOwner(
+        observation,
+        nativeId,
+        owned,
+        identities,
+        resolvedExecutable,
+        supplement,
+      );
       if (registry.owner) return registry.owner;
       if (registry.failure) failure = preferFailure(failure, registry.failure);
       for (const [pid, row] of processes) {
@@ -736,6 +753,7 @@ export class ClaudeSessionOwnerProbe {
     nativeId: string,
     owned: (pid: number) => boolean,
     identities: ProcessIdentities,
+    executable: string | null,
     supplement?: ClaudeOwnerObservationShare["supplement"],
   ): { owner: ClaudeSessionOwnership | null; failure?: OwnershipUnavailable } {
     const { processes, registry } = observation;
@@ -769,7 +787,13 @@ export class ClaudeSessionOwnerProbe {
       rememberIdentity(identities, pid, value.sessionId);
       if (!relevant) continue;
       return {
-        owner: { kind: ownershipKind(value.kind), pid, source: "registry" },
+        owner: {
+          kind: identifiesPrintArgv(processes.get(pid), nativeId, executable)
+            ? "background"
+            : ownershipKind(value.kind),
+          pid,
+          source: "registry",
+        },
         failure,
       };
     }

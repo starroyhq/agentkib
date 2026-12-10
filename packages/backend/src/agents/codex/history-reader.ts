@@ -387,8 +387,11 @@ export function createCodexHistoryReader({
           throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause });
         }
         if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
-        if (pathIdentity(indexed) !== pathIdentity(source.transcript))
+        if (
+          codexRolloutPath(indexed).logicalPath !== codexRolloutPath(source.transcript).logicalPath
+        )
           throw new TranscriptPathChangedError();
+        return indexed;
       };
       return {
         native: source.session,
@@ -398,11 +401,18 @@ export function createCodexHistoryReader({
         async captureTranscriptIdentity() {
           const before = await readCodexRolloutProof(source.transcript);
           return async () => {
-            verifyIndex();
-            const after = await readCodexRolloutProof(source.transcript, before);
-            if (after !== before && !(await continuesCodexRollout(before, after)))
-              throw new TranscriptPathChangedError();
-            return after;
+            const indexed = verifyIndex();
+            try {
+              const after = await readCodexRolloutProof(indexed, before);
+              if (after !== before && !(await continuesCodexRollout(before, after)))
+                throw new TranscriptPathChangedError();
+              return after;
+            } catch (error) {
+              // The indexed rollout can move again between resolution and fingerprinting.
+              if (error instanceof Error && error.message === REMOTE_ERROR_CODES.historyReadMissing)
+                throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause: error });
+              throw error;
+            }
           };
         },
       };

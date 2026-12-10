@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,10 +11,13 @@ import {
   rememberLiveObservations,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { readCodexRolloutProof } from "../../../packages/backend/src/agents/codex/codex-rollout-proof";
 import { ManagedCodexHistory } from "../../../packages/backend/src/agents/codex/history-reader";
 import { projectItem } from "../../../packages/backend/src/agents/codex/managed-codex-item";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
+import * as sessionLogReader from "../../../packages/backend/src/session-log-reader";
 import { SessionImages } from "../../../packages/backend/src/session-images";
 
 function cacheFixture(root: string, history: ManagedCodexHistory, kind = "agent-message") {
@@ -48,6 +51,82 @@ function addPreview(
 ) {
   history.preview({ ...scope, id: `other-host-${i}` }, { itemId: "other", turnId: "other" });
 }
+
+function rolloutProofFixture() {
+  const root = mkdtempSync(join(tmpdir(), "ak-rollout-proof-test-"));
+  const file = join(root, "rollout.jsonl");
+  const scope = { id: "host", workspace_id: "w", native_id: "thread", home: root, cwd: root };
+  const history = new ManagedCodexHistory();
+  let next = 1;
+  const append = () => appendFileSync(file, JSON.stringify({ index: next++ }) + "\n");
+  const read = () => readCodexRolloutProof(file);
+  const observe = (proof: Awaited<ReturnType<typeof read>>) =>
+    history.observeRollout(scope, proof, []);
+  const cleanup = () => rmSync(root, { recursive: true, force: true });
+  return { append, read, observe, cleanup };
+}
+
+it("reports a temporary history read failure when rollout proof changes before observation", async () => {
+  const f = rolloutProofFixture();
+  const verify = sessionLogReader.isSessionLogVersion;
+  const verifications = vi.spyOn(sessionLogReader, "isSessionLogVersion");
+  try {
+    f.append();
+    const scope = await f.observe(await f.read());
+    f.append();
+    const earlier = await f.read();
+    verifications
+      .mockClear()
+      .mockImplementationOnce(verify)
+      .mockImplementationOnce((...args) => {
+        f.append();
+        return verify(...args);
+      });
+    await expect(f.observe(earlier)).rejects.toThrow(REMOTE_ERROR_CODES.historyReadFailed);
+    expect(verifications).toHaveBeenCalledTimes(2);
+    await expect(f.observe(await f.read())).resolves.toBe(scope);
+  } finally {
+    verifications.mockRestore();
+    f.cleanup();
+  }
+});
+
+it("reports a temporary history read failure when a concurrent observer installs newer proof", async () => {
+  const f = rolloutProofFixture();
+  const release = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const verify = sessionLogReader.isSessionLogVersion;
+  const verifications = vi.spyOn(sessionLogReader, "isSessionLogVersion");
+  try {
+    f.append();
+    const scope = await f.observe(await f.read());
+    f.append();
+    const earlier = await f.read();
+    verifications.mockImplementationOnce(verify).mockImplementationOnce(async (...args) => {
+      const valid = await verify(...args);
+      checked.resolve();
+      await release.promise;
+      return valid;
+    });
+
+    const pending = f.observe(earlier).catch((error: unknown) => error);
+    // The previous prefix and version have both checked out. Publish a newer
+    // proof while returning the older verification to its calling observer.
+    await Promise.race([checked.promise, pending]);
+    try {
+      f.append();
+      await expect(f.observe(await f.read())).resolves.toBe(scope);
+    } finally {
+      release.resolve();
+    }
+    expect(await pending).toMatchObject({ message: REMOTE_ERROR_CODES.historyReadFailed });
+    await expect(f.observe(await f.read())).resolves.toBe(scope);
+  } finally {
+    release.resolve();
+    verifications.mockRestore();
+    f.cleanup();
+  }
+});
 
 it("keeps the identity the reader just used when the cache fills", () => {
   const root = mkdtempSync(join(tmpdir(), "ak-cache-test-"));

@@ -695,48 +695,80 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     });
   });
 
-  it("does not publish a native page if its indexed rollout changes during the read", async () => {
-    const f = fixture();
-    const sessionId = await f.create();
-    f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
-    await f.web.closeAsync();
-    const runtime = f.reopen();
-    const request = { operation: "events", sessionId, limit: 1 };
-    const original = (await runtime.request(request)) as ConversationEventPage;
-    expect(original.block_source_scope).toEqual(expect.any(String));
-    expect(original.next_cursor).toEqual(expect.any(String));
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const read = SessionPaging.prototype.readTranscript;
-    vi.spyOn(SessionPaging.prototype, "readTranscript").mockImplementationOnce(async function (
-      this: SessionPaging,
-      ...args
-    ) {
-      const page = await read.apply(this, args);
-      entered.resolve();
-      await release.promise;
-      return page;
-    });
-    const outdated = readSessionHistory(() =>
-      runtime.request({ ...request, cursor: original.next_cursor! }),
-    ).catch((error: unknown) => rpcFailure("read", error));
-    await entered.promise;
-    f.replaceRollout([], false);
-    release.resolve();
-    expect(await outdated).toMatchObject({
-      error: {
-        code: -32000,
-        data: {
-          detail: REMOTE_ERROR_CODES.transcriptCursorInvalid,
-          reason: REMOTE_ERROR_CODES.transcriptCursorStale,
+  it.each(["index change", "in-place rewrite", "compression"] as const)(
+    "checks native history continuity after %s during a read",
+    async (change) => {
+      const f = fixture();
+      const sessionId = await f.create();
+      f.writeThread(threadId, [rolloutMessage("Old", 1), rolloutMessage("Old", 2)]);
+      await f.web.closeAsync();
+      const runtime = f.reopen();
+      const request = { operation: "events", sessionId, limit: 1 };
+      const original = (await runtime.request(request)) as ConversationEventPage;
+      expect(original.block_source_scope).toEqual(expect.any(String));
+      expect(original.next_cursor).toEqual(expect.any(String));
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const read = SessionPaging.prototype.readTranscript;
+      vi.spyOn(SessionPaging.prototype, "readTranscript").mockImplementationOnce(async function (
+        this: SessionPaging,
+        ...args
+      ) {
+        const page = await read.apply(this, args);
+        entered.resolve();
+        await release.promise;
+        return page;
+      });
+      const previous = () =>
+        readSessionHistory(() => runtime.request({ ...request, cursor: original.next_cursor! }));
+      const inFlight = previous().catch((error: unknown) => rpcFailure("read", error));
+      await entered.promise;
+      try {
+        if (change === "index change") f.replaceRollout([], false);
+        else if (change === "compression") f.compressRollout();
+        else f.rewriteRollout([rolloutMessage("New", 1), rolloutMessage("New", 2)]);
+      } finally {
+        release.resolve();
+      }
+      const result = await inFlight;
+      if (change === "compression") {
+        const oldPage = {
+          block_source_scope: original.block_source_scope,
+          events: [{ content: "Old 1" }],
+        };
+        if (result && typeof result === "object" && "error" in result) {
+          expect(result).toMatchObject({
+            error: { data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
+          });
+          expect(result).not.toHaveProperty("error.data.reason");
+        } else {
+          expect(result).toMatchObject(oldPage);
+        }
+        expect(await previous()).toMatchObject(oldPage);
+        expect(await runtime.request(request)).toMatchObject({
+          block_source_scope: original.block_source_scope,
+          events: [{ content: "Old 2" }],
+        });
+        return;
+      }
+
+      expect(result).toMatchObject({
+        error: {
+          code: -32000,
+          data: {
+            detail: REMOTE_ERROR_CODES.transcriptCursorInvalid,
+            reason: REMOTE_ERROR_CODES.transcriptCursorStale,
+          },
         },
-      },
-    });
-    const latest = (await runtime.request(request)) as ConversationEventPage;
-    expect(latest.events).toEqual([]);
-    expect(latest.block_source_scope).toEqual(expect.any(String));
-    expect(latest.block_source_scope).not.toBe(original.block_source_scope);
-  });
+      });
+      const latest = (await runtime.request(request)) as ConversationEventPage;
+      expect(latest.events).toEqual(
+        change === "index change" ? [] : [expect.objectContaining({ content: "New 2" })],
+      );
+      expect(latest.block_source_scope).toEqual(expect.any(String));
+      expect(latest.block_source_scope).not.toBe(original.block_source_scope);
+    },
+  );
 
   it("replaces only the subscriber that receives a new verified host source", async () => {
     // Keep Vite's Node environment for the real SQLite provider. Only the

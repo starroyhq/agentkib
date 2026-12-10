@@ -1017,7 +1017,9 @@ export function SessionComposer({
       selected,
       sessionProviderDeclaration(current?.agent),
     );
-  const stopping = !localCommandReady && !runningReady && (stopAllowed || !!serialTurn);
+  // Manual compaction may have no turn to stop.
+  const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
+  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useEffect(() => {
     const first = firstMessage.current;

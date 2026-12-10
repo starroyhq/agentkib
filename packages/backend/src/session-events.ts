@@ -25,6 +25,8 @@ export interface ConversationEvent {
   id: string;
   /** Verified request UUID when a native user message has a different row ID. */
   clientUserMessageId?: string;
+  /** Internal rollout proof consumed by the managed Codex reader. */
+  codexManagedMessage?: { itemId: string; turnId: string };
   block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;
@@ -60,7 +62,7 @@ export interface ConversationEventPage {
   events: ConversationEvent[];
   next_cursor: string | null;
   warnings: string[];
-  /** Verified generation of the primary Claude transcript read for this page. */
+  /** Verified source generation for identity-bearing native history, even when empty. */
   block_source_scope?: string;
 }
 export function property(row: any, keys: string[]): unknown {

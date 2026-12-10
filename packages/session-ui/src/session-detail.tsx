@@ -72,6 +72,7 @@ export interface SessionDetailProps {
     onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
     readObservation?: ReturnType<typeof useVisibleReadState>;
+    eventAddress?: (id: string) => string;
   };
   operations?: ReactNode;
   beforeTranscript?: ReactNode;
@@ -318,7 +319,8 @@ export function SessionDetail({
     readObservation.readState;
   const readCopy = readStateCopy(locale);
   const result = currentReadState ? currentReadState.latestResult : undefined;
-  const resultAnchor = page && result && readResultAnchor(page.events, result, turn?.turnId);
+  const resultAnchor =
+    page && result && readResultAnchor(page.events, result, turn?.turnId, history.eventAddress);
   const threadStart =
     currentReadState && !result && currentReadState.firstUnread?.type === "threadStart";
   const pageWarnings = page

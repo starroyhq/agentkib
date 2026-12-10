@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isReparseOrSymlink } from "./native-files";
@@ -45,6 +46,38 @@ export function sessionLogIdentity(stat: BigIntStats): string {
   return process.platform === "win32" && !stat.ino
     ? `${stat.dev}:${stat.birthtimeNs}`
     : `${stat.dev}:${stat.ino}`;
+}
+
+/** Bounded samples of a logical transcript, ending at the previous EOF on append. */
+export function sessionLogFingerprintRanges(length: number) {
+  const count = Math.min(length, 4096);
+  const samples = Math.min(8, Math.ceil(length / 4096));
+  return Array.from({ length: samples }, (_, index) => ({
+    count,
+    position: samples === 1 ? 0 : Math.floor(((length - count) * index) / (samples - 1)),
+  }));
+}
+
+export type SessionLogRollout = { logicalPath: string; compressed: boolean };
+
+/** The idle compressor changes storage, while preserving the logical byte addresses. */
+export function isSessionLogRepacked(before?: SessionLogRollout, after?: SessionLogRollout) {
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    before.logicalPath === after.logicalPath &&
+    before.compressed !== after.compressed
+  );
+}
+
+/** The same logical prefix witness backs both retained cursors and source scopes. */
+export function* fingerprintSessionLog(
+  length: number,
+  fresh = false,
+): Generator<{ count: number; position: number; fresh: boolean }, string, Buffer> {
+  const hash = createHash("sha256");
+  for (const range of sessionLogFingerprintRanges(length)) hash.update(yield { ...range, fresh });
+  return hash.digest("hex");
 }
 
 function sameVersion(first: BigIntStats, next: BigIntStats): boolean {

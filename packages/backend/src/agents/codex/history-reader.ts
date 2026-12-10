@@ -1,9 +1,14 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { createHmac, randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
-import type { SessionCollection } from "@agentkib/runtime-protocol";
+import type { ConversationBlockIdentity, SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
+import { readManagedEventIdentities } from "../../managed-ledger";
+import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
+import { TranscriptPathChangedError } from "../../session-history-errors";
+import { isSessionLogVersion } from "../../session-log-reader";
 import { currentTask } from "../../task-executor";
 import {
   withSessionDirectory,
@@ -11,7 +16,16 @@ import {
   type SessionHistoryProvider,
 } from "../../sessions/history-provider";
 import { codexRollouts } from "./codex-rollout-files";
+import {
+  codexRolloutPath,
+  continuesCodexRollout,
+  readCodexRolloutProof,
+  sameRolloutStorage,
+  sameRolloutVersion,
+  type CodexRolloutProof,
+} from "./codex-rollout-proof";
 import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
+import type { ManagedRecord } from "./managed-records";
 
 async function withPlainRollout<T>(
   file: string,
@@ -22,6 +36,242 @@ async function withPlainRollout<T>(
   const plain = await codexRollouts.plain(file, task?.signal);
   task?.checkpoint();
   return read(plain);
+}
+
+const MAX_MANAGED_MESSAGE_CHOICES = 4096;
+type ManagedMessageChoice = Pick<ConversationEvent, "id" | "images" | "attachment_count">;
+type ManagedMessageScope = Pick<
+  ManagedRecord,
+  "id" | "native_id" | "workspace_id" | "home" | "cwd"
+>;
+type ManagedRolloutScope = { binding: string; scope: string; proof?: CodexRolloutProof };
+
+function managedMessageScope(record: ManagedMessageScope) {
+  return JSON.stringify([
+    record.id,
+    record.native_id,
+    record.workspace_id,
+    record.home,
+    record.cwd,
+  ]);
+}
+
+function managedMessageKey(
+  nativeId: ManagedMessageScope["native_id"],
+  sourceScope: string,
+  id: unknown,
+  turnId: unknown,
+  kind: unknown,
+) {
+  if (
+    !nativeId ||
+    typeof id !== "string" ||
+    id.length > 256 ||
+    typeof turnId !== "string" ||
+    turnId.length > 256 ||
+    (kind !== "user-message" && kind !== "agent-message")
+  )
+    return undefined;
+  return JSON.stringify([sourceScope, turnId, kind, id]);
+}
+
+/** Continue using the ID already exposed by history or live preview in this runtime. */
+export class ManagedCodexHistory {
+  #choices = new Map<string, ManagedMessageChoice | null>();
+  #rollouts = new Map<string, ManagedRolloutScope>();
+  #rolloutRevision = 0;
+
+  #identitySecret = randomBytes(32);
+
+  #token(purpose: string, value: string): string {
+    return createHmac("sha256", this.#identitySecret)
+      .update(purpose)
+      .update(value)
+      .digest()
+      .subarray(0, 16)
+      .toString("base64url");
+  }
+
+  #rollout(record: ManagedMessageScope): ManagedRolloutScope {
+    const binding = managedMessageScope(record);
+    const previous = this.#rollouts.get(record.id);
+    if (previous?.binding === binding) return previous;
+    const rollout = { binding, scope: this.#token("scope:", binding) };
+    this.#rollouts.set(record.id, rollout);
+    return rollout;
+  }
+
+  sourceScope(record: ManagedMessageScope): string {
+    return this.#rollout(record).scope;
+  }
+
+  nativePage(record: ManagedMessageScope) {
+    let verifiedScope: string | undefined;
+    return {
+      options: {
+        codexManagedMessageIds: true,
+        codexRolloutVerified: async (proof: CodexRolloutProof, warnings: readonly string[]) => {
+          verifiedScope = await this.observeRollout(record, proof, warnings);
+        },
+      },
+      scope: () => verifiedScope,
+    };
+  }
+
+  async observeRollout(
+    record: ManagedMessageScope,
+    proof: CodexRolloutProof,
+    warnings: readonly string[],
+  ): Promise<string> {
+    const rollout = this.#rollout(record);
+    const previous = rollout.proof;
+    if (previous && sameRolloutVersion(previous, proof)) return rollout.scope;
+    const replaced = previous && !(await continuesCodexRollout(previous, proof));
+    if (!(await isSessionLogVersion(proof.file, proof.storage)))
+      throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
+    if (this.#rollouts.get(record.id) !== rollout) throw new TranscriptPathChangedError();
+    if (rollout.proof !== previous) {
+      if (rollout.proof && sameRolloutVersion(rollout.proof, proof)) return rollout.scope;
+      throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
+    }
+    // An incomplete scan of the same file cannot prove earlier rows are obsolete.
+    // Keep the previous proof so a later clean read can still detect a rewrite.
+    if (replaced && sameRolloutStorage(previous, proof) && warnings.length) return rollout.scope;
+    if (replaced)
+      rollout.scope = this.#token(
+        "scope:",
+        JSON.stringify([rollout.binding, ++this.#rolloutRevision]),
+      );
+    rollout.proof = proof;
+    return rollout.scope;
+  }
+
+  #blockIdentity(scope: string, key: string): ConversationBlockIdentity {
+    // Separate UI identity from the row's transport ID, which may change on eviction.
+    return {
+      scope,
+      message: this.#token("message:", key),
+      index: 0,
+      kind: "text",
+    };
+  }
+
+  #choice(key: string): ManagedMessageChoice | null | undefined {
+    const choice = this.#choices.get(key);
+    if (choice !== undefined) {
+      this.#choices.delete(key);
+      this.#choices.set(key, choice);
+    }
+    return choice;
+  }
+
+  #remember(key: string, value: ManagedMessageChoice | null): void {
+    this.#choices.delete(key);
+    this.#choices.set(key, value);
+    if (this.#choices.size > MAX_MANAGED_MESSAGE_CHOICES)
+      this.#choices.delete(this.#choices.keys().next().value!);
+  }
+
+  rows(
+    dataDir: string,
+    record: ManagedMessageScope,
+    rows: ConversationEvent[],
+    scope = this.sourceScope(record),
+  ) {
+    const candidates = rows.flatMap(({ codexManagedMessage }) =>
+      codexManagedMessage ? [codexManagedMessage.itemId] : [],
+    );
+    const managed = candidates.length
+      ? new Map(
+          readManagedEventIdentities(dataDir, record.id, candidates).map((row) => [
+            row.event_id,
+            row,
+          ]),
+        )
+      : undefined;
+    return rows.map(({ codexManagedMessage, ...event }) => {
+      if (!codexManagedMessage || codexManagedMessage.turnId !== event.turn_id) return event;
+      const { itemId, turnId } = codexManagedMessage;
+      const key = managedMessageKey(record.native_id, scope, itemId, turnId, event.kind);
+      if (key === undefined) return event;
+      const choice = this.#choice(key);
+      const identity = managed?.get(itemId);
+      const block_identity = this.#blockIdentity(scope, key);
+      // Older readers still get the verified image references in live upserts.
+      // A newer history read can renew an expired reference or explicitly clear it.
+      if (choice && event.images !== undefined) {
+        choice.images = event.images;
+        choice.attachment_count = event.attachment_count;
+      }
+      // A corrupt or conflicting ledger entry cannot change the wire ID. The
+      // rollout's own proof still identifies this particular turn and role.
+      if (identity && (identity.turn_id !== turnId || identity.kind !== event.kind))
+        return { ...event, block_identity };
+      if (choice) return { ...event, id: choice.id, block_identity };
+      // The rollout may be ahead of turn/started, or may already hold the
+      // complete text for an item whose native ID was shown by a live preview.
+      const id = choice === null || identity ? itemId : event.id;
+      if (!identity || choice === null)
+        this.#remember(key, {
+          id,
+          ...(event.images && { images: event.images }),
+          attachment_count: event.attachment_count,
+        });
+      return { ...event, id, block_identity };
+    });
+  }
+
+  liveItem(record: ManagedMessageScope, event: Record<string, unknown>) {
+    const scope = this.sourceScope(record);
+    const key = managedMessageKey(record.native_id, scope, event.id, event.turn_id, event.kind);
+    if (key === undefined) return event;
+    const choice = this.#choice(key);
+    if (choice === null) this.#choices.delete(key); // A durable item has replaced the preview.
+    const block_identity = this.#blockIdentity(scope, key);
+    if (!choice || choice.id === event.id) return { ...event, block_identity };
+    const { id, images, attachment_count } = choice;
+    return {
+      ...event,
+      id,
+      block_identity,
+      ...(images && { images }),
+      attachment_count: Math.max(Number(event.attachment_count) || 0, attachment_count),
+    };
+  }
+
+  preview(record: ManagedMessageScope, params: Record<string, unknown>) {
+    const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
+    const scope = this.sourceScope(record);
+    const key = managedMessageKey(record.native_id, scope, itemId, params.turnId, "agent-message");
+    if (key === undefined) return { itemId };
+    const choice = this.#choice(key);
+    if (choice === undefined) this.#remember(key, null);
+    return { itemId: choice?.id ?? itemId, block_identity: this.#blockIdentity(scope, key) };
+  }
+
+  /** A full rollout message can arrive before the live preview for that same item. */
+  hasCompletePreview(record: ManagedMessageScope, value: unknown): boolean {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("method" in value) ||
+      value.method !== "item/agentMessage/delta" ||
+      !("params" in value) ||
+      !value.params ||
+      typeof value.params !== "object"
+    )
+      return false;
+    const params = value.params as Record<string, unknown>;
+    if (params.threadId !== record.native_id) return false;
+    const key = managedMessageKey(
+      record.native_id,
+      this.sourceScope(record),
+      params.itemId,
+      params.turnId,
+      "agent-message",
+    );
+    return key !== undefined && !!this.#choice(key);
+  }
 }
 
 export function createCodexHistoryReader({
@@ -128,9 +378,55 @@ export function createCodexHistoryReader({
             candidate.session.origin !== "auxiliary",
         );
       if (!source) throw new Error(unavailable);
-      return { native: source.session, transcript: source.transcript, cwd, verify };
+      const verifyIndex = () => {
+        let indexed: string | undefined;
+        try {
+          indexed = codex.indexedHistoryRollout(source.session.native_ref);
+        } catch (cause) {
+          // A temporarily unreadable index is not evidence that the cursor expired.
+          throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause });
+        }
+        if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
+        if (
+          codexRolloutPath(indexed).logicalPath !== codexRolloutPath(source.transcript).logicalPath
+        )
+          throw new TranscriptPathChangedError();
+        return indexed;
+      };
+      return {
+        native: source.session,
+        transcript: source.transcript,
+        cwd,
+        verify,
+        async captureTranscriptIdentity() {
+          const before = await readCodexRolloutProof(source.transcript);
+          return async () => {
+            const indexed = verifyIndex();
+            try {
+              const after = await readCodexRolloutProof(indexed, before);
+              if (after !== before && !(await continuesCodexRollout(before, after)))
+                throw new TranscriptPathChangedError();
+              return after;
+            } catch (error) {
+              // The indexed rollout can move again between resolution and fingerprinting.
+              if (error instanceof Error && error.message === REMOTE_ERROR_CODES.historyReadMissing)
+                throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause: error });
+              throw error;
+            }
+          };
+        },
+      };
     },
-    async events({ native, workspace, offset, count, transcript, retain, imageScanBudget }) {
+    async events({
+      native,
+      workspace,
+      offset,
+      count,
+      transcript,
+      retain,
+      imageScanBudget,
+      codexManagedMessageIds,
+    }) {
       let file = transcript;
       if (!file) {
         currentTask()?.checkpoint();
@@ -141,13 +437,20 @@ export function createCodexHistoryReader({
         file = source.transcript;
       }
       // Extract a plain rollout for backwards pages with the original transcript offsets.
+      const rollout = codexRolloutPath(file);
       return withPlainRollout(file, (plain) =>
         paging.readTranscript(
           plain,
           offset,
           count,
           "codex",
-          { workspace, cwd: native.cwd ?? workspace, toolOutput: codexWorkerDispatchOutput },
+          {
+            workspace,
+            cwd: native.cwd ?? workspace,
+            codexManagedMessageIds,
+            rollout,
+            toolOutput: codexWorkerDispatchOutput,
+          },
           retain,
           imageScope(native, workspace),
           imageScanBudget,

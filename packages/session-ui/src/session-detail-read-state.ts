@@ -30,6 +30,7 @@ export function useSessionDetailReadState({
     current?: ConversationSessionSummary;
     live?: Live;
     access?: Access;
+    eventAddress?: (id: string) => string;
     scroll: RefObject<HTMLElement | null>;
   };
   blocked: boolean;
@@ -77,6 +78,7 @@ export function useSessionDetailReadState({
     supported: access?.readStateVersion === 1 && enabled,
     ready: (localAuthority?.ready ?? true) && !!page && online && access?.status === "approved",
     blocked,
+    eventAddress: session.eventAddress,
     events: page?.events ?? [],
     viewportRef: scroll,
     subscribe: readSubscription,

@@ -1,9 +1,42 @@
 import { describe, expect, it, vi } from "vitest";
-import { SessionSnapshotHistory } from "../../../packages/backend/src/session-snapshot-history";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromPage,
+} from "../../../packages/backend/src/session-snapshot-history";
 
 const history = (text: string) => ({
   items: [{ id: "message", content: text }],
   completeItems: true,
+});
+
+describe("snapshot history completeness", () => {
+  const scope = "s".repeat(22);
+  const empty = { events: [], next_cursor: null, block_source_scope: scope };
+
+  it.each([
+    "TRANSCRIPT_DAMAGED_LINES",
+    "TRANSCRIPT_OVERSIZED_LINES",
+    "TRANSCRIPT_ASSOCIATION_WINDOW",
+    "TRANSCRIPT_SCAN_BUDGET",
+  ])("retains the source without claiming complete history after %s", (warning) => {
+    const { items } = history("readable row");
+    const page = { ...empty, events: items, warnings: [warning] };
+    expect(snapshotHistoryFromPage(page, "", "synthetic")).toEqual({
+      items,
+      completeItems: false,
+      blockSourceScope: scope,
+    });
+  });
+
+  it("keeps a clean scoped empty page authoritative despite unrelated warnings", () => {
+    for (const warnings of [[], ["UNRELATED_WARNING"]]) {
+      expect(snapshotHistoryFromPage({ ...empty, warnings }, "", "synthetic")).toEqual({
+        items: [],
+        completeItems: true,
+        blockSourceScope: scope,
+      });
+    }
+  });
 });
 
 describe("unchanged stream history", () => {

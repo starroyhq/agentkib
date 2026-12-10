@@ -11,7 +11,8 @@ type BlockFields = {
 function identityOf(item: BlockFields) {
   const identity = conversationBlockIdentity(item.block_identity);
   if (
-    (item.kind === "agent-message" && identity?.kind === "text") ||
+    ((item.kind === "agent-message" || item.kind === "user-message") &&
+      identity?.kind === "text") ||
     (item.kind === "tool-summary" && identity?.kind === "tool-use")
   )
     return identity;

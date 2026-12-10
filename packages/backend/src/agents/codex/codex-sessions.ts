@@ -554,6 +554,19 @@ export class CodexSessions {
     );
   }
 
+  /** Recheck the already resolved row by its exact primary key without waiting for a writer. */
+  indexedHistoryRollout(nativeRef: string): string | undefined {
+    const home = this.home();
+    // Listing replaces earlier rows with later rows for the same native ID.
+    for (const file of this.#stateDatabases(home).reverse()) {
+      const row = this.#listingRows(file, { nativeRef }, undefined, 0)?.[0];
+      if (!row) continue;
+      const recorded = nonempty(row.k1);
+      if (!recorded) return;
+      return resolveRollout(path.isAbsolute(recorded) ? recorded : path.join(home, recorded));
+    }
+  }
+
   /** Read retained settings after the caller has resolved the indexed session. */
   historicalSettings(nativeRef: string, workspace: string): CodexHistoricalSettings | undefined {
     const id = uuid(nativeRef);

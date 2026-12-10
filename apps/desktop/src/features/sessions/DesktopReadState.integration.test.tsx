@@ -9,6 +9,7 @@ import {
   type ConversationEvent,
   type ConversationReadState,
   type Live,
+  type SessionStreamHandlers,
 } from "@agentkib/web-client";
 import { EmbeddedConversation } from "./conversation/desktop-embedded-conversation";
 const state: ConversationReadState = {
@@ -39,14 +40,33 @@ function setup({
   events = [event],
   warnings = [],
   live = { sessionId: "s", status: "idle", revision: 1, sendEnabled: false, approvals: [] },
+  agent = "codex",
 }: {
   writeFailure?: "unknown" | "conflict";
   initial?: ConversationReadState;
   events?: ConversationEvent[];
   warnings?: string[];
   live?: Live;
+  agent?: "codex" | "claude-code";
 } = {}) {
   let readState = initial;
+  let stream: SessionStreamHandlers | undefined;
+  let seq = 0;
+  const emit = (type: string, payload: object) =>
+    stream!.event(
+      "session-event",
+      JSON.stringify({
+        protocolVersion: 2,
+        subscriptionId: "stream",
+        sessionId: "s",
+        runtimeBootId: "runtime",
+        epoch: "epoch",
+        seq: ++seq,
+        cursor: `cursor-${seq}`,
+        type,
+        payload,
+      }),
+    );
   const request = vi.fn(async (path: string, body?: unknown) => {
     const operation = path.split("?")[0];
     if (operation === "access")
@@ -67,7 +87,7 @@ function setup({
           {
             id: "s",
             workspace_id: "w",
-            agent: "codex",
+            agent,
             title: "Read only",
             archived: false,
             sidechain: false,
@@ -102,15 +122,24 @@ function setup({
     async request<T>(path: string, body?: unknown) {
       return (await request(path, body)) as T;
     },
-    stream(_id, handlers) {
+    stream(id, handlers) {
+      if (id === "s") stream = handlers;
       queueMicrotask(handlers.open);
-      return () => {};
+      return () => {
+        if (stream === handlers) stream = undefined;
+      };
     },
     uploadAttachment: vi.fn(),
   };
   return {
     request,
     client: new WebClient(undefined, { type: "same-origin" }, bridge),
+    emit,
+    complete(answer: ConversationEvent, result: ConversationReadState) {
+      events = [answer];
+      readState = result;
+      live = { ...live, status: "idle", turnId: undefined, revision: live.revision + 1 };
+    },
     acknowledgements: () =>
       request.mock.calls
         .filter(([path, body]) => path === "read-state" && body)
@@ -164,6 +193,110 @@ afterEach(() => {
   sessionStorage.clear();
 });
 describe("actual desktop reader read-state integration", () => {
+  it.each([
+    {
+      agent: "claude-code",
+      mode: "claude-managed",
+      address: "live:turn:assistant:0",
+      startsWithPreview: true,
+      source: "agentkib",
+      turnId: "managed-turn",
+      outcome: "ended",
+    },
+    {
+      agent: "codex",
+      mode: "codex-managed",
+      address: "event-441",
+      startsWithPreview: false,
+      source: "codex-native",
+      turnId: "turn",
+      outcome: "completed",
+    },
+  ] as const)(
+    "acknowledges a completed $agent result at its original display address",
+    async ({ agent, mode, address, startsWithPreview, source, turnId, outcome }) => {
+      const block_identity = {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text",
+      } as const;
+      const answer = { ...event, id: "native-answer", block_identity };
+      const final: ConversationReadState = {
+        ...state,
+        source,
+        latestResult: {
+          ...state.latestResult!,
+          turnId,
+          itemId: answer.id,
+          outcome,
+        },
+      };
+      const running: Live = {
+        sessionId: "s",
+        revision: 1,
+        status: "running",
+        executionMode: mode,
+        turnId: "turn",
+        sendEnabled: false,
+        approvals: [],
+      };
+      const f = setup({
+        agent,
+        initial: {
+          ...final,
+          status: "read",
+          version: "native:before",
+          firstUnread: null,
+          latestResult: null,
+        },
+        live: running,
+        events: startsWithPreview ? [] : [{ ...answer, id: address }],
+      });
+      const { container, focus, viewport } = await conversation(f.client);
+      act(() => {
+        f.emit("snapshot", { live: running, items: [], preserveItemsOutsideCoverage: true });
+        if (startsWithPreview)
+          f.emit("text-delta", {
+            text: answer.content,
+            offset: 0,
+            turnId: "turn",
+            itemId: address,
+            ephemeral: true,
+            block_identity,
+          });
+      });
+      expect(container.querySelector(`[data-event-id="${address}"]`)).toBeInTheDocument();
+      focus.mockReturnValue(true);
+      scrollToEnd(viewport);
+      await finishReadCheck();
+      expect(f.acknowledgements()).toEqual([]);
+
+      act(() => {
+        f.complete(answer, final);
+        f.emit("snapshot", {
+          live: { ...running, revision: 2, status: "idle", turnId: undefined },
+          items: [answer],
+          blockSourceScope: block_identity.scope,
+          removedItemIds: startsWithPreview ? [address] : [],
+          preserveItemsOutsideCoverage: true,
+        });
+        f.emit("invalidate", { domains: ["read-state"] });
+      });
+      // The completed result arrives during the previous observation's reuse window.
+      await act(async () => vi.advanceTimersByTimeAsync(350));
+      expect(container.querySelector(`[data-event-id="${address}"]`)).toHaveTextContent(
+        answer.content!,
+      );
+      expect(container.querySelector(`[data-event-id="${answer.id}"]`)).toBeNull();
+      expect(container.querySelector('[data-read-result="terminal"]')).not.toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(220));
+      expect(f.acknowledgements()).toEqual([
+        { sessionId: "s", expectedVersion: "native:opaque", seenResultId: "terminal" },
+      ]);
+    },
+  );
+
   it("acknowledges a result from the bottom of the focused window despite history warnings", async () => {
     const f = setup({ warnings: ["TRANSCRIPT_SCAN_BUDGET"] });
     const { focus, viewport } = await conversation(f.client);

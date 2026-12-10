@@ -8,6 +8,10 @@ import {
   mergePersistedHistory,
   mergeOrderedPersistedHistory,
   mergeNativeCoverage,
+  normalizeHistoryPage,
+  rememberLiveObservations,
+  conversationAddresses,
+  type NativeCoverage,
   recordLatestHistoryPage,
 } from "@agentkib/conversation-state";
 
@@ -33,6 +37,94 @@ it("protects a proved HTTP row while allowing a matching confirmed update", () =
   expect(mergeNativeCoverage([current], { ...coverage, items: [unproved] })).toEqual([current]);
   const update = { ...current, content: "Confirmed amendment in the same generation" };
   expect(mergeNativeCoverage([current], { ...coverage, items: [update] })).toEqual([update]);
+});
+
+it("preserves verified attachment references across a sparse update and a history reread", () => {
+  const attachments = [
+    {
+      name: "synthetic.png",
+      kind: "image" as const,
+      mimeType: "image/png",
+      size: 12,
+      available: true,
+      imageId: "verified-attachment",
+    },
+  ];
+  const update: ConversationEvent = {
+    id: "native-input",
+    kind: "user-message",
+    turn_id: "turn",
+    content: "Same input",
+    attachment_count: 1,
+    truncated: false,
+    block_identity: {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text",
+    },
+  };
+  const coverage: NativeCoverage = {
+    authoritativeTurnIds: [],
+    removedTurnIds: [],
+    items: [],
+    preserveItemsOutsideCoverage: true,
+  };
+  const loaded = { ...update, id: "event-offset", attachments };
+  const history = (row: ConversationEvent) =>
+    normalizeHistoryPage(coverage, { events: [row], warnings: [] }).events;
+  const showLive = (items: ConversationEvent[]) => {
+    const previous = coverage.items;
+    coverage.items = conversationAddresses(coverage).rows(items);
+    rememberLiveObservations(coverage, previous, coverage.items, undefined, false);
+  };
+
+  history(loaded);
+  showLive([update]);
+  expect(mergeNativeCoverage(history(update), coverage)).toEqual([loaded]);
+
+  const cleared = { ...update, attachment_count: 0, attachments: [] };
+  showLive([cleared]);
+  expect(mergeNativeCoverage([loaded], coverage)).toEqual([loaded]);
+  expect(mergeNativeCoverage(history(cleared), coverage)).toEqual([{ ...loaded, attachments: [] }]);
+
+  const other = {
+    ...update,
+    id: "another",
+    block_identity: { ...update.block_identity!, message: "C".repeat(22) },
+  };
+  showLive([other]);
+  expect(mergeNativeCoverage([loaded], coverage)).toEqual([{ ...loaded, attachments: [] }, other]);
+});
+
+it.each([
+  ["an agreeing longer body", "Original and its continuation", "Original and its continuation"],
+  ["an unrelated complete body", "Different complete body", "Original"],
+  ["a shorter complete body", "Ori", "Original"],
+])("adjudicates %s from original observations", (_case, content, expected) => {
+  const coverage: NativeCoverage = {
+    authoritativeTurnIds: [],
+    removedTurnIds: [],
+    items: [],
+  };
+  const original: ConversationEvent = {
+    id: "offset",
+    kind: "agent-message",
+    content: "Original",
+    turn_id: "turn",
+    block_identity: { scope: "A".repeat(22), message: "B".repeat(22), index: 0, kind: "text" },
+    attachment_count: 0,
+    truncated: false,
+  };
+  const page = normalizeHistoryPage(coverage, { events: [original], warnings: [] });
+  const live = { ...original, id: "native", content };
+  coverage.items = conversationAddresses(coverage).rows([live]);
+  rememberLiveObservations(coverage, [], coverage.items, undefined, false);
+  const rendered = mergeNativeCoverage(page.events, coverage);
+  expect(rendered).toEqual([{ ...original, content: expected }]);
+
+  const captured = { ...rendered[0], content: "Fabricated display row" };
+  expect(mergeNativeCoverage([captured], coverage)).toEqual(rendered);
 });
 
 describe("ordered persisted history", () => {

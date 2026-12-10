@@ -22,6 +22,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createConversationState,
+  mergeNativeCoverage,
+  mergeOrderedPersistedHistory,
+  reduceSessionStreamEvent,
+  type ConversationEvent,
+  removeSupersededHistoryRows,
+} from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -78,6 +86,8 @@ import {
 } from "../../../packages/backend/src/managed-session-lock";
 import * as managedSessionLocks from "../../../packages/backend/src/managed-session-lock";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
 import { nativeBindings } from "../../../packages/backend/src/native-files";
@@ -7286,6 +7296,432 @@ describe("Codex automatic CLI continuation", () => {
       }),
     );
   });
+
+  it.each([
+    ["paginated", "live-first"],
+    ["paginated", "rollout-first"],
+    ["paginated", "rollout-first-evicted"],
+    ["paginated", "rollout-before-turn-start"],
+    ["paginated", "late-preview"],
+    ["paginated", "queued-late-preview"],
+    ["paginated", "preview-first"],
+    ["legacy", "live-first"],
+  ] as const)(
+    "shows the resumed %s runner's active messages once across history and live events (%s)",
+    async (resume, timing) => {
+      const upserts: ConversationEvent[] = [];
+      const publishedSnapshots: Record<string, unknown>[] = [];
+      const commentaryPublished = Promise.withResolvers<void>();
+      const previewPublished = Promise.withResolvers<string>();
+      const previews: Record<string, unknown>[] = [];
+      const unpersistedPublished = Promise.withResolvers<void>();
+      const userText = "Synthetic direct input";
+      const replyText = "Synthetic progress report.";
+      const turnId = timing === "rollout-before-turn-start" ? "native-next-turn" : "new-turn";
+      const f = fixture(true, undefined, {}, (_id, type, payload, state) => {
+        if (type === "snapshot") publishedSnapshots.push(payload);
+        if (state?.turnId !== turnId) return;
+        if (type === "text-delta") {
+          previews.push(payload);
+          previewPublished.resolve(String(payload.itemId));
+        }
+        if (type !== "item-upsert") return;
+        upserts.push(payload as unknown as ConversationEvent);
+        if (upserts.length === 3) commentaryPublished.resolve();
+        if (payload.id === "runtime-unpersisted") unpersistedPublished.resolve();
+      });
+      if (resume === "paginated")
+        f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+      const earlier = [{ id: "finished-turn", status: "completed", items: [] }];
+      f.setPolicyReply({
+        thread: {
+          id: nativeId,
+          cwd: f.workspace,
+          status: { type: "idle" },
+          turns: resume === "legacy" ? earlier : [],
+        },
+        ...(resume === "paginated" && { initialTurnsPage: { data: earlier } }),
+      });
+      expect(await f.send({ text: userText })).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      const server = f.servers.at(-1)!;
+      const sendLive = async () => {
+        for (const item of [
+          {
+            id: "runtime-user",
+            type: "userMessage",
+            content: [{ type: "text", text: userText }],
+          },
+          { id: "runtime-reply", type: "agentMessage", phase: "commentary", text: replyText },
+          { id: "runtime-reply-2", type: "agentMessage", phase: "commentary", text: replyText },
+        ])
+          server.emit("notification", {
+            method: "item/completed",
+            params: { threadId: nativeId, turnId, item },
+          });
+        await commentaryPublished.promise;
+      };
+      if (timing === "live-first") await sendLive();
+      if (timing === "preview-first") {
+        server.emit("notification", {
+          method: "item/agentMessage/delta",
+          params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: replyText },
+        });
+        await expect(previewPublished.promise).resolves.toBe("runtime-reply");
+      }
+
+      const currentMessages = (events: ConversationEvent[]) =>
+        events
+          .filter((event) => event.turn_id === turnId)
+          .map(({ kind, content }) => [kind, content]);
+      const expected = [
+        ["user-message", userText],
+        ["agent-message", replyText],
+        ["agent-message", replyText],
+      ];
+      const request = { operation: "events", sessionId: f.summary.id, limit: 20 };
+      const merge = (history: ConversationEvent[]) =>
+        mergeNativeCoverage(history, {
+          items: upserts,
+          authoritativeTurnIds: [],
+          removedTurnIds: [],
+          removedItemIds: [],
+          preserveItemsOutsideCoverage: true,
+        });
+      const before = (await f.web.request(request)).events as ConversationEvent[];
+      if (timing === "live-first") expect(currentMessages(merge(before))).toEqual(expected);
+      if (resume === "paginated") expect(currentMessages(before)).toEqual([]);
+
+      const nativeMessage = (
+        id: string,
+        role: "user" | "assistant",
+        text: string,
+        nativeTurn = turnId,
+      ) => ({
+        type: "response_item",
+        payload: {
+          type: "message",
+          id,
+          role,
+          ...(role === "assistant" && { phase: "commentary" }),
+          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+          internal_chat_message_metadata_passthrough: { turn_id: nativeTurn },
+        },
+      });
+      const nativeCompletion = (item: Record<string, unknown>, nativeTurn = turnId) => ({
+        type: "event_msg",
+        payload: { type: "item_completed", turn_id: nativeTurn, item },
+      });
+      // Real paginated rollouts record the model's user item with a different
+      // ID, followed immediately by the matching app-server UserMessage.
+      const olderTurn = "older-rollout-only-turn";
+      const rollout = [
+        // An item ID from another turn cannot be used as evidence for this turn.
+        nativeCompletion(
+          { id: "runtime-reply-2", type: "AgentMessage", text: replyText },
+          olderTurn,
+        ),
+        nativeMessage("runtime-reply-2", "assistant", replyText, olderTurn),
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        nativeMessage("model-user-id", "user", userText),
+        nativeCompletion({
+          id: "runtime-user",
+          type: "UserMessage",
+          content: [{ type: "text", text: userText }],
+        }),
+        ...["runtime-reply", "runtime-reply-2"].flatMap((id) => [
+          nativeCompletion({ id, type: "AgentMessage", phase: "commentary", text: replyText }),
+          nativeMessage(id, "assistant", replyText),
+        ]),
+      ];
+      writeFileSync(
+        f.compressedTranscript,
+        zstdCompressSync(f.history + rollout.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+      let expectedIds = ["runtime-user", "runtime-reply", "runtime-reply-2"];
+      const unpersistedText = "Synthetic reply awaiting rollout.";
+      const expectedVisible = [
+        ...expected,
+        ...(timing === "rollout-first" ? [["agent-message", unpersistedText]] : []),
+      ];
+      if (timing !== "live-first") {
+        const beforeQueuedPreview = previews.length;
+        let pendingHistory;
+        if (timing === "queued-late-preview") {
+          const nativeReadStarted = Promise.withResolvers<void>();
+          const releaseNativeRead = Promise.withResolvers<void>();
+          const eventsForNative = f.readers.eventsForNative.bind(f.readers);
+          // Hold the real rollout page before its identities reach the host cache.
+          vi.spyOn(f.readers, "eventsForNative").mockImplementationOnce(async (...args) => {
+            const page = await eventsForNative(...args);
+            nativeReadStarted.resolve();
+            await releaseNativeRead.promise;
+            return page;
+          });
+          pendingHistory = f.web.request(request);
+          await nativeReadStarted.promise;
+          // One burst can put other notifications in front of this delta.
+          for (let index = 0; index < 8; index++) {
+            server.emit("notification", {
+              method: "item/agentMessage/delta",
+              params: {
+                threadId: nativeId,
+                turnId: "finished-turn",
+                itemId: "unrelated",
+                delta: "ignore",
+              },
+            });
+          }
+          server.emit("notification", {
+            method: "item/agentMessage/delta",
+            params: {
+              threadId: nativeId,
+              turnId,
+              itemId: "runtime-reply",
+              delta: replyText.slice(0, 10),
+            },
+          });
+          releaseNativeRead.resolve();
+        } else pendingHistory = f.web.request(request);
+        const readBeforeLive = (await pendingHistory).events as ConversationEvent[];
+        expect(currentMessages(readBeforeLive)).toEqual(expected);
+        expectedIds = readBeforeLive
+          .filter((item) => item.turn_id === turnId)
+          .map((item) => item.id);
+        expect(expectedIds).toEqual([
+          expect.stringMatching(/^event-/),
+          timing === "preview-first" ? "runtime-reply" : expect.stringMatching(/^event-/),
+          expect.stringMatching(/^event-/),
+        ]);
+        if (timing === "rollout-first-evicted") {
+          const nativeRow = readBeforeLive.find((item) => item.turn_id === turnId)!;
+          vi.spyOn(f.readers, "eventsForNative").mockResolvedValueOnce({
+            events: Array.from({ length: 4096 }, (_, i) => ({
+              ...nativeRow,
+              id: `event-${10000 + i}`,
+              turn_id: "already-read-turn",
+              codexManagedMessage: { itemId: `other-item-${i}`, turnId: "already-read-turn" },
+            })),
+            next_cursor: null,
+            warnings: [],
+          });
+          const beforeScan = publishedSnapshots.length;
+          await f.web.request(request);
+          expect(publishedSnapshots).toHaveLength(beforeScan);
+          expectedIds = ["runtime-user", "runtime-reply", "runtime-reply-2"];
+        }
+        if (timing === "rollout-before-turn-start") {
+          expect(await f.live()).toMatchObject({ turnId: "new-turn" });
+          server.complete();
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: turnId, status: "inProgress" } },
+          });
+        }
+        if (
+          timing === "late-preview" ||
+          timing === "preview-first" ||
+          timing === "queued-late-preview"
+        ) {
+          const beforePreview =
+            timing === "queued-late-preview" ? beforeQueuedPreview : previews.length;
+          if (timing !== "queued-late-preview") {
+            const partial = replyText.slice(0, 10);
+            server.emit("notification", {
+              method: "item/agentMessage/delta",
+              params: { threadId: nativeId, turnId, itemId: "runtime-reply", delta: partial },
+            });
+          }
+          await f.live();
+          const base = {
+            protocolVersion: 2 as const,
+            sessionId: f.summary.id,
+            subscriptionId: "sub",
+            runtimeBootId: "boot",
+            epoch: "epoch",
+            cursor: "cursor",
+          };
+          const initial = reduceSessionStreamEvent(createConversationState(f.summary.id), {
+            ...base,
+            seq: 0,
+            type: "snapshot",
+            payload: { live: { status: "running" }, items: [] },
+          });
+          const preview = previews.slice(beforePreview).reduce(
+            (state, payload, index) =>
+              reduceSessionStreamEvent(state, {
+                ...base,
+                seq: index + 1,
+                type: "text-delta",
+                payload,
+              }),
+            initial,
+          );
+          const merged = mergeNativeCoverage(readBeforeLive, {
+            items: preview.items,
+            authoritativeTurnIds: [],
+            removedTurnIds: [],
+            removedItemIds: [],
+            preserveItemsOutsideCoverage: true,
+          });
+          expect(currentMessages(merged)).toEqual(expected);
+          expect(previews).toHaveLength(beforePreview);
+        }
+        await sendLive();
+        if (timing === "rollout-first") {
+          server.emit("notification", {
+            method: "item/completed",
+            params: {
+              threadId: nativeId,
+              turnId,
+              item: {
+                id: "runtime-unpersisted",
+                type: "agentMessage",
+                phase: "commentary",
+                text: unpersistedText,
+              },
+            },
+          });
+          await unpersistedPublished.promise;
+        }
+        // Apply the same latest-history merge as the desktop, including a view
+        // that has not applied the live upserts yet.
+        const refreshHistory = (loaded: ConversationEvent[], fresh: ConversationEvent[]) =>
+          mergeOrderedPersistedHistory(
+            removeSupersededHistoryRows(loaded, fresh),
+            fresh,
+            "latest",
+            true,
+          );
+        const fresh = (await f.web.request(request)).events as ConversationEvent[];
+        const historyOnly = refreshHistory(readBeforeLive, fresh);
+        expect(currentMessages(historyOnly)).toEqual(expected);
+        expect(
+          historyOnly.filter((item) => item.turn_id === turnId).map((item) => item.id),
+        ).toEqual(expectedIds);
+        expect(historyOnly.filter((item) => item.turn_id !== turnId)).toEqual(
+          readBeforeLive.filter((item) => item.turn_id !== turnId),
+        );
+
+        const merged = merge(readBeforeLive);
+        const refresh = (await f.web.request({ ...request, limit: 1 }))
+          .events as ConversationEvent[];
+        expect(currentMessages(refreshHistory(merged, refresh))).toEqual(expectedVisible);
+        expect(currentMessages(merged)).toEqual(expectedVisible);
+        expect(merged.filter((item) => item.turn_id !== turnId)).toEqual(
+          readBeforeLive.filter((item) => item.turn_id !== turnId),
+        );
+      }
+      const page = await f.web.request(request);
+      const history = page.events as ConversationEvent[];
+      expect(currentMessages(history)).toEqual(expected);
+      expect(await f.live()).toMatchObject({ status: "running", turnId });
+      expect(currentMessages(merge(history))).toEqual(expectedVisible);
+      expect(history.map(({ id }) => id)).toEqual(expect.arrayContaining(expectedIds));
+      expect(history).not.toContainEqual(
+        expect.objectContaining({
+          codexManagedMessage: expect.anything(),
+        }),
+      );
+
+      if (resume === "paginated") {
+        expect(page.block_source_scope).toMatch(/^[\w-]{22}$/);
+        expect(upserts.map((item) => item.block_identity?.scope)).toEqual(
+          upserts.map(() => page.block_source_scope),
+        );
+        expect(history.find((item) => item.turn_id === olderTurn)?.id).toMatch(/^event-/);
+        // Identity projection must be stable across one-row pages.
+        const first = await f.web.request({ ...request, limit: 1 });
+        const second = await f.web.request({ ...request, limit: 1, cursor: first.next_cursor });
+        const third = await f.web.request({ ...request, limit: 1, cursor: second.next_cursor });
+        expect([first, second, third].map((batch) => batch.block_source_scope)).toEqual(
+          [first, second, third].map(() => page.block_source_scope),
+        );
+        expect([first, second, third].map((page) => page.events[0].id)).toEqual(
+          [...expectedIds].reverse(),
+        );
+        const older = await f.web.request({ ...request, limit: 1, cursor: third.next_cursor });
+        expect(older.events).toMatchObject([{ id: expect.stringMatching(/^event-/) }]);
+        if (timing === "live-first") {
+          const ledger = openManagedLedger(f.root)!;
+          const update = (id: string, event: string) =>
+            ledger
+              .prepare("UPDATE managed_events SET event=? WHERE session_id=? AND event_id=?")
+              .run(event, f.summary.id, id);
+          try {
+            ledger
+              .prepare("DELETE FROM managed_events WHERE session_id=? AND event_id=?")
+              .run(f.summary.id, "runtime-reply");
+            update("runtime-reply-2", JSON.stringify({ turn_id: turnId, kind: "user-message" }));
+            const mismatched = await f.web.request(request);
+            expect(currentMessages(mismatched.events)).toEqual(expected);
+            expect(
+              mismatched.events
+                .filter((item: ConversationEvent) => item.turn_id === turnId)
+                .map((item: ConversationEvent) => item.id),
+            ).toEqual([
+              "runtime-user",
+              expect.stringMatching(/^event-/),
+              expect.stringMatching(/^event-/),
+            ]);
+
+            update("runtime-reply-2", "{");
+            const broken = await f.web.request({ ...request, limit: 3 });
+            expect(currentMessages(broken.events)).toEqual(expected);
+            expect(broken.events.map(({ id }: ConversationEvent) => id)).toEqual([
+              "runtime-user",
+              expect.stringMatching(/^event-/),
+              expect.stringMatching(/^event-/),
+            ]);
+            expect(broken.next_cursor).toMatch(/^codex-native-v1:/);
+            const older = await f.web.request({ ...request, cursor: broken.next_cursor, limit: 1 });
+            expect(older.events).toMatchObject([
+              { turn_id: olderTurn, id: expect.stringMatching(/^event-/) },
+            ]);
+          } finally {
+            ledger.close();
+          }
+
+          // A verified rewrite to an empty rollout retires the old source through the Hub.
+          const header = f.history.slice(0, f.history.indexOf("\n") + 1);
+          writeFileSync(f.compressedTranscript, zstdCompressSync(header));
+          const empty = { items: [], preserveItemsOutsideCoverage: false };
+          const snapshot = async (web: WebReadRequests) => {
+            const hub = new SessionStreamHub(
+              "fixture",
+              async () => ({
+                live: await web.request({
+                  operation: "live",
+                  sessionId: f.summary.id,
+                  experimentalEnabled: true,
+                }),
+                ...snapshotHistoryFromPage(await web.request(request), f.root, f.summary.id),
+              }),
+              () => {},
+            );
+            try {
+              return (await hub.subscribe(f.summary.id)).events[0]?.payload;
+            } finally {
+              hub.close();
+            }
+          };
+          const rewritten = await snapshot(f.web);
+          expect(rewritten).toMatchObject({ ...empty, blockSourceScope: expect.any(String) });
+          expect(rewritten?.blockSourceScope).not.toBe(page.block_source_scope);
+          await f.web.closeAsync();
+          const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+            CODEX_HOME: f.home,
+            HOME: f.root,
+            PATH: f.bin,
+          });
+          cleanups.push(() => restarted.closeAsync());
+          const afterRestart = await snapshot(restarted);
+          expect(afterRestart).toMatchObject({ ...empty, blockSourceScope: expect.any(String) });
+          expect(afterRestart?.blockSourceScope).not.toBe(rewritten?.blockSourceScope);
+        }
+      }
+    },
+  );
 
   it("reports a resumed Worker's reply before it is visible in native history", async () => {
     const f = fixture(true);

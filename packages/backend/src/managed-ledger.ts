@@ -217,10 +217,13 @@ function releaseManagedLedgerReader(database: DatabaseSync): void {
 }
 
 /** Reads must not take a writer lock, migrate the schema or change permissions. */
-function openManagedLedgerForRead(dataDir: string): DatabaseSync | null {
+function openManagedLedgerForRead(
+  dataDir: string,
+  mode: "retained" | "no-wait" = "retained",
+): DatabaseSync | null {
   const directory = path.join(dataDir, "codex-managed");
   const file = path.join(directory, "executions.sqlite");
-  const reader = managedLedgerReaders.get(path.resolve(dataDir));
+  const reader = mode === "no-wait" ? undefined : managedLedgerReaders.get(path.resolve(dataDir));
   let identity: string;
   try {
     const directoryStat = lstatSync(directory, { bigint: true });
@@ -259,7 +262,9 @@ function openManagedLedgerForRead(dataDir: string): DatabaseSync | null {
   }
   const database = new DatabaseSync(file, { readOnly: true });
   try {
-    database.exec("PRAGMA busy_timeout = 3000; PRAGMA cache_size = -256; PRAGMA mmap_size = 0");
+    database.exec(
+      `PRAGMA busy_timeout = ${mode === "no-wait" ? 0 : 3000}; PRAGMA cache_size = -256; PRAGMA mmap_size = 0`,
+    );
     if (reader) {
       if (retainedReaderConnections.size >= MAX_READER_CONNECTIONS) {
         const oldest = [...managedLedgerReaders.values()]
@@ -1103,6 +1108,34 @@ export function readManagedEvents(
     };
   } finally {
     releaseManagedLedgerReader(database);
+  }
+}
+
+/** Read only identities for one bounded, verified native message page. */
+export function readManagedEventIdentities(dataDir: string, sessionId: string, ids: string[]) {
+  let database: DatabaseSync | null = null;
+  try {
+    // Identity evidence is optional. Use a separate connection so the no-wait
+    // policy cannot change the timeout of other retained ledger reads.
+    database = openManagedLedgerForRead(dataDir, "no-wait");
+    if (!database) return [];
+    if (!hasLedgerTable(database, "managed_events")) return [];
+    return database
+      .prepare(
+        `SELECT event_id,
+          CASE WHEN json_valid(event) THEN event ->> '$.turn_id' END AS turn_id,
+          CASE WHEN json_valid(event) THEN event ->> '$.kind' END AS kind
+        FROM managed_events WHERE session_id=? AND event_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(sessionId, JSON.stringify(ids)) as Array<{
+      event_id: string;
+      turn_id: string;
+      kind: string;
+    }>;
+  } catch {
+    return [];
+  } finally {
+    database?.close();
   }
 }
 

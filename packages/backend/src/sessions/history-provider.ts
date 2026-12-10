@@ -2,6 +2,7 @@ import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-proto
 import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
 import type { CodexSessions } from "../agents/codex/codex-sessions";
+import type { CodexRolloutProof } from "../agents/codex/codex-rollout-proof";
 import type { DevinSessions } from "../agents/devin/devin-sessions";
 import type { DshBridge } from "../agents/dsh/dsh-bridge";
 import type { NativeHistoryWork } from "../native-history-work";
@@ -70,6 +71,7 @@ export type HistoryEventRead = HistorySource & {
   offset: string | null;
   count: number;
   retain: boolean;
+  codexManagedMessageIds?: boolean;
   imageScanBudget?: { remainingBytes: number };
 };
 
@@ -87,6 +89,7 @@ type NativeSource = {
 type DirectorySource = NativeSource & {
   cwd: string;
   verify(): void;
+  captureTranscriptIdentity?(): Promise<() => Promise<CodexRolloutProof>>;
 };
 
 type IndexedImageSource = HistorySource & {

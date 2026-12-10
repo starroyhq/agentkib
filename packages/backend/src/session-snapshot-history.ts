@@ -9,6 +9,13 @@ export interface SnapshotHistory {
   blockSourceScope?: string;
 }
 
+const incompleteHistoryWarnings = new Set([
+  "TRANSCRIPT_DAMAGED_LINES",
+  "TRANSCRIPT_OVERSIZED_LINES",
+  "TRANSCRIPT_ASSOCIATION_WINDOW",
+  "TRANSCRIPT_SCAN_BUDGET",
+]);
+
 export function snapshotHistoryFromPage(
   value: unknown,
   dataDir: string,
@@ -26,9 +33,14 @@ export function snapshotHistoryFromPage(
       )
     : {};
   const blockSourceScope = conversationBlockSourceScope(page.block_source_scope);
+  // Exhausting the cursor only proves the scan reached the beginning. A scan
+  // that lost rows or turn associations cannot make omissions authoritative.
+  const incomplete =
+    Array.isArray(page.warnings) &&
+    page.warnings.some((warning) => incompleteHistoryWarnings.has(warning));
   return {
     items: Array.isArray(page.events) ? page.events.filter(record) : [],
-    completeItems: page.next_cursor === null,
+    completeItems: page.next_cursor === null && !incomplete,
     ...(blockSourceScope && { blockSourceScope }),
   };
 }

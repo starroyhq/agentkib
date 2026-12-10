@@ -98,6 +98,7 @@ import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
+  cacheConversationPage,
   createTranscriptPageCache,
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
@@ -111,6 +112,8 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
+  normalizeHistoryPage,
+  restoreCachedConversationPage,
   publishSessionInvalidation,
   subscribeSessionInvalidation,
 } from "@agentkib/conversation-state";
@@ -435,7 +438,7 @@ export function useSessionController<Words extends ControllerWords>(
   );
   useEffect(() => {
     if (!selected || !page || !canRetainPage()) return;
-    pageCache.set(selected, page);
+    pageCache.set(selected, cacheConversationPage(nativeCoverage.current, page));
   }, [selected, page, pageCache, canRetainPage]);
   const parkSelectedSession = useCallback(
     (nextId?: string) => {
@@ -444,7 +447,7 @@ export function useSessionController<Words extends ControllerWords>(
       const page = pageValue.current;
       if (!id || !page || !controlReadyRef.current || earlierFlight.current || !canRetainPage())
         return;
-      pageCache.set(id, page);
+      pageCache.set(id, cacheConversationPage(nativeCoverage.current, page));
       warmNavigation.current.park?.(nextId);
     },
     [pageCache, canRetainPage, warmStreams],
@@ -1282,7 +1285,7 @@ export function useSessionController<Words extends ControllerWords>(
               historyRead?.type !== "page"
             )
               return historyRead;
-            const { page: history, attempt } = historyRead;
+            const { page: rawHistory, attempt } = historyRead;
             const coverage = nativeCoverage.current;
             completeHistoryRead(nativeCoverage.current, attempt);
             if (epoch === readinessEpoch.current)
@@ -1292,17 +1295,17 @@ export function useSessionController<Words extends ControllerWords>(
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
               const sameDelivery = delivered === liveDelivery.current;
-              const { changedSource, previousItems, direction } = historyBeforeRefresh(
-                coverage,
-                previous,
-                history,
-                sameDelivery,
-              );
+              const {
+                page: history,
+                changedSource,
+                previousItems,
+                direction,
+              } = historyBeforeRefresh(coverage, previous, rawHistory, sameDelivery, attempt);
               // Admission contention does not invalidate loaded history. A
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
               const merged =
-                preserveHistory || changedSource
+                preserveHistory || changedSource || coverage.preserveItemsOutsideCoverage
                   ? {
                       ...history,
                       events: mergeOrderedPersistedHistory(
@@ -1320,10 +1323,9 @@ export function useSessionController<Words extends ControllerWords>(
                 ...merged,
                 events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  previousItems,
                   history.events,
                   sameDelivery,
-                  coverage.preserveItemsOutsideCoverage,
+                  coverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(
@@ -1898,7 +1900,7 @@ export function useSessionController<Words extends ControllerWords>(
         cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
           ? warmStreams.peek(scope, id)
           : undefined;
-      setPage(cachedPage);
+      setPage(restoreCachedConversationPage(nativeCoverage.current, cachedPage));
       setLive(warm?.state.live, warm ? warmStreams.peekParkedLive(id) : undefined);
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
@@ -1938,23 +1940,23 @@ export function useSessionController<Words extends ControllerWords>(
               historyRead?.type !== "page"
             )
               return historyRead;
-            const { page: history, attempt } = historyRead;
-            if (historyCacheEpoch === nativeCoverage.current.historyCacheEpoch) {
-              const pagination = (nativeCoverage.current.historyPagination ??=
-                createHistoryPagination());
+            const { page: rawHistory, attempt } = historyRead;
+            const coverage = nativeCoverage.current;
+            if (historyCacheEpoch === coverage.historyCacheEpoch) {
+              const pagination = (coverage.historyPagination ??= createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
-              if (isOlderSourcePage(pagination, history, attempt)) return historyRead;
+              if (isOlderSourcePage(pagination, rawHistory, attempt)) return historyRead;
               const replacedSource =
-                !newerHistory && observeNativeHistorySource(nativeCoverage.current, history);
+                !newerHistory && observeNativeHistorySource(coverage, rawHistory);
+              const history = normalizeHistoryPage(coverage, rawHistory, !newerHistory, attempt);
               const nextCursor = recordLatestHistoryPage(
                 pagination,
                 history,
                 attempt.id,
                 delivered === liveDelivery.current,
               );
-              completeHistoryRead(nativeCoverage.current, attempt);
-              if (epoch === readinessEpoch.current)
-                setError(!!nativeCoverage.current.historyRecoveryFailed);
+              completeHistoryRead(coverage, attempt);
+              if (epoch === readinessEpoch.current) setError(!!coverage.historyRecoveryFailed);
               setPage((previous) => ({
                 ...(newerHistory && previous ? previous : history),
                 next_cursor: nextCursor,
@@ -1965,9 +1967,9 @@ export function useSessionController<Words extends ControllerWords>(
                       : retainHistoryForSource(previous?.events ?? [], pagination),
                     history.events,
                     !newerHistory && delivered === liveDelivery.current,
-                    nativeCoverage.current.preserveItemsOutsideCoverage,
+                    coverage.preserveItemsOutsideCoverage,
                   ),
-                  nativeCoverage.current,
+                  coverage,
                 ),
               }));
             }
@@ -2877,6 +2879,7 @@ export function useSessionController<Words extends ControllerWords>(
     retryNotDispatchedAction: () =>
       retryAction.runCurrent(selection.current, generation.current, runSessionAction),
     dropDeletedSession,
+    eventAddress: (id: string) => nativeCoverage.current.addresses?.address(id) ?? id,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
       applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),
     checkContinuation,

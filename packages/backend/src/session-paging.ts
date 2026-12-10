@@ -11,8 +11,11 @@ import {
 } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import {
+  fingerprintSessionLog,
+  isSessionLogRepacked,
   openSessionLog,
   SESSION_LOG_BLOCK_BYTES,
+  type SessionLogRollout,
   type SessionLogSnapshot,
 } from "./session-log-reader";
 import { isReparseOrSymlink } from "./native-files";
@@ -34,9 +37,10 @@ import {
   associationCount,
   associationBytes,
   type EventState,
+  type HistoryScanContext,
   type TranscriptToolOutput,
 } from "./session-event-parser";
-import { toolEventBytes, type ToolContext } from "./conversation-tools";
+import { toolEventBytes } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
@@ -44,7 +48,10 @@ import {
   ClaudeBlockSources,
   type ClaudeBlockSource,
 } from "./agents/claude/claude-block-identity";
-type TranscriptReadContext = ToolContext & { toolOutput?: TranscriptToolOutput };
+type TranscriptReadContext = HistoryScanContext & {
+  toolOutput?: TranscriptToolOutput;
+  rollout?: SessionLogRollout;
+};
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
   SCAN_LINES = 20_000,
@@ -64,6 +71,7 @@ interface Snapshot {
   changed: bigint;
   identity: string;
   fingerprint: string;
+  rollout?: SessionLogRollout;
 }
 interface State extends EventState {
   snapshot: Snapshot;
@@ -111,11 +119,25 @@ function openHistory(file: string): number {
     throw transcriptOpenError(error);
   }
 }
-function* fingerprint(length: number, fresh = false): ReadSteps<string> {
+function* fingerprint(
+  length: number,
+  fresh = false,
+  rollout?: SessionLogRollout,
+): ReadSteps<string> {
+  if (rollout) {
+    const witness = fingerprintSessionLog(length, fresh);
+    let range = witness.next();
+    while (!range.done) range = witness.next((yield range.value) as Buffer);
+    return range.value;
+  }
   const count = Math.min(length, 4096);
-  const head = (yield { count, position: 0, fresh }) as Buffer;
-  const tail = (yield { count, position: Math.max(0, length - count), fresh }) as Buffer;
-  return createHash("sha256").update(head).update(tail).digest("hex");
+  const ranges = [
+    { count, position: 0 },
+    { count, position: Math.max(0, length - count) },
+  ];
+  const hash = createHash("sha256");
+  for (const range of ranges) hash.update((yield { ...range, fresh }) as Buffer);
+  return hash.digest("hex");
 }
 function identity(metadata: BigIntStats): string {
   return process.platform === "win32"
@@ -415,6 +437,7 @@ export class SessionPaging {
         context.workspace,
         context.cwd,
         context.home,
+        context.codexManagedMessageIds,
         Boolean(context.toolOutput),
       ]);
       const version = [
@@ -522,7 +545,7 @@ export class SessionPaging {
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
   ): ReadSteps<ConversationEventPage> {
-    const { toolOutput, ...toolContext } = context;
+    const { toolOutput, rollout, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
     if (!metadata.isFile() || metadata.size > BigInt(Number.MAX_SAFE_INTEGER))
@@ -535,6 +558,8 @@ export class SessionPaging {
       if (!cached || performance.now() - cached.created >= TTL)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       state = clone(cached.state);
+      if (Boolean(state.context.codexManagedMessageIds) !== Boolean(context.codexManagedMessageIds))
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
       if (claudeBlockSource && state.claudeBlockSource?.scope !== claudeBlockSource.scope)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     } else {
@@ -549,7 +574,8 @@ export class SessionPaging {
           modified: metadata.mtimeNs,
           changed: metadata.ctimeNs,
           identity: identity(metadata),
-          fingerprint: yield* fingerprint(length),
+          fingerprint: yield* fingerprint(length, false, rollout),
+          rollout,
         },
         position: length,
         fragments: [],
@@ -558,7 +584,7 @@ export class SessionPaging {
         trailing: true,
       };
     }
-    yield* this.#validate(file, format, imageScope, state);
+    yield* this.#validate(file, format, imageScope, state, rollout);
     const rules = nativeHistoryRules[format];
     const groupByOpeningRecord = rules?.groupByOpeningRecord;
     if (!groupByOpeningRecord) state.turnRangeStart = 0;
@@ -704,7 +730,7 @@ export class SessionPaging {
       if (associationCount(state) > 20_000 || pendingBytes > 8 * MAX_PAGE_BYTES)
         throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");
     }
-    yield* this.#validate(file, format, imageScope, state);
+    yield* this.#validate(file, format, imageScope, state, rollout);
     if (imageScanBudget) imageScanBudget.remainingBytes -= reader.bytes;
     while (
       events.length > 1 &&
@@ -744,21 +770,40 @@ export class SessionPaging {
       warnings: [...warnings].sort(compareUtf8),
     };
   }
-  *#validate(file: string, format: HistoryFormat, scope: string, state: State): ReadSteps<void> {
+  *#validate(
+    file: string,
+    format: HistoryFormat,
+    scope: string,
+    state: State,
+    rollout?: SessionLogRollout,
+  ): ReadSteps<void> {
     const snapshot = state.snapshot;
     if (state.format !== format || snapshot.scope !== scope)
       throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
-    // A provider's stable native session scope can survive a transcript path change.
-    if (snapshot.path !== file) throw new TranscriptPathChangedError();
+    // The native idle compressor preserves byte offsets in the same logical rollout.
+    const storageChanged = isSessionLogRepacked(snapshot.rollout, rollout);
+    if (snapshot.path !== file && !storageChanged) throw new TranscriptPathChangedError();
     const metadata = (yield { stat: true }) as BigIntStats;
+    const length = BigInt(snapshot.length);
     if (
-      metadata.size < BigInt(snapshot.length) ||
-      identity(metadata) !== snapshot.identity ||
-      (metadata.size === BigInt(snapshot.length) &&
-        (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed)) ||
-      (yield* fingerprint(snapshot.length, metadata.size !== BigInt(snapshot.length))) !==
+      metadata.size < length ||
+      (!storageChanged &&
+        (identity(metadata) !== snapshot.identity ||
+          (metadata.size === length &&
+            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed)))) ||
+      (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
         snapshot.fingerprint
     )
       throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    if (storageChanged) {
+      state.snapshot = {
+        ...snapshot,
+        path: file,
+        modified: metadata.mtimeNs,
+        changed: metadata.ctimeNs,
+        identity: identity(metadata),
+        rollout,
+      };
+    }
   }
 }

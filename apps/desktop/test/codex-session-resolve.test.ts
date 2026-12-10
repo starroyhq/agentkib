@@ -279,9 +279,22 @@ describe("Codex single-thread resolution", () => {
     const resolved = await f.readers.resolve(id);
     expect(resolved.transcript).toBe(expected.transcript);
     expect(resolved.native).toEqual({ ...expected.session, cwd: expected.cwd });
+    const queries = trackThreadRows();
+    expect(f.codex.indexedHistoryRollout("thread-0")).toBe(resolved.transcript);
+    expect(queries).toEqual([
+      { sql: expect.stringContaining(" WHERE id=?"), bindings: ["thread-0"], rows: 1 },
+    ]);
+    // A busy preferred index must not expose an older, shadowed rollout.
+    next.exec("BEGIN EXCLUSIVE");
+    try {
+      expect(() => f.codex.indexedHistoryRollout("thread-0")).toThrow("database is locked");
+    } finally {
+      next.exec("ROLLBACK");
+    }
     // An empty replacement index must not mask the remaining original index.
     next.prepare("DELETE FROM threads").run();
     expect(await f.readers.resolve(id)).toEqual(initial);
+    expect(f.codex.indexedHistoryRollout("thread-0")).toBe(initial.transcript);
   });
 
   // Opt-in timing companion to the deterministic row-count regression above.

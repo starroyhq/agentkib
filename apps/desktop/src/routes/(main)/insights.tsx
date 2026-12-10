@@ -1,5 +1,5 @@
 import { useI18n } from "@/core/useI18n";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CircleAlert, RefreshCw } from "lucide-react";
 import { useDelayedBusy } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -29,12 +29,17 @@ function InsightsRoute() {
   const section = search.insightsSection ?? "overview";
   const workspacesQuery = useHomeWorkspaces();
   const refreshJobQuery = useInsightsRefreshJob();
-  const refreshMutation = useInsightsRefreshMutation();
+  const { mutateAsync, isPending } = useInsightsRefreshMutation();
+  const requestedOnEntry = useRef(false);
+  useEffect(() => {
+    if (requestedOnEntry.current) return;
+    requestedOnEntry.current = true;
+    void mutateAsync(false).catch(() => undefined);
+  }, [mutateAsync]);
   const [refreshError, setRefreshError] = useState<{ message: string; at: number }>();
   const workspaces = workspacesQuery.data ?? [];
   const refreshJob = refreshJobQuery.data;
-  const refreshing =
-    refreshMutation.isPending || refreshJob?.state === "queued" || refreshJob?.state === "running";
+  const refreshing = isPending || refreshJob?.state === "queued" || refreshJob?.state === "running";
   const showRefresh = useDelayedBusy(refreshing);
   const bannerError = insightsRefreshError(refreshError, refreshJob, localizeMessage);
 
@@ -48,7 +53,7 @@ function InsightsRoute() {
   const refresh = async () => {
     setRefreshError(undefined);
     try {
-      await refreshMutation.mutateAsync();
+      await mutateAsync(true);
     } catch (error) {
       setRefreshError({ message: localizeMessage(error), at: Date.now() });
     }
@@ -68,7 +73,7 @@ function InsightsRoute() {
               variant="default"
               aria-label={tr("nav.insights")}
             >
-              {["overview", "tokens", "commits", "milestones", "sources"].map((value) => (
+              {["overview", "tokens", "milestones", "sources"].map((value) => (
                 <TabsTrigger
                   className="segmented-control-item h-9 min-h-9 flex-none px-3"
                   key={value}

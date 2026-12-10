@@ -33,6 +33,8 @@ export function SessionOperations({
   onOpenChange,
   session,
   projectAgentClient,
+  compactDrawerMode = false,
+  onOpenWorkerDrawer,
   onOpenProjectAgentSession,
   ExecutionControls,
   onOpenIntegrations,
@@ -60,6 +62,8 @@ export function SessionOperations({
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
     };
   projectAgentClient: ProjectAgentPanelClient;
+  compactDrawerMode?: boolean;
+  onOpenWorkerDrawer?: () => void;
   onOpenProjectAgentSession?: (sessionId: string) => Promise<void> | void;
   ExecutionControls: ComponentType<{
     open: boolean;
@@ -153,6 +157,12 @@ export function SessionOperations({
                 device={access?.device}
                 providerDisabled={providerDisabled}
                 sessions={session.sessions}
+                compactDrawerMode={compactDrawerMode && provider.projectAgent.lead === true}
+                onOpenWorkerDrawer={
+                  compactDrawerMode && provider.projectAgent.lead === true
+                    ? onOpenWorkerDrawer
+                    : undefined
+                }
                 onBeforeOpenTodos={() => onOpenChange(false)}
                 todoSource={
                   current?.id === selected &&

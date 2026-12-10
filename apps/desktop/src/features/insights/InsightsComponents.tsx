@@ -246,9 +246,6 @@ export function ActivityHeatmap({
 function metricLabelFor(metric: HeatmapMetric, tr: ReturnType<typeof useI18n>["tr"]) {
   const keys: Record<HeatmapMetric, string> = {
     tokens: "insights.tokens",
-    my_commits: "insights.myCommits",
-    all_commits: "insights.allCommits",
-    attributed_commits: "insights.attributedCommits",
     sessions: "common.sessions",
   };
   return tr(keys[metric]);

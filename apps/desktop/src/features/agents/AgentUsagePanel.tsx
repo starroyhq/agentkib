@@ -5,6 +5,8 @@ import { AGENT_LABELS } from "@/core/agents";
 import type { AgentKind, ProviderStatus } from "@/core/types";
 import { cn } from "cn";
 import { AgentSectionFeedback } from "./AgentSectionFeedback";
+import { providerInsightsFailed, providerInsightsRefreshDue } from "@/features/insights/insights";
+import { useInsightsRefreshOnOpen } from "@/features/insights/useInsightsRefreshOnOpen";
 
 export function AgentUsagePanel({
   agent,
@@ -13,6 +15,7 @@ export function AgentUsagePanel({
   error,
   onRetry,
   embedded = false,
+  onRefresh,
 }: {
   agent: AgentKind;
   provider?: ProviderStatus;
@@ -20,10 +23,18 @@ export function AgentUsagePanel({
   error: boolean;
   onRetry: () => void;
   embedded?: boolean;
+  onRefresh?: (force: boolean) => Promise<unknown>;
 }) {
   const { tr } = useI18n();
-  if (loading) return <AgentSectionFeedback error={false} onRetry={onRetry} />;
-  if (error || (provider && (!provider.available || provider.error || provider.error_key))) {
+  const { refresh, state: collectionState } = useInsightsRefreshOnOpen(
+    provider !== undefined,
+    provider !== undefined && providerInsightsRefreshDue(provider),
+    onRefresh,
+  );
+  const retry = onRefresh ? () => void refresh(true).catch(() => undefined) : onRetry;
+  if (loading || collectionState === "running")
+    return <AgentSectionFeedback error={false} onRetry={retry} />;
+  if (error || collectionState === "failed" || (provider && providerInsightsFailed(provider))) {
     // The generic backend key repeats the failure state, rather than explaining its cause.
     const localizedReason =
       provider?.error_key &&
@@ -57,7 +68,7 @@ export function AgentUsagePanel({
             </CollapsibleContent>
           </Collapsible>
         )}
-        <Button variant="outline" size="sm" onClick={onRetry}>
+        <Button variant="outline" size="sm" onClick={retry}>
           {tr("runtime.retry")}
         </Button>
       </div>

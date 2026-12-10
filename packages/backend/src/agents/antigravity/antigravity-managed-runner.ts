@@ -9,6 +9,7 @@ import {
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
+import { antigravityTurnFailure } from "./antigravity-turn-failure";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -115,21 +116,14 @@ export type AntigravityAttachOptions = {
   confirmSettings?: boolean;
   onIdle?(): void;
   onNativeMode?(mode: string): void;
+  canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
 };
 
 /** Why Antigravity could not run a turn, in the reason codes clients explain. */
-export function antigravityTurnFailure(message: string): string {
-  if (/quota|resource[ _-]?exhausted|rate[ _-]?limit|usage limit|out of credits/i.test(message))
-    return "antigravity-usage-limited";
-  if (/unauthenticated|not (signed|logged) in|sign[ -]?in|log[ -]?in|credential/i.test(message))
-    return "antigravity-login-required";
-  return "antigravity-run-failed";
-}
+export { antigravityTurnFailure } from "./antigravity-turn-failure";
 
 export class AntigravityManagedRunner {
-  /** The CLI's own `agy acp`, whose tool inputs are normalized before they are shown. */
   #cli = false;
-  /** The session's own ACP options (model, thought level, mode), as Antigravity last told. */
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
   #expectedSettings?: Record<string, string>;
@@ -210,6 +204,7 @@ export class AntigravityManagedRunner {
     )
       throw new Error("invalid Antigravity session target");
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
+    let retire: (() => (() => void) | undefined) | undefined;
     const client = AcpClient.spawn(
       await prepareAntigravityControlLaunch(executable, options.launchRevision),
       antigravityAcpArgs(executable),
@@ -218,6 +213,7 @@ export class AntigravityManagedRunner {
       {
         timeout: ATTACH_TIMEOUT_MS,
         version: "0.15.1",
+        beforeLoginRetirement: () => retire?.(),
       },
     );
     const runner = new AntigravityManagedRunner(
@@ -312,6 +308,13 @@ export class AntigravityManagedRunner {
       runner.#settingsRevisionFloor = runner.#revision = initialRevision;
       runner.#publishSnapshot();
       runner.#pump = runner.#consume();
+      retire = () =>
+        options.canRetireForLogin?.(runner) &&
+        runner.#idleForWrite() &&
+        !runner.#liveCompactionIds.size &&
+        !runner.#historySyncPending
+          ? () => runner.close()
+          : undefined;
       return runner;
     } catch (error) {
       client.shutdown();

@@ -13,6 +13,7 @@ export interface InteractiveCommand {
   env?: NodeJS.ProcessEnv;
   environment?: Record<string, string | null>;
   check?: { executable: string; arguments: string[] };
+  lease?: { file: string; pending: string };
 }
 export type Terminal =
   | { kind: "macos"; executable: string }
@@ -52,7 +53,12 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
   const check = command.check
     ? `${[command.check.executable, ...command.check.arguments].map(shellQuote).join(" ")} || exit 1\n`
     : "";
-  return `#!/bin/sh\nlauncher=$0\nrm -f -- "$launcher"\nrmdir -- ${shellQuote(folder)} 2>/dev/null || true\n${environment}cd -- ${shellQuote(command.cwd)} || exit 1\n${check}exec ${invocation}\n`;
+  const run = command.lease
+    ? `exec /usr/bin/lockf -ksn -t 5 ${shellQuote(command.lease.file)} /bin/sh -c ${shellQuote(
+        `/bin/rmdir -- ${shellQuote(command.lease.pending)} || exit 1\n${check}exec ${invocation}`,
+      )}`
+    : `${check}exec ${invocation}`;
+  return `#!/bin/sh\nlauncher=$0\nrm -f -- "$launcher"\nrmdir -- ${shellQuote(folder)} 2>/dev/null || true\n${environment}cd -- ${shellQuote(command.cwd)} || exit 1\n${run}\n`;
 }
 
 export async function resolveTerminal(
@@ -126,7 +132,11 @@ export async function openTerminal(
     });
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);
-      child.once("spawn", resolve);
+      if (!command.lease) child.once("spawn", resolve);
+      else
+        child.once("close", (code) =>
+          code === 0 ? resolve() : reject(new Error("account_unavailable")),
+        );
     });
     child.unref();
     return folder;

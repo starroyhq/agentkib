@@ -251,6 +251,7 @@ export class AntigravityAcp {
     env: NodeJS.ProcessEnv = process.env,
     options: AcpTransportOptions & {
       onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
+      beforeLoginRetirement?(): (() => void) | undefined;
     } = {},
   ): AntigravityAcp {
     if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
@@ -261,7 +262,7 @@ export class AntigravityAcp {
       throw new Error("ACP timeout must be positive");
     if (options.deadline !== undefined && !Number.isFinite(options.deadline))
       throw new Error("Invalid ACP deadline");
-    const child = spawnVerifiedAcp(ticket, args, cwd, env);
+    const child = spawnVerifiedAcp(ticket, args, cwd, env, options.beforeLoginRetirement);
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
     child.on("error", (error) => client.#poison(error));
@@ -765,6 +766,7 @@ export class AntigravityAcp {
     this.shutdown();
   }
   shutdown(): void {
+    if (this.#closed) return;
     this.#closed = true;
     this.#permissions.clear();
     this.#pending.clear();

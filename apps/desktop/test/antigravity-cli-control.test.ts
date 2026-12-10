@@ -198,6 +198,52 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Antigravity CLI control (agy acp 1.5.14)", () => {
+  it("retires only verified idle state and resumes the same native session with saved settings", async () => {
+    const first = fakeCli();
+    const historyReady = Promise.withResolvers<void>();
+    const connect = () =>
+      AntigravityManagedRunner.connect(
+        "/bin/agy",
+        "/tmp",
+        "known",
+        {},
+        (_type, _payload, live) => {
+          if (live.completedTurnId && live.sendEnabled) historyReady.resolve();
+        },
+        async () => [{ id: "persisted", kind: "agent-message", content: "Prior reply" }],
+        7,
+        undefined,
+        { config: { mode: "plan" }, confirmSettings: true, canRetireForLogin: () => true },
+      );
+    const runner = await connect();
+    const retirement = vi.mocked(AntigravityAcp.spawn).mock.lastCall?.[4]?.beforeLoginRetirement;
+    const pending = Promise.withResolvers<Frame>();
+    first.prompt((frame) => pending.resolve(frame));
+    await runner.send("First", Number(runner.snapshot().revision));
+    expect(retirement?.()).toBeUndefined();
+    const prompt = await pending.promise;
+    first.send({ id: prompt.id, result: { stopReason: "end_turn" } });
+    await historyReady.promise;
+    const stopIdle = retirement?.();
+    expect(stopIdle).toEqual(expect.any(Function));
+    stopIdle?.();
+    expect(runner.connected).toBe(false);
+
+    const second = fakeCli();
+    const resumed = await connect();
+    try {
+      expect(
+        second.frames.find(({ method }) => method === "session/resume")?.params.sessionId,
+      ).toBe("known");
+      expect(resumed.option("mode")).toBe("plan");
+      expect(second.frames.some(({ method }) => method === "session/prompt")).toBe(false);
+      await resumed.send("Explicit next input", Number(resumed.snapshot().revision));
+      expect(second.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    } finally {
+      resumed.close();
+    }
+  });
+
   it.each(["rejected", "incomplete"] as const)(
     "releases an unindexed create runner after %s directory reads",
     async (failure) => {

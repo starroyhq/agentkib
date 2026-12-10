@@ -25,6 +25,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   managedSessionHasUnknownCommands,
+  managedSessionHasPendingCommands,
   replayManagedCommand,
 } from "../../managed-ledger";
 import { canonicalize } from "../../paths";
@@ -571,6 +572,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           create: true,
           config,
           confirmSettings: true,
+          canRetireForLogin: (current) =>
+            registered &&
+            created !== null &&
+            !managedSessionHasPendingCommands(this.host.dataDir, created) &&
+            this.#trajectoryVersion(current.sessionId).cliDatabaseIdentity ===
+              record?.idleCliVersion.cliDatabaseIdentity,
           onNativeMode: (mode) => this.#saveNativeMode(record, mode),
           onIdle: () => {
             if (record) this.#rememberIdleVersion(record);
@@ -1039,6 +1046,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#savedSettings(nativeId),
         confirmSettings: true,
+        canRetireForLogin: () =>
+          this.#runners.get(sessionId) === record &&
+          record !== undefined &&
+          !managedSessionHasPendingCommands(this.host.dataDir, sessionId) &&
+          this.#trajectoryVersion(nativeId).cliDatabaseIdentity ===
+            record.idleCliVersion.cliDatabaseIdentity,
         onNativeMode: (mode) => this.#saveNativeMode(record, mode),
         onIdle: () => {
           if (record) this.#rememberIdleVersion(record);

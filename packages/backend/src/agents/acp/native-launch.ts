@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { antigravityLoginGate } from "../../sessions/native-login-handoff";
 import {
   ANTIGRAVITY_ACP_DISABLED,
   antigravityWriteEvidenceReady,
@@ -20,6 +21,7 @@ type NativeLaunchClaim = {
   permit: ReadPermit;
   revision: number;
   traceList?: boolean;
+  antigravity?: true;
 };
 const claims = new WeakMap<AcpLaunchTicket, NativeLaunchClaim>();
 const googleRequirement =
@@ -127,11 +129,15 @@ function verifyAntigravitySignature(file: string, traceList: boolean): Promise<v
   });
 }
 
-function consume(ticket: AcpLaunchTicket): string {
+function consumeClaim(ticket: AcpLaunchTicket): NativeLaunchClaim {
   const claim = claims.get(ticket);
   claims.delete(ticket);
   if (!claim) throw new Error("session-unavailable");
-  return assertClaim(claim);
+  return claim;
+}
+
+function consume(ticket: AcpLaunchTicket): string {
+  return assertClaim(consumeClaim(ticket));
 }
 
 const initialPermit = () => 0;
@@ -144,7 +150,7 @@ export async function prepareAntigravityLaunch(
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
   const claim = identify(candidate, permit, traceList);
   await verifyAntigravitySignature(claim.executable.path, traceList);
-  return issue(claim);
+  return issue({ ...claim, antigravity: true });
 }
 
 /** The system terminal must verify the signature again before executing the command. */
@@ -224,14 +230,26 @@ export function spawnVerifiedAcp(
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
+  retire?: () => (() => void) | undefined,
 ) {
-  const child = spawn(consume(ticket), args, {
-    cwd,
-    env,
-    stdio: ["pipe", "pipe", "ignore"],
-    detached: process.platform !== "win32",
-    windowsHide: true,
-  });
+  const claim = consumeClaim(ticket);
+  const executable = assertClaim(claim);
+  const login = claim.antigravity && antigravityLoginGate(env);
+  const release = login ? login.acquireClient() : undefined;
+  let child: ChildProcess;
+  try {
+    child = spawn(executable, args, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "ignore"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+  } catch (error) {
+    release?.();
+    throw error;
+  }
+  if (release && login) trackLoginChild(child, release, login.gate, retire);
   const pid = child.pid;
   if (pid !== undefined) {
     ownedAcpProcesses.set(pid, child);
@@ -242,19 +260,42 @@ export function spawnVerifiedAcp(
   return child;
 }
 
+function trackLoginChild(
+  child: ChildProcess,
+  release: () => void,
+  gate: ReturnType<typeof antigravityLoginGate>["gate"],
+  retire?: () => (() => void) | undefined,
+) {
+  const closed = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      release();
+      resolve();
+    });
+  });
+  gate.track({ closed, retire });
+}
+
 export async function verifiedAntigravityVersion(candidate: string): Promise<string | undefined> {
   const executable = consume(await prepareAntigravityLaunch(candidate));
-  return new Promise((resolve) => {
-    execFile(
-      executable,
-      ["--version"],
-      { timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 },
-      (error, stdout, stderr) =>
-        resolve(
-          error
-            ? undefined
-            : `${stdout}${stderr}`.match(/\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/)?.[0],
-        ),
-    );
+  const login = antigravityLoginGate(process.env);
+  const release = login.acquireClient();
+  return new Promise((resolve, reject) => {
+    try {
+      const child = execFile(
+        executable,
+        ["--version"],
+        { timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 },
+        (error, stdout, stderr) =>
+          resolve(
+            error
+              ? undefined
+              : `${stdout}${stderr}`.match(/\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/)?.[0],
+          ),
+      );
+      trackLoginChild(child, release, login.gate);
+    } catch (error) {
+      release();
+      reject(error);
+    }
   });
 }

@@ -679,7 +679,6 @@ export function SessionDirectory({
                         : 0;
                       const leadDetailsFresh =
                         isLead &&
-                        view.workerDrawerOpen &&
                         workerDetailsByLead?.leadId === rowSession.id &&
                         workerDetailsByLead.signalKey ===
                           workerTeamSignalKey(rowSession, leadWorkers);

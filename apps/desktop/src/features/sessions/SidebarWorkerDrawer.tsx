@@ -219,9 +219,8 @@ export function SidebarWorkerDrawer({
     () => (leadStatus && leadStatus.leadId === activeLeadId ? leadStatus.workers : undefined),
     [activeLeadId, leadStatus],
   );
-  // Detail statuses are authoritative only while the drawer is open and matches the current catalog snapshot.
+  // Collapsing only pauses polling; cached details stay valid while matching the current catalog snapshot.
   const workerDetailsFresh =
-    expanded &&
     leadStatus !== undefined &&
     leadStatus.leadId === activeLeadId &&
     leadStatus.signalKey === activeWorkersSignalKey;

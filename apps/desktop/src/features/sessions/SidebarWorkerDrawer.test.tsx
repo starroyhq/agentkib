@@ -2273,4 +2273,206 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const failedBtn = within(failedRow).getByRole("button", { name: /Failed Task/ });
     expect(failedBtn).toHaveAccessibleName(expect.stringContaining("失败"));
   });
+
+  it("sidebar cleanup r2 ①: retains still-valid unavailable detail after collapsing drawer when catalog is unchanged, and recomputes once catalog updates", async () => {
+    const lead = makeSession({
+      id: "lead-r2-collapse",
+      agent: "claude-code",
+      title: "收起保鲜主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "w-r2-collapse",
+      agent: "codex",
+      title: "失联 Worker",
+      updated_at: "2026-12-10T10:00:00.000Z",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    let resolveLeadStatus!: (value: unknown) => void;
+    const leadStatusPromise = new Promise((resolve) => {
+      resolveLeadStatus = resolve;
+    });
+    claudeRequest.mockImplementation((params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return leadStatusPromise;
+      return Promise.resolve({ ok: true });
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    await act(async () => {
+      resolveLeadStatus({
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: worker.id,
+              name: "w1",
+              status: "unavailable",
+              stopEnabled: false,
+              eligibility: {
+                executionSide: "agentkib",
+                actions: { stop: false },
+                availability: { available: false, reason: "worker-terminal-disconnected" },
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const leadRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:lead-r2-collapse"]',
+    )!;
+    expect(
+      leadRow.querySelector('.session-directory-indicator [data-status-tone="waiting"]'),
+    ).not.toBeNull();
+    expect(leadRow.querySelectorAll(".session-directory-indicator .animate-spin")).toHaveLength(0);
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 待处理");
+
+    // Collapse drawer without any catalog change -> cached detail stays valid (no regression to running spinner).
+    fireEvent.click(within(drawer).getByRole("button", { name: /Worker \(1\)/ }));
+    expect(
+      leadRow.querySelector('.session-directory-indicator [data-status-tone="waiting"]'),
+    ).not.toBeNull();
+    expect(leadRow.querySelectorAll(".session-directory-indicator .animate-spin")).toHaveLength(0);
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 待处理");
+
+    // Once catalog updates (worker recovers with fresh timestamp & running status), recompute from catalog.
+    hub.sessions = [
+      lead,
+      {
+        ...worker,
+        updated_at: "2026-12-10T10:05:00.000Z",
+        continuation: { status: "running", executionLocation: "agentkib" },
+      },
+    ];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(
+      leadRow.querySelector('.session-directory-indicator [data-status-tone="running"]'),
+    ).not.toBeNull();
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 运行中");
+  });
+
+  it("sidebar cleanup r2 ②: keeps host-disabled Stop hidden during in-flight lead-status refetch and reveals it only after affirmative capability arrives", async () => {
+    const lead = makeSession({
+      id: "lead-r2-stop",
+      agent: "claude-code",
+      title: "停止能力主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "w-r2-stop",
+      agent: "codex",
+      title: "只读运行中 Worker",
+      updated_at: "2026-12-10T10:00:00.000Z",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const resolvers: Array<(value: unknown) => void> = [];
+    claudeRequest.mockImplementation((params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+
+    // Before first lead-status resolves -> Stop stays hidden until host affirms capability.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(within(drawer).queryByRole("button", { name: "停止" })).toBeNull();
+    expect(resolvers).toHaveLength(1);
+
+    // First lead-status explicitly forbids Stop.
+    await act(async () => {
+      resolvers[0]({
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: worker.id,
+              name: "w1",
+              status: "running",
+              stopEnabled: false,
+              eligibility: {
+                executionSide: "external",
+                actions: { stop: false },
+                availability: { available: true },
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(within(drawer).queryByRole("button", { name: "停止" })).toBeNull();
+
+    // Catalog bumps updated_at while drawer stays open -> triggers second lead-status (kept pending).
+    hub.sessions = [lead, { ...worker, updated_at: "2026-12-10T10:01:00.000Z" }];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(resolvers).toHaveLength(2);
+
+    // During in-flight refetch, neither inline Stop nor row menu Stop may appear.
+    expect(within(drawer).queryByRole("button", { name: "停止" })).toBeNull();
+    const moreBtn = within(drawer).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].workerMenuLabel(worker.title!),
+    });
+    await act(async () => {
+      fireEvent.click(moreBtn);
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("menuitem", { name: "停止" })).toBeNull();
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+      await Promise.resolve();
+    });
+
+    // Once second lead-status affirms stop capability, Stop becomes available.
+    await act(async () => {
+      resolvers[1]({
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: worker.id,
+              name: "w1",
+              status: "running",
+              stopEnabled: true,
+              eligibility: {
+                executionSide: "agentkib",
+                actions: { stop: true },
+                availability: { available: true },
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(within(drawer).getByRole("button", { name: "停止" })).toBeEnabled();
+  });
 });

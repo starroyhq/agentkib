@@ -82,15 +82,18 @@ export function SidebarWorkerRow({
   const title = displaySessionTitle(worker.title, tr);
   const freshDetail = statusDetailFresh ? detail : undefined;
   const statusKind = resolveWorkerDisplayStatus(worker, freshDetail);
+  // Keep host stop capability separate from status freshness so refetching never
+  // turns a host-refused stop into a clickable button before affirmative capability arrives.
   const stopAction =
-    freshDetail?.eligibility?.actions && "stop" in freshDetail.eligibility.actions
-      ? freshDetail.eligibility.actions.stop
+    detail?.eligibility?.actions && "stop" in detail.eligibility.actions
+      ? detail.eligibility.actions.stop
       : undefined;
-  const showStop =
-    !readOnly &&
-    statusKind === "running" &&
-    (freshDetail?.stopEnabled === true ||
-      (freshDetail?.stopEnabled === undefined && stopAction !== false));
+  const stopPermitted =
+    detail !== undefined &&
+    detail.stopEnabled !== false &&
+    stopAction !== false &&
+    (detail.stopEnabled === true || stopAction === true);
+  const showStop = !readOnly && statusKind === "running" && stopPermitted;
   const workerProviderDisabled = sessionProviderControlsDisabled(access, worker.agent);
   const stopDisabled =
     busy ||
@@ -100,8 +103,8 @@ export function SidebarWorkerRow({
   const roleEditDisabled = busy || providerDisabled;
 
   const unavailableReason =
-    detail?.eligibility && !detail.eligibility.availability.available
-      ? projectAgentReasonPhrase(locale, detail.eligibility.availability.reason)
+    freshDetail?.eligibility && !freshDetail.eligibility.availability.available
+      ? projectAgentReasonPhrase(locale, freshDetail.eligibility.availability.reason)
       : undefined;
   const modelLine = detail?.settings ? workerModelSummary(locale, detail.settings) : undefined;
   const executionLine =

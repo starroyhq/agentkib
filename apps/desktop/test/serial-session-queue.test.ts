@@ -33,7 +33,11 @@ import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
-import { discardUnstartedWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
+import {
+  discardUnstartedWorkerTask,
+  queuedWorkerTaskRequestId,
+  registeredQueuedWorkerTask,
+} from "../../../packages/backend/src/orchestration-turn-sources";
 import {
   bindWorkerReportMessage,
   rememberWorkerReport,
@@ -173,7 +177,10 @@ function registerLead(f: Awaited<ReturnType<typeof fixture>>) {
   return { registry, lead };
 }
 
-function registerWorker(f: Awaited<ReturnType<typeof fixture>>, agent: SerialQueueTarget["agent"]) {
+function registerWorker(
+  f: Awaited<ReturnType<typeof fixture>>,
+  agent: SerialQueueTarget["agent"] | "claude-code",
+) {
   const registry = new LeadRegistry(f.directory, f.queue.bootId);
   const leadId = "project-lead";
   const laneId = randomUUID();
@@ -508,78 +515,109 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
-  it("settles just the removed DSH delegation when admission drops its refusal reason", async () => {
-    const f = await fixture("deepseek-harness");
-    const lead = registerWorker(f, "deepseek-harness");
-    const dispatchChanged = vi.fn();
-    const ledger = new WorkerDispatchLedger(lead.registry, dispatchChanged);
-    onTestFinished(() => ledger.close());
-    const origin = randomUUID();
-    const current = lead.registry.get(lead.leadId)!;
-    const task = { requestId: origin, operation: "queue-add" as const, text: "Delegated" };
-    ledger.registerTask(
-      current,
-      current.lanes[0]!,
-      task,
-      undefined,
-      task.text.length,
-      undefined,
-    )!();
-    ledger.initial(task, { controlOutcome: "accepted" }, "queued");
-    await f.control()("queue-add", { text: "Delegated", requestId: origin }, true);
-    await f.control()("queue-add", { text: "Personal" });
-    const projected = () =>
-      withManagedLedgerReader(f.directory, (database) =>
-        database
-          .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
-          .get(origin),
-      );
-    expect(projected()).toMatchObject({ status: "queued" });
-    dispatchChanged.mockClear();
-    const prepared = await f.prepare();
-    f.send.mockImplementationOnce(async (_request, dispatch) => {
-      lead.forget(origin);
-      const permit = { id: randomUUID(), generation: randomUUID(), expiresAt: Date.now() + 10_000 };
-      const admission = new DshIdleAdmission(
-        "device-a",
-        {
-          type: "idle-prompt",
-          commandId: randomUUID(),
-          sessionId: f.sessionId,
-          requestId: String(prepared.requestId),
-          content: [{ type: "text", text: "Delegated" }],
-          permit,
-        },
-        dispatch,
-      );
-      const status = admission.authorize(permit) ? "accepted" : "revoked";
-      const native = idlePromptReply(admission.issued, { status });
-      return {
-        accepted: native.ok,
-        reason: native.error,
-        controlOutcome: native.ok ? "accepted" : "not-dispatched",
+  it.each([
+    ["devin", false],
+    ["antigravity", false],
+    ["deepseek-harness", true],
+  ] as const)(
+    "settles only the removed %s delegation and card when registration is lost after prepare",
+    async (agent, dropsRefusalReason) => {
+      const f = await fixture(agent);
+      const lead = registerWorker(f, agent);
+      const observed = (requestId: string) =>
+        withManagedLedgerReader(f.directory, (database) =>
+          database
+            .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+            .get(requestId),
+        );
+      const origin = randomUUID();
+      const otherOrigin = randomUUID();
+      const dispatchChanged = vi.fn((_leadId: string) => ({
+        removed: observed(origin),
+        other: observed(otherOrigin),
+        queue: f.queue.list(f.sessionId),
+      }));
+      const ledger = new WorkerDispatchLedger(lead.registry, dispatchChanged);
+      onTestFinished(() => ledger.close());
+      const current = lead.registry.get(lead.leadId)!;
+      const queueTask = async (requestId: string, text: string) => {
+        const task = { requestId, operation: "queue-add" as const, text };
+        ledger.registerTask(
+          current,
+          current.lanes[0]!,
+          task,
+          undefined,
+          task.text.length,
+          undefined,
+        )!();
+        ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+        expect(await f.control()("queue-add", { text, requestId }, true)).toMatchObject({
+          accepted: true,
+        });
       };
-    });
+      await queueTask(origin, "Delegated");
+      await f.control()("queue-add", { text: "Personal" });
+      await queueTask(otherOrigin, "Later delegation");
+      expect(observed(origin)).toMatchObject({ status: "queued" });
+      dispatchChanged.mockClear();
+      const prepared = await f.prepare();
+      f.send.mockImplementationOnce(async (request, dispatch) => {
+        lead.forget(origin);
+        if (!dropsRefusalReason) {
+          dispatch();
+          f.requests.push(request);
+          return { accepted: true };
+        }
+        const permit = {
+          id: randomUUID(),
+          generation: randomUUID(),
+          expiresAt: Date.now() + 10_000,
+        };
+        const admission = new DshIdleAdmission(
+          "device-a",
+          {
+            type: "idle-prompt",
+            commandId: randomUUID(),
+            sessionId: f.sessionId,
+            requestId: String(prepared.requestId),
+            content: [{ type: "text", text: "Delegated" }],
+            permit,
+          },
+          dispatch,
+        );
+        const status = admission.authorize(permit) ? "accepted" : "revoked";
+        const native = idlePromptReply(admission.issued, { status });
+        return {
+          accepted: native.ok,
+          reason: native.error,
+          controlOutcome: native.ok ? "accepted" : "not-dispatched",
+        };
+      });
 
-    expect(await f.queue.schedule(prepared)).toMatchObject({
-      accepted: false,
-      completed: true,
-      reason: REMOTE_ERROR_CODES.accessChanged,
-      controlOutcome: "not-dispatched",
-    });
-    expect(f.queue.list(f.sessionId)).toMatchObject({
-      paused: false,
-      reason: null,
-      data: [{ status: "pending", text: "Personal" }],
-    });
-    expect(projected()).toMatchObject({
-      status: "not-dispatched",
-      reason: REMOTE_ERROR_CODES.accessChanged,
-    });
-    expect(dispatchChanged).toHaveBeenCalledExactlyOnceWith(lead.leadId);
-    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
-    expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
-  });
+      expect(await f.queue.schedule(prepared)).toMatchObject({
+        accepted: false,
+        completed: true,
+        reason: REMOTE_ERROR_CODES.accessChanged,
+        controlOutcome: "not-dispatched",
+      });
+      expect(dispatchChanged).toHaveBeenCalledExactlyOnceWith(lead.leadId);
+      expect(dispatchChanged.mock.results[0]?.value).toMatchObject({
+        removed: { status: "not-dispatched", reason: REMOTE_ERROR_CODES.accessChanged },
+        other: { status: "queued", reason: null },
+        queue: {
+          paused: false,
+          reason: null,
+          data: [
+            { status: "pending", text: "Personal" },
+            { status: "pending", text: "Later delegation" },
+          ],
+        },
+      });
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Personal", "Later delegation"]);
+    },
+  );
 
   it("checks the original registration of an edited Devin delegation", async () => {
     const f = await fixture("devin");
@@ -612,6 +650,174 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     });
     expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+  });
+
+  async function heldEditFixture(
+    serialAgent: SerialQueueTarget["agent"],
+    column: "evidence" | "result" | null,
+    workerAgent: Parameters<typeof registerWorker>[1] = serialAgent,
+  ) {
+    const f = await fixture(serialAgent);
+    const lead = registerWorker(f, workerAgent);
+    const origin = randomUUID();
+    lead.register(origin);
+    const control = f.control();
+    await control("queue-add", { text: "Delegated", requestId: origin }, true);
+    await control("queue-add", { text: "Personal" });
+    const [delegated, personal] = f.queue.list(f.sessionId).data;
+    expect(
+      await control("queue-update", {
+        queuedSubmissionId: delegated!.id,
+        text: "Edited delegation",
+      }),
+    ).toMatchObject({ accepted: true });
+    if (column) {
+      const ledger = openManagedLedger(f.directory)!;
+      try {
+        ledger.prepare(`UPDATE managed_commands SET ${column}='{' WHERE request_id=?`).run(origin);
+      } finally {
+        ledger.close();
+      }
+    }
+    lead.hold(true);
+    return { f, delegated: delegated!, personal: personal! };
+  }
+
+  it.each([
+    ["devin", null],
+    ["devin", "evidence"],
+    ["devin", "result"],
+    ["antigravity", null],
+    ["antigravity", "evidence"],
+    ["antigravity", "result"],
+  ] as const)(
+    "holds edited %s delegations with original receipt damage in %s",
+    async (agent, column) => {
+      const { f, delegated, personal } = await heldEditFixture(agent, column);
+      expect(await f.queue.scheduleList()).toMatchObject([{ next: { itemId: personal.id } }]);
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
+      expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+      expect(f.queue.list(f.sessionId).data).toMatchObject([
+        { id: delegated.id, text: "Edited delegation", status: "pending" },
+      ]);
+    },
+  );
+
+  it("holds a Claude queue edit when the paused lane's add receipt is unreadable", async () => {
+    const { f, personal } = await heldEditFixture("devin", "result", "claude-code");
+    const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+    const [key] = store.keysWithPrefix("serial-session-queue:");
+    const work = store.peek(key!)!.work;
+    store.update(f.sessionId, (state) => {
+      state.work = work;
+    });
+    expect(store.next(f.sessionId)?.id).toBe(personal.id);
+  });
+
+  it.each([
+    "malformed edit evidence",
+    "malformed add evidence",
+    "malformed add result",
+    "different edit session",
+    "different add session",
+    "different item ID",
+    "unresolved add",
+    "non-dispatch registration",
+    "different worker lane",
+  ] as const)("requires matching receipts to hold an edited item (%s)", async (mismatch) => {
+    const f = await fixture("devin");
+    const lead = registerWorker(f, "devin");
+    const origin = randomUUID();
+    const otherOrigin = randomUUID();
+    lead.register(origin);
+    lead.register(otherOrigin);
+    const control = f.control();
+    await control("queue-add", { text: "Delegated", requestId: origin }, true);
+    await control("queue-add", { text: "Personal" });
+    const [delegated, personal] = f.queue.list(f.sessionId).data;
+    const delegatedEdit = randomUUID();
+    const personalEdit = randomUUID();
+    for (const [item, requestId, text] of [
+      [delegated!, delegatedEdit, "Edited delegation"],
+      [personal!, personalEdit, "Edited personal message"],
+    ] as const) {
+      expect(
+        await control("queue-update", { queuedSubmissionId: item.id, requestId, text }),
+      ).toMatchObject({ accepted: true });
+    }
+    claimManagedCommand(f.directory, otherOrigin, f.sessionId, "fixture", "device-a", {
+      operation: "queue-add",
+    });
+    finishManagedCommand(f.directory, otherOrigin, {
+      accepted: true,
+      queuedSubmission: { id: mismatch === "different item ID" ? randomUUID() : personal!.id },
+    });
+    const otherLane = randomUUID();
+    if (mismatch === "different worker lane")
+      lead.registry.update(lead.leadId, (record) => {
+        record.lanes.push({
+          ...record.lanes[0]!,
+          id: otherLane,
+          name: "worker-2",
+          sessionId: "another-worker",
+        });
+      });
+    const database = openManagedLedger(f.directory)!;
+    try {
+      switch (mismatch) {
+        case "malformed edit evidence":
+        case "malformed add evidence":
+          database
+            .prepare("UPDATE managed_commands SET evidence='{' WHERE request_id=?")
+            .run(mismatch === "malformed edit evidence" ? personalEdit : otherOrigin);
+          break;
+        case "malformed add result":
+          database
+            .prepare("UPDATE managed_commands SET result='{' WHERE request_id=?")
+            .run(otherOrigin);
+          break;
+        case "different edit session":
+        case "different add session":
+          database
+            .prepare("UPDATE managed_commands SET session_id='another-worker' WHERE request_id=?")
+            .run(mismatch === "different edit session" ? personalEdit : otherOrigin);
+          break;
+        case "unresolved add":
+          database
+            .prepare("UPDATE managed_commands SET phase='dispatched' WHERE request_id=?")
+            .run(otherOrigin);
+          break;
+        case "non-dispatch registration":
+          database
+            .prepare(
+              "UPDATE orchestration_worker_tasks SET source='host-forwarded' WHERE request_id=?",
+            )
+            .run(otherOrigin);
+          break;
+        case "different worker lane":
+          database
+            .prepare("UPDATE orchestration_worker_tasks SET lane_id=? WHERE request_id=?")
+            .run(otherLane, otherOrigin);
+      }
+      expect(queuedWorkerTaskRequestId(database, f.sessionId, delegated!.id, delegatedEdit)).toBe(
+        origin,
+      );
+      expect(queuedWorkerTaskRequestId(database, f.sessionId, personal!.id, personalEdit)).toBe(
+        mismatch === "different worker lane" ? otherOrigin : undefined,
+      );
+      expect(registeredQueuedWorkerTask(database, f.sessionId, origin)).toBe(true);
+      if (mismatch === "different worker lane")
+        expect(registeredQueuedWorkerTask(database, f.sessionId, otherOrigin)).toBe(false);
+    } finally {
+      database.close();
+    }
+    lead.hold(true);
+    const unreadableAdd =
+      mismatch === "malformed add evidence" || mismatch === "malformed add result";
+    expect(await f.queue.scheduleList()).toMatchObject([
+      { next: unreadableAdd ? null : { itemId: personal!.id } },
+    ]);
   });
 
   it.each(["not-dispatched", "unknown"] as const)(

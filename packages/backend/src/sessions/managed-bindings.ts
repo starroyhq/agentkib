@@ -1,0 +1,302 @@
+import { createHmac } from "node:crypto";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { isLiveSessionAgent, type LiveSessionAgent } from "@agentkib/runtime-protocol";
+import { z } from "zod";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../managed-ledger";
+
+const slotIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
+const timeSchema = z.number().int().nonnegative();
+const storageScopeSchema = z.enum(["provider-default", "session-slot"]);
+type ManagedBindingStorageScope = z.infer<typeof storageScopeSchema>;
+const absolutePath = z.string().refine((value) => path.isAbsolute(value) && !value.includes("\0"));
+const identityFields = z.object({
+  sessionId: z.string().min(1),
+  provider: z.custom<LiveSessionAgent>(isLiveSessionAgent),
+  nativeId: z.string().min(1),
+  slotId: slotIdSchema.nullable(),
+  verifiedCwd: absolutePath,
+  workspaceId: z.string().min(1),
+  workspaceRoot: absolutePath.nullable(),
+  hostId: z.string().min(1),
+  storageScope: storageScopeSchema,
+  ownershipMode: z.enum(["agentkib-managed", "imported-copy", "compat-default"]),
+});
+const validStorage = ({ storageScope, slotId }: z.infer<typeof identityFields>) =>
+  (storageScope === "provider-default") === (slotId === null);
+const identitySchema = identityFields.refine(validStorage);
+const rowSchema = identityFields
+  .extend({ createdAt: timeSchema, retiredAt: timeSchema.nullable() })
+  .refine((row) => validStorage(row) && (row.retiredAt === null || row.retiredAt >= row.createdAt));
+export type ManagedBindingIdentity = z.infer<typeof identitySchema>;
+export type ManagedBinding = z.infer<typeof rowSchema>;
+type BindingScope = Pick<ManagedBindingIdentity, "sessionId" | "hostId" | "provider">;
+
+const columns = `session_id AS sessionId, provider, native_id AS nativeId, slot_id AS slotId,
+  verified_cwd AS verifiedCwd, workspace_id AS workspaceId,
+  workspace_root AS workspaceRoot, host_id AS hostId,
+  storage_scope AS storageScope, ownership_mode AS ownershipMode,
+  created_at AS createdAt, retired_at AS retiredAt`;
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS managed_bindings (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    provider TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    slot_id TEXT,
+    verified_cwd TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    workspace_root TEXT,
+    host_id TEXT NOT NULL,
+    storage_scope TEXT NOT NULL,
+    ownership_mode TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    retired_at INTEGER,
+    CHECK ((storage_scope = 'provider-default') = (slot_id IS NULL)),
+    CHECK (slot_id IS NULL OR length(slot_id) > 0)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS managed_bindings_active_native
+    ON managed_bindings(host_id, provider, storage_scope, coalesce(slot_id, ''), native_id)
+    WHERE retired_at IS NULL;
+  CREATE INDEX IF NOT EXISTS managed_bindings_slot
+    ON managed_bindings(storage_scope, slot_id) WHERE slot_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS managed_bindings_active_workspace
+    ON managed_bindings(host_id, provider, workspace_id, session_id) WHERE retired_at IS NULL;
+`;
+
+/** This identifies a conversation-salt epoch, including across runtime restarts. */
+export function managedBindingHostId(conversationSalt: string): string {
+  return createHmac("sha256", conversationSalt)
+    .update("agentkib:managed-bindings:epoch")
+    .digest("hex");
+}
+
+function tableExists(database: DatabaseSync) {
+  const row = database
+    .prepare("SELECT type FROM sqlite_master WHERE name='managed_bindings'")
+    .get();
+  if (row && row.type !== "table") throw new Error("invalid-managed-bindings");
+  return row !== undefined;
+}
+
+function withWrite<T>(database: DatabaseSync, run: () => T): T {
+  beginManagedLedgerWrite(database);
+  try {
+    const result = run();
+    database.exec("COMMIT");
+    return result;
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function schemaReady(database: DatabaseSync) {
+  return (
+    tableExists(database) &&
+    database
+      .prepare(`SELECT count(*) AS count FROM sqlite_master WHERE type='index'
+        AND tbl_name='managed_bindings' AND name IN ('managed_bindings_active_native',
+          'managed_bindings_slot','managed_bindings_active_workspace')`)
+      .get()?.count === 3
+  );
+}
+
+function ensureSchema(database: DatabaseSync) {
+  if (schemaReady(database)) return;
+  // A binding schema failure must stay out of the shared ledger's opening path.
+  withWrite(database, () => {
+    if (schemaReady(database)) return;
+    database.exec(schema);
+    if (!schemaReady(database)) throw new Error("invalid-managed-bindings-schema");
+  });
+}
+
+type BindingRead =
+  | { status: "missing" | "scope-mismatch" }
+  | { status: "active" | "retired"; binding: ManagedBinding };
+
+function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
+  const row = database
+    .prepare(`SELECT ${columns} FROM managed_bindings WHERE session_id=?`)
+    .get(scope.sessionId);
+  if (!row) return { status: "missing" };
+  const parsed = rowSchema.safeParse(row);
+  if (
+    !parsed.success ||
+    parsed.data.hostId !== scope.hostId ||
+    parsed.data.provider !== scope.provider
+  )
+    return { status: "scope-mismatch" };
+  return { status: parsed.data.retiredAt === null ? "active" : "retired", binding: parsed.data };
+}
+
+export function readManagedBinding(dataDir: string, scope: BindingScope): BindingRead {
+  return (
+    withManagedLedgerReader(dataDir, (database) =>
+      tableExists(database) ? readBinding(database, scope) : null,
+    ) ?? { status: "missing" }
+  );
+}
+
+function sameIdentity(stored: ManagedBinding, incoming: ManagedBindingIdentity) {
+  return (
+    stored.nativeId === incoming.nativeId &&
+    stored.storageScope === incoming.storageScope &&
+    stored.slotId === incoming.slotId &&
+    stored.verifiedCwd === incoming.verifiedCwd &&
+    stored.workspaceId === incoming.workspaceId &&
+    stored.workspaceRoot === incoming.workspaceRoot &&
+    stored.ownershipMode === incoming.ownershipMode
+  );
+}
+
+type Registration =
+  | { status: "conflict" | "scope-mismatch" }
+  | { status: "created" | "existing" | "retired"; binding: ManagedBinding };
+
+export function registerManagedBinding(
+  dataDir: string,
+  input: ManagedBindingIdentity,
+  now = Date.now(),
+): Registration {
+  const identity = identitySchema.parse(input);
+  const createdAt = timeSchema.parse(now);
+  const database = openManagedLedger(dataDir, true);
+  if (!database) throw new Error("session-unavailable");
+  try {
+    ensureSchema(database);
+    return withWrite(database, () => {
+      const existing = readBinding(database, identity);
+      if (existing.status === "scope-mismatch") return { status: "scope-mismatch" };
+      if ("binding" in existing) {
+        if (!sameIdentity(existing.binding, identity)) return { status: "conflict" };
+        return {
+          status: existing.status === "retired" ? "retired" : "existing",
+          binding: existing.binding,
+        };
+      }
+
+      const { slotId, storageScope, provider, hostId, nativeId } = identity;
+      // Any epoch or tombstone owns its slot. The writer transaction serializes competing claims.
+      if (
+        (slotId !== null &&
+          database
+            .prepare(`SELECT 1 FROM managed_bindings
+          WHERE storage_scope=? AND slot_id=? LIMIT 1`)
+            .get(storageScope, slotId)) ||
+        database
+          .prepare(`SELECT 1 FROM managed_bindings
+          WHERE host_id=? AND provider=? AND storage_scope=? AND coalesce(slot_id, '')=?
+            AND native_id=? AND retired_at IS NULL LIMIT 1`)
+          .get(hostId, provider, storageScope, slotId ?? "", nativeId)
+      )
+        return { status: "conflict" };
+
+      database
+        .prepare(`INSERT INTO managed_bindings (
+        session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
+        storage_scope, ownership_mode, created_at, retired_at)
+        VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
+          $storageScope,$ownershipMode,$createdAt,NULL)`)
+        .run({ ...identity, createdAt });
+      return { status: "created", binding: { ...identity, createdAt, retiredAt: null } };
+    });
+  } finally {
+    database.close();
+  }
+}
+
+/** Count every owner, including unknown future rows. Cleanup must protect unverifiable slots. */
+export function readManagedSlotOwners(
+  dataDir: string,
+  storageScope: ManagedBindingStorageScope,
+  slotId: string,
+) {
+  const slot = slotIdSchema.parse(slotId);
+  const counts = { status: "available" as const, active: 0, retired: 0, unverified: 0 };
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!tableExists(database)) return null;
+      const rows = database
+        .prepare(`SELECT ${columns} FROM managed_bindings
+      WHERE storage_scope=? AND slot_id=?`)
+        .iterate(storageScope, slot);
+      for (const row of rows) {
+        const parsed = rowSchema.safeParse(row);
+        if (!parsed.success) counts.unverified++;
+        else if (parsed.data.retiredAt === null) counts.active++;
+        else counts.retired++;
+      }
+      return counts;
+    }) ?? { status: "unavailable" as const }
+  );
+}
+
+/** Callers supply a currently visible, authorized workspace and verify cwd before projecting. */
+export function listActiveManagedBindings(
+  dataDir: string,
+  scope: Pick<ManagedBindingIdentity, "hostId" | "provider" | "workspaceId"> & {
+    afterSessionId?: string;
+    limit: number;
+  },
+) {
+  const limit = z.number().int().min(1).max(200).parse(scope.limit);
+  const empty = { bindings: [] as ManagedBinding[], nextSessionId: null };
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!tableExists(database)) return empty;
+      const rows = database
+        .prepare(`SELECT ${columns} FROM managed_bindings
+        WHERE host_id=? AND provider=? AND workspace_id=? AND session_id>? AND retired_at IS NULL
+        ORDER BY session_id LIMIT ?`)
+        .all(
+          scope.hostId,
+          scope.provider,
+          scope.workspaceId,
+          scope.afterSessionId ?? "",
+          limit + 1,
+        );
+      const bindings = rows.slice(0, limit).flatMap((row) => {
+        const parsed = rowSchema.safeParse(row);
+        return parsed.success ? [parsed.data] : [];
+      });
+      // Page across unknown future rows even if this page yields no usable bindings.
+      const nextSessionId = rows.length > limit ? String(rows[limit - 1]?.sessionId) : null;
+      return { bindings, nextSessionId };
+    }) ?? empty
+  );
+}
+
+/** Commit point for explicit deletion, after the caller stops the runner and holds its lock. */
+export function retireManagedBinding(
+  dataDir: string,
+  expected: ManagedBindingIdentity,
+  now = Date.now(),
+): BindingRead {
+  const identity = identitySchema.parse(expected);
+  const retiredAt = timeSchema.parse(now);
+  // An installation without a binding table has nothing to retire or migrate.
+  if (!withManagedLedgerReader(dataDir, tableExists)) return { status: "missing" };
+  const database = openManagedLedger(dataDir);
+  if (!database) return { status: "missing" };
+  try {
+    return withWrite(database, () => {
+      const existing = readBinding(database, identity);
+      if (!("binding" in existing)) return existing;
+      if (!sameIdentity(existing.binding, identity)) return { status: "scope-mismatch" };
+      if (existing.status === "retired") return existing;
+      const at = Math.max(retiredAt, existing.binding.createdAt);
+      database
+        .prepare("UPDATE managed_bindings SET retired_at=? WHERE session_id=?")
+        .run(at, identity.sessionId);
+      return { status: "retired", binding: { ...existing.binding, retiredAt: at } };
+    });
+  } finally {
+    database.close();
+  }
+}

@@ -24,6 +24,8 @@ After a file-backed Codex login changes, AgentKib replaces the old managed proce
 
 For supported managed Codex releases, new AgentKib queue items wait in the host and stay there during a quota hold. Existing native items remain with Codex. When the native queue is paused after interruption, AgentKib can start its own item by ID. Codex resumes the older native items according to its own queue rules. An older AgentKib release leaves the host items stored. Upgrade again and review their state before resuming.
 
+If you downgrade from a release that supports private Antigravity slots, sessions in those slots are unavailable in the older release. Keep the AgentKib data directory. Reinstalling a compatible release can locate those sessions again using the stored bindings.
+
 The first Worker catch-up after upgrading may report an earlier task from v0.37.3 whose turn ended without a recorded outcome. The report shows when it was recorded and includes the original task request ID. A confirmed outcome can still arrive later.
 
 <a id="updating-to-0373"></a>
@@ -206,6 +208,8 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 支持宿主队列的托管 Codex 会话中，新排进 AgentKib 的消息在额度保持期间继续等待。升级前已进入原生队列的消息仍由 Codex 处理。若原生队列在中断后处于暂停状态，AgentKib 可按条目 ID 开自己的轮次，旧项随后依原生规则恢复。回退到旧版时，宿主待发仍留在账本中。重新升级后请核对队列状态，再决定是否恢复。
 
 升级后首次补查 Worker 时，项目 Agent 可能收到 v0.37.3 里已结束、结果未记录的旧任务汇报。汇报显示补记时间和原任务请求 ID，后续核实到的结果仍会送达。
+
+降级到不支持 Antigravity 私有槽的版本后，旧版无法打开这些槽里的会话。保留 AgentKib 数据目录，再次升级到兼容版本后可沿用原绑定找回会话。
 
 <a id="更新至-0373"></a>
 

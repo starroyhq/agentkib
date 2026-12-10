@@ -174,7 +174,10 @@ function registerLead(f: Awaited<ReturnType<typeof fixture>>) {
   return { registry, lead };
 }
 
-function registerWorker(f: Awaited<ReturnType<typeof fixture>>, agent: SerialQueueTarget["agent"]) {
+function registerWorker(
+  f: Awaited<ReturnType<typeof fixture>>,
+  agent: SerialQueueTarget["agent"] | "claude-code",
+) {
   const registry = new LeadRegistry(f.directory, f.queue.bootId);
   const leadId = "project-lead";
   const laneId = randomUUID();
@@ -491,6 +494,69 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
   });
 
+  async function heldEditFixture(
+    serialAgent: SerialQueueTarget["agent"],
+    column: "evidence" | "result" | null,
+    workerAgent: Parameters<typeof registerWorker>[1] = serialAgent,
+  ) {
+    const f = await fixture(serialAgent);
+    const lead = registerWorker(f, workerAgent);
+    const origin = randomUUID();
+    lead.register(origin);
+    const control = f.control();
+    await control("queue-add", { text: "Delegated", requestId: origin }, true);
+    await control("queue-add", { text: "Personal" });
+    const [delegated, personal] = f.queue.list(f.sessionId).data;
+    expect(
+      await control("queue-update", {
+        queuedSubmissionId: delegated!.id,
+        text: "Edited delegation",
+      }),
+    ).toMatchObject({ accepted: true });
+    if (column) {
+      const ledger = openManagedLedger(f.directory)!;
+      try {
+        ledger.prepare(`UPDATE managed_commands SET ${column}='{' WHERE request_id=?`).run(origin);
+      } finally {
+        ledger.close();
+      }
+    }
+    lead.hold(true);
+    return { f, delegated: delegated!, personal: personal! };
+  }
+
+  it.each([
+    ["devin", null],
+    ["devin", "evidence"],
+    ["devin", "result"],
+    ["antigravity", null],
+    ["antigravity", "evidence"],
+    ["antigravity", "result"],
+  ] as const)(
+    "holds edited %s delegations with original receipt damage in %s",
+    async (agent, column) => {
+      const { f, delegated, personal } = await heldEditFixture(agent, column);
+      expect(await f.queue.scheduleList()).toMatchObject([{ next: { itemId: personal.id } }]);
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
+      expect(f.requests.map(({ text }) => text)).toEqual(["Personal"]);
+      expect(f.queue.list(f.sessionId).data).toMatchObject([
+        { id: delegated.id, text: "Edited delegation", status: "pending" },
+      ]);
+    },
+  );
+
+  it("holds a Claude queue edit when the paused lane's add receipt is unreadable", async () => {
+    const { f, personal } = await heldEditFixture("devin", "result", "claude-code");
+    const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+    const [key] = store.keysWithPrefix("serial-session-queue:");
+    const work = store.peek(key!)!.work;
+    store.update(f.sessionId, (state) => {
+      state.work = work;
+    });
+    expect(store.next(f.sessionId)?.id).toBe(personal.id);
+  });
+
   it.each([
     "malformed edit evidence",
     "malformed add evidence",
@@ -589,7 +655,11 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       database.close();
     }
     lead.hold(true);
-    expect(await f.queue.scheduleList()).toMatchObject([{ next: { itemId: personal!.id } }]);
+    const unreadableAdd =
+      mismatch === "malformed add evidence" || mismatch === "malformed add result";
+    expect(await f.queue.scheduleList()).toMatchObject([
+      { next: unreadableAdd ? null : { itemId: personal!.id } },
+    ]);
   });
 
   it.each(["not-dispatched", "unknown"] as const)(

@@ -134,15 +134,16 @@ const editedQueueCandidates = `
   WHERE CASE WHEN json_valid(edited.evidence)
     THEN json_extract(edited.evidence,'$.operation')='queue-update' END
 `;
-const originalQueueTaskReceipt = `
+const originalQueueTaskReceipt = (holdUnreadable: boolean) => `
   EXISTS (
     SELECT 1 FROM managed_commands original
     WHERE original.request_id=task.request_id AND original.session_id=$sessionId
       AND original.phase='resolved'
-      AND CASE WHEN json_valid(original.evidence)
-        THEN json_extract(original.evidence,'$.operation')='queue-add' END
-      AND CASE WHEN json_valid(original.result)
-        THEN json_extract(original.result,'$.queuedSubmission.id')=candidate.id END
+      AND CASE WHEN json_valid(original.evidence) AND json_valid(original.result)
+        THEN json_extract(original.evidence,'$.operation')='queue-add'
+         AND json_extract(original.result,'$.queuedSubmission.id')=candidate.id
+        ELSE ${holdUnreadable ? 1 : 0}
+      END
   )
 `;
 
@@ -163,7 +164,7 @@ export function queuedWorkerTaskRequestId(
       WITH candidates(id, origin) AS (VALUES (?,?)), edited_candidates AS (${editedQueueCandidates})
       SELECT task.request_id
       FROM edited_candidates candidate CROSS JOIN orchestration_worker_tasks task
-      WHERE task.source='worker-send' AND ${originalQueueTaskReceipt}
+      WHERE task.source='worker-send' AND ${originalQueueTaskReceipt(false)}
     `)
     .get({ sessionId }, itemId, origin);
   if (typeof original?.request_id === "string") return original.request_id;
@@ -175,6 +176,8 @@ export function pausedWorkerTaskQueueItemIds(
   items: readonly { id: string; originRequestId?: string }[],
 ): string[] {
   if (!items.length || !hasWorkerTasksTable(database)) return [];
+  // A paused lane's unreadable receipt cannot identify the original item after an edit.
+  // Hold edited items in that session until the pause clears or the evidence is restored.
   return database
     .prepare(`
       WITH candidates AS (
@@ -195,7 +198,7 @@ export function pausedWorkerTaskQueueItemIds(
             EXISTS (
               SELECT 1 FROM edited_candidates edited
               WHERE edited.id=candidate.id AND edited.origin=candidate.origin
-            ) AND ${originalQueueTaskReceipt}
+            ) AND ${originalQueueTaskReceipt(true)}
           )
         )
       )

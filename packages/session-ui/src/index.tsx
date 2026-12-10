@@ -57,7 +57,11 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
+export {
+  resolveSessionProvider,
+  sessionProviderControlsDisabled,
+  sessionProviderPolicyDisabled,
+} from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -179,6 +183,10 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export {
+  WorkerRoleEditor,
+  type WorkerRoleEditorComponents,
+} from "./conversation/sessions/worker-role-editor";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,
@@ -339,9 +347,24 @@ export {
   type InteractionDockProps,
   type InteractionNotice,
   type InteractionNoticeTone,
+  type InteractionStaleState,
   type QuestionDockItem,
 } from "./interaction-card";
 export { CompactApprovalCard, type CompactApprovalProps } from "./compact-approval";
+export {
+  createTerminalGoneStore,
+  TERMINAL_GONE_DURATION_MS,
+  terminalGoneAuthScope,
+  TerminalGoneStoreProvider,
+  useOptionalTerminalGoneStore,
+  useTerminalGoneInteractions,
+  useTerminalGoneStore,
+  type TerminalGoneBucketSnapshot,
+  type TerminalGoneInteractions,
+  type TerminalGoneInteractionsOptions,
+  type TerminalGoneState,
+  type TerminalGoneStore,
+} from "./interaction-terminal-gone";
 export {
   answerProblem,
   answerRequestBody,
@@ -412,7 +435,12 @@ export {
 } from "./home-sessions";
 export { codexPolicyLabel } from "./agents/codex/permissions";
 export { dshPolicyLabel } from "./agents/deepseek-harness/permissions";
-export { sessionContinuationRegistration } from "./agents/session-continuation";
+export {
+  sessionContinuationRegistration,
+  sessionResumeCommandLoader,
+  type ResumeCommandScope,
+  type SessionContinuationRegistration,
+} from "./agents/session-continuation";
 export type { PermissionLabel as PolicyLabel } from "./agents/session-permissions";
 export { commandPrompt, type CommandPromptRequest } from "./command-prompts";
 export {
@@ -469,6 +497,21 @@ export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
+  WorkerDisplayNameProvider,
+  canonicalWorkerSessionId,
+  createWorkerDisplayNameResolver,
+  resolveWorkerDisplayName,
+  resolveWorkerRoleChangeName,
+  useWorkerDisplayNames,
+  type ResolveWorkerDisplayOptions,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+  type WorkerDisplayNameResolver,
+  type WorkerDisplaySession,
+  type WorkerDisplayTeamMember,
+  type WorkerRoleChangeMember,
+} from "./worker-display-name";
+export {
   WorkerReportCard,
   WorkerReportGroup,
   WORKER_REPLY_COLLAPSE_CHARS,
@@ -506,10 +549,12 @@ export {
 } from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
+  classifyInteractionRefusal,
   sessionControlRefusalReason,
   createSessionControl,
   type ControlKind,
   type ControlNotice,
+  type InteractionRefusalCardState,
   type NotDispatchedReason,
 } from "./session-control";
 export {
@@ -570,6 +615,7 @@ export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session
 export {
   formatShortRelativeTime,
   projectAgentCopy,
+  workerModelSummary,
   type ProjectAgentCopy,
 } from "./project-agent-copy";
 export {

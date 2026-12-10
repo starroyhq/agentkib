@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type SessionSchedule,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
@@ -23,6 +22,7 @@ export type TaskStartObserver = (
   sessionId: string,
   requestId: string,
   continuation?: boolean,
+  queueItemId?: string,
 ) => void;
 
 export function scheduledWorkerStart(
@@ -31,9 +31,11 @@ export function scheduledWorkerStart(
   getObserver: () => WorkerObserver | undefined,
 ) {
   return (requestId: string, turnId?: string) =>
-    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
+    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation, queueItemId) => {
       const observer = getObserver();
-      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+      if (queueItemId)
+        observer?.taskStarted?.(id, origin, turnId, undefined, continuation, queueItemId);
+      else if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
       else observer?.taskStarted?.(id, origin, turnId);
     });
 }
@@ -48,11 +50,10 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(
-      sessionId,
-      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
-      ...(scheduled?.kind === "continue" ? [true] : []),
-    );
+    const origin = scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId;
+    if (scheduled?.kind === "queue") notify(sessionId, origin, undefined, scheduled.id);
+    else if (scheduled?.kind === "continue") notify(sessionId, origin, true);
+    else notify(sessionId, origin);
   });
 }
 
@@ -828,27 +829,6 @@ export function settlePreparedScheduleReceipt(
     );
 }
 
-export function resetScheduleWork(
-  database: DatabaseSync,
-  sessionId: string,
-  work: ClaudeHostWork,
-  rotateRequestId: boolean,
-): void {
-  work.status = "pending";
-  delete work.dispatchedAt;
-  if (!rotateRequestId) return;
-  // Retain the original refusal and assign a new native attempt to the same queued item.
-  work.requestId = randomUUID();
-  if (work.workerReportIds?.length && typeof work.input === "string")
-    bindWorkerReportMessageInTransaction(
-      database,
-      sessionId,
-      { type: "native-message", id: work.requestId },
-      work.workerReportIds,
-      work.input,
-    );
-}
-
 export function retireScheduleWork(
   state: ClaudeHostState,
   work: ClaudeHostWork,
@@ -881,6 +861,7 @@ export function normalizeSchedulePause(
   database: DatabaseSync,
   sessionId: string,
   state: ClaudeHostState,
+  onQueueDelivery: (id: string) => void,
 ): void {
   for (const work of state.work) {
     if (work.status !== "unknown" && !isSchedulePaused(state)) continue;
@@ -891,7 +872,7 @@ export function normalizeSchedulePause(
       ? receiptObject(row.result)
       : null;
     if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
-      resetScheduleWork(database, sessionId, work, true);
+      resetQueuedDispatchAttempt(database, sessionId, work, true);
     } else if (
       result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown &&
       result.recovery === "orphaned-claude-command"
@@ -902,6 +883,7 @@ export function normalizeSchedulePause(
       receiptProvesScheduleDelivery(result)
     ) {
       retireScheduleWork(state, work, true);
+      if (work.kind === "queue") onQueueDelivery(work.id);
     } else if (work.status === "pending") {
       // Without matching delivery or refusal evidence, a pending item is unsafe to retry.
       work.status = "unknown";

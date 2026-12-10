@@ -30,6 +30,7 @@ import {
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
+  REMOTE_ERROR_CODES,
   managedAgentOf,
   runSessionManagement,
   sessionDetailCapabilities,
@@ -43,7 +44,7 @@ import {
   type SessionManagementFeatures,
   type WebClient,
 } from "@agentkib/web-client";
-import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import { sessionResumeCommandLoader } from "../../agents/session-continuation";
 import { useDelayedBusy } from "../../delayed-busy";
 import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import type { InteractionLocale } from "../../interaction-model";
@@ -58,6 +59,15 @@ import {
   type SessionMenuCapabilitiesCache,
   type SessionMenuCapabilityView,
 } from "./session-menu-capabilities";
+
+function isResumeCommandScopeRefusal(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    (error.code === REMOTE_ERROR_CODES.workspaceNotAuthorized ||
+      error.code === REMOTE_ERROR_CODES.accessChanged)
+  );
+}
 
 const pinCopy = {
   "zh-CN": {
@@ -421,7 +431,9 @@ export function SessionManagementRowMenu({
   const probeAvailable = sameProbeScope ? probeState.available : true;
   const readStateMarkSupported = readStateMark?.supported ?? detectedReadStateMark;
   const showReadStateMark = readStateProvider && readStateMarkSupported;
-  const loadResume = sidebar?.local && sessionContinuationRegistration(agent)?.loadResumeCommand;
+  const loadResume = sidebar?.local
+    ? sessionResumeCommandLoader(agent, { local: true })
+    : undefined;
   const hasClipboard = typeof navigator !== "undefined" && !!navigator.clipboard?.writeText;
   const sameResumeKey = resumeState.key === capKey;
   const resumeCommand =
@@ -560,9 +572,14 @@ export function SessionManagementRowMenu({
         effectiveCache.setResumeCommand(capKey, command);
         setResumeState({ key: capKey, status: "ready", command });
       },
-      () => {
+      (error) => {
         clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
+        if (isResumeCommandScopeRefusal(error)) {
+          effectiveCache.delete(capKey);
+          setResumeState({ key: capKey, status: "ready", command: null });
+          return;
+        }
         if (cached !== undefined) return;
         setResumeState({ key: capKey, status: "error" });
       },

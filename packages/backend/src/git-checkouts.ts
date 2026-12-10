@@ -3,7 +3,7 @@ import { lstatSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isReparseOrSymlink } from "./native-files";
-import { canonicalize, pathIdentity } from "./paths";
+import { canonicalize, lexicalPathIdentity, pathIdentity } from "./paths";
 import type { SessionDirectory } from "./session-store";
 
 /**
@@ -318,7 +318,10 @@ export class CheckoutSnapshot {
           ? workspace.repository_group_id
           : null;
       try {
-        const checkout = readCheckout(workspace.path);
+        const registered = canonicalize(workspace.path);
+        // The registered root was captured before the catalog read. A redirect is a different root.
+        if (lexicalPathIdentity(registered) !== lexicalPathIdentity(workspace.path)) continue;
+        const checkout = readCheckout(registered);
         if (checkout) {
           const group = repositoryGroupId(checkout.commonDir);
           commons.set(group, checkout.commonDir);
@@ -416,16 +419,18 @@ export class CheckoutSnapshot {
     if (found === null) return null;
     if (checkoutFacts?.has(found)) return checkoutFacts.get(found)!;
     let checkout: Checkout | null;
+    let root: string;
     try {
-      checkout = readCheckout(found);
+      root = canonicalize(found);
+      checkout = readCheckout(root);
     } catch {
       return pattern && pathIdentity(pattern.root) === pathIdentity(found) ? unknown() : null;
     }
     const facts: SessionWorktree | null = checkout?.linked
       ? {
           repository_group_id: repositoryGroupId(checkout.commonDir),
-          name: worktreeName(found, this.codexHome),
-          path: found,
+          name: worktreeName(root, this.codexHome),
+          path: root,
           branch: readBranch(checkout.gitDir),
           status: "present",
         }

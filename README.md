@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.38.0
+## What’s new in 0.38.1
 
-- Open file links at their cited lines and preview web links from conversations on desktop and paired Web.
-- Open subagent records and outputs from the redesigned Session activity panel.
-- Assign up to 32 Workers to a Project Agent, up to 10 at a time. A Claude Code Worker can receive a queued task when its current turn finishes during assignment.
-- Managed Codex refreshes its model choices after a login change. Scheduled Claude Code items that need action stay paused across restart.
+- Assign and remove Workers in the desktop sidebar. Reports and index previews show conversation names when available.
+- See what happened to an approval or question in its original card, and keep using a managed Claude Code conversation if a previous turn could not resume.
+- Read pending Codex messages while Codex starts. When delegation is paused, its tasks in the AgentKib queue wait.
+- Copy a command to reopen a local Devin conversation in Devin CLI.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0380).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0381).
 
 ## Get started
 

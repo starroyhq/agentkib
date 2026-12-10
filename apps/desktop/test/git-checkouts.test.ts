@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -23,6 +24,7 @@ import {
 } from "../../../packages/backend/src/git-checkouts";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { canonicalize } from "../../../packages/backend/src/paths";
+import { catalogLinkScope } from "../../../packages/backend/src/sessions/catalog-link-scope";
 
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
@@ -129,6 +131,28 @@ parentPort.on("message", ({ id, input }) => {
     },
   };
 }
+
+it("binds checkout metadata to the real worktree rather than a redirected directory", () => {
+  const f = fixture();
+  const real = f.worktree(path.join(f.root, "linked"), "fixture-branch");
+  const alias = path.join(f.repo, "redirected-directory");
+  symlinkSync(real, alias, "junction");
+  const snapshot = new CheckoutSnapshot(
+    [
+      { id: "visible", path: f.repo },
+      { id: "redirected", path: alias },
+    ],
+    f.codexHome,
+  );
+  const worktree = snapshot.session(alias);
+  expect(worktree).toMatchObject({ path: real, branch: "fixture-branch" });
+  expect(snapshot.workspace("redirected")).toBeNull();
+  const row = { id: "worker", workspace_id: "visible", worktree };
+  const links = catalogLinkScope([row], new Set(["visible"]), [
+    { id: "visible", name: "Visible", path: f.repo },
+  ]);
+  expect(links.session(row)).not.toHaveProperty("worktree");
+});
 
 it("reuses worktree facts and rescans only the repository whose Git metadata changed", () => {
   const left = fixture();

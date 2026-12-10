@@ -27,6 +27,7 @@ import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
+import { claudeQuitValidation } from "./claude-quit-resume";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
 import { claudeTakeoverPending } from "./claude-terminal-auto-adoption";
 
@@ -639,9 +640,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     evidence: Record<string, unknown>,
     note?: NoteQuitWorkReason,
   ) {
-    return this.#terminalOwnsSession(sessionId)
-      ? quitWorkBlocked(false, note, REMOTE_ERROR_CODES.claudeOwnerBusy)
-      : this.managed.checkAfterQuit(sessionId, evidence, note);
+    if (this.#terminalOwnsSession(sessionId)) {
+      claudeQuitValidation("manual-check")("terminal-bridge");
+      return quitWorkBlocked(false, note, REMOTE_ERROR_CODES.claudeOwnerBusy);
+    }
+    return this.managed.checkAfterQuit(sessionId, evidence, note);
   }
 
   async resumeAfterQuit(
@@ -652,8 +655,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     _upgrade?: boolean,
     note?: NoteQuitWorkReason,
   ) {
-    if (this.#terminalOwnsSession(sessionId))
+    if (this.#terminalOwnsSession(sessionId)) {
+      claudeQuitValidation("preflight", requestId)("terminal-bridge");
       return quitWorkBlocked("skipped" as const, note, REMOTE_ERROR_CODES.claudeOwnerBusy);
+    }
     return this.managed.resumeAfterQuit(sessionId, evidence, requestId, text, note);
   }
 

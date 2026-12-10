@@ -21,8 +21,13 @@ import {
   isWorkspaceResumeRefusal,
   type WorkspaceResumeTickets,
 } from "../../agents/codex/workspace-resume";
+import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
-import { projectAgentCopy, type ProjectAgentCopy } from "../../project-agent-copy";
+import {
+  projectAgentCopy,
+  projectAgentLocale,
+  type ProjectAgentCopy,
+} from "../../project-agent-copy";
 import {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,
@@ -35,6 +40,8 @@ import { useSessionPlatform } from "../../session-platform";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
+import { resolveWorkerRoleChangeName, useWorkerDisplayNames } from "../../worker-display-name";
+import { ProjectAgentNarrowedPanel } from "./project-agent-narrowed-panel";
 import {
   OperationCopy,
   OperationDisclosure,
@@ -260,6 +267,8 @@ export function ProjectAgentPanel({
   sessions,
   workerAgent,
   todoSource,
+  compactDrawerMode = false,
+  onOpenWorkerDrawer,
   onOpenTodos,
   onBeforeOpenTodos,
   onConnectTerminal,
@@ -278,6 +287,9 @@ export function ProjectAgentPanel({
   workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
+  /** Desktop P29 drawer mode: omits the duplicate worker list and surfaces governance controls directly. */
+  compactDrawerMode?: boolean;
+  onOpenWorkerDrawer?: () => void;
   onOpenTodos?: () => void;
   onBeforeOpenTodos?: () => void;
   onConnectTerminal?: () => void;
@@ -292,6 +304,8 @@ export function ProjectAgentPanel({
   const desktop = kind === "desktop";
   const touchTarget = desktop ? undefined : TOUCH_TARGET;
   const text = projectAgentCopy(locale);
+  const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
+  const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
   const [agent, setAgent] = useState<ProjectAgent | null>();
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
@@ -661,7 +675,35 @@ export function ProjectAgentPanel({
   const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
   const mayRelease = desktop || (full && !!device?.manage);
   const mayStop = desktop || (full && !!device?.send);
-  const workerNames = new Map(agent.workers.map((worker) => [worker.sessionId, worker.name]));
+  if (compactDrawerMode) {
+    return (
+      <ProjectAgentNarrowedPanel
+        locale={locale}
+        text={text}
+        agent={agent}
+        noticeClock={noticeClock}
+        leadEligibility={leadEligibility}
+        leadStatusBadges={
+          <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+        }
+        choose={choose}
+        formatCatalogTime={formatCatalogTime}
+        busy={busy}
+        resumeBusy={resumeBusy}
+        showResumeSpinner={showResumeSpinner}
+        providerDisabled={providerDisabled}
+        mayToggle={mayToggle}
+        mayTakeOver={mayTakeOver}
+        mayApprove={mayApprove}
+        mayRelease={mayRelease}
+        todoSourceId={todoSource?.id}
+        failureNotice={renderFailure(failure)}
+        onRun={run}
+        onOpenWorkerDrawer={onOpenWorkerDrawer}
+        onOpenTodos={onOpenTodos ?? onBeforeOpenTodos}
+      />
+    );
+  }
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
   const { loops, workerBadges } = projectReviewLoops(agent);
   const runningCount = agent.workers.filter(
@@ -989,8 +1031,12 @@ export function ProjectAgentPanel({
                   change.updatedBy === "project-agent"
                     ? text.roleActorProjectAgent
                     : text.roleActorUser;
-                const workerName =
-                  workerNames.get(change.workerSessionId) ?? change.workerSessionId;
+                const workerName = resolveWorkerRoleChangeName(
+                  workerDisplayNames,
+                  agent.workers,
+                  change.workerSessionId,
+                  genericWorkerLabel,
+                );
                 const summary =
                   change.roleLabel !== null
                     ? text.roleChangedSet(actor, workerName, change.roleLabel)

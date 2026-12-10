@@ -240,6 +240,15 @@ const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
   },
 
   // after-user-action
+  "host-queue-pending": {
+    action: "none",
+    phrase: {
+      "zh-CN": "队列中有待发消息",
+      "zh-Hant": "佇列中有待發訊息",
+      "en-US": "Queued messages pending",
+      "ja-JP": "送信待ちのメッセージがあります",
+    },
+  },
   "devin-source-corrupt": {
     action: "none",
     phrase: {
@@ -539,10 +548,10 @@ const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
   operation_busy: {
     action: "retry",
     phrase: {
-      "zh-CN": "会话目录正忙",
-      "zh-Hant": "對話目錄忙碌中",
-      "en-US": "Conversation list busy",
-      "ja-JP": "会話一覧が混み合っています",
+      "zh-CN": "暂时繁忙",
+      "zh-Hant": "暫時忙碌",
+      "en-US": "Temporarily busy",
+      "ja-JP": "一時的に混雑しています",
     },
   },
   rate_limited: {

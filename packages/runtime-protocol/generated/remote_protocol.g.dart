@@ -106,6 +106,9 @@ abstract final class AgentKibRemoteContract {
     "live": {
       "blockIdentityProjection": "blockIdentityProjection",
     },
+    "session": {
+      "stopPausesQueue": "stop-pauses-queue",
+    },
     "device": {
       "send": "send",
       "approve": "approve",
@@ -341,6 +344,132 @@ abstract final class AgentKibRemoteContract {
     "workerResults": {
       "field": "workerResults",
       "default": false,
+    },
+  };
+
+  static const remoteWorkerDispatchContract = {
+    "field": "worker_dispatch",
+    "eventKind": [
+      "tool-summary",
+      "user-message",
+    ],
+    "optional": true,
+    "schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dispatchId",
+            "direction",
+            "source",
+            "peer",
+          ],
+          "properties": {
+            "dispatchId": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "direction": {
+              "const": "sent",
+            },
+            "source": {
+              "const": "worker-send",
+            },
+            "peer": {
+              "\$ref": "#/\$defs/WorkerDispatchPeer",
+            },
+            "title": {
+              "type": "string",
+            },
+            "status": {
+              "\$ref": "#/\$defs/WorkerDispatchStatus",
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+            },
+          },
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dispatchId",
+            "direction",
+            "source",
+            "peer",
+          ],
+          "properties": {
+            "dispatchId": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "direction": {
+              "const": "received",
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "worker-send",
+                "host-forwarded",
+              ],
+            },
+            "peer": {
+              "\$ref": "#/\$defs/WorkerDispatchPeer",
+            },
+            "title": {
+              "type": "string",
+            },
+            "bodyStart": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "UTF-16 offset into the original message content.",
+            },
+          },
+        },
+      ],
+      "\$defs": {
+        "WorkerDispatchPeer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+          ],
+          "dependentRequired": {
+            "messageId": [
+              "sessionId",
+            ],
+          },
+          "properties": {
+            "label": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "role": {
+              "type": "string",
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Only present when the reader may access the peer session.",
+            },
+            "messageId": {
+              "type": "string",
+              "minLength": 1,
+            },
+          },
+        },
+        "WorkerDispatchStatus": {
+          "type": "string",
+          "enum": [
+            "sent",
+            "queued",
+            "not-dispatched",
+            "unknown",
+          ],
+        },
+      },
     },
   };
 
@@ -4234,6 +4363,7 @@ abstract final class AgentKibRemoteContract {
     "interactionDecisionUnavailable": "interaction_decision_unavailable",
     "interactionExpired": "interaction_expired",
     "interactionHandledElsewhere": "interaction-handled-elsewhere",
+    "hostQueuePending": "host-queue-pending",
     "interactionNoLongerPending": "interaction-no-longer-pending",
     "interactionNotActionable": "interaction-not-actionable",
     "interactionStateChanged": "interaction-state-changed",
@@ -7149,6 +7279,18 @@ abstract final class AgentKibRemoteContract {
       },
       "ipc": {
         "kind": "none",
+      },
+    },
+    "hostQueuePending": {
+      "code": "host-queue-pending",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "host-queue-pending",
       },
     },
     "interactionNoLongerPending": {

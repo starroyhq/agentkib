@@ -2898,7 +2898,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         deviceId: "desktop-local",
       });
       expect(lead.lead).toMatchObject({ sessionId, paused: false, workers: [], pendingReports: 0 });
-      // The session list marks it.
+      // This directory fixture has no scoped report proof.
       const role = async () =>
         (await http("/catalog")).body.sessions.find((item: { id: string }) => item.id === sessionId)
           ?.orchestration;
@@ -2908,6 +2908,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         paused: false,
         reason: null,
         reports: 0,
+        reportsUnavailable: true,
       });
       expect((await send(sessionId)).status).toBe(200);
       await idle(sessionId);

@@ -1086,6 +1086,14 @@ export function WorkspaceSessionsPage({
                     <ConversationTranscript
                       events={events}
                       sessionKey={selected.id}
+                      selected={selected}
+                      sessions={
+                        workspace.remote
+                          ? visibleSessions
+                          : managedCatalog.sessions.length
+                            ? managedCatalog.sessions.filter(isSessionVisible)
+                            : visibleSessions
+                      }
                       incomplete={warnings.length > 0}
                     />
                   )}

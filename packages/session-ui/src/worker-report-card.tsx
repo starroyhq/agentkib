@@ -15,6 +15,12 @@ import {
 import { useMemo, useState, type ReactNode } from "react";
 import { SafeMarkdown } from "./safe-markdown";
 import {
+  resolveWorkerDisplayName,
+  useWorkerDisplayNames,
+  type ResolvedWorkerDisplay,
+  type WorkerDisplayCandidate,
+} from "./worker-display-name";
+import {
   formatWorkerReportClock,
   formatWorkerReportDuration,
   isKnownWorkerReportKind,
@@ -332,14 +338,32 @@ function WorkerAgentBadge({
   );
 }
 
+function WorkerNameLabel({ resolved }: { resolved: ResolvedWorkerDisplay }) {
+  return (
+    <span className="inline-flex min-w-0 max-w-full items-baseline gap-1 text-[13px] font-semibold text-foreground">
+      <span className="min-w-0 truncate">{resolved.displayName}</span>
+      {resolved.disambiguator && (
+        <span
+          data-worker-disambiguator=""
+          className="shrink-0 font-normal text-muted-foreground tabular-nums"
+        >
+          · {resolved.disambiguator}
+        </span>
+      )}
+    </span>
+  );
+}
+
 function WorkerIdentity({
   part,
+  resolved,
   badge,
   tone,
   locale,
   agentMark,
 }: {
   part: WorkerReportPart;
+  resolved: ResolvedWorkerDisplay;
   badge: string;
   tone: WorkerReportTone;
   locale: string;
@@ -355,15 +379,13 @@ function WorkerIdentity({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
       <WorkerAgentBadge agent={part.agent} agentMark={agentMark} />
-      <span className="max-w-full truncate text-[13px] font-semibold text-foreground">
-        {part.workerName}
-      </span>
-      {part.workerRoleLabel?.trim() && (
+      <WorkerNameLabel resolved={resolved} />
+      {resolved.roleLabel && (
         <span
           data-worker-role-label=""
           className="inline-flex max-w-44 shrink-0 items-center truncate rounded-md border border-border/70 bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
         >
-          {part.workerRoleLabel.trim()}
+          {resolved.roleLabel}
         </span>
       )}
       <span
@@ -386,14 +408,27 @@ export function WorkerReportCard({
   locale,
   agentMark,
   onOpenSession,
+  teamPeers = [],
 }: {
   entry: WorkerReportEntry;
   omittedDetails?: boolean;
   locale: string;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
+  teamPeers?: readonly WorkerDisplayCandidate[];
 }) {
   const { part } = entry;
+  const workerDisplayNames = useWorkerDisplayNames();
+  const resolved = resolveWorkerDisplayName(
+    workerDisplayNames,
+    {
+      sessionId: part.workerSessionId,
+      recordedName: part.workerName,
+      roleLabel: part.workerRoleLabel,
+    },
+    teamPeers,
+    { scope: "team" },
+  );
   const copy = workerReportCopy(locale);
   const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);
   const summary = workerReportSummaryText(part, locale);
@@ -409,7 +444,7 @@ export function WorkerReportCard({
     return (
       <section
         role="region"
-        aria-label={copy.regionSingle(part.workerName)}
+        aria-label={copy.regionSingle(resolved.fullName)}
         data-event-id={entry.eventId}
         data-worker-report={entry.reportId}
         data-worker-report-kind={part.kind}
@@ -418,6 +453,7 @@ export function WorkerReportCard({
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           <WorkerIdentity
             part={part}
+            resolved={resolved}
             badge={badge}
             tone={tone}
             locale={locale}
@@ -440,7 +476,7 @@ export function WorkerReportCard({
   return (
     <section
       role="region"
-      aria-label={copy.regionSingle(part.workerName)}
+      aria-label={copy.regionSingle(resolved.fullName)}
       data-event-id={entry.eventId}
       data-worker-report={entry.reportId}
       data-worker-report-kind={part.kind}
@@ -449,6 +485,7 @@ export function WorkerReportCard({
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/55 bg-foreground/[0.02] px-3.5 py-2.5">
         <WorkerIdentity
           part={part}
+          resolved={resolved}
           badge={badge}
           tone={tone}
           locale={locale}
@@ -511,17 +548,29 @@ export function WorkerReportGroup({
   locale,
   agentMark,
   onOpenSession,
+  teamPeers = [],
 }: {
   entries: readonly WorkerReportEntry[];
   omittedDetails?: boolean;
   locale: string;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
+  teamPeers?: readonly WorkerDisplayCandidate[];
 }) {
+  const workerDisplayNames = useWorkerDisplayNames();
   const copy = workerReportCopy(locale);
   const sorted = useMemo(() => sortWorkerReportEntries(entries), [entries]);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [expandedReplies, setExpandedReplies] = useState<Record<string, boolean>>({});
+  const batchPeers = useMemo<WorkerDisplayCandidate[]>(
+    () =>
+      sorted.map(({ part }) => ({
+        sessionId: part.workerSessionId,
+        recordedName: part.workerName,
+        roleLabel: part.workerRoleLabel,
+      })),
+    [sorted],
+  );
 
   if (sorted.length === 1) {
     return (
@@ -531,6 +580,7 @@ export function WorkerReportGroup({
         locale={locale}
         agentMark={agentMark}
         onOpenSession={onOpenSession}
+        teamPeers={teamPeers}
       />
     );
   }
@@ -610,6 +660,16 @@ export function WorkerReportGroup({
       <div className="divide-y divide-border/55">
         {sorted.map((entry) => {
           const { part } = entry;
+          const resolved = resolveWorkerDisplayName(
+            workerDisplayNames,
+            {
+              sessionId: part.workerSessionId,
+              recordedName: part.workerName,
+              roleLabel: part.workerRoleLabel,
+            },
+            batchPeers,
+            { scope: "batch" },
+          );
           const open = isRowOpen(entry);
           const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);
           const summary = workerReportSummaryText(part, locale);
@@ -634,15 +694,13 @@ export function WorkerReportGroup({
                   className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
                 >
                   <WorkerAgentBadge agent={part.agent} agentMark={agentMark} />
-                  <span className="shrink-0 text-[13px] font-semibold text-foreground">
-                    {part.workerName}
-                  </span>
-                  {part.workerRoleLabel?.trim() && (
+                  <WorkerNameLabel resolved={resolved} />
+                  {resolved.roleLabel && (
                     <span
                       data-worker-role-label=""
                       className="inline-flex max-w-44 shrink-0 items-center truncate rounded-md border border-border/70 bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
                     >
-                      {part.workerRoleLabel.trim()}
+                      {resolved.roleLabel}
                     </span>
                   )}
                   <span

@@ -14,6 +14,7 @@ import { historyReadResult } from "../../read-state-history";
 import type { ReadCheckpoint } from "../../read-state-ledger";
 import { claudeTurnStart } from "../../session-event-parser";
 import { SESSION_LOG_BLOCK_BYTES, type SessionLogSnapshot } from "../../session-log-reader";
+import type { ClaudeQuitValidationCheck } from "../../sessions/claude-quit-validation-trace";
 import { readVerifiedClaudeTail } from "./claude-terminal-turn-evidence";
 import {
   createClaudeInputReadBudget,
@@ -85,14 +86,12 @@ function sameIncarnation(left: Incarnation, right: Incarnation): boolean {
   return left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
 }
 
-function matchesVersion(file: BigIntStats, proof: ClaudeQuitTranscriptProof): boolean {
-  return (
-    file.isFile() &&
-    sameIncarnation(incarnation(file), proof) &&
-    file.size === BigInt(proof.offset) &&
-    String(file.mtimeNs) === proof.mtimeNs &&
-    String(file.ctimeNs) === proof.ctimeNs
-  );
+function versionMismatch(file: BigIntStats, proof: ClaudeQuitTranscriptProof) {
+  if (!file.isFile()) return "transcript-type";
+  if (!sameIncarnation(incarnation(file), proof)) return "transcript-identity";
+  if (file.size !== BigInt(proof.offset)) return "transcript-size";
+  if (String(file.mtimeNs) !== proof.mtimeNs || String(file.ctimeNs) !== proof.ctimeNs)
+    return "transcript-timestamps";
 }
 
 function digest(bytes: Buffer): string {
@@ -100,39 +99,43 @@ function digest(bytes: Buffer): string {
 }
 
 /** Recheck at most 64 KiB just before stdin dispatch, even on coarse-timestamp filesystems. */
-export function matchesClaudeQuitTranscriptVersion(
+export function checkClaudeQuitTranscriptVersion(
   transcript: string,
   proof: ClaudeQuitTranscriptProof,
-): boolean {
+): ClaudeQuitValidationCheck | undefined {
   try {
     const file = lstatSync(transcript, { bigint: true });
-    if (!matchesVersion(file, proof) || isReparseOrSymlink(transcript, file)) return false;
+    const mismatch = versionMismatch(file, proof);
+    if (mismatch) return mismatch;
+    if (isReparseOrSymlink(transcript, file)) return "transcript-type";
     const fd = openSync(
       transcript,
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     try {
-      if (!matchesVersion(fstatSync(fd, { bigint: true }), proof)) return false;
+      const mismatch = versionMismatch(fstatSync(fd, { bigint: true }), proof);
+      if (mismatch) return mismatch;
       const bytes = Buffer.allocUnsafe(Math.min(TAIL_BYTES, proof.offset));
       const start = proof.offset - bytes.length;
       let filled = 0;
       while (filled < bytes.length) {
         const count = readSync(fd, bytes, filled, bytes.length - filled, start + filled);
-        if (!count) return false;
+        if (!count) return "transcript-read";
         filled += count;
       }
-      if (
-        digest(bytes) !== proof.tailDigest ||
-        !matchesVersion(fstatSync(fd, { bigint: true }), proof)
-      )
-        return false;
+      if (digest(bytes) !== proof.tailDigest) return "transcript-tail";
+      const after = versionMismatch(fstatSync(fd, { bigint: true }), proof);
+      if (after) return after;
       const current = lstatSync(transcript, { bigint: true });
-      return matchesVersion(current, proof) && !isReparseOrSymlink(transcript, current);
+      return (
+        versionMismatch(current, proof) ??
+        (isReparseOrSymlink(transcript, current) ? "transcript-type" : undefined)
+      );
     } finally {
       closeSync(fd);
     }
   } catch {
-    return false;
+    return "transcript-read";
   }
 }
 
@@ -360,7 +363,7 @@ export function observeClaudeQuitStop(
 ): Promise<ClaudeQuitTurnObservation | undefined> {
   return readWithinBudget(transcript, async (log, file, budget) => {
     const old = before.proof;
-    const sameVersion = matchesVersion(file, old);
+    const sameVersion = versionMismatch(file, old) === undefined;
     if (
       Number(file.size) < old.offset ||
       (Number(file.size) === old.offset && !sameVersion) ||
@@ -393,16 +396,16 @@ export function observeClaudeQuitStop(
   });
 }
 
-export async function verifyClaudeQuitTranscript(
+export async function checkClaudeQuitTranscript(
   transcript: string,
   proof: ClaudeQuitTranscriptProof,
-) {
-  return (
-    (await readWithinBudget(
-      transcript,
-      async (log, file, budget) =>
-        matchesVersion(file, proof) &&
-        (await tailDigest(log, budget, proof.offset)) === proof.tailDigest,
-    )) === true
-  );
+): Promise<ClaudeQuitValidationCheck | undefined> {
+  const result = await readWithinBudget(transcript, async (log, file, budget) => {
+    const mismatch = versionMismatch(file, proof);
+    if (mismatch) return mismatch;
+    const tail = await tailDigest(log, budget, proof.offset);
+    if (tail === undefined) return "transcript-read";
+    return tail !== proof.tailDigest ? "transcript-tail" : true;
+  });
+  return result === true ? undefined : (result ?? "transcript-read");
 }

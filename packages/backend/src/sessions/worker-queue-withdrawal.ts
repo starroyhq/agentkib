@@ -52,7 +52,7 @@ export function withdrawWorkerQueue(
       AND command.session_id=? AND command.phase IN ('dispatched','resolved')
       AND CASE WHEN json_valid(command.evidence)
         THEN json_extract(command.evidence,'$.operation')='queue-add'
-          AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','devin-print','antigravity-acp-managed')
+          AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','codex-managed','devin-print','antigravity-acp-managed')
           AND ((?=0 AND task.source='worker-send') OR
             (task.source='host-forwarded' AND json_extract(command.evidence,'$.executionMode')='claude-managed'))
       END

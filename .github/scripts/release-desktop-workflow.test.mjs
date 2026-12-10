@@ -221,7 +221,14 @@ test("Windows releases sign both NSIS architectures before staging update metada
   const nativeSmoke = jobs["windows-arm64-signed-smoke"];
   assert.equal(nativeSmoke["runs-on"], "windows-11-arm");
   assert.deepEqual(nativeSmoke.needs, ["preflight", "desktop"]);
-  assert.equal(expression(nativeSmoke.if), shouldPublish);
+  assert.equal(
+    expression(nativeSmoke.if),
+    [
+      "!cancelled()",
+      ...nativeSmoke.needs.map((job) => `needs.${job}.result == 'success'`),
+      shouldPublish,
+    ].join(" && "),
+  );
   assert.deepEqual(checkout(nativeSmoke).with["sparse-checkout"].trim().split("\n"), [
     ".github/scripts",
     "apps/desktop/scripts",
@@ -236,6 +243,49 @@ test("Windows releases sign both NSIS architectures before staging update metada
     assert.ok(assets.includes(`_windows-${arch}.exe.blockmap.sha256\n`));
   }
 });
+
+function allowsReleaseJob(job, results) {
+  const conditions = expression(job.if).split(" && ");
+  const checks = {
+    "!cancelled()": true,
+    [shouldPublish]: true,
+    ...Object.fromEntries(
+      job.needs.map((id) => [`needs.${id}.result == 'success'`, results[id] === "success"]),
+    ),
+  };
+  // Without an explicit status check, GitHub also requires success of indirect dependencies.
+  const statusAllowsRun =
+    conditions.includes("!cancelled()") ||
+    Object.values(results).every((result) => result === "success");
+  return (
+    statusAllowsRun &&
+    conditions.every((condition) => {
+      assert.ok(Object.hasOwn(checks, condition), `Unexpected release condition: ${condition}`);
+      return checks[condition];
+    })
+  );
+}
+
+for (const smokeResult of ["success", "failure", "cancelled"]) {
+  test(`collector reuse runs native ARM64 smoke and gates publication on ${smokeResult}`, () => {
+    const results = {
+      preflight: "success",
+      "quota-collectors": "skipped",
+      desktop: "success",
+      "selected-tests": "success",
+      "release-helpers": "success",
+      "fedora-x64": "success",
+    };
+    assert.equal(allowsReleaseJob(jobs["windows-arm64-signed-smoke"], results), true);
+    assert.equal(
+      allowsReleaseJob(jobs["publish-release"], {
+        ...results,
+        "windows-arm64-signed-smoke": smokeResult,
+      }),
+      smokeResult === "success",
+    );
+  });
+}
 
 test("the ARM64 candidate smoke test checks out the startup probe dependencies", async () => {
   const candidate = parseDocument(

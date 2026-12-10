@@ -22,6 +22,8 @@ For a Claude Code turn managed by AgentKib, the running desktop version prepares
 
 After a file-backed Codex login changes, AgentKib replaces the old managed process once its turn and native queue finish. Reopen the session settings to load the new account’s models. The next send uses the same written thread.
 
+For supported managed Codex releases, new AgentKib queue items wait in the host and stay there during a quota hold. Existing native items remain with Codex. When the native queue is paused after interruption, AgentKib can start its own item by ID. Codex resumes the older native items according to its own queue rules. An older AgentKib release leaves the host items stored. Upgrade again and review their state before resuming.
+
 The first Worker catch-up after upgrading may report an earlier task from v0.37.3 whose turn ended without a recorded outcome. The report shows when it was recorded and includes the original task request ID. A confirmed outcome can still arrive later.
 
 <a id="updating-to-0373"></a>
@@ -42,6 +44,18 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 4. The new managed host delivers report A before an interruption leaves its copy in the terminal queue. After a downgrade, 0.37.2 merges B into that copy of A. On upgrading again and taking over, B can be sent once and A may appear once more with B. If A is still pending, takeover uses the complete batch, and handback treats the report fully covered by that batch as already in the terminal inbox. The terminal may also have delivered A or A+B during the downgrade. A can appear once more after upgrading again. In both cases the queue can continue and B is preserved.
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
+
+<a id="updating-to-0381"></a>
+
+### Updating to 0.38.1
+
+Use the normal update path from 0.38.0. After reopening AgentKib, check any interrupted turns and pending messages. If a managed Codex turn still needs an account check, confirm the original account before resuming. If AgentKib declines continuation of a managed Claude Code turn, open the conversation to review what happened. You can send a new message there.
+
+When delegation is paused, the Project Agent’s tasks in a Worker’s AgentKib queue wait until you resume. Your own queued messages can still continue. If a request’s outcome is unknown, let AgentKib check the original request before trying again.
+
+#### Going back to 0.38.0
+
+Let active turns and Worker reports finish, and review queued messages before reinstalling. To prevent a pending task from starting in the older version, remove it from its Worker’s queue before downgrading. Quit AgentKib and back up its application data. In 0.38.0, manage Workers from the Project Agent panel. That version does not have the sidebar drawer, Devin resume command menu item, or the new Claude Code continuation details in diagnostic exports.
 
 <a id="updating-to-0380"></a>
 
@@ -189,6 +203,8 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 
 Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原生队列清空后回收旧的托管进程。重新打开会话设置即可读取新账号的模型，下一次发送仍续接原来的已写入线程。
 
+支持宿主队列的托管 Codex 会话中，新排进 AgentKib 的消息在额度保持期间继续等待。升级前已进入原生队列的消息仍由 Codex 处理。若原生队列在中断后处于暂停状态，AgentKib 可按条目 ID 开自己的轮次，旧项随后依原生规则恢复。回退到旧版时，宿主待发仍留在账本中。重新升级后请核对队列状态，再决定是否恢复。
+
 升级后首次补查 Worker 时，项目 Agent 可能收到 v0.37.3 里已结束、结果未记录的旧任务汇报。汇报显示补记时间和原任务请求 ID，后续核实到的结果仍会送达。
 
 <a id="更新至-0373"></a>
@@ -209,6 +225,18 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0381"></a>
+
+### 更新至 0.38.1
+
+从 0.38.0 按常规方式更新。重新打开 AgentKib 后，检查中断轮次和待发消息。如果托管 Codex 仍需核对账号，确认是原账号再恢复。如果 AgentKib 拒绝续跑托管 Claude Code 的中断轮次，可以打开原会话查看结果并发送新消息。
+
+暂停委派后，项目 Agent 的任务会留在对应 Worker 的 AgentKib 待发队列里，等待恢复。自己的待发消息仍可继续。请求结果不明时，先等 AgentKib 核对原请求，再决定是否重试。
+
+#### 降级至 0.38.0
+
+等待运行中的轮次结束、Worker 汇报处理完毕，并检查待发消息。如果不希望某个待发任务在旧版启动，降级前从对应 Worker 的队列移除。退出 AgentKib 并备份应用数据后再安装旧版。0.38.0 可从项目 Agent 面板管理 Worker，侧栏没有 Worker 抽屉。旧版也没有 Devin 恢复命令菜单项，诊断导出不显示本版新增的 Claude Code 续跑核对细节。
 
 <a id="更新至-0380"></a>
 

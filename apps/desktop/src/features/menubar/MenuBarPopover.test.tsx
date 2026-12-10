@@ -2,14 +2,18 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Approval, Live, UserTodoEntry } from "@agentkib/web-client";
 import {
+  createTerminalGoneStore,
   homeSessionCopy,
   interactionCardCopy,
   readStateCopy,
+  sessionInteractionItems,
+  terminalGoneAuthScope,
   userTodoCopy,
 } from "@agentkib/session-ui";
 import { initializeI18n, tr } from "@/core/i18n";
@@ -107,6 +111,7 @@ function replies(extra: Partial<HomeReplies> = {}) {
     reply: vi.fn(async () => ({ status: "accepted" as const, requestId: "r" })),
     stop: vi.fn(async () => ({ status: "accepted" as const, requestId: "s" })),
     markAnswered: vi.fn(),
+    terminalGone: createTerminalGoneStore(),
     ...extra,
   };
   return { value, live };
@@ -492,6 +497,269 @@ describe("menu bar sessions", () => {
     const { value } = replies();
     renderSessions([appRunSession], { value, runningExpanded: true });
     expect(screen.queryByRole("button", { name: tr("menubar.stop") })).not.toBeInTheDocument();
+  });
+
+  it("locks submitted approval A for 5s in menu bar without retry when refresh still contains A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const stalePill = screen.getByText("Handled elsewhere");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      const allow = screen.getByRole("button", { name: card.allowOnce });
+      const deny = screen.getByRole("button", { name: card.deny });
+      expect(allow).toBeDisabled();
+      expect(deny).toBeDisabled();
+      fireEvent.click(allow);
+      expect(value.reply).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(screen.queryByText("pnpm test --filter auth")).not.toBeInTheDocument();
+      expect(props.onExpand).toHaveBeenCalledWith(undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps vanished approval A locked for 5s in menu bar before revealing clean approval B", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint --filter web",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approval, approvalB] })
+        .mockResolvedValueOnce({ ...waiting, revision: 4, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 5, approvals: [] });
+      vi.mocked(value.reply)
+        .mockResolvedValueOnce({ status: "gone", stale: "expired" })
+        .mockResolvedValueOnce({ status: "accepted", requestId: "r-b" });
+
+      const props = renderSessions([approvalSession], { value, expanded: "approval" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // A stays visible and locked for 5s; B does not inherit A's refusal as a retryable error.
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+      const stalePill = screen.getByText("Expired");
+      expect(stalePill).toHaveAttribute("data-interaction-stale");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not delivered")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: card.allowOnce })).toBeDisabled();
+      expect(screen.getByRole("button", { name: card.deny })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Expired")).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(props.onExpand).not.toHaveBeenCalled();
+      expect(screen.getByText("pnpm lint --filter web")).toBeVisible();
+      const allowB = screen.getByRole("button", { name: card.allowOnce });
+      expect(allowB).toBeEnabled();
+      fireEvent.click(allowB);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(value.reply).toHaveBeenCalledTimes(2);
+      expect(value.reply).toHaveBeenLastCalledWith(approvalSession, {
+        kind: "approve",
+        approval: approvalB,
+        decision: "accept",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps approval A blocked in menu bar after 5s auto-collapse and reopening when stale live still returns A", async () => {
+    vi.useFakeTimers();
+    try {
+      const { value, live } = replies();
+      live.mockResolvedValue(waiting);
+      vi.mocked(value.reply).mockResolvedValueOnce({
+        status: "gone",
+        stale: "handled-elsewhere",
+      });
+      const groups = homeSessionGroups([approvalSession], { recent: 0 });
+      function StatefulMenuBar() {
+        const [expanded, setExpanded] = useState<string | undefined>("approval");
+        return (
+          <MenuBarSessions
+            groups={groups}
+            describe={(session) => ({ title: session.title ?? "", workspace: "AgentKib" })}
+            replies={value}
+            workspacePath={() => "/tmp/agentkib"}
+            expanded={expanded}
+            onExpand={setExpanded}
+            onOpen={vi.fn()}
+          />
+        );
+      }
+      render(<StatefulMenuBar />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Wait 5s -> row auto-folds and unmounts MenuBarApproval.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5100);
+      });
+      const rowBtn = screen.getByRole("button", { name: /Fix the login timeout/ });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "false");
+
+      // Reopen row while live STILL returns stale A -> A must stay non-actionable, submit count remains 1.
+      fireEvent.click(rowBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByRole("button", { name: card.allowOnce })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: card.deny })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(value.reply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps approval A's 5s terminal window open and defers markAnswered when approval B is accepted early in menu bar", async () => {
+    vi.useFakeTimers();
+    try {
+      const approvalB: Approval = {
+        ...approval,
+        requestId: 43,
+        command: "pnpm lint --filter web",
+      };
+      const { value, live } = replies();
+      live
+        .mockResolvedValueOnce({ ...waiting, approvals: [approvalB] })
+        .mockResolvedValue({ ...waiting, revision: 4, approvals: [] });
+      let settleReplyB!: (result: { status: "accepted"; requestId: string }) => void;
+      vi.mocked(value.reply).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            settleReplyB = resolve;
+          }),
+      );
+      const groups = homeSessionGroups([approvalSession], { recent: 0 });
+      function StatefulMenuBar() {
+        const [expanded, setExpanded] = useState<string | undefined>("approval");
+        return (
+          <MenuBarSessions
+            groups={groups}
+            describe={(session) => ({ title: session.title ?? "", workspace: "AgentKib" })}
+            replies={value}
+            workspacePath={() => workspace.path}
+            expanded={expanded}
+            onExpand={setExpanded}
+            onOpen={vi.fn()}
+          />
+        );
+      }
+      render(<StatefulMenuBar />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("pnpm lint --filter web")).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+      expect(value.reply).toHaveBeenCalledTimes(1);
+
+      // Record approval A as terminally gone in the same session's store while B's accept finishes.
+      const builtA = sessionInteractionItems(waiting, value.access!, {
+        locale: "en-US",
+        sessionId: approvalSession.id,
+        agent: "Codex",
+        workspacePath: workspace.path,
+        canStop: false,
+        ready: true,
+        uncertain: false,
+      }).items[0]!;
+      act(() => {
+        value.terminalGone!.markGone(
+          terminalGoneAuthScope(value.client.origin, value.access),
+          approvalSession.id,
+          builtA,
+          "handled-elsewhere",
+          0,
+        );
+        settleReplyB({ status: "accepted", requestId: "r-b" });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Row stays expanded showing A's terminal badge for 5s; markAnswered is deferred.
+      const rowBtn = screen.getByRole("button", { name: /Fix the login timeout/ });
+      expect(rowBtn).toHaveAttribute("aria-expanded", "true");
+      expect(value.markAnswered).not.toHaveBeenCalled();
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(screen.getByText("pnpm test --filter auth")).toBeVisible();
+      expect(screen.getByRole("button", { name: card.allowOnce })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4900);
+      });
+      expect(screen.getByText("Handled elsewhere")).toBeVisible();
+      expect(value.markAnswered).not.toHaveBeenCalled();
+
+      // Once A's 5s badge expires, row folds and deferred markAnswered fires.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByText("Handled elsewhere")).not.toBeInTheDocument();
+      expect(rowBtn).toHaveAttribute("aria-expanded", "false");
+      expect(value.markAnswered).toHaveBeenCalledExactlyOnceWith(approvalSession.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

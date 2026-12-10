@@ -118,6 +118,15 @@ describe("reason-code presentation", () => {
     }
   });
 
+  it.each([
+    ["zh-CN", "队列中有待发消息"],
+    ["zh-Hant", "佇列中有待發訊息"],
+    ["en-US", "Queued messages pending"],
+    ["ja-JP", "送信待ちのメッセージがあります"],
+  ] as const)("presents a pending host queue release refusal in %s", (locale, phrase) => {
+    expect(presentReasonCode("host-queue-pending", locale)).toEqual({ phrase, action: "none" });
+  });
+
   it("maps unknown reason codes uniformly to 操作未完成 without exposing raw text", () => {
     for (const locale of LOCALES) {
       const unknown = presentReasonCode("unregistered_internal_xyz: /secret/path", locale);
@@ -229,6 +238,26 @@ describe("reason-code presentation", () => {
       phrase: "会话目录正忙",
       action: "retry",
       actionLabel: "重试",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "zh-CN")).toEqual({
+      phrase: "暂时繁忙",
+      action: "retry",
+      actionLabel: "重试",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "zh-Hant")).toEqual({
+      phrase: "暫時忙碌",
+      action: "retry",
+      actionLabel: "重試",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "ja-JP")).toEqual({
+      phrase: "一時的に混雑しています",
+      action: "retry",
+      actionLabel: "再試行",
+    });
+    expect(presentCatalogReadError(new ApiError(409, "operation_busy"), "en-US")).toEqual({
+      phrase: "Temporarily busy",
+      action: "retry",
+      actionLabel: "Retry",
     });
     expect(presentCatalogReadError(new ApiError(413, "response_too_large"), "zh-CN")).toEqual({
       phrase: "会话目录超出读取上限",

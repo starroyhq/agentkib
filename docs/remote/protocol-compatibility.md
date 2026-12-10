@@ -16,6 +16,10 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
 
+人工停止随带的宿主队列暂停由会话能力 `features["stop-pauses-queue"].available` 声明。只在值为 `true` 时收起独立的手动暂停入口。恢复入口要求提供方在 `capabilities.provider.queue.actions` 登记 `resume`，且现有 `features["queue-resume"].available` 为 `true`。显示主按钮 ▶ 还须确认会话已空闲、队列已暂停。能力缺席、为 `false` 或暂时无法读取时，保留现有入口和判断。支持的宿主在人工停止派发时同步暂停有待发项的宿主队列，使用 `cancelled`，已有更强的暂停原因时沿用原原因。恢复沿用 `queue-resume`。旧客户端仍可调用 `queue-pause`。原生待发队列继续遵循原生行为。 [共享样例](../../packages/runtime-protocol/test/fixtures/queue-pause-on-person-stop.json)
+
+Codex 的宿主待发队列在运行器回收或宿主重启后仍可读取和恢复。交还有待发项的托管会话会获得 `host-queue-pending` 和 `not-dispatched`，先处理待发项再发新请求。
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
 D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
@@ -171,6 +175,14 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 可选的 `eventId` 标识单条汇报，与合批和投递路径无关。`workerTurnId` 保存已核验的轮次标识，`taskRequestIds` 保存该轮次已确认启动或插入的派工请求。用户直接在 Worker 会话里发送的消息可以没有派工请求。客户端忽略未识别的可选字段，旧汇报允许省略这些字段。
 
 客户端根据 `kind`、`outcome`、`reasonCode` 和对应数据生成界面文案。模型使用原会话事件的 `content`，卡片使用结构化字段。`worker_reports` 缺失时按普通会话消息显示。各事件类型、合批和普通消息见[共享样例](../../packages/runtime-protocol/test/fixtures/worker-reports.json)。
+
+## Worker 派活事件
+
+`ConversationEvent.worker_dispatch` 是宿主派活投影的可选字段，沿用现有会话条目读取和刷新。旧客户端忽略新增字段。旧宿主、普通消息和没有派活证据的历史条目可以省略该字段，客户端继续显示原消息或工具行。
+
+主控侧的 `tool-summary` 只从已记录的 `worker_send` 投影 `direction: "sent"`。状态取宿主最新记载，值为 `sent`、`queued`、`not-dispatched` 或 `unknown`，可选 `reason` 带宿主原因码。Worker 侧的 `user-message` 可投影 `direction: "received"`。只有收到的派活可以有 `source: "host-forwarded"` 或 `bodyStart`。后者是原消息 `content` 中的 UTF-16 正文起点，缺省表示没有需要截开的前缀。
+
+`dispatchId` 标识同一次宿主派活。对方会话可读时才带 `peer.sessionId`，宿主已确认对应消息时可同时带 `peer.messageId`。仅有 `label` 或 `role` 的条目没有跳转入口。[共享样例](../../packages/runtime-protocol/test/fixtures/worker-dispatches.json)
 
 ## 旧客户端
 

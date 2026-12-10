@@ -574,6 +574,30 @@ async function registerWorkspace(desktop: DesktopClient, plan: WorkspacePlan) {
   });
 }
 
+async function refreshDiscovery(
+  desktop: DesktopClient,
+  candidates: DiscoverySnapshot["candidates"] = [],
+) {
+  const snapshot = {
+    candidates,
+    installations: [],
+    home_assets: [],
+    errors: [],
+    source_diagnostics: [],
+  } satisfies DiscoverySnapshot;
+  const plan = await desktop.request<DiscoveryPlan>(BACKEND_PLAN_DISCOVERY, {
+    snapshot,
+    context: workspaceContext,
+  });
+  return desktop.request(RUNTIME_METHODS.refreshDiscovery, {
+    _plan: plan,
+    _snapshot: snapshot,
+    _inspections: plan.workspaces.map(({ id }) => ({ id, inspection: workspaceInspection })),
+    _queuedAt: workspaceTime,
+    _startedAt: workspaceTime,
+  });
+}
+
 async function scopeFixture() {
   const runtime = await fixture();
   const desktop = await runtime.attach("desktop");
@@ -981,26 +1005,64 @@ describe("runtime scope registry", () => {
     await expect(desktop.request("scope.registry")).resolves.toMatchObject({ workspaces: [] });
   });
 
-  it("advances both versions when discovery drops a missing workspace", async () => {
+  it("keeps a manually added workspace registered while its directory is unavailable", async () => {
     const { desktop, version, workspace } = await scopeFixture();
-    rmSync(workspace.path, { recursive: true });
-    const snapshot = {
-      candidates: [],
-      installations: [],
-      home_assets: [],
-      errors: [],
-      source_diagnostics: [],
-    } satisfies DiscoverySnapshot;
-    const plan = await desktop.request<DiscoveryPlan>(BACKEND_PLAN_DISCOVERY, {
-      snapshot,
-      context: workspaceContext,
+    const offline = workspace.path + ".offline";
+    fs.renameSync(workspace.path, offline);
+    await expect(refreshDiscovery(desktop)).resolves.toMatchObject({
+      status: { state: "succeeded" },
     });
-    await desktop.request(RUNTIME_METHODS.refreshDiscovery, {
-      _plan: plan,
-      _snapshot: snapshot,
-      _inspections: [],
-      _queuedAt: workspaceTime,
-      _startedAt: workspaceTime,
+    await expect(desktop.request<ScopeRegistry>("scope.registry")).resolves.toMatchObject({
+      ...version,
+      registry: version.registry + 1,
+      workspaces: [{ id: workspace.id, path: workspace.path }],
+    });
+    const listedWorkspace = (status: string) => [
+      {
+        id: workspace.id,
+        path: workspace.path,
+        status,
+        sources: [expect.objectContaining({ evidence: "manual" })],
+      },
+    ];
+    await expect(desktop.request(RUNTIME_METHODS.listWorkspaces)).resolves.toMatchObject(
+      listedWorkspace("attention"),
+    );
+
+    fs.renameSync(offline, workspace.path);
+    await expect(refreshDiscovery(desktop)).resolves.toMatchObject({
+      status: { state: "succeeded" },
+    });
+    await expect(desktop.request(RUNTIME_METHODS.listWorkspaces)).resolves.toMatchObject(
+      listedWorkspace("healthy"),
+    );
+    await expect(desktop.request<ScopeVersion>("scope.version")).resolves.toEqual({
+      ...version,
+      registry: version.registry + 2,
+    });
+  });
+
+  it("advances both versions when discovery drops a missing discovery-only workspace", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const workspace = path.join(runtime.directory, "discovered");
+    mkdirSync(workspace);
+    await refreshDiscovery(desktop, [
+      {
+        path: workspace,
+        evidence: "scan-marker",
+        source_agent: null,
+        last_active_at: workspaceTime,
+        session_count: 0,
+        repository_group_id: null,
+      },
+    ]);
+    const version = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(version.workspaces).toMatchObject([{ path: workspace }]);
+
+    rmSync(workspace, { recursive: true });
+    await expect(refreshDiscovery(desktop)).resolves.toMatchObject({
+      status: { state: "succeeded" },
     });
     const after = await desktop.request<ScopeRegistry>("scope.registry");
     expect(after).toMatchObject({

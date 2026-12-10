@@ -1473,6 +1473,32 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  it("only lets automatic reports extend the unchanged pending tail", async () => {
+    const f = await fixture("devin");
+    registerLead(f);
+    const control = f.control();
+    const report = { beforeDispatch() {}, expectedQueuedText: "First report" };
+    await control("queue-add", { text: "First report" }, report);
+    const queuedSubmissionId = f.queue.list(f.sessionId).data[0]!.id;
+    const extend = () =>
+      control("queue-update", { queuedSubmissionId, text: "First report plus second" }, report);
+    await control("queue-update", { queuedSubmissionId, text: "Edited by user" });
+    expect(await extend()).toMatchObject({
+      accepted: false,
+      reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+    });
+    await control("queue-update", { queuedSubmissionId, text: "First report" });
+    await control("queue-add", { text: "Person" });
+    expect(await extend()).toMatchObject({
+      accepted: false,
+      reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+    });
+    expect(f.queue.list(f.sessionId).data.map(({ text }) => text)).toEqual([
+      "First report",
+      "Person",
+    ]);
+  });
+
   it("delivers returned reports in their serial queue order after resume", async () => {
     const f = await fixture("devin");
     const { service, lead, sent, twoReports } = reportPump(f, () => "workspace");

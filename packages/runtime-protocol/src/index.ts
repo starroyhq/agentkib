@@ -304,6 +304,19 @@ export interface SessionSubscription {
   cursor: string;
 }
 
+export const ACP_SEND_QUEUE_CAPABILITY = "acp-send-queue-v1";
+
+/** These live states still belong to the current turn, including its cancellation. */
+export function sessionTurnInProgress(status: unknown): boolean {
+  return (
+    status === "running" ||
+    status === "stopping" ||
+    status === "awaiting-approval" ||
+    status === "waiting-approval" ||
+    status === "waiting-input"
+  );
+}
+
 export interface RuntimeHandshakeResult {
   protocolVersion: typeof PROTOCOL_VERSION;
   runtime: RuntimePeer;

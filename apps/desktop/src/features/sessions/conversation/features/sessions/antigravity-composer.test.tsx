@@ -102,7 +102,7 @@ describe("Antigravity composer shortcuts", () => {
     expect(sessionQueue).toHaveBeenCalledWith("s", "antigravity", expect.any(AbortSignal));
   });
 
-  it("can still explicitly add to a paused queue while the session is idle", async () => {
+  it("appends both the queue shortcut and ordinary Enter to a paused queue while idle", async () => {
     const runSessionAction = vi.fn().mockResolvedValue({ queuedSubmission: { id: "queued" } });
     const sessionQueue = vi.fn().mockResolvedValue({ sessionId: "s", paused: true, data: [] });
     state.session = {
@@ -116,6 +116,7 @@ describe("Antigravity composer shortcuts", () => {
       },
     } as unknown as SessionController;
     render(<SessionReader />);
+    await screen.findByRole("button", { name: "Queue for automatic execution" });
     const input = screen.getByRole("textbox", { name: "Message" });
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter", metaKey: true });
@@ -123,11 +124,16 @@ describe("Antigravity composer shortcuts", () => {
     expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "first line" });
     expect(state.control).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "Send now" } });
+    fireEvent.change(input, { target: { value: "second line" } });
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter" });
     });
-    expect(state.control.mock.calls[0]?.[0]).toBe("send");
+    expect(runSessionAction.mock.calls).toEqual([
+      ["queue-add", { text: "first line" }],
+      ["queue-add", { text: "second line" }],
+    ]);
+    expect(state.control).not.toHaveBeenCalled();
+    expect(input).toHaveValue("");
   });
 
   it("sends with desktop Enter and keeps Shift+Enter and IME input as text", async () => {

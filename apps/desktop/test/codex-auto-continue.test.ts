@@ -2562,6 +2562,45 @@ describe("a Codex Project Agent's thread", () => {
     });
   }
 
+  it("queues an idle Codex Lead report after native input on the authorized connection", async () => {
+    const f = fixture(true);
+    const sessionId = f.summary.id;
+    const deviceId = "fixture";
+    f.setServerUserAgent("agentkib/0.167.0");
+    new LeadRegistry(f.root, "fixture").create({
+      sessionId,
+      deviceId,
+      createdAt: new Date().toISOString(),
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope([f.summary.workspace_id]),
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    const user = { id: "older", input: [{ type: "text", text: "user message" }] };
+    f.intercept((method) =>
+      method === "thread/queue/list" ? { data: [user], nextCursor: null } : undefined,
+    );
+    const id = randomUUID();
+    const reports = reportControls(f);
+    await expect(reports.send(sessionId, deviceId, "report", () => true, id)).resolves.toBe(false);
+    await expect(reports.send(sessionId, deviceId, "report", () => true, id)).resolves.toBe(false);
+    expect(readControlReceipt(f.root, { requestId: id, deviceId })).toMatchObject({
+      operation: "send",
+      status: "not-dispatched",
+    });
+    const appended = leadReportAttemptId(id, 1);
+    expect(readControlReceipt(f.root, { requestId: appended, deviceId })).toMatchObject({
+      operation: "queue-add",
+      status: "accepted",
+    });
+    expect(await f.web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+      data: [user, { clientUserMessageId: appended }],
+    });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
   it.each(["queue-add", "queue-update"] as const)(
     "refuses a report %s when authorization expires at the Codex write boundary",
     async (operation) => {

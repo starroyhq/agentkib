@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+  ACP_SEND_QUEUE_CAPABILITY,
   PROTOCOL_VERSION,
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CONTRACT,
@@ -180,7 +181,11 @@ export function runtimeHandshake(
     protocolVersion: PROTOCOL_VERSION,
     runtime: { name: "agentkib-typescript", version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" },
     pid: process.pid,
-    capabilities: [...REMOTE_CAPABILITIES.runtime, REMOTE_CAPABILITIES.access.sendQueueVersion],
+    capabilities: [
+      ...REMOTE_CAPABILITIES.runtime,
+      REMOTE_CAPABILITIES.access.sendQueueVersion,
+      ACP_SEND_QUEUE_CAPABILITY,
+    ],
     boot,
   };
 }

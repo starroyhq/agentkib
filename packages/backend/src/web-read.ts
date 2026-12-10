@@ -17,7 +17,7 @@ import {
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import {
   antigravityWorkerDispatch,
-  traceAntigravityAdmission,
+  AntigravityWorkerAdmission,
 } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
@@ -52,7 +52,7 @@ import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger"
 import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
-import { SerialSessionQueue } from "./sessions/serial-session-queue";
+import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
@@ -61,6 +61,7 @@ import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
+  admitAcpSend,
   admitManagedControl,
   antigravityManagedControlSchema,
   managedControlSchema,
@@ -208,7 +209,7 @@ export class WebReadRequests {
   #bootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
   // Only the live read for this dispatch may be consumed by its eligibility check.
-  readonly #antigravitySendSnapshots = new WeakSet<Record<string, unknown>>();
+  readonly #antigravityWorkerAdmission = new AntigravityWorkerAdmission();
   readonly #devin: DevinSessionProvider;
   /** See `observeResults`. */
   #resultObserver?: (
@@ -862,41 +863,46 @@ export class WebReadRequests {
       const observeSettings = (reply: Promise<unknown>) =>
         operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
-      if (
-        this.#serialQueueTarget(value.sessionId) &&
-        [
-          "queue-add",
-          "queue-update",
-          "queue-delete",
-          "queue-reorder",
-          "queue-pause",
-          "queue-resume",
-        ].includes(String(value.operation))
-      )
+      if (this.#serialQueueTarget(value.sessionId) && isSerialQueueControl(operation))
         return this.#serialQueue.control(
           value,
           delegated,
           report,
           provider.blocksQueueAdd?.bind(provider),
         );
-      if (provider === this.#antigravity) {
-        const control = (check?: () => void) =>
-          this.#antigravity.control(value, check, restrictNativePolicy);
-        return delegated && value.operation === "send" && beforeWorkerDispatch
-          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
-          : observeSettings(
-              withQueueStop(() => control(report?.beforeDispatch ?? beforeWorkerDispatch)),
-            );
+      const authority = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (operation === "send" && (provider === this.#devin || provider === this.#antigravity)) {
+        const acp = provider === this.#devin ? this.#devin : this.#antigravity;
+        const schema = acp === this.#devin ? managedControlSchema : antigravityManagedControlSchema;
+        return admitAcpSend(
+          value,
+          sessionId,
+          this.#serialQueue,
+          !report && !delegated,
+          authority,
+          provider.blocksQueueAdd?.bind(provider),
+          (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
+          (direct, guard) =>
+            delegated && acp === this.#antigravity && beforeWorkerDispatch && guard
+              ? antigravityWorkerDispatch(
+                  (check) => acp.control(direct, check, restrictNativePolicy),
+                  guard,
+                )
+              : acp.control(direct, guard, restrictNativePolicy),
+        );
       }
+      if (provider === this.#antigravity)
+        return observeSettings(
+          withQueueStop(() => this.#antigravity.control(value, authority, restrictNativePolicy)),
+        );
       if (value.operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
         return withQueueStop(() =>
           this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
         );
-      const beforeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
-      if (provider === this.#devin && beforeDispatch)
-        return observeSettings(this.#devin.control(value, beforeDispatch));
+      if (provider === this.#devin && authority)
+        return observeSettings(this.#devin.control(value, authority));
       return observeSettings(withQueueStop(() => provider.control(value)));
     });
   }
@@ -1259,48 +1265,39 @@ export class WebReadRequests {
   }
 
   async projectAgentWorkerSendLive(sessionId: string): Promise<Record<string, unknown>> {
-    if (this.#sessionProviderForSession(sessionId) !== this.#antigravity)
-      return this.request({ operation: "live", sessionId, experimentalEnabled: true }) as Promise<
-        Record<string, unknown>
-      >;
-    const started = performance.now();
-    try {
-      const live = await this.#runOperation(() => this.#antigravity.live(sessionId));
-      this.#antigravitySendSnapshots.add(live);
-      traceAntigravityAdmission(
-        { stage: "initial-live", result: live.status === "unsupported" ? "refused" : "read" },
-        started,
-      );
-      return live;
-    } catch (error) {
-      traceAntigravityAdmission({ stage: "initial-live", result: "refused" }, started);
-      throw error;
+    const provider = this.#sessionProviderForSession(sessionId);
+    if (provider !== this.#antigravity) {
+      const live = (await this.request({
+        operation: "live",
+        sessionId,
+        experimentalEnabled: true,
+      })) as Record<string, unknown>;
+      return provider === this.#devin
+        ? { ...live, ...this.#serialQueue.acpWorkerAdmission(sessionId) }
+        : live;
     }
+    return this.#antigravityWorkerAdmission.read(async () => ({
+      ...(await this.#runOperation(() => this.#antigravity.live(sessionId))),
+      ...this.#serialQueue.acpWorkerAdmission(sessionId),
+    }));
   }
 
-  async antigravityWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
-    if (!live || !this.#antigravitySendSnapshots.delete(live))
-      return this.#antigravity.workerRefusal(sessionId);
-    const started = performance.now();
-    let ready = false;
-    try {
-      if (live.sessionId !== sessionId || live.runtimeBootId !== this.#bootId)
-        return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
-      const summary = this.store.sessions.get(sessionId);
-      if (
-        this.#sessionProviderForSession(sessionId) !== this.#antigravity ||
-        live.workspaceId !== summary?.workspace_id
-      )
-        return REMOTE_ERROR_CODES.nativeSessionWorkspaceMismatch;
-      const refusal = await this.#antigravity.workerRefusal(sessionId, live);
-      ready = refusal === null;
-      return refusal;
-    } finally {
-      traceAntigravityAdmission(
-        { stage: "eligibility", result: ready ? "ready" : "refused" },
-        started,
-      );
-    }
+  antigravityWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
+    return this.#antigravityWorkerAdmission.refusal(
+      live,
+      () => this.#antigravity.workerRefusal(sessionId),
+      async (snapshot) => {
+        if (snapshot.sessionId !== sessionId || snapshot.runtimeBootId !== this.#bootId)
+          return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
+        const summary = this.store.sessions.get(sessionId);
+        if (
+          this.#sessionProviderForSession(sessionId) !== this.#antigravity ||
+          snapshot.workspaceId !== summary?.workspace_id
+        )
+          return REMOTE_ERROR_CODES.nativeSessionWorkspaceMismatch;
+        return this.#antigravity.workerRefusal(sessionId, snapshot);
+      },
+    );
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

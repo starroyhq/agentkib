@@ -84,7 +84,9 @@ AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 Age
 
 ## 源码与验证
 
-[Devin 会话 Provider](../../packages/backend/src/agents/devin/session-provider.ts)对接新建、发送、停止、设置和实时状态。[历史读取](../../packages/backend/src/agents/devin/history-reader.ts)、[已读状态](../../packages/backend/src/agents/devin/read-state-provider.ts)和[交接来源](../../packages/backend/src/agents/devin/handoff-provider.ts)与执行入口分开。待发文字由 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)交给下一轮 ACP 会话，用户消息和 Worker 派工共用同一个队列。
+[Devin 会话 Provider](../../packages/backend/src/agents/devin/session-provider.ts)对接新建、发送、停止、设置和实时状态。[历史读取](../../packages/backend/src/agents/devin/history-reader.ts)、[已读状态](../../packages/backend/src/agents/devin/read-state-provider.ts)和[交接来源](../../packages/backend/src/agents/devin/handoff-provider.ts)与执行入口分开。待发文字由 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)交给下一轮 ACP 会话。执行期间、两轮之间仍有待发项时，新输入的文字排到队尾。项目 Agent 收到的 Worker 汇报也遵循这个顺序，只有队尾仍是原汇报时才能合并。队列暂停期间，输入的文字会保留到恢复后发送。
+
+桌面和 Web 的输入框显示当前轮次的操作。执行中留空可以停止，输入文字可以加入待发队列。轮次结束且队列清空后恢复普通发送。
 
 [会话基线](../../apps/desktop/test/session-baseline/devin.test.ts)覆盖会话请求、实时状态以及发送、排队和停止的行为。
 

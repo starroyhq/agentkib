@@ -82,7 +82,7 @@ Worker 空闲且上一件任务确认被打断时，用户可在项目 Agent 面
 
 移除 Worker 会撤回该主控在 AgentKib 宿主队列中尚未派发的任务，原请求回执结算为 `not-dispatched`，原因为 `worker-removed`。删除或取消项目 Agent 时，对它的所有 Worker 做相同撤回。正在执行的轮次继续，用户自己排队的消息照常发送。已交给 Codex 或 DSH 原生队列、宿主无法确认是否执行的消息由原生端处理。原主控的待投汇报随取消一起清除。移出或改派后，原轮次的结果不会投给新主控。
 
-排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
+Devin 和 Antigravity Worker 在两轮之间可能已经空闲，但仍有待投消息。此时新派的任务接在已有消息之后。排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 

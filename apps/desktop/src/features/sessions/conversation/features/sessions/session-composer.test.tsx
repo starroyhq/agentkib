@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { useState, type ReactNode } from "react";
 import {
@@ -94,6 +95,23 @@ function renderComposer(message = "Draft message") {
   const input = screen.getByRole("textbox", { name: "Message" });
   fireEvent.change(input, { target: { value: message } });
   return { ...view, input, form: input.closest("form")! };
+}
+
+function existingDevinQueue(paused: boolean) {
+  doubles.session.current = { id: "session", agent: "devin" } as SessionController["current"];
+  doubles.session.access = {
+    ...doubles.session.access!,
+    status: "approved",
+    device: { ...doubles.session.access?.device, advancedControl: true },
+  } as SessionController["access"];
+  doubles.session.capabilities!.features["queue-list"] = { available: true };
+  const read = vi.fn().mockResolvedValue({
+    sessionId: "session",
+    paused,
+    data: [{ id: "first", status: "pending", text: "Already waiting" }],
+  });
+  doubles.session.client!.sessionQueue = read;
+  return read;
 }
 
 const attachment: UploadedAttachment = {
@@ -699,6 +717,95 @@ describe("composer sending shortcuts", () => {
       expect(doubles.control).not.toHaveBeenCalled();
     },
   );
+
+  it.each([false, true])(
+    "queues an ordinary Devin message behind the visible backlog (paused %s)",
+    async (paused) => {
+      existingDevinQueue(paused);
+      const { input } = renderComposer();
+      await screen.findByText("Already waiting");
+      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(input).toHaveValue(""));
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "Draft message",
+      });
+      expect(doubles.control).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves the draft while queueing is unavailable and restores Send when the queue drains", async () => {
+    const read = existingDevinQueue(false);
+    doubles.session.capabilities!.features["queue-add"] = { available: false };
+    const { input } = renderComposer();
+    await screen.findByText("Already waiting");
+    expect(input).toHaveAttribute("placeholder", sessionCopy["en-US"].queuePlaceholder);
+    expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("Draft message");
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+    read.mockResolvedValue({ sessionId: "session", paused: false, data: [] });
+    act(() => publishSessionInvalidation(doubles.session.client!, "session", ["queue"]));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+    expect(input).toHaveAttribute("placeholder", "Message");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(doubles.control).toHaveBeenCalledTimes(1));
+  });
+
+  it("queues into a paused schedule even when reading the first queue preview fails", async () => {
+    existingDevinQueue(false).mockRejectedValue(new Error("Queue preview unavailable"));
+    doubles.session.live = {
+      ...doubles.session.live!,
+      schedule: { paused: true, reason: "user-paused", revision: 3 },
+    };
+    const { input } = renderComposer();
+    await screen.findByText(sessionCopy["en-US"].unavailableQueue);
+    expect(input).toHaveAttribute("placeholder", sessionCopy["en-US"].queuePlaceholder);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+      text: "Draft message",
+    });
+    expect(doubles.control).not.toHaveBeenCalled();
+  });
+
+  it("keeps the running Devin turn visible while stop controls are refreshing", () => {
+    doubles.session.current = { id: "session", agent: "devin" } as SessionController["current"];
+    doubles.session.live = {
+      ...doubles.session.live!,
+      status: "running",
+      turnId: "turn",
+      stopEnabled: true,
+    };
+    doubles.session.controlReady = false;
+    doubles.session.canSend = false;
+    const { input, rerender } = renderComposer("");
+    expect(input).toHaveAttribute("placeholder", sessionCopy["en-US"].queuePlaceholder);
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(stop).toBeDisabled();
+    fireEvent.click(stop);
+    expect(doubles.control).not.toHaveBeenCalled();
+
+    Object.assign(doubles.session.live!, {
+      status: "stopping",
+      cancelling: true,
+      stopEnabled: false,
+    });
+    rerender(<SessionComposer />);
+    expect(screen.getByRole("button", { name: "Stop" })).toHaveAttribute("aria-busy", "true");
+    Object.assign(doubles.session.live!, {
+      status: "idle",
+      turnId: null,
+      cancelling: false,
+      stopEnabled: false,
+    });
+    rerender(<SessionComposer />);
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(input).toHaveAttribute("placeholder", "Message");
+  });
 
   it.each(["devin", "antigravity"])(
     "only queues follow-ups for %s even with the steering preference",

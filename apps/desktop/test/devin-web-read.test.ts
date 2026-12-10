@@ -139,7 +139,7 @@ if [ "$1" = "auth" ]; then
   if [ -f "$dir/logged-out" ]; then echo "Not logged in."; exit 1; fi
   echo "Logged in as tester"; exit 0
 fi
-if [ "$1" = "models" ]; then cat "$dir/models.json"; exit; fi
+if [ "$1" = "models" ]; then echo probe >> "$dir/catalog.log"; cat "$dir/models.json"; exit; fi
 if [ "$1" = "acp" ]; then
   if [ "$2" = "--help" ]; then echo "--process-model in-process"; exit 0; fi
   echo "$*" >> "$dir/acp-argv.log"
@@ -966,6 +966,27 @@ it.runIf(process.platform !== "win32")(
 );
 
 describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", () => {
+  it("keeps the running turn visible when a cold live read resolves after dispatch", async () => {
+    const f = fixture();
+    const session = await f.readers.resolve(f.id);
+    const delayed = Promise.withResolvers<typeof session>();
+    vi.mocked(f.readers.resolve).mockReturnValueOnce(delayed.promise);
+    const lateRead = f.live();
+    f.turn({ hold: true });
+    try {
+      expect(await f.send("Start the turn")).toMatchObject({ accepted: true });
+      const running = await f.live();
+      expect(running).toMatchObject({ status: "running", turnId: expect.any(String) });
+      delayed.resolve(session);
+      const expected = { status: "running", turnId: running.turnId, revision: running.revision };
+      expect(await lateRead).toMatchObject(expected);
+      expect(await f.live()).toMatchObject(expected);
+    } finally {
+      delayed.resolve(session);
+      f.turn();
+    }
+  });
+
   it("does not launch or dispatch a Devin build that is too old for ACP login", async () => {
     const f = fixture();
     f.version("devin 3000.12.59 (aabbcc)");
@@ -1016,7 +1037,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       try {
         const reports = new MessageLeadReports({
           live: f.live,
-          queue: async () => null,
+          queue: async () => ({ data: [] }),
           receipt: leadReportReceiptReader(() => f.root),
           control: (value, report?: { beforeDispatch(): void }) =>
             f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
@@ -1054,7 +1075,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       const reports = new MessageLeadReports({
         dataDir: () => f.root,
         live: f.live,
-        queue: async () => null,
+        queue: async () => ({ data: [] }),
         receipt: leadReportReceiptReader(() => f.root),
         control: (value, report) =>
           f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
@@ -1339,6 +1360,105 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
   }, 15_000);
 
+  it.each(["idle backlog", "paused queue", "running turn"])(
+    "queues a negotiated Devin send once with its original receipt (%s)",
+    async (state) => {
+      const f = fixture();
+      if (state === "running turn") {
+        f.turn({ hold: true });
+        expect(await f.control("send", { text: "Active", allowQueue: true })).toMatchObject({
+          accepted: true,
+        });
+      } else if (state === "paused queue") {
+        await f.control("queue-pause");
+      } else {
+        await f.control("queue-add", { text: "Earlier" });
+      }
+      const requestId = randomUUID();
+      const expectedRevision = (await f.live()).revision;
+      const fields = { text: "Later", requestId, expectedRevision, allowQueue: true };
+      const ack = await f.control("send", fields);
+      expect(ack).toMatchObject({ status: "queued", queuedSubmission: { id: requestId } });
+      expect(await f.control("send", { text: fields.text, requestId, expectedRevision })).toEqual(
+        ack,
+      );
+      expect(readControlReceipt(f.root, { requestId, deviceId: "phone" })).toMatchObject({
+        operation: "send",
+        status: "accepted",
+        ack: { status: "queued" },
+      });
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+      ).toMatchObject({
+        paused: state === "paused queue",
+        data: (state === "idle backlog" ? ["Earlier", "Later"] : ["Later"]).map((text) => ({
+          text,
+        })),
+      });
+      expect(f.log("prompts.log")).not.toContain("Later");
+      if (state === "running turn") {
+        f.turn();
+        await f.ended();
+      }
+      if (state === "idle backlog") {
+        for (const text of ["Earlier", "Later"]) {
+          const [session] = await f.web.serialScheduleList();
+          const item = session!.next!;
+          const attempt = {
+            sessionId: f.id,
+            expectedRevision: session!.revision,
+            runtimeBootId: session!.runtimeBootId,
+            itemId: item.itemId,
+            deviceId: item.deviceId,
+            requestId: item.requestId,
+          };
+          const permit = await f.web.serialSchedule({ ...attempt, operation: "schedule-prepare" });
+          expect(
+            await f.web.serialSchedule({
+              ...attempt,
+              operation: "schedule-dispatch",
+              permitId: permit.permitId,
+            }),
+          ).toMatchObject({ accepted: true });
+          await f.ended();
+          expect(f.log("prompts.log").trim().split("\n").at(-1)).toBe(text);
+        }
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({ data: [] });
+        expect(await f.control("send", fields)).toEqual(ack);
+        expect(f.log("prompts.log")).toBe("Earlier\nLater\n");
+      }
+    },
+  );
+
+  it("fences a direct Worker report when an older message is already waiting", async () => {
+    const f = fixture();
+    await f.control("queue-add", { text: "Earlier" });
+    const live = await f.live();
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId: f.id,
+          requestId: randomUUID(),
+          deviceId: "phone",
+          experimentalEnabled: true,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          text: "New report",
+        },
+        false,
+        { report: { beforeDispatch() {} } },
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+    });
+    expect(f.log("prompts.log")).toBe("");
+  });
+
   it("exposes the host's reorder operation while native queue steer remains unavailable", async () => {
     const f = fixture();
     const features = await f.features();
@@ -1479,6 +1599,31 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("resume.log")).toBe("");
     expect(f.log("prompt-blocks.log")).toBe("");
     expect((await f.features()).attachments).toMatchObject({ available: false });
+  });
+
+  it("retries a failed model catalog after backoff and shares concurrent refreshes", async () => {
+    const f = fixture();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const options = () => f.web.devinOptions();
+    expect(await options()).toMatchObject({ models: [] });
+    f.models([{ slug: "swe-2.1", variants: [{ model_uid: "swe-2-1-max" }] }]);
+    clock.mockReturnValue(now + 4_999);
+    expect(await options()).toMatchObject({ models: [] });
+    clock.mockReturnValue(now + 5_000);
+    const expected = { models: [{ id: "swe-2.1", efforts: ["max"] }] };
+    for (const result of await Promise.all([options(), options()]))
+      expect(result).toMatchObject(expected);
+    expect(f.log("catalog.log")).toBe("probe\nprobe\n");
+
+    f.models([]);
+    clock.mockReturnValue(now + 5_000 + 599_999);
+    expect(await options()).toMatchObject(expected);
+    clock.mockReturnValue(now + 5_000 + 600_001);
+    expect(await options()).toMatchObject({ models: [] });
+    clock.mockReturnValue(now + 5_000 + 610_000);
+    expect(await options()).toMatchObject({ models: [] });
+    expect(f.log("catalog.log")).toBe("probe\nprobe\nprobe\n");
   });
 
   it("offers a thought level declared by ACP even without a matching CLI variant", async () => {

@@ -2506,7 +2506,8 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    if (running && mode === "queue" && queue?.canQueue === false) {
+    const queuesFollowupsOnly = actions?.includes("queue") && !actions.includes("steer");
+    if (queue?.canQueue === false && (running ? mode === "queue" : queuesFollowupsOnly)) {
       revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
@@ -2590,7 +2591,7 @@ export class OrchestrationService {
             : []),
         );
       if (intent) return this.lanes.control(request, intent);
-      if (operation === "send" && live.executionMode === "acp-managed")
+      if (operation === "send" && queuesFollowupsOnly)
         return this.lanes.control(request, undefined, undefined, revalidate);
       return this.lanes.control(request);
     });

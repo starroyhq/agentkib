@@ -25,14 +25,7 @@ export type WorkerWatch = {
   longCommands?: Array<LaneReport & { key: string }>;
 };
 
-export function workerIsRunning(status: unknown): boolean {
-  return (
-    status === "running" ||
-    status === "awaiting-approval" ||
-    status === "waiting-approval" ||
-    status === "waiting-input"
-  );
-}
+export { sessionTurnInProgress as workerIsRunning } from "@agentkib/runtime-protocol";
 
 export function workerMessageOperation(
   live: Record<string, unknown>,
@@ -43,6 +36,9 @@ export function workerMessageOperation(
 ): "send" | "queue-add" | "steer" {
   if (canWaitForOwner) return "send";
   if (running) return mode === "steer" ? "steer" : "queue-add";
+  // Without a running turn, even an explicit steer would start a new turn.
+  if (live.status === "idle" && live.sendEnabled === true && live.workerQueueBacklog === true)
+    return "queue-add";
   if (
     mode === "queue" &&
     (queue?.canQueue === true ||

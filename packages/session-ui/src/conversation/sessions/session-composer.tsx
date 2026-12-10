@@ -334,7 +334,7 @@ export function SessionComposer({
     access?.device?.id,
     live?.connectionGeneration,
   ]);
-  const compacting = live?.activity === "compacting";
+  const compacting = live?.sessionId === selected && live.activity === "compacting";
   const settingsTurnActive = !!sessionTurnStatus(selected, live, current?.externalTurn);
   const showLimitedPlan =
     restrictedPlan && separatePlan === true && !fullAccess && current?.id === selected;
@@ -719,6 +719,8 @@ export function SessionComposer({
   });
   const RegisteredTurnNotice = turnNotice?.Component;
   const serialQueue = queuePanel?.surface === "managed" && queuePanel.serial;
+  const [heldQueueSession, setHeldQueueSession] = useState<string>();
+  const queueHeld = serialQueue && heldQueueSession === selected;
   const queueDraftAllowed =
     !serialQueue ||
     (!!draft.trim() && !historyReferences.length && !attachmentIds.length && !resourceIds.length);
@@ -952,7 +954,10 @@ export function SessionComposer({
       }
     }
   }
-  const running = live?.status === "running" && display.continuation !== "dsh-observed";
+  const running =
+    live?.sessionId === selected &&
+    live.status === "running" &&
+    display.continuation !== "dsh-observed";
   const connectionToastId = useId();
   const connectionFailure =
     !canSend && !running && !compacting && display.reason === reason("codex-connection-failed");
@@ -965,20 +970,6 @@ export function SessionComposer({
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
     online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
-  useEffect(() => {
-    const first = firstMessage.current;
-    if (!first) return;
-    // The draft reaches the composer a render after it is taken; only a change after that is an edit.
-    if (composerValue === first.text) first.shown = true;
-    if (first.sessionId !== selected || (first.shown && composerValue !== first.text) || error) {
-      firstMessage.current = undefined;
-      return;
-    }
-    if (!first.shown) return;
-    if (!ready || !valid || !canSubmit || compacting || submitted || submitPending.current) return;
-    firstMessage.current = undefined;
-    void send("send");
-  });
   const canAdvanced = !!(
     !providerDisabled &&
     access?.device?.advancedControl &&
@@ -990,7 +981,8 @@ export function SessionComposer({
   // A provider without steering has just one follow-up action. A temporarily
   // unavailable action keeps its meaning. A steer can hand off to send if its turn ends
   // during preflight and the host supports semantic send admission.
-  const followUp = running || compacting;
+  const serialTurn = serialQueue && online ? sessionTurnStatus(selected, live) : undefined;
+  const followUp = running || compacting || !!serialTurn;
   const runningAction = runningSendAction(steerOffered ? followUpPreference : "queue");
   // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.
   const alternateAction =
@@ -1003,8 +995,9 @@ export function SessionComposer({
     canSendFollowUp &&
     !session.blocksOutcome?.(action) &&
     (action === "queue-add" ? queueAddReady : !compacting && steerReady);
-  const runningReady = (followUp || (serialQueue && !canSubmit)) && canFollowUp(runningAction);
-  const directReady = localCommandReady || (!followUp && canSubmit);
+  const followUpRequired = followUp || queueHeld || (serialQueue && !canSubmit);
+  const runningReady = !localCommandReady && followUpRequired && canFollowUp(runningAction);
+  const directReady = localCommandReady || (!followUpRequired && canSubmit);
   const canPromptForMessage =
     resourceNeedsMessage && ready && directReady && !draftUnknown && !busy && !submitted;
   const runningLabel = runningAction === "steer" ? copy.steer : copy.queueAdd;
@@ -1015,16 +1008,42 @@ export function SessionComposer({
         ? `${runningLabel} (${alternateFollowUpShortcut(desktop?.isMacOS)} ${alternateLabel})`
         : `${runningLabel}（${alternateFollowUpShortcut(desktop?.isMacOS)} ${alternateLabel}）`
       : runningLabel;
-  const stopping =
-    !runningReady &&
+  const stopAllowed =
     canStop &&
+    live?.sessionId === selected &&
     sessionStopCapabilityAllows(
       live,
       capabilities,
       selected,
       sessionProviderDeclaration(current?.agent),
     );
-  const sendTarget = followUp ? runningAction : "send";
+  // Manual compaction may have no turn to stop.
+  const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
+  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
+  const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
+  useEffect(() => {
+    const first = firstMessage.current;
+    if (!first) return;
+    // The draft reaches the composer a render after it is taken; only a change after that is an edit.
+    if (composerValue === first.text) first.shown = true;
+    if (first.sessionId !== selected || (first.shown && composerValue !== first.text) || error) {
+      firstMessage.current = undefined;
+      return;
+    }
+    if (
+      !first.shown ||
+      !ready ||
+      !valid ||
+      !canSubmit ||
+      followUp ||
+      submitted ||
+      submitPending.current
+    )
+      return;
+    if (!directReady && !runningReady) return;
+    firstMessage.current = undefined;
+    void send(sendTarget);
+  });
   const retrySendAction = useRef<() => Promise<unknown> | void>(() => undefined);
   useEffect(() => {
     retrySendAction.current = () => {
@@ -1043,12 +1062,20 @@ export function SessionComposer({
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
   const standardPrimaryAction = stopping ? (
-    <ComposerPrimaryAction kind="stop" label={t.stop} onStop={() => void control("stop")} />
+    <ComposerPrimaryAction
+      kind="stop"
+      label={t.stop}
+      disabled={!stopAllowed}
+      loading={serialTurn?.kind === "cancelling"}
+      onStop={() => void control("stop")}
+    />
   ) : writeLockLabel ? (
     <ComposerPrimaryStatus label={writeLockLabel} />
   ) : (
     <ComposerPrimaryAction
-      label={runningReady ? runningLabel : t.send}
+      label={
+        runningReady || (queueHeld && !localCommandReady && !!draft.trim()) ? runningLabel : t.send
+      }
       title={runningReady ? runningTitle : undefined}
       loading={waitingForSettings || showSending}
       disabled={
@@ -1107,9 +1134,11 @@ export function SessionComposer({
           },
           placeholder: planState.on
             ? copy.planPlaceholder
-            : resume?.continuationPlaceholder
-              ? continuation.placeholder
-              : t.message,
+            : serialTurn || queueHeld
+              ? copy.queuePlaceholder
+              : resume?.continuationPlaceholder
+                ? continuation.placeholder
+                : t.message,
           onFocus: () => {
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
@@ -1343,6 +1372,7 @@ export function SessionComposer({
           key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
           agent={queuePanel.agent}
           composerLocked={!!renderWriteLock}
+          onQueueHeld={setHeldQueueSession}
         />
       )}
       {renderWriteLock?.(

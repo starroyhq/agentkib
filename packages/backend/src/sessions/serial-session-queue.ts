@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
+  sessionTurnInProgress,
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
   type RemoteErrorCode,
@@ -40,7 +41,14 @@ import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
-import type { PersonalSendAdmission } from "./queue-personal-send";
+import { serialQueueMode } from "./validate/serial-queue";
+import {
+  hasEligibleQueueWork,
+  personalSendAdmission,
+  type PersonalSendAdmission,
+} from "./queue-personal-send";
+import type { ManagedControlRequest } from "./control-admission";
+import { messageText } from "../session-events";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 
@@ -81,12 +89,12 @@ type CodexSerialQueue = {
   ): void;
 };
 
-const executionModes: Record<SerialQueueTarget["agent"], string> = {
+const executionModes = {
   codex: "codex-managed",
   devin: "devin-print",
   antigravity: "antigravity-acp-managed",
   "deepseek-harness": "dsh-follower",
-};
+} as const satisfies Record<SerialQueueTarget["agent"], string>;
 const structuredQueueOptions: Partial<
   Record<SerialQueueTarget["agent"], { busy: string; nativeQueueEmpty: (live: State) => boolean }>
 > = {
@@ -103,6 +111,10 @@ const operations = [
   "queue-pause",
   "queue-resume",
 ] as const;
+
+export function isSerialQueueControl(operation: unknown): boolean {
+  return operations.some((candidate) => candidate === operation);
+}
 
 function refusal(reason: RemoteErrorCode) {
   return {
@@ -521,6 +533,75 @@ export class SerialSessionQueue {
     return !!(scope && this.#state(scope)?.work.some(isPendingWork));
   }
 
+  acpWorkerAdmission(sessionId: string) {
+    const scope = this.scope(sessionId);
+    if (!scope) return;
+    const state = this.#state(scope);
+    const work = state?.work.filter(isPendingWork) ?? [];
+    const backlog =
+      work.length > 0 &&
+      withManagedLedgerReader(this.#store.dataDir, (database) =>
+        hasEligibleQueueWork(database, sessionId, work),
+      ) !== false;
+    return {
+      workerQueueBacklog: backlog,
+      ...(state?.paused && {
+        workerQueue: {
+          paused: true,
+          reason:
+            state.reason === "user-paused" || state.reason === "cancelled" ? "user" : "system",
+          requiresResume: true,
+          canQueue: false,
+        },
+      }),
+    };
+  }
+
+  async tryQueueAcpSend(
+    request: ManagedControlRequest,
+    fingerprint: string,
+    blocksQueueAdd?: (id: string) => boolean,
+  ) {
+    const scope = this.#requireScope(request.sessionId);
+    const executionMode = executionModes[scope.agent];
+    if (!serialQueueMode(executionMode)) throw new Error("session-unavailable");
+    const live = await this.live(scope.sessionId);
+    this.#assertLive(scope, live, request.expectedRevision);
+    if (!request.experimentalEnabled || request.runtimeBootId !== this.bootId)
+      throw new Error("stale-or-disabled-control");
+    const busy = sessionTurnInProgress(live.status);
+    const admission = personalSendAdmission(request, fingerprint, scope.workspaceId, executionMode);
+    return this.#store.tryQueuePersonalSend(
+      scope.key,
+      admission,
+      () => {
+        if (!validClaudeDeviceId(request.deviceId) || live.status === "unsupported")
+          throw new Error("queue-unavailable");
+        if (blocksQueueAdd?.(scope.sessionId)) throw new Error("session-busy");
+        if (
+          request.historyReferences?.length ||
+          request.resourceRefs?.length ||
+          request.historyInputHash
+        )
+          throw new Error("invalid-queue-input");
+        return {
+          input: serialQueueInput(request.input, request.text, false),
+          requiresAttachments: false,
+        };
+      },
+      {
+        preservePause: true,
+        allowsWhilePaused: () => true,
+        requiresQueue: (state, _sessionId, paused) =>
+          paused ||
+          busy ||
+          state.work.some((work) => work.status === "dispatched" || work.status === "unknown"),
+        afterQueue: (state, _paused, database) =>
+          recordActivationQueueItem(database, scope, state.work.at(-1)!),
+      },
+    )?.ack;
+  }
+
   stopUserQueue(sessionId: string): void {
     const scope = this.scope(sessionId);
     if (!scope || !this.#state(scope)?.work.some(isPendingWork)) return;
@@ -603,6 +684,13 @@ export class SerialSessionQueue {
           )
         )
           return refusal(REMOTE_ERROR_CODES.delegationPaused);
+        if (
+          delegated &&
+          request.operation === "queue-add" &&
+          state.paused &&
+          serialQueueMode(executionModes[scope.agent])
+        )
+          return refusal(REMOTE_ERROR_CODES.workerQueuePaused);
         mutated = true;
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
@@ -700,7 +788,13 @@ export class SerialSessionQueue {
           ? queuedLeadReportOrigin(database, scope.sessionId, item.id, item.originRequestId)
           : undefined;
         if (canTrackReport) {
-          if (report && origin?.generation !== leadGeneration)
+          if (
+            report &&
+            (origin?.generation !== leadGeneration ||
+              state.work.filter(isPendingWork).at(-1) !== item ||
+              (report.expectedQueuedText !== undefined &&
+                messageText(item.input) !== report.expectedQueuedText))
+          )
             return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
           if (
             origin !== undefined &&

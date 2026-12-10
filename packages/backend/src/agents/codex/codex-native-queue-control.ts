@@ -1,4 +1,6 @@
 import type { z } from "zod";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { messageText } from "../../session-events";
 import { within } from "../../files";
 import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -304,12 +306,18 @@ export async function prepareManagedCodexQueueMutation(
   threadId: string,
   session: Pick<CodexAppServerSession, "request">,
   input: () => Promise<Record<string, unknown>[]>,
+  expectedQueuedText?: string,
 ) {
   const queue = await readManagedQueue(session, threadId, 100);
   const rows = queue.data.filter(isObject);
   if (!queue.complete) throw new Error("queue-too-large");
   if (request.operation === "queue-update") {
     const target = rows.find((row) => row.id === request.queuedSubmissionId);
+    if (
+      expectedQueuedText !== undefined &&
+      (!target || target !== rows.at(-1) || messageText(target.input) !== expectedQueuedText)
+    )
+      throw new Error(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
     if (!target) throw new Error("queued-submission-unavailable");
     if (
       !Array.isArray(target.input) ||
@@ -344,6 +352,25 @@ export async function prepareManagedCodexQueueMutation(
       params: { threadId, queuedSubmissionIds: desired },
     };
   }
+}
+
+/** Confirm the complete native queue after a removal or reorder. */
+export async function confirmManagedCodexQueueMutation(
+  request: Pick<
+    z.infer<typeof managedControlSchema>,
+    "operation" | "queuedSubmissionId" | "queuedSubmissionIds"
+  >,
+  threadId: string,
+  session: Pick<CodexAppServerSession, "request">,
+) {
+  const queue = await readManagedQueue(session, threadId, 100);
+  if (!queue.complete) throw new Error("unconfirmed-queue-mutation");
+  const confirmed =
+    request.operation === "queue-delete"
+      ? !queue.data.some((row) => row.id === request.queuedSubmissionId)
+      : queue.data.map((row) => row.id).join("\0") ===
+        (request.queuedSubmissionIds ?? []).join("\0");
+  if (!confirmed) throw new Error("unconfirmed-queue-mutation");
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

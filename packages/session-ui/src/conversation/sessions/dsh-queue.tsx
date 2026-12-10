@@ -81,10 +81,12 @@ export function SessionSendQueue({
   agent,
   session,
   composerLocked = false,
+  onQueueHeld,
 }: {
   agent: SessionQueuePanelAgent;
   session: SendQueueSession;
   composerLocked?: boolean;
+  onQueueHeld?: (sessionId: string | undefined) => void;
 }) {
   const {
     kind,
@@ -115,7 +117,8 @@ export function SessionSendQueue({
   const locked = composerLocked || (live?.sessionId === selected && lockedClaudeQueue(live));
   const schedule = latestSessionSchedule(selected, live, capabilities);
   // An automatic queue can drain at a turn boundary without a local action.
-  const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
+  const automaticTurn =
+    (panel?.automatic || serial) && live?.sessionId === selected ? live.turnId : undefined;
   const queueList =
     capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
   const readable =
@@ -200,6 +203,12 @@ export function SessionSendQueue({
     copy.unavailableQueue,
   ]);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
+  const queueHeld = serial && (queuePaused || !!queue?.data.length || schedule?.paused === true);
+  useLayoutEffect(() => {
+    if (!queueHeld || !onQueueHeld) return;
+    onQueueHeld(selected);
+    return () => onQueueHeld(undefined);
+  }, [onQueueHeld, queueHeld, selected]);
   const queueActionAvailable = (action: QueueControl) =>
     !!(
       queueActionGranted(panel, action, access) &&

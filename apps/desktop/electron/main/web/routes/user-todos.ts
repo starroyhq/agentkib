@@ -187,7 +187,7 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
             res: captured,
             control,
             path: REMOTE_ROUTE.send,
-            body: send,
+            body: { ...send, ...(svc.sendQueueVersion() === 1 && { allowQueue: true }) },
           });
       }
     } catch (error) {

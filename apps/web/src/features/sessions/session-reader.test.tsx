@@ -1203,14 +1203,24 @@ describe("conversation reading position", () => {
     );
     state.live = { ...state.live!, activity: "compacting" };
     view.rerender(<SessionReader />);
-    expect(screen.getByRole("button", { name: state.t.send })).toBeDisabled();
-    fireEvent.submit(screen.getByRole("button", { name: state.t.send }).closest("form")!);
+    const sendDuringCompaction = screen.getByRole("button", { name: state.t.send });
+    expect(sendDuringCompaction).toBeDisabled();
+    expect(screen.queryByRole("button", { name: state.t.stop })).not.toBeInTheDocument();
+    fireEvent.submit(sendDuringCompaction.closest("form")!);
     expect(state.control).not.toHaveBeenCalled();
+
+    const idle = state.live;
+    state.live = { ...idle, status: "running", turnId: "acp-turn", stopEnabled: true };
+    state.canStop = true;
+    view.rerender(<SessionReader />);
+    expect(screen.getByRole("button", { name: state.t.stop })).toBeEnabled();
+
     state = {
       ...state,
+      canStop: false,
       access: { ...state.access!, device: { ...state.access!.device!, send: false } },
       live: {
-        ...state.live!,
+        ...idle,
         activity: null,
         usage: { available: true, state: "ready", reportId: 2, usedTokens: 5, contextWindow: 100 },
       },

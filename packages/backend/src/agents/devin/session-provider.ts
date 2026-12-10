@@ -302,7 +302,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   #usagePending = new WeakSet<UsageLimit>();
   #usageAbort = new AbortController();
   #resumeSpacing = new UsageLimitResumeSpacing();
-  #models: { at: number; catalog: DevinModelCatalog } | undefined;
+  #models: { expiresAt: number; catalog: DevinModelCatalog } | undefined;
+  #modelRead?: Promise<DevinModelCatalog>;
 
   constructor(private readonly host: DevinSessionHost) {
     this.management = new DevinManagementControls(
@@ -897,6 +898,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const existing = this.#runners.get(sessionId);
     if (existing) return existing;
     const resolved = await this.host.sessions.resolve(sessionId);
+    // A concurrent send may have started a turn while this lookup was pending.
+    const registered = this.#runners.get(sessionId);
+    if (registered) return registered;
     if (resolved.native.agent !== "devin") throw new Error("session-unavailable");
     const workspaceId = resolved.summary.workspace_id;
     const workspace = canonicalize(this.host.store.workspacePath(workspaceId));
@@ -1460,12 +1464,17 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   async #catalog(executable: string, environment: NodeJS.ProcessEnv) {
-    if (!this.#models || Date.now() - this.#models.at > 10 * 60_000)
-      this.#models = {
-        at: Date.now(),
-        catalog: await devinModelCatalog(executable, environment),
-      };
-    return this.#models.catalog;
+    if (this.#models && Date.now() < this.#models.expiresAt) return this.#models.catalog;
+    this.#modelRead ??= devinModelCatalog(executable, environment)
+      .then((catalog) => {
+        const ttl = catalog.unavailable ? 5_000 : 10 * 60_000;
+        this.#models = { expiresAt: Date.now() + ttl, catalog };
+        return catalog;
+      })
+      .finally(() => {
+        this.#modelRead = undefined;
+      });
+    return this.#modelRead;
   }
 
   resources(sessionId: string, workspaceId: string) {

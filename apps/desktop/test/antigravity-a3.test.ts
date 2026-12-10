@@ -805,6 +805,36 @@ it("rechecks a native mode update at the actual prompt write", async () => {
   expect(lane.prompts()).toEqual([]);
 });
 
+it("queues negotiated personal input behind a claimed ACP task before the native turn starts", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("claimed-fifo");
+  await run.direct(f.workerId, "queue-add", { text: "Earlier" });
+  const [schedule] = await run.web.serialScheduleList();
+  const item = schedule!.next!;
+  await run.web.serialSchedule({
+    operation: "schedule-prepare",
+    sessionId: f.workerId,
+    expectedRevision: schedule!.revision,
+    runtimeBootId: schedule!.runtimeBootId,
+    itemId: item.itemId,
+    requestId: item.requestId,
+    deviceId: item.deviceId,
+  });
+  expect(await run.web.projectAgentWorkerSendLive(f.workerId)).toMatchObject({
+    status: "idle",
+    workerQueueBacklog: true,
+  });
+  const requestId = randomUUID();
+  const result = await run.direct(f.workerId, "send", {
+    text: "Later",
+    allowQueue: true,
+    requestId,
+  });
+  expect(result).toMatchObject({ status: "queued", queuedSubmission: { id: requestId } });
+  expect((await run.queue(f.workerId)).data.map(({ text }) => text)).toEqual(["Earlier", "Later"]);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
+
 it("does not lend a queue owner's full access to another device's replacement input", async () => {
   const f = await fixture();
   f.setNativeConfig({ mode: "turbo" });

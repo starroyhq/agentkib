@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
@@ -13,7 +14,10 @@ import {
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
-import { leadReportWithdrawalId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import {
+  leadReportAttemptId,
+  leadReportWithdrawalId,
+} from "../../../packages/backend/src/orchestration/lead-report-identities";
 
 describe("a Codex Project Agent's reports", () => {
   it("go at once when it is idle, queue while it works, and join a report still queued", async () => {
@@ -25,7 +29,7 @@ describe("a Codex Project Agent's reports", () => {
       control: async (value) => {
         calls.push(value);
         if (value.operation === "queue-add")
-          queue.push({ id: "queued-1", clientUserMessageId: value.requestId });
+          queue.push({ id: "queued-1", clientUserMessageId: value.requestId, input: value.text });
         return { accepted: true };
       },
       queue: async () => ({ data: queue }),
@@ -55,6 +59,120 @@ describe("a Codex Project Agent's reports", () => {
     expect(calls.at(-1)).toMatchObject({ operation: "queue-add", text: "four" });
   });
 
+  it.each([
+    { status: "idle", queue: { data: [{ id: "user" }] } },
+    { status: "idle", queue: { data: [], paused: true } },
+    { status: "idle", queue: { data: [], requiresResume: true } },
+    { status: "idle", queue: { data: [], complete: false } },
+    { status: "idle", queue: null },
+    { status: "waiting-approval", queue: { data: [] } },
+    { status: "stopping", queue: { data: [] } },
+  ])(
+    "appends a report to the queue with status $status and view $queue",
+    async ({ status, queue }) => {
+      const control = vi.fn(async () => ({ accepted: true }));
+      const reports = new MessageLeadReports({
+        live: async () => ({ status }),
+        queue: async () => queue,
+        control,
+      });
+      await reports.send("lead", "phone", "later report");
+      expect(control).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ operation: "queue-add", text: "later report" }),
+      );
+    },
+  );
+
+  it.each(["later message", "edited report", "claimed report", "partial queue"])(
+    "keeps an earlier report intact with a changed queue (%s)",
+    async (change) => {
+      const queue: Record<string, unknown>[] = [];
+      let complete = true;
+      const control = vi.fn(async (value: Record<string, unknown>) => {
+        if (value.operation === "queue-add") {
+          queue.push({
+            id: String(queue.length),
+            clientUserMessageId: value.requestId,
+            input: value.text,
+            status: "pending",
+          });
+        }
+        return { accepted: true };
+      });
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "running" }),
+        queue: async () => ({ data: queue, complete }),
+        control,
+      });
+      await reports.send("lead", "phone", "first report");
+      if (change === "later message") queue.push({ id: "later", input: "user message" });
+      if (change === "edited report") queue[0]!.input = "user edit";
+      if (change === "claimed report") queue[0]!.status = "claimed";
+      if (change === "partial queue") complete = false;
+      await expect(reports.send("lead", "phone", "next report")).resolves.toBe(false);
+      expect(control.mock.calls.map(([command]) => command.operation)).toEqual([
+        "queue-add",
+        "queue-add",
+      ]);
+      expect(queue.at(-1)?.input).toBe("next report");
+    },
+  );
+
+  it.each(["send", "queue-update"] as const)(
+    "appends exactly once after the provider refuses a raced %s",
+    async (racedOperation) => {
+      const reportId = randomUUID();
+      const queue: Record<string, unknown>[] = [];
+      const receipts = new Map<
+        string,
+        {
+          found: boolean;
+          sessionId: string;
+          status: string;
+          operation: unknown;
+          ack: Record<string, unknown>;
+        }
+      >();
+      const control = vi.fn(async (command: Record<string, unknown>) => {
+        const { operation, requestId, text } = command;
+        const refused = operation === racedOperation;
+        if (refused) queue.push({ id: "user", input: "user arrived" });
+        else queue.push({ id: String(queue.length), clientUserMessageId: requestId, input: text });
+        const status = refused ? "not-dispatched" : "accepted";
+        const ack = {
+          accepted: !refused,
+          controlOutcome: status,
+          reason: refused
+            ? operation === "send"
+              ? REMOTE_ERROR_CODES.sessionBusy
+              : REMOTE_ERROR_CODES.queueItemUnavailableDetail
+            : undefined,
+        };
+        receipts.set(String(requestId), { found: true, sessionId: "lead", status, operation, ack });
+        return ack;
+      });
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: racedOperation === "send" ? "idle" : "running" }),
+        receipt: (id) => receipts.get(id) ?? { found: false },
+        control,
+        queue: async () => ({ data: queue }),
+      });
+      if (racedOperation === "queue-update") await reports.send("lead", "phone", "earlier report");
+      await expect(reports.send("lead", "phone", "next report", undefined, reportId)).resolves.toBe(
+        false,
+      );
+      await expect(reports.send("lead", "phone", "next report", undefined, reportId)).resolves.toBe(
+        false,
+      );
+      expect(queue.slice(-2).map(({ input }) => input)).toEqual(["user arrived", "next report"]);
+      expect(control.mock.calls.slice(-2).map(([command]) => command)).toMatchObject([
+        { operation: racedOperation, requestId: reportId },
+        { operation: "queue-add", requestId: leadReportAttemptId(reportId, 1) },
+      ]);
+      expect(control).toHaveBeenCalledTimes(racedOperation === "send" ? 2 : 3);
+    },
+  );
+
   it("queues a briefing independently of the waiting and later report batches", async () => {
     const calls: Record<string, unknown>[] = [];
     const queue: Record<string, unknown>[] = [];
@@ -63,7 +181,11 @@ describe("a Codex Project Agent's reports", () => {
       control: async (value) => {
         calls.push(value);
         if (value.operation === "queue-add")
-          queue.push({ id: String(queue.length), clientUserMessageId: value.requestId });
+          queue.push({
+            id: String(queue.length),
+            clientUserMessageId: value.requestId,
+            input: value.text,
+          });
         return { accepted: true };
       },
       queue: async () => ({ data: queue }),
@@ -164,7 +286,7 @@ describe("a Codex Project Agent's reports", () => {
     const reports = new MessageLeadReports({
       live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 1 }),
       control: async () => ({ accepted: false, error: "codex-owner-busy" }),
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
     });
     await expect(reports.send("lead", "phone", "report")).rejects.toThrow("codex-owner-busy");
   });
@@ -182,7 +304,7 @@ describe("a Codex Project Agent's reports", () => {
       const reports = new MessageLeadReports({
         live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 1 }),
         control,
-        queue: async () => null,
+        queue: async () => ({ data: [] }),
       });
       try {
         await expect(reports.send("lead", "phone", "private report")).rejects.toMatchObject({
@@ -229,7 +351,7 @@ describe("a Codex Project Agent's reports", () => {
         revision++;
         return { accepted: true };
       },
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
     });
     await expect(
       Promise.all([
@@ -252,11 +374,11 @@ describe("a Codex Project Agent's reports", () => {
         if (liveUnavailable) throw new Error("not ready");
         return { status: "running" };
       },
-      control: async ({ operation, requestId }) => {
+      control: async ({ operation, requestId, text }) => {
         operations.push(operation);
         if (operations.length === 1) return { accepted: false, controlOutcome: "not-dispatched" };
         if (operation === "queue-add") {
-          queue.push({ id: "queued-1", clientUserMessageId: requestId });
+          queue.push({ id: "queued-1", clientUserMessageId: requestId, input: text });
           return { accepted: true };
         }
         return { accepted: false, controlOutcome: "unknown", reason: "outcome_unknown" };
@@ -285,7 +407,7 @@ describe("a Codex Project Agent's reports", () => {
         return { status: "idle" };
       },
       control,
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
     });
     await expect(
       reports.send("lead", "phone", "quit report", () => authorized),
@@ -299,7 +421,7 @@ describe("a Codex Project Agent's reports", () => {
       let controlOutcome = "unknown";
       const reports = new MessageLeadReports({
         live: async () => ({ status: "idle" }),
-        queue: async () => null,
+        queue: async () => ({ data: [] }),
         control: async () => ({ accepted: false, controlOutcome, reason }),
       });
       const send = () => reports.send("lead", "device", "report", () => true);
@@ -324,7 +446,7 @@ describe("a Codex Project Agent's reports", () => {
     const native = vi.fn();
     const reports = new MessageLeadReports({
       live: async () => ({ status: "idle" }),
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
       control: async (_value, report?: { beforeDispatch(): void }) => {
         try {
           report?.beforeDispatch();
@@ -376,7 +498,7 @@ describe("a Codex Project Agent's reports", () => {
     });
     const reports = new MessageLeadReports({
       live: async () => ({ status: "idle" }),
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
       control,
       receipt,
     });
@@ -406,7 +528,12 @@ describe("a Codex Project Agent's reports", () => {
         committed = true;
         throw new Error("response lost");
       });
-      const reports = new MessageLeadReports({ live, receipt, control, queue: async () => null });
+      const reports = new MessageLeadReports({
+        live,
+        receipt,
+        control,
+        queue: async () => ({ data: [] }),
+      });
       await expect(reports.send("lead", "phone", "once", undefined, reportId)).rejects.toThrow(
         "response lost",
       );
@@ -414,7 +541,12 @@ describe("a Codex Project Agent's reports", () => {
         expect.objectContaining({ operation, requestId: reportId }),
       );
 
-      const recovered = new MessageLeadReports({ live, control, queue: async () => null, receipt });
+      const recovered = new MessageLeadReports({
+        live,
+        control,
+        queue: async () => ({ data: [] }),
+        receipt,
+      });
       await expect(recovered.send("lead", "phone", "once", undefined, reportId)).resolves.toBe(
         false,
       );
@@ -443,7 +575,7 @@ describe("a Codex Project Agent's reports", () => {
     const reports = new MessageLeadReports({
       live: async () => ({ status: "running" }),
       control,
-      queue: async () => ({ data: [{ id: "queued-1", clientUserMessageId: first }] }),
+      queue: async () => ({ data: [{ id: "queued-1", clientUserMessageId: first, input: "one" }] }),
       receipt: (id) => receipts.get(id) ?? { found: false },
     });
     await expect(reports.send("lead", "phone", "one", undefined, first)).resolves.toBe(false);
@@ -466,7 +598,7 @@ describe("a Codex Project Agent's reports", () => {
     const controls = {
       live: async () => ({ status: "idle" }),
       control,
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
       receipt: (id: string) => ({
         found: id === reportId,
         sessionId: "lead",
@@ -519,7 +651,7 @@ describe("a Codex Project Agent's reports", () => {
       const reports = new MessageLeadReports({
         live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 7 }),
         control,
-        queue: async () => null,
+        queue: async () => ({ data: [] }),
         receipt,
       });
 
@@ -552,7 +684,7 @@ describe("a Codex Project Agent's reports", () => {
     const reports = new MessageLeadReports({
       live: async () => ({ status: "idle" }),
       control,
-      queue: async () => null,
+      queue: async () => ({ data: [] }),
       receipt: () => ({ found: false }),
     });
     await expect(

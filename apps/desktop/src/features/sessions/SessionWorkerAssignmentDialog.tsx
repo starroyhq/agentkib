@@ -214,6 +214,25 @@ function WorkerAssignmentDialog({
   const { locale, tr } = useI18n();
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
+  const trustCopy = devinTerminalCopy(locale);
+  const [trustOpening, setTrustOpening] = useState(false);
+  const [trustFeedback, setTrustFeedback] = useState<{
+    targetId: string;
+    text: string;
+  } | null>(null);
+  const trustOpeningRef = useRef(false);
+  const dialogOpenRef = useRef(true);
+  const validTrustTargetsRef = useRef<ReadonlySet<string>>(new Set());
+  useLayoutEffect(() => {
+    dialogOpenRef.current = true;
+    return () => {
+      dialogOpenRef.current = false;
+    };
+  }, []);
+  const closeDialog = () => {
+    dialogOpenRef.current = false;
+    onClose();
+  };
   const dialogs = useAppDialogs();
   const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
@@ -388,6 +407,7 @@ function WorkerAssignmentDialog({
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
+    setTrustFeedback(null);
     setBusy(true);
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
@@ -412,7 +432,7 @@ function WorkerAssignmentDialog({
         ...(workspaceResumeTickets && { workspaceResumeTickets }),
       });
       onChanged?.();
-      if (params.operation === "lead-assign-workers") onClose();
+      if (params.operation === "lead-assign-workers") closeDialog();
       else reload();
     } catch (error) {
       const parsed = extractProjectAgentFailure(error, locale);
@@ -452,16 +472,52 @@ function WorkerAssignmentDialog({
     }
   }
 
-  async function openDevinTrust() {
+  async function openTrustTerminal(targetSessionId: string) {
+    if (
+      busy ||
+      trustOpeningRef.current ||
+      !dialogOpenRef.current ||
+      !validTrustTargetsRef.current.has(targetSessionId)
+    ) {
+      return;
+    }
+    trustOpeningRef.current = true;
+    setTrustOpening(true);
+    setTrustFeedback(null);
+    const stillValidTarget = () =>
+      dialogOpenRef.current && validTrustTargetsRef.current.has(targetSessionId);
     try {
       const client = createDesktopConversationClient();
-      await client.access?.();
-      await client.devinTerminal({
+      const access = await client.access?.();
+      if (!stillValidTarget()) return;
+      if (
+        access &&
+        typeof access === "object" &&
+        "status" in access &&
+        access.status !== "approved"
+      ) {
+        setTrustFeedback({ targetId: targetSessionId, text: trustCopy.failed });
+        return;
+      }
+      const opened = await client.devinTerminal({
         action: "trust",
-        sessionId: session.id,
+        sessionId: targetSessionId,
+      });
+      if (!stillValidTarget()) return;
+      const terminalName = typeof opened?.terminal === "string" ? opened.terminal.trim() : "";
+      setTrustFeedback({
+        targetId: targetSessionId,
+        text: terminalName
+          ? trustCopy.opened.replace("{terminal}", terminalName)
+          : trustCopy.failed,
       });
     } catch {
-      // Leave recovery action available without replacing the primary failure phrase.
+      if (stillValidTarget()) {
+        setTrustFeedback({ targetId: targetSessionId, text: trustCopy.failed });
+      }
+    } finally {
+      trustOpeningRef.current = false;
+      if (dialogOpenRef.current) setTrustOpening(false);
     }
   }
 
@@ -545,11 +601,45 @@ function WorkerAssignmentDialog({
       : [];
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
+  const isUntrustedWorkspace = (reason: string | null | undefined) =>
+    reason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted;
+  const leadUntrusted = isUntrustedWorkspace(leadUnavailableReason);
+  const leadTrustTargetId =
+    leadRecovery === "devin-trust" && leadUntrusted ? session.id : undefined;
+  const untrustedAttemptedWorkers =
+    actionFailure?.failure.recovery === "devin-trust" && result
+      ? candidates.filter(
+          ({ row, candidate }) =>
+            actionFailure.attemptedWorkers.includes(row.id) &&
+            isUntrustedWorkspace(candidateReasonOf(candidate)),
+        )
+      : [];
+  // Only attribute a submit-time workspace trust failure to a specific Worker when fresh host
+  // eligibility uniquely identifies it; never substitute the lead's sessionId.
+  const actionTrustTargetId =
+    actionFailure?.failure.recovery === "devin-trust" &&
+    Boolean(result) &&
+    !leadUntrusted &&
+    untrustedAttemptedWorkers.length === 1
+      ? untrustedAttemptedWorkers[0].row.id
+      : undefined;
+  const validTrustTargets = useMemo(() => {
+    const ids = new Set<string>();
+    if (leadTrustTargetId) ids.add(leadTrustTargetId);
+    if (actionTrustTargetId) ids.add(actionTrustTargetId);
+    return ids;
+  }, [leadTrustTargetId, actionTrustTargetId]);
+  useLayoutEffect(() => {
+    validTrustTargetsRef.current = validTrustTargets;
+  }, [validTrustTargets]);
+  const activeTrustFeedback =
+    trustFeedback && validTrustTargets.has(trustFeedback.targetId) ? trustFeedback.text : null;
 
   const renderRecovery = (
     recovery: ProjectAgentRecoveryKind,
     allowManualRetry = false,
     targetLeadId?: string,
+    trustTargetSessionId?: string,
   ) => {
     if (recovery === "connect-terminal" && onConnectTerminal) {
       return (
@@ -558,7 +648,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onConnectTerminal();
           }}
         >
@@ -573,7 +663,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenIntegrations();
           }}
         >
@@ -588,7 +678,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenWorkspaces();
           }}
         >
@@ -603,7 +693,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenLeadPanel(targetLeadId);
           }}
         >
@@ -630,10 +720,15 @@ function WorkerAssignmentDialog({
         </Button>
       );
     }
-    if (recovery === "devin-trust") {
+    if (recovery === "devin-trust" && trustTargetSessionId) {
       return (
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => void openDevinTrust()}>
-          {devinTerminalCopy(locale).trust}
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy || trustOpening}
+          onClick={() => void openTrustTerminal(trustTargetSessionId)}
+        >
+          {trustCopy.trust}
         </Button>
       );
     }
@@ -645,6 +740,7 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
+            setTrustFeedback(null);
             reload();
           }}
         >
@@ -660,6 +756,7 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
+            setTrustFeedback(null);
             reload();
           }}
         >
@@ -674,7 +771,7 @@ function WorkerAssignmentDialog({
   const toolsNotReady = leadEligibility?.toolsReady === false;
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+    <Dialog open onOpenChange={(open) => !open && !busy && closeDialog()}>
       <DialogContent className="sm:max-w-lg" initialFocus={cancel}>
         <DialogHeader className="pr-6">
           <DialogTitle className="flex items-center gap-2">
@@ -714,7 +811,12 @@ function WorkerAssignmentDialog({
             className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
           >
             <span>{actionFailure.failure.phrase}</span>
-            {renderRecovery(actionFailure.failure.recovery, false, actionOwnerLeadId)}
+            {renderRecovery(
+              actionFailure.failure.recovery,
+              false,
+              actionOwnerLeadId,
+              actionTrustTargetId,
+            )}
           </div>
         )}
         {readFailed && (
@@ -819,9 +921,15 @@ function WorkerAssignmentDialog({
             )}
           </div>
         )}
+        {activeTrustFeedback && (
+          <p role="status" className="text-xs leading-5 text-muted-foreground">
+            {activeTrustFeedback}
+          </p>
+        )}
         <DialogFooter>
-          {leadRecovery !== "none" && renderRecovery(leadRecovery, false, leadOwnerLeadId)}
-          <Button ref={cancel} variant="outline" onClick={onClose} disabled={busy}>
+          {leadRecovery !== "none" &&
+            renderRecovery(leadRecovery, false, leadOwnerLeadId, leadTrustTargetId)}
+          <Button ref={cancel} variant="outline" onClick={closeDialog} disabled={busy}>
             {tr("common.cancel")}
           </Button>
           <Button

@@ -698,6 +698,139 @@ describe("inline queue control bay", () => {
   });
 });
 
+describe("composer primary action resume and guard contrast (P31 / U313)", () => {
+  const css = readFileSync(
+    new URL("../../../../packages/session-ui/src/session-composer-input.css", import.meta.url),
+    "utf8",
+  );
+  function parsePlainBlocks(
+    source: string,
+    media?: string,
+  ): Array<{ selector: string; values: Record<string, string>; media?: string }> {
+    const clean = stripComments(source);
+    const result: Array<{ selector: string; values: Record<string, string>; media?: string }> = [];
+    let i = 0;
+    while (i < clean.length) {
+      while (i < clean.length && /\s/.test(clean[i]!)) i++;
+      if (i >= clean.length) break;
+      const headerStart = i;
+      while (i < clean.length && clean[i] !== "{" && clean[i] !== ";") i++;
+      if (i >= clean.length) break;
+      if (clean[i] === ";") {
+        i++;
+        continue;
+      }
+      const header = clean
+        .slice(headerStart, i)
+        .trim()
+        .replace(/\s+/g, " ")
+        .replace(/\(\s+/g, "(")
+        .replace(/\s+\)/g, ")");
+      let depth = 1;
+      const bodyStart = ++i;
+      while (i < clean.length && depth > 0) {
+        if (clean[i] === "{") depth++;
+        else if (clean[i] === "}") depth--;
+        i++;
+      }
+      const body = clean.slice(bodyStart, i - 1);
+      if (header.startsWith("@media")) {
+        result.push(...parsePlainBlocks(body, header.slice("@media".length).trim()));
+      } else if (!header.startsWith("@")) {
+        const values = Object.fromEntries(
+          [...body.matchAll(/([\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]),
+        );
+        result.push({ selector: header, values, media });
+      }
+    }
+    return result;
+  }
+  const allBlocks = parsePlainBlocks(css);
+  const findRule = (selector: string, media?: string) => {
+    const matches = allBlocks.filter(
+      (entry) => entry.selector === selector && entry.media === media,
+    );
+    const last = matches.at(-1);
+    if (!last) throw new Error(`Missing rule ${selector} (media=${media ?? "none"})`);
+    return last.values;
+  };
+
+  it("defines solid light/dark amber ready, cooling, high-contrast AAA, and disabled tokens meeting Spec §5 contrast", () => {
+    const lightReady = findRule('[data-slot="composer-primary-action"][data-kind="resume"]');
+    const darkReady = findRule(
+      ':where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"]',
+    );
+    expect(
+      contrast(color(lightReady.color, {}), color(lightReady["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrast(color(darkReady.color, {}), color(darkReady["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(7);
+
+    const lightCooling = findRule(
+      '[data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"]',
+    );
+    const darkCooling = findRule(
+      ':where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"]',
+    );
+    expect(lightCooling.opacity).toBe("1");
+    expect(darkCooling.opacity).toBe("1");
+    expect(lightCooling.cursor).toBe("default");
+    expect(darkCooling.cursor).toBe("default");
+    expect(
+      contrast(color(lightCooling.color, {}), color(lightCooling["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrast(color(darkCooling.color, {}), color(darkCooling["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const hcMedia = "(prefers-contrast: more)";
+    const hcLightReady = findRule(
+      '[data-slot="composer-primary-action"][data-kind="resume"]',
+      hcMedia,
+    );
+    const hcDarkReady = findRule(
+      ':where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"]',
+      hcMedia,
+    );
+    expect(
+      contrast(color(hcLightReady.color, {}), color(hcLightReady["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      contrast(color(hcDarkReady.color, {}), color(hcDarkReady["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(7);
+
+    const hcLightCooling = findRule(
+      '[data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"]',
+      hcMedia,
+    );
+    const hcDarkCooling = findRule(
+      ':where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-kind="resume"][data-guard="cooling"]',
+      hcMedia,
+    );
+    expect(
+      contrast(color(hcLightCooling.color, {}), color(hcLightCooling["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(7);
+    expect(
+      contrast(color(hcDarkCooling.color, {}), color(hcDarkCooling["--action-background"], {})),
+    ).toBeGreaterThanOrEqual(7);
+
+    const disabledLight = findRule(
+      '[data-slot="composer-primary-action"]:disabled:not([data-guard="cooling"]):not([aria-busy="true"])',
+    );
+    const disabledDark = findRule(
+      ':where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"]:disabled:not([data-guard="cooling"]):not([aria-busy="true"])',
+    );
+    expect(disabledLight.opacity).toBe("1");
+    expect(disabledDark.opacity).toBe("1");
+
+    expect(
+      findRule('[data-slot="composer-resume-guard-ring"]', "(prefers-reduced-motion: reduce)")
+        .display,
+    ).toBe("none");
+  });
+});
+
 for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
   describe(name, () => {
     const get = (token: string) => color(palette[token], palette);

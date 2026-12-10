@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { ArrowUp, LoaderCircle, Square } from "lucide-react";
+import { ArrowUp, LoaderCircle, Play, Square } from "lucide-react";
 import "./session-composer-input.css";
 
 type Attachments = {
@@ -260,34 +260,193 @@ export function ComposerPrimaryAction({
   title = label,
   loading,
   disabled,
+  cooling = false,
   onStop,
+  onResume,
 }: {
-  kind?: "send" | "stop";
+  kind?: "send" | "stop" | "resume";
   label: string;
   title?: string;
   loading?: boolean;
   disabled?: boolean;
+  cooling?: boolean;
   onStop?: () => void;
+  onResume?: () => void;
 }) {
+  const isCooling = kind === "resume" && cooling && !loading;
+  const isDisabled = Boolean(disabled || loading || isCooling);
+  const pointerActiveRef = useRef(false);
+  const touchActiveRef = useRef(false);
+  const holdBlockedRef = useRef(false);
+  const touchHoldLockedRef = useRef(false);
+
+  useEffect(() => {
+    if (isCooling && pointerActiveRef.current) {
+      holdBlockedRef.current = true;
+      if (touchActiveRef.current) touchHoldLockedRef.current = true;
+    }
+  }, [isCooling]);
+
+  useEffect(() => {
+    if (kind !== "resume") {
+      holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
+    }
+  }, [kind]);
+
+  const markPointerDown = (pointerType?: string) => {
+    pointerActiveRef.current = true;
+    const isTouch = pointerType === "touch";
+    if (isTouch) touchActiveRef.current = true;
+    if (isCooling) {
+      holdBlockedRef.current = true;
+      if (isTouch) touchHoldLockedRef.current = true;
+    } else if (kind === "resume" && !isDisabled) {
+      holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
+    }
+  };
+
+  const markTouchStart = () => {
+    pointerActiveRef.current = true;
+    touchActiveRef.current = true;
+    if (isCooling) {
+      holdBlockedRef.current = true;
+      touchHoldLockedRef.current = true;
+    } else if (kind === "resume" && !isDisabled) {
+      holdBlockedRef.current = false;
+      touchHoldLockedRef.current = false;
+    }
+  };
+
+  const markMouseDown = () => {
+    if (touchHoldLockedRef.current) return;
+    pointerActiveRef.current = true;
+    if (isCooling) {
+      holdBlockedRef.current = true;
+    } else if (kind === "resume" && !isDisabled) {
+      holdBlockedRef.current = false;
+    }
+  };
+
   return (
-    <button
-      type={kind === "stop" ? "button" : "submit"}
-      data-slot="composer-primary-action"
-      className="inline-flex size-8 shrink-0 items-center justify-center rounded-full text-white focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 pointer-coarse:size-11"
-      aria-label={label}
-      aria-busy={loading || undefined}
-      title={disabled || loading ? undefined : title}
-      disabled={disabled || loading}
-      onClick={kind === "stop" ? onStop : undefined}
+    <span
+      data-slot="composer-primary-action-shell"
+      className="relative inline-flex shrink-0 items-center justify-center"
+      onPointerDownCapture={(event) => markPointerDown(event.pointerType)}
+      onMouseDownCapture={markMouseDown}
+      onTouchStartCapture={markTouchStart}
+      onPointerUpCapture={() => {
+        pointerActiveRef.current = false;
+      }}
+      onMouseUpCapture={() => {
+        pointerActiveRef.current = false;
+      }}
+      onTouchEndCapture={() => {
+        pointerActiveRef.current = false;
+        touchActiveRef.current = false;
+      }}
+      onTouchCancelCapture={() => {
+        pointerActiveRef.current = false;
+        touchActiveRef.current = false;
+      }}
+      onPointerCancelCapture={() => {
+        pointerActiveRef.current = false;
+        touchActiveRef.current = false;
+      }}
     >
-      {loading ? (
-        <LoaderCircle className="size-4 animate-spin" aria-hidden />
-      ) : kind === "stop" ? (
-        <Square size={16} fill="currentColor" stroke="none" aria-hidden />
-      ) : (
-        <ArrowUp size={20} aria-hidden />
+      {isCooling && (
+        <svg
+          data-slot="composer-resume-guard-ring"
+          aria-hidden="true"
+          viewBox="0 0 38 38"
+          className="pointer-events-none absolute -inset-[3px] size-[calc(100%+6px)]"
+        >
+          <circle
+            cx="19"
+            cy="19"
+            r="17.5"
+            fill="none"
+            strokeWidth="2"
+            data-slot="composer-resume-guard-track"
+          />
+          <circle
+            cx="19"
+            cy="19"
+            r="17.5"
+            fill="none"
+            strokeWidth="2"
+            strokeLinecap="round"
+            pathLength={100}
+            strokeDasharray="100"
+            data-slot="composer-resume-guard-progress"
+          />
+        </svg>
       )}
-    </button>
+      <button
+        type={kind === "send" ? "submit" : "button"}
+        data-slot="composer-primary-action"
+        data-kind={kind}
+        data-guard={isCooling ? "cooling" : undefined}
+        className="inline-flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none pointer-coarse:size-11"
+        aria-label={label}
+        aria-busy={loading || undefined}
+        title={isDisabled ? undefined : title}
+        disabled={isDisabled}
+        onKeyDown={(event) => {
+          if (kind === "send") return;
+          if (event.key !== "Enter" && event.key !== " ") return;
+          if (event.repeat) {
+            event.preventDefault();
+            return;
+          }
+          if (isCooling) {
+            holdBlockedRef.current = true;
+            event.preventDefault();
+          } else if (kind === "resume" && !isDisabled) {
+            holdBlockedRef.current = false;
+            touchHoldLockedRef.current = false;
+          }
+        }}
+        onClick={
+          kind === "stop"
+            ? () => {
+                pointerActiveRef.current = false;
+                touchActiveRef.current = false;
+                onStop?.();
+              }
+            : kind === "resume"
+              ? () => {
+                  pointerActiveRef.current = false;
+                  touchActiveRef.current = false;
+                  if (isDisabled || holdBlockedRef.current) {
+                    holdBlockedRef.current = false;
+                    touchHoldLockedRef.current = false;
+                    return;
+                  }
+                  touchHoldLockedRef.current = false;
+                  onResume?.();
+                }
+              : undefined
+        }
+      >
+        {loading ? (
+          <LoaderCircle className="size-4 animate-spin" aria-hidden />
+        ) : kind === "stop" ? (
+          <Square size={13} fill="currentColor" stroke="none" aria-hidden />
+        ) : kind === "resume" ? (
+          <Play
+            size={15}
+            fill="currentColor"
+            stroke="none"
+            className="translate-x-[1px]"
+            aria-hidden
+          />
+        ) : (
+          <ArrowUp size={20} aria-hidden />
+        )}
+      </button>
+    </span>
   );
 }
 

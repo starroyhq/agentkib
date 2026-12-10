@@ -18,6 +18,8 @@ import {
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
+import { composerTerm } from "./composer-layout-copy";
+import { isQueueResumable } from "./inline-queue-state";
 
 const slotCopy = {
   "zh-CN": {
@@ -128,6 +130,7 @@ export function SessionUnavailableSlot({
   online,
   controlReady,
   hasPendingQueue,
+  queueReadError = false,
   inlineQueueRecovery = false,
   busy,
   locale,
@@ -153,6 +156,7 @@ export function SessionUnavailableSlot({
   online: boolean;
   controlReady: boolean;
   hasPendingQueue?: boolean;
+  queueReadError?: boolean;
   inlineQueueRecovery?: boolean;
   busy: boolean;
   locale: InteractionLocale;
@@ -160,7 +164,7 @@ export function SessionUnavailableSlot({
   noticeReason?: string;
   actionUnavailableReason?: string | null;
   notDispatchedText?: string;
-  notDispatchedActionKind?: "send" | "control";
+  notDispatchedActionKind?: "send" | "control" | "queue-resume";
   showNotDispatched?: boolean;
   onRetrySend?: () => Promise<unknown> | void;
   blocksOutcome?: (action: SessionAction) => boolean;
@@ -181,8 +185,6 @@ export function SessionUnavailableSlot({
   );
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
-  const resumeFeature =
-    capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -206,23 +208,24 @@ export function SessionUnavailableSlot({
     schedule?.paused,
   ]);
   const resuming = resumingScope === scheduleScope;
-  const queuePaused =
-    !inlineQueueRecovery &&
-    showsPausedSessionQueue(schedule, selectedLive) &&
-    access.status === "approved" &&
-    access.device?.advancedControl === true &&
-    (hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed");
+  const queueResumable = isQueueResumable({
+    sessionId,
+    access,
+    live: selectedLive,
+    capabilities,
+    hasPendingQueue,
+    readError: queueReadError,
+  });
+  const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(
     queuePaused &&
     runSessionAction &&
-    access.experimentalEnabled &&
     online &&
     controlReady &&
     !busy &&
     resumingScope === undefined &&
     !writerBlocked &&
-    !blocksOutcome?.("queue-resume") &&
-    resumeFeature?.available === true
+    !blocksOutcome?.("queue-resume")
   );
 
   useEffect(() => {
@@ -336,6 +339,9 @@ export function SessionUnavailableSlot({
   }
 
   if (showNotDispatched) {
+    if (notDispatchedActionKind === "queue-resume" && inlineQueueRecovery) {
+      return <SessionStatusSlot slot="B" tone="red" label={copy.resumeFailed} />;
+    }
     const canRetrySlot =
       Boolean(onRetrySend) && access.status === "approved" && online && !busy && !refreshing;
     const runSlotRetry = async () => {
@@ -376,6 +382,16 @@ export function SessionUnavailableSlot({
         }
       />
     );
+  }
+
+  if (
+    inlineQueueRecovery &&
+    queueResumable &&
+    schedule?.paused === true &&
+    schedule.reason === "usage-limit" &&
+    selectedLive?.usageLimit?.continueAt == null
+  ) {
+    return <SessionStatusSlot slot="B" tone="amber" label={composerTerm(locale, "usageLimited")} />;
   }
 
   return null;

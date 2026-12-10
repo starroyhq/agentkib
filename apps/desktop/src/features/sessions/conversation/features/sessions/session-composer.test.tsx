@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
+import {
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageLimit,
+  sessionProviderDeclaration,
+} from "@agentkib/runtime-protocol";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { useState, type ReactNode } from "react";
 import {
   act,
@@ -19,9 +24,11 @@ import {
   composerAddCopy,
   createComposerAttachmentDrafts,
   sessionContinuationCopy,
+  SessionUnavailableSlot,
   offerNewSessionDraft,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
+import { InlineQueueRecoveryContext } from "../../../../../../../../packages/session-ui/src/conversation/sessions/dsh-queue";
 import { SessionComposer } from "@/features/sessions/conversation/desktop-session-composer";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { sessionCopy } from "../../session-copy";
@@ -1559,5 +1566,1386 @@ describe("composer sending shortcuts", () => {
     expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  });
+});
+
+describe("P31 four-state composer primary action, stop-to-resume guard, and Slot B deduplication", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    doubles.panels = null;
+    doubles.control.mockResolvedValue(true);
+    doubles.runSessionAction.mockResolvedValue({ accepted: true });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  type QueueFixture = {
+    sessionId: string;
+    paused?: boolean;
+    requiresResume?: boolean;
+    data: Array<{ id: string; status: "pending" | "dispatched" | "unknown"; text: string }>;
+  };
+
+  function setupManagedQueueSession({
+    selected = "session",
+    agent = "claude-code",
+    executionMode = "claude-managed",
+    status = "idle",
+    paused = true,
+    reason = "cancelled",
+    includeSchedule = false,
+    continueAt = null,
+    features = {},
+    locale = "en-US",
+    queueData = [{ id: "q-1", status: "pending" as const, text: "Next queued prompt" }],
+  }: {
+    selected?: string;
+    agent?: "claude-code" | "codex" | "devin" | "deepseek-harness";
+    executionMode?: string;
+    status?: string;
+    paused?: boolean;
+    reason?: string;
+    includeSchedule?: boolean;
+    continueAt?: number | null;
+    features?: Record<string, { available: boolean; reason?: string }>;
+    locale?: "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
+    queueData?: QueueFixture["data"];
+  } = {}) {
+    const queueRead = deferred<QueueFixture>();
+    const sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+    const labels = {
+      "zh-CN": { message: "输入消息", send: "发送", stop: "停止" },
+      "zh-Hant": { message: "輸入訊息", send: "傳送", stop: "停止" },
+      "ja-JP": { message: "メッセージ", send: "送信", stop: "停止" },
+      "en-US": { message: "Message", send: "Send", stop: "Stop" },
+    }[locale];
+    doubles.session = {
+      selected,
+      locale,
+      online: true,
+      busy: false,
+      controlReady: true,
+      t: labels as SessionController["t"],
+      current: {
+        id: selected,
+        agent,
+        workspace_id: "workspace",
+      } as SessionController["current"],
+      canSend: status === "idle",
+      canStop: status === "running",
+      control: doubles.control,
+      runSessionAction: doubles.runSessionAction,
+      access: {
+        protocolVersion: 2,
+        status: "approved",
+        experimentalEnabled: true,
+        device: {
+          id: "dev-1",
+          accessMode: "full",
+          send: true,
+          attachments: true,
+          advancedControl: true,
+        },
+      } as SessionController["access"],
+      live: {
+        sessionId: selected,
+        revision: 4,
+        status,
+        executionMode,
+        executionLocation: "agentkib",
+        turnId: status === "running" ? "turn-1" : undefined,
+        sendEnabled: status === "idle",
+        approvals: [],
+        questions: [],
+        ...(includeSchedule
+          ? paused
+            ? { schedule: { paused: true, reason, revision: 4 } }
+            : { schedule: { paused: false, revision: 4 } }
+          : {}),
+        ...(continueAt !== null
+          ? {
+              usageLimit: {
+                agent,
+                message: "Usage limit",
+                kind: "weekly",
+                scope: null,
+                resetsAt: continueAt,
+                continueAt,
+                manual: null,
+                autoContinues: 0,
+              },
+            }
+          : {}),
+      } as unknown as SessionController["live"],
+      capabilities: {
+        sessionId: selected,
+        status,
+        features: {
+          attachments: { available: true },
+          context: { available: true },
+          steer: { available: true },
+          "queue-add": { available: true },
+          "queue-list": { available: true },
+          "queue-delete": { available: true },
+          "queue-resume": { available: paused },
+          "stop-pauses-queue": { available: true },
+          stop: { available: status === "running" },
+          ...features,
+        },
+      } as unknown as SessionController["capabilities"],
+      client: {
+        ...doubles.session.client,
+        sessionQueue,
+      } as unknown as SessionController["client"],
+    };
+    const resolveQueue = async (override?: Partial<QueueFixture>) => {
+      await act(async () => {
+        queueRead.resolve({
+          sessionId: selected,
+          paused,
+          requiresResume: paused,
+          data: queueData,
+          ...override,
+        });
+        await queueRead.promise;
+      });
+    };
+    return { sessionQueue, resolveQueue };
+  }
+
+  it.each([
+    ["zh-CN", "恢复队列", "发送"],
+    ["zh-Hant", "恢復佇列", "傳送"],
+    ["ja-JP", "キューを再開", "送信"],
+    ["en-US", "Resume queue", "Send"],
+  ] as const)(
+    "shows amber ▶ (%s) on idle paused empty draft, switches immediately on draft/attachment/resource/reference, never triggers on Enter, and restores ▶ at 0ms when cleared",
+    async (locale, resumeLabel, sendLabel) => {
+      const { resolveQueue } = setupManagedQueueSession({ locale });
+      const { rerender } = render(<SessionComposer />);
+      await resolveQueue();
+
+      const resumeBtn = screen.getByRole("button", { name: resumeLabel });
+      expect(resumeBtn).toHaveAttribute("data-kind", "resume");
+      expect(resumeBtn).toHaveAttribute("type", "button");
+      expect(resumeBtn).toBeEnabled();
+      expect(resumeBtn).not.toHaveAttribute("data-guard");
+
+      // Empty draft Enter inside textarea must NEVER trigger queue-resume.
+      const input = screen.getByRole("textbox");
+      act(() => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+      // Typing immediately switches ▶ -> ↑ Send; clearing returns to ▶ at 0ms (no cooling guard).
+      act(() => {
+        fireEvent.change(input, { target: { value: "Hello" } });
+      });
+      expect(screen.getByRole("button", { name: sendLabel })).toHaveAttribute("data-kind", "send");
+      expect(screen.queryByRole("button", { name: resumeLabel })).not.toBeInTheDocument();
+
+      act(() => {
+        fireEvent.change(input, { target: { value: "" } });
+      });
+      const restored = screen.getByRole("button", { name: resumeLabel });
+      expect(restored).toBeEnabled();
+      expect(restored).not.toHaveAttribute("data-guard");
+
+      // Attaching a resource switches ▶ -> ↑ (draft is no longer empty).
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Reference file" }));
+      });
+      expect(screen.queryByRole("button", { name: resumeLabel })).not.toBeInTheDocument();
+
+      // Adding a history reference also makes draft non-empty (after resetting resources via new session).
+      const next = setupManagedQueueSession({ selected: "session-ref", locale });
+      doubles.session.historyReferences = [
+        {
+          id: "ref-1",
+          content: "Quoted message",
+          reference: { kind: "message", sessionId: "session-ref", messageId: "m-1" },
+        },
+      ] as unknown as SessionController["historyReferences"];
+      rerender(<SessionComposer />);
+      await next.resolveQueue();
+      expect(screen.queryByRole("button", { name: resumeLabel })).not.toBeInTheDocument();
+
+      // Removing history references restores ▶; explicit click triggers queue-resume.
+      doubles.session.historyReferences = [];
+      rerender(<SessionComposer />);
+      const finalResume = screen.getByRole("button", { name: resumeLabel });
+      expect(finalResume).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(finalResume);
+        await Promise.resolve();
+      });
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    },
+  );
+
+  it.each([
+    {
+      label: "Claude with live.schedule",
+      agent: "claude-code" as const,
+      executionMode: "claude-managed" as const,
+      includeSchedule: true,
+    },
+    {
+      label: "Codex without live.schedule",
+      agent: "codex" as const,
+      executionMode: "codex-managed" as const,
+      includeSchedule: false,
+    },
+  ])(
+    "enforces the 800ms ■ → ▶ cooldown guard on $label, requires a fresh press after cooldown, ignores keyboard repeat, and resets on session switch",
+    async ({ agent, executionMode, includeSchedule }) => {
+      vi.useFakeTimers();
+      try {
+        const { resolveQueue } = setupManagedQueueSession({
+          agent,
+          executionMode,
+          includeSchedule,
+          status: "running",
+          paused: false,
+          features: { "queue-resume": { available: false } },
+        });
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          provider: sessionProviderDeclaration(agent),
+        } as unknown as SessionController["capabilities"];
+        const stopDone = deferred<boolean>();
+        doubles.control.mockReturnValueOnce(stopDone.promise);
+        const { rerender } = render(<SessionComposer />);
+        await resolveQueue({ paused: false, requiresResume: false });
+
+        const stopBtn = screen.getByRole("button", { name: "Stop" });
+        expect(stopBtn).toHaveAttribute("data-kind", "stop");
+
+        // Keyboard repeat on ■ must be ignored.
+        act(() => {
+          fireEvent.keyDown(stopBtn, { key: "Enter", repeat: true });
+        });
+        expect(doubles.control).not.toHaveBeenCalled();
+
+        // Clicking ■ arms the stop-to-resume guard.
+        await act(async () => {
+          fireEvent.click(stopBtn);
+          stopDone.resolve(true);
+          await stopDone.promise;
+        });
+        expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+
+        // Host settles to idle paused queue -> frame 0 immediately renders cooling ▶ (disabled, no title, ring shown).
+        const pausedRead = deferred<QueueFixture>();
+        vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(pausedRead.promise);
+        doubles.session = {
+          ...doubles.session,
+          canSend: true,
+          canStop: false,
+          live: {
+            ...doubles.session.live!,
+            status: "idle",
+            revision: 5,
+            turnId: undefined,
+            sendEnabled: true,
+            ...(includeSchedule
+              ? { schedule: { paused: true, reason: "cancelled", revision: 5 } }
+              : {}),
+          } as unknown as SessionController["live"],
+          capabilities: {
+            ...doubles.session.capabilities!,
+            status: "idle",
+            features: {
+              ...doubles.session.capabilities!.features,
+              stop: { available: false },
+              "queue-resume": { available: true },
+            },
+          } as unknown as SessionController["capabilities"],
+        };
+        rerender(<SessionComposer />);
+        await act(async () => {
+          pausedRead.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q-1", status: "pending", text: "Next queued prompt" }],
+          });
+          await pausedRead.promise;
+        });
+
+        const coolingResume = screen.getByRole("button", { name: "Resume queue" });
+        expect(coolingResume).toHaveAttribute("data-kind", "resume");
+        expect(coolingResume).toHaveAttribute("data-guard", "cooling");
+        expect(coolingResume).toBeDisabled();
+        expect(coolingResume).not.toHaveAttribute("title");
+        expect(
+          document.querySelector('[data-slot="composer-resume-guard-ring"]'),
+        ).toBeInTheDocument();
+
+        // Immediate click and rapid clicks at 200ms and 500ms are blocked.
+        act(() => {
+          fireEvent.click(coolingResume);
+          vi.advanceTimersByTime(200);
+          fireEvent.click(coolingResume);
+          vi.advanceTimersByTime(300);
+          fireEvent.click(coolingResume);
+        });
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        // Pointer pressed at 500ms and released AFTER 800ms must still NOT trigger ▶.
+        const shell = coolingResume.parentElement!;
+        act(() => {
+          fireEvent.pointerDown(shell);
+          vi.advanceTimersByTime(350);
+        });
+        expect(coolingResume).toBeEnabled();
+        expect(coolingResume).not.toHaveAttribute("data-guard");
+        expect(coolingResume).toHaveAttribute("title", "Resume queue");
+        await act(async () => {
+          fireEvent.pointerUp(shell);
+          fireEvent.click(coolingResume);
+          await Promise.resolve();
+        });
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        // Fresh press and release after cooldown triggers queue-resume once.
+        const resumeDone = deferred<{ accepted: boolean }>();
+        doubles.runSessionAction.mockReturnValueOnce(resumeDone.promise);
+        await act(async () => {
+          fireEvent.pointerDown(shell);
+          fireEvent.pointerUp(shell);
+          fireEvent.click(coolingResume);
+          resumeDone.resolve({ accepted: true });
+          await resumeDone.promise;
+        });
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+
+        // Switching sessions during cooling immediately clears cooldown on the next already-paused session.
+        const s2 = setupManagedQueueSession({
+          selected: "session-2",
+          agent,
+          executionMode,
+          includeSchedule,
+          status: "running",
+          paused: false,
+          features: { "queue-resume": { available: false } },
+        });
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          provider: sessionProviderDeclaration(agent),
+        } as unknown as SessionController["capabilities"];
+        const stop2Done = deferred<boolean>();
+        doubles.control.mockReturnValueOnce(stop2Done.promise);
+        rerender(<SessionComposer />);
+        await s2.resolveQueue({ paused: false, requiresResume: false });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+          stop2Done.resolve(true);
+          await stop2Done.promise;
+        });
+        const s2Paused = deferred<QueueFixture>();
+        vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(s2Paused.promise);
+        doubles.session = {
+          ...doubles.session,
+          canSend: true,
+          canStop: false,
+          live: {
+            ...doubles.session.live!,
+            status: "idle",
+            revision: 6,
+            turnId: undefined,
+            ...(includeSchedule
+              ? { schedule: { paused: true, reason: "cancelled", revision: 6 } }
+              : {}),
+          } as unknown as SessionController["live"],
+          capabilities: {
+            ...doubles.session.capabilities!,
+            status: "idle",
+            features: {
+              ...doubles.session.capabilities!.features,
+              stop: { available: false },
+              "queue-resume": { available: true },
+            },
+          } as unknown as SessionController["capabilities"],
+        };
+        rerender(<SessionComposer />);
+        await act(async () => {
+          s2Paused.resolve({
+            sessionId: "session-2",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q-2", status: "pending", text: "S2 item" }],
+          });
+          await s2Paused.promise;
+        });
+        expect(screen.getByRole("button", { name: "Resume queue" })).toHaveAttribute(
+          "data-guard",
+          "cooling",
+        );
+
+        const s3 = setupManagedQueueSession({
+          selected: "session-3",
+          agent,
+          executionMode,
+          includeSchedule,
+          status: "idle",
+          paused: true,
+        });
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          provider: sessionProviderDeclaration(agent),
+        } as unknown as SessionController["capabilities"];
+        rerender(<SessionComposer />);
+        await s3.resolveQueue();
+        const s3Resume = screen.getByRole("button", { name: "Resume queue" });
+        expect(s3Resume).toBeEnabled();
+        expect(s3Resume).not.toHaveAttribute("data-guard");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps full 800ms cooling across an intermediate idle frame with stale snapshot and delayed capabilities or delayed queue re-read", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Claude real-host order: ■ -> busy disabled ↑ -> idle with stale unpaused schedule & capabilities -> paused read arrives -> capabilities arrive later -> ▶ starts full 800ms cooling from zero.
+      const claude = setupManagedQueueSession({
+        selected: "claude-delayed",
+        agent: "claude-code",
+        executionMode: "claude-managed",
+        includeSchedule: true,
+        status: "running",
+        paused: false,
+        features: { "queue-resume": { available: false } },
+      });
+      const stopClaude = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(stopClaude.promise);
+      const { rerender } = render(<SessionComposer />);
+      await claude.resolveQueue({ paused: false, requiresResume: false });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+        stopClaude.resolve(true);
+        await stopClaude.promise;
+      });
+
+      // Busy intermediate frame before idle arrives: button switches to disabled ↑.
+      doubles.session = {
+        ...doubles.session,
+        busy: true,
+        canStop: false,
+      };
+      rerender(<SessionComposer />);
+      expect(document.querySelector('[data-slot="composer-primary-action"]')).toHaveAttribute(
+        "data-kind",
+        "send",
+      );
+
+      // Idle frame arrives before paused schedule and before queue-resume capability updates; post-stop queue read is in flight.
+      const claudePausedRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(claudePausedRead.promise);
+      doubles.session = {
+        ...doubles.session,
+        busy: false,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 5,
+          turnId: undefined,
+          sendEnabled: true,
+          schedule: { paused: false, revision: 4 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "running",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: false, reason: "operation-unavailable" },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+
+      // Post-stop queue read returns paused BEFORE capabilities catch up.
+      await act(async () => {
+        claudePausedRead.resolve({
+          sessionId: "claude-delayed",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-c1", status: "pending", text: "Queued Claude step" }],
+        });
+        await claudePausedRead.promise;
+      });
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+      expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+
+      // Capabilities and paused schedule arrive -> ▶ appears for the first time and must count a full 800ms from zero.
+      const claudeScheduleRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(
+        claudeScheduleRead.promise,
+      );
+      doubles.session = {
+        ...doubles.session,
+        live: {
+          ...doubles.session.live!,
+          revision: 6,
+          schedule: { paused: true, reason: "cancelled", revision: 6 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            "queue-resume": { available: true },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        claudeScheduleRead.resolve({
+          sessionId: "claude-delayed",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-c1", status: "pending", text: "Queued Claude step" }],
+        });
+        await claudeScheduleRead.promise;
+      });
+
+      const claudeResume = screen.getByRole("button", { name: "Resume queue" });
+      expect(claudeResume).toHaveAttribute("data-guard", "cooling");
+      expect(claudeResume).toBeDisabled();
+      act(() => {
+        vi.advanceTimersByTime(799);
+      });
+      expect(claudeResume).toHaveAttribute("data-guard", "cooling");
+      expect(claudeResume).toBeDisabled();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(claudeResume).toBeEnabled();
+      expect(claudeResume).not.toHaveAttribute("data-guard");
+
+      // 2. Non-schedule hosts (DSH without automaticTurn, Codex managed): idle arrives with stale pre-stop snapshot, delayed re-read returns paused -> full 800ms from ▶ first appearing.
+      for (const [id, agent, executionMode] of [
+        ["dsh-delayed", "deepseek-harness", "dsh-follower"],
+        ["codex-delayed", "codex", "codex-managed"],
+      ] as const) {
+        const host = setupManagedQueueSession({
+          selected: id,
+          agent,
+          executionMode,
+          includeSchedule: false,
+          status: "running",
+          paused: false,
+          features: { "queue-resume": { available: false } },
+        });
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          provider: sessionProviderDeclaration(agent),
+        } as unknown as SessionController["capabilities"];
+        const stopHost = deferred<boolean>();
+        doubles.control.mockReturnValueOnce(stopHost.promise);
+        rerender(<SessionComposer />);
+        await host.resolveQueue({ paused: false, requiresResume: false });
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+          stopHost.resolve(true);
+          await stopHost.promise;
+        });
+
+        const delayedRead = deferred<QueueFixture>();
+        vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(delayedRead.promise);
+        doubles.session = {
+          ...doubles.session,
+          canSend: true,
+          canStop: false,
+          live: {
+            ...doubles.session.live!,
+            status: "idle",
+            revision: 5,
+            sendEnabled: true,
+          } as unknown as SessionController["live"],
+          capabilities: {
+            ...doubles.session.capabilities!,
+            status: "idle",
+            features: {
+              ...doubles.session.capabilities!.features,
+              stop: { available: false },
+              "queue-resume": { available: true },
+            },
+          } as unknown as SessionController["capabilities"],
+        };
+        rerender(<SessionComposer />);
+        // Pre-stop snapshot must not clear the guard while the post-stop read is pending.
+        act(() => {
+          vi.advanceTimersByTime(250);
+        });
+        expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+
+        await act(async () => {
+          delayedRead.resolve({
+            sessionId: id,
+            paused: true,
+            requiresResume: true,
+            data: [{ id: `q-${id}`, status: "pending", text: "Delayed paused item" }],
+          });
+          await delayedRead.promise;
+        });
+
+        const resumeBtn = screen.getByRole("button", { name: "Resume queue" });
+        expect(resumeBtn).toHaveAttribute("data-guard", "cooling");
+        expect(resumeBtn).toBeDisabled();
+        act(() => {
+          vi.advanceTimersByTime(799);
+        });
+        expect(resumeBtn).toHaveAttribute("data-guard", "cooling");
+        expect(resumeBtn).toBeDisabled();
+        act(() => {
+          vi.advanceTimersByTime(1);
+        });
+        expect(resumeBtn).toBeEnabled();
+        expect(resumeBtn).not.toHaveAttribute("data-guard");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears an armed stop guard when a new turn starts before ▶ appears so a later system pause is immediately clickable", async () => {
+    vi.useFakeTimers();
+    try {
+      const { resolveQueue } = setupManagedQueueSession({
+        selected: "new-turn-clears-guard",
+        agent: "codex",
+        executionMode: "codex-managed",
+        includeSchedule: false,
+        status: "running",
+        paused: false,
+        features: { "queue-resume": { available: false } },
+      });
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        provider: sessionProviderDeclaration("codex"),
+      } as unknown as SessionController["capabilities"];
+      const stopDone = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(stopDone.promise);
+      const { rerender } = render(<SessionComposer />);
+      await resolveQueue({ paused: false, requiresResume: false });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+        stopDone.resolve(true);
+        await stopDone.promise;
+      });
+
+      // Settles idle with paused pending queue, but queue-resume is unavailable so ▶ does not appear and guard stays armed.
+      const unconfirmedPaused = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(
+        unconfirmedPaused.promise,
+      );
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 5,
+          turnId: undefined,
+          sendEnabled: true,
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: false, reason: "control-outcome-unconfirmed" },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        unconfirmedPaused.resolve({
+          sessionId: "new-turn-clears-guard",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-1", status: "pending", text: "Paused while unconfirmed" }],
+        });
+        await unconfirmedPaused.promise;
+      });
+      expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+
+      // A new turn starts -> startedNewTurn clears the armed stop guard.
+      const runningAgainRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(runningAgainRead.promise);
+      doubles.session = {
+        ...doubles.session,
+        canSend: false,
+        canStop: true,
+        live: {
+          ...doubles.session.live!,
+          status: "running",
+          revision: 6,
+          turnId: "turn-2",
+          sendEnabled: false,
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "running",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: true },
+            "queue-resume": { available: false },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        runningAgainRead.resolve({
+          sessionId: "new-turn-clears-guard",
+          paused: false,
+          requiresResume: false,
+          data: [{ id: "q-1", status: "pending", text: "Still queued" }],
+        });
+        await runningAgainRead.promise;
+      });
+
+      // The new turn ends in a system auto-pause (without clicking ■) -> ▶ is immediately clickable at 0ms.
+      const laterSystemPause = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(laterSystemPause.promise);
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 7,
+          turnId: undefined,
+          sendEnabled: true,
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: true },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        laterSystemPause.resolve({
+          sessionId: "new-turn-clears-guard",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-1", status: "pending", text: "Paused by host limit" }],
+        });
+        await laterSystemPause.promise;
+      });
+
+      const resumeNow = screen.getByRole("button", { name: "Resume queue" });
+      expect(resumeNow).toBeEnabled();
+      expect(resumeNow).not.toHaveAttribute("data-guard");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never shows ▶ on older hosts without stop-pauses-queue, native queues without queue-resume, unconfirmed host queues, or usage-limit auto-continue", async () => {
+    // 1. Older host (no stop-pauses-queue) -> composer stays disabled ↑, queue card keeps its standalone Resume button.
+    const older = setupManagedQueueSession({
+      selected: "older",
+      features: { "stop-pauses-queue": { available: false }, "queue-resume": { available: true } },
+    });
+    const { rerender } = render(<SessionComposer />);
+    await older.resolveQueue();
+    const olderPrimary = document.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(olderPrimary).toHaveAttribute("data-kind", "send");
+    expect(olderPrimary).toBeDisabled();
+    expect(
+      within(screen.getByRole("region", { name: "Queued messages" })).getByRole("button", {
+        name: "Resume queue",
+      }),
+    ).toBeEnabled();
+
+    // 2. Native queues (Codex follower / DSH native / Claude terminal) without queue-resume -> disabled ↑.
+    for (const [id, agent, executionMode] of [
+      ["codex-native", "codex", "codex-follower"],
+      ["dsh-native", "deepseek-harness", "dsh-follower"],
+      ["claude-term", "claude-code", "claude-follower"],
+    ] as const) {
+      setupManagedQueueSession({
+        selected: id,
+        agent,
+        executionMode,
+        features: {
+          "stop-pauses-queue": { available: false },
+          "queue-resume": { available: false },
+        },
+      });
+      rerender(<SessionComposer />);
+      expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    }
+
+    // 3. Unconfirmed host queue (stop-pauses-queue true, queue-resume false) -> disabled ↑.
+    const unconfirmed = setupManagedQueueSession({
+      selected: "unconfirmed",
+      reason: "control-outcome-unconfirmed",
+      features: {
+        "stop-pauses-queue": { available: true },
+        "queue-resume": { available: false, reason: "control-outcome-unconfirmed" },
+      },
+    });
+    rerender(<SessionComposer />);
+    await unconfirmed.resolveQueue();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // 4. Usage-limit with continueAt != null -> disabled ↑ (queue card stays amber).
+    const quotaWait = setupManagedQueueSession({
+      selected: "quota-wait",
+      reason: "usage-limit",
+      includeSchedule: true,
+      continueAt: Date.now() + 60_000,
+      features: { "stop-pauses-queue": { available: true }, "queue-resume": { available: true } },
+    });
+    rerender(<SessionComposer />);
+    await quotaWait.resolveQueue();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+
+  it("keeps Slot B deduplicated steadily while typing and restores Slot B Resume only when the composer is replaced", async () => {
+    const { resolveQueue } = setupManagedQueueSession({
+      locale: "zh-CN",
+      reason: "cancelled",
+      includeSchedule: true,
+    });
+    function Harness({ locked = false }: { locked?: boolean }) {
+      const [inlineRecovery, setInlineRecovery] = useState<string>();
+      const s = doubles.session as SessionController;
+      return (
+        <div>
+          <SessionUnavailableSlot
+            sessionId={s.selected}
+            access={s.access!}
+            live={s.live}
+            capabilities={s.capabilities}
+            client={s.client}
+            online={s.online}
+            controlReady={s.controlReady}
+            hasPendingQueue
+            inlineQueueRecovery={inlineRecovery === s.selected}
+            busy={s.busy}
+            locale={s.locale}
+            refresh={async () => undefined}
+            runSessionAction={s.runSessionAction}
+          />
+          <InlineQueueRecoveryContext value={setInlineRecovery}>
+            <SessionComposer
+              renderWriteLock={
+                locked ? () => <div data-testid="lock-card">写入锁定</div> : undefined
+              }
+            />
+          </InlineQueueRecoveryContext>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness />);
+    await resolveQueue();
+
+    // Composer visible + paused -> ▶ in composer, NO Slot B Resume button.
+    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+
+    // Typing switches ▶ -> ↑, but Slot B MUST NOT pop out a duplicate Resume button.
+    const input = screen.getByRole("textbox", { name: "输入消息" });
+    act(() => {
+      fireEvent.change(input, { target: { value: "Typing a draft" } });
+    });
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+
+    // Composer replaced by write-lock card -> Slot B immediately surfaces its single Resume button.
+    rerender(<Harness locked />);
+    expect(screen.getByTestId("lock-card")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
+
+    // Special pause reason with composer visible keeps Slot B reason copy without a duplicate Resume button.
+    act(() => {
+      fireEvent.change(input, { target: { value: "" } });
+    });
+    const authPaused = setupManagedQueueSession({
+      selected: "auth-paused",
+      locale: "zh-CN",
+      reason: "claude-auth-failed",
+      includeSchedule: true,
+    });
+    doubles.session.live = {
+      ...doubles.session.live!,
+      reason: "claude-auth-failed",
+    } as unknown as SessionController["live"];
+    rerender(<Harness locked={false} />);
+    await authPaused.resolveQueue();
+    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.getByText("未登录")).toBeVisible();
+  });
+
+  it("shows the delayed busy spinner on ▶ only when queue-resume stays in flight for 300ms (U44)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { resolveQueue } = setupManagedQueueSession({ selected: "busy-resume" });
+      const pending = deferred<{ accepted: boolean }>();
+      doubles.runSessionAction.mockReturnValueOnce(pending.promise);
+      render(<SessionComposer />);
+      await resolveQueue();
+
+      const btn = screen.getByRole("button", { name: "Resume queue" });
+      act(() => {
+        fireEvent.click(btn);
+      });
+      expect(btn).toBeDisabled();
+      expect(btn).not.toHaveAttribute("aria-busy");
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(btn).toHaveAttribute("aria-busy", "true");
+
+      await act(async () => {
+        pending.resolve({ accepted: true });
+        await pending.promise;
+      });
+      expect(btn).not.toHaveAttribute("aria-busy");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the stop-to-resume guard when ■ settles to idle without pausing (or stop returns false) so a later system auto-pause is 0ms", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Running with empty queue -> click ■ -> settles idle unpaused -> 60s later system usage-limit pauses -> ▶ is 0ms clickable.
+      const { resolveQueue } = setupManagedQueueSession({
+        selected: "empty-stop",
+        status: "running",
+        paused: false,
+        queueData: [],
+        features: { "queue-resume": { available: false } },
+      });
+      const stopDone = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(stopDone.promise);
+      const { rerender } = render(<SessionComposer />);
+      await resolveQueue({ paused: false, requiresResume: false, data: [] });
+
+      const stopBtn = screen.getByRole("button", { name: "Stop" });
+      await act(async () => {
+        fireEvent.click(stopBtn);
+        stopDone.resolve(true);
+        await stopDone.promise;
+      });
+
+      const emptyIdleRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(emptyIdleRead.promise);
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 5,
+          sendEnabled: true,
+          schedule: { paused: false, revision: 5 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: false },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        emptyIdleRead.resolve({
+          sessionId: "empty-stop",
+          paused: false,
+          requiresResume: false,
+          data: [],
+        });
+        await emptyIdleRead.promise;
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+
+      // Another device enqueues 1 item and host auto-pauses on usage-limit (no continueAt).
+      const autoPauseRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(autoPauseRead.promise);
+      doubles.session = {
+        ...doubles.session,
+        live: {
+          ...doubles.session.live!,
+          revision: 6,
+          schedule: { paused: true, reason: "usage-limit", revision: 6 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          features: {
+            ...doubles.session.capabilities!.features,
+            "queue-resume": { available: true },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        autoPauseRead.resolve({
+          sessionId: "empty-stop",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-remote", status: "pending", text: "Enqueued from phone" }],
+        });
+        await autoPauseRead.promise;
+      });
+
+      const resumeNow = screen.getByRole("button", { name: "Resume queue" });
+      expect(resumeNow).toBeEnabled();
+      expect(resumeNow).not.toHaveAttribute("data-guard");
+
+      // 2. Rejected stop (control("stop") resolves false) also disarms immediately.
+      const rejected = setupManagedQueueSession({
+        selected: "rejected-stop",
+        status: "running",
+        paused: false,
+        features: { "queue-resume": { available: false } },
+      });
+      const rejectStop = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(rejectStop.promise);
+      rerender(<SessionComposer />);
+      await rejected.resolveQueue({ paused: false, requiresResume: false });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+        rejectStop.resolve(false);
+        await rejectStop.promise;
+      });
+      const laterPause = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(laterPause.promise);
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 7,
+          sendEnabled: true,
+          schedule: { paused: true, reason: "usage-limit", revision: 7 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: true },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        laterPause.resolve({
+          sessionId: "rejected-stop",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-later", status: "pending", text: "Queued item" }],
+        });
+        await laterPause.promise;
+      });
+      const resumeAfterRejected = screen.getByRole("button", { name: "Resume queue" });
+      expect(resumeAfterRejected).toBeEnabled();
+      expect(resumeAfterRejected).not.toHaveAttribute("data-guard");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("blocks Chromium touch-hold across cooldown end including synthesized mouse events, then allows a fresh touch tap", async () => {
+    vi.useFakeTimers();
+    try {
+      const { resolveQueue } = setupManagedQueueSession({
+        selected: "touch-guard",
+        status: "running",
+        paused: false,
+        features: { "queue-resume": { available: false } },
+      });
+      const stopDone = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(stopDone.promise);
+      const { rerender } = render(<SessionComposer />);
+      await resolveQueue({ paused: false, requiresResume: false });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+        stopDone.resolve(true);
+        await stopDone.promise;
+      });
+
+      const pausedRead = deferred<QueueFixture>();
+      vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(pausedRead.promise);
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 5,
+          sendEnabled: true,
+          schedule: { paused: true, reason: "cancelled", revision: 5 },
+        } as unknown as SessionController["live"],
+        capabilities: {
+          ...doubles.session.capabilities!,
+          status: "idle",
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: true },
+          },
+        } as unknown as SessionController["capabilities"],
+      };
+      rerender(<SessionComposer />);
+      await act(async () => {
+        pausedRead.resolve({
+          sessionId: "touch-guard",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q-1", status: "pending", text: "Touch guarded prompt" }],
+        });
+        await pausedRead.promise;
+      });
+
+      const resumeBtn = screen.getByRole("button", { name: "Resume queue" });
+      const shell = resumeBtn.parentElement!;
+      expect(resumeBtn).toHaveAttribute("data-guard", "cooling");
+
+      // Exact Chromium touch sequence: pointerdown(touch) + touchstart during cooling -> unlock -> pointerup + touchend -> synthesized mousedown/mouseup/click on button.
+      act(() => {
+        vi.advanceTimersByTime(44);
+        fireEvent.pointerDown(shell, { pointerType: "touch" });
+        fireEvent.touchStart(shell);
+        vi.advanceTimersByTime(780);
+      });
+      expect(resumeBtn).toBeEnabled();
+      expect(resumeBtn).not.toHaveAttribute("data-guard");
+
+      act(() => {
+        fireEvent.pointerUp(shell, { pointerType: "touch" });
+        fireEvent.touchEnd(shell);
+        fireEvent.mouseDown(resumeBtn);
+        fireEvent.mouseUp(resumeBtn);
+        fireEvent.click(resumeBtn);
+      });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+      // Fresh touch tap after release dispatches queue-resume once.
+      const resumeDone = deferred<{ accepted: boolean }>();
+      doubles.runSessionAction.mockReturnValueOnce(resumeDone.promise);
+      await act(async () => {
+        fireEvent.pointerDown(shell, { pointerType: "touch" });
+        fireEvent.touchStart(shell);
+        fireEvent.pointerUp(shell, { pointerType: "touch" });
+        fireEvent.touchEnd(shell);
+        fireEvent.mouseDown(resumeBtn);
+        fireEvent.mouseUp(resumeBtn);
+        fireEvent.click(resumeBtn);
+        resumeDone.resolve({ accepted: true });
+        await resumeDone.promise;
+      });
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents default on repeated Enter and Space keyDown directly on ▶ and ■", async () => {
+    const { resolveQueue } = setupManagedQueueSession({ selected: "repeat-keys" });
+    render(<SessionComposer />);
+    await resolveQueue();
+
+    const resumeBtn = screen.getByRole("button", { name: "Resume queue" });
+    const enterRepeat = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const spaceRepeat = new KeyboardEvent("keydown", {
+      key: " ",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      resumeBtn.dispatchEvent(enterRepeat);
+      resumeBtn.dispatchEvent(spaceRepeat);
+    });
+    expect(enterRepeat.defaultPrevented).toBe(true);
+    expect(spaceRepeat.defaultPrevented).toBe(true);
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["codex", "codex-managed"],
+    ["deepseek-harness", "dsh-follower"],
+  ] as const)(
+    "shows enabled amber ▶ for host-managed %s queue (%s) using actual provider declarations with registered resume action",
+    async (agent, executionMode) => {
+      const { resolveQueue } = setupManagedQueueSession({
+        selected: `host-${agent}`,
+        agent,
+        executionMode,
+      });
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        provider: sessionProviderDeclaration(agent),
+      } as unknown as SessionController["capabilities"];
+      render(<SessionComposer />);
+      await resolveQueue();
+
+      const primary = document.querySelector<HTMLButtonElement>(
+        '[data-slot="composer-primary-action"]',
+      )!;
+      expect(primary).toHaveAttribute("data-kind", "resume");
+      expect(primary).toBeEnabled();
+    },
+  );
+
+  it("never shows ▶ when the provider static queue actions omit resume even if session capabilities advertise queue-resume", async () => {
+    const codexWithoutResume = sessionProviderDeclaration("codex")!;
+    const { resolveQueue } = setupManagedQueueSession({
+      selected: "codex-unregistered-resume",
+      agent: "codex",
+      executionMode: "codex-managed",
+      features: { "stop-pauses-queue": { available: true }, "queue-resume": { available: true } },
+    });
+    doubles.session.capabilities = {
+      ...doubles.session.capabilities!,
+      provider: {
+        ...codexWithoutResume,
+        queue: {
+          actions: codexWithoutResume.queue!.actions.filter((action) => action !== "resume"),
+        },
+      },
+    } as unknown as SessionController["capabilities"];
+    render(<SessionComposer />);
+    await resolveQueue();
+
+    const primary = document.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(primary).toHaveAttribute("data-kind", "send");
+    expect(primary).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  });
+
+  it("never shows ▶ on non-managed surfaces even when host capabilities include stop-pauses-queue and queue-resume", async () => {
+    setupManagedQueueSession({
+      selected: "codex-ops-only",
+      agent: "codex",
+      executionMode: "codex-follower",
+      features: { "stop-pauses-queue": { available: true }, "queue-resume": { available: true } },
+    });
+    doubles.session.capabilities = {
+      ...doubles.session.capabilities!,
+      provider: sessionProviderDeclaration("codex"),
+    } as unknown as SessionController["capabilities"];
+    render(<SessionComposer />);
+
+    const primary = document.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(primary).toHaveAttribute("data-kind", "send");
+    expect(primary).toBeDisabled();
+  });
+
+  it("does not dispatch ▶ while the first queue read is pending or after invalidation until the fresh read resolves", async () => {
+    const firstRead = deferred<QueueFixture>();
+    const secondRead = deferred<QueueFixture>();
+    const sessionQueue = vi
+      .fn()
+      .mockReturnValueOnce(firstRead.promise)
+      .mockReturnValueOnce(secondRead.promise);
+    setupManagedQueueSession({ selected: "freshness-guard" });
+    doubles.session.client = {
+      ...doubles.session.client,
+      sessionQueue,
+    } as unknown as SessionController["client"];
+
+    render(<SessionComposer />);
+
+    // 1. Before first queue read settles, ▶ is not clickable and clicking primary cannot dispatch queue-resume.
+    const beforeRead = document.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(beforeRead).toBeDisabled();
+    fireEvent.click(beforeRead);
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+    // 2. First read resolves -> ▶ becomes enabled.
+    await act(async () => {
+      firstRead.resolve({
+        sessionId: "freshness-guard",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-1", status: "pending", text: "Fresh item" }],
+      });
+      await firstRead.promise;
+    });
+    const freshBtn = screen.getByRole("button", { name: "Resume queue" });
+    expect(freshBtn).toBeEnabled();
+
+    // 3. Queue invalidation marks snapshot stale while re-read is in flight -> ▶ is disabled until re-read finishes.
+    act(() => {
+      publishSessionInvalidation(doubles.session.client!, "freshness-guard", ["queue"]);
+    });
+    expect(screen.getByRole("button", { name: "Resume queue" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Resume queue" }));
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+    await act(async () => {
+      secondRead.resolve({
+        sessionId: "freshness-guard",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-1", status: "pending", text: "Fresh item" }],
+      });
+      await secondRead.promise;
+    });
+    expect(screen.getByRole("button", { name: "Resume queue" })).toBeEnabled();
   });
 });

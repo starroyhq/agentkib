@@ -37,6 +37,7 @@ import { nativeAppControlsSession } from "../../agents/codex/settings-ownership"
 import { composerSettingsStatus } from "./composer-layout-copy";
 import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
 import { blockedWhileCompacting } from "./session-activity";
+import { sessionStopPausesQueue } from "./inline-queue-state";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionDeleteDetail } from "../../agents/session-delete-copy";
@@ -126,8 +127,15 @@ export function SessionTools({
   const explainReason = (reason?: string) => sessionReason(locale, reason, kind, unavailableReason);
   const agentCopy = sessionAgentCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
+  const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const registeredQueue =
-    current?.id === selected ? registeredSessionQueue(current.agent, provider) : undefined;
+    current?.id === selected
+      ? registeredSessionQueue(
+          current.agent,
+          provider,
+          stopPausesQueue && live?.sessionId === selected ? live.executionMode : undefined,
+        )
+      : undefined;
   const operationsQueue =
     provider?.operations.execution && registeredQueue?.surface === "operations"
       ? registeredQueue
@@ -579,27 +587,30 @@ export function SessionTools({
                   </Button>
                 </OperationRow>
               )}
-              <OperationRow className="flex-wrap gap-2">
-                {queuePaused && (
-                  <span
-                    role="status"
-                    className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
-                  >
-                    {agentCopy.queuePaused}
-                  </span>
-                )}
-                {actionButton(
-                  `queue-${queuePauseAction}`,
-                  queuePauseAction === "resume" ? agentCopy.resumeQueue : agentCopy.pauseQueue,
-                  {},
-                  queueActionAllowed(queuePauseAction) &&
-                    !!queue &&
-                    (queuePauseAction === "resume"
-                      ? queuePaused
-                      : !queuePaused && queue.data.length > 0),
-                  "sm",
-                )}
-              </OperationRow>
+              {(queuePaused || !stopPausesQueue) && (
+                <OperationRow className="flex-wrap gap-2">
+                  {queuePaused && (
+                    <span
+                      role="status"
+                      className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
+                    >
+                      {agentCopy.queuePaused}
+                    </span>
+                  )}
+                  {!stopPausesQueue &&
+                    actionButton(
+                      `queue-${queuePauseAction}`,
+                      queuePauseAction === "resume" ? agentCopy.resumeQueue : agentCopy.pauseQueue,
+                      {},
+                      queueActionAllowed(queuePauseAction) &&
+                        !!queue &&
+                        (queuePauseAction === "resume"
+                          ? queuePaused
+                          : !queuePaused && queue.data.length > 0),
+                      "sm",
+                    )}
+                </OperationRow>
+              )}
               {queueError && (
                 <OperationRow>
                   <p role="status">{queueError}</p>

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationEvent } from "@agentkib/web-client";
+import { ApiError, type ConversationEvent } from "@agentkib/web-client";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
@@ -1422,6 +1422,358 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     ).toEqual(["prompt", "Read", "claude-update", "Write", "final-answer"]);
   },
 );
+
+describe("P31 paired Web inline queue and four-state composer primary action", () => {
+  it("moves whole-queue resume into the composer ▶, removes the queue left bay, keeps Slot B deduplicated while typing, and hands off to Slot B when read-only", async () => {
+    let resolveResume!: (value: { accepted: boolean }) => void;
+    const resumePromise = new Promise<{ accepted: boolean }>((resolve) => {
+      resolveResume = resolve;
+    });
+    const runSessionAction = vi.fn(() => resumePromise);
+    let draftMessage = "";
+    const queueItems = [{ id: "web-q-1", status: "pending", text: "Deploy paired web build" }];
+    const queueRead = vi.fn(async () => ({
+      sessionId: "first",
+      paused: true,
+      requiresResume: true,
+      data: queueItems,
+    }));
+    const webClient = { sessionQueue: queueRead };
+
+    function buildState(overrides: Record<string, unknown> = {}) {
+      return {
+        ...state,
+        online: true,
+        controlReady: true,
+        busy: false,
+        canSend: true,
+        canStop: false,
+        message: draftMessage,
+        setMessage: (next: string) => {
+          draftMessage = next;
+        },
+        current: { ...state.current!, agent: "claude-code" },
+        access: {
+          ...state.access!,
+          status: "approved",
+          experimentalEnabled: true,
+          device: { id: "device", accessMode: "full", advancedControl: true, send: true },
+        },
+        live: {
+          sessionId: "first",
+          executionMode: "claude-managed",
+          status: "idle",
+          revision: 4,
+          sendEnabled: true,
+          approvals: [],
+          schedule: { paused: true, reason: "cancelled", revision: 4 },
+        },
+        capabilities: {
+          sessionId: "first",
+          status: "idle",
+          features: {
+            "queue-list": { available: true },
+            "queue-delete": { available: true },
+            "queue-pause": { available: false },
+            "queue-resume": { available: true },
+            "stop-pauses-queue": { available: true },
+          },
+        },
+        client: webClient,
+        runSessionAction,
+        ...overrides,
+      } as unknown as ReturnType<typeof useSession>;
+    }
+
+    state = buildState();
+    const { container, rerender } = render(<SessionReader />);
+    const resumeBtn = await screen.findByRole("button", { name: "恢复队列" });
+    expect(resumeBtn).toHaveAttribute("data-kind", "resume");
+    expect(resumeBtn).toHaveAttribute("type", "button");
+    expect(resumeBtn).toBeEnabled();
+
+    // Queue card has NO left control bay and NO whole-queue Pause/Resume button; amber paused tone + index 1.
+    const queueRegion = screen.getByRole("region", { name: "待发队列" });
+    expect(queueRegion).toHaveAttribute("data-tone", "paused");
+    expect(queueRegion.querySelector(".inline-queue-control")).toBeNull();
+    expect(within(queueRegion).queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(within(queueRegion).queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
+    expect(queueRegion.querySelector(".inline-queue-number")).toHaveTextContent("1");
+
+    // Slot B does NOT render a duplicate Resume button.
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+
+    // Empty draft Enter inside textarea does NOT trigger queue-resume.
+    const editor = screen.getByRole("textbox");
+    act(() => {
+      fireEvent.keyDown(editor, { key: "Enter" });
+    });
+    expect(runSessionAction).not.toHaveBeenCalled();
+
+    // Typing switches ▶ -> ↑ without Slot B popping out a Resume button.
+    draftMessage = "New web message";
+    state = buildState();
+    rerender(<SessionReader />);
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(container.querySelector('[data-slot="composer-primary-action"]')).toHaveAttribute(
+      "data-kind",
+      "send",
+    );
+
+    // Clearing draft restores ▶; clicking ▶ calls queue-resume.
+    draftMessage = "";
+    state = buildState();
+    rerender(<SessionReader />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "恢复队列" }));
+      resolveResume({ accepted: true });
+      await resumePromise;
+    });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+
+    // When the paired Web composer is replaced by read-only footer, Slot B shows the single Resume button.
+    state = buildState({
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: { id: "device", accessMode: "limited", advancedControl: true, send: false },
+      },
+    });
+    rerender(<SessionReader />);
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+  });
+
+  it("handles Slot B cleanly for queue-resume refusal, first queue read failure, and usage-limit pause without continueAt", async () => {
+    const baseState = (overrides: Record<string, unknown> = {}) =>
+      ({
+        ...state,
+        online: true,
+        controlReady: true,
+        busy: false,
+        canSend: true,
+        canStop: false,
+        message: "",
+        setMessage: vi.fn(),
+        current: { ...state.current!, agent: "claude-code" },
+        access: {
+          ...state.access!,
+          status: "approved",
+          experimentalEnabled: true,
+          device: { id: "device", accessMode: "full", advancedControl: true, send: true },
+        },
+        live: {
+          sessionId: "first",
+          executionMode: "claude-managed",
+          status: "idle",
+          revision: 4,
+          sendEnabled: true,
+          approvals: [],
+          schedule: { paused: true, reason: "cancelled", revision: 4 },
+        },
+        capabilities: {
+          sessionId: "first",
+          status: "idle",
+          features: {
+            "queue-list": { available: true },
+            "queue-delete": { available: true },
+            "queue-resume": { available: true },
+            "stop-pauses-queue": { available: true },
+          },
+        },
+        runSessionAction: vi.fn(async () => ({ accepted: false })),
+        ...overrides,
+      }) as unknown as ReturnType<typeof useSession>;
+
+    // 1. Deterministic queue-resume refusal: Slot B shows short "恢复失败" WITHOUT a duplicate Retry/Resume button; ▶ stays clickable.
+    let resolveOk!: (value: {
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }) => void;
+    const okRead = new Promise<{
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }>((resolve) => {
+      resolveOk = resolve;
+    });
+    const okClient = { sessionQueue: vi.fn(() => okRead) };
+    state = baseState({
+      notice: "notDispatched",
+      noticeSource: "queue-resume",
+      canRetryNotDispatchedAction: true,
+      retryNotDispatchedAction: vi.fn(),
+      client: okClient,
+    });
+    const view = render(<SessionReader />);
+    await act(async () => {
+      resolveOk({
+        sessionId: "first",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-1", status: "pending", text: "Paused web task" }],
+      });
+      await okRead;
+    });
+    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+    expect(screen.getByText("恢复失败")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+
+    // 2. usage-limit pause without continueAt: Slot B shows short "用量受限" WITHOUT a Resume button while ▶ stays enabled.
+    state = baseState({
+      notice: undefined,
+      noticeSource: undefined,
+      canRetryNotDispatchedAction: false,
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        revision: 5,
+        sendEnabled: true,
+        approvals: [],
+        schedule: { paused: true, reason: "usage-limit", revision: 5 },
+      },
+      client: okClient,
+    });
+    view.rerender(<SessionReader />);
+    await act(async () => {
+      await okRead;
+    });
+    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+    expect(screen.getByText("用量受限")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    view.unmount();
+
+    // 3. First queue read fails with retryable 503 (no cached rows): inline queue shows Retry and Slot B does NOT show Resume.
+    let rejectRetryable!: (error: Error) => void;
+    const retryableRead = new Promise<never>((_, reject) => {
+      rejectRetryable = reject;
+    });
+    state = baseState({
+      client: { sessionQueue: vi.fn(() => retryableRead) },
+    });
+    const retryView = render(<SessionReader />);
+    await act(async () => {
+      rejectRetryable(new ApiError(503, "unavailable"));
+      await retryableRead.catch(() => undefined);
+    });
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    retryView.unmount();
+
+    // 4. First queue read fails with non-retryable 409 queue_too_large: composer stays disabled ↑ and Slot B MUST NOT expose Resume.
+    let rejectOversized!: (error: Error) => void;
+    const oversizedRead = new Promise<never>((_, reject) => {
+      rejectOversized = reject;
+    });
+    state = baseState({
+      client: { sessionQueue: vi.fn(() => oversizedRead) },
+    });
+    const oversizedView = render(<SessionReader />);
+    await act(async () => {
+      rejectOversized(new ApiError(409, "queue_too_large"));
+      await oversizedRead.catch(() => undefined);
+    });
+    const oversizedPrimary = oversizedView.container.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(oversizedPrimary).toHaveAttribute("data-kind", "send");
+    expect(oversizedPrimary).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    oversizedView.unmount();
+
+    // 5. Read-only replaced composer (limited device, send: false): first read 409 hides Slot B Resume;
+    //    switching to a scope with a confirmed pending read still surfaces the sole Slot B Resume.
+    let rejectLimited!: (error: Error) => void;
+    const limitedRead = new Promise<never>((_, reject) => {
+      rejectLimited = reject;
+    });
+    const limitedQueue = vi.fn(() => limitedRead);
+    state = baseState({
+      access: {
+        ...state.access!,
+        device: { id: "limited", accessMode: "limited", advancedControl: true, send: false },
+      },
+      capabilities: {
+        ...state.capabilities,
+        features: {
+          ...state.capabilities!.features,
+          "stop-pauses-queue": { available: false },
+        },
+      },
+      client: { sessionQueue: limitedQueue },
+    });
+    const limitedView = render(<SessionReader />);
+    expect(limitedQueue).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      rejectLimited(new ApiError(409, "queue_too_large"));
+      await limitedRead.catch(() => undefined);
+    });
+    expect(limitedView.container.querySelector('[data-slot="composer-primary-action"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+
+    // Control: another session/revision scope with a successful read returning pending items shows sole Slot B Resume.
+    let resolveConfirmed!: (value: {
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }) => void;
+    const confirmedRead = new Promise<{
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }>((resolve) => {
+      resolveConfirmed = resolve;
+    });
+    state = baseState({
+      access: {
+        ...state.access!,
+        device: { id: "limited", accessMode: "limited", advancedControl: true, send: false },
+      },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        revision: 6,
+        sendEnabled: true,
+        approvals: [],
+        schedule: { paused: true, reason: "cancelled", revision: 6 },
+      },
+      capabilities: {
+        ...state.capabilities,
+        features: {
+          ...state.capabilities!.features,
+          "stop-pauses-queue": { available: false },
+        },
+      },
+      client: { sessionQueue: vi.fn(() => confirmedRead) },
+    });
+    limitedView.rerender(<SessionReader />);
+    await act(async () => {
+      resolveConfirmed({
+        sessionId: "first",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-limited", status: "pending", text: "Paused pending item" }],
+      });
+      await confirmedRead;
+    });
+    expect(limitedView.container.querySelector('[data-slot="composer-primary-action"]')).toBeNull();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
+  });
+});
 
 it("resolves authorized Worker titles in Web SessionReader and quietly falls back to worker-N when missing from the catalog", () => {
   state = {

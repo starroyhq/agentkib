@@ -37,10 +37,71 @@ type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
 
 /** Max priority items (realtime approvals/questions + P13 todos) rendered before the overflow link. */
 export const MAX_POPOVER_PRIORITY_ITEMS = 4;
+/** Minimum priority slots reserved for realtime needsYou items whenever any exist. */
+const MIN_RESERVED_NEEDS_YOU_SLOTS = 1;
 /** Hard cap for unread results rendered in the popover (no long scroll list). */
 export const MAX_POPOVER_REVIEW_ITEMS = 3;
 /** Max running rows shown when the user expands the 1-line in-progress summary. */
 export const MAX_POPOVER_RUNNING_PREVIEW = 3;
+
+function isRealtimeNeed(need?: HomeListNeed): boolean {
+  return need === "approval" || need === "question";
+}
+
+/**
+ * Allocates the 4 priority slots between pinned P13 todos and needsYou items:
+ * - No needsYou: todos take up to 4 slots.
+ * - Any needsYou: reserve at least 1 slot at the bottom so todos take at most 3 slots
+ *   (when todos < 3, needsYou fills the rest up to 4).
+ * - Realtime protection: if the sliced needsYou items contain no approval/question while
+ *   one exists later in needsYou (behind newer verify/delegation items), promote the first
+ *   realtime item into the visible quota while keeping the remaining order and overflow.
+ * - Draft protection: if an already-expanded todo falls past the todo cap (for example,
+ *   todo #4 expanded during cold start before approvals arrive), keep #1, #2, and that
+ *   expanded todo mounted so its draft selection is not lost.
+ */
+export function allocateMenuBarPriorityItems<
+  T extends { id: string },
+  N extends { need?: HomeListNeed },
+>(
+  todoEntries: readonly T[],
+  needsYou: readonly N[],
+  expanded?: string,
+): { visibleTodos: T[]; visibleNeedsYou: N[]; overflowCount: number } {
+  const maxTodoSlots =
+    needsYou.length > 0
+      ? Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - MIN_RESERVED_NEEDS_YOU_SLOTS)
+      : MAX_POPOVER_PRIORITY_ITEMS;
+
+  let visibleTodos: T[];
+  if (todoEntries.length <= maxTodoSlots) {
+    visibleTodos = todoEntries.slice();
+  } else {
+    const expandedTodoIndex = expanded
+      ? todoEntries.findIndex((entry) => todoExpansionKey(entry.id) === expanded)
+      : -1;
+    if (maxTodoSlots >= 1 && expandedTodoIndex >= maxTodoSlots) {
+      visibleTodos = [...todoEntries.slice(0, maxTodoSlots - 1), todoEntries[expandedTodoIndex]!];
+    } else {
+      visibleTodos = todoEntries.slice(0, maxTodoSlots);
+    }
+  }
+
+  const remainingSlots = Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleTodos.length);
+  let visibleNeedsYou = needsYou.slice(0, remainingSlots);
+  if (remainingSlots > 0 && !visibleNeedsYou.some((item) => isRealtimeNeed(item.need))) {
+    const firstRealtimeIndex = needsYou.findIndex((item) => isRealtimeNeed(item.need));
+    if (firstRealtimeIndex >= remainingSlots) {
+      visibleNeedsYou = [
+        ...visibleNeedsYou.slice(0, remainingSlots - 1),
+        needsYou[firstRealtimeIndex]!,
+      ];
+    }
+  }
+  const overflowCount =
+    todoEntries.length + needsYou.length - visibleTodos.length - visibleNeedsYou.length;
+  return { visibleTodos, visibleNeedsYou, overflowCount };
+}
 
 const TONES: Record<Tone, string> = {
   waiting: "text-[var(--mb-waiting)]",
@@ -169,12 +230,11 @@ export function MenuBarSessions({
       : hasTodos
         ? todoCopy.groupTitle
         : t.needsYou;
-  const visibleTodos = todoEntries.slice(0, MAX_POPOVER_PRIORITY_ITEMS);
-  const visibleNeedsYou = groups.needsYou.slice(
-    0,
-    Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleTodos.length),
-  );
-  const overflowPriorityCount = priorityRowCount - visibleTodos.length - visibleNeedsYou.length;
+  const {
+    visibleTodos,
+    visibleNeedsYou,
+    overflowCount: overflowPriorityCount,
+  } = allocateMenuBarPriorityItems(todoEntries, groups.needsYou, expanded);
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);

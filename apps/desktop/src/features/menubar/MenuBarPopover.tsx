@@ -44,8 +44,8 @@ import { displaySessionTitle } from "@/features/workspace/session-title";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
 import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import {
+  allocateMenuBarPriorityItems,
   filterMenuBarReview,
-  MAX_POPOVER_PRIORITY_ITEMS,
   MenuBarSessions,
 } from "./menubar-sessions";
 import { selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
@@ -267,14 +267,14 @@ export function MenuBarPopover() {
   // The first visible approval (below pinned todos) opens as a card each time the popover opens,
   // until the person folds it or opens another; a choice holds for the opening it was made in.
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
-  const visibleNeedsYouSlots = Math.max(
-    0,
-    MAX_POPOVER_PRIORITY_ITEMS - Math.min(activeTodos.length, MAX_POPOVER_PRIORITY_ITEMS),
+  const manualExpanded = expanded?.opened === opened ? expanded.id : undefined;
+  const visibleGroups = sessionNotice ? EMPTY_SESSION_GROUPS : groups;
+  const { visibleNeedsYou: popoverVisibleNeedsYou } = allocateMenuBarPriorityItems(
+    activeTodos,
+    visibleGroups.needsYou,
+    manualExpanded,
   );
-  const firstApproval = sessionNotice
-    ? undefined
-    : groups.needsYou.slice(0, visibleNeedsYouSlots).find(({ need }) => need === "approval")
-        ?.session.id;
+  const firstApproval = popoverVisibleNeedsYou.find(({ need }) => need === "approval")?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const describe = (session: Session) => ({
     title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
@@ -347,7 +347,7 @@ export function MenuBarPopover() {
     content = (
       <>
         <MenuBarSessions
-          groups={sessionNotice ? EMPTY_SESSION_GROUPS : groups}
+          groups={visibleGroups}
           todos={todosModel}
           describe={describe}
           replies={controlled ? replies : undefined}

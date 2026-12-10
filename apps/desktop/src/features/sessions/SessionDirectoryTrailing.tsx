@@ -80,7 +80,7 @@ export function SessionDirectoryTrailing({
     indicator = <SessionContinuationDot label={labelParts.join(" · ")} waiting unread={isUnread} />;
   } else if (hasErrorOrOffline) {
     const baseLabel =
-      session.remote?.online === false ? tr("remote.state.offline") : tr("common.error");
+      session.remote?.online === false ? tr("remote.state.offline") : tr("conversation.failed");
     const label = isUnread ? `${baseLabel} · ${unreadLabel}` : baseLabel;
     indicator = <SessionContinuationDot label={label} error unread={isUnread} />;
   } else if (hasRunning) {

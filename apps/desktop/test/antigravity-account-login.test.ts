@@ -4,6 +4,8 @@ import { mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Commands } from "../../../packages/backend/src/commands";
+import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
 import { prepareAntigravityAccountLogin } from "../../../packages/backend/src/agents/antigravity/account-login";
 
 vi.mock("node:child_process", async (original) => ({
@@ -71,6 +73,39 @@ describe("Antigravity interactive account login", () => {
       /^antigravity-cli-unavailable$/,
     );
   });
+
+  it.each(["signature", "terminal", "available"] as const)(
+    "advertises login according to the %s preflight result",
+    async (preflight) => {
+      const { environment } = fixture();
+      const commands = new Commands();
+      const terminal = vi.spyOn(commands, "run").mockResolvedValue({
+        bytes: Buffer.alloc(0),
+        error: "",
+        success: preflight !== "terminal",
+        truncated: false,
+        exitCode: preflight === "terminal" ? 1 : 0,
+      });
+      verifySignature(undefined, preflight === "signature" ? new Error("unsigned") : null);
+      await expect(
+        requestProviderAccount(
+          { agent: "antigravity", action: "status" },
+          {
+            commands,
+            environment,
+            policy: { isEnabled: () => true, launchRevision: () => 1 },
+            launchClaude: vi.fn(),
+          },
+        ),
+      ).resolves.toEqual({ state: "unsupported", loginAvailable: preflight === "available" });
+      expect(terminal).toHaveBeenCalledExactlyOnceWith(
+        "/usr/bin/open",
+        ["-Ra", "Terminal.app"],
+        expect.any(Object),
+      );
+      expect(execFile).toHaveBeenCalledTimes(preflight === "terminal" ? 0 : 1);
+    },
+  );
 
   it("does not run the verifier when the provider is disabled", async () => {
     const { environment } = fixture();

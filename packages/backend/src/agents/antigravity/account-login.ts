@@ -1,13 +1,18 @@
+import type { Commands } from "../../commands";
+import { resolveTerminal } from "../../sessions/interactive-terminal";
 import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
 import { AntigravitySessions } from "./antigravity-sessions";
 
-export function antigravityAccountLoginAvailable(
+export async function antigravityAccountLoginAvailable(
+  commands: Commands,
   environment: NodeJS.ProcessEnv,
   permit: () => number | undefined,
-): boolean {
+): Promise<boolean> {
   if (process.platform !== "darwin" || permit() === undefined) return false;
   try {
-    return !!new AntigravitySessions(environment, permit).controlExecutable();
+    await resolveTerminal(commands, environment);
+    await prepareAntigravityAccountLogin(environment, permit);
+    return true;
   } catch {
     return false;
   }

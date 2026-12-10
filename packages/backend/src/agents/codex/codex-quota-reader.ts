@@ -19,6 +19,7 @@ const account = z.object({
     })
     .nullable(),
 });
+const accountState = account.extend({ requiresOpenaiAuth: z.boolean().optional() });
 const window = z.object({
   usedPercent: z.number(),
   windowDurationMins: z.number().int().positive().nullish(),
@@ -188,10 +189,11 @@ export async function readCodexAccountState(
 ): Promise<LocalAgentAccountStatus["state"]> {
   const signal = AbortSignal.timeout(5_000);
   return withCodexAccountServer(executable, environment, signal, async (server) => {
-    const { account: profile } = account.parse(
+    const { account: profile, requiresOpenaiAuth } = accountState.parse(
       await server.request("account/read", { refreshToken: false }),
     );
     signal.throwIfAborted();
-    return profile === null ? "signed-out" : profile.type === "chatgpt" ? "signed-in" : "external";
+    if (profile === null) return requiresOpenaiAuth === false ? "external" : "signed-out";
+    return profile.type === "chatgpt" ? "signed-in" : "external";
   }).catch(() => "unknown");
 }

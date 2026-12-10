@@ -123,10 +123,18 @@ export async function openTerminal(
       stdio: "ignore",
       windowsHide: true,
       env: command.env ?? env,
+      ...(terminal.kind === "macos" && { timeout: 5_000 }),
     });
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);
-      child.once("spawn", resolve);
+      if (terminal.kind === "macos") {
+        child.once("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error("Terminal.app could not open the launcher"));
+        });
+      } else {
+        child.once("spawn", resolve);
+      }
     });
     child.unref();
     return folder;

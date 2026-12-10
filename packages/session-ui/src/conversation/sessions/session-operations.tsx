@@ -83,6 +83,9 @@ export function SessionOperations({
     current?.id === selected ? current : undefined,
     capabilities,
   );
+  const existingLead = current?.id === selected && current.orchestration?.role === "lead";
+  // Desktop exposes the single release-only entry in the sidebar row menu; paired Web keeps it here.
+  const releaseOnlyLead = kind === "web" && existingLead && provider?.projectAgent?.lead !== true;
   const hasExecutionControls = provider?.operations.execution === true;
   const providerDisabled = sessionProviderControlsDisabled(
     access,
@@ -143,38 +146,40 @@ export function SessionOperations({
                 live={currentLive}
               />
             )}
-            {provider?.projectAgent?.lead && (kind === "web" || access?.device?.manage) && (
-              <ProjectAgentPanel
-                key={selected}
-                locale={locale}
-                selected={selected}
-                choose={(sessionId) => {
-                  onOpenChange(false);
-                  return (onOpenProjectAgentSession ?? session.choose)(sessionId);
-                }}
-                formatCatalogTime={session.formatCatalogTime}
-                client={projectAgentClient}
-                device={access?.device}
-                providerDisabled={providerDisabled}
-                sessions={session.sessions}
-                compactDrawerMode={compactDrawerMode && provider.projectAgent.lead === true}
-                onOpenWorkerDrawer={
-                  compactDrawerMode && provider.projectAgent.lead === true
-                    ? onOpenWorkerDrawer
-                    : undefined
-                }
-                onBeforeOpenTodos={() => onOpenChange(false)}
-                todoSource={
-                  current?.id === selected &&
-                  !(kind === "desktop" && "remote" in current && current.remote)
-                    ? current
-                    : undefined
-                }
-                onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
-                onOpenIntegrations={onOpenIntegrations}
-                onOpenWorkspaces={onOpenWorkspaces}
-              />
-            )}
+            {(provider?.projectAgent?.lead || releaseOnlyLead) &&
+              (kind === "web" || access?.device?.manage) && (
+                <ProjectAgentPanel
+                  key={selected}
+                  locale={locale}
+                  selected={selected}
+                  choose={(sessionId) => {
+                    onOpenChange(false);
+                    return (onOpenProjectAgentSession ?? session.choose)(sessionId);
+                  }}
+                  formatCatalogTime={session.formatCatalogTime}
+                  client={projectAgentClient}
+                  device={access?.device}
+                  providerDisabled={providerDisabled}
+                  releaseOnly={releaseOnlyLead}
+                  sessions={session.sessions}
+                  compactDrawerMode={compactDrawerMode && provider?.projectAgent?.lead === true}
+                  onOpenWorkerDrawer={
+                    compactDrawerMode && provider?.projectAgent?.lead === true
+                      ? onOpenWorkerDrawer
+                      : undefined
+                  }
+                  onBeforeOpenTodos={() => onOpenChange(false)}
+                  todoSource={
+                    current?.id === selected &&
+                    !(kind === "desktop" && "remote" in current && current.remote)
+                      ? current
+                      : undefined
+                  }
+                  onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
+                  onOpenIntegrations={onOpenIntegrations}
+                  onOpenWorkspaces={onOpenWorkspaces}
+                />
+              )}
           </>
         }
         controls={

@@ -4,6 +4,7 @@ import {
   sessionProviderDeclaration,
   type Access,
   type SessionCapabilities,
+  type SessionProjectAgentCapabilities,
   type SessionProviderDeclaration,
 } from "@agentkib/web-client";
 
@@ -31,15 +32,20 @@ export function sessionProviderControlsDisabled(
 }
 
 export function resolveSessionProvider(
-  session?: { id: string; agent?: string },
+  session?: { id: string; agent?: string; projectAgent?: SessionProjectAgentCapabilities },
   capabilities?: Pick<SessionCapabilities, "sessionId" | "provider">,
 ): SessionProviderDeclaration | undefined {
   if (!session) return undefined;
   const declared = sessionProviderDeclaration(session.agent);
   if (!declared) return undefined;
+  const declaredProjectAgent = session.projectAgent ?? declared.projectAgent;
   const reported = capabilities?.sessionId === session.id ? capabilities.provider : undefined;
-  if (!reported) return declared;
-  const projectAgent = reported.projectAgent ?? declared.projectAgent;
+  if (!reported) {
+    return declaredProjectAgent === declared.projectAgent
+      ? declared
+      : { ...declared, projectAgent: declaredProjectAgent };
+  }
+  const projectAgent = reported.projectAgent ?? declaredProjectAgent;
   if (
     reported.commands ||
     reported.connection ||

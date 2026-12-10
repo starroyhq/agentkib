@@ -47,7 +47,7 @@ import {
   type ConversationRequest,
 } from "./conversation-transport";
 import { shadowCurrentDecision } from "./session-scope-shadow-http";
-import { snapshotField } from "./catalog-stream";
+import { projectLocalStreamEvent, snapshotField } from "./catalog-stream";
 import type { SessionStreamEvent, SessionSubscription } from "../../generated/runtime-protocol";
 import { rememberRequest } from "./web-control-state";
 import type { SessionTarget } from "./service-types";
@@ -498,7 +498,17 @@ export async function localSubscribe(
 ): Promise<SessionSubscription> {
   if (sessionId) svc.field(sessionId);
   if (!svc.options.conversationHub) throw new Error(REMOTE_ERROR_CODES.incompatibleProtocol);
-  return svc.options.conversationHub.subscribe(sessionId, afterCursor, listener);
+  const platform = svc.options.projectAgentPlatform;
+  const project = (event: SessionStreamEvent) => projectLocalStreamEvent(event, platform);
+  const subscription = await svc.options.conversationHub.subscribe(
+    sessionId,
+    afterCursor,
+    (event) => listener(project(event)),
+  );
+  return {
+    ...subscription,
+    events: subscription.events.map(project),
+  };
 }
 
 export function onControlChanged(

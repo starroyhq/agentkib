@@ -76,16 +76,16 @@ export function scopeCatalogPatch(
   platform = PROJECT_AGENT_HOST_PLATFORM,
 ): ConversationCatalogPatch | undefined {
   const allowed = new Set(workspaceIds);
-  let updates = patch.updates.filter(
+  const permitted = patch.updates.filter(
     (update) => allowed.has(update.workspaceId) && (trustedLocal || update.auxiliary === false),
   );
-  if (!trustedLocal) {
-    // A patch is not a full directory. Re-read the scoped catalog before showing links in a row.
-    if (updates.some(({ row }) => row && catalogRowHasScopedLinks(row))) return undefined;
-    updates = updates.map((update) =>
-      update.row ? { ...update, row: projectRemoteRow(update.row, platform) } : update,
-    );
-  }
+  // A patch is not a full directory. Re-read the scoped catalog before showing links in a row.
+  if (!trustedLocal && permitted.some(({ row }) => row && catalogRowHasScopedLinks(row)))
+    return undefined;
+  const project = trustedLocal ? projectLocalRow : projectRemoteRow;
+  const updates = permitted.map((update) =>
+    update.row ? { ...update, row: project(update.row, platform) } : update,
+  );
   const scoped = { updates };
   // Legacy catalog patch v1 cannot represent all directory changes.
   if (version === 1 && needsCatalogPatchV2(scoped)) return undefined;
@@ -176,20 +176,62 @@ export function projectCatalogReadScope(
   return projection;
 }
 
-function projectRemoteRow<T>(session: T, platform: NodeJS.Platform): T {
+function projectLocalRow<T>(session: T, platform: NodeJS.Platform): T {
   const agent = snapshotField(session, "agent");
   if (typeof agent !== "string") return session;
   const registration = sessionProjectAgentPlatformSupported(agent, platform)
     ? sessionProviderDeclaration(agent)?.projectAgent
     : undefined;
-  const { orchestrationDeleteProtected: _deleteProtected, ...row } = session as Record<
+  return {
+    ...(session as Record<string, unknown>),
+    projectAgent: registration ?? { lead: false, worker: false },
+  } as T;
+}
+
+export function projectLocalStreamEvent<T extends { type: string; payload?: unknown }>(
+  event: T,
+  platform = PROJECT_AGENT_HOST_PLATFORM,
+): T {
+  if (event.type !== "invalidate") return event;
+  const patch = snapshotField(event.payload, "catalogPatch");
+  const updates = snapshotField(patch, "updates");
+  if (!Array.isArray(updates) || !updates.some((update) => snapshotField(update, "row")))
+    return event;
+  return {
+    ...event,
+    payload: {
+      ...(event.payload as Record<string, unknown>),
+      catalogPatch: {
+        ...(patch as Record<string, unknown>),
+        updates: updates.map((update) => {
+          const row = snapshotField(update, "row");
+          return row
+            ? { ...(update as Record<string, unknown>), row: projectLocalRow(row, platform) }
+            : update;
+        }),
+      },
+    },
+  };
+}
+
+function projectRemoteRow<T>(session: T, platform: NodeJS.Platform): T {
+  const projected = projectLocalRow(session, platform);
+  if (!projected || typeof projected !== "object") return projected;
+  const { orchestrationDeleteProtected: _deleteProtected, ...row } = projected as Record<
     string,
     unknown
   >;
+  return row as T;
+}
+
+/** Local desktop receives host-projected projectAgent without stripping local fields. */
+function projectLocalCatalog(catalog: unknown, platform = PROJECT_AGENT_HOST_PLATFORM): unknown {
+  const sessions = snapshotField(catalog, "sessions");
+  if (!Array.isArray(sessions)) return catalog;
   return {
-    ...row,
-    projectAgent: registration ?? { lead: false, worker: false },
-  } as T;
+    ...(catalog as Record<string, unknown>),
+    sessions: sessions.map((session) => projectLocalRow(session, platform)),
+  };
 }
 
 /** Remote clients share Provider declarations and never receive auxiliary sessions. */
@@ -219,7 +261,9 @@ export function projectCatalogForClient(
   remote: boolean,
   platform = PROJECT_AGENT_HOST_PLATFORM,
 ): unknown {
-  const value = remote ? projectRemoteCatalog(result, platform) : result;
+  const value = remote
+    ? projectRemoteCatalog(result, platform)
+    : projectLocalCatalog(result, platform);
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const catalog = { ...value } as Record<string, unknown>;
   delete catalog.taskSummarySourceCoverage;

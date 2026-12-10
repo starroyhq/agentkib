@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { StrictMode } from "react";
+import { StrictMode, useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import {
   sessionContinuationRegistration,
   SessionMenuCapabilitiesCacheProvider,
 } from "@agentkib/session-ui";
-import { ApiError } from "@agentkib/web-client";
+import { ApiError, sessionProviderDeclaration } from "@agentkib/web-client";
 import { initializeI18n } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { ConversationSessionSummary } from "@/core/types";
@@ -633,6 +633,177 @@ describe("a session row's menu on the desktop", () => {
     fireEvent.click(worker);
     expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
     expect(claudeRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads host-projected projectAgent on desktop without checking platform and keeps release-only for an existing Lead", async () => {
+    features({});
+    // Normal Antigravity session with host-projected projectAgent.lead === false: hides Assign Workers and release.
+    open({
+      ...summary("antigravity"),
+      id: "agy-regular",
+      projectAgent: { lead: false, worker: false },
+    });
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+
+    // Existing Antigravity Lead with host-projected projectAgent.lead === false: hides Assign Workers, keeps release-only.
+    cleanup();
+    features({});
+    const onChanged = vi.fn();
+    claudeRequest.mockResolvedValue({ lead: null });
+    open(
+      {
+        ...summary("antigravity"),
+        id: "agy-lead",
+        projectAgent: { lead: false, worker: false },
+        orchestration: { role: "lead", workers: 1, paused: true },
+      },
+      { onChanged },
+    );
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    const releaseItem = screen.getByRole("menuitem", { name: "Stop being a Project Agent" });
+    fireEvent.click(releaseItem);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("The workers stay as ordinary sessions.");
+    // Cancel leaves the lead untouched.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(claudeRequest).not.toHaveBeenCalled();
+
+    // Confirm sends lead-release and refreshes.
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Stop being a Project Agent" }));
+    const confirmDialog = await screen.findByRole("alertdialog");
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Stop being a Project Agent" }),
+    );
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledExactlyOnceWith({
+        operation: "lead-release",
+        sessionId: "agy-lead",
+      }),
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+
+    // Host capabilities provider.projectAgent also overrides static declaration when row omits projectAgent.
+    cleanup();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "agy-cap-lead",
+      features: {},
+      provider: { projectAgent: { lead: false, worker: false } },
+    });
+    open({
+      ...summary("antigravity"),
+      id: "agy-cap-lead",
+      orchestration: { role: "lead", workers: 1, paused: true },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).toBeInTheDocument();
+
+    // Worker assignment dialog excludes candidates whose host-projected projectAgent.worker is false.
+    cleanup();
+    features({});
+    const codexLead = {
+      ...summary("codex"),
+      id: "codex-lead",
+      projectAgent: { lead: true, worker: true },
+    };
+    const agyUnsupported = {
+      ...summary("antigravity"),
+      id: "agy-worker",
+      title: "Antigravity Worker",
+      projectAgent: { lead: false, worker: false },
+    };
+    const devinWorker = {
+      ...summary("devin"),
+      id: "devin-worker",
+      title: "Devin Worker",
+      projectAgent: { lead: true, worker: true },
+    };
+    claudeRequest.mockReset().mockResolvedValue({
+      capable: true,
+      remaining: 2,
+      candidates: [{ sessionId: "devin-worker", reason: null }],
+    });
+    open(codexLead, { sessions: [codexLead, agyUnsupported, devinWorker] });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Assign Workers" }));
+    await waitFor(() =>
+      expect(claudeRequest).toHaveBeenCalledExactlyOnceWith({
+        operation: "lead-assignment-options",
+        sessionId: "codex-lead",
+        candidateIds: ["devin-worker"],
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Antigravity Worker" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Devin Worker" })).toBeVisible();
+  });
+
+  it("omits an empty leading separator on ordinary sidebar rows when extraMenuItems returns null", () => {
+    features({});
+    open(
+      {
+        ...summary("antigravity"),
+        id: "agy-ordinary",
+        projectAgent: { lead: false, worker: false },
+      },
+      { canPin: false, sidebar: {} },
+    );
+    const menu = screen.getByRole("menu");
+    expect(within(menu).queryByRole("menuitem", { name: "Assign Workers" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "Stop being a Project Agent" })).toBeNull();
+    expect(within(menu).queryByRole("separator")).toBeNull();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Copy AgentKib session ID" }),
+    ).toBeInTheDocument();
+  });
+
+  it("carries host provider.projectAgent when reusing active Desktop capabilities without refetching", () => {
+    const capture: { current: ReturnType<typeof useDesktopConversationWindow> } = { current: null };
+    function CaptureWindow() {
+      const value = useDesktopConversationWindow();
+      useEffect(() => {
+        capture.current = value;
+      }, [value]);
+      return null;
+    }
+    render(
+      <AppDialogProvider>
+        <DesktopConversationWindowProvider>
+          <CaptureWindow />
+          <SessionRowMenu
+            session={{
+              ...summary("antigravity"),
+              id: "agy-active-lead",
+              orchestration: { role: "lead", workers: 1, paused: true },
+            }}
+          />
+        </DesktopConversationWindowProvider>
+      </AppDialogProvider>,
+    );
+    act(() => {
+      capture.current!.publishCapabilities({
+        sessionId: "agy-active-lead",
+        executionMode: "antigravity-managed",
+        status: "idle",
+        features: {},
+        provider: {
+          ...sessionProviderDeclaration("antigravity")!,
+          projectAgent: { lead: false, worker: false },
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    expect(client.sessionCapabilities).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menuitem", { name: "Assign Workers" })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("menuitem", { name: "Stop being a Project Agent" }),
+    ).toBeInTheDocument();
   });
 
   it("names an untitled session as its row does", () => {

@@ -288,6 +288,72 @@ describe("registered host settings", () => {
     expect(screen.queryByRole("heading", { name: dshTitle })).not.toBeInTheDocument();
   });
 
+  it("omits Project Agent panel in Desktop session operations when host projectAgent.lead is false, including existing Leads (sidebar keeps the sole release entry)", async () => {
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = {
+      ...session.current!,
+      agent: "antigravity",
+      projectAgent: { lead: false, worker: false },
+    };
+    session.capabilities = {
+      sessionId: session.selected,
+      features: {},
+      provider: {
+        ...sessionProviderDeclaration("antigravity")!,
+        projectAgent: { lead: false, worker: false },
+      },
+    } as SessionController["capabilities"];
+    requestBridge.mockImplementation(async ({ operation }: { operation: string }) => {
+      if (operation === "lead-status") {
+        return {
+          lead: {
+            sessionId: session.selected,
+            paused: true,
+            reason: "platform-unsupported",
+            scope: { approvals: [], answers: false, maxAutoTurns: 25 },
+            workers: [],
+            pendingReports: 0,
+          },
+        };
+      }
+      return {};
+    });
+
+    const regularView = render(<View />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
+    );
+    regularView.unmount();
+
+    // Existing Lead on unsupported platform: Desktop keeps the sole release entry in the sidebar menu,
+    // so Session Operations must not render a duplicate release-only panel.
+    session.current = {
+      ...session.current!,
+      orchestration: { role: "lead", workers: 1, paused: true },
+    };
+    render(<View />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Project Agent" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop being a Project Agent" }),
+    ).not.toBeInTheDocument();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
+    );
+  });
+
   it("replaces the orphan info button with an inlined Session info group and collapsed More details", async () => {
     session.locale = "zh-CN";
     session.t = conversationWords("zh-CN");
@@ -590,15 +656,21 @@ describe("P28 compactDrawerMode drawer-visibility gate (P29 Row E / U140)", () =
     expect(removeItem).not.toHaveAttribute("aria-disabled", "true");
   }
 
-  it("omits compactDrawerMode and drawer jump row when current session projects projectAgent.lead === false (P29 Row E)", async () => {
+  it("hides the desktop panel when the catalog projects lead: false for an existing Lead", async () => {
     session.current = {
       ...session.current!,
       agent: "antigravity",
       projectAgent: { lead: false, worker: false },
+      orchestration: { role: "lead", paused: true, workers: 1 },
     } as SessionController["current"];
 
     await renderLoadedLeadPanel();
-    await expectFullWorkerRowWithRemoveAction();
+    expect(screen.queryByRole("heading", { name: "项目 Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "worker-1" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /左侧抽屉查看/ })).toBeNull();
+    expect(requestBridge).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-status" }),
+    );
   });
 
   it("omits compactDrawerMode and drawer jump row when activeSessionProjectAgent reports lead === false", async () => {

@@ -248,11 +248,11 @@ function WorkerAssignmentDialog({
       if (row.remote || row.sidechain || leadIds.has(row.id) || disabled.has(row.agent)) continue;
       const assigned =
         row.orchestration?.role === "worker" && leadIds.has(row.orchestration.leadId);
+      const rowProjectAgent =
+        row.projectAgent ?? sessionProviderDeclaration(row.agent)?.projectAgent;
       if (
         !assigned &&
-        (row.archived ||
-          row.availability !== "readable" ||
-          sessionProviderDeclaration(row.agent)?.projectAgent?.worker !== true)
+        (row.archived || row.availability !== "readable" || rowProjectAgent?.worker !== true)
       )
         continue;
       const aliases = (row.indexedSessionIds ?? []).filter((id) => {

@@ -1022,8 +1022,6 @@ export class TypeScriptBackend {
           },
         );
         const leadOwner = this.#claudeManaged;
-        // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
-        // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
@@ -1155,6 +1153,8 @@ export class TypeScriptBackend {
             }),
           }),
           lead: claudeProjectAgentBridge(claudeOwner, () => this.#orchestration),
+          strictManagedOwnership: claudeOwner.strictManagedOwnership,
+          writeRefusal: (target) => claudeOwner.terminalBridgeRefusal(target),
           target: (id, nativeId, activeWorkspace, acquiring) =>
             claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
           acquireTerminal: (target, claim, accept) =>

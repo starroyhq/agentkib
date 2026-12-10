@@ -4,24 +4,7 @@ import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { UnknownManagedCommands } from "../../managed-ledger";
-import type { ClaudeHostWork } from "./claude-host-state";
-import { claudeCommandKind, claudeHasPendingOwnership } from "./claude-receipt-scope";
-
-export function claudeReleaseHasPendingInput(
-  dataDir: string,
-  sessionId: string,
-  work: readonly ClaudeHostWork[] | undefined,
-): boolean {
-  return (
-    work?.some((item) => item.status === "claimed" || item.status === "dispatched") === true ||
-    claudeHasPendingOwnership(dataDir, sessionId, true)
-  );
-}
-
-export function claudeReleaseOwnerAvailable(ownershipReason: unknown, terminalHandover: boolean) {
-  // Only the explicit return can proceed while the original interactive terminal is open.
-  return !ownershipReason || (terminalHandover && ownershipReason === "claude-owner-busy");
-}
+import { claudeCommandKind } from "./claude-receipt-scope";
 
 export function assertClaudeBridgeUnclaimed(
   record: ClaudeRecord | null,

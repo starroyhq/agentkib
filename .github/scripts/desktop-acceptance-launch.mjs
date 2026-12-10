@@ -196,6 +196,7 @@ export async function withDesktopAcceptanceSequence({
   exercise,
   afterStop,
   captureReadState = false,
+  claudeOwnershipRollbackStages = [],
   timeoutMs = 90_000,
 }) {
   if (process.platform !== "darwin" || process.arch !== "arm64") {
@@ -204,6 +205,15 @@ export async function withDesktopAcceptanceSequence({
   if (!Array.isArray(executables) || !executables.length || typeof exercise !== "function") {
     throw new Error("Expected packaged desktop executables and an exercise callback");
   }
+  if (
+    !Array.isArray(claudeOwnershipRollbackStages) ||
+    claudeOwnershipRollbackStages.some(
+      (stage) => !Number.isSafeInteger(stage) || stage < 0 || stage >= executables.length,
+    )
+  ) {
+    throw new Error("Invalid desktop acceptance launch index for Claude ownership rollback");
+  }
+  const rollbackStages = new Set(claudeOwnershipRollbackStages);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
     throw new Error("Desktop acceptance timeout must be between 1 and 300000 ms");
   }
@@ -307,7 +317,12 @@ export async function withDesktopAcceptanceSequence({
           `--remote-debugging-address=${loopback}`,
           `--remote-debugging-port=${ports.cdp}`,
         ],
-        { cwd: home, env, detached: true, stdio: ["ignore", "ignore", "pipe"] },
+        {
+          cwd: home,
+          env: rollbackStages.has(stage) ? { ...env, AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" } : env,
+          detached: true,
+          stdio: ["ignore", "ignore", "pipe"],
+        },
       );
       let logTail = "";
       let browserEndpoint;

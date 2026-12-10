@@ -1,5 +1,5 @@
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
-import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-agent-role-adapters";
+import type { ProviderRoleProbe } from "../agents/project-agent-role-adapters";
 import type { HostResourceSummary } from "../host-resource-summary";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import type { AssignmentProject } from "../orchestration-assignment-project";
@@ -91,12 +91,7 @@ export type LaneHost = {
   session(sessionId: string): { agent: string; workspaceId: string; title: string | null } | null;
   /** Whether a session reachable only through a specific provider can be assigned now. */
   managed?(sessionId: string): Promise<boolean>;
-  projectAgentRole?(
-    id: string,
-    role: "lead" | "worker",
-    live?: Record<string, unknown> | null,
-    purpose?: ProviderRolePurpose,
-  ): Promise<ProviderRoleFacts>;
+  projectAgentRole?: ProviderRoleProbe;
   workspaces(): Array<{ id: string; name: string }>;
   assignmentProjectKey?(
     participants: AssignmentProject["workers"],

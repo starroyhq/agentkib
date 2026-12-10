@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
@@ -29,8 +30,20 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture() {
-  const { root, workspace, config, environment } = createFakeClaude("agentkib-claude-delete-");
+async function fixture(
+  ownership: "managed" | "released" | "external" | "compatibility" = "managed",
+) {
+  const {
+    root,
+    workspace,
+    config,
+    environment: fixtureEnvironment,
+  } = createFakeClaude("agentkib-claude-delete-");
+  const allowOriginalContinuation = ownership === "compatibility";
+  const environment = {
+    ...fixtureEnvironment,
+    ...(allowOriginalContinuation && { AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" }),
+  };
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const project = path.join(config, "projects", "fixture");
   mkdirSync(project, { recursive: true, mode: 0o700 });
@@ -119,6 +132,28 @@ async function fixture() {
     (await sessions.list("claude-code", workspace)).sessions,
   );
   const id = store.sessions.id("claude-code", nativeId);
+  if (ownership === "managed" || ownership === "released") {
+    const managed = path.join(root, "claude-managed");
+    mkdirSync(managed, { mode: 0o700 });
+    const record: ClaudeRecord = {
+      version: 1,
+      id,
+      workspaceId: "workspace",
+      workspace,
+      registeredWorkspace: workspace,
+      home: config,
+      nativeId,
+      title: "Synthetic request",
+      createdAt: "2026-10-01T00:00:00.000Z",
+      adopted: true,
+      released: ownership === "released",
+      fresh: false,
+      fingerprint: null,
+      snapshot: { status: "idle", sendEnabled: true, revision: 1, turnId: null },
+      completedRequests: [],
+    };
+    writeFileSync(path.join(managed, `${id}.json`), JSON.stringify(record), { mode: 0o600 });
+  }
   const attributionChanged = vi.fn();
   const owner = new ClaudeManagedReadOwner(
     store,
@@ -193,21 +228,57 @@ async function fixture() {
 }
 
 describe.skipIf(process.platform === "win32")("Deleting a Claude Code session", () => {
-  it("removes its transcript and the files Claude Code keeps for it, and only those", async () => {
-    const f = await fixture();
-    expect((await f.capabilities()).delete).toEqual({ available: true });
-    expect(await f.remove()).toMatchObject({ accepted: true, completed: true, deleted: true });
-    expect(existsSync(f.transcript)).toBe(false);
-    expect(existsSync(path.join(f.project, f.nativeId))).toBe(false);
-    for (const file of f.artifacts) expect(existsSync(file), file).toBe(false);
-    for (const file of f.kept) expect(existsSync(file), file).toBe(true);
-    expect(f.store.sessions.get(f.id)).toBeNull();
-    expect(f.attributionChanged).not.toHaveBeenCalled();
-  });
+  it.each(["managed", "compatibility"] as const)(
+    "removes only the transcript and artifacts for a session under %s ownership policy",
+    async (ownership) => {
+      const f = await fixture(ownership);
+      expect((await f.capabilities()).delete).toEqual({ available: true });
+      expect(await f.remove()).toMatchObject({ accepted: true, completed: true, deleted: true });
+      expect(existsSync(f.transcript)).toBe(false);
+      expect(existsSync(path.join(f.project, f.nativeId))).toBe(false);
+      for (const file of f.artifacts) expect(existsSync(file), file).toBe(false);
+      for (const file of f.kept) expect(existsSync(file), file).toBe(true);
+      expect(f.store.sessions.get(f.id)).toBeNull();
+      if (ownership === "managed") {
+        expect(f.attributionChanged).toHaveBeenCalledExactlyOnceWith({
+          sessions: [f.id],
+          nativeIds: [f.nativeId],
+        });
+      } else expect(f.attributionChanged).not.toHaveBeenCalled();
+    },
+  );
 
-  it("deletes a continued session and AgentKib's record of it", async () => {
-    const f = await fixture();
-    await f.owner.request({
+  it.each(["external", "released"] as const)(
+    "keeps %s history and all artifacts when the default policy refuses deletion",
+    async (ownership) => {
+      const f = await fixture(ownership);
+      expect((await f.capabilities()).delete).toEqual({
+        available: false,
+        reason: "session-unavailable",
+      });
+      const requestId = randomUUID();
+      const refused = await f.remove(requestId);
+      expect(refused).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-unavailable",
+      });
+      expect(await f.remove(requestId)).toEqual(refused);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
+        {
+          status: "not-dispatched",
+        },
+      );
+      expect(existsSync(f.transcript)).toBe(true);
+      for (const file of [...f.artifacts, ...f.kept]) expect(existsSync(file), file).toBe(true);
+      expect(f.store.sessions.get(f.id)).not.toBeNull();
+      expect(f.attributionChanged).not.toHaveBeenCalled();
+    },
+  );
+
+  it("deletes a session continued under terminal compatibility and AgentKib's record of it", async () => {
+    const f = await fixture("compatibility");
+    const outcome = await f.owner.request({
       operation: "send",
       sessionId: f.id,
       requestId: randomUUID(),
@@ -217,6 +288,7 @@ describe.skipIf(process.platform === "win32")("Deleting a Claude Code session", 
       experimentalEnabled: true,
       text: "Continue the session",
     });
+    expect(outcome).toMatchObject({ accepted: true });
     await expect.poll(async () => (await f.owner.live(f.id, true)).status).toBe("idle");
     expect(f.owner.hasManagedSession(f.id)).toBe(true);
     expect(f.attributionChanged).toHaveBeenCalledOnce();

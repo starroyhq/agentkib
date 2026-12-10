@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### English
+
+- Project Agents and Workers using Claude Code run as managed sessions from your existing Claude configuration. A terminal-connected Claude Code session can no longer be assigned as a Worker. Existing assignments stay registered while terminal writes and automatic takeover are disabled. Fork verified external history into a new managed conversation to continue in AgentKib. Pair older automatic or unverified terminal bindings again with a one-time code.
+
+### 简体中文
+
+- Claude Code 主控和 Worker 默认受管，沿用现有 Claude 配置。已连终端的 Claude Code 会话不能再指派为 Worker。已有指派保留，终端写入和自动接管停用。可从已核验的外部历史分叉为受管会话，在 AgentKib 里继续。旧的自动配对或来源无法核实的终端连接需要用一次性连接码重新配对。
+
+### 繁體中文
+
+- Claude Code 主控和 Worker 預設由宿主管理，沿用現有 Claude 設定。已連線至終端機的 Claude Code 工作階段無法再指派為 Worker。現有指派會保留，終端機寫入和自動接管會停用。可以從已驗證的外部歷史分支為受管工作階段，在 AgentKib 裡繼續。舊的自動配對或來源無法驗證的終端機連線，需要用一次性連線碼重新配對。
+
+### 日本語
+
+- Claude Code のプロジェクトエージェントと Worker は、既存の Claude 設定を使う管理セッションとして動作します。ターミナルに接続中の Claude Code セッションは Worker に割り当てられません。既存の割り当ては維持される一方、ターミナルへの書き込みと自動引き継ぎは無効になります。確認済みの外部履歴から管理セッションに分岐し、AgentKib で続行できます。以前の自動ペアリングや接続元を確認できないターミナルは、ワンタイムコードで再接続してください。
+
 ## 0.38.1
 
 ### English

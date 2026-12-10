@@ -25,6 +25,15 @@ export interface ProviderRoleFacts {
   toolsReady?: boolean | null;
 }
 
+export type ProviderRoleProbe = ((
+  id: string,
+  role: "lead" | "worker",
+  live?: Record<string, unknown> | null,
+  purpose?: ProviderRolePurpose,
+) => Promise<ProviderRoleFacts>) & {
+  assignmentRefusal?(id: string): ProjectAgentRoleReason | undefined;
+};
+
 const openedWorker = z.strictObject({
   operation: z.literal("observe-worker"),
   sessionId: z.string().min(1).max(256).nullable(),
@@ -49,6 +58,7 @@ type RoleProviders = {
   session: LaneHost["session"];
   claude?: Pick<
     ClaudeManagedReadOwner,
+    | "strictManagedOwnership"
     | "managedWorkspace"
     | "hasRunningNativeTerminal"
     | "projectAgentToolsReady"
@@ -62,8 +72,8 @@ type RoleProviders = {
   antigravityEnabled: boolean;
 };
 
-export function projectAgentRoleAdapters(sources: RoleProviders) {
-  return async (
+export function projectAgentRoleAdapters(sources: RoleProviders): ProviderRoleProbe {
+  const read = async (
     id: string,
     role: "lead" | "worker",
     live?: Record<string, unknown> | null,
@@ -90,6 +100,18 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
           const snapshot = lead
             ? bridgeLive
             : projectClaudeWorkerTerminalLive(bridge, id, bridgeLive);
+          if (sources.claude?.strictManagedOwnership !== false)
+            return {
+              executionSide: "terminal",
+              reason:
+                snapshot.status === "outcome-unknown"
+                  ? codes.controlOutcomeUnconfirmed
+                  : snapshot.executionLocation === "terminal"
+                    ? codes.claudeOwnerBusy
+                    : lead
+                      ? codes.leadClaudeTerminalDisconnected
+                      : codes.workerTerminalDisconnected,
+            };
           const reason =
             snapshot.status === "outcome-unknown"
               ? codes.controlOutcomeUnconfirmed
@@ -219,4 +241,18 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         return refused(lead ? codes.leadNotControllable : codes.workerAgentUnsupported);
     }
   };
+  return Object.assign(read, {
+    assignmentRefusal(id: string) {
+      const bridge = sources.bridge?.();
+      if (
+        sources.claude?.strictManagedOwnership !== false &&
+        sessionProviderDeclaration(sources.session(id)?.agent)?.connection?.kind ===
+          "terminal-bridge" &&
+        bridge?.claimsExecution(id)
+      )
+        return bridge.live(id, true).reason === codes.controlOutcomeUnconfirmed
+          ? codes.controlOutcomeUnconfirmed
+          : codes.claudeOwnerBusy;
+    },
+  });
 }

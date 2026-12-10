@@ -104,7 +104,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/web/service-route-inventory.test.ts` | `REMOTE_LEGACY_CODEX` | 路由清单逐项覆盖旧 Codex GET 和 POST 别名。 | 仍使用旧 Codex 别名的客户端。 | 移除协议声明中的别名时同步收紧路由清单。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
-| `apps/desktop/test/claude-web-backend-integration.test.ts` | `approveLegacyBrowser` | 使用发送但无会话管理权限的配对夹具，验证终端退出后可随首发接管。 | 支持逐项授权的旧配对凭据 | 移除逐项授权配对后，改用当时的受限权限夹具。 |
+| `apps/desktop/test/claude-web-backend-integration.test.ts` | `approveLegacyBrowser` | 在本机终端所有权回滚模式下，用仅发送、无会话管理权限的旧配对夹具核验终端结束后的首发接管。 | 支持逐项授权的旧配对凭据 | 移除逐项授权配对后，改用当时的受限权限夹具。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyBytes` | 验证宿主尊重会话声明的旧字节预算。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
@@ -127,6 +127,24 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/application-data-dir.ts` | `migrateLegacyDataDirectory` | 正式桌面应用首次启动时将旧数据目录迁到当前目录，保留用户配置和历史。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已使用新目录，旧数据迁移已完成。 |
 | `packages/backend/src/store-migrations.ts` | `normalizeLegacyWorkspaceTimestamps` | 把旧 SQLite 工作区和来源记录的时间字段转成当前时间格式。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已完成 schema 10 的时间转换，并保留当前格式的建库流程。 |
 | `packages/backend/src/session-store.ts` | `Legacy Antigravity ACP index failure` | 已有目录状态可能把 ACP 停用写成读取失败。首次重新索引前隐藏该原因，保留其他原因和缓存。 | 桌面旧数据升级至 0.38.0（含），以及仍受支持的旧库恢复 | 0.38.0 之后，在所有受支持的升级和恢复路径中先持久清理目录状态里的 `antigravity-acp-disabled`，包括从未刷新过的工作区。用旧库夹具核对单独停用与混合错误，确认其他原因、上次成功时间和缓存完整保留后删除读时分支。 |
+| `packages/backend/src/agents/claude/claude-managed-read.ts` | `Compatibility: The legacy ownership policy is a local startup rollback.` | 宿主启动时默认强排他。只有宿主本机明确设 `AGENTKIB_CLAUDE_MANAGED_OWNERSHIP=0` 才恢复原终端自动接管、自动交回和外部原位启动策略。保留原目录和回执，使用同一账本。 | 采用 U323 的宿主与受支持的旧版终端插件。 | 核实受支持的升级、显式接入和历史分叉都遵守新归属策略，且架构批准结束本机回滚后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `Compatibility: Missing legacy pairing provenance requires a new one-time code.` | 已有自动绑定或无法核对来源的绑定保留原记录和未知回执，但不再据此授予写租约。来源可核对的一次性授权普通会话可重连。 | U323 前的宿主写出的终端插件绑定。 | 至少保留到 0.38.0（含）。受支持的升级与回退版本不再恢复旧的自动绑定，且旧未知回执均可通过证据核对后评估移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-connection.ts` | `legacyLead` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-lead-tools.ts` | `legacyLeadMigrationOwner` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `Compatibility: A bound legacy lead can migrate explicitly after its terminal exits.` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyLead` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyLeadMigrationOwner` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-managed-read.ts` | `legacyLead` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-managed-read.ts` | `migrateLegacyLead` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-project-agent-bridge.ts` | `legacyLeadMigrationOwner` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-terminal-handover-settings.ts` | `legacyLead` | 核对旧终端主控的绑定、租约、角色代次与设备授权，允许其显式迁移到原生会话的受管执行并保留未投汇报。 | U323 前保存的终端主控。 | 支持的升级起点均已关闭终端主控，且旧主控的绑定和待投汇报仍可通过现有迁移处理后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `Keep the legacy preference for passive discovery.` | 默认强排他模式下，原工作区偏好继续控制被动发现，工作区自动配对和旧插件重复请求不建立新写租约。 | U323 前已配置的工作区和仍请求工作区自动配对的插件。 | 受支持的插件均不再请求工作区自动配对，核对一次性显式连接和旧回执往返后移除被动发现入口。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `readLegacyClaudeBindings` | 启动时沿用旧开发版凭据导入，严格模式只保留已明确配对的普通绑定。 | 与同文件 `#migrateLegacyBindings` 条目相同。 | 随 `#migrateLegacyBindings` 移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-legacy-bindings.ts` | `readLegacyClaudeBindings` | 在旧目录租约下读取凭据来源，已占用或仍有未知回执的绑定留在原目录。 | 与 `claude-bridge.ts#legacyUnresolved` 条目相同。 | 移除旧目录导入后删除。 |
+| `packages/backend/src/agents/claude/claude-bridge-legacy-bindings.ts` | `legacyDataDir` | 单独使用原开发版目录核对原凭据及未结清回执，不混入当前运行时账本。 | 仍可导入旧开发版目录的桌面。 | 核实支持的升级起点已不再需要读取旧目录后删除。 |
+| `packages/backend/src/agents/claude/claude-bridge-legacy-bindings.ts` | `Legacy files are optional. Never replace or recreate an unreadable registry.` | 读取旧凭据登记失败时只释放读入租约，保留原文件及已发现的未知回执归属。 | 仍可导入旧开发版目录的桌面。 | 随旧目录导入移除。 |
+| `apps/desktop/test/claude-bridge-runtime.test.ts` | `seedLegacyTerminalWorker` | 合成旧版本已登记的终端 Worker，验证升级后仍可观察角色和查询回执，写入必须拒绝。 | 带旧终端 Worker 记录的受支持升级起点。 | 支持的升级起点都无法保存终端 Worker 且旧回执核对通过后删除。 |
+| `apps/desktop/test/claude-web-backend-integration.test.ts` | `enableTerminalOwnershipCompatibility` | 显式启用宿主本机回滚，保留旧逐项授权和普通桥接行为的对照夹具。 | 保留 U323 本机启动回滚的所有版本。 | 跟随宿主本机回滚一并删除。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `#migrateLegacyBindings` | 在旧开发版不再占用绑定登记时，将可迁移的 Claude 终端绑定移入共享后台。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不再留下需要迁移的绑定或待核对请求。 |
 | `packages/runtime-protocol/src/claude-update-summary.ts` | `Legacy history clients receive the underlying page without the optional summaries.` | 旧客户端继续收到省略摘要的历史页，原游标可继续使用。 | 早于可见摘要能力的桌面、Web、手机和对端 | 最低支持客户端都能展示摘要且不再调用旧本机事件 RPC 后移除。 |
 | `packages/runtime-protocol/src/claude-update-summary.ts` | `Legacy streams retain the original cursor even for an omitted summary row.` | 旧客户端省略快照摘要，流续接仍使用连续的序号和原游标。 | 早于可见摘要能力的桌面、Web 和手机 | 最低支持客户端都能展示摘要并核对历史和实时快照一致后移除。 |

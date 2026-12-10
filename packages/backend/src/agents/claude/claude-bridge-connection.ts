@@ -92,6 +92,7 @@ export async function verifyToolsOnlyLease(
 export type ClaudeTerminalHandoverSource = {
   bindingId: string;
   leaseActive?: true;
+  legacyLead?: { deviceId: string; createdAt: string };
   lastLeaseId?: string;
   lastInstanceId?: string;
   target: ClaudeBridgeTarget;

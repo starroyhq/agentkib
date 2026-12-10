@@ -97,10 +97,24 @@ function managedRuntime(
 
 async function fixture(
   titleKind: "prompt" | "ai" | "custom" = "prompt",
-  maintenanceIntervalMs?: number,
-  isProjectAgentMember?: (id: string) => boolean,
+  options: {
+    maintenanceIntervalMs?: number;
+    isProjectAgentMember?: (id: string) => boolean;
+    allowOriginalContinuation?: boolean;
+  } = {},
 ) {
-  const { root, workspace, config, environment } = createFakeClaude("agentkib-claude-catalog-");
+  const {
+    root,
+    workspace,
+    config,
+    environment: fixtureEnvironment,
+    frames,
+  } = createFakeClaude("agentkib-claude-catalog-");
+  const { maintenanceIntervalMs, isProjectAgentMember, allowOriginalContinuation } = options;
+  const environment = {
+    ...fixtureEnvironment,
+    ...(allowOriginalContinuation && { AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" }),
+  };
   const { commands, store, sessions, makeOwner } = managedRuntime(
     root,
     workspace,
@@ -161,8 +175,8 @@ async function fixture(
   );
   const id = store.sessions.id("claude-code", nativeId);
   const owner = makeOwner();
-  const send = async (target = owner, sessionId = id) => {
-    await target.request({
+  const requestSend = async (target = owner, sessionId = id) =>
+    target.request({
       operation: "send",
       sessionId,
       requestId: randomUUID(),
@@ -172,6 +186,8 @@ async function fixture(
       experimentalEnabled: true,
       text: "Continue the session",
     });
+  const send = async (target = owner, sessionId = id) => {
+    await expect(requestSend(target, sessionId)).resolves.toMatchObject({ accepted: true });
     await expect.poll(async () => (await target.live(sessionId, true)).status).toBe("idle");
   };
   const control = async (operation: string, sessionId = id, target = owner) =>
@@ -190,6 +206,8 @@ async function fixture(
     store,
     owner,
     makeOwner,
+    frames,
+    requestSend,
     send,
     control,
     id,
@@ -241,7 +259,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
   it.each([true, false])(
     "retires a vanished adopted transcript after repeated absence (recorded path %s)",
     async (knownPath) => {
-      const f = await fixture("prompt", 15);
+      const f = await fixture("prompt", { maintenanceIntervalMs: 15 });
       if (!knownPath) {
         const project = path.join(
           f.environment.CLAUDE_CONFIG_DIR!,
@@ -270,7 +288,10 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     "keeps a %s with missing native history assigned and refuses archive",
     async (role) => {
       const isMember = vi.fn<(id: string) => boolean>();
-      const f = await fixture("prompt", 15, isMember);
+      const f = await fixture("prompt", {
+        maintenanceIntervalMs: 15,
+        isProjectAgentMember: isMember,
+      });
       const lead = role === "lead" ? f.id : "surviving-lead";
       const worker = role === "lead" ? "surviving-worker" : f.id;
       const deleteOwner = {
@@ -406,54 +427,67 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     },
   );
 
-  it("does not restore old host state when an externally deleted transcript comes back", async () => {
-    const f = await fixture("prompt", 15);
-    const { file } = persistColdOutcome(f);
-    const state = new ClaudeHostStateStore(f.root, f.owner.bootId);
-    const revision = 9;
-    state.renameLocalTitle(
-      {
-        operation: "rename",
-        name: "Old local title",
-        sessionId: f.id,
-        runtimeBootId: f.owner.bootId,
-        deviceId: "browser-device-a",
-        requestId: randomUUID(),
-        expectedRevision: revision,
-        experimentalEnabled: true,
-      },
-      { sessionId: f.id, workspaceId: "workspace", executionMode: "claude-managed", revision },
-    );
-    expect(state.peek(f.id)?.localTitle).toBe("Old local title");
-    const transcript = readFileSync(f.file);
-    rmSync(f.file);
-    const advance = advanceMissingHistory();
-    expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
-    await expect
-      .poll(() => {
-        advance();
-        return existsSync(file);
-      })
-      .toBe(false);
-    expect(state.peek(f.id)).toBeNull();
+  it.each([false, true])(
+    "does not restore old host state when an externally deleted transcript comes back (terminal compatibility %s)",
+    async (allowOriginalContinuation) => {
+      const f = await fixture("prompt", { maintenanceIntervalMs: 15, allowOriginalContinuation });
+      const { file } = persistColdOutcome(f);
+      const state = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const revision = 9;
+      state.renameLocalTitle(
+        {
+          operation: "rename",
+          name: "Old local title",
+          sessionId: f.id,
+          runtimeBootId: f.owner.bootId,
+          deviceId: "browser-device-a",
+          requestId: randomUUID(),
+          expectedRevision: revision,
+          experimentalEnabled: true,
+        },
+        { sessionId: f.id, workspaceId: "workspace", executionMode: "claude-managed", revision },
+      );
+      expect(state.peek(f.id)?.localTitle).toBe("Old local title");
+      const transcript = readFileSync(f.file);
+      rmSync(f.file);
+      const advance = advanceMissingHistory();
+      expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
+      await expect
+        .poll(() => {
+          advance();
+          return existsSync(file);
+        })
+        .toBe(false);
+      expect(state.peek(f.id)).toBeNull();
 
-    writeFileSync(f.file, transcript);
-    f.store.sessions.sync(
-      "workspace",
-      "claude-code",
-      (await f.sessions.list("claude-code", f.workspace)).sessions,
-    );
-    expect(f.store.sessions.get(f.id)?.id).toBe(f.id);
-    await f.send();
-    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
-      id: f.id,
-      nativeId: f.nativeId,
-    });
-    expect(state.peek(f.id)?.localTitle).toBeUndefined();
-  });
+      writeFileSync(f.file, transcript);
+      f.store.sessions.sync(
+        "workspace",
+        "claude-code",
+        (await f.sessions.list("claude-code", f.workspace)).sessions,
+      );
+      expect(f.store.sessions.get(f.id)?.id).toBe(f.id);
+      if (allowOriginalContinuation) {
+        await f.send();
+        expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+          id: f.id,
+          nativeId: f.nativeId,
+        });
+      } else {
+        expect(await f.owner.live(f.id, true)).toMatchObject({ sendEnabled: false });
+        await expect(f.requestSend()).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.frames()).toEqual([]);
+        expect(existsSync(file)).toBe(false);
+      }
+      expect(state.peek(f.id)?.localTitle).toBeUndefined();
+    },
+  );
 
   it("waits for a native writer to leave before retiring missing history", async () => {
-    const f = await fixture("prompt", 15);
+    const f = await fixture("prompt", { maintenanceIntervalMs: 15 });
     const { file } = persistColdOutcome(f);
     const check = vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check");
     check.mockResolvedValue({ kind: "interactive", pid: 123 });
@@ -479,7 +513,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
   it.each(["prepared", "dispatched"] as const)(
     "archives the catalog entry while preserving a %s receipt and the writer fence",
     async (phase) => {
-      const f = await fixture("prompt", 15);
+      const f = await fixture("prompt", { maintenanceIntervalMs: 15 });
       const { file } = persistColdOutcome(f);
       const request = randomUUID();
       claimManagedCommand(f.root, request, f.id, "fixture", "browser-device-a", {
@@ -797,9 +831,9 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
   });
 
   it.each(["prompt", "ai", "custom"] as const)(
-    "preserves the native %s title through continuation, release and backend restart",
+    "preserves the native %s title through continuation, release and restart with terminal compatibility enabled",
     async (kind) => {
-      const f = await fixture(kind);
+      const f = await fixture(kind, { allowOriginalContinuation: true });
       const before = readFileSync(f.file);
       await f.send();
       expect(f.owner.catalog().find((row) => row.id === f.id)?.title).toBe(f.expectedTitle);
@@ -933,9 +967,34 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     });
   });
 
+  function persistManagedHistory(f: Awaited<ReturnType<typeof fixture>>, nativeId = f.nativeId) {
+    const id = f.store.sessions.id("claude-code", nativeId);
+    const directory = path.join(f.root, "claude-managed");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    // Model an already managed record without taking ownership of an external history via send.
+    const record: ClaudeRecord = {
+      version: 1,
+      id,
+      workspaceId: "workspace",
+      workspace: f.workspace,
+      registeredWorkspace: f.workspace,
+      home: f.environment.CLAUDE_CONFIG_DIR!,
+      nativeId,
+      title: f.expectedTitle,
+      createdAt: f.originalAt,
+      adopted: true,
+      released: false,
+      fresh: false,
+      fingerprint: null,
+      snapshot: { status: "idle", sendEnabled: true, revision: 1, turnId: null },
+      completedRequests: [],
+    };
+    writeFileSync(path.join(directory, `${id}.json`), JSON.stringify(record), { mode: 0o600 });
+  }
+
   it("resolves a continued Claude session and its aliases without enumerating native transcripts", async () => {
     const f = await fixture("custom");
-    await f.send();
+    persistManagedHistory(f);
     const web = new WebReadRequests(f.store, f.sessions, f.root, () => 0n, f.environment);
     cleanups.push(() => web.closeAsync());
     const scope = (sessionId: string) =>
@@ -977,7 +1036,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
 
   it("shares native discovery within a catalog read while verifying each session", async () => {
     const f = await fixture();
-    await f.send();
+    persistManagedHistory(f);
     const secondNativeId = randomUUID();
     writeFileSync(
       path.join(path.dirname(f.file), `${secondNativeId}.jsonl`),
@@ -986,8 +1045,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     // Both active records participate, so a per-record full discovery would be observable.
     const listing = await f.sessions.list("claude-code", f.workspace);
     f.store.sessions.sync("workspace", "claude-code", listing.sessions);
-    const secondId = f.sessions.store.id("claude-code", secondNativeId);
-    await f.send(f.owner, secondId);
+    persistManagedHistory(f, secondNativeId);
     const discover = vi.spyOn(ClaudeSessions.prototype, "list");
     f.owner.catalog();
     expect(discover).toHaveBeenCalledTimes(1);
@@ -1027,7 +1085,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
 
   it("projects verified native activity time and never refreshes it just by reading settings or catalog", async () => {
     const f = await fixture();
-    await f.send();
+    persistManagedHistory(f);
     expect(f.owner.catalog().find((row) => row.id === f.id)?.updated_at).toBe(f.originalAt);
     await f.owner.settingsState(f.id);
     expect(f.owner.catalog().find((row) => row.id === f.id)?.updated_at).toBe(f.originalAt);
@@ -1050,7 +1108,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
 
   it("omits unverified native metadata rather than borrowing the timestamp or title of another session", async () => {
     const f = await fixture("ai");
-    await f.send();
+    persistManagedHistory(f);
     writeFileSync(
       f.file,
       JSON.stringify({

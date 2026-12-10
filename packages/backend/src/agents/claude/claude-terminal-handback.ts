@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { controlReceiptFingerprint } from "../../sessions/control-receipts";
+import { enqueueLeadReport } from "../../sessions/queue-personal-send";
+import type { ReturnedTerminalReport } from "./claude-bridge-reports";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeForegroundProcess } from "./claude-session-owner";
@@ -59,6 +64,66 @@ export function hostReportIds(work: readonly ClaudeHostWork[]): Set<string> {
     if (!item.workerReportIds?.length || item.id === item.requestId) ids.add(item.id);
   }
   return ids;
+}
+
+export function importTerminalReportBatches(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+  reportDeviceId: string,
+  reports: readonly ReturnedTerminalReport[],
+  dedupeSettledReports = false,
+): boolean {
+  let imported = false;
+  const imports = (state.terminalReportImports ??= Object.create(null));
+  const owned = hostReportIds(state.work);
+  for (const { id, text, mergedIds = [], independent } of reports) {
+    const reportIds = [id, ...mergedIds];
+    const alreadyImported = (reportId: string) =>
+      dedupeSettledReports && terminalReportReplay(state, reportId) !== undefined;
+    if (reportIds.every((reportId) => owned.has(reportId) || alreadyImported(reportId))) continue;
+    // A batch with settled and new IDs has no reliable boundary for trimming the original text.
+    if (
+      reportIds.some(
+        (reportId) =>
+          alreadyImported(reportId) &&
+          !state.work.some(
+            (work) => work.status === "pending" && work.workerReportIds?.includes(reportId),
+          ),
+      )
+    )
+      throw new Error("claude-terminal-report-unconfirmed");
+    const batchIds = new Set(reportIds);
+    // An older host may have extended the terminal copy after a crash. Its batch
+    // already contains any pending managed report fully covered by these IDs.
+    state.work = state.work.filter(
+      (work) =>
+        work.kind !== "report" ||
+        work.status !== "pending" ||
+        !work.workerReportIds?.length ||
+        work.workerReportIds.some((id) => !batchIds.has(id)),
+    );
+    const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
+    enqueueLeadReport(
+      state,
+      database,
+      sessionId,
+      reportDeviceId,
+      text,
+      reportIds,
+      workId,
+      independent,
+    );
+    imported = true;
+    for (const reportId of reportIds) owned.add(reportId);
+    imports[id] = {
+      deviceId: reportDeviceId,
+      length: text.length,
+      fingerprint: controlReceiptFingerprint(text),
+      mergedIds: [...mergedIds],
+    };
+  }
+  return imported;
 }
 
 export function terminalReportReplay(

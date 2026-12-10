@@ -99,6 +99,7 @@ import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./cla
 import {
   claudeReportsForTerminal,
   hostReportIds,
+  importTerminalReportBatches,
   terminalReportReplay,
 } from "./claude-terminal-handback";
 import { z } from "zod";
@@ -294,52 +295,6 @@ type QueueDispatchSettlement = (
   workerId?: string,
 ) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-function importTerminalReportBatches(
-  state: ClaudeHostState,
-  database: DatabaseSync,
-  sessionId: string,
-  reportDeviceId: string,
-  reports: readonly ReturnedTerminalReport[],
-): boolean {
-  let imported = false;
-  const imports = (state.terminalReportImports ??= Object.create(null));
-  const owned = hostReportIds(state.work);
-  for (const { id, text, mergedIds = [], independent } of reports) {
-    const reportIds = [id, ...mergedIds];
-    if (reportIds.every((reportId) => owned.has(reportId))) continue;
-    const batchIds = new Set(reportIds);
-    // An older host may have extended the terminal copy after a crash. Its batch
-    // already contains any pending managed report fully covered by these IDs.
-    state.work = state.work.filter(
-      (work) =>
-        work.kind !== "report" ||
-        work.status !== "pending" ||
-        !work.workerReportIds?.length ||
-        work.workerReportIds.some((id) => !batchIds.has(id)),
-    );
-    const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
-    enqueueLeadReport(
-      state,
-      database,
-      sessionId,
-      reportDeviceId,
-      text,
-      reportIds,
-      workId,
-      independent,
-    );
-    imported = true;
-    for (const reportId of reportIds) owned.add(reportId);
-    imports[id] = {
-      deviceId: reportDeviceId,
-      length: text.length,
-      fingerprint: controlReceiptFingerprint(text),
-      mergedIds: [...mergedIds],
-    };
-  }
-  return imported;
-}
-
 const stable = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object")
@@ -921,6 +876,7 @@ export class ClaudeHostStateStore {
     reports: readonly { id: string; text: string; mergedIds?: readonly string[] }[],
     reportDeviceId: string | undefined,
     continuation?: { id: string; deviceId: string; text: string },
+    dedupeSettledReports = false,
   ): void {
     if (reports.length && !validClaudeDeviceId(reportDeviceId))
       throw new Error("claude-terminal-report-owner-unavailable");
@@ -944,8 +900,16 @@ export class ClaudeHostStateStore {
           usage: null,
         });
       }
-      if (reportDeviceId && reports.length)
-        importTerminalReportBatches(state, database, sessionId, reportDeviceId, reports);
+      if (reportDeviceId && reports.length) {
+        importTerminalReportBatches(
+          state,
+          database,
+          sessionId,
+          reportDeviceId,
+          reports,
+          dedupeSettledReports,
+        );
+      }
     });
   }
 

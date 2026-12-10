@@ -145,6 +145,8 @@ function assertCurrentClaudeHandoverBinding(
     current.bindingId !== source.bindingId ||
     current.lastLeaseId !== source.lastLeaseId ||
     current.lastInstanceId !== source.lastInstanceId ||
+    current.legacyLead?.createdAt !== source.legacyLead?.createdAt ||
+    current.legacyLead?.deviceId !== source.legacyLead?.deviceId ||
     current.target.nativeId !== source.target.nativeId ||
     current.target.workspaceId !== source.target.workspaceId ||
     current.target.workspace !== source.target.workspace ||
@@ -200,7 +202,14 @@ export function prepareClaudeHandoverCommit(
     if (source.lastLeaseId) record.terminalHandoverLeaseId = source.lastLeaseId;
     record.terminalHandoverInstanceId = source.lastInstanceId;
     record.terminalHandoverAt = new Date().toISOString();
-    host.importTerminalHandover(id, settings, source.reports, reportDeviceId, continuation);
+    host.importTerminalHandover(
+      id,
+      settings,
+      source.reports,
+      reportDeviceId,
+      continuation,
+      !!source.legacyLead,
+    );
     commit();
     finish(source);
   };

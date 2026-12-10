@@ -848,6 +848,7 @@ describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
       HOME: f.root,
       CLAUDE_CONFIG_DIR: path.join(f.root, ".claude"),
       PATH: f.bin,
+      AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0",
     });
     cleanups.push(() => owner.shutdown());
     const bridgeCleanups: Array<() => Promise<void>> = [];

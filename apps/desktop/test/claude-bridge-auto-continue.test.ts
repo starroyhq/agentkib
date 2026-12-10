@@ -45,7 +45,12 @@ afterEach(async () => {
 });
 
 function fixture(
-  options: { idleTimeoutMs?: number; badRegistry?: boolean; managedAliasOnly?: boolean } = {},
+  options: {
+    idleTimeoutMs?: number;
+    badRegistry?: boolean;
+    managedAliasOnly?: boolean;
+    rollbackOwnership?: boolean;
+  } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-bridge-auto-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -117,6 +122,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     CLAUDE_CONFIG_DIR: config,
     XDG_DATA_HOME: path.join(home, "data"),
     BRIDGE_AUTO_LOG: log,
+    ...(options.rollbackOwnership && { AGENTKIB_CLAUDE_MANAGED_OWNERSHIP: "0" }),
   };
   const target: ClaudeBridgeTarget = {
     sessionId,
@@ -983,19 +989,26 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("does not start the indexed alias while the same native session is bound through a managed alias", async () => {
-      const f = fixture({ managedAliasOnly: true });
-      await f.connect();
-      await expect(rejection(f.send(f.indexedId))).resolves.toMatchObject({
-        accepted: false,
-        error: "session-already-bridged",
-      });
-      expect(f.frames()).toEqual([]);
-      expect(f.bridge.handles(f.target.sessionId)).toBe(true);
-      expect(() => f.owner.validateNativeBridgeTarget(f.target, true)).not.toThrow();
-    });
+    it.each([
+      { rollbackOwnership: true, reason: "session-already-bridged" },
+      { rollbackOwnership: false, reason: "session-unavailable" },
+    ])(
+      "does not start the indexed alias of a bound terminal (rollback=$rollbackOwnership)",
+      async ({ rollbackOwnership, reason }) => {
+        const f = fixture({ managedAliasOnly: true, rollbackOwnership });
+        await f.connect();
+        await expect(rejection(f.send(f.indexedId))).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: reason,
+        });
+        expect(f.frames()).toEqual([]);
+        expect(f.bridge.handles(f.target.sessionId)).toBe(true);
+        expect(() => f.owner.validateNativeBridgeTarget(f.target, true)).not.toThrow();
+      },
+    );
 
-    it("keeps real Backend automatic sends fenced by an unreadable bridge registry", async () => {
+    it("keeps real Backend managed sends fenced by an unreadable bridge registry", async () => {
       const f = fixture({ badRegistry: true });
       const history = path.join(f.environment.CLAUDE_CONFIG_DIR, "projects", "synthetic");
       mkdirSync(history, { recursive: true });
@@ -1040,6 +1053,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       } finally {
         store.close();
       }
+      // Make the indexed ID a managed session so the send reaches the bridge registry fence.
+      const managedDir = path.join(f.root, "claude-managed");
+      const managedPath = path.join(managedDir, `${f.target.sessionId}.json`);
+      const record = JSON.parse(readFileSync(managedPath, "utf8"));
+      writeFileSync(
+        path.join(managedDir, `${indexedId}.json`),
+        JSON.stringify({ ...record, id: indexedId }),
+        { mode: 0o600 },
+      );
       vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
       vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
       const backend = new TypeScriptBackend(f.environment);

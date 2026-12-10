@@ -79,6 +79,7 @@ import {
   type AcquireClaudeTerminal,
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
+import { readLegacyClaudeBindings } from "./claude-bridge-legacy-bindings";
 import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
@@ -210,6 +211,8 @@ interface BridgeOptions {
   ): string | void;
   /** Runs only for an authenticated lease request whose native identity has been verified. */
   acquireTerminal?: AcquireClaudeTerminal;
+  strictManagedOwnership?: boolean;
+  writeRefusal?(target: ClaudeBridgeTarget): string | undefined;
   /** Pure verified history reads; never opens a CLI/SDK worker or changes terminal settings. */
   observation?(target: ClaudeBridgeTarget): ClaudeTranscriptObservation;
   /** Read only the native session's persisted last-wins permission-mode marker. */
@@ -303,6 +306,9 @@ export class ClaudeBridge {
       this.#bindings.clear();
       this.#registryInvalid = true;
     }
+    // Compatibility: Missing legacy pairing provenance requires a new one-time code.
+    if (options.strictManagedOwnership)
+      this.#autoBindings = new Set([...this.#bindings.values()].map(({ bindingId }) => bindingId));
     try {
       const file = path.join(this.root, "auto-v1.json");
       privatePath(file);
@@ -366,8 +372,9 @@ export class ClaudeBridge {
   }
   #autoStatus(target: ClaudeBridgeTarget) {
     return {
-      available: this.autoAvailable,
-      enabled: !this.#disabledWorkspaces.has(target.workspaceId),
+      available: this.autoAvailable && !this.options.strictManagedOwnership,
+      enabled:
+        !this.#disabledWorkspaces.has(target.workspaceId) && !this.options.strictManagedOwnership,
       // This session was disconnected by the user and needs a code to connect again.
       declined: this.#declined.has(target.nativeId),
     };
@@ -484,11 +491,11 @@ export class ClaudeBridge {
     this.assertRegistryValid();
     this.#assertLegacySettled(id);
     const connection = this.#connections.get(id);
-    return projectTerminalHandoverSource(
+    const source = projectTerminalHandoverSource(
       this.options.dataDir,
       row,
       handoverRequestId,
-      !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
+      !row.revoked && this.holdsLeadEndpoint(id),
       this.#reportQueue(id),
       this.#revision,
       this.#lastConnectionLease.get(row),
@@ -496,6 +503,9 @@ export class ClaudeBridge {
         ? connection.snapshot?.model
         : this.#terminalExitModels.get(row.bindingId),
     );
+    // Compatibility: A bound legacy lead can migrate explicitly after its terminal exits.
+    if (!row.revoked) source.legacyLead = this.options.lead?.legacyLeadMigrationOwner?.(row.target);
+    return source;
   }
 
   remoteTerminalExitSource(id: string): ClaudeTerminalExitSource | undefined {
@@ -670,67 +680,18 @@ export class ClaudeBridge {
   }
 
   #readLegacyBindings(): void {
-    const { legacyDataDir, sessionIdForNative } = this.options;
+    const { legacyDataDir, sessionIdForNative, strictManagedOwnership } = this.options;
     if (!this.supported || !legacyDataDir || !sessionIdForNative) return;
-    try {
-      privatePath(legacyDataDir);
-      if (realpathSync(legacyDataDir) === realpathSync(this.options.dataDir)) return;
-      const root = path.join(legacyDataDir, "claude-bridge");
-      const parent = lstatSync(legacyDataDir);
-      const directory = lstatSync(root);
-      const uid = process.getuid?.();
-      if (
-        !parent.isDirectory() ||
-        (parent.mode & 0o022) !== 0 ||
-        !directory.isDirectory() ||
-        (directory.mode & 0o077) !== 0 ||
-        (uid !== undefined && (parent.uid !== uid || directory.uid !== uid))
-      )
-        return;
-      const registry = path.join(root, "bindings-v1.json");
-      let bindings = bindingRegistrySchema.parse(
-        readPrivateBridgeJson(registry, MAX_BODY),
-      ).bindings;
-      try {
-        this.#releaseLegacyLock = acquirePortableFileLease(path.join(root, "broker.lock"));
-      } catch {
-        // An older Dev process may still use these credentials. Leave its data in place.
-        for (const row of bindings)
-          if (!row.revoked || row.inflight)
-            this.#legacyUnresolved.add(sessionIdForNative(row.target.nativeId));
-        return;
-      }
-      // Read again under the old broker lease to catch writes that won the startup race.
-      bindings = bindingRegistrySchema.parse(readPrivateBridgeJson(registry, MAX_BODY)).bindings;
-      for (const row of bindings) {
-        const sessionId = sessionIdForNative(row.target.nativeId);
-        try {
-          if (
-            row.inflight ||
-            readUnknownManagedCommands(legacyDataDir, row.target.sessionId).length
-          ) {
-            this.#legacyUnresolved.add(sessionId);
-            continue;
-          }
-        } catch {
-          this.#legacyUnresolved.add(sessionId);
-          continue;
-        }
-        if (!row.revoked) this.#legacyBindings.push(row);
-      }
-      const autoFile = path.join(root, "auto-v1.json");
-      if (existsSync(autoFile)) {
-        const { declined } = autoStateSchema.parse(readPrivateBridgeJson(autoFile, MAX_BODY));
-        this.#legacyBindings = this.#legacyBindings.filter(
-          (row) => !declined.includes(row.target.nativeId),
-        );
-      }
-    } catch {
-      // Legacy files are optional. Never replace or recreate an unreadable registry.
-      this.#releaseLegacyLock?.();
-      this.#releaseLegacyLock = undefined;
-      this.#legacyBindings = [];
-    }
+    const { eligible, unresolved, releaseLock } = readLegacyClaudeBindings(
+      this.options.dataDir,
+      legacyDataDir,
+      sessionIdForNative,
+      strictManagedOwnership,
+      MAX_BODY,
+    );
+    this.#legacyBindings = eligible;
+    this.#legacyUnresolved = unresolved;
+    this.#releaseLegacyLock = releaseLock;
   }
 
   async #migrateLegacyBindings(): Promise<void> {
@@ -792,6 +753,7 @@ export class ClaudeBridge {
         if (!existing) {
           this.#bindings.set(target.sessionId, row);
           try {
+            if (this.options.strictManagedOwnership) this.#saveAuto();
             this.#save();
           } catch (error) {
             this.#bindings.delete(target.sessionId);
@@ -918,13 +880,17 @@ export class ClaudeBridge {
       };
     }
     this.options.validate(target, false);
+    if (input.operation === "bridge-challenge") {
+      const refusal = this.options.writeRefusal?.(target);
+      if (refusal) throw new Error(refusal);
+    }
     if (input.operation === "bridge-plugin-retry") {
       if (!this.supported || !this.options.pluginUpdate)
         throw new Error("claude-bridge-plugin-update-unavailable");
       return this.options.pluginUpdate.retry();
     }
     if (input.operation === "bridge-auto-connect") {
-      // Default on: only workspaces the user switched off are recorded.
+      // Keep the legacy preference for passive discovery.
       this.#disabledWorkspaces.delete(target.workspaceId);
       if (!input.enabled) this.#disabledWorkspaces.add(target.workspaceId);
       this.#saveAuto();
@@ -1261,6 +1227,8 @@ export class ClaudeBridge {
                           ? "claude-follower-send-unverified"
                           : undefined;
     // One command at a time reaches the plugin; every mode also needs a verified lease.
+    const writeRefusal = online ? this.options.writeRefusal?.(row.target) : undefined;
+    controls &&= !writeRefusal;
     const controllable =
       controls &&
       online &&
@@ -1296,13 +1264,14 @@ export class ClaudeBridge {
         : SESSION_MESSAGE_LIMITS.legacyBytes,
       executionLocation: online ? "terminal" : null,
       execution: projectSessionExecution({ executionLocation: online ? "terminal" : null }),
-      ownershipReason: null,
+      ownershipReason: writeRefusal ?? null,
       ...(online && typeof connection?.leadReportsPaused === "boolean"
         ? { leadReportsPaused: connection.leadReportsPaused }
         : {}),
       // The plugin takes messages from here. Which mode can go now is in the *Enabled flags:
       // a send needs an idle terminal, a steer a running turn, a queued message neither.
       terminalSend:
+        !writeRefusal &&
         !pickerOpen &&
         (snapshot?.capabilities.send === true ||
           snapshot?.capabilities.steer === true ||
@@ -1316,7 +1285,7 @@ export class ClaudeBridge {
       revision: connection?.revision ?? this.#revision,
       status,
       ...(snapshot?.compacting ? { activity: "compacting" } : {}),
-      reason,
+      reason: leasePending ? reason : (writeRefusal ?? reason),
       turnId: snapshot?.currentTurnId ?? null,
       sendEnabled: controllable && snapshot?.status === "idle" && snapshot.capabilities.send,
       steerEnabled:
@@ -1716,6 +1685,25 @@ export class ClaudeBridge {
       value.runtimeBootId !== this.options.bootId
     )
       throw new Error("control-unavailable");
+    const refusal = this.options.writeRefusal?.(row.target);
+    if (refusal) {
+      const { sessionId, nativeId, workspaceId } = row.target;
+      const prior = receipt.claim(sessionId, deviceId, {
+        operation: value.operation,
+        bindingId: row.bindingId,
+        nativeId,
+        workspaceId,
+        runtimeBootId: value.runtimeBootId,
+        expectedRevision: revision,
+        turnId: value.turnId ?? null,
+        executionMode: "claude-follower",
+        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
+      });
+      if (prior) return prior;
+      const result = { ...this.#result(row, requestId, "not-dispatched"), reason: refusal };
+      receipt.finish(result);
+      return result;
+    }
     const transcript = this.options.validate(row.target, true, row.bindingId);
     const live = this.live(row.target.sessionId, true);
     const connection = this.#connections.get(row.target.sessionId);
@@ -2049,6 +2037,7 @@ export class ClaudeBridge {
 
   /** Whether this session's terminal can take a Project Agent's tools now. */
   leadCapable(sessionId: string): boolean {
+    if (this.options.strictManagedOwnership) return false;
     const connection = this.#connections.get(sessionId);
     return connection?.leadTools === true && this.#leadConnected(sessionId, connection);
   }
@@ -2404,6 +2393,11 @@ export class ClaudeBridge {
           reply(409, { error: "bridge-auto-declined", reason: "session-disconnected" });
           return;
         }
+        if (this.options.strictManagedOwnership)
+          return reply(409, {
+            error: "bridge-auto-unavailable",
+            reason: this.options.writeRefusal?.(target) ?? "auto-connect-disabled",
+          });
         try {
           const connection = await this.#authorizeLease(
             target,
@@ -2484,6 +2478,8 @@ export class ClaudeBridge {
           reply(200, { reported });
           return;
         }
+        if (this.options.strictManagedOwnership && this.#autoBindings.has(row.bindingId))
+          return reply(409, { error: "bridge-lease-expired", reason: "auto-connect-disabled" });
         requireBridgeSupport(value);
         const hello = bridgeIdentitySchema.extend({ bindingId: uuid }).strip().parse(value);
         if (hello.nativeId !== row.target.nativeId || hello.cwd !== row.target.workspace) {
@@ -2727,7 +2723,11 @@ export class ClaudeBridge {
           }
           if (waitMs && connection.leadOnly) await this.#verifyLeadOnly(row, connection);
           const pending = connection.pending;
+          const refusal = pending && this.options.writeRefusal?.(row.target);
+          if (pending && !pending.delivered && refusal)
+            this.#refuseUnsent(row, connection, pending, refusal);
           if (
+            connection.pending === pending &&
             pending?.workerTask &&
             !pending.delivered &&
             !canWriteClaudeWorkerTask(

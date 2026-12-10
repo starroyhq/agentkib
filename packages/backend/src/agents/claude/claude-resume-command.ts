@@ -1,3 +1,6 @@
+import { lstatSync } from "node:fs";
+import { pathIdentity } from "../../paths";
+
 /** A copyable command is data: every host path and native ID is a literal shell argument. */
 export function claudeResumeCommand(
   cwd: string,
@@ -26,4 +29,36 @@ export function claudeResumeCommand(
       ? `try { Set-Location -LiteralPath ${quote(cwd)} -ErrorAction Stop; ${configAssignment}& claude --resume ${quote(nativeId)} } catch { Write-Error $_ }`
       : `cd -- ${quote(cwd)} && ${configAssignment}claude --resume ${quote(nativeId)}`;
   return { available: true as const, command, shell, runOn: "host" as const };
+}
+
+export async function verifiedClaudeResumeCommand(
+  resolve: () => { workspaceId: string; workspace: string; nativeId: string },
+  resolveConfig: () => { config: string; configOverridden: boolean },
+) {
+  const target = async () => {
+    const native = resolve();
+    const { config, configOverridden } = resolveConfig();
+    const directories = [native.workspace, config].map((directory) => {
+      const info = lstatSync(directory);
+      if (!info.isDirectory() || info.isSymbolicLink())
+        throw new Error("claude-context-unavailable");
+      return [pathIdentity(directory), info.dev, info.ino];
+    });
+    return {
+      ...native,
+      config,
+      configOverridden,
+      key: JSON.stringify([native.workspaceId, native.nativeId, directories, configOverridden]),
+    };
+  };
+  const before = await target();
+  const after = await target();
+  if (before.key !== after.key) throw new Error("session-unavailable");
+  // Generating a command must remain possible on unsupported CLI/platforms and
+  // while another client owns the session. It never checks out a runner or a lease.
+  return claudeResumeCommand(
+    after.workspace,
+    after.configOverridden ? after.config : undefined,
+    after.nativeId,
+  );
 }

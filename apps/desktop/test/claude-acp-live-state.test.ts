@@ -771,7 +771,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await expect(f.owner.request(request)).resolves.toMatchObject({
           controlOutcome: "not-dispatched",
           requestId: request.requestId,
-          reason: "session-compacting",
+          reason: operation === "release" ? "control-outcome-unconfirmed" : "session-compacting",
         });
         expect(readPendingManagedCommands(f.directory, f.id)).toContainEqual({
           requestId: prior,

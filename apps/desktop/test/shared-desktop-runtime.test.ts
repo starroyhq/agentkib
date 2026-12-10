@@ -541,6 +541,12 @@ function olderDevBinding(fixture: Awaited<ReturnType<typeof runtimeFixture>>) {
     }),
     { mode: 0o600 },
   );
+  // The absence of this binding from a verified registry records that the user paired it.
+  writeFileSync(
+    path.join(oldBridge, "auto-v1.json"),
+    JSON.stringify({ version: 1, disabledWorkspaces: [], declined: [], autoBindings: [] }),
+    { mode: 0o600 },
+  );
   const oldSocket = "/tmp/unused-agentkib-old-dev-bridge.sock";
   const credential = path.join(oldBridge, `${bindingId}.credential.json`);
   writeFileSync(

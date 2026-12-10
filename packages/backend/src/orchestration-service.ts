@@ -61,6 +61,7 @@ import {
   assignmentWorkspaceAccess,
   verifyAssignmentProject,
   projectAssignmentOptions,
+  requireAssignmentWorkerCurrent,
 } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
@@ -543,6 +544,7 @@ export class OrchestrationService {
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
       workerEligibility: (id) =>
         this.#workerEligibility(id, this.#workerSession(id).agent, "assign"),
+      hideCandidate: (id) => !!this.lanes.projectAgentRole?.assignmentRefusal?.(id),
     });
   }
 
@@ -623,9 +625,7 @@ export class OrchestrationService {
           let number = 1;
           const assigned = candidates.map((worker) => {
             access.require(worker.id);
-            const current = this.#workerSession(worker.id);
-            if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
-              throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
+            requireAssignmentWorkerCurrent(worker, this.#workerSession(worker.id), this.lanes);
             while (names.has(`worker-${number}`)) number++;
             const name = `worker-${number++}`;
             return this.#newLane(name, worker.id, worker.workspaceId, worker.agent);

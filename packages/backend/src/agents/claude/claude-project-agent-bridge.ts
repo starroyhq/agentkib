@@ -9,32 +9,46 @@ export function claudeProjectAgentBridge(
   claudeOwner: ClaudeManagedReadOwner,
   current: () => OrchestrationService | undefined,
 ): BridgeLead {
+  const terminalLeadAllowed = !claudeOwner.strictManagedOwnership;
   return {
     canAttachBound: ({ sessionId, workspaceId }) =>
-      current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
+      terminalLeadAllowed && current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
+    legacyLeadMigrationOwner: ({ sessionId, workspaceId }) => {
+      const orchestration = current();
+      if (terminalLeadAllowed || !orchestration?.canAttachTerminalLead(sessionId, workspaceId))
+        return;
+      const lead = orchestration.registry.get(sessionId);
+      if (lead) return { deviceId: lead.deviceId, createdAt: lead.createdAt };
+    },
     endpointAttached: (id) => current()?.terminalLeadAttached(id),
-    tools: (sessionId) => current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
+    tools: (sessionId) =>
+      terminalLeadAllowed
+        ? (current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null)
+        : null,
     call: async (sessionId, name, input, hostResources = false, callerWait) => {
       const orchestration = current();
-      if (!orchestration)
+      if (!terminalLeadAllowed || !orchestration)
         return workerToolTransportFailure(
           name,
           input,
           performance.now(),
           "not-dispatched",
-          REMOTE_ERROR_CODES.orchestrationUnavailable,
+          terminalLeadAllowed
+            ? REMOTE_ERROR_CODES.orchestrationUnavailable
+            : REMOTE_ERROR_CODES.leadNotControllable,
         );
       return orchestration.call(sessionId, name, input, { hostResources, callerWait });
     },
     userSpoke: (sessionId) => {
       const orchestration = current();
-      if (orchestration?.status(sessionId)) orchestration.userSpoke(sessionId);
+      if (terminalLeadAllowed && orchestration?.status(sessionId))
+        orchestration.userSpoke(sessionId);
     },
     // Its own turns count toward the limit and can stop as the device that set the lead up.
     selfTurn: (sessionId) => {
       const orchestration = current();
       const lead = orchestration?.status(sessionId);
-      if (!orchestration || !lead) return null;
+      if (!terminalLeadAllowed || !orchestration || !lead) return null;
       return orchestration.leadSelfTurn(sessionId) ? null : { stopAs: lead.deviceId };
     },
     paused: (sessionId) => current()?.leadPauseReason(sessionId) ?? null,

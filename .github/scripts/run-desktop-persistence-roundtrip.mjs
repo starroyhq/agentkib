@@ -933,6 +933,32 @@ async function verifyHeldState(context, page, fixture, stats) {
   return true;
 }
 
+async function verifyStrictOwnership(context, page, fixture, stats) {
+  const boot = (await live(page, fixture.ordinary)).runtimeBootId;
+  assert(boot && !fixture.bootIds.includes(boot), "Expected a fresh packaged backend process");
+  const { lead } = await local(page, fixture.lead, "lead-status");
+  assert(
+    lead?.workers?.some(
+      ({ sessionId, name }) => sessionId === fixture.worker && name === fixture.lane,
+    ),
+    "The default ownership policy lost an existing assignment",
+  );
+  await assert.rejects(local(page, fixture.lead, "bridge-challenge"), /claude-owner-busy/);
+  assert(!(await local(page, fixture.lead, "bridge-status")).connected);
+  stats.heldState = await verifyHeldState(context, page, fixture, stats);
+  assert.equal(
+    await sendManaged(context, page, fixture.ordinary, "strict"),
+    fixture.ordinaryNativeId,
+  );
+  const inputs = await turnLog(trace(context));
+  for (const reportId of Object.values(fixture.reports)) {
+    assert.equal(inputs.filter((entry) => entry.reportId === reportId).length, 1);
+  }
+  stats.retainedAssignment = true;
+  stats.terminalRefused = true;
+  stats.sameManagedThread = true;
+}
+
 async function drive(context, result) {
   const { prepared: fixture, stage: launch } = context;
   const stage = launch > 1 ? launch - 1 : launch;
@@ -952,6 +978,12 @@ async function drive(context, result) {
       "notification-desktop-permission-requested",
     );
     await assert.rejects(lstat(authorizationMarker), { code: "ENOENT" });
+    if (launch === 5) {
+      const stats = { stage: "strict-ownership", version: runtime.app_version };
+      result.stages.push(stats);
+      await verifyStrictOwnership(context, page, fixture, stats);
+      return;
+    }
     if (launch === 1) {
       const stats = { stage: "terminal-exit", version: runtime.app_version };
       result.stages.push(stats);
@@ -1153,7 +1185,10 @@ assert.notEqual(
 const result = { passed: false, stages: [] };
 try {
   await withDesktopAcceptanceSequence({
-    executables: [previous, candidate, candidate, previous, candidate],
+    executables: [previous, candidate, candidate, previous, candidate, candidate],
+    // Exercise the old terminal lead through the complete on-disk round trip before booting
+    // the candidate with its default policy against the same data.
+    claudeOwnershipRollbackStages: [0, 1, 2, 3, 4],
     prepare,
     exercise: (context) => drive(context, result),
     afterStop: async (context) => {

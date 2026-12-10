@@ -244,7 +244,7 @@ describe("ArtifactBrowser", () => {
       fireEvent.click(screen.getByRole("button", { name: "Range" }));
       const range = await screen.findByText("- Line 190 - Line 191 - Line 192");
       expect(range.tagName).toBe("MARK");
-      expect(range.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(range.closest("[data-artifact-scroll]")).toHaveProperty("scrollTop", 316);
       expect(session.client.request.mock.calls.map(([path]) => path)).toEqual([
         "files/workspaces",
         "artifacts/resolve?workspaceId=workspace&sessionId=session-one&reference=file%3A%2F%2F%2Fproject%2FREADME.md",
@@ -253,14 +253,14 @@ describe("ArtifactBrowser", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Line" }));
       const line = await screen.findByText("- Line 3", { selector: "mark" });
-      expect(line.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(line.closest("[data-artifact-scroll]")).toHaveProperty("scrollTop", 316);
       expect(range).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: "a.ts:190-192" }));
       const colonRange = await screen.findByText("- Line 190 - Line 191 - Line 192", {
         selector: "mark",
       });
-      expect(colonRange.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(colonRange.closest("[data-artifact-scroll]")).toHaveProperty("scrollTop", 316);
       expect(session.client.request).toHaveBeenCalledWith(
         "artifacts/resolve?workspaceId=workspace&sessionId=session-one&reference=a.ts",
         undefined,
@@ -630,7 +630,7 @@ describe("ArtifactBrowser", () => {
     fireEvent.click(opener);
     await screen.findByRole("button", { name: "report.txt" });
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
-    const firstControl = screen.getByRole("button", { name: "Close files" });
+    const firstControl = screen.getByRole("tab", { name: "Task artifacts" });
     firstControl.focus();
     await userEvent.setup().tab({ shift: true });
     await waitFor(() => expect(screen.getByRole("button", { name: "photo.png" })).toHaveFocus());
@@ -649,7 +649,9 @@ describe("ArtifactBrowser", () => {
         "https://preview.example/p/first/photo.png",
       );
       expect(screen.queryByRole("link", { name: "Download" })).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Prepare download" }));
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "More actions" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Download" }));
       const download = await screen.findByRole("link", { name: "Download" });
       expect(download).toHaveAttribute("download");
       expect(download).toHaveAttribute("href", "https://preview.example/p/first/photo.png");
@@ -726,5 +728,113 @@ describe("ArtifactBrowser", () => {
     expect(screen.getByRole("button", { name: "Next action" })).toHaveFocus();
     expect(focus).not.toHaveBeenCalled();
     opener.remove();
+  });
+
+  it("uses a two-tier top bar without title chrome, hides single-root selector, renders Markdown with CodeBlock, and removes inner height caps", async () => {
+    const md = file("guide", "text", "guide.md");
+    md.mime = "text/plain; charset=utf-8";
+    entries = [md];
+    session.client.request.mockImplementation(async (path: string) => {
+      if (path === "files/workspaces")
+        return { workspaces: [{ id: "workspace", name: "Project" }] };
+      if (path.startsWith("artifacts?")) return { artifacts: entries };
+      if (path.startsWith("files/text?")) return { text: "# Guide\n\n```ts\nconst x = 1;\n```\n" };
+      if (path.startsWith("diff?"))
+        return {
+          patch: "diff --git a/a.ts b/a.ts\n+const x = 1;\n",
+          binary: false,
+          submodule: false,
+          encoding_lossy: false,
+          truncated: false,
+        };
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    const view = render(<ArtifactBrowser open showTrigger={false} />);
+    await screen.findByRole("button", { name: "guide.md" });
+
+    // Title row is visually removed (sr-only accessible title only) and single root hides directory selector.
+    const heading = screen.getByText("Files & artifacts");
+    expect(heading).toHaveClass("sr-only");
+    expect(
+      screen.queryByRole("combobox", { name: "Authorized directory" }),
+    ).not.toBeInTheDocument();
+    expect(view.container.querySelector("[data-artifact-mode-bar]")).not.toBeNull();
+
+    // Open Markdown from artifacts tab: rendered .aui-markdown + CodeBlock, no raw MIME, no max-h-[50dvh], no inferred relative path copy.
+    fireEvent.click(screen.getByRole("button", { name: "guide.md" }));
+    expect(await screen.findByRole("heading", { name: "Guide" })).toBeVisible();
+    expect(view.container.querySelector(".aui-markdown")).not.toBeNull();
+    expect(view.container.querySelector(".session-code-block")).not.toBeNull();
+    expect(screen.getByText("TypeScript")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeEnabled();
+    expect(view.container.querySelector("[data-artifact-file-header]")).not.toBeNull();
+    expect(screen.queryByText(/text\/plain/)).not.toBeInTheDocument();
+    expect(view.container.querySelector('[class*="max-h-[50dvh]"]')).toBeNull();
+    expect(view.container.querySelector("[data-artifact-scroll]")).not.toBeNull();
+
+    // Toggle Markdown source / preview in the 38px file header.
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(view.container.querySelector("pre")).toHaveTextContent("# Guide");
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(screen.getByRole("heading", { name: "Guide" })).toBeVisible();
+
+    // Diff tab removes max-h-[60dvh] inner vertical cap.
+    fireEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    expect(await screen.findByText(/\+const x = 1;/)).toBeVisible();
+    expect(view.container.querySelector('[class*="max-h-[60dvh]"]')).toBeNull();
+  });
+
+  it("never infers relative path from reference links, and exposes copy relative path only for walked authorized file-tree paths", async () => {
+    const user = userEvent.setup();
+    const copySpy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+
+    const readme = file("readme", "text", "README.md");
+    const docsDir = { ...file("dir-docs", "download", "docs"), kind: "directory" as const };
+    session.client.request.mockImplementation(async (path: string) => {
+      if (path === "files/workspaces")
+        return { workspaces: [{ id: "workspace", name: "Project" }] };
+      if (path.startsWith("artifacts/resolve?")) return { artifact: readme };
+      if (path === "files/list?workspaceId=workspace")
+        return { directoryId: "root", entries: [docsDir] };
+      if (path === "files/list?workspaceId=workspace&directoryId=dir-docs")
+        return { directoryId: "dir-docs", parentId: "root", entries: [readme] };
+      if (path.startsWith("files/text?")) return { text: "# Doc Body" };
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    // 1. Opened from a transcript link with an absolute/nested path: header shows only entry.name, never secret host dirs, and hides Copy relative path.
+    const view = render(
+      <ArtifactBrowser
+        open
+        showTrigger={false}
+        reference={{ path: "file:///Users/secret/project/docs/README.md", serial: 1 }}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Doc Body" })).toBeVisible();
+    const header = view.container.querySelector("[data-artifact-file-header]")!;
+    expect(header).toHaveTextContent("README.md");
+    expect(header).not.toHaveTextContent("secret");
+    expect(header).not.toHaveTextContent("docs");
+
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    const menu = await screen.findByRole("menu");
+    expect(menu).toHaveAttribute("data-solid-action-menu");
+    expect(screen.queryByRole("menuitem", { name: "Copy relative path" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Copy all" }));
+    expect(copySpy).toHaveBeenCalledWith("# Doc Body");
+
+    // 2. Walked via Project files -> docs -> README.md: verified path "docs/README.md" shown and copyable.
+    fireEvent.click(screen.getByRole("tab", { name: "Project files" }));
+    fireEvent.click(await screen.findByRole("button", { name: "docs" }));
+    fireEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    expect(await screen.findByRole("heading", { name: "Doc Body" })).toBeVisible();
+    const walkedHeader = view.container.querySelector("[data-artifact-file-header]")!;
+    expect(walkedHeader).toHaveTextContent("docs");
+    expect(walkedHeader).toHaveTextContent("README.md");
+
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Copy relative path" }));
+    expect(copySpy).toHaveBeenLastCalledWith("docs/README.md");
   });
 });

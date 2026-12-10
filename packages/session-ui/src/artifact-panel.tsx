@@ -1,8 +1,10 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -11,7 +13,12 @@ import {
   type RefObject,
 } from "react";
 import type { Dialog } from "@base-ui/react/dialog";
-import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
+import type {
+  GroupProps,
+  PanelImperativeHandle,
+  PanelProps,
+  SeparatorProps,
+} from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 
@@ -35,16 +42,36 @@ export interface ArtifactPanelProps {
   onClose: () => void;
 }
 
+export interface ArtifactPanelLayout {
+  docked: boolean;
+  canWiden: boolean;
+  widened: boolean;
+  toggleWiden: () => void;
+}
+
 type PreviewPlacement = "overlay" | "center" | "pinned";
-const previewWidth = 360;
+const DEFAULT_PANEL_WIDTH = 460;
+const MIN_PANEL_WIDTH = 340;
+const PREVIEW_WIDTH = 480;
 const ArtifactWidthContext = createContext<{
   width: RefObject<number>;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
 
+const ArtifactPanelLayoutContext = createContext<ArtifactPanelLayout>({
+  docked: false,
+  canWiden: false,
+  widened: false,
+  toggleWiden: () => {},
+});
+
+export function useArtifactPanelLayout(): ArtifactPanelLayout {
+  return useContext(ArtifactPanelLayoutContext);
+}
+
 function placementForPreview(stage: number): PreviewPlacement {
-  if (stage < 720 + previewWidth) return "overlay";
-  if (stage < 768 + 2 * (previewWidth + 40)) return "center";
+  if (stage < 720 + PREVIEW_WIDTH) return "overlay";
+  if (stage < 768 + 2 * (PREVIEW_WIDTH + 40)) return "center";
   return "pinned";
 }
 
@@ -64,7 +91,7 @@ export function ArtifactWorkspace({
   webPreviewOpen?: boolean;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
-  const width = useRef(360);
+  const width = useRef(DEFAULT_PANEL_WIDTH);
   const stage = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
@@ -83,7 +110,7 @@ export function ArtifactWorkspace({
         <ResizablePanelGroup
           orientation="horizontal"
           className="mx-auto min-h-0 min-w-0 flex-1"
-          style={previewPlacement === "center" ? { maxWidth: 768 + previewWidth + 24 } : undefined}
+          style={previewPlacement === "center" ? { maxWidth: 768 + PREVIEW_WIDTH + 24 } : undefined}
         >
           <ResizablePanel
             id="conversation"
@@ -107,6 +134,9 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
   const geometry = useContext(ArtifactWidthContext);
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
+  const panelRef = useRef<PanelImperativeHandle | null>(null);
+  const restoreWidth = useRef(DEFAULT_PANEL_WIDTH);
+  const [widened, setWidened] = useState(false);
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
   const docked = placement ? placement !== "overlay" : wide;
@@ -122,13 +152,30 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
     if (popup && !popup.contains(document.activeElement)) popup.focus();
   }, [docked, host]);
   const reservesWidth = placement ? placement === "center" : wide;
+  const canWiden = Boolean(width && reservesWidth && !placement);
+  const toggleWiden = useCallback(() => {
+    if (!canWiden || !width) return;
+    setWidened((current) => {
+      if (!current) {
+        restoreWidth.current = Math.max(MIN_PANEL_WIDTH, width.current || DEFAULT_PANEL_WIDTH);
+        panelRef.current?.resize("55%");
+        return true;
+      }
+      panelRef.current?.resize(restoreWidth.current);
+      return false;
+    });
+  }, [canWiden, width]);
+  const layout = useMemo<ArtifactPanelLayout>(
+    () => ({ docked, canWiden, widened, toggleWiden }),
+    [docked, canWiden, widened, toggleWiden],
+  );
   const content = (
-    <>
+    <ArtifactPanelLayoutContext value={layout}>
       <div
         ref={setHost}
         className={
           placement === "pinned"
-            ? "absolute inset-y-2.5 right-[18px] w-[360px]"
+            ? "absolute inset-y-2.5 right-[18px] w-[480px]"
             : "h-full min-h-0 min-w-0"
         }
       />
@@ -144,10 +191,12 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
             docked={docked}
             className={
               placement === "overlay"
-                ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),360px)] rounded-xl border"
+                ? "absolute top-[calc(var(--window-toolbar-height,0px)+0.625rem)] right-3.5 bottom-2.5 h-auto w-[min(calc(100%-1.75rem),480px)] rounded-xl border"
                 : placement
                   ? "rounded-xl border"
-                  : undefined
+                  : !docked
+                    ? "top-[var(--window-toolbar-height,0px)] bottom-0 h-auto w-[min(calc(100%-1.75rem),480px)]"
+                    : undefined
             }
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
@@ -163,7 +212,7 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
           </SheetContent>
         </Sheet>
       )}
-    </>
+    </ArtifactPanelLayoutContext>
   );
   if (!width) return content;
   return (
@@ -180,14 +229,17 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
       />
       <ResizablePanel
         id="conversation-files"
-        defaultSize={reservesWidth ? (placement ? previewWidth : width.current) : 0}
-        minSize={reservesWidth ? (placement ? previewWidth : 320) : 0}
-        maxSize={reservesWidth ? (placement ? previewWidth : "55%") : 0}
+        panelRef={panelRef}
+        defaultSize={reservesWidth ? (placement ? PREVIEW_WIDTH : width.current) : 0}
+        minSize={reservesWidth ? (placement ? 320 : MIN_PANEL_WIDTH) : 0}
+        maxSize={reservesWidth ? (placement ? PREVIEW_WIDTH : "60%") : 0}
         groupResizeBehavior="preserve-pixel-size"
         style={{ overflow: "visible" }}
         className="h-full min-h-0 min-w-0"
         onResize={(size) => {
-          if (!placement && wide && size.inPixels >= 320) width.current = size.inPixels;
+          if (!placement && wide && size.inPixels >= MIN_PANEL_WIDTH) {
+            width.current = size.inPixels;
+          }
         }}
       >
         {content}

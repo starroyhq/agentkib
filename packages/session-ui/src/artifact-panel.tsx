@@ -70,10 +70,22 @@ export function useArtifactPanelOpen() {
 type PreviewPlacement = "overlay" | "center" | "pinned";
 type PanelLayout = PreviewPlacement | "dock" | "sheet";
 type PanelView = "files" | "alternate";
-const previewWidth = 360;
+const previewWidth = 480;
+const defaultFileWidth = 460;
+
+const ArtifactPanelLayoutContext = createContext({
+  canWiden: false,
+  widened: false,
+  toggleWiden: () => {},
+});
+export function useArtifactPanelLayout() {
+  return useContext(ArtifactPanelLayoutContext);
+}
 const ArtifactWidthContext = createContext<{
   width: RefObject<ArtifactDockWidth>;
   dockOpen: RefObject<boolean>;
+  widthBeforeWiden: number | undefined;
+  setWidthBeforeWiden(width: number | undefined): void;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
 
@@ -107,12 +119,13 @@ export function ArtifactWorkspace({
   const groupApi = useRef<GroupImperativeHandle>(null);
   const fittedDock = useRef<HTMLElement | null>(null);
   const width = useRef<ArtifactDockWidth>({
-    preferred: 360,
+    preferred: defaultFileWidth,
     readAllocation: (panel) =>
       fittedDock.current === panel
         ? groupApi.current?.getLayout()["conversation-files"]
         : undefined,
   });
+  const [widthBeforeWiden, setWidthBeforeWiden] = useState<number>();
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
     if (!webPreviewOpen || !stage.current) return;
@@ -144,7 +157,9 @@ export function ArtifactWorkspace({
     width.current.syncEntrance?.();
   };
   return (
-    <ArtifactWidthContext value={{ width, dockOpen, previewPlacement }}>
+    <ArtifactWidthContext
+      value={{ width, dockOpen, previewPlacement, widthBeforeWiden, setWidthBeforeWiden }}
+    >
       <div
         ref={stage}
         className="relative flex min-h-0 min-w-0 flex-1 motion-reduce:[&>[data-group]>[data-panel]]:transition-none"
@@ -173,7 +188,9 @@ export function ArtifactWorkspace({
               previewInset={previewPlacement === "pinned" ? previewWidth + 40 : undefined}
             />
           </ResizablePanel>
-          {browser}
+          <TranscriptFileLinks value={{ openWeb: onOpenWeb, canPreviewWeb }}>
+            {browser}
+          </TranscriptFileLinks>
         </ResizablePanelGroup>
       </div>
     </ArtifactWidthContext>
@@ -254,6 +271,22 @@ export function ArtifactPanel({
   }, [docked, host, open]);
   if (!open && !retained) return null;
   const reservesWidth = layout === "dock" || layout === "center";
+  const canWiden = open && layout === "dock" && !!width && !alternate;
+  const widened = geometry?.widthBeforeWiden !== undefined;
+  const toggleWiden = () => {
+    const node = panel.current;
+    if (!canWiden || !width || !node || !geometry) return;
+    const room = dockAvailableWidth(node);
+    if (room <= 0) return;
+    const previous = width.current.preferred;
+    const preferred = geometry.widthBeforeWiden ?? Math.max(previous, room * 0.55);
+    const fitted = resolveDockWidth(preferred, room);
+    if (!widened && fitted <= node.getBoundingClientRect().width + 1) return;
+    geometry.setWidthBeforeWiden(widened ? undefined : previous);
+    width.current.preferred = preferred;
+    panelApi.current?.resize(fitted);
+    width.current.syncEntrance?.();
+  };
   const content = (
     <>
       <div
@@ -261,7 +294,7 @@ export function ArtifactPanel({
         style={dockWidth ? { width: "var(--artifact-slide-width, auto)" } : undefined}
         className={
           placement === "pinned"
-            ? "absolute inset-y-2.5 right-[18px] w-[360px]"
+            ? "absolute inset-y-2.5 right-[18px] w-[480px]"
             : "h-full min-h-0 min-w-0 [&_[data-slot=sheet-overlay]]:ease-[ease-out] starting:[&_[data-slot=sheet-overlay]]:opacity-0"
         }
       />
@@ -280,12 +313,12 @@ export function ArtifactPanel({
             docked={docked}
             className={
               placement === "overlay"
-                ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),360px)] rounded-xl border"
+                ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),480px)] rounded-xl border"
                 : placement
                   ? "rounded-xl border"
                   : docked
                     ? undefined
-                    : "ease-[cubic-bezier(0.22,1,0.36,1)] starting:translate-x-full"
+                    : "top-[var(--window-toolbar-height,0px)] bottom-0 h-auto w-[min(100%,480px)] ease-[cubic-bezier(0.22,1,0.36,1)] starting:translate-x-full"
             }
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
@@ -298,12 +331,15 @@ export function ArtifactPanel({
               return true;
             }}
           >
-            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
-            <div className={alternate ? "hidden" : "contents"} inert={!open}>
-              <FileContents open={open} releaseOnClose={releaseOnClose}>
-                {children}
-              </FileContents>
-            </div>
+            <ArtifactPanelOpenContext value={open}>
+              {alternate ?? (
+                <ArtifactPanelLayoutContext value={{ canWiden, widened, toggleWiden }}>
+                  <FileContents open={open} releaseOnClose={releaseOnClose}>
+                    {children}
+                  </FileContents>
+                </ArtifactPanelLayoutContext>
+              )}
+            </ArtifactPanelOpenContext>
           </SheetContent>
         </Sheet>
       )}

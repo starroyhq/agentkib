@@ -1287,8 +1287,13 @@ button {
   }
 }
 @media (hover: none) {
-  .session-directory-row:not(:has(:focus-visible))
-    .session-directory-trailing[data-has-indicator]:not(:has([data-popup-open]))
+  .session-directory-row[data-active="true"]
+    .session-directory-trailing[data-has-menu]
+    .session-directory-indicator {
+    opacity: 0;
+  }
+  .session-directory-row:not([data-active="true"]):not(:has(:focus-visible))
+    .session-directory-trailing:not(:has([data-popup-open]))
     .session-row-menu {
     opacity: 0;
   }

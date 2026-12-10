@@ -19,6 +19,10 @@ export interface WorkerDrawerCopy {
   removePendingNote: string;
   firstAssignTitle: string;
   leadWorkersCountLabel: (count: number) => string;
+  summaryRunning: (count: number) => string;
+  summaryWaiting: (count: number) => string;
+  summaryRunningCompact: (count: number) => string;
+  summaryBoth: (waiting: number, running: number) => string;
   workerUnavailable: string;
   lastReported: (time: string) => string;
 }
@@ -43,6 +47,10 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     removePendingNote: "宿主队列里如有未派发的任务将被撤回。",
     firstAssignTitle: "设为项目 Agent",
     leadWorkersCountLabel: (count) => `${count} 个 Worker`,
+    summaryRunning: (count) => `${count} 运行中`,
+    summaryWaiting: (count) => `${count} 待处理`,
+    summaryRunningCompact: (count) => `${count} 运行`,
+    summaryBoth: (waiting, running) => `${waiting} 待处理 · ${running} 运行`,
     workerUnavailable: "状态未知",
     lastReported: (time) => `${time} 汇报`,
   },
@@ -65,6 +73,10 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     removePendingNote: "宿主佇列中如有未派發的任務會被撤回。",
     firstAssignTitle: "設為專案 Agent",
     leadWorkersCountLabel: (count) => `${count} 個 Worker`,
+    summaryRunning: (count) => `${count} 執行中`,
+    summaryWaiting: (count) => `${count} 待處理`,
+    summaryRunningCompact: (count) => `${count} 執行`,
+    summaryBoth: (waiting, running) => `${waiting} 待處理 · ${running} 執行`,
     workerUnavailable: "狀態未知",
     lastReported: (time) => `${time} 回報`,
   },
@@ -88,6 +100,10 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     removePendingNote: "ホストキュー内に未配信のタスクがある場合は取り消されます。",
     firstAssignTitle: "プロジェクト Agent にする",
     leadWorkersCountLabel: (count) => `ワーカー ${count} 件`,
+    summaryRunning: (count) => `${count} 実行中`,
+    summaryWaiting: (count) => `${count} 対応待ち`,
+    summaryRunningCompact: (count) => `${count} 実行`,
+    summaryBoth: (waiting, running) => `${waiting} 対応待ち · ${running} 実行`,
     workerUnavailable: "状態不明",
     lastReported: (time) => `${time} に報告`,
   },
@@ -111,6 +127,10 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     removePendingNote: "Any pending tasks in the host queue will be recalled.",
     firstAssignTitle: "Make Project Agent",
     leadWorkersCountLabel: (count) => `${count} ${count === 1 ? "Worker" : "Workers"}`,
+    summaryRunning: (count) => `${count} running`,
+    summaryWaiting: (count) => `${count} waiting`,
+    summaryRunningCompact: (count) => `${count} running`,
+    summaryBoth: (waiting, running) => `${waiting} waiting · ${running} running`,
     workerUnavailable: "Status unknown",
     lastReported: (time) => `Reported ${time}`,
   },

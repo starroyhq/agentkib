@@ -166,7 +166,12 @@ describe("P1-1 unified status dots and P1-2 Lead-Worker sidebar grouping", () =>
     expect(
       container.querySelector('[data-orchestration="lead"][data-paused="true"]'),
     ).not.toBeNull();
-    expect(upperTree.querySelector('[data-lead-worker-count="1"]')).not.toBeNull();
+    expect(upperTree.querySelector("[data-lead-worker-count]")).toBeNull();
+    expect(
+      upperTree
+        .querySelector('[data-directory-anchor="session:lead-1"]')
+        ?.querySelector('[data-status-tone="waiting"]'),
+    ).not.toBeNull();
 
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
     const toggle = within(drawer).getByRole("button", { name: /Worker \(1\)/ });

@@ -18,6 +18,7 @@ import {
 } from "../../project-agent-copy";
 import { projectAgentReasonPhrase } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
+import { deduplicateRoleLabel } from "../../worker-display-name";
 import { WorkerReviewBadge } from "./project-agent-review-loops";
 
 export type ProjectAgentWorker = ProjectAgentState["workers"][number];
@@ -534,6 +535,8 @@ export function ProjectAgentWorkerRow({
     );
   };
 
+  const visibleRoleLabel = deduplicateRoleLabel(worker.name, worker.role?.label);
+
   return (
     <div
       ref={rowRef}
@@ -575,13 +578,13 @@ export function ProjectAgentWorkerRow({
           <span className="min-w-0 truncate text-[13px] leading-5 font-semibold text-foreground">
             {worker.name}
           </span>
-          {worker.role?.label && (
+          {visibleRoleLabel && (
             <span
               data-worker-role-badge=""
-              title={worker.role.label}
+              title={visibleRoleLabel}
               className="inline-flex max-w-[84px] shrink-0 items-center truncate rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[11px] leading-4 font-medium text-primary-text"
             >
-              {worker.role.label}
+              {visibleRoleLabel}
             </span>
           )}
           {reviewBadge && <WorkerReviewBadge badge={reviewBadge} copy={copy} />}

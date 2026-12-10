@@ -733,31 +733,48 @@ export function SessionContinuationDot({
   label,
   active,
   waiting,
+  error,
   unread,
   terminal,
 }: {
   label: string;
   active?: boolean;
   waiting?: boolean;
+  error?: boolean;
   unread?: boolean;
   terminal?: boolean;
 }) {
-  const toneClass = waiting
-    ? "inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
-    : active
-      ? `${runningMark} text-status-running`
-      : unread
-        ? "inline-block size-1.5 shrink-0 rounded-full bg-status-running"
-        : terminal
-          ? "inline-block size-2 shrink-0 rounded-full border-[1.5px] border-emerald-600/80 bg-transparent dark:border-emerald-400/80"
-          : "inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground";
+  const tone = waiting
+    ? "waiting"
+    : error
+      ? "error"
+      : active
+        ? "running"
+        : unread
+          ? "unread"
+          : terminal
+            ? "terminal"
+            : "muted";
+  const toneClass =
+    tone === "waiting"
+      ? "inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+      : tone === "error"
+        ? "inline-block size-1.5 shrink-0 rounded-full bg-destructive"
+        : tone === "running"
+          ? `${runningMark} text-status-running`
+          : tone === "unread"
+            ? "inline-block size-1.5 shrink-0 rounded-full bg-status-running"
+            : tone === "terminal"
+              ? "inline-block size-2 shrink-0 rounded-full border-[1.5px] border-emerald-600/80 bg-transparent dark:border-emerald-400/80"
+              : "inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground";
   return (
     <>
       <i
         aria-hidden="true"
         title={label}
+        data-status-tone={tone}
         data-unread={unread || undefined}
-        data-terminal={terminal && !waiting && !active && !unread ? "true" : undefined}
+        data-terminal={tone === "terminal" ? "true" : undefined}
         className={toneClass}
       />
       <span className="sr-only">{label}</span>

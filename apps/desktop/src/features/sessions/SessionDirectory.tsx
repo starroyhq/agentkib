@@ -54,7 +54,7 @@ import { SessionDirectoryControls } from "./SessionDirectoryControls";
 import { SessionWorkspaceMenu } from "./SessionWorkspaceMenu";
 import { sessionOrder, useSessionDirectoryOrder } from "./useSessionDirectoryOrder";
 import { SessionDirectoryEntry } from "./SessionDirectoryEntry";
-import { SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
+import { resolveSessionTrailingStatus, SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
 import { SessionDirectoryHoverCard } from "./SessionDirectoryHoverCard";
 import { SessionDirectoryNotices } from "./SessionSourceNotices";
 import {
@@ -63,7 +63,12 @@ import {
 } from "./conversation/features/sessions/project-agent-adapter";
 import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-access";
 import { SidebarWorkerDrawer } from "./SidebarWorkerDrawer";
-import type { WorkerStatusDetail } from "./SidebarWorkerRow";
+import {
+  countWorkerTeamActivity,
+  formatWorkerTeamActivitySummary,
+  workerTeamSignalKey,
+  type WorkerStatusDetail,
+} from "./sidebar-worker-role";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import {
@@ -100,11 +105,19 @@ export function SessionDirectory({
   const directoryRef = useRef<HTMLDivElement>(null);
   const workerDetailsRef = useRef<{
     leadId: string;
+    signalKey: string;
     workers: Map<string, WorkerStatusDetail>;
   }>(undefined);
+  const [workerDetailsByLead, setWorkerDetailsByLead] = useState<{
+    leadId: string;
+    signalKey: string;
+    workers: Map<string, WorkerStatusDetail>;
+  }>();
   const handleWorkerDetailsChange = useCallback(
-    (leadId: string, workers: Map<string, WorkerStatusDetail>) => {
-      workerDetailsRef.current = { leadId, workers };
+    (leadId: string, workers: Map<string, WorkerStatusDetail>, signalKey: string) => {
+      const next = { leadId, signalKey, workers };
+      workerDetailsRef.current = next;
+      setWorkerDetailsByLead(next);
     },
     [],
   );
@@ -507,6 +520,8 @@ export function SessionDirectory({
               >
                 <DirectoryAgentFilterSlot from={groupStart} visible={groupVisible}>
                   <div
+                    data-expanded={expanded ? "true" : "false"}
+                    data-menu-open={openWorkspaceMenuId === group.id ? "true" : undefined}
                     className={cn(
                       "session-workspace-row group/workspace flex min-w-0 items-center gap-0.5 rounded-xl transition-colors hover:bg-sidebar-accent/70",
                       openWorkspaceMenuId === group.id && "bg-sidebar-accent/70",
@@ -575,7 +590,21 @@ export function SessionDirectory({
                         )}
                         <strong>{label}</strong>
                         {!expanded && activity.label && (
-                          <span className="ml-auto -mr-3 flex h-5 w-8 shrink-0 items-center justify-center">
+                          <span className="sr-only">{activity.label}</span>
+                        )}
+                      </CollapsibleTrigger>
+                    </SessionDirectoryHoverCard>
+                    {((!expanded && activity.label) ||
+                      (!workspace.remote && !sessionCollection(workspace.id))) && (
+                      <div
+                        className="session-workspace-trailing relative mr-1 grid size-6 shrink-0 place-items-center"
+                        data-has-menu={
+                          !workspace.remote && !sessionCollection(workspace.id) ? "true" : undefined
+                        }
+                        data-has-indicator={!expanded && activity.label ? "true" : undefined}
+                      >
+                        {!expanded && activity.label && (
+                          <span className="session-workspace-indicator pointer-events-none absolute inset-0 grid place-items-center transition-opacity duration-150 motion-reduce:transition-none">
                             <SessionContinuationDot
                               label={activity.label}
                               active={activity.running > 0 && activity.waiting === 0}
@@ -583,19 +612,19 @@ export function SessionDirectory({
                             />
                           </span>
                         )}
-                      </CollapsibleTrigger>
-                    </SessionDirectoryHoverCard>
-                    {!workspace.remote && !sessionCollection(workspace.id) && (
-                      <SessionWorkspaceMenu
-                        workspace={workspace}
-                        open={openWorkspaceMenuId === group.id}
-                        onOpenChange={(open) =>
-                          setOpenWorkspaceMenuId((current) =>
-                            open ? group.id : current === group.id ? undefined : current,
-                          )
-                        }
-                        onMenuOpenChange={onMenuOpenChange}
-                      />
+                        {!workspace.remote && !sessionCollection(workspace.id) && (
+                          <SessionWorkspaceMenu
+                            workspace={workspace}
+                            open={openWorkspaceMenuId === group.id}
+                            onOpenChange={(open) =>
+                              setOpenWorkspaceMenuId((current) =>
+                                open ? group.id : current === group.id ? undefined : current,
+                              )
+                            }
+                            onMenuOpenChange={onMenuOpenChange}
+                          />
+                        )}
+                      </div>
                     )}
                   </div>
                 </DirectoryAgentFilterSlot>
@@ -648,11 +677,40 @@ export function SessionDirectory({
                             ? rowSession.orchestration.workers
                             : 0)
                         : 0;
-                      const leadWorkerActivity = leadWorkers.length
-                        ? sessionGroupActivity(leadWorkers, locale)
-                        : undefined;
+                      const leadDetailsFresh =
+                        isLead &&
+                        workerDetailsByLead?.leadId === rowSession.id &&
+                        workerDetailsByLead.signalKey ===
+                          workerTeamSignalKey(rowSession, leadWorkers);
+                      const leadTeamActivity =
+                        isLead && leadWorkers.length
+                          ? countWorkerTeamActivity(
+                              leadWorkers,
+                              leadDetailsFresh ? workerDetailsByLead.workers : undefined,
+                            )
+                          : undefined;
                       const leadOverThreshold =
                         leadWorkersCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
+                      const leadOrchestrationLine = rowSession.orchestration
+                        ? [
+                            orchestrationLabel(rowSession.orchestration, hub.sessions, tr),
+                            isLead && leadWorkersCount > 0
+                              ? drawerCopy.leadWorkersCountLabel(leadWorkersCount)
+                              : "",
+                            formatWorkerTeamActivitySummary(leadTeamActivity, drawerCopy),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : "";
+                      const trailingStatus = resolveSessionTrailingStatus({
+                        session: rowSession,
+                        locale,
+                        tr,
+                        teamActivity: leadTeamActivity,
+                      });
+                      const rowDescription = [description, leadOrchestrationLine]
+                        .filter(Boolean)
+                        .join("\n");
 
                       return (
                         <DirectoryAgentFilterSlot
@@ -664,6 +722,7 @@ export function SessionDirectory({
                           <div
                             data-session-menu-row
                             data-directory-anchor={sessionKey}
+                            data-active={selectedId === rowSession.id ? "true" : undefined}
                             className={cn(
                               "session-directory-row group/session flex min-h-8 items-center gap-1 rounded-xl transition-colors hover:bg-sidebar-accent/70",
                               selectedId === rowSession.id && "bg-sidebar-accent",
@@ -673,10 +732,10 @@ export function SessionDirectory({
                               title={title}
                               details={[
                                 description.split("\n").slice(1).join("\n"),
-                                rowSession.orchestration
-                                  ? orchestrationLabel(rowSession.orchestration, hub.sessions, tr)
-                                  : "",
-                                status?.label,
+                                leadOrchestrationLine,
+                                leadOverThreshold ? drawerCopy.overTenNotice : "",
+                                status?.label ||
+                                  (trailingStatus?.tone === "error" ? trailingStatus.label : ""),
                               ]
                                 .filter(Boolean)
                                 .join("\n")}
@@ -757,53 +816,27 @@ export function SessionDirectory({
                                     void appNav.app.leaveWorkspaceIfActive(openSession);
                                   else openSession();
                                 }}
-                                aria-description={description}
+                                aria-description={rowDescription}
                               >
                                 <SessionDirectoryEntry
                                   session={rowSession}
                                   sessions={hub.sessions}
                                   selected={selectedId === rowSession.id}
                                   hideIndicators
+                                  mergedStatus={trailingStatus}
                                 />
                                 {rowSession.pinned === true && (
                                   <SessionPinnedMark locale={locale} />
                                 )}
                               </Button>
                             </SessionDirectoryHoverCard>
-                            {leadWorkersCount > 0 && (
-                              <span
-                                data-lead-worker-count={leadWorkersCount}
-                                data-over-threshold={leadOverThreshold ? "true" : undefined}
-                                title={
-                                  leadOverThreshold
-                                    ? drawerCopy.overTenNotice
-                                    : drawerCopy.leadWorkersCountLabel(leadWorkersCount)
-                                }
-                                className="worker-drawer-lead-count inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium tabular-nums"
-                              >
-                                {leadWorkerActivity?.label && (
-                                  <span
-                                    data-lead-worker-activity=""
-                                    className="inline-flex items-center"
-                                  >
-                                    <SessionContinuationDot
-                                      label={leadWorkerActivity.label}
-                                      active={
-                                        leadWorkerActivity.running > 0 &&
-                                        leadWorkerActivity.waiting === 0
-                                      }
-                                      waiting={leadWorkerActivity.waiting > 0}
-                                    />
-                                  </span>
-                                )}
-                                <span>{leadWorkersCount}</span>
-                              </span>
-                            )}
                             {/* A paired host's sessions are managed on that host. */}
                             <SessionDirectoryTrailing
                               session={rowSession}
                               sessions={hub.sessions}
                               workerSessions={workerSessions}
+                              teamActivity={leadTeamActivity}
+                              resolvedStatus={trailingStatus}
                               local={!owner.remote && sessionVisible}
                               remoteReadStateMarkSupported={
                                 rowSession.remote

@@ -21,14 +21,10 @@ import {
   Settings,
 } from "lucide-react";
 import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
-import {
-  extractProjectAgentFailure,
-  SessionContinuationDot,
-  sessionGroupActivity,
-  WindowedSessionRows,
-} from "@agentkib/session-ui";
+import { extractProjectAgentFailure, WindowedSessionRows } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@agentkib/ui/dropdown-menu";
 import { cn } from "cn";
 import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
 import {
@@ -41,7 +37,13 @@ import { AgentIcon } from "@/features/agents/AgentIcon";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 import { SidebarWorkerRoleDialog } from "./SidebarWorkerRoleDialog";
-import { SidebarWorkerRow, type WorkerStatusDetail } from "./SidebarWorkerRow";
+import { SidebarWorkerRow } from "./SidebarWorkerRow";
+import {
+  countWorkerTeamActivity,
+  formatWorkerTeamActivitySummary,
+  workerTeamSignalKey,
+  type WorkerStatusDetail,
+} from "./sidebar-worker-role";
 import { useSessionViewStore } from "./session-view-store";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import type { DrawerProviderAccess, WorkerDrawerModel } from "./worker-drawer-dnd";
@@ -117,7 +119,11 @@ export function SidebarWorkerDrawer({
   onDragOver: (event: DragEvent) => void;
   onDragLeave: (event: DragEvent) => void;
   onDrop: (event: DragEvent) => void;
-  onWorkerDetailsChange?: (leadId: string, workers: Map<string, WorkerStatusDetail>) => void;
+  onWorkerDetailsChange?: (
+    leadId: string,
+    workers: Map<string, WorkerStatusDetail>,
+    signalKey: string,
+  ) => void;
   onRequestRemoveWorker: (
     leadId: string,
     worker: ConversationSessionSummary,
@@ -134,8 +140,10 @@ export function SidebarWorkerDrawer({
   const setSavedHeight = useSessionViewStore((state) => state.setWorkerDrawerHeight);
 
   const overTenHintId = useId();
+  const headerRef = useRef<HTMLDivElement>(null);
   const pointerFocusRef = useRef(false);
   const [keyboardFocusHint, setKeyboardFocusHint] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const listViewportRef = useRef<HTMLDivElement>(null);
   const [assignOpen, setAssignOpen] = useState(false);
   const [editingRole, setEditingRole] = useState<{
@@ -145,6 +153,7 @@ export function SidebarWorkerDrawer({
   } | null>(null);
   const [leadStatus, setLeadStatus] = useState<{
     leadId: string;
+    signalKey: string;
     workers: Map<string, WorkerStatusDetail>;
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
@@ -169,20 +178,7 @@ export function SidebarWorkerDrawer({
     model.kind === "lead" || model.kind === "worker-team" ? model.readOnly : true;
   const activeWorkersSignalKey =
     model.kind === "lead" || model.kind === "worker-team"
-      ? [
-          model.ownerLead.continuation?.status ?? "",
-          model.ownerLead.updated_at ?? "",
-          ...model.workers.map((worker) =>
-            [
-              worker.id,
-              worker.continuation?.status ?? "",
-              worker.externalTurn?.status ?? "",
-              worker.readState?.status ?? "",
-              worker.readState?.version ?? "",
-              worker.updated_at ?? "",
-            ].join(":"),
-          ),
-        ].join("\n")
+      ? workerTeamSignalKey(model.ownerLead, model.workers)
       : "";
 
   // Enrich expanded lead workers with role labels, model settings, stopEnabled, and lastReportAt
@@ -190,6 +186,7 @@ export function SidebarWorkerDrawer({
   useEffect(() => {
     if (!expanded || !activeLeadId || activeLeadReadOnly || !hasProjectAgentControl()) return;
     let live = true;
+    const capturedSignalKey = activeWorkersSignalKey;
     void requestProjectAgentControl({ operation: "lead-status", sessionId: activeLeadId }).then(
       (value) => {
         if (!live || !value || typeof value !== "object" || !("lead" in value)) return;
@@ -198,9 +195,10 @@ export function SidebarWorkerDrawer({
         const workersMap = new Map(lead.workers.map((item) => [item.sessionId, item]));
         setLeadStatus({
           leadId: activeLeadId,
+          signalKey: capturedSignalKey,
           workers: workersMap,
         });
-        onWorkerDetailsChange?.(activeLeadId, workersMap);
+        onWorkerDetailsChange?.(activeLeadId, workersMap, capturedSignalKey);
       },
       () => undefined,
     );
@@ -221,6 +219,11 @@ export function SidebarWorkerDrawer({
     () => (leadStatus && leadStatus.leadId === activeLeadId ? leadStatus.workers : undefined),
     [activeLeadId, leadStatus],
   );
+  // Collapsing only pauses polling; cached details stay valid while matching the current catalog snapshot.
+  const workerDetailsFresh =
+    leadStatus !== undefined &&
+    leadStatus.leadId === activeLeadId &&
+    leadStatus.signalKey === activeWorkersSignalKey;
 
   const handleStopWorker = useCallback(
     async (leadId: string, workerId: string) => {
@@ -324,7 +327,14 @@ export function SidebarWorkerDrawer({
   const overTen = count > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
   const isEmpty = count === 0;
   const isCandidate = model.kind === "candidate";
-  const activity = count > 0 ? sessionGroupActivity(model.workers, locale) : undefined;
+  const teamActivity =
+    count > 0
+      ? countWorkerTeamActivity(model.workers, workerDetailsFresh ? workerDetails : undefined)
+      : undefined;
+  const hasSummary =
+    teamActivity !== undefined && (teamActivity.running > 0 || teamActivity.waiting > 0);
+  const summaryTitle = formatWorkerTeamActivitySummary(teamActivity, copy);
+  const hasHeaderActions = !model.readOnly || model.canOpenSettings;
   const expandedHeight = isEmpty
     ? EMPTY_DRAWER_HEIGHT
     : draggingHeight !== undefined
@@ -362,10 +372,20 @@ export function SidebarWorkerDrawer({
         )}
 
         <div
-          className={cn(
-            "flex shrink-0 items-center gap-1 px-2",
-            expanded ? "h-[34px]" : "h-[38px]",
-          )}
+          ref={headerRef}
+          data-worker-drawer-header=""
+          data-expanded={expanded ? "true" : "false"}
+          data-has-actions={hasHeaderActions ? "true" : undefined}
+          data-menu-open={headerMenuOpen ? "true" : undefined}
+          onContextMenu={
+            hasHeaderActions
+              ? (event) => {
+                  event.preventDefault();
+                  setHeaderMenuOpen(true);
+                }
+              : undefined
+          }
+          className="worker-drawer-header group/drawer-header relative flex h-[38px] shrink-0 items-center gap-1 px-2 transition-colors"
         >
           <Button
             type="button"
@@ -387,7 +407,10 @@ export function SidebarWorkerDrawer({
               if (event.key === "Escape") setKeyboardFocusHint(false);
             }}
             onClick={() => setExpanded(!expanded)}
-            className="worker-drawer-header-btn flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-semibold disabled:opacity-100"
+            className={cn(
+              "worker-drawer-header-btn flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-semibold disabled:opacity-100",
+              isCandidate && "worker-drawer-header-btn-candidate",
+            )}
           >
             {expanded ? (
               <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
@@ -413,54 +436,107 @@ export function SidebarWorkerDrawer({
             </span>
           )}
 
-          {!expanded && activity && (activity.running > 0 || activity.waiting > 0) && (
+          {hasSummary && teamActivity && (
             <span
               data-worker-drawer-summary=""
-              className="flex shrink-0 items-center gap-1.5 pr-1 text-[11px] font-medium tabular-nums"
-              title={activity.label}
+              data-summary-tone={teamActivity.waiting > 0 ? "waiting" : "running"}
+              className="worker-drawer-summary pointer-events-none flex shrink-0 items-center gap-1.5 pr-1 text-[11px] font-medium tabular-nums transition-opacity duration-150 motion-reduce:transition-none"
+              title={summaryTitle}
             >
-              {activity.running > 0 && (
-                <span className="inline-flex items-center gap-1">
-                  <SessionContinuationDot label={activity.label} active />
-                  <span>{activity.running}</span>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "inline-block size-1.5 shrink-0 rounded-full",
+                  teamActivity.waiting > 0 ? "bg-amber-500 dark:bg-amber-400" : "bg-primary",
+                )}
+              />
+              {teamActivity.waiting > 0 && teamActivity.running > 0 ? (
+                <span className="min-w-0 truncate">
+                  <span>{copy.summaryWaiting(teamActivity.waiting)}</span>
+                  <span className="worker-drawer-summary-running-tail">
+                    {" "}
+                    · {copy.summaryRunningCompact(teamActivity.running)}
+                  </span>
                 </span>
-              )}
-              {activity.waiting > 0 && (
-                <span className="inline-flex items-center gap-1">
-                  <SessionContinuationDot label={activity.label} waiting />
-                  <span>{activity.waiting}</span>
-                </span>
+              ) : teamActivity.waiting > 0 ? (
+                <span>{copy.summaryWaiting(teamActivity.waiting)}</span>
+              ) : (
+                <span>{copy.summaryRunning(teamActivity.running)}</span>
               )}
             </span>
           )}
 
-          {!model.readOnly && (
-            <Button
-              type="button"
-              variant="bare"
-              size="content"
-              aria-label={copy.assignLabel}
-              title={copy.assignLabel}
-              disabled={assignDisabled}
-              onClick={() => setAssignOpen(true)}
-              className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md disabled:opacity-100"
+          {hasHeaderActions && (
+            <div
+              data-worker-drawer-actions=""
+              className="worker-drawer-header-actions flex shrink-0 items-center gap-0.5 transition-opacity duration-150 motion-reduce:transition-none"
             >
-              <Plus className="size-3.5" aria-hidden="true" />
-            </Button>
+              {!model.readOnly && (
+                <Button
+                  type="button"
+                  variant="bare"
+                  size="content"
+                  aria-label={copy.assignLabel}
+                  title={copy.assignLabel}
+                  disabled={assignDisabled}
+                  onClick={() => setAssignOpen(true)}
+                  className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md disabled:opacity-100"
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                </Button>
+              )}
+
+              {model.canOpenSettings && (
+                <Button
+                  type="button"
+                  variant="bare"
+                  size="content"
+                  aria-label={copy.settingsLabel}
+                  title={copy.settingsLabel}
+                  onClick={() => onOpenSettings(model.ownerLead.id)}
+                  className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md disabled:opacity-100"
+                >
+                  <Settings className="size-3.5" aria-hidden="true" />
+                </Button>
+              )}
+            </div>
           )}
 
-          {model.canOpenSettings && (
-            <Button
-              type="button"
-              variant="bare"
-              size="content"
-              aria-label={copy.settingsLabel}
-              title={copy.settingsLabel}
-              onClick={() => onOpenSettings(model.ownerLead.id)}
-              className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md disabled:opacity-100"
-            >
-              <Settings className="size-3.5" aria-hidden="true" />
-            </Button>
+          {hasHeaderActions && (
+            <DropdownMenu open={headerMenuOpen} onOpenChange={setHeaderMenuOpen}>
+              <DropdownMenuContent
+                anchor={headerRef}
+                align="end"
+                side="top"
+                sideOffset={4}
+                data-solid-action-menu=""
+                data-worker-drawer-menu=""
+                className="z-80 w-auto min-w-36 border border-border bg-popover text-popover-foreground shadow-lg"
+              >
+                {!model.readOnly && (
+                  <DropdownMenuItem
+                    disabled={assignDisabled}
+                    className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      setAssignOpen(true);
+                    }}
+                  >
+                    {copy.assignLabel}
+                  </DropdownMenuItem>
+                )}
+                {model.canOpenSettings && (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      onOpenSettings(model.ownerLead.id);
+                    }}
+                  >
+                    {copy.settingsLabel}
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
         </div>
 
@@ -528,6 +604,10 @@ export function SidebarWorkerDrawer({
                     key={worker.id}
                     worker={worker}
                     detail={detail}
+                    statusDetailFresh={workerDetailsFresh}
+                    fromCatalog
+                    teamWorkers={model.workers}
+                    workerDetails={workerDetails}
                     selected={selectedSessionId === worker.id}
                     readOnly={model.readOnly}
                     providerDisabled={model.providerDisabled}

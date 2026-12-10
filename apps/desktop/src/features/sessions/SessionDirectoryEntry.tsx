@@ -15,6 +15,7 @@ import {
   worktreeLabel,
 } from "./session-labels";
 import { WorktreeMark } from "./WorktreeMark";
+import type { ResolvedSessionTrailingStatus } from "./SessionDirectoryTrailing";
 
 /** Shared row contents for the global directory and the workspace's session list. */
 export function SessionDirectoryEntry({
@@ -23,12 +24,14 @@ export function SessionDirectoryEntry({
   selected = false,
   hideIndicators = false,
   nested = false,
+  mergedStatus,
 }: {
   session: ConversationSessionSummary;
   sessions: ConversationSessionSummary[];
   selected?: boolean;
   hideIndicators?: boolean;
   nested?: boolean;
+  mergedStatus?: ResolvedSessionTrailingStatus;
 }) {
   const { locale, tr, formatDateTime } = useI18n();
   const status = sessionContinuationListState(session, locale);
@@ -40,7 +43,8 @@ export function SessionDirectoryEntry({
     session.orchestration?.role === "lead" &&
     session.orchestration.paused &&
     !session.orchestration.recovering;
-  const trailingShowsStatus = session.readState?.status === "unread" || !!status?.dot;
+  const trailingShowsStatus =
+    !!mergedStatus || session.readState?.status === "unread" || !!status?.dot;
   return (
     <>
       <AgentIcon agent={session.agent} compact />
@@ -63,7 +67,7 @@ export function SessionDirectoryEntry({
           title={delegation}
           data-orchestration={session.orchestration.role}
           data-paused={leadPaused ? "true" : undefined}
-          className={`inline-flex shrink-0 ${leadPaused ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}
+          className="inline-flex shrink-0 text-muted-foreground/75"
         >
           {/* The size class keeps the row button from enlarging the icon to its default. */}
           {session.orchestration.role === "lead" ? (
@@ -82,21 +86,34 @@ export function SessionDirectoryEntry({
         </span>
       )}
       <span className={hideIndicators ? "sr-only" : "contents"}>
-        {hideIndicators && session.readState?.status === "unread" && !status?.unread && (
-          <span>
-            {session.readState.latestResult
-              ? readStateCopy(locale).unread
-              : readStateCopy(locale).manualUnread}
-          </span>
-        )}
-        {status?.dot && (
+        {mergedStatus ? (
           <SessionContinuationDot
-            label={status.label}
-            active={status.active}
-            waiting={status.waiting}
-            terminal={status.terminal}
-            unread={status.unread}
+            label={mergedStatus.label}
+            active={mergedStatus.active}
+            waiting={mergedStatus.waiting}
+            error={mergedStatus.error}
+            terminal={mergedStatus.terminal}
+            unread={mergedStatus.unread}
           />
+        ) : (
+          <>
+            {hideIndicators && session.readState?.status === "unread" && !status?.unread && (
+              <span>
+                {session.readState.latestResult
+                  ? readStateCopy(locale).unread
+                  : readStateCopy(locale).manualUnread}
+              </span>
+            )}
+            {status?.dot && (
+              <SessionContinuationDot
+                label={status.label}
+                active={status.active}
+                waiting={status.waiting}
+                terminal={status.terminal}
+                unread={status.unread}
+              />
+            )}
+          </>
         )}
         {status?.requiresRuntimeUpdate && (
           <span className="shrink-0 text-xs text-muted-foreground">{status.label}</span>

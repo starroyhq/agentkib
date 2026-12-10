@@ -57,13 +57,13 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 
 ## 作为项目 Agent
 
-AgentKib 运行的 Devin 会话可以设为项目 Agent。每一轮新建或加载会话时，AgentKib 把只在本机回环地址上的工具端点作为 `mcpServers` 交给 Devin（服务名 `agentkib_workers`），不写入 Devin 的配置文件或项目目录。AgentKib 仅在工具名与这个端点实际登记的工具完全匹配时自动“允许一次”，其他审批照常交给你。给项目 Agent 的汇报在它空闲时作为新一轮发出，运行中则排在这一轮之后，没送出的合并成一条。代批、代答的范围改了以后，下一轮就带上新的工具。
+AgentKib 运行的 Devin 会话可以设为项目 Agent。每一轮新建或加载会话时，AgentKib 把只在本机回环地址上的工具端点作为 `mcpServers` 交给 Devin（服务名 `agentkib_workers`），不写入 Devin 的配置文件或项目目录。AgentKib 仅在工具名与这个端点实际登记的工具完全匹配时自动“允许一次”，其他审批照常交给你。给项目 Agent 的汇报在它空闲时作为新一轮发出，运行中则排在这一轮之后，没送出的合并成一条。经你授权，Devin 项目 Agent 可以代批 Codex、托管 Claude Code 和 Antigravity Worker 的普通单次文件或命令审批。代批、代答的范围改了以后，下一轮就带上新的工具。
 
 ## 作为项目 Agent 的 Worker
 
 在桌面「指派 Worker」中选择已有的 Devin 会话。Devin Desktop 或终端仍占用会话时，选项显示「占用中」。进程退出后，重新读取候选时会恢复可选。项目 Agent 可以发文字任务、读状态和回复、停止当前轮次。运行中排队的任务等当前轮次结束后再发，仍使用该会话已保存的模型和权限设置。AgentKib 每次只发送一个待处理的提示，当前轮次不支持插话。
 
-AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 AgentKib 里直接给 Worker 发消息或停止当前轮次，也会通知项目 Agent。成为 Worker 后开始的轮次，如果 AgentKib 已记录终态但还没汇报，重启后可以补报。Devin 的审批进入“等待你”时会汇报给项目 Agent；Devin 不提自由回答的问题。代批沿用项目 Agent 的设定。Devin Desktop 或终端直接运行的轮次仍可从历史读取，但会话库没有可靠的轮次终态，AgentKib 无法据此补报它们的结果。见[项目 Agent](project-agent.md)。
+AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 AgentKib 里直接给 Worker 发消息或停止当前轮次，也会通知项目 Agent。成为 Worker 后开始的轮次，如果 AgentKib 已记录终态但还没汇报，重启后可以补报。Devin 的审批进入“等待你”时会汇报给项目 Agent；Devin 不提自由回答的问题。Devin Worker 发出的审批请求始终由你处理。Devin Desktop 或终端直接运行的轮次仍可从历史读取，但会话库没有可靠的轮次终态，AgentKib 无法据此补报它们的结果。见[项目 Agent](project-agent.md)。
 
 **0.37.5 的已知限制。** 中断轮次没有实时汇报、后来从历史补报时，汇报可能缺少 Devin 在中断前已经写下的文字。
 

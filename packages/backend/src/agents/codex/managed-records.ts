@@ -9,6 +9,17 @@ import { managedRecordSchema } from "./managed-session-catalog";
 
 export type ManagedRecord = z.infer<typeof managedRecordSchema>;
 
+/** Compatibility: Old idle recovery set released but retained an idle snapshot. */
+export function codexRecordReleased(record: ManagedRecord, strongOwnership: boolean): boolean {
+  return record.released && (!strongOwnership || record.snapshot?.status !== "idle");
+}
+
+export function externalCodexHistory(dataDir: string, record: ManagedRecord): boolean {
+  return (
+    codexRecordReleased(record, true) || (record.released && !readManagedRecord(dataDir, record.id))
+  );
+}
+
 export function startupUnconfirmed(record: ManagedRecord): boolean {
   const snapshot = record.snapshot;
   // A clean runner close can look disconnected. The receipt ledger separately fences unknown work.

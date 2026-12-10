@@ -71,6 +71,28 @@ function lockReleased(file: string): boolean {
   }
 }
 
+export function isDesktopUnavailable(reason: unknown): boolean {
+  return (
+    typeof reason === "string" &&
+    [
+      "codex-desktop-owner-missing",
+      "codex-desktop-owner-unavailable",
+      "codex-desktop-ipc-unavailable",
+      "codex-desktop-ipc-incompatible",
+      "codex-desktop-thread-open-failed",
+      "platform-unsupported",
+    ].includes(reason)
+  );
+}
+
+export function ownerWaitAvailable(live: Record<string, unknown>, controls: boolean): boolean {
+  return (
+    controls &&
+    live.ownerWaitAvailable === true &&
+    (live.reason === "codex-owner-busy" || isDesktopUnavailable(live.reason))
+  );
+}
+
 export class CodexOwnerWait {
   #timers = new Map<string, ReturnType<typeof setTimeout>>();
   #ready = new Map<string, OwnerWaitEntry>();
@@ -126,6 +148,49 @@ export class CodexOwnerWait {
       !this.#timers.has(entry.request.sessionId) ||
       this.deps.canDeliver(entry) === "paused"
     );
+  }
+
+  project(
+    sessionId: string,
+    live: Record<string, unknown>,
+    controls: boolean,
+    canResumeEntry: (entry: StoredWait) => boolean,
+  ) {
+    const entry = this.read(sessionId);
+    if (entry) {
+      const paused = this.paused(entry);
+      const canResume =
+        controls &&
+        canResumeEntry(entry) &&
+        paused &&
+        !entry.delivering &&
+        (live.reason === null || ownerWaitAvailable(live, controls));
+      return {
+        ...live,
+        sendEnabled: canResume,
+        ownerWaitAvailable: canResume,
+        ownerWait: {
+          requestId: entry.request.requestId,
+          status: paused ? "paused" : "waiting-for-owner",
+          source: entry.worker ? "worker" : "user",
+          ...(!entry.worker &&
+            entry.delivering &&
+            entry.bootId !== this.deps.bootId && {
+              dismissible: true,
+            }),
+          ...(entry.worker && { laneId: entry.worker.laneId }),
+        },
+      };
+    }
+    if (ownerWaitAvailable(live, controls))
+      return {
+        ...live,
+        ownerWaitAvailable: true,
+        // A follower may hold a different revision than the inactive session. The current
+        // send path will either verify that follower or verify the inactive record.
+        sendEnabled: true,
+      };
+    return live;
   }
 
   matchesPausedSend(

@@ -1,11 +1,11 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_CAPABILITIES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
 import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
 import { managedRecordSchema } from "./managed-session-catalog";
 import type { CodexAppServerSession } from "./codex-app-server";
-import type { ManagedRecord } from "./managed-records";
+import { codexRecordReleased, type ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
 import { dispatchCodexHostQueue, reconcileCodexHostQueue } from "./codex-host-queue-native";
@@ -21,10 +21,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-export function readCodexHostQueueRecord(dataDir: string, id: string) {
+export function readCodexHostQueueRecord(dataDir: string, id: string, strongOwnership: boolean) {
   const stored = readManagedRecord(dataDir, id);
   const record = stored && managedRecordSchema.parse(stored);
-  return record?.native_id && !record.archived && !record.released ? record : undefined;
+  return record?.native_id && !record.archived && !codexRecordReleased(record, strongOwnership)
+    ? record
+    : undefined;
 }
 
 function codexHostQueueMode(version: string | null, queueVerified: boolean | null) {
@@ -107,17 +109,34 @@ export class CodexHostQueue {
     live: Record<string, unknown>,
     controls: boolean,
   ): void {
-    if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
-      Object.assign(features, this.serial.features(id, live, controls));
-    if (this.serial.hasWork(id))
-      features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
+    if (!this.serial.scope(id)) return;
+    const ownerBusy = live.ownershipReason === "codex-owner-busy";
+    Object.assign(features, this.serial.features(id, live, controls, !ownerBusy));
+    if (ownerBusy) {
+      const unavailable = { available: false, reason: "codex-owner-busy" };
+      features["queue-resume"] = unavailable;
+      features[REMOTE_CAPABILITIES.session.stopPausesQueue] = unavailable;
+    }
   }
 
-  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): void {
+  releaseReason(id: string) {
+    if (!this.serial.hasWork(id)) return;
+    const { data } = this.serial.list(id);
+    return data.some(({ status }) => status === "unknown" || status === "dispatched")
+      ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+      : REMOTE_ERROR_CODES.hostQueuePending;
+  }
+
+  retireIdle(
+    record: ManagedRecord,
+    hasRegisteredLead: ((id: string) => boolean) | undefined,
+    strongOwnership: boolean,
+  ): void {
     persistIdleCodexRetirement(
       this.serial.stateStore.dataDir,
       record,
       (id) => this.serial.hasWork(id) || hasRegisteredLead?.(id) === true,
+      strongOwnership,
     );
   }
 

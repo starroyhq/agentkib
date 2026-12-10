@@ -196,6 +196,28 @@ export function registerRuntimeIpc({
         limit: optionalPositiveInteger(limit, "limit"),
       }),
     );
+    forward("agentkib:codex:follow-desktop", RUNTIME_METHODS.sessionRequest, (request) => {
+      const { sessionId, runtimeBootId, expectedRevision } = requireObject(
+        request,
+        "Codex follower request",
+      );
+      if (
+        typeof expectedRevision !== "number" ||
+        !Number.isSafeInteger(expectedRevision) ||
+        expectedRevision < 0
+      )
+        throw new TypeError("Invalid expected revision");
+      return {
+        host: {
+          request: {
+            operation: "codex-follow-desktop",
+            sessionId: requireString(sessionId, "sessionId"),
+            runtimeBootId: requireString(runtimeBootId, "runtimeBootId"),
+            expectedRevision,
+          },
+        },
+      };
+    });
     forward(
       "agentkib:session:source-capability",
       RUNTIME_METHODS.sessionSourceCapability,

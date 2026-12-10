@@ -45,7 +45,20 @@ export function isSessionMethod(method: string): method is SessionMethod {
   return sessionMethods.has(method);
 }
 
-export function requireHostSessionMethod(method: SessionMethod, operation: unknown) {
+export function requireHostSessionMethod(
+  method: SessionMethod,
+  operation: unknown,
+  host?: HostSessionRequest,
+) {
+  if (
+    operation === "codex-follow-desktop" &&
+    (method !== RUNTIME_METHODS.sessionRequest ||
+      !host ||
+      host.target ||
+      host.scope ||
+      host.restrictCodexNativePolicy)
+  )
+    throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
   if (
     method !== RUNTIME_METHODS.sessionRequest &&
     (operation === "approval-audit-list" ||

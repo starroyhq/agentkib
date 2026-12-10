@@ -3,11 +3,15 @@ import { readFileSync } from "node:fs";
 import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_WORKER_ROLE_CONTRACT,
+  RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
 import { parseAst } from "vite";
 import { expect, it } from "vitest";
 import { sessionResultProjectors } from "../../../packages/backend/src/session-provider";
-import type { HostSessionRequest } from "../../../packages/backend/src/sessions/routing";
+import {
+  requireHostSessionMethod,
+  type HostSessionRequest,
+} from "../../../packages/backend/src/sessions/routing";
 import { sessionScopeTarget } from "../../../packages/backend/src/sessions/session-scope";
 
 type Node = {
@@ -160,6 +164,7 @@ const unscopedMachine = [
   "bridge-plugin-retry",
   "bridge-plugin-status",
   "bridge-status",
+  "codex-follow-desktop",
   "devin-options",
   "dsh-bridge-status",
   "dsh-options",
@@ -177,6 +182,21 @@ const workspaceOperations = new Map<string, Partial<HostSessionRequest>>([
   ["options", { target: "claude-code" }],
   ["devin-terminal", { request: { action: "trust" } }],
 ]);
+
+it("allows explicit Codex Desktop follow only through the unscoped local host route", () => {
+  const operation = "codex-follow-desktop";
+  const host = { request: { operation, sessionId: "session" } };
+  const { sessionRequest, webRequest } = RUNTIME_METHODS;
+  expect(() => requireHostSessionMethod(webRequest, operation, host)).toThrow("Method not found");
+  expect(() => requireHostSessionMethod(sessionRequest, operation)).toThrow("Method not found");
+  expect(() =>
+    requireHostSessionMethod(sessionRequest, operation, {
+      ...host,
+      restrictCodexNativePolicy: true,
+    }),
+  ).toThrow("Method not found");
+  expect(() => requireHostSessionMethod(sessionRequest, operation, host)).not.toThrow();
+});
 
 it("classifies the operations on the typed, host and provider routes by their actual target", () => {
   const operations = new Set(routedOperations());

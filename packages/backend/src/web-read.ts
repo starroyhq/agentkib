@@ -1,4 +1,5 @@
 import { scheduleRejectionReason } from "./schedule-rejection";
+import { compactingRejection } from "./session-activity";
 import { withSessionLockEvidence } from "./session-lock-evidence";
 import {
   prepareCodexWorkspaceResume,
@@ -89,6 +90,12 @@ export type { LaneObserver } from "./sessions/lane-observer";
 
 const requestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("catalog") }).strict(),
+  z.strictObject({
+    operation: z.literal("codex-follow-desktop"),
+    sessionId: z.string().min(1).max(256),
+    runtimeBootId: z.string().min(1).max(256),
+    expectedRevision: z.number().int().nonnegative(),
+  }),
   z.object({ operation: z.literal("context"), sessionId: z.string().min(1).max(256) }).strict(),
   z
     .object({ operation: z.literal("resume-command"), sessionId: z.string().min(1).max(256) })
@@ -990,6 +997,7 @@ export class WebReadRequests {
 
   async #request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
     const request = requestSchema.parse(value);
+    if (request.operation === "codex-follow-desktop") return this.#codex.followDesktop(request);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
       const managed = readManagedRecords(this.dataDir, this.store).find(
         (record) => record.id === request.sessionId,
@@ -1459,21 +1467,6 @@ export class WebReadRequests {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function compactingRejection(
-  request: { requestId: string; sessionId?: string },
-  runtimeBootId: string,
-) {
-  return {
-    accepted: false,
-    completed: false,
-    controlOutcome: "not-dispatched",
-    reason: REMOTE_ERROR_CODES.sessionCompacting,
-    sessionId: request.sessionId,
-    requestId: request.requestId,
-    runtimeBootId,
-  };
 }
 
 function catalogScopeRow(value: unknown) {

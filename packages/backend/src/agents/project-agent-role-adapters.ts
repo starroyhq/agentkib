@@ -181,8 +181,13 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           }
           const managed = owner.codexLeadCapable(id);
-          const resumeRefusal =
-            managed || live ? undefined : await owner.codexWorkspaceResumeRefusal(id);
+          const resumeRefusal = live
+            ? live.ownershipReason === codes.codexOwnerBusy &&
+              live.sendEnabled !== true &&
+              live.ownerWaitAvailable !== true
+              ? codes.codexOwnerBusy
+              : undefined
+            : await owner.codexWorkspaceResumeRefusal(id);
           return {
             executionSide:
               live?.executionLocation === "external"

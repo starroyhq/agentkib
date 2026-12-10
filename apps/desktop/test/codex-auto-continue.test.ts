@@ -488,7 +488,13 @@ function fixture(
     readers,
     root,
     () => 0n,
-    { CODEX_HOME: home, HOME: root, PATH: bin, ...runtimeEnvironment },
+    {
+      CODEX_HOME: home,
+      HOME: root,
+      PATH: bin,
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "0",
+      ...runtimeEnvironment,
+    },
     publishConversationEvent,
     () => observed,
     undefined,
@@ -2110,7 +2116,12 @@ describe("a Codex Project Agent's thread", () => {
     const observe = vi.spyOn(WebReadRequests.prototype, "observeLanes");
     const ended = vi.spyOn(OrchestrationService.prototype, "laneTurnEnded");
     const assign = vi.spyOn(OrchestrationService.prototype, "assignWorkers");
-    const backend = new TypeScriptBackend({ HOME: f.home, CODEX_HOME: f.home, PATH: f.bin });
+    const backend = new TypeScriptBackend({
+      HOME: f.home,
+      CODEX_HOME: f.home,
+      PATH: f.bin,
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "0",
+    });
     cleanups.push(() => backend.closeAsync());
 
     const rpc = async (method: string, params: unknown) => {
@@ -3392,17 +3403,32 @@ describe("Codex queued messages", () => {
     },
   );
 
-  async function pausedHostQueue() {
-    const f = fixture();
+  async function pausedHostQueue(environment: NodeJS.ProcessEnv = {}) {
+    const f = fixture(false, undefined, environment);
     f.setServerUserAgent("agentkib/0.167.0");
-    const sessionId = f.summary.id;
-    expect(await f.send()).toMatchObject({ accepted: true });
-    const queued = (await f.send({ operation: "queue-add", text: "Retained input" })) as {
+    let sessionId = f.summary.id;
+    if (environment.AGENTKIB_CODEX_MANAGED_OWNERSHIP === "1") {
+      const created = await f.web.managedLifecycle({
+        operation: "create",
+        workspaceId: "workspace",
+        policyId: "workspace-write-on-request",
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+      sessionId = String(created.sessionId);
+    }
+    const liveState = () =>
+      f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    const send = async (fields: Record<string, unknown> = {}) =>
+      f.sendWithState(await liveState(), { sessionId, ...fields });
+    expect(await send()).toMatchObject({ accepted: true });
+    const queued = (await send({ operation: "queue-add", text: "Retained input" })) as {
       accepted: boolean;
       queuedSubmission: { id: string };
     };
     expect(queued).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
-    const live = await f.live();
+    const live = await liveState();
     const stop = {
       operation: "stop",
       sessionId,
@@ -3419,7 +3445,7 @@ describe("Codex queued messages", () => {
     });
     const server = f.servers.at(-1)!;
     server.complete({ status: "interrupted" });
-    expect(await f.live()).toMatchObject({ status: "idle" });
+    expect(await liveState()).toMatchObject({ status: "idle" });
     return { f, sessionId, server, itemId: queued.queuedSubmission.id };
   }
 
@@ -3574,6 +3600,105 @@ describe("Codex queued messages", () => {
     },
   );
 
+  it("retains the cold host queue under an external Codex writer", async () => {
+    const { f, sessionId, itemId } = await pausedHostQueue({
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1",
+    });
+    const web = await reopenHostQueue(f);
+    const lockDirectory = path.join(f.home, "thread-writer-locks");
+    mkdirSync(lockDirectory, { recursive: true });
+    const native = readManagedRecord(f.root, sessionId)?.native_id;
+    expect(native).toEqual(expect.any(String));
+    cleanups.push(acquirePortableFileLease(path.join(lockDirectory, `${native}.lock`)));
+
+    const unavailable = { available: false, reason: REMOTE_ERROR_CODES.codexOwnerBusy };
+    expect(
+      await web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+    ).toMatchObject({
+      features: {
+        "queue-list": { available: true },
+        "queue-delete": { available: true },
+        "queue-resume": unavailable,
+        "stop-pauses-queue": unavailable,
+      },
+    });
+    const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    const control = (operation: string) =>
+      web.managedControl({
+        operation,
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        queuedSubmissionId: operation === "queue-delete" ? itemId : undefined,
+      });
+    expect(await control("queue-resume")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.codexOwnerBusy,
+    });
+    expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+      paused: true,
+      data: [{ id: itemId }],
+    });
+    expect(await control("queue-delete")).toMatchObject({ accepted: true });
+    expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+      data: [],
+    });
+    expect(f.methods).not.toContain("thread/queue/add");
+  });
+
+  it("records a cold release refusal when a queue item arrives during lease acquisition", async () => {
+    const { f, sessionId, itemId } = await pausedHostQueue({
+      AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1",
+    });
+    const web = await reopenHostQueue(f);
+    const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    const host = new ClaudeHostStateStore(f.root, String(live.runtimeBootId));
+    const [queueKey] = host.keysWithPrefix(`serial-session-queue:${sessionId}:`);
+    const item = host.peek(queueKey!)!.work[0]!;
+    host.update(queueKey!, (state) => {
+      state.work = [];
+    });
+    const acquire = acquireManagedSessionLease;
+    const race = vi
+      .spyOn(managedSessionLocks, "acquireManagedSessionLease")
+      .mockImplementationOnce((data, id) => {
+        const unlock = acquire(data, id);
+        host.update(queueKey!, (state) => {
+          state.work.push(item);
+        });
+        return unlock;
+      });
+    const request = {
+      operation: "release",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    };
+    const refusal = await web.managedLifecycle(request);
+    expect(race).toHaveBeenCalledExactlyOnceWith(f.root, sessionId);
+    expect(refusal).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.hostQueuePending,
+    });
+    expect(
+      readControlReceipt(f.root, { requestId: request.requestId, deviceId: request.deviceId }),
+    ).toMatchObject({
+      operation: "release",
+      status: "not-dispatched",
+      ack: { reason: REMOTE_ERROR_CODES.hostQueuePending },
+    });
+    expect(await web.managedLifecycle(request)).toEqual(refusal);
+    expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+    expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+      data: [{ id: itemId }],
+    });
+  });
+
   it("does not orphan an enqueue racing an explicit release", async () => {
     const { f, sessionId, server, itemId } = await pausedHostQueue();
     expect(await f.send({ operation: "queue-delete", queuedSubmissionId: itemId })).toMatchObject({
@@ -3604,6 +3729,35 @@ describe("Codex queued messages", () => {
       expect(await handedBack).toMatchObject({ accepted: true, released: true });
     }
   });
+
+  it.each([
+    ["released", REMOTE_ERROR_CODES.sessionReleased],
+    ["archived", REMOTE_ERROR_CODES.sessionArchived],
+  ] as const)(
+    "reports a %s record that changes before host queue insertion",
+    async (status, reason) => {
+      const { f, sessionId, itemId } = await pausedHostQueue({
+        AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1",
+      });
+      const live = await f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      const host = new ClaudeHostStateStore(f.root, String(live.runtimeBootId));
+      const [key] = host.keysWithPrefix(`serial-session-queue:${sessionId}:`);
+      const command = ClaudeHostStateStore.prototype.command;
+      const retireRecord = vi
+        .spyOn(ClaudeHostStateStore.prototype, "command")
+        .mockImplementationOnce(function (this: ClaudeHostStateStore, ...args) {
+          const record = readManagedRecord(f.root, sessionId)!;
+          saveManagedRecord(f.root, { ...record, [status]: true, snapshot: { status } });
+          return command.apply(this, args);
+        });
+      await expect(f.sendWithState(live, { sessionId, operation: "queue-add" })).rejects.toThrow(
+        reason,
+      );
+      expect(retireRecord).toHaveBeenCalledOnce();
+      expect(host.peek(key!)?.work.map(({ id }) => id)).toEqual([itemId]);
+      expect(f.methods).not.toContain("thread/queue/add");
+    },
+  );
 
   it("dispatches a person's stop once when saving the queue pause fails", async () => {
     const f = fixture();
@@ -6923,10 +7077,12 @@ describe("Codex automatic CLI continuation", () => {
       f.servers[0]!.complete();
       await f.live();
       await f.web.closeAsync();
-      const legacy = readManagedRecord(f.root, f.summary.id)!;
-      delete legacy.cwd;
-      legacy.released = true;
-      saveManagedRecord(f.root, legacy);
+      const retiredRecord = readManagedRecord(f.root, f.summary.id)!;
+      delete retiredRecord.cwd;
+      retiredRecord.released = true;
+      // Match the idle retirement snapshot written before strong ownership.
+      retiredRecord.snapshot = { revision: 0, status: "idle" };
+      saveManagedRecord(f.root, retiredRecord);
       if (!proof) vi.spyOn(f.readers, "verifiedCodexControlDirectory").mockReturnValue(undefined);
       const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
         CODEX_HOME: f.home,
@@ -9092,6 +9248,7 @@ describe("Codex Desktop follow", () => {
       approval?: boolean;
       question?: boolean;
       settings?: boolean;
+      strictOwnership?: boolean;
       homeDirectory?: string;
       publish?: (
         sessionId: string,
@@ -9104,7 +9261,7 @@ describe("Codex Desktop follow", () => {
     const f = fixture(
       false,
       undefined,
-      {},
+      options.strictOwnership ? { AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1" } : {},
       options.publish,
       options.homeDirectory ?? "home",
       options.deferred ? () => false : undefined,
@@ -9227,6 +9384,272 @@ describe("Codex Desktop follow", () => {
     f.follower.mockResolvedValue(bridge as unknown as CodexFollowerBridge);
     return { f, state, bridge, release, setSnapshot };
   }
+
+  it("does not follow an occupied Codex thread before explicit desktop consent", async () => {
+    const { f, bridge } = followerFixture({ strictOwnership: true });
+    const live = await f.live();
+    expect(live).toMatchObject({
+      reason: "codex-owner-busy",
+      executionMode: "codex-managed",
+      sendEnabled: false,
+    });
+    expect(live).not.toHaveProperty("ownerWaitAvailable");
+    expect(await f.sendWithState(live)).toMatchObject({
+      reason: "codex-owner-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.follower).not.toHaveBeenCalled();
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps indexed Codex history read only and offers a fork without opening a runner", async () => {
+    const f = fixture(true, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: undefined });
+    expect(
+      (await f.web.request({ operation: "events", sessionId: f.summary.id })).events,
+    ).not.toHaveLength(0);
+    const live = await f.live();
+    expect(live).toMatchObject({ reason: "session-released", sendEnabled: false });
+    expect(
+      await f.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.summary.id,
+      }),
+    ).toMatchObject({ available: false, reason: "session-released" });
+    expect(
+      await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({ features: { fork: { available: true }, send: { available: false } } });
+    expect(await f.sendWithState(live)).toMatchObject({
+      reason: "session-released",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.start).not.toHaveBeenCalled();
+    const fork = await f.sendWithState(live, { operation: "fork", text: undefined });
+    expect(fork).toMatchObject({ accepted: true, sourceSessionId: f.summary.id });
+    expect(f.methods).toContain("thread/fork");
+    expect(f.methods).not.toContain("thread/resume");
+    expect(readManagedRecord(f.root, f.summary.id)).toBeNull();
+  });
+
+  it("uses an explicit Codex follow only while the session is outside a Project Agent", async () => {
+    const { f, bridge } = followerFixture({ strictOwnership: true });
+    const live = await f.live();
+    const follow = () =>
+      f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      });
+    expect(await follow()).toEqual({ followed: true });
+    expect(await f.live()).toMatchObject({ executionMode: "codex-follower" });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(bridge.mutate).toHaveBeenCalledOnce();
+    const registry = new LeadRegistry(f.root, String(live.runtimeBootId));
+    const delivered = vi.fn();
+    bridge.mutate.mockImplementationOnce(async (_method, _params, _revision, dispatch) => {
+      registry.create({
+        sessionId: f.summary.id,
+        deviceId: "fixture",
+        createdAt: new Date().toISOString(),
+        paused: true,
+        reason: "user-paused",
+        scope: {
+          workspaceIds: ["workspace"],
+          policies: ["workspace-write-on-request"],
+          maxLanes: 4,
+          maxAutoTurns: 25,
+        },
+      });
+      dispatch();
+      delivered();
+      return {};
+    });
+    expect(await f.send()).toMatchObject({
+      accepted: false,
+      reason: "codex-owner-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(delivered).not.toHaveBeenCalled();
+    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(await f.live()).toMatchObject({ reason: "codex-owner-busy", sendEnabled: false });
+    expect(await follow()).toEqual({ followed: false, reason: "codex-owner-busy" });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("does not open Codex Desktop if its writer lock was replaced during follower discovery", async () => {
+    const { f, release } = followerFixture({ strictOwnership: true });
+    f.follower.mockRejectedValue(new CodexDesktopConnectionError("codex-desktop-owner-missing"));
+    const open = vi.mocked(CodexDesktopApp.prototype.openThread);
+    vi.mocked(CodexDesktopApp.prototype.running).mockImplementationOnce(async () => {
+      release();
+      unlinkSync(path.join(f.home, "thread-writer-locks", `${nativeId}.lock`));
+      holdWriterLock(f);
+      return true;
+    });
+    const live = await f.live();
+    expect(
+      await f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      }),
+    ).toEqual({ followed: false, reason: "codex-owner-busy" });
+    expect(f.follower).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps an old unknown native queue write fenced when strong ownership is enabled", async () => {
+    const { f } = followerFixture({ strictOwnership: true });
+    const requestId = randomUUID();
+    claimManagedCommand(f.root, requestId, f.summary.id, "old-queue-add", "fixture", {
+      operation: "queue-add",
+      executionMode: "codex-managed",
+    });
+    dispatchManagedCommand(f.root, requestId);
+    const live = await f.live();
+    expect(live).toMatchObject({ reason: "control-outcome-unconfirmed", sendEnabled: false });
+    expect(
+      await f.web.request({
+        operation: "codex-follow-desktop",
+        sessionId: f.summary.id,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+      }),
+    ).toEqual({ followed: false, reason: "control-outcome-unconfirmed" });
+    expect(await f.sendWithState(live)).toMatchObject({
+      accepted: false,
+      reason: "control-outcome-unconfirmed",
+      controlOutcome: "not-dispatched",
+    });
+    expect(readUnknownManagedCommands(f.root, f.summary.id).map((row) => row.requestId)).toEqual([
+      requestId,
+    ]);
+    expect(f.follower).not.toHaveBeenCalled();
+    expect(f.methods).not.toContain("thread/queue/add");
+    expect(f.methods).not.toContain("turn/start");
+  });
+
+  it("keeps a newly created Codex session managed after idle retirement until explicit release", async () => {
+    vi.useFakeTimers();
+    const f = fixture(false, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: undefined });
+    const created = await f.web.managedLifecycle({
+      operation: "create",
+      workspaceId: "workspace",
+      policyId: "workspace-write-on-request",
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    });
+    expect(created).toMatchObject({ accepted: true });
+    const sessionId = String(created.sessionId);
+    const live = () => f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+    const send = async () => f.sendWithState(await live(), { sessionId });
+    expect(await send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(await live()).toMatchObject({ status: "idle" });
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(f.servers.at(-1)!.connected).toBe(false);
+    expect(readManagedRecord(f.root, sessionId)).toMatchObject({ released: false });
+    expect(
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      }),
+    ).toMatchObject({ accepted: true, released: true });
+    const before = f.start.mock.calls.length;
+    expect(await send()).toMatchObject({
+      accepted: false,
+      reason: "session-released",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.start).toHaveBeenCalledTimes(before);
+  });
+
+  it.each([
+    ["queue", REMOTE_ERROR_CODES.hostQueuePending],
+    ["queue and Project Agent registration", REMOTE_ERROR_CODES.sessionBusy],
+    [
+      "queue, Project Agent registration and unknown command",
+      REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+    ],
+  ] as const)(
+    "keeps a managed queue item and a replayable refusal with %s",
+    async (condition, reason) => {
+      const f = fixture(false, undefined, { AGENTKIB_CODEX_MANAGED_OWNERSHIP: "1" });
+      f.setServerUserAgent("agentkib/0.167.0");
+      const created = await f.web.managedLifecycle({
+        operation: "create",
+        workspaceId: "workspace",
+        policyId: "workspace-write-on-request",
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      expect(created).toMatchObject({ accepted: true });
+      const sessionId = String(created.sessionId);
+      const live = () => f.web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      expect(await f.sendWithState(await live(), { sessionId })).toMatchObject({ accepted: true });
+      expect(
+        await f.sendWithState(await live(), { sessionId, operation: "queue-add" }),
+      ).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      const idle = await live();
+      if (condition !== "queue") {
+        new LeadRegistry(f.root, String(idle.runtimeBootId)).create({
+          sessionId,
+          deviceId: "fixture",
+          createdAt: new Date().toISOString(),
+          paused: false,
+          reason: null,
+          scope: defaultLeadScope(["workspace"]),
+        });
+      }
+      if (condition === "queue, Project Agent registration and unknown command") {
+        const unknown = randomUUID();
+        claimManagedCommand(f.root, unknown, sessionId, "unconfirmed", "fixture", {
+          operation: "settings",
+          workspaceId: "workspace",
+          executionMode: "codex-managed",
+        });
+        dispatchManagedCommand(f.root, unknown);
+      }
+      expect(
+        await f.web.managedQuery({
+          operation: "capabilities",
+          sessionId,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ features: { release: { available: false, reason } } });
+      const request = {
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      };
+      const refusal = await f.web.managedLifecycle(request);
+      expect(refusal).toMatchObject({ accepted: false, reason, controlOutcome: "not-dispatched" });
+      expect(
+        readControlReceipt(f.root, { requestId: request.requestId, deviceId: request.deviceId }),
+      ).toMatchObject({
+        operation: "release",
+        status: "not-dispatched",
+        ack: { reason },
+      });
+      expect(await f.web.managedLifecycle(request)).toEqual(refusal);
+      expect(await f.web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        data: [{ status: "pending" }],
+      });
+      expect(f.methods).not.toContain("thread/queue/add");
+      expect(readManagedRecord(f.root, sessionId)).toMatchObject({ released: false });
+    },
+  );
 
   it.each(["native write", "owner wait fallback"] as const)(
     "refuses an abandoned Worker task before follower %s",

@@ -252,7 +252,12 @@ function desktopOwnerFixture(endpoint: string, nativeId: string, oldDesktop: boo
 async function fixture(
   owner: "available" | "missing" | "released" | "no-desktop-owner" | "old-desktop",
   active = true,
-  { indexSessions = false, catalogModel = "fixture-model", assign = true } = {},
+  {
+    indexSessions = false,
+    catalogModel = "fixture-model",
+    assign = true,
+    strictOwnership = false,
+  } = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-project-follower-")));
   disposers.push(() => rmSync(root, { recursive: true, force: true }));
@@ -320,7 +325,12 @@ async function fixture(
     native.close();
   }
 
-  const environment = { HOME: home, CODEX_HOME: codexHome, PATH: bin };
+  const environment = {
+    HOME: home,
+    CODEX_HOME: codexHome,
+    PATH: bin,
+    AGENTKIB_CODEX_MANAGED_OWNERSHIP: strictOwnership ? "1" : "0",
+  };
   vi.spyOn(CodexRuntimePreflight.prototype, "check").mockResolvedValue({
     executable,
     reason: null,
@@ -449,11 +459,14 @@ async function fixture(
     backend.rpc(RUNTIME_METHODS.sessionRequest, {
       host: { request: params, target, restrictCodexNativePolicy, workspaceResume },
     });
+  if (assign && strictOwnership && unlock) releaseWriter({ keepFile: true });
   if (assign)
     await request(
       { operation: "lead-assign-workers", sessionId: leadId, deviceId, workers: [workerId] },
       "claude-code",
     );
+  if (assign && strictOwnership && owner !== "released")
+    unlock = acquirePortableFileLease(writerLock);
   const call = async (name: string, args: Record<string, unknown> = {}) =>
     JSON.parse((await orchestration.call(leadId, name, args)).text);
   const append = (row: unknown) => appendFileSync(transcript, JSON.stringify(row) + "\n");
@@ -1661,6 +1674,36 @@ it("opens an ownerless desktop thread only for the admitted Worker send", async 
     "fixture-owner",
   );
   expect(f.writer).not.toHaveBeenCalled();
+});
+
+it.each(["available", "no-desktop-owner"] as const)(
+  "refuses an assigned Worker with an external Codex writer (%s)",
+  async (owner) => {
+    const f = await fixture(owner, false, { strictOwnership: true });
+    const outcome = await f.call("worker_send", { ...worker, text: "Keep this unstarted" });
+    expect(outcome).toMatchObject({
+      accepted: false,
+      reason: "codex-owner-busy",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.follow).not.toHaveBeenCalled();
+    expect(f.openThread).not.toHaveBeenCalled();
+    expect(f.mutate).not.toHaveBeenCalled();
+    expect(f.writer).not.toHaveBeenCalled();
+  },
+);
+
+it("dispatches an assigned Worker through a managed writer when the external lock is free", async () => {
+  const f = await fixture("released", false, { strictOwnership: true });
+  f.allowWriter();
+  expect(await f.call("worker_send", { ...worker, text: "Continue under AgentKib" })).toMatchObject(
+    {
+      accepted: true,
+    },
+  );
+  expect(f.nativeCalls.map(({ method }) => method)).toContain("turn/start");
+  expect(f.follow).not.toHaveBeenCalled();
+  expect(f.openThread).not.toHaveBeenCalled();
 });
 
 it("leaves an attached Worker untouched when the official account read reports logged out", async () => {

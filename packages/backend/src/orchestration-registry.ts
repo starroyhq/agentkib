@@ -1,4 +1,4 @@
-import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
+import { publishRoleChanges, registeredWorker, roleSnapshot } from "./orchestration/role-changes";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
@@ -1004,12 +1004,7 @@ export class LeadRegistry {
   }
 
   #hasWorker(database: DatabaseSync, sessionId: string): boolean {
-    return !!database
-      .prepare(
-        `SELECT 1 FROM orchestration_leads, json_each(orchestration_leads.record, '$.lanes') AS lane
-         WHERE CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END = ? LIMIT 1`,
-      )
-      .get(sessionId);
+    return registeredWorker(database, sessionId);
   }
 
   create(lead: NewLead) {

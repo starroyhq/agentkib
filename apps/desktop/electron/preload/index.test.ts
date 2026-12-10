@@ -36,6 +36,14 @@ beforeEach(() => {
   electron.removeListener.mockClear();
 });
 
+it("requests an explicit Codex follower through the desktop IPC channel", async () => {
+  const request = { sessionId: "fixture", runtimeBootId: "boot", expectedRevision: 2 };
+  const result = { followed: true };
+  electron.invoke.mockResolvedValueOnce(result);
+  expect(await desktop.sessions.followCodexDesktop(request)).toBe(result);
+  expect(electron.invoke).toHaveBeenCalledExactlyOnceWith("agentkib:codex:follow-desktop", request);
+});
+
 describe("desktop window activity preload", () => {
   it("replays the latest native activity to a late subscriber", () => {
     const listener = vi.fn();

@@ -547,8 +547,10 @@ export class SerialSessionQueue {
     if (!structured && (request.input || request.historyReferences || request.historyInputHash))
       throw new Error("invalid-queue-input");
     const live = await this.live(scope.sessionId);
-    if (this.scope(scope.sessionId)?.key !== scope.key)
+    if (this.scope(scope.sessionId)?.key !== scope.key) {
+      if (request.operation === "queue-add") assertEnqueue?.();
       throw new Error("session-workspace-mismatch");
+    }
     const leadGeneration = report
       ? withManagedLedgerReader(this.#store.dataDir, (database) =>
           retainedLeadGeneration(database, scope.sessionId),
@@ -571,8 +573,15 @@ export class SerialSessionQueue {
       { ...request, serialQueueTarget: scope.key },
       scope.workspaceId,
       (state, database) => {
+        if (request.operation === "queue-add") assertEnqueue?.();
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (
+          codex &&
+          request.operation === "queue-resume" &&
+          live.ownershipReason === "codex-owner-busy"
+        )
+          return refusal(REMOTE_ERROR_CODES.codexOwnerBusy);
         if (request.operation === "queue-add" && blocksQueueAdd?.(scope.sessionId))
           return refusal(REMOTE_ERROR_CODES.sessionBusy);
         if (
@@ -600,7 +609,6 @@ export class SerialSessionQueue {
           const input = codex
             ? codexQueueInput(request.input, request.text)
             : serialQueueInput(request.input, request.text, structured);
-          assertEnqueue?.();
           const item: ClaudeHostWork = {
             id: randomUUID(),
             requestId: randomUUID(),

@@ -307,6 +307,11 @@ export interface DesktopApi {
   sessions: {
     clearIndex(workspaceId?: string): Promise<void>;
     setIndexEnabled(enabled: boolean): Promise<RuntimeInfo>;
+    followCodexDesktop(request: {
+      sessionId: string;
+      runtimeBootId: string;
+      expectedRevision: number;
+    }): Promise<{ followed: boolean; reason?: string }>;
   };
   skills: {
     catalog(force?: boolean): Promise<SkillCatalogSnapshot>;

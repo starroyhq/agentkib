@@ -230,9 +230,9 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       }),
   },
   antigravity: {
-    status: ({ environment, policy }) => ({
+    status: async ({ commands, environment, policy }) => ({
       state: "unsupported",
-      loginAvailable: antigravityAccountLoginAvailable(environment, () =>
+      loginAvailable: await antigravityAccountLoginAvailable(commands, environment, () =>
         policy.launchRevision("antigravity"),
       ),
     }),

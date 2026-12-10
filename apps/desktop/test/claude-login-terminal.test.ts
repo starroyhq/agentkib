@@ -63,7 +63,10 @@ it.each([
       script = args.at(-1)!;
       const folder = path.dirname(script);
       onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
-      queueMicrotask(() => child.emit("spawn"));
+      queueMicrotask(() => {
+        child.emit("spawn");
+        if (platform === "darwin") child.emit("exit", 0, null);
+      });
       return child;
     });
 

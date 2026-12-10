@@ -47,14 +47,17 @@ function fixture() {
   return { context, home, config, executable };
 }
 
-function captureTerminalScript() {
+function captureTerminalScript(exitCode = 0) {
   const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
   let script: string | undefined;
   spawn.mockImplementation((_launcher, args: string[]) => {
     script = args.at(-1)!;
     const folder = path.dirname(script);
     onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
-    queueMicrotask(() => child.emit("spawn"));
+    queueMicrotask(() => {
+      child.emit("spawn");
+      child.emit("exit", exitCode, null);
+    });
     return child;
   });
   return () => script!;
@@ -79,6 +82,16 @@ it("starts Codex login in the host's scope and leaves the terminal interaction t
   expect(spawn.mock.calls[0]?.[2]).toMatchObject({ stdio: "ignore" });
 });
 
+it("rejects a failed macOS terminal handoff and removes the launcher", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context } = fixture();
+  const script = captureTerminalScript(1);
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, context),
+  ).rejects.toThrow("Terminal.app could not open the launcher");
+  expect(existsSync(path.dirname(script()))).toBe(false);
+});
+
 it("rejects in the login script when the terminal's executable check fails", async () => {
   if (realPlatform.value === "win32") return;
   Object.defineProperty(process, "platform", { value: "darwin" });
@@ -100,6 +113,8 @@ it("rejects in the login script when the terminal's executable check fails", asy
 
 it.each([
   [{ account: { type: "chatgpt", email: "fixture-private@example.test" } }, "signed-in"],
+  [{ account: null, requiresOpenaiAuth: false }, "external"],
+  [{ account: null, requiresOpenaiAuth: true }, "signed-out"],
   [{ account: null }, "signed-out"],
   [{}, "unknown"],
 ] as const)("projects only Codex account state from %j", async (reply, state) => {

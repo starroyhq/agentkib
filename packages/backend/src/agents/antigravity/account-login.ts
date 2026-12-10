@@ -1,21 +1,23 @@
-import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
-import { AntigravitySessions } from "./antigravity-sessions";
-import { antigravityLoginGate } from "../../sessions/native-login-handoff";
 import type { Commands } from "../../commands";
 import { userHome } from "../../mcp-config-read";
-import { launchAccountTerminal } from "../../sessions/interactive-terminal";
+import { launchAccountTerminal, resolveTerminal } from "../../sessions/interactive-terminal";
+import { antigravityLoginGate } from "../../sessions/native-login-handoff";
+import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
+import { AntigravitySessions } from "./antigravity-sessions";
 
-export function antigravityAccountLoginAvailable(
+export async function antigravityAccountLoginAvailable(
+  commands: Commands,
   environment: NodeJS.ProcessEnv,
   permit: () => number | undefined,
-): boolean {
+): Promise<boolean> {
   if (process.platform !== "darwin" || permit() === undefined) return false;
   try {
     const login = antigravityLoginGate(environment);
-    return (
-      login.gate.available(login) &&
-      !!new AntigravitySessions(environment, permit).controlExecutable()
-    );
+    if (!login.gate.available(login)) return false;
+    await resolveTerminal(commands, environment);
+    if (!login.gate.available(login)) return false;
+    await prepareAntigravityAccountLogin(environment, permit);
+    return login.gate.available(login);
   } catch {
     return false;
   }

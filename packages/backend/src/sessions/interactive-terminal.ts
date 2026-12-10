@@ -129,25 +129,23 @@ export async function openTerminal(
       stdio: "ignore",
       windowsHide: true,
       env: command.env ?? env,
+      ...(terminal.kind === "macos" && { timeout: command.lease ? 3_000 : 5_000 }),
     });
     await new Promise<void>((resolve, reject) => {
-      const timeout = command.lease
-        ? setTimeout(() => {
-            child.kill();
-            reject(new Error("account_unavailable"));
-          }, 3_000)
-        : undefined;
-      child.once("error", (error) => {
-        clearTimeout(timeout);
-        reject(error);
-      });
-      if (!command.lease) child.once("spawn", resolve);
-      else
-        child.once("close", (code) => {
-          clearTimeout(timeout);
+      child.once("error", reject);
+      if (terminal.kind === "macos") {
+        child.once("exit", (code) => {
           if (code === 0) resolve();
-          else reject(new Error("account_unavailable"));
+          else
+            reject(
+              new Error(
+                command.lease ? "account_unavailable" : "Terminal.app could not open the launcher",
+              ),
+            );
         });
+      } else {
+        child.once("spawn", resolve);
+      }
     });
     child.unref();
     return folder;

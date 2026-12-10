@@ -62,6 +62,7 @@ import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 import { isSessionInputControl } from "./pending-controls";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
+import { isNonRetryableQueueReadError } from "./inline-queue-state";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -338,7 +339,11 @@ export function SessionReader({
     showsPausedSessionQueue(queueSchedule, selectedLive)
       ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
       : undefined;
-  const [queueEvidence, setQueueEvidence] = useState<{ probe: string; present: boolean }>();
+  const [queueEvidence, setQueueEvidence] = useState<{
+    probe: string;
+    present?: boolean;
+    error?: boolean;
+  }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   useEffect(() => {
     if (!queueProbe || !queueAgent) return;
@@ -351,7 +356,11 @@ export function SessionReader({
             present: queue.data.some((item) => item.status !== "dispatched"),
           });
       },
-      () => undefined,
+      (reason) => {
+        if (!abort.signal.aborted && isNonRetryableQueueReadError(reason)) {
+          setQueueEvidence({ probe: queueProbe, error: true });
+        }
+      },
     );
     return () => abort.abort();
   }, [client, queueAgent, selected, queueProbe]);
@@ -483,7 +492,12 @@ export function SessionReader({
       client={client}
       online={online}
       controlReady={session.controlReady}
-      hasPendingQueue={queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined}
+      hasPendingQueue={
+        queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence.present : undefined
+      }
+      queueReadError={Boolean(
+        queueProbe && queueEvidence?.probe === queueProbe && queueEvidence.error,
+      )}
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}

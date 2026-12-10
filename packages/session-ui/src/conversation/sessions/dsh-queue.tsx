@@ -55,6 +55,7 @@ import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
 import { latestSessionSchedule } from "./session-unavailable-slot";
 import {
+  isNonRetryableQueueReadError,
   isQueueResumable,
   sessionStopPausesQueue,
   type InlineQueueSnapshot,
@@ -194,15 +195,14 @@ export function SessionSendQueue({
       },
       (reason) => {
         if (abort.signal.aborted) return;
+        const readVersion = ++readVersionRef.current;
         // Keep the last known items in view; the note says they may be out of date.
         setSnapshot((prior) => ({
           authority,
           readKey,
-          readVersion: ++readVersionRef.current,
+          readVersion,
           queue: prior?.authority === authority ? prior.queue : undefined,
-          retryable:
-            !(reason instanceof ApiError) ||
-            (reason.code !== "queue_too_large" && reason.status !== 401 && reason.status !== 403),
+          retryable: !isNonRetryableQueueReadError(reason),
           error:
             reason instanceof ApiError && reason.code === "queue_too_large"
               ? copy.queueTooLarge

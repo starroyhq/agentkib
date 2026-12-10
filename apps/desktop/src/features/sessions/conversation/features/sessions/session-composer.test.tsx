@@ -2823,7 +2823,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     ["codex", "codex-managed"],
     ["deepseek-harness", "dsh-follower"],
   ] as const)(
-    "shows enabled amber ▶ for host-managed %s queue (%s) using actual provider declarations even without static resume action",
+    "shows enabled amber ▶ for host-managed %s queue (%s) using actual provider declarations with registered resume action",
     async (agent, executionMode) => {
       const { resolveQueue } = setupManagedQueueSession({
         selected: `host-${agent}`,
@@ -2844,6 +2844,34 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
       expect(primary).toBeEnabled();
     },
   );
+
+  it("never shows ▶ when the provider static queue actions omit resume even if session capabilities advertise queue-resume", async () => {
+    const codexWithoutResume = sessionProviderDeclaration("codex")!;
+    const { resolveQueue } = setupManagedQueueSession({
+      selected: "codex-unregistered-resume",
+      agent: "codex",
+      executionMode: "codex-managed",
+      features: { "stop-pauses-queue": { available: true }, "queue-resume": { available: true } },
+    });
+    doubles.session.capabilities = {
+      ...doubles.session.capabilities!,
+      provider: {
+        ...codexWithoutResume,
+        queue: {
+          actions: codexWithoutResume.queue!.actions.filter((action) => action !== "resume"),
+        },
+      },
+    } as unknown as SessionController["capabilities"];
+    render(<SessionComposer />);
+    await resolveQueue();
+
+    const primary = document.querySelector<HTMLButtonElement>(
+      '[data-slot="composer-primary-action"]',
+    )!;
+    expect(primary).toHaveAttribute("data-kind", "send");
+    expect(primary).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  });
 
   it("never shows ▶ on non-managed surfaces even when host capabilities include stop-pauses-queue and queue-resume", async () => {
     setupManagedQueueSession({

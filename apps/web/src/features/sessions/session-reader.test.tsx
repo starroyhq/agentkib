@@ -1688,6 +1688,90 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    oversizedView.unmount();
+
+    // 5. Read-only replaced composer (limited device, send: false): first read 409 hides Slot B Resume;
+    //    switching to a scope with a confirmed pending read still surfaces the sole Slot B Resume.
+    let rejectLimited!: (error: Error) => void;
+    const limitedRead = new Promise<never>((_, reject) => {
+      rejectLimited = reject;
+    });
+    const limitedQueue = vi.fn(() => limitedRead);
+    state = baseState({
+      access: {
+        ...state.access!,
+        device: { id: "limited", accessMode: "limited", advancedControl: true, send: false },
+      },
+      capabilities: {
+        ...state.capabilities,
+        features: {
+          ...state.capabilities!.features,
+          "stop-pauses-queue": { available: false },
+        },
+      },
+      client: { sessionQueue: limitedQueue },
+    });
+    const limitedView = render(<SessionReader />);
+    expect(limitedQueue).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      rejectLimited(new ApiError(409, "queue_too_large"));
+      await limitedRead.catch(() => undefined);
+    });
+    expect(limitedView.container.querySelector('[data-slot="composer-primary-action"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+
+    // Control: another session/revision scope with a successful read returning pending items shows sole Slot B Resume.
+    let resolveConfirmed!: (value: {
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }) => void;
+    const confirmedRead = new Promise<{
+      sessionId: string;
+      paused: boolean;
+      requiresResume: boolean;
+      data: Array<{ id: string; status: "pending"; text: string }>;
+    }>((resolve) => {
+      resolveConfirmed = resolve;
+    });
+    state = baseState({
+      access: {
+        ...state.access!,
+        device: { id: "limited", accessMode: "limited", advancedControl: true, send: false },
+      },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        revision: 6,
+        sendEnabled: true,
+        approvals: [],
+        schedule: { paused: true, reason: "cancelled", revision: 6 },
+      },
+      capabilities: {
+        ...state.capabilities,
+        features: {
+          ...state.capabilities!.features,
+          "stop-pauses-queue": { available: false },
+        },
+      },
+      client: { sessionQueue: vi.fn(() => confirmedRead) },
+    });
+    limitedView.rerender(<SessionReader />);
+    await act(async () => {
+      resolveConfirmed({
+        sessionId: "first",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-limited", status: "pending", text: "Paused pending item" }],
+      });
+      await confirmedRead;
+    });
+    expect(limitedView.container.querySelector('[data-slot="composer-primary-action"]')).toBeNull();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
   });
 });
 

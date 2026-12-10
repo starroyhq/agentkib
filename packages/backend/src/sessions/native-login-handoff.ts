@@ -100,7 +100,6 @@ export class AntigravityLoginHandoff {
       this.#pending = pending;
       setTimeout(() => {
         removeReservation(reservation.folder, reservation.pending);
-        if (this.#pending === reservation.pending) this.#pending = undefined;
       }, RESERVATION_MS).unref();
       folder = undefined;
     } finally {

@@ -131,12 +131,23 @@ export async function openTerminal(
       env: command.env ?? env,
     });
     await new Promise<void>((resolve, reject) => {
-      child.once("error", reject);
+      const timeout = command.lease
+        ? setTimeout(() => {
+            child.kill();
+            reject(new Error("account_unavailable"));
+          }, 3_000)
+        : undefined;
+      child.once("error", (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
       if (!command.lease) child.once("spawn", resolve);
       else
-        child.once("close", (code) =>
-          code === 0 ? resolve() : reject(new Error("account_unavailable")),
-        );
+        child.once("close", (code) => {
+          clearTimeout(timeout);
+          if (code === 0) resolve();
+          else reject(new Error("account_unavailable"));
+        });
     });
     child.unref();
     return folder;

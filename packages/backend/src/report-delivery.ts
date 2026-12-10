@@ -11,6 +11,7 @@ import {
   type LocalRuntimeTraceStage,
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
+import { pendingReportSources } from "./orchestration/report-sources";
 import { workerTurnCompleted } from "./worker-turn-reply";
 import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
 
@@ -610,24 +611,6 @@ export function pendingReportCount(lead: Lead, laneIds?: ReadonlySet<string>): n
     return (
       lead.pendingReports.length + (lead.reportDeliveries?.length ?? 0) + (parked?.length ?? 0)
     );
-  // Count only batches with proven sources. Older records may have no attribution.
-  const visibleParts = (parts?: readonly ReportPart[] | null) =>
-    !!parts?.length &&
-    parts.every(
-      ({ sourceLaneIds }) =>
-        !!sourceLaneIds?.length && sourceLaneIds.every((id) => laneIds.has(id)),
-    );
-  const held = lead.pendingReports.filter((_, index) =>
-    visibleParts(lead.pendingReportParts?.[index]),
-  ).length;
-  const visibleDelivery = ({ quitLaneId, sourceLaneIds, parts }: ReportDelivery) => {
-    const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
-    if (!sources.every((id) => laneIds.has(id))) return false;
-    return parts?.length ? visibleParts(parts) : sources.length > 0;
-  };
-  return (
-    held +
-    (lead.reportDeliveries?.filter(visibleDelivery).length ?? 0) +
-    (parked?.filter(visibleDelivery).length ?? 0)
-  );
+  return pendingReportSources(lead).filter((sources) => sources.every((id) => laneIds.has(id)))
+    .length;
 }

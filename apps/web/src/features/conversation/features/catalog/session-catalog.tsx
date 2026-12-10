@@ -169,6 +169,7 @@ export function SessionCatalog({
     });
   const w = worktreeCopy[locale];
   const visibleSessions = sessions.filter((s) => isSessionListed(s, { execution }));
+  const visibleSessionsById = new Map(visibleSessions.map((session) => [session.id, session]));
   const agents = [...new Set(visibleSessions.map((s) => s.agent))];
   const agent =
     agents.length >= 2 && agents.some((item) => item === agentChoice) ? agentChoice : "all";
@@ -475,15 +476,19 @@ export function SessionCatalog({
                         ) => {
                           const runtime = sessionContinuationListState(s, locale);
                           const title = displaySessionTitle(s.title, t.untitled);
-                          const fork = s.origin === "interactive" && !!s.forked_from_session_id;
+                          const fork =
+                            s.origin === "interactive" &&
+                            s.forked_from_session_id &&
+                            visibleSessionsById.has(s.forked_from_session_id);
                           const role = s.orchestration;
                           const lead =
                             role?.role === "worker"
-                              ? sessions.find((item) => item.id === role.leadId)
+                              ? visibleSessionsById.get(role.leadId)
                               : undefined;
-                          const delegation = s.orchestration
+                          const orchestration = role?.role === "lead" || lead ? role : undefined;
+                          const delegation = orchestration
                             ? orchestrationText(
-                                s.orchestration,
+                                orchestration,
                                 lead ? displaySessionTitle(lead.title, t.untitled) : null,
                                 locale,
                               )
@@ -554,9 +559,9 @@ export function SessionCatalog({
                                 {s.origin === "execution" && (
                                   <Bot size={12} className="shrink-0" aria-hidden="true" />
                                 )}
-                                {s.orchestration && (
+                                {orchestration && (
                                   <OrchestrationIcon
-                                    role={s.orchestration.role}
+                                    role={orchestration.role}
                                     paused={leadPaused}
                                   />
                                 )}

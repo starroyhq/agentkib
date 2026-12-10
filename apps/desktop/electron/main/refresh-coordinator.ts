@@ -1,7 +1,6 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   DiscoveryReport,
-  InsightsStatus,
   QuotaCollectorStatus,
   QuotaSnapshot,
   RefreshJobStatus,
@@ -26,17 +25,15 @@ const REFRESH_KINDS: RefreshKind[] = [
   "storage",
   "doctor",
 ];
-type ScheduledKind = "discovery" | "insights" | "gateways" | "quota" | "doctor";
-const SCHEDULED_KINDS: ScheduledKind[] = ["quota", "discovery", "gateways", "insights", "doctor"];
+type ScheduledKind = "discovery" | "gateways" | "quota" | "doctor";
+const SCHEDULED_KINDS: ScheduledKind[] = ["quota", "discovery", "gateways", "doctor"];
 const SCHEDULER_INTERVAL_MS = 60_000;
 const DISCOVERY_INITIAL_DELAY_MS = 3_000;
 const GATEWAYS_INITIAL_DELAY_MS = 5_000;
 const DOCTOR_INITIAL_DELAY_MS = 10_000;
-const INSIGHTS_INITIAL_DELAY_MS = 30_000;
 const QUOTA_INITIAL_DELAY_MS = 1_000;
 const DISCOVERY_MAX_AGE_MS = 15 * 60_000;
 const GATEWAYS_MAX_AGE_MS = 15 * 60_000;
-const INSIGHTS_MAX_AGE_MS = 30 * 60_000;
 /**
  * Workspace diagnostics older than this are checked again. Automatic refreshes skip younger ones,
  * so the run after startup or after discovery only checks new or outdated workspaces; a manual
@@ -103,7 +100,6 @@ export class ElectronRefreshCoordinator {
         this.#schedule("discovery", DISCOVERY_INITIAL_DELAY_MS);
         this.#schedule("gateways", GATEWAYS_INITIAL_DELAY_MS);
         this.#schedule("doctor", DOCTOR_INITIAL_DELAY_MS);
-        this.#schedule("insights", INSIGHTS_INITIAL_DELAY_MS);
       });
   }
 
@@ -252,18 +248,14 @@ export class ElectronRefreshCoordinator {
 
   async requestAll(force = false): Promise<RefreshReceipt[]> {
     return Promise.all(
-      (["discovery", "insights", "gateways", "quota", "doctor"] satisfies RefreshKind[]).map(
-        (kind) => this.request(kind, force),
+      (["discovery", "gateways", "quota", "doctor"] as const).map((kind) =>
+        this.request(kind, force),
       ),
     );
   }
 
   async refreshIfDue(): Promise<void> {
-    await Promise.allSettled(
-      (["discovery", "insights", "gateways", "quota", "doctor"] as const).map((kind) =>
-        this.#requestScheduled(kind),
-      ),
-    );
+    await Promise.allSettled(SCHEDULED_KINDS.map((kind) => this.#requestScheduled(kind)));
   }
 
   async #execute(
@@ -445,16 +437,14 @@ export class ElectronRefreshCoordinator {
   async #seedFreshness(): Promise<void> {
     if (!this.#runtimeAvailable) return;
     const runtime = this.#options.runtime();
-    const [discovery, insights, quota, gateways] = await Promise.allSettled([
+    const [discovery, quota, gateways] = await Promise.allSettled([
       runtime.request<DiscoveryReport | undefined>(RUNTIME_METHODS.discoveryReport, {}),
-      runtime.request<InsightsStatus>(RUNTIME_METHODS.insightsStatus, {}),
       runtime.request<QuotaCollectorStatus>(RUNTIME_METHODS.quotaCollectorStatus, {}),
       runtime.request<RemoteGatewaySummary[]>(RUNTIME_METHODS.listRemoteGateways, {}),
     ]);
     if (discovery.status === "fulfilled") {
       this.#seed("discovery", discovery.value?.finished_at);
     }
-    if (insights.status === "fulfilled") this.#seed("insights", insights.value.refreshed_at);
     if (quota.status === "fulfilled") this.#seed("quota", quota.value.last_success_at);
     if (gateways.status === "fulfilled" && gateways.value.length > 0) {
       const finishedAt = gateways.value
@@ -470,7 +460,7 @@ export class ElectronRefreshCoordinator {
   #seed(kind: RefreshKind, finishedAt: string | undefined): void {
     if (!finishedAt) return;
     const record = this.#record(kind);
-    if (kind === "discovery" || kind === "insights") this.#initializedLocalKinds.add(kind);
+    if (kind === "discovery") this.#initializedLocalKinds.add(kind);
     record.status = { ...record.status, state: "succeeded", finished_at: finishedAt };
   }
 
@@ -502,12 +492,7 @@ export class ElectronRefreshCoordinator {
         await this.request(kind, false, true).catch(() => undefined);
       return;
     }
-    const maxAge =
-      kind === "discovery"
-        ? DISCOVERY_MAX_AGE_MS
-        : kind === "doctor"
-          ? DOCTOR_MAX_AGE_MS
-          : INSIGHTS_MAX_AGE_MS;
+    const maxAge = kind === "discovery" ? DISCOVERY_MAX_AGE_MS : DOCTOR_MAX_AGE_MS;
     if (this.#isStale(kind, maxAge)) await this.request(kind, false, true).catch(() => undefined);
   }
 
@@ -611,7 +596,7 @@ function idleStatus(kind: RefreshKind): RefreshJobStatus {
  * the local auto-refresh setting.
  */
 function localKind(kind: RefreshKind): boolean {
-  return kind === "discovery" || kind === "insights" || kind === "doctor";
+  return kind === "discovery" || kind === "doctor";
 }
 
 function parseTime(value: string | undefined): number {

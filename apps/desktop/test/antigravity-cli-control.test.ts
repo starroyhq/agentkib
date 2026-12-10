@@ -198,6 +198,80 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Antigravity CLI control (agy acp 1.5.14)", () => {
+  it.each(["rejected", "incomplete"] as const)(
+    "releases an unindexed create runner after %s directory reads",
+    async (failure) => {
+      const cli = fakeCli();
+      const root = await realpath(await mkdtemp(join(tmpdir(), "ak-agy-create-list-failure-")));
+      const store = new BackendStore(join(root, "agentkib.db"));
+      const commands = new Commands();
+      const environment = {
+        HOME: root,
+        USERPROFILE: root,
+        CODEX_HOME: join(root, ".codex"),
+        PATH: root,
+        AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+      };
+      const readers = new SessionReaders(store.sessions, commands, environment, {
+        profiles: () => [],
+      });
+      const web = new WebReadRequests(store, readers, root, () => 0n, environment);
+
+      try {
+        store.sql.run(
+          "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+          "workspace",
+          root,
+          "Fixture",
+          "healthy",
+          "2026-11-16T00:00:00Z",
+        );
+        vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(join(root, "fake-agy"));
+        const list = vi.spyOn(readers, "list");
+        if (failure === "rejected") list.mockRejectedValue(new Error("fixture list unavailable"));
+        else list.mockResolvedValue({ sessions: [], incomplete: true });
+        const request = {
+          requestId: randomUUID(),
+          deviceId: "phone",
+          workspaceId: "workspace",
+          prompt: "Fixture first turn",
+        };
+        const create = () => web.sessionProviderCreate("antigravity", request);
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const creating = create();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await creating).toMatchObject({
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        });
+        expect(list).toHaveBeenCalledTimes(failure === "rejected" ? 1 : 60);
+        expect(store.sessions.get(store.sessions.id("antigravity", "fresh"))).toBeNull();
+        expect(
+          readControlReceipt(root, { requestId: request.requestId, deviceId: request.deviceId }),
+        ).toMatchObject({ found: true, status: "unknown" });
+        expect(await create()).toMatchObject({ controlOutcome: "unknown" });
+        expect(cli.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+        const client: AntigravityAcp = vi.mocked(AntigravityAcp.spawn).mock.results[0]!.value;
+        const openOnReturn = client.transportOpen;
+        await web.closeAsync();
+        expect({ openOnReturn, openAfterClose: client.transportOpen }).toEqual({
+          openOnReturn: false,
+          openAfterClose: false,
+        });
+      } finally {
+        vi.mocked(AntigravityAcp.spawn).mock.results[0]?.value?.shutdown();
+        vi.useRealTimers();
+        await web.closeAsync();
+        readers.close();
+        commands.close();
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("uses the admitted request for the live prompt and an echoed native identity for replay", async () => {
     const cli = fakeCli();
     cli.prompt(() => {});

@@ -9,7 +9,7 @@ import { useTranslation } from "react-i18next";
 import { useI18n } from "@/core/useI18n";
 import { useMemo, useState, type ReactNode } from "react";
 import { useOptionalQueryClient } from "@/features/home/home-query";
-import { settingsKeys, useGitIdentities, useIndexedWorkspaceCount } from "./settings-query";
+import { settingsKeys, useIndexedWorkspaceCount } from "./settings-query";
 import {
   Check,
   CircleAlert,
@@ -17,14 +17,12 @@ import {
   ExternalLink,
   FolderGit2,
   FolderPlus,
-  GitCommitHorizontal,
   History,
   LoaderCircle,
   Trash2,
   X,
 } from "lucide-react";
 import { Label } from "@/components/ui/label";
-import { Input } from "@agentkib/ui/input";
 import { NativeSelect, NativeSelectOption } from "@agentkib/ui/native-select";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -71,17 +69,17 @@ import type {
   CloseBehavior,
   DiscoveryReport,
   ExcludedWorkspace,
-  GitIdentitySummary,
   InsightsStatus,
   LocalePreference,
   QuotaCollectorStatus,
+  RefreshState,
   RemoteGatewaySummary,
   RuntimeInfo,
   ScanRoot,
   WorkspaceSummary,
 } from "@/core/types";
 import { activityPresentation } from "@/features/activity/activity-presentation";
-import { agentSupportsInsights } from "@/features/insights/insights";
+import { agentSupportsInsights, providerInsightsFailed } from "@/features/insights/insights";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { cn } from "cn";
 import appIconBlack from "../../../resources/icons/app-icon-black.png";
@@ -115,6 +113,7 @@ export type GlobalSettingsProps = {
   workspaces: WorkspaceSummary[];
   discovery?: DiscoveryReport;
   insightsStatus?: InsightsStatus;
+  insightsRefreshState?: RefreshState;
   quotaStatus?: QuotaCollectorStatus;
   remoteGateways: RemoteGatewaySummary[];
   scanRoots: ScanRoot[];
@@ -141,6 +140,7 @@ export function GlobalSettings({
   workspaces,
   discovery,
   insightsStatus,
+  insightsRefreshState,
   quotaStatus,
   remoteGateways,
   scanRoots,
@@ -410,21 +410,20 @@ export function GlobalSettings({
             onIndexCleared={onSessionIndexCleared}
           />
         </SettingsAnchor>
-        <SettingsAnchor target="privacy-git">
-          <GitIdentitySettings />
-        </SettingsAnchor>
       </SettingsPage>
     );
-  // An agent that is not installed has no usage data; only a reported failure needs handling.
-  const providerIssues =
-    insightsStatus?.providers.filter(
-      (provider) =>
-        agentSupportsInsights(provider.agent) &&
-        !provider.available &&
-        Boolean(provider.error_key || provider.error),
-    ).length ?? 0;
+  const providers = insightsStatus?.providers.filter((provider) =>
+    agentSupportsInsights(provider.agent),
+  );
+  const insightsRefreshing =
+    insightsRefreshState === "queued" || insightsRefreshState === "running";
+  const needsAttention = Boolean(
+    diagnosticsFailed ||
+    quotaStatus?.error_key ||
+    (!insightsRefreshing &&
+      (insightsRefreshState === "failed" || providers?.some(providerInsightsFailed))),
+  );
   const diagnosticsLoaded = quotaStatus !== undefined && insightsStatus !== undefined;
-  const diagnosticsHealthy = diagnosticsLoaded && !quotaStatus.error_key && providerIssues === 0;
   return (
     <SettingsPage variant="management">
       <SettingsPageHeader
@@ -436,16 +435,16 @@ export function GlobalSettings({
           <SettingsCopy>
             <strong>{tr("settings.diagnostics.healthStatus")}</strong>
           </SettingsCopy>
-          {(diagnosticsLoaded || diagnosticsFailed) && (
-            <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
+          {((diagnosticsLoaded && !insightsRefreshing) || needsAttention) && (
+            <SettingsStatus tone={needsAttention ? "warning" : "success"}>
               {tr(
-                diagnosticsHealthy
-                  ? "settings.diagnostics.healthy"
-                  : "settings.diagnostics.needsAttention",
+                needsAttention
+                  ? "settings.diagnostics.needsAttention"
+                  : "settings.diagnostics.healthy",
               )}
             </SettingsStatus>
           )}
-          {(diagnosticsFailed || quotaStatus?.error_key || retryingDiagnostics) && (
+          {(needsAttention || retryingDiagnostics) && (
             <Button
               variant="outline"
               disabled={retryingDiagnostics}
@@ -466,20 +465,33 @@ export function GlobalSettings({
         <QuotaDiagnostics status={quotaStatus} />
       </SettingsPanel>
       <SettingsPanel title={tr("settings.providerStatus")} target="diagnostics-providers">
-        {insightsStatus?.providers
-          .filter((provider) => agentSupportsInsights(provider.agent))
-          .map((provider) => (
-            <SettingsRow className="px-5" key={provider.agent}>
-              <div className="flex items-center gap-3">
-                <AgentIcon agent={provider.agent} />
-                <strong className="text-sm font-medium">{agentLabels[provider.agent]}</strong>
-              </div>
-              <SettingsStatus tone={provider.available ? "success" : "neutral"}>
-                {tr(provider.available ? "quota.available" : "insights.noData")}
-              </SettingsStatus>
-            </SettingsRow>
-          ))}
-        {!insightsStatus?.providers.length && (
+        {insightsRefreshing ? (
+          <div role="status" className="px-5 py-4 text-sm text-muted-foreground">
+            {tr("common.loading")}
+          </div>
+        ) : providers?.length ? (
+          providers.map((provider) => {
+            const failed = providerInsightsFailed(provider);
+            const hasData = provider.available && provider.imported_events > 0;
+            return (
+              <SettingsRow className="px-5" key={provider.agent}>
+                <div className="flex items-center gap-3">
+                  <AgentIcon agent={provider.agent} />
+                  <strong className="text-sm font-medium">{agentLabels[provider.agent]}</strong>
+                </div>
+                <SettingsStatus tone={failed ? "warning" : hasData ? "success" : "neutral"}>
+                  {tr(
+                    failed
+                      ? "insights.providerUnavailable"
+                      : hasData
+                        ? "quota.available"
+                        : "insights.noData",
+                  )}
+                </SettingsStatus>
+              </SettingsRow>
+            );
+          })
+        ) : (
           <div className="px-5 py-4 text-sm text-muted-foreground">{tr("insights.noData")}</div>
         )}
       </SettingsPanel>
@@ -1118,87 +1130,5 @@ function CloseBehaviorSelect({
         </SelectGroup>
       </SelectContent>
     </Select>
-  );
-}
-
-function GitIdentitySettings() {
-  const { t: tr } = useTranslation();
-  const queryClient = useOptionalQueryClient();
-  const identitiesQuery = useGitIdentities();
-  const identities: GitIdentitySummary[] = identitiesQuery.data ?? [];
-  const [email, setEmail] = useState("");
-  const [actionError, setError] = useState("");
-  const error =
-    actionError || (identitiesQuery.error ? localizeMessage(identitiesQuery.error) : "");
-  const reload = () => queryClient.invalidateQueries({ queryKey: settingsKeys.gitIdentities() });
-  const add = async () => {
-    if (!email.trim()) return;
-    try {
-      setError("");
-      await api.addGitIdentityAlias(email);
-      setEmail("");
-      await reload();
-    } catch (reason) {
-      setError(localizeMessage(reason));
-    }
-  };
-  const setEnabled = async (id: string, enabled: boolean) => {
-    try {
-      setError("");
-      await api.setGitIdentityEnabled(id, enabled);
-      await reload();
-    } catch (reason) {
-      setError(localizeMessage(reason));
-    }
-  };
-  return (
-    <SettingsSection title={tr("settings.gitIdentity")}>
-      {error && (
-        <SettingsNotice tone="error" role="alert">
-          {error}
-        </SettingsNotice>
-      )}
-      <div className="flex flex-col gap-2.5 border-b border-border/60 p-5 sm:flex-row">
-        <Input
-          aria-label={tr("settings.gitAliasPlaceholder")}
-          className="min-w-0 flex-1"
-          type="email"
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void add();
-          }}
-          placeholder={tr("settings.gitAliasPlaceholder")}
-        />
-        <Button className="shrink-0" onClick={() => void add()}>
-          {tr("settings.addAlias")}
-        </Button>
-      </div>
-      <div className="divide-y divide-border/60">
-        {identities.map((identity) => (
-          <Label
-            className="grid min-h-16 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-5 py-3"
-            key={identity.id}
-          >
-            <GitCommitHorizontal size={15} className="text-muted-foreground" />
-            <span className="min-w-0">
-              <strong className="block break-all text-sm font-medium">{tr(identity.label)}</strong>
-              <small className="mt-1 block text-xs text-muted-foreground">
-                {identity.source} · {identity.id.slice(0, 10)}…
-              </small>
-            </span>
-            <Switch
-              checked={identity.enabled}
-              onCheckedChange={(checked) => void setEnabled(identity.id, checked)}
-            />
-          </Label>
-        ))}
-        {!identities.length && (
-          <p className="px-5 py-5 text-sm text-muted-foreground">
-            {tr("settings.gitIdentityEmpty")}
-          </p>
-        )}
-      </div>
-    </SettingsSection>
   );
 }

@@ -30,14 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.38.0 更新
+## 0.38.1 更新
 
-- 桌面和配对 Web 可从会话打开带行号的文件链接，也能预览网页链接。
-- 从新版「会话活动」面板打开子代理记录和输出内容。
-- 每个项目 Agent 最多可指派 32 个 Worker，每次最多 10 个。Claude Code Worker 在指派期间刚结束当前轮次，任务仍可排队。
-- 托管 Codex 在登录变更后刷新模型列表。需要处理的 Claude Code 排程项会跨重启保持暂停。
+- 在桌面侧栏指派、移出 Worker。汇报和索引预览优先显示会话名称。
+- 直接在原卡片查看审批和提问的处理结果。托管 Claude Code 的旧轮次无法续跑时，仍能在原会话发送新消息。
+- Codex 启动期间仍可查看待发消息。暂停委派时，项目 Agent 的任务会留在 AgentKib 待发队列里。
+- 从本机 Devin 会话菜单复制恢复命令，在 Devin CLI 中打开原会话。
 
-详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0380)。
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0381)。
 
 ## 第一次使用
 

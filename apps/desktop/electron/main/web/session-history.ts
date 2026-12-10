@@ -175,7 +175,7 @@ export async function historyAccessScope(
       REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
       REMOTE_ERROR_CODES.accessChanged,
     );
-  return { workspaces, token: digest(JSON.stringify([boot, current, workspaces])) };
+  return { workspaces, registrations, token: digest(JSON.stringify([boot, current, workspaces])) };
 }
 
 export async function historyScope(svc: WebAccessService, hash: string) {
@@ -200,7 +200,8 @@ export async function historyScope(svc: WebAccessService, hash: string) {
     .map((item) => item.id)
     .sort();
   return {
-    ...access,
+    workspaces: access.workspaces,
+    token: access.token,
     allowedSessionIds,
     targetSessionIds,
     key: digest(JSON.stringify([access.token, allowedSessionIds, targetSessionIds])),

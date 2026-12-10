@@ -27,9 +27,10 @@ export function useInsightsView(query: InsightsQuery) {
   });
 }
 
-export function useInsightsRefreshJob() {
+export function useInsightsRefreshJob(enabled = true) {
   return useQuery({
     ...queryDefaults,
+    enabled,
     queryKey: insightsKeys.refreshJob(),
     queryFn: async () => {
       const jobs = await api.refreshStatus();
@@ -47,14 +48,14 @@ export function useInsightsRefreshMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     ...queryDefaults,
-    mutationFn: () => api.requestRefresh("insights", true),
+    mutationFn: (force: boolean) => api.requestRefresh("insights", force),
     // 成功后的失效只由 useInsightsQueryEvents 做：主进程对每次成功都会发 refresh 事件。
     onSuccess: (receipt) => queryClient.setQueryData(insightsKeys.refreshJob(), receipt.status),
   });
 }
 
 /**
- * 刷新成功时让统计视图失效的唯一入口（挂在 AppRuntimeBridge 上，手动和自动刷新都会经过这里）。
+ * 刷新成功时让统计视图失效的唯一入口（挂在 AppRuntimeBridge 上，打开页面和手动刷新都会经过这里）。
  * 之前 mutation、事件和每个 useInsightsRefreshJob 实例都各自失效一次，而且挂载时看到
  * 上一次的 succeeded 也会失效，一次刷新会让 runtime 重算整份视图好几遍。
  */

@@ -14,10 +14,10 @@ describe("achievement card readable states", () => {
   it.each([false, true])("keeps track and special cards operable with unlocked=%s", (unlocked) => {
     const achievements: Achievement[] = [
       {
-        code: "commit-1",
-        category: "commit",
-        threshold: 1,
-        progress: unlocked ? 1 : 0,
+        code: "session-10",
+        category: "session",
+        threshold: 10,
+        progress: unlocked ? 10 : 0,
       },
       {
         code: "special-first-changeset",
@@ -29,7 +29,7 @@ describe("achievement card readable states", () => {
     render(<AchievementWall achievements={achievements} />);
     const cards = [
       screen.getByRole("button", {
-        name: tr("achievementWall.openTrack", { category: tr("milestones.category.commit") }),
+        name: tr("achievementWall.openTrack", { category: tr("milestones.category.session") }),
       }),
       screen.getByRole("button", {
         name: tr("achievementWall.openSpecial", {

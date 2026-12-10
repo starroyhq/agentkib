@@ -23,13 +23,23 @@ const SCHEMA = `
 `;
 
 // The original lead binding survives a released lead and stays outside the wire view.
-export type UserTodoOrigin = {
+export type UserTodoLeadOrigin = {
   leadSessionId: string;
   leadCreatedAt: string;
   turnId?: string;
   onBehalfOf?: UserTodoSource["onBehalfOf"];
   deleted?: true;
 };
+
+export type UserTodoLoginOrigin = {
+  host: {
+    kind: "login";
+    agent: "codex" | "claude-code";
+    scope: string;
+    hold: string;
+  };
+};
+export type UserTodoOrigin = UserTodoLeadOrigin | UserTodoLoginOrigin;
 
 export type UserTodoReply = {
   bootId: string;
@@ -61,7 +71,7 @@ export type NewUserTodo = Pick<
 >;
 
 type UserTodoKey = Pick<StoredUserTodo, "id" | "workspaceId">;
-export type UserTodoOwner = Pick<UserTodoOrigin, "leadSessionId" | "leadCreatedAt">;
+export type UserTodoOwner = Pick<UserTodoLeadOrigin, "leadSessionId" | "leadCreatedAt">;
 export type UserTodoPatch = Partial<
   Omit<StoredUserTodo, keyof UserTodoKey | "number" | "revision" | "createdAt" | "updatedAt">
 >;
@@ -142,20 +152,33 @@ export class UserTodoWrites {
     return activeUserTodosByLead(this.database, origin);
   }
 
-  getByLead(id: string, origin: UserTodoOwner): StoredUserTodo | undefined {
+  getByLead(id: string, origin: UserTodoOwner) {
     const row = this.database
       .prepare(`SELECT record FROM user_todos WHERE id=? AND state<>'pruned' AND ${sourceMatch}`)
       .get(id, origin.leadSessionId, origin.leadCreatedAt) as Row | undefined;
-    return row && decode(row);
+    const todo = row && decode(row);
+    if (todo && !("host" in todo.origin)) return { ...todo, origin: todo.origin };
   }
 
-  prune(workspaceId: string, now: Date): void {
+  loginTodos(): StoredUserTodo[] {
+    const rows = this.database
+      .prepare(`SELECT record FROM user_todos WHERE state <> 'pruned'
+        AND json_extract(record,'$.origin.host.kind')='login' ORDER BY workspace_id, number`)
+      .all() as Row[];
+    return rows.map(decode);
+  }
+
+  prune(workspaceId: string, now: Date, retainedLoginTodos?: readonly string[]): void {
     const cutoff = new Date(now.getTime() - 90 * 24 * 60 * 60_000).toISOString();
+    // The hold reconciliation knows when a dismissed login todo may stop preventing recreation.
+    const retained = retainedLoginTodos ? JSON.stringify(retainedLoginTodos) : null;
     this.database
       .prepare(`WITH closed AS (
       SELECT id, number, COALESCE(json_extract(record,'$.closedAt'), json_extract(record,'$.updatedAt')) AS closed_at,
         json_extract(record,'$.kind') IN ('decision','authorize') AS decision
       FROM user_todos WHERE workspace_id=? AND state IN ('done','withdrawn','stale')
+        AND (json_extract(record,'$.origin.host.kind') IS NOT 'login'
+          OR (? IS NOT NULL AND id NOT IN (SELECT value FROM json_each(?))))
     ), archive AS (
       SELECT id, closed_at, decision,
         row_number() OVER (
@@ -167,7 +190,7 @@ export class UserTodoWrites {
       SELECT id FROM archive WHERE (decision AND position > 500)
         OR (NOT decision AND (position > 200 OR closed_at < ?))
     )`)
-      .run(workspaceId, cutoff);
+      .run(workspaceId, retained, retained, cutoff);
     // If the highest number was pruned, retain its number with the content erased.
     this.database
       .prepare(`DELETE FROM user_todos WHERE workspace_id=? AND state='pruned'

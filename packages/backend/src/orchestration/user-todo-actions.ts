@@ -58,12 +58,15 @@ export function mutateUserTodo(
     if (past) return past;
     const todo = writes.get(found);
     if (!todo) throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+    const hostOrigin = "host" in todo.origin ? todo.origin.host : undefined;
     let result: RecordedAction;
     if (input.action === "choose" && todo.state !== "open")
       result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved };
     else if (todo.revision !== input.revision)
       result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoChanged };
     else if (input.action === "defer" && todo.state !== "open")
+      result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved };
+    else if (hostOrigin && input.action === "reopen" && !service.loginTodos.isActive(todo))
       result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved };
     else {
       let patch: Partial<StoredUserTodo>;
@@ -73,6 +76,7 @@ export function mutateUserTodo(
         const choice = "optionId" in input ? { optionId: input.optionId } : { text: input.text };
         if ("optionId" in choice && !todo.options?.some(({ id }) => id === choice.optionId))
           throw new Error(REMOTE_ERROR_CODES.invalidInput);
+        if ("host" in todo.origin) throw new Error(REMOTE_ERROR_CODES.invalidInput);
         if (todo.origin.deleted)
           patch = {
             state: "done",
@@ -112,7 +116,7 @@ export function mutateUserTodo(
       }
       const next = writes.update(todo, todo.revision, patch, at, input.action !== "defer")!;
       changed = true;
-      if (next.reply && next.state === "chosen")
+      if (next.reply && next.state === "chosen" && !("host" in next.origin))
         dispatch = {
           todoId: next.id,
           requestId: next.reply.requestId,
@@ -125,7 +129,8 @@ export function mutateUserTodo(
     }
     finishControlReceiptInTransaction(database, {
       requestId,
-      sessionId: todo.origin.leadSessionId,
+      sessionId:
+        "host" in todo.origin ? `host:login:${todo.origin.host.agent}` : todo.origin.leadSessionId,
       fingerprint,
       deviceId,
       evidence: { operation: "user-todo", action: input.action },
@@ -155,6 +160,7 @@ export function bindUserTodoReply(
     if (
       !todo ||
       todo.state !== "chosen" ||
+      "host" in todo.origin ||
       todo.origin.deleted ||
       !todo.reply ||
       todo.reply.deviceId !== deviceId ||
@@ -179,7 +185,7 @@ export function settleUserTodoReply(
   reconcileAt?: number,
 ): StoredUserTodo {
   const reply = todo.reply;
-  if (!reply || todo.state !== "chosen") return todo;
+  if (!reply || todo.state !== "chosen" || "host" in todo.origin) return todo;
   const proof =
     reply.operation &&
     readUserTodoDeliveryReceipt(service.dataDir, {

@@ -88,6 +88,7 @@
 | `orchestration_released_worker_tasks` | `orchestration/released-worker-tasks.ts` | 取消主控或移出 Worker 时，同一事务保留仍可能迟到的任务身份与释放时间：没有开始且未证实未派发，或已开始且没有终报去重键。删除会话时清该会话的行，未开始的请求结清为未派发时由触发器清行。每会话最多 200 行，超出时删最早的行并记诊断。旧版照常读取委派与回执，回执触发器同样可清行。新版重启后继续过滤已留档的原轮次。 |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。额度读取完成前的 `quota-turn:` 事件键记录已核实的终态，结清时与原轮次、报告键在同一事务替换，移出 Worker 时随其键清理。旧版忽略临时键，仍可读取原有格式的已结清键。                         |
 | `user_todos` | `orchestration/user-todo-store.ts` | JSON 行的可选 `blockingNoticeIssued` 记录已发起阻塞提醒。旧宿主照常读写条目。新版编辑旧的阻塞条目时按已提醒处理。该字段只影响提醒去重。 |
+| `user_todos` | `orchestration/user-todo-login.ts`、`orchestration/user-todo-actions.ts` | U269 增加 `record.origin.host`，仅保存登录保持的类型、Agent、作用域摘要和保持代次。无配置路径、账号、凭据或主控字段。不改表。旧 P13 宿主能读取，关闭和稍后的回执缺少主控会话键，事务回滚。新版用保留的 `host:login:<agent>` 回执键，重启后与保持状态对账。 |
 | `quota_snapshot`、`quota_provider_status` | `quota.ts`、`store.ts` | 原生采样复用现有存储。快照逐来源整份替换，失败退避记在状态行。组织 ID 和账号键留在读取进程，旧采集缓存不进入原生额度回包。 |
 | `quota_selector_migration` | `quota-projection.ts` | 按需创建内部表，不升共享 `schema_version`。每来源一行，按旧偏好选择的摘要分开记录，证据值仅含旧账号 ID 和邮箱，或「窗口不分账号」标记。随样本替换在同一事务写入，选择匹配后逐项清除，整行迁完就删。旧宿主及状态、快照和诊断回包不读取此表。受支持的升级起点已无旧选择后，按 U45 删除，至少保留到 0.38.0（含）。 |
 | `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |

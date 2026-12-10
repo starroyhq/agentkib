@@ -1,5 +1,5 @@
 import type { UserTodoEntry, UserTodoSource, UserTodoSummary } from "@agentkib/runtime-protocol";
-import type { StoredUserTodo } from "./user-todo-store";
+import type { StoredUserTodo, UserTodoLeadOrigin } from "./user-todo-store";
 
 /** Read newer local records without copying private fields into the closed wire shape. */
 function todoEntry(row: StoredUserTodo, source: UserTodoSource): UserTodoEntry {
@@ -47,11 +47,13 @@ function todoEntry(row: StoredUserTodo, source: UserTodoSource): UserTodoEntry {
 
 export function projectUserTodoSummary(
   rows: readonly StoredUserTodo[],
-  sourceState: (origin: StoredUserTodo["origin"]) => UserTodoSource["state"],
+  sourceState: (origin: UserTodoLeadOrigin) => UserTodoSource["state"],
   canReadSession: (sessionId: string) => boolean,
 ): UserTodoSummary {
   const entries = rows.map((row) => {
     const { origin } = row;
+    // Compatibility: Host-owned todos use an active source without a session link.
+    if ("host" in origin) return todoEntry(row, { state: "active" });
     const state = sourceState(origin);
     const source: UserTodoSource = { state };
     if (state !== "deleted" && canReadSession(origin.leadSessionId)) {

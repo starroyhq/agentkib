@@ -41,6 +41,7 @@ import { SidebarWorkerRow } from "./SidebarWorkerRow";
 import {
   countWorkerTeamActivity,
   formatWorkerTeamActivitySummary,
+  workerTeamSignalKey,
   type WorkerStatusDetail,
 } from "./sidebar-worker-role";
 import { useSessionViewStore } from "./session-view-store";
@@ -118,7 +119,11 @@ export function SidebarWorkerDrawer({
   onDragOver: (event: DragEvent) => void;
   onDragLeave: (event: DragEvent) => void;
   onDrop: (event: DragEvent) => void;
-  onWorkerDetailsChange?: (leadId: string, workers: Map<string, WorkerStatusDetail>) => void;
+  onWorkerDetailsChange?: (
+    leadId: string,
+    workers: Map<string, WorkerStatusDetail>,
+    signalKey: string,
+  ) => void;
   onRequestRemoveWorker: (
     leadId: string,
     worker: ConversationSessionSummary,
@@ -148,6 +153,7 @@ export function SidebarWorkerDrawer({
   } | null>(null);
   const [leadStatus, setLeadStatus] = useState<{
     leadId: string;
+    signalKey: string;
     workers: Map<string, WorkerStatusDetail>;
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
@@ -172,20 +178,7 @@ export function SidebarWorkerDrawer({
     model.kind === "lead" || model.kind === "worker-team" ? model.readOnly : true;
   const activeWorkersSignalKey =
     model.kind === "lead" || model.kind === "worker-team"
-      ? [
-          model.ownerLead.continuation?.status ?? "",
-          model.ownerLead.updated_at ?? "",
-          ...model.workers.map((worker) =>
-            [
-              worker.id,
-              worker.continuation?.status ?? "",
-              worker.externalTurn?.status ?? "",
-              worker.readState?.status ?? "",
-              worker.readState?.version ?? "",
-              worker.updated_at ?? "",
-            ].join(":"),
-          ),
-        ].join("\n")
+      ? workerTeamSignalKey(model.ownerLead, model.workers)
       : "";
 
   // Enrich expanded lead workers with role labels, model settings, stopEnabled, and lastReportAt
@@ -193,6 +186,7 @@ export function SidebarWorkerDrawer({
   useEffect(() => {
     if (!expanded || !activeLeadId || activeLeadReadOnly || !hasProjectAgentControl()) return;
     let live = true;
+    const capturedSignalKey = activeWorkersSignalKey;
     void requestProjectAgentControl({ operation: "lead-status", sessionId: activeLeadId }).then(
       (value) => {
         if (!live || !value || typeof value !== "object" || !("lead" in value)) return;
@@ -201,9 +195,10 @@ export function SidebarWorkerDrawer({
         const workersMap = new Map(lead.workers.map((item) => [item.sessionId, item]));
         setLeadStatus({
           leadId: activeLeadId,
+          signalKey: capturedSignalKey,
           workers: workersMap,
         });
-        onWorkerDetailsChange?.(activeLeadId, workersMap);
+        onWorkerDetailsChange?.(activeLeadId, workersMap, capturedSignalKey);
       },
       () => undefined,
     );
@@ -224,6 +219,12 @@ export function SidebarWorkerDrawer({
     () => (leadStatus && leadStatus.leadId === activeLeadId ? leadStatus.workers : undefined),
     [activeLeadId, leadStatus],
   );
+  // Detail statuses are authoritative only while the drawer is open and matches the current catalog snapshot.
+  const workerDetailsFresh =
+    expanded &&
+    leadStatus !== undefined &&
+    leadStatus.leadId === activeLeadId &&
+    leadStatus.signalKey === activeWorkersSignalKey;
 
   const handleStopWorker = useCallback(
     async (leadId: string, workerId: string) => {
@@ -328,7 +329,9 @@ export function SidebarWorkerDrawer({
   const isEmpty = count === 0;
   const isCandidate = model.kind === "candidate";
   const teamActivity =
-    count > 0 ? countWorkerTeamActivity(model.workers, workerDetails) : undefined;
+    count > 0
+      ? countWorkerTeamActivity(model.workers, workerDetailsFresh ? workerDetails : undefined)
+      : undefined;
   const hasSummary =
     teamActivity !== undefined && (teamActivity.running > 0 || teamActivity.waiting > 0);
   const summaryTitle = formatWorkerTeamActivitySummary(teamActivity, copy);
@@ -602,6 +605,8 @@ export function SidebarWorkerDrawer({
                     key={worker.id}
                     worker={worker}
                     detail={detail}
+                    statusDetailFresh={workerDetailsFresh}
+                    fromCatalog
                     teamWorkers={model.workers}
                     workerDetails={workerDetails}
                     selected={selectedSessionId === worker.id}

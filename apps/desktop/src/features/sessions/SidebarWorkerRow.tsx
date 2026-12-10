@@ -38,6 +38,8 @@ export type { WorkerStatusDetail };
 export function SidebarWorkerRow({
   worker,
   detail,
+  statusDetailFresh = true,
+  fromCatalog = true,
   teamWorkers = [],
   workerDetails,
   selected,
@@ -54,6 +56,8 @@ export function SidebarWorkerRow({
 }: {
   worker: ConversationSessionSummary;
   detail?: WorkerStatusDetail;
+  statusDetailFresh?: boolean;
+  fromCatalog?: boolean;
   teamWorkers?: readonly ConversationSessionSummary[];
   workerDetails?: ReadonlyMap<string, WorkerStatusDetail>;
   selected: boolean;
@@ -76,15 +80,17 @@ export function SidebarWorkerRow({
   useKeepWindowedSessionRow(menuOpen);
 
   const title = displaySessionTitle(worker.title, tr);
-  const statusKind = resolveWorkerDisplayStatus(worker, detail);
+  const freshDetail = statusDetailFresh ? detail : undefined;
+  const statusKind = resolveWorkerDisplayStatus(worker, freshDetail);
   const stopAction =
-    detail?.eligibility?.actions && "stop" in detail.eligibility.actions
-      ? detail.eligibility.actions.stop
+    freshDetail?.eligibility?.actions && "stop" in freshDetail.eligibility.actions
+      ? freshDetail.eligibility.actions.stop
       : undefined;
   const showStop =
     !readOnly &&
     statusKind === "running" &&
-    (detail?.stopEnabled === true || (detail?.stopEnabled === undefined && stopAction !== false));
+    (freshDetail?.stopEnabled === true ||
+      (freshDetail?.stopEnabled === undefined && stopAction !== false));
   const workerProviderDisabled = sessionProviderControlsDisabled(access, worker.agent);
   const stopDisabled =
     busy ||
@@ -129,6 +135,7 @@ export function SidebarWorkerRow({
   const inlineRole = resolveSidebarWorkerInlineRole({
     worker,
     title,
+    fromCatalog,
     roleLabel: detail?.role?.label,
     teamWorkers,
     workerDetails,

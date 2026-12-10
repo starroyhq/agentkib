@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROJECT_AGENT_MAX_WORKERS } from "@agentkib/runtime-protocol";
@@ -505,29 +505,15 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       orchestration: { role: "worker", leadId: lead.id, name: "runner" },
       continuation: { status: "running", executionLocation: "agentkib" },
     });
-    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+    let resolveLeadStatus!: (value: unknown) => void;
+    const leadStatusPromise = new Promise((resolve) => {
+      resolveLeadStatus = resolve;
+    });
+    claudeRequest.mockImplementation((params: Record<string, unknown>) => {
       if (params.operation === "lead-status") {
-        return {
-          lead: {
-            sessionId: lead.id,
-            paused: false,
-            pendingReports: 0,
-            scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
-            workers: [
-              {
-                sessionId: worker.id,
-                name: "runner",
-                title: "运行中任务",
-                status: "running",
-                stopEnabled: true,
-                role: { label: "前端", description: "负责前端样式" },
-              },
-            ],
-            roleChanges: [],
-          },
-        };
+        return leadStatusPromise;
       }
-      return { ok: true };
+      return Promise.resolve({ ok: true });
     });
     hub.sessions = [lead, worker];
     hub.selected = lead;
@@ -543,12 +529,32 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
 
     // Enrich via lead-status without new backend fields; Scheme A keeps unique custom title clean
     // (no inline blue role pill) while full role details live in hover card / role dialog.
-    await waitFor(() =>
-      expect(claudeRequest).toHaveBeenCalledWith({
-        operation: "lead-status",
-        sessionId: lead.id,
-      }),
-    );
+    expect(claudeRequest).toHaveBeenCalledWith({
+      operation: "lead-status",
+      sessionId: lead.id,
+    });
+    await act(async () => {
+      resolveLeadStatus({
+        lead: {
+          sessionId: lead.id,
+          paused: false,
+          pendingReports: 0,
+          scope: { maxAutoTurns: 25, stallMinutes: 10, approvals: [], answers: false },
+          workers: [
+            {
+              sessionId: worker.id,
+              name: "runner",
+              title: "运行中任务",
+              status: "running",
+              stopEnabled: true,
+              role: { label: "前端", description: "负责前端样式" },
+            },
+          ],
+          roleChanges: [],
+        },
+      });
+      await Promise.resolve();
+    });
     expect(drawer.querySelector("[data-worker-role-chip]")).toBeNull();
     expect(drawer.querySelector("[data-worker-role]")).toBeNull();
 
@@ -1950,12 +1956,15 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
 
     // Right-clicking drawer header exposes Assign & Settings menu items.
     const header = drawer.querySelector<HTMLElement>(".worker-drawer-header")!;
-    fireEvent.contextMenu(header);
+    await act(async () => {
+      fireEvent.contextMenu(header);
+      await Promise.resolve();
+    });
     expect(
-      await screen.findByRole("menuitem", { name: workerDrawerCopy["zh-CN"].assignLabel }),
+      screen.getByRole("menuitem", { name: workerDrawerCopy["zh-CN"].assignLabel }),
     ).toBeVisible();
     expect(
-      await screen.findByRole("menuitem", { name: workerDrawerCopy["zh-CN"].settingsLabel }),
+      screen.getByRole("menuitem", { name: workerDrawerCopy["zh-CN"].settingsLabel }),
     ).toBeVisible();
 
     // Running only -> "1 运行中" (never bare "1").
@@ -2013,43 +2022,13 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       title: "代码审查",
       orchestration: { role: "worker", leadId: lead.id, name: "w5" },
     });
-    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
-      if (params.operation === "lead-status") {
-        return {
-          lead: {
-            sessionId: lead.id,
-            workers: [
-              {
-                sessionId: wArch.id,
-                name: "w1",
-                status: "running",
-                stopEnabled: true,
-                role: { label: "架构", description: "协议边界评审" },
-              },
-              {
-                sessionId: wUnique.id,
-                name: "w2",
-                status: "idle",
-                role: { label: "前端", description: "桌面交互" },
-              },
-              {
-                sessionId: wUntitled.id,
-                name: "w3",
-                status: "idle",
-                role: { label: "测试", description: "端到端回归" },
-              },
-              {
-                sessionId: wDup1.id,
-                name: "w4",
-                status: "awaiting-approval",
-                role: { label: "主审" },
-              },
-              { sessionId: wDup2.id, name: "w5", status: "idle", role: { label: "复审" } },
-            ],
-          },
-        };
-      }
-      return { lead: null };
+    let resolveRoleStatus!: (value: unknown) => void;
+    const roleStatusPromise = new Promise((resolve) => {
+      resolveRoleStatus = resolve;
+    });
+    claudeRequest.mockImplementation((params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return roleStatusPromise;
+      return Promise.resolve({ lead: null });
     });
     hub.sessions = [lead, wArch, wUnique, wUntitled, wDup1, wDup2];
     hub.selected = wArch;
@@ -2058,8 +2037,44 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const { container } = renderDirectory();
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
 
-    // Wait for lead-status enrichment to attach roles.
-    await screen.findByText(/· 测试/);
+    // Settle lead-status explicitly without DOM polling.
+    await act(async () => {
+      resolveRoleStatus({
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: wArch.id,
+              name: "w1",
+              status: "running",
+              stopEnabled: true,
+              role: { label: "架构", description: "协议边界评审" },
+            },
+            {
+              sessionId: wUnique.id,
+              name: "w2",
+              status: "idle",
+              role: { label: "前端", description: "桌面交互" },
+            },
+            {
+              sessionId: wUntitled.id,
+              name: "w3",
+              status: "idle",
+              role: { label: "测试", description: "端到端回归" },
+            },
+            {
+              sessionId: wDup1.id,
+              name: "w4",
+              status: "awaiting-approval",
+              role: { label: "主审" },
+            },
+            { sessionId: wDup2.id, name: "w5", status: "idle", role: { label: "复审" } },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(within(drawer).getByText(/· 测试/)).toBeVisible();
 
     // Zero blue role pills anywhere.
     expect(drawer.querySelector("[data-worker-role-chip]")).toBeNull();
@@ -2099,5 +2114,163 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(css).toContain("--worker-drawer-summary-muted-fg");
     expect(css).toContain("--worker-drawer-summary-amber-fg");
     expect(css).toContain("--worker-drawer-stop-hover-fg");
+    expect(css).toContain(".worker-drawer-row:not(:has(:focus-visible)) .worker-drawer-stop-btn");
+    expect(css).not.toContain(
+      '.worker-drawer-row[data-active="true"]:not(:focus-within) .worker-drawer-stop-btn',
+    );
+  });
+
+  it("sidebar cleanup ① review: does not let stale cached lead-status override newer catalog approval after collapsing the drawer", async () => {
+    const lead = makeSession({
+      id: "lead-fresh",
+      agent: "claude-code",
+      title: "主控新鲜度",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "w-fresh",
+      agent: "codex",
+      title: "后台任务",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    let resolveLeadStatus!: (value: unknown) => void;
+    const leadStatusPromise = new Promise((resolve) => {
+      resolveLeadStatus = resolve;
+    });
+    claudeRequest.mockImplementation((params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return leadStatusPromise;
+      return Promise.resolve({ ok: true });
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    await act(async () => {
+      resolveLeadStatus({
+        lead: {
+          sessionId: lead.id,
+          workers: [{ sessionId: worker.id, name: "w1", status: "running", stopEnabled: true }],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 运行中");
+
+    // Collapse drawer -> detail fetching stops; catalog then receives awaiting-approval.
+    fireEvent.click(within(drawer).getByRole("button", { name: /Worker \(1\)/ }));
+    hub.sessions = [
+      lead,
+      {
+        ...worker,
+        continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+      },
+    ];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+
+    const leadRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:lead-fresh"]',
+    )!;
+    expect(
+      leadRow.querySelector('.session-directory-indicator [data-status-tone="waiting"]'),
+    ).not.toBeNull();
+    expect(leadRow.querySelectorAll(".session-directory-indicator .animate-spin")).toHaveLength(0);
+    expect(drawer.querySelector("[data-worker-drawer-summary]")).toHaveTextContent("1 待处理");
+  });
+
+  it("sidebar cleanup ② review: exposes merged lead waiting and offline/failed error states in the row button accessible name while preserving unread info", () => {
+    const unreadState = {
+      source: "agentkib" as const,
+      status: "unread" as const,
+      freshness: "current" as const,
+      version: "1",
+      firstUnread: { type: "result" as const, resultId: "r1", turnId: "t1" },
+      latestResult: {
+        id: "r1",
+        turnId: "t1",
+        itemId: null,
+        outcome: "completed" as const,
+        completedAt: "2026-12-10T10:00:00.000Z",
+      },
+    };
+    const lead = makeSession({
+      id: "lead-a11y",
+      agent: "claude-code",
+      title: "Lead A11y",
+      orchestration: { role: "lead", workers: 1, paused: false },
+      continuation: { status: "running", executionLocation: "agentkib" },
+      readState: unreadState,
+    });
+    const workerWaiting = makeSession({
+      id: "w-a11y",
+      agent: "codex",
+      title: "Waiting Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+    });
+    const offlineRemote = makeSession({
+      id: "remote-a11y",
+      agent: "codex",
+      title: "Remote Offline",
+      remote: {
+        host_id: "h1",
+        host_name: "Peer",
+        original_id: "orig",
+        online: false,
+        last_synced_at: "",
+      },
+      readState: unreadState,
+    });
+    const failedSession = makeSession({
+      id: "failed-a11y",
+      agent: "codex",
+      title: "Failed Task",
+      continuation: { status: "failed", executionLocation: "agentkib" },
+    });
+    hub.sessions = [lead, workerWaiting, offlineRemote, failedSession];
+    hub.selected = lead;
+
+    const { container } = renderDirectory();
+
+    const leadRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:lead-a11y"]',
+    )!;
+    expect(
+      leadRow.querySelector('.session-directory-indicator [data-status-tone="waiting"]'),
+    ).not.toBeNull();
+    expect(leadRow.querySelector(".session-directory-indicator")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+    const leadBtn = within(leadRow).getByRole("button", { name: /Lead A11y/ });
+    expect(leadBtn).toHaveAccessibleName(expect.stringContaining("1 待处理"));
+    expect(leadBtn).toHaveAccessibleName(expect.stringContaining("未读"));
+    expect(leadBtn.textContent).not.toContain("在 AgentKib 中运行");
+
+    const offlineRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:remote-a11y"]',
+    )!;
+    expect(
+      offlineRow.querySelector('.session-directory-indicator [data-status-tone="error"]'),
+    ).not.toBeNull();
+    const offlineBtn = within(offlineRow).getByRole("button", { name: /Remote Offline/ });
+    expect(offlineBtn).toHaveAccessibleName(expect.stringContaining("离线"));
+    expect(offlineBtn).toHaveAccessibleName(expect.stringContaining("未读"));
+
+    const failedRow = container.querySelector<HTMLElement>(
+      '[data-directory-anchor="session:failed-a11y"]',
+    )!;
+    expect(
+      failedRow.querySelector('.session-directory-indicator [data-status-tone="error"]'),
+    ).not.toBeNull();
+    const failedBtn = within(failedRow).getByRole("button", { name: /Failed Task/ });
+    expect(failedBtn).toHaveAccessibleName(expect.stringContaining("失败"));
   });
 });

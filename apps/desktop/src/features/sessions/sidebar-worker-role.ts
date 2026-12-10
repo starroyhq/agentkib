@@ -9,7 +9,8 @@ export type WorkerStatusDetail = ProjectAgentState["workers"][number];
 /**
  * Sidebar drawer inline role display policy (sidebar-cleanup spec §3):
  * - "disambiguate" (Scheme A, default): show frameless muted `· {role}` only when the
- *   worker is untitled or collides in display title with a same-team peer of a different role.
+ *   worker is untitled, missing from catalog (`fromCatalog === false`), or collides in
+ *   display title with a same-team peer of a different post-dedupe role.
  * - "always" (Scheme B): show frameless muted trailing role whenever not contained in title.
  * Flip this single constant if product switches from Scheme A to Scheme B.
  */
@@ -31,7 +32,7 @@ function normalizeRoleKey(value: string | null | undefined): string {
   return value?.trim().toLowerCase() ?? "";
 }
 
-function isLowDistinctionTitle(
+function isDefaultUntitledTitle(
   rawTitle: string | null | undefined,
   displayTitle: string,
   untitled: string,
@@ -39,24 +40,56 @@ function isLowDistinctionTitle(
   if (!rawTitle?.trim()) return true;
   const key = normalizeRoleKey(displayTitle);
   if (!key) return true;
-  if (key === normalizeRoleKey(untitled) || DEFAULT_UNTITLED_TITLES.has(key)) return true;
-  return /^worker-\d+$/i.test(key);
+  return key === normalizeRoleKey(untitled) || DEFAULT_UNTITLED_TITLES.has(key);
+}
+
+/** Fingerprint of catalog-visible lead/worker states used to verify cached `lead-status` freshness. */
+export function workerTeamSignalKey(
+  lead: Pick<ConversationSessionSummary, "id" | "continuation" | "updated_at">,
+  workers: readonly ConversationSessionSummary[],
+): string {
+  return [
+    lead.id,
+    lead.continuation?.status ?? "",
+    lead.updated_at ?? "",
+    ...workers.map((worker) =>
+      [
+        worker.id,
+        worker.continuation?.status ?? "",
+        worker.externalTurn?.status ?? "",
+        worker.readState?.status ?? "",
+        worker.readState?.version ?? "",
+        worker.updated_at ?? "",
+      ].join(":"),
+    ),
+  ].join("\n");
+}
+
+function isWaitingStatus(status: string | undefined): boolean {
+  return status === "awaiting-approval" || status === "waiting-input";
+}
+
+function isRunningStatus(status: string | undefined): boolean {
+  return status === "running" || status === "starting";
 }
 
 export function resolveWorkerDisplayStatus(
   session: ConversationSessionSummary,
   detail?: WorkerStatusDetail,
 ): "running" | "waiting" | "unavailable" | "idle" {
-  const status = detail?.status ?? session.continuation?.status;
-  if (status === "awaiting-approval" || status === "waiting-input") return "waiting";
-  if (status === "running" || status === "starting" || session.externalTurn?.status === "running") {
-    return "running";
-  }
+  const catalogStatus = session.continuation?.status;
+  const detailStatus = detail?.status;
+  if (isWaitingStatus(catalogStatus) || isWaitingStatus(detailStatus)) return "waiting";
   if (
-    status === "unavailable" ||
-    (detail?.eligibility && !detail.eligibility.availability.available)
+    catalogStatus === "unavailable" ||
+    detailStatus === "unavailable" ||
+    (detail?.eligibility !== undefined && !detail.eligibility.availability.available)
   ) {
     return "unavailable";
+  }
+  const effectiveStatus = detailStatus ?? catalogStatus;
+  if (isRunningStatus(effectiveStatus) || session.externalTurn?.status === "running") {
+    return "running";
   }
   return "idle";
 }
@@ -98,6 +131,7 @@ export function formatWorkerTeamActivitySummary(
 export function resolveSidebarWorkerInlineRole({
   worker,
   title,
+  fromCatalog = true,
   roleLabel,
   teamWorkers,
   workerDetails,
@@ -106,6 +140,8 @@ export function resolveSidebarWorkerInlineRole({
 }: {
   worker: ConversationSessionSummary;
   title: string;
+  /** False when the session is missing from the catalog and displays a synthetic lane label. */
+  fromCatalog?: boolean;
   roleLabel: string | null | undefined;
   teamWorkers: readonly ConversationSessionSummary[];
   workerDetails?: ReadonlyMap<string, WorkerStatusDetail>;
@@ -116,8 +152,8 @@ export function resolveSidebarWorkerInlineRole({
   if (!deduped) return undefined;
   if (mode === "always") return { placement: "trailing", label: deduped };
 
-  // Scheme A: show muted `· {role}` when untitled or unnamed `worker-N`.
-  if (isLowDistinctionTitle(worker.title, title, tr("conversations.untitled"))) {
+  // Scheme A: show muted `· {role}` when catalog missed or title is default untitled.
+  if (!fromCatalog || isDefaultUntitledTitle(worker.title, title, tr("conversations.untitled"))) {
     return { placement: "inline", label: deduped };
   }
 

@@ -4,6 +4,7 @@ import {
   countWorkerTeamActivity,
   formatWorkerTeamActivitySummary,
   resolveSidebarWorkerInlineRole,
+  resolveWorkerDisplayStatus,
   SIDEBAR_WORKER_ROLE_DISPLAY_MODE,
   type WorkerStatusDetail,
 } from "./sidebar-worker-role";
@@ -118,21 +119,38 @@ describe("sidebar-worker-role", () => {
       }),
     ).toEqual({ placement: "trailing", label: "前端" });
 
-    // Untitled and worker-N display inline role in Scheme A.
+    // Catalog default untitled displays inline role in Scheme A.
     expect(
       resolveSidebarWorkerInlineRole({
         worker: untitled,
         title: "未命名会话",
+        fromCatalog: true,
         roleLabel: "测试",
         teamWorkers: team,
         workerDetails: details,
         tr,
       }),
     ).toEqual({ placement: "inline", label: "测试" });
+
+    // Real catalog title that happens to be `worker-3` (fromCatalog: true) stays clean in Scheme A.
     expect(
       resolveSidebarWorkerInlineRole({
         worker: workerSlot,
         title: "worker-3",
+        fromCatalog: true,
+        roleLabel: "架构",
+        teamWorkers: team,
+        workerDetails: details,
+        tr,
+      }),
+    ).toBeUndefined();
+
+    // Missing from catalog (fromCatalog: false) disambiguates with inline role in Scheme A.
+    expect(
+      resolveSidebarWorkerInlineRole({
+        worker: workerSlot,
+        title: "worker-3",
+        fromCatalog: false,
         roleLabel: "架构",
         teamWorkers: team,
         workerDetails: details,
@@ -220,5 +238,51 @@ describe("sidebar-worker-role", () => {
         workerDrawerCopy["en-US"],
       ),
     ).toBe("");
+  });
+
+  it("prioritizes waiting and unavailable eligibility over running or external turns", () => {
+    const runningWorker = makeWorker("w-run", "A", {
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const externalRunningWorker = makeWorker("w-ext", "B", {
+      externalTurn: { status: "running", startedAt: "2026-12-10T10:00:00.000Z" },
+    });
+    const waitingWorker = makeWorker("w-wait", "C", {
+      continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+    });
+
+    const unavailableDetail: WorkerStatusDetail = {
+      ...makeDetail("w-run", "w1", "running"),
+      eligibility: {
+        executionSide: "agentkib",
+        actions: { send: false },
+        availability: { available: false, reason: "worker-not-controllable" },
+      },
+    };
+    const unavailableExternalDetail: WorkerStatusDetail = {
+      ...makeDetail("w-ext", "w2", "idle"),
+      eligibility: {
+        executionSide: "external",
+        actions: { send: false },
+        availability: { available: false, reason: "worker-not-controllable" },
+      },
+    };
+    const staleRunningDetail = makeDetail("w-wait", "w3", "running");
+
+    expect(resolveWorkerDisplayStatus(runningWorker, unavailableDetail)).toBe("unavailable");
+    expect(resolveWorkerDisplayStatus(externalRunningWorker, unavailableExternalDetail)).toBe(
+      "unavailable",
+    );
+    expect(resolveWorkerDisplayStatus(waitingWorker, staleRunningDetail)).toBe("waiting");
+
+    const counts = countWorkerTeamActivity(
+      [runningWorker, externalRunningWorker, waitingWorker],
+      new Map([
+        [runningWorker.id, unavailableDetail],
+        [externalRunningWorker.id, unavailableExternalDetail],
+        [waitingWorker.id, staleRunningDetail],
+      ]),
+    );
+    expect(counts).toEqual({ running: 0, waiting: 3, unavailable: 2 });
   });
 });

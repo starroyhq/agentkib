@@ -54,7 +54,7 @@ import { SessionDirectoryControls } from "./SessionDirectoryControls";
 import { SessionWorkspaceMenu } from "./SessionWorkspaceMenu";
 import { sessionOrder, useSessionDirectoryOrder } from "./useSessionDirectoryOrder";
 import { SessionDirectoryEntry } from "./SessionDirectoryEntry";
-import { SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
+import { resolveSessionTrailingStatus, SessionDirectoryTrailing } from "./SessionDirectoryTrailing";
 import { SessionDirectoryHoverCard } from "./SessionDirectoryHoverCard";
 import { SessionDirectoryNotices } from "./SessionSourceNotices";
 import {
@@ -66,6 +66,7 @@ import { SidebarWorkerDrawer } from "./SidebarWorkerDrawer";
 import {
   countWorkerTeamActivity,
   formatWorkerTeamActivitySummary,
+  workerTeamSignalKey,
   type WorkerStatusDetail,
 } from "./sidebar-worker-role";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
@@ -104,15 +105,17 @@ export function SessionDirectory({
   const directoryRef = useRef<HTMLDivElement>(null);
   const workerDetailsRef = useRef<{
     leadId: string;
+    signalKey: string;
     workers: Map<string, WorkerStatusDetail>;
   }>(undefined);
   const [workerDetailsByLead, setWorkerDetailsByLead] = useState<{
     leadId: string;
+    signalKey: string;
     workers: Map<string, WorkerStatusDetail>;
   }>();
   const handleWorkerDetailsChange = useCallback(
-    (leadId: string, workers: Map<string, WorkerStatusDetail>) => {
-      const next = { leadId, workers };
+    (leadId: string, workers: Map<string, WorkerStatusDetail>, signalKey: string) => {
+      const next = { leadId, signalKey, workers };
       workerDetailsRef.current = next;
       setWorkerDetailsByLead(next);
     },
@@ -674,13 +677,17 @@ export function SessionDirectory({
                             ? rowSession.orchestration.workers
                             : 0)
                         : 0;
+                      const leadDetailsFresh =
+                        isLead &&
+                        view.workerDrawerOpen &&
+                        workerDetailsByLead?.leadId === rowSession.id &&
+                        workerDetailsByLead.signalKey ===
+                          workerTeamSignalKey(rowSession, leadWorkers);
                       const leadTeamActivity =
                         isLead && leadWorkers.length
                           ? countWorkerTeamActivity(
                               leadWorkers,
-                              workerDetailsByLead?.leadId === rowSession.id
-                                ? workerDetailsByLead.workers
-                                : undefined,
+                              leadDetailsFresh ? workerDetailsByLead.workers : undefined,
                             )
                           : undefined;
                       const leadOverThreshold =
@@ -696,6 +703,15 @@ export function SessionDirectory({
                             .filter(Boolean)
                             .join(" · ")
                         : "";
+                      const trailingStatus = resolveSessionTrailingStatus({
+                        session: rowSession,
+                        locale,
+                        tr,
+                        teamActivity: leadTeamActivity,
+                      });
+                      const rowDescription = [description, leadOrchestrationLine]
+                        .filter(Boolean)
+                        .join("\n");
 
                       return (
                         <DirectoryAgentFilterSlot
@@ -719,7 +735,8 @@ export function SessionDirectory({
                                 description.split("\n").slice(1).join("\n"),
                                 leadOrchestrationLine,
                                 leadOverThreshold ? drawerCopy.overTenNotice : "",
-                                status?.label,
+                                status?.label ||
+                                  (trailingStatus?.tone === "error" ? trailingStatus.label : ""),
                               ]
                                 .filter(Boolean)
                                 .join("\n")}
@@ -800,13 +817,14 @@ export function SessionDirectory({
                                     void appNav.app.leaveWorkspaceIfActive(openSession);
                                   else openSession();
                                 }}
-                                aria-description={description}
+                                aria-description={rowDescription}
                               >
                                 <SessionDirectoryEntry
                                   session={rowSession}
                                   sessions={hub.sessions}
                                   selected={selectedId === rowSession.id}
                                   hideIndicators
+                                  mergedStatus={trailingStatus}
                                 />
                                 {rowSession.pinned === true && (
                                   <SessionPinnedMark locale={locale} />
@@ -819,6 +837,7 @@ export function SessionDirectory({
                               sessions={hub.sessions}
                               workerSessions={workerSessions}
                               teamActivity={leadTeamActivity}
+                              resolvedStatus={trailingStatus}
                               local={!owner.remote && sessionVisible}
                               remoteReadStateMarkSupported={
                                 rowSession.remote

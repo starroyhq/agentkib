@@ -235,7 +235,7 @@
     opacity: 1;
   }
 
-  .session-workspace-row:not(:focus-within):not([data-menu-open="true"])
+  .session-workspace-row:not(:has(:focus-visible)):not([data-menu-open="true"])
     .session-workspace-trailing[data-has-indicator]
     .session-workspace-menu-trigger {
     opacity: 0;
@@ -433,8 +433,15 @@
     pointer-events: auto;
   }
 
-  .worker-drawer-row[data-active="true"]:not(:focus-within) .worker-drawer-stop-btn {
-    display: none;
+  .worker-drawer-row:not(:has(:focus-visible)) .worker-drawer-stop-btn {
+    position: absolute;
+    width: 0;
+    height: 0;
+    padding: 0;
+    border-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
   }
 }
 

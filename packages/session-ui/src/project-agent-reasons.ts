@@ -72,6 +72,7 @@ const plannedRetryOverrides: Record<string, ProjectAgentRetryPolicy> = {
   "workspace-not-allowed": "after-user-action",
   "workspace-unavailable": "after-user-action",
   "worker-requires-codex-or-dsh-session": "never",
+  "devin-workspace-untrusted": "after-user-action",
 };
 
 const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
@@ -139,6 +140,8 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-open-elsewhere": "占用中",
     "devin-auth-probe-failed": "登录状态未知",
     "devin-login-required": "未登录",
+    "devin-workspace-untrusted": "Devin 未信任这个项目目录",
+    "devin-workspace-trust-unverified": "无法确认 Devin 的工作区信任",
     "antigravity-login-required": "未登录",
     "devin-cli-unavailable": "未安装",
     "codex-cli-unavailable": "未安装",
@@ -228,6 +231,8 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-open-elsewhere": "佔用中",
     "devin-auth-probe-failed": "登入狀態未知",
     "devin-login-required": "未登入",
+    "devin-workspace-untrusted": "Devin 未信任這個專案目錄",
+    "devin-workspace-trust-unverified": "無法確認 Devin 的工作區信任",
     "antigravity-login-required": "未登入",
     "devin-cli-unavailable": "未安裝",
     "codex-cli-unavailable": "未安裝",
@@ -317,6 +322,8 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-open-elsewhere": "In use",
     "devin-auth-probe-failed": "Login status unknown",
     "devin-login-required": "Not signed in",
+    "devin-workspace-untrusted": "Devin does not trust this project folder",
+    "devin-workspace-trust-unverified": "Unable to verify Devin workspace trust",
     "antigravity-login-required": "Not signed in",
     "devin-cli-unavailable": "Not installed",
     "codex-cli-unavailable": "Not installed",
@@ -406,6 +413,8 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-open-elsewhere": "使用中",
     "devin-auth-probe-failed": "ログイン状態不明",
     "devin-login-required": "未ログイン",
+    "devin-workspace-untrusted": "Devin はこのプロジェクトフォルダーを信頼していません",
+    "devin-workspace-trust-unverified": "Devin のワークスペース信頼を確認できません",
     "antigravity-login-required": "未ログイン",
     "devin-cli-unavailable": "未インストール",
     "codex-cli-unavailable": "未インストール",
@@ -495,6 +504,9 @@ export function projectAgentRecoveryKind(
       return "lead-panel";
     case "devin-login-required":
       return "devin-login";
+    case "devin-workspace-untrusted":
+    case "devin-workspace-trust-unverified":
+      return "none";
     default:
       break;
   }

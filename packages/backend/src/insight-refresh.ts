@@ -2,23 +2,12 @@ import { randomUUID, createHmac } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { Commands } from "./commands";
-import { Git } from "./git";
 import { checkpointRows, collectCodexUsage, parseCodexState } from "./usage-codex";
 import { collectUsage, type UsageBatch, type UsageEvent } from "./usage-providers";
 import { Sql } from "./sql";
 import { canonicalize, pathIdentity } from "./paths";
 
-type Workspace = { id: string; canonical_path: string; repository_group_id: string | null };
-type GitCommit = { hash: string; authored_at: string; email: string };
-type GitRepository = {
-  group: string;
-  path: string;
-  fingerprint: string;
-  changed: boolean;
-  commits: GitCommit[];
-  identities: Array<{ email: string; label: string; source: string }>;
-  error: string | null;
-};
+type Workspace = { id: string; canonical_path: string };
 const utcNow = () => new Date().toISOString();
 const hmac = (salt: string, value: string) =>
   createHmac("sha256", salt).update(value).digest("hex");
@@ -35,115 +24,6 @@ async function insightSalt(sql: Sql): Promise<string> {
   const saved = sql.one("SELECT value FROM schema_meta WHERE key='insights_salt'")?.value;
   if (typeof saved !== "string") throw new Error("Insight identity salt is unavailable");
   return saved;
-}
-
-function localDay(instant: Date) {
-  return `${instant.getFullYear()}-${String(instant.getMonth() + 1).padStart(2, "0")}-${String(instant.getDate()).padStart(2, "0")}`;
-}
-async function collectGit(
-  git: Git,
-  sql: Sql,
-  workspaces: Workspace[],
-  checkpoint: () => void,
-): Promise<GitRepository[]> {
-  const groups = new Map<string, string>();
-  for (const workspace of workspaces)
-    if (workspace.repository_group_id && !groups.has(workspace.repository_group_id))
-      groups.set(workspace.repository_group_id, workspace.canonical_path);
-  const previous = new Map(
-    sql
-      .rows(
-        "SELECT substr(provider,5) AS group_id,cursor_json FROM insight_cursors WHERE provider LIKE 'git:%' AND cursor_json IS NOT NULL",
-      )
-      .map((row) => [String(row.group_id), String(row.cursor_json)]),
-  );
-  const output: GitRepository[] = [];
-  for (const [group, workspace] of groups) {
-    checkpoint();
-    try {
-      const repository = await git.repository(workspace);
-      if (!repository) throw new Error("Git repository is unavailable");
-      const root = repository.worktree_root;
-      const [refs, head, localEmail, globalEmail] = await Promise.all([
-        git.run(root, ["for-each-ref", "--format=%(objectname) %(refname)"], 16 * 1024 * 1024),
-        git.run(root, ["rev-parse", "HEAD"], 65536, true),
-        git.run(root, ["config", "user.email"], 65536, true),
-        git.run(root, ["config", "--global", "user.email"], 65536, true),
-      ]);
-      const fingerprint = `${head.bytes.toString("utf8")}\n${refs.bytes.toString("utf8")}`;
-      const identities: GitRepository["identities"] = [];
-      const local = localEmail.bytes.toString("utf8").trim();
-      const global = globalEmail.bytes.toString("utf8").trim();
-      if (local)
-        identities.push({
-          email: local,
-          label: "settings.gitIdentityRepository",
-          source: `repository:${group}`,
-        });
-      if (global)
-        identities.push({
-          email: global,
-          label: "settings.gitIdentityGlobal",
-          source: "git-global",
-        });
-      if (previous.get(group) === fingerprint) {
-        output.push({
-          group,
-          path: root,
-          fingerprint,
-          changed: false,
-          commits: [],
-          identities,
-          error: null,
-        });
-        continue;
-      }
-      const raw = await git.run(
-        root,
-        ["log", "--all", "--format=%H%x1f%aI%x1f%ae%x1e"],
-        256 * 1024 * 1024,
-        false,
-        true,
-      );
-      const commits = raw.bytes
-        .toString("utf8")
-        .split("\u001e")
-        .flatMap((record) => {
-          const fields = record.trim().split("\u001f");
-          if (fields.length < 3 || !fields[0] || !fields[2]) return [];
-          const authored = new Date(fields[1]!);
-          return Number.isFinite(authored.getTime())
-            ? [
-                {
-                  hash: fields[0]!,
-                  authored_at: authored.toISOString(),
-                  email: fields[2]!.trim().toLowerCase(),
-                },
-              ]
-            : [];
-        });
-      output.push({
-        group,
-        path: root,
-        fingerprint,
-        changed: true,
-        commits,
-        identities,
-        error: null,
-      });
-    } catch (error) {
-      output.push({
-        group,
-        path: workspace,
-        fingerprint: "",
-        changed: false,
-        commits: [],
-        identities: [],
-        error: coded(error),
-      });
-    }
-  }
-  return output;
 }
 
 function loadCodexState(sql: Sql) {
@@ -200,8 +80,13 @@ function syncUsage(
   const changedProviders = new Set<string>();
   const currentWorkspaceIds = new Set(sql.rows("SELECT id FROM workspaces").map(({ id }) => id));
   for (const batch of batches) {
-    if (batch.unchanged) continue;
     const provider = batch.agent;
+    // An empty first scan can be unchanged before a cursor exists.
+    if (
+      batch.unchanged &&
+      sql.run("UPDATE insight_cursors SET updated_at=? WHERE provider=?", now, provider)
+    )
+      continue;
     sql.run(
       "INSERT INTO insight_cursors(provider,cursor_json,available,quality,coverage_from,coverage_to,imported_events,error,error_key,error_params,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider) DO UPDATE SET cursor_json=excluded.cursor_json,available=excluded.available,quality=excluded.quality,coverage_from=excluded.coverage_from,coverage_to=excluded.coverage_to,imported_events=excluded.imported_events,error=excluded.error,error_key=excluded.error_key,error_params=excluded.error_params,updated_at=excluded.updated_at",
       provider,
@@ -283,71 +168,10 @@ function syncUsage(
   }
 }
 
-function syncGit(sql: Sql, salt: string, repositories: GitRepository[]) {
-  const now = utcNow();
-  let changed = false;
-  for (const repository of repositories) {
-    const provider = `git:${repository.group}`;
-    if (repository.error) {
-      sql.run(
-        "INSERT INTO insight_cursors(provider,available,quality,imported_events,error,error_key,error_params,updated_at) VALUES(?,0,'incomplete',0,?,'errors.providerUnavailable','{}',?) ON CONFLICT(provider) DO UPDATE SET available=0,quality='incomplete',error=excluded.error,error_key=excluded.error_key,error_params=excluded.error_params,updated_at=excluded.updated_at",
-        provider,
-        repository.error,
-        now,
-      );
-      continue;
-    }
-    for (const identity of repository.identities) {
-      const identityHash = hmac(salt, identity.email.trim().toLowerCase());
-      sql.run(
-        "INSERT INTO git_identities(id,identity_hash,source,label,enabled,created_at) VALUES(?,?,?,?,1,?) ON CONFLICT(identity_hash) DO UPDATE SET source=excluded.source,label=excluded.label",
-        identityHash,
-        identityHash,
-        identity.source,
-        identity.label,
-        now,
-      );
-    }
-    if (repository.changed) {
-      changed = true;
-      sql.run("DELETE FROM commit_attributions WHERE repository_group_id=?", repository.group);
-      sql.run("DELETE FROM git_commits WHERE repository_group_id=?", repository.group);
-      for (const commit of repository.commits) {
-        const identityHash = hmac(salt, commit.email.trim().toLowerCase());
-        const authored = new Date(commit.authored_at);
-        sql.run(
-          "INSERT INTO git_commits(repository_group_id,commit_hash,authored_at,day,author_identity_hash,is_mine) VALUES(?,?,?,?,?,EXISTS(SELECT 1 FROM git_identities WHERE identity_hash=? AND enabled=1))",
-          repository.group,
-          commit.hash,
-          authored.toISOString(),
-          localDay(authored),
-          identityHash,
-          identityHash,
-        );
-      }
-    }
-    sql.run(
-      "INSERT INTO insight_cursors(provider,cursor_json,available,quality,imported_events,error,updated_at) VALUES(?,?,1,'exact',?,NULL,?) ON CONFLICT(provider) DO UPDATE SET cursor_json=excluded.cursor_json,available=1,quality='exact',imported_events=excluded.imported_events,error=NULL,updated_at=excluded.updated_at",
-      provider,
-      repository.fingerprint,
-      repository.commits.length,
-      now,
-    );
-  }
-  sql.run(
-    "UPDATE git_commits SET is_mine=EXISTS(SELECT 1 FROM git_identities WHERE identity_hash=git_commits.author_identity_hash AND enabled=1) WHERE is_mine!=EXISTS(SELECT 1 FROM git_identities WHERE identity_hash=git_commits.author_identity_hash AND enabled=1)",
-  );
-  const identitiesChanged = positive(sql.one("SELECT changes() AS value")?.value) > 0;
-  if (changed || identitiesChanged)
-    sql.run("DELETE FROM commit_attributions WHERE method='time-correlation'");
-  return changed || identitiesChanged;
-}
-
 export class InsightRefresh {
   constructor(
     readonly sql: Sql,
     readonly commands: Commands,
-    readonly git: Git,
     readonly environment: NodeJS.ProcessEnv,
     readonly refreshAchievements: () => unknown,
   ) {}
@@ -357,7 +181,7 @@ export class InsightRefresh {
       started = utcNow();
     const salt = await insightSalt(this.sql);
     const workspaces = this.sql.rows(
-      "SELECT id,canonical_path,repository_group_id FROM workspaces ORDER BY COALESCE(last_active_at,last_scanned_at) DESC,name ASC",
+      "SELECT id,canonical_path FROM workspaces ORDER BY COALESCE(last_active_at,last_scanned_at) DESC,name ASC",
     ) as unknown as Workspace[];
     const codexHome =
       this.environment.CODEX_HOME ?? path.join(this.environment.HOME ?? homedir(), ".codex");
@@ -403,14 +227,11 @@ export class InsightRefresh {
         )
         .map((row) => [String(row.provider), String(row.cursor_json)]),
     );
-    const [others, repositories] = await Promise.all([
-      collectUsage(cursors, {
-        home: this.environment.HOME ?? homedir(),
-        environment: this.environment,
-        commands: this.commands,
-      }),
-      collectGit(this.git, this.sql, workspaces, checkpoint),
-    ]);
+    const others = await collectUsage(cursors, {
+      home: this.environment.HOME ?? homedir(),
+      environment: this.environment,
+      commands: this.commands,
+    });
     const codexBatch = codex?.batch ?? codexError!;
     const batches = [...others, codexBatch];
     const codexCheckpoints =
@@ -432,15 +253,10 @@ export class InsightRefresh {
     this.sql.transaction(() => {
       checkpoint();
       syncUsage(this.sql, salt, batches, workspaceIdsByPath, codexCheckpoints);
-      const gitChanged = syncGit(this.sql, salt, repositories);
-      const dataChanged =
-        gitChanged || batches.some((batch) => !batch.unchanged && batch.status.available);
-      if (dataChanged)
-        this.sql.run("DELETE FROM commit_attributions WHERE method='time-correlation'");
       this.sql.run(
         "INSERT INTO audit_events(id,project_id,action,detail,created_at) VALUES(?,NULL,'insights.refresh',?,?)",
         randomUUID(),
-        `${others.length + 1} providers, ${repositories.length} repositories`,
+        `${batches.length} providers`,
         utcNow(),
       );
     });

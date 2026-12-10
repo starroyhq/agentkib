@@ -3,7 +3,6 @@ import type { Achievement } from "@/core/types";
 export const achievementCategories = [
   "token",
   "session",
-  "commit",
   "active-days",
   "streak",
   "workspaces",
@@ -14,15 +13,10 @@ export const productAchievementCodes = [
   "special-first-changeset",
   "special-first-memory",
   "special-shared-workspace",
-  "special-exact-attribution",
   "special-remote-handshake",
 ] as const;
 
-export const secretAchievementCodes = [
-  "special-night-owl",
-  "special-comeback",
-  "special-same-day-delivery",
-] as const;
+export const secretAchievementCodes = ["special-night-owl", "special-comeback"] as const;
 
 export type AchievementCategory = (typeof achievementCategories)[number];
 

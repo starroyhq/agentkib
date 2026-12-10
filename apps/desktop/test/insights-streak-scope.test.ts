@@ -122,7 +122,7 @@ describe("current insight streak outside the selected chart window", () => {
     expect(f.insights.summary({ ...query, workspace_id: "b" }).current_streak).toBe(46);
   });
 
-  it("counts attributed commits while excluding another repository or agent", () => {
+  it("excludes legacy Git commits from activity while retaining the raw commit totals", () => {
     const f = fixture();
     for (let offset = -45; offset <= 0; offset++) f.commit(offset, "repo-b", "claude-code");
     for (let offset = -14; offset <= 0; offset++) f.commit(offset, "repo-a", "codex");
@@ -133,9 +133,9 @@ describe("current insight streak outside the selected chart window", () => {
       repository_group_id: "repo-a",
     };
     expect(f.insights.summary(query)).toMatchObject({
-      current_streak: 15,
-      longest_streak: 7,
-      active_days: 7,
+      current_streak: 0,
+      longest_streak: 0,
+      active_days: 0,
       my_commits: 7,
       all_commits: 7,
     });

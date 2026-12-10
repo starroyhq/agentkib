@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, type SessionQueueItemActions } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CAPABILITIES,
+  REMOTE_ERROR_CODES,
+  type SessionQueueItemActions,
+} from "@agentkib/runtime-protocol";
 import {
   isSerialQueueMode,
   serialQueueRequiresSend,
@@ -89,6 +93,7 @@ export function projectClaudeCapabilities(
   const roles: Record<string, keyof WebDevice> = {
     send: "send",
     stop: "send",
+    [REMOTE_CAPABILITIES.session.stopPausesQueue]: "send",
     answer: "send",
     // Stops AgentKib sending in the device's name after a usage limit; no more than sending.
     "usage-limit-cancel": "send",
@@ -226,7 +231,10 @@ export function projectCodexCapabilities(
         lanOwnerWait !== undefined &&
         (operation === "queue-list" ||
           (operation === "queue-delete" && canDeleteOwnerWait(lanOwnerWait, device.id)));
-      const permission = lanWaitFeature ? "send" : codexPermission(operation);
+      const permission =
+        lanWaitFeature || operation === REMOTE_CAPABILITIES.session.stopPausesQueue
+          ? "send"
+          : codexPermission(operation);
       const allowed =
         isCodexMode(data.executionMode) &&
         (operation === "usage" || access.controlsEnabled) &&

@@ -477,6 +477,12 @@ export function SessionCatalog({
                           hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
                         ) => {
                           const runtime = sessionContinuationListState(s, locale);
+                          const pending = pendingSessions[s.id] && !runtime?.waiting;
+                          const pendingLabel = pending
+                            ? interactionCopy[locale].pending
+                            : undefined;
+                          const showRuntime = !nested || !pending;
+                          const showRuntimeDot = showRuntime && (!nested || !runtime?.inlineLabel);
                           const title = displaySessionTitle(s.title, t.untitled);
                           const fork =
                             s.origin === "interactive" &&
@@ -500,6 +506,10 @@ export function SessionCatalog({
                             s.orchestration.paused &&
                             !s.orchestration.recovering;
                           const description = `${agentName(s.agent)} · ${title}${s.availability !== "readable" ? ` · ${t.metadataOnly}` : ""}${s.archived ? ` · ${c.archived}` : ""}${fork ? ` · ${c.fork}` : ""}${s.origin === "execution" ? ` · ${w.execution}` : ""}${delegation ? ` · ${delegation}` : ""}${s.worktree ? ` · ${worktreeLabel(s.worktree, locale)}` : ""}`;
+                          const statusLabels = [
+                            runtime?.dot || runtime?.inlineLabel ? runtime.label : undefined,
+                            nested ? pendingLabel : undefined,
+                          ];
                           const toggleLabel = toggleLeadWorkersLabel(
                             leadWorkersCount,
                             workersOpen,
@@ -516,7 +526,9 @@ export function SessionCatalog({
                               <Button
                                 variant="ghost"
                                 className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
-                                aria-label={`${description}${runtime?.dot || runtime?.inlineLabel ? ` · ${runtime.label}` : ""}`}
+                                aria-label={[description, ...statusLabels]
+                                  .filter(Boolean)
+                                  .join(" · ")}
                                 title={description}
                                 aria-current={s.id === selected ? "page" : undefined}
                                 disabled={s.availability !== "readable"}
@@ -526,14 +538,14 @@ export function SessionCatalog({
                                 <AgentMark agent={s.agent} />
                                 <span className="grid min-w-0 flex-1">
                                   <span className="truncate text-[13px] font-normal">{title}</span>
-                                  {runtime?.inlineLabel && (
+                                  {showRuntime && runtime?.inlineLabel && (
                                     <small className="whitespace-normal text-xs text-muted-foreground">
                                       {runtime.inlineLabel}
                                     </small>
                                   )}
                                 </span>
                                 {s.pinned === true && <SessionPinnedMark locale={locale} />}
-                                {runtime?.dot && (
+                                {showRuntimeDot && runtime?.dot && (
                                   <SessionContinuationDot
                                     label={runtime.label}
                                     active={runtime.active}
@@ -542,17 +554,18 @@ export function SessionCatalog({
                                     unread={runtime.unread}
                                   />
                                 )}
-                                {runtime &&
+                                {showRuntimeDot &&
+                                  runtime &&
                                   !runtime.dot &&
                                   s.continuation?.reason === "codex-cli-version-too-old" && (
                                     <span className="shrink-0 text-xs text-muted-foreground">
                                       {runtime.label}
                                     </span>
                                   )}
-                                {pendingSessions[s.id] && !runtime?.waiting && (
+                                {pendingLabel && (
                                   <span
-                                    aria-label={interactionCopy[locale].pending}
-                                    title={interactionCopy[locale].pending}
+                                    aria-label={pendingLabel}
+                                    title={pendingLabel}
                                     className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
                                   />
                                 )}

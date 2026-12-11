@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { capturePersonStop } from "./person-stop";
@@ -6,6 +6,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  readManagedCommandReplay,
   replayManagedCommand,
 } from "../managed-ledger";
 
@@ -94,7 +95,7 @@ export function finishControlReceiptInTransaction(
     );
 }
 
-/** A receipt is still available when the committed deletion already removed the catalog row. */
+/** A settled deletion receipt can outlive the catalog row. */
 export async function managedDeleteWithReceipt(
   dataDir: string,
   value: unknown,
@@ -116,15 +117,27 @@ export async function managedDeleteWithReceipt(
     replayMissing(value.sessionId) &&
     "requestId" in value &&
     typeof value.requestId === "string" &&
+    "deviceId" in value &&
+    typeof value.deviceId === "string" &&
     "operation" in value &&
     value.operation === "delete"
   ) {
-    const replay = replayManagedCommand(
+    const replay = readManagedCommandReplay(
       dataDir,
       value.requestId,
       controlReceiptFingerprint(stableJson(value)),
+      { sessionId: value.sessionId, deviceId: value.deviceId, operation: value.operation },
     );
-    if (replay && replay.sessionId === value.sessionId && replay.deleted === true) return replay;
+    if (replay?.settled) {
+      const { result } = replay;
+      if (
+        result.sessionId === value.sessionId &&
+        (result.deleted === true ||
+          (result.accepted === false &&
+            result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched))
+      )
+        return result;
+    }
   }
   if (!provider?.managedDelete) throw new Error("unsupported-session-provider-operation");
   return provider.managedDelete(value);

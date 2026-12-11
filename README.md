@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.38.1
+## What’s new in 0.38.2
 
-- Assign and remove Workers in the desktop sidebar. Reports and index previews show conversation names when available.
-- See what happened to an approval or question in its original card, and keep using a managed Claude Code conversation if a previous turn could not resume.
-- Read pending Codex messages while Codex starts. When delegation is paused, its tasks in the AgentKib queue wait.
-- Copy a command to reopen a local Devin conversation in Devin CLI.
+- The desktop sidebar is now a single Workbench: home, sessions, and workspaces share one project tree, and switching sections keeps your drafts and reading positions.
+- Codex Workers signed in with an API key can be dispatched again, and every write respects the session’s pending queue.
+- Insights are collected on demand instead of in the background, and stopping a turn yourself pauses the queue at the native boundary.
+- While Antigravity App is using a session, AgentKib stays read-only and does not launch sentinel processes.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0381).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0382).
 
 ## Get started
 

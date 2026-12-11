@@ -100,11 +100,27 @@ function schemaPresent(database: DatabaseSync) {
 }
 
 function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | null {
-  if (!schemaPresent(database)) return null;
+  if (!schemaPresent(database)) {
+    // Binding rows carry no auth root, so a leftover shared row might belong to this lease.
+    if (
+      hasTable(database, "managed_bindings") &&
+      database
+        .prepare("SELECT 1 FROM managed_bindings WHERE storage_scope='shared-slot' LIMIT 1")
+        .get()
+    )
+      throw new Error("invalid-shared-slot-lease");
+    return null;
+  }
   const row = database
     .prepare(`SELECT ${fields} FROM managed_shared_slot_leases WHERE auth_base=?`)
     .get(authBase);
-  if (!row) return null;
+  if (!row) {
+    if (
+      database.prepare("SELECT 1 FROM managed_shared_slots WHERE auth_base=? LIMIT 1").get(authBase)
+    )
+      throw new Error("invalid-shared-slot-lease");
+    return null;
+  }
   const parsed = rowSchema.safeParse(row);
   if (!parsed.success) throw new Error("invalid-shared-slot-lease");
   const { pid, pgid, startTime, state, ...lease } = parsed.data;
@@ -147,7 +163,6 @@ function checkSlotBindings(database: DatabaseSync, slotId: string, bindingHostId
     const binding = parsed.data;
     if (
       binding.storageScope !== "shared-slot" ||
-      binding.ownershipMode !== "agentkib-managed" ||
       (provider !== undefined && provider !== binding.provider) ||
       nativeIds.has(binding.nativeId)
     )
@@ -203,7 +218,7 @@ export function reusableSharedSlot(dataDir: string, authBase: string, bindingHos
   return withManagedLedgerReader(
     dataDir,
     (database) => {
-      if (!schemaPresent(database)) return null;
+      if (!readLease(database, authBase)) return null;
       const ids = usableSlotIds(database, authBase, salt);
       if (ids.length > 1) throw new Error("invalid-shared-slot-lease");
       return ids[0] ?? null;

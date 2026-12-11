@@ -12,6 +12,7 @@ import {
   managedBindingIdentitySchema as identitySchema,
   managedBindingRowSchema as rowSchema,
   managedBindingSlotRows,
+  validBindingOwnership,
   type ManagedBinding,
   type ManagedBindingIdentity,
   type ManagedBindingStorageScope,
@@ -198,7 +199,7 @@ export function registerSharedManagedBinding(
   const identity = identitySchema.parse(input);
   if (
     identity.storageScope !== "shared-slot" ||
-    identity.ownershipMode !== "agentkib-managed" ||
+    !validBindingOwnership(identity) ||
     identity.slotId !== lease.slotId ||
     identity.hostId !== lease.bindingHostId
   )

@@ -23,10 +23,20 @@ const identityFields = z.object({
 const validStorage = ({ storageScope, slotId }: z.infer<typeof identityFields>) =>
   (storageScope === "provider-default") === (slotId === null) &&
   (storageScope !== "shared-slot" || sharedSlotIdSchema.safeParse(slotId).success);
+export const validBindingOwnership = ({
+  storageScope,
+  ownershipMode,
+}: Pick<ManagedBindingIdentity, "storageScope" | "ownershipMode">) =>
+  storageScope !== "shared-slot" || ownershipMode === "agentkib-managed";
 export const managedBindingIdentitySchema = identityFields.refine(validStorage);
 export const managedBindingRowSchema = identityFields
   .extend({ createdAt: timeSchema, retiredAt: timeSchema.nullable() })
-  .refine((row) => validStorage(row) && (row.retiredAt === null || row.retiredAt >= row.createdAt));
+  .refine(
+    (row) =>
+      validStorage(row) &&
+      validBindingOwnership(row) &&
+      (row.retiredAt === null || row.retiredAt >= row.createdAt),
+  );
 export type ManagedBindingIdentity = z.infer<typeof managedBindingIdentitySchema>;
 export type ManagedBinding = z.infer<typeof managedBindingRowSchema>;
 export const managedBindingColumns = `session_id AS sessionId, provider, native_id AS nativeId, slot_id AS slotId,

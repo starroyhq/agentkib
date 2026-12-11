@@ -235,8 +235,19 @@ it("cannot reuse a slot from another authentication root or a previous salt with
 it("leaves old ledgers readable, and detects a malformed lease without rewriting it", () => {
   const f = fixture();
   saveManagedRecord(f.dir, { id: "codex-session", title: "old" });
+  const previousBinding = {
+    ...f.binding,
+    sessionId: "legacy-session",
+    nativeId: "legacy-native",
+    slotId: null,
+    storageScope: "provider-default",
+    ownershipMode: "compat-default",
+  } as const;
+  expect(registerManagedBinding(f.dir, previousBinding).status).toBe("created");
   expect(readSharedSlotLease(f.dir, f.lease.authBase)).toBeNull();
   const lease = active(f);
+  expect(lease.leaseEpoch).toBe(1);
+  expect(readManagedBinding(f.dir, previousBinding).status).toBe("active");
   expect(registerSharedManagedBinding(f.dir, f.binding, lease).status).toBe("created");
   const database = openManagedLedger(f.dir)!;
   try {
@@ -299,6 +310,94 @@ it("does not treat a half-created or corrupted ledger as a free slot", () => {
     db.close();
   }
 });
+
+it("preserves the slot owner when the lease row is missing", () => {
+  const f = fixture();
+  const lease = active(f);
+  const db = new DatabaseSync(f.file);
+  try {
+    db.exec("DELETE FROM managed_shared_slot_leases");
+
+    expect
+      .soft(() => readSharedSlotLease(f.dir, lease.authBase))
+      .toThrow("invalid-shared-slot-lease");
+    expect
+      .soft(() => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId))
+      .toThrow("invalid-shared-slot-lease");
+    expect.soft(() => beginSharedSlotLease(f.dir, f.lease)).toThrow("invalid-shared-slot-lease");
+    expect
+      .soft(() => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" }))
+      .toThrow("invalid-shared-slot-lease");
+    expect(db.prepare("SELECT slot_id, auth_base FROM managed_shared_slots").all()).toEqual([
+      { slot_id: lease.slotId, auth_base: lease.authBase },
+    ]);
+    expect(db.prepare("SELECT * FROM managed_shared_slot_leases").all()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+it("preserves a shared binding when both lease tables are missing", () => {
+  const f = fixture();
+  const lease = active(f);
+  expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
+  const db = new DatabaseSync(f.file);
+  try {
+    db.exec("DROP TABLE managed_shared_slot_leases; DROP TABLE managed_shared_slots");
+
+    expect
+      .soft(() => readSharedSlotLease(f.dir, lease.authBase))
+      .toThrow("invalid-shared-slot-lease");
+    expect
+      .soft(() => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId))
+      .toThrow("invalid-shared-slot-lease");
+    expect
+      .soft(() => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" }))
+      .toThrow("invalid-shared-slot-lease");
+    expect(
+      db.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'managed_shared_%'").all(),
+    ).toEqual([]);
+    expect(readManagedBinding(f.dir, f.binding)).toEqual({
+      status: "active",
+      binding: { ...f.binding, createdAt: 120, retiredAt: null },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+it.each(["compat-default", "imported-copy"] as const)(
+  "treats a shared-slot binding with %s ownership as unverified",
+  (ownershipMode) => {
+    const f = fixture();
+    const lease = active(f);
+    expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
+    const db = new DatabaseSync(f.file);
+    try {
+      db.prepare("UPDATE managed_bindings SET ownership_mode=? WHERE session_id=?").run(
+        ownershipMode,
+        f.binding.sessionId,
+      );
+    } finally {
+      db.close();
+    }
+
+    expect.soft(readManagedBinding(f.dir, f.binding)).toEqual({ status: "scope-mismatch" });
+    expect.soft(readManagedSlotOwners(f.dir, "shared-slot", lease.slotId)).toEqual({
+      status: "available",
+      active: 0,
+      retired: 0,
+      unverified: 1,
+    });
+    expect(reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId)).toBeNull();
+    const second = { ...f.binding, nativeId: "native-b", sessionId: "session-b" };
+    expect(registerSharedManagedBinding(f.dir, { ...second, ownershipMode }, lease).status).toBe(
+      "scope-mismatch",
+    );
+    expect(registerSharedManagedBinding(f.dir, second, lease).status).toBe("conflict");
+    expect(readManagedBinding(f.dir, second)).toEqual({ status: "missing" });
+  },
+);
 
 it("requires an exact attachment path, rather than a lexical alias of the auth base", () => {
   const f = fixture();

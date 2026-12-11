@@ -101,6 +101,27 @@ export function bindWorkerReportMessage(
   );
 }
 
+/** Carry a verified body across host request IDs without adopting other body variants. */
+export function copyWorkerReportRequestProofInTransaction(
+  database: DatabaseSync,
+  sessionId: string,
+  sourceRequestId: string,
+  targetRequestId: string,
+  text: string,
+): void {
+  try {
+    database
+      .prepare(
+        `INSERT OR IGNORE INTO worker_report_messages
+         SELECT session_id,proof_type,?,fingerprint,report_ids FROM worker_report_messages
+         WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?`,
+      )
+      .run(targetRequestId, sessionId, sourceRequestId, fingerprint(text));
+  } catch {
+    // Missing projection data must not prevent a queued message from being sent.
+  }
+}
+
 /** Attach a second delivery to the native queued request it joined. The old body stays valid
  * until the native update takes effect, and only the exact body can select either variant. */
 export function appendWorkerReportMessage(

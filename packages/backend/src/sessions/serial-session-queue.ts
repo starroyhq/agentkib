@@ -51,6 +51,7 @@ import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
+import { copyWorkerReportRequestProofInTransaction } from "../worker-report-ledger";
 
 export type SerialQueueTarget = {
   agent: "codex" | "devin" | "antigravity" | "deepseek-harness";
@@ -835,6 +836,15 @@ export class SerialSessionQueue {
           item.requiresAttachments =
             Array.isArray(item.input) && item.input.some(({ type }) => type !== "text");
         }
+        // The accepted merge promotes the update receipt to the queue item's origin.
+        if (report && !structured && item.originRequestId && typeof item.input === "string")
+          copyWorkerReportRequestProofInTransaction(
+            database,
+            scope.sessionId,
+            item.originRequestId,
+            request.requestId,
+            item.input,
+          );
         if (!structured || origin !== undefined) item.originRequestId = request.requestId;
         item.editedByDeviceId = request.deviceId;
         if (
@@ -1105,7 +1115,7 @@ export class SerialSessionQueue {
           ...origin,
         };
         const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
-        if (decision === "send") return;
+        if (decision === "send") return item.originRequestId;
         if (decision === "return") reportToReturn = candidate;
       }
       reportRefused = true;
@@ -1137,7 +1147,16 @@ export class SerialSessionQueue {
       try {
         this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
           checkWorkerTask(database);
-          checkReport(database, item);
+          const originRequestId = checkReport(database, item);
+          // ACP anchors the native echo to this attempt's request ID.
+          if (!codex && originRequestId && typeof item.input === "string")
+            copyWorkerReportRequestProofInTransaction(
+              database,
+              scope.sessionId,
+              originRequestId,
+              item.requestId,
+              item.input,
+            );
         });
       } catch (error) {
         heldByLead ||=

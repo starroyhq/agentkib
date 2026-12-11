@@ -2724,6 +2724,66 @@ describe("a Codex Project Agent's thread", () => {
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 
+  it("refuses a Codex report when hosted work arrives at the native send boundary", async () => {
+    const f = fixture(true);
+    f.setServerUserAgent("agentkib/0.167.0");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    const live = await f.live();
+    expect(live).toMatchObject({ status: "idle", sendEnabled: true });
+
+    const atNativeWrite = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    f.beforeNativeDispatch((method) => {
+      if (method !== "turn/start") return;
+      atNativeWrite.resolve();
+      return resume.promise;
+    });
+    const sessionId = f.summary.id;
+    const requestId = randomUUID();
+    const deviceId = "fixture";
+    const report = f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Worker report",
+      },
+      false,
+      { report: { beforeDispatch() {} } },
+    );
+    try {
+      await Promise.race([
+        atNativeWrite.promise,
+        report.then(() => {
+          throw new Error("Report completed before reaching the native send boundary");
+        }),
+      ]);
+      await expect(
+        f.sendWithState(live, { operation: "queue-add", text: "Waiting personal input" }),
+      ).resolves.toMatchObject({ accepted: true });
+      expect(await f.web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        data: [{ text: "Waiting personal input" }],
+      });
+    } finally {
+      resume.resolve();
+      await report;
+    }
+    await expect(report).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      error: REMOTE_ERROR_CODES.sessionBusy,
+    });
+    expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+      status: "not-dispatched",
+    });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
   it.each(["queue-add", "queue-update"] as const)(
     "refuses a report %s when authorization expires at the Codex write boundary",
     async (operation) => {

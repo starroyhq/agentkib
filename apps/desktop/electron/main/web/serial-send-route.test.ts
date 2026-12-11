@@ -50,7 +50,10 @@ function fixture(serialQueueSupported = true) {
       ],
     }),
     workspaceRequest: async () => [workspace],
-    receiptRequest: async ({ requestId }) => receipt ?? { found: false, requestId },
+    receiptRequest: async ({ requestId, deviceId }) =>
+      receipt?.requestId === requestId && deviceId === "desktop-local"
+        ? receipt
+        : { found: false, requestId },
     sessionRequest: async ({ host: { request } }) => {
       if (request.operation === "live") return snapshot;
       if (request.operation === "send") return send(request);
@@ -91,18 +94,16 @@ function fixture(serialQueueSupported = true) {
         ...value,
       };
     },
-    setRunning: () => {
-      snapshot.status = "running";
-      snapshot.sendEnabled = false;
+    updateLive: (fields: Partial<typeof snapshot>) => {
+      Object.assign(snapshot, fields);
     },
-    advanceRevision: () => snapshot.revision++,
   };
 }
 
 describe("serial send route", () => {
   it("forwards the negotiated opt-in even when the runner is already busy", async () => {
     const f = fixture();
-    f.setRunning();
+    f.updateLive({ status: "running", sendEnabled: false });
     expect(await f.post({ allowQueue: true })).toMatchObject({
       status: 200,
       body: { accepted: true, status: "queued", requestId: f.body.requestId },
@@ -131,25 +132,33 @@ describe("serial send route", () => {
     expect(f.send.mock.calls[0][0]).not.toHaveProperty("allowQueue");
   });
 
-  it("replays a queued send with the original request and revision after the runner changes", async () => {
+  it("replays a queued send with its original revision when new sends are unavailable", async () => {
     const f = fixture();
     const optIn = { allowQueue: true };
     const original = await f.post(optIn);
     expect(original).toMatchObject({ status: 200, body: { accepted: true, status: "queued" } });
     f.setReceipt({ status: "accepted", ack: original.body });
-    f.advanceRevision();
-    f.setRunning();
+    f.updateLive({ revision: f.body.expectedRevision + 1, sendEnabled: false });
     expect(await f.post(optIn)).toEqual(original);
     expect(f.send).toHaveBeenCalledTimes(2);
     expect(f.send.mock.calls[1]).toEqual(f.send.mock.calls[0]);
   });
 
-  it("refuses a duplicate send without a matching queued receipt", async () => {
+  it.each([
+    { description: "the send receipt is not queued", receipt: { ack: { accepted: true } } },
+    { description: "the receipt is for another session", receipt: { sessionId: "other-session" } },
+    { description: "the receipt is for another operation", receipt: { operation: "queue-add" } },
+    {
+      description: "the receipt is for a different execution mode",
+      receipt: { executionMode: "codex-managed" },
+    },
+  ])("refuses a duplicate when $description", async ({ receipt }) => {
     const f = fixture();
-    const original = await f.post();
-    expect(original).toMatchObject({ status: 200, body: { accepted: true } });
-    f.setReceipt({ status: "accepted", ack: original.body });
-    expect(await f.post()).toMatchObject({
+    const optIn = { allowQueue: true };
+    const original = await f.post(optIn);
+    expect(original).toMatchObject({ status: 200, body: { accepted: true, status: "queued" } });
+    f.setReceipt({ status: "accepted", ack: original.body, ...receipt });
+    expect(await f.post(optIn)).toMatchObject({
       status: REMOTE_ERROR_CONTRACT.duplicateRequest.http.status,
       body: { error: REMOTE_ERROR_CONTRACT.duplicateRequest.code },
     });

@@ -5989,8 +5989,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const ownTurns = new CodexLeadTurns(this.host.dataDir, record.id, () => state.nativeId);
       session.on("notification", (value: unknown) => {
         if (isObject(value) && value.method === "account/updated") {
-          invalidateCodexSendAccount(session);
-          invalidateCodexSendAccount(this);
+          const reason = isObject(value.params) ? value.params.reason : undefined;
+          invalidateCodexSendAccount(session, reason);
+          invalidateCodexSendAccount(this, reason);
           this.#usageLimits.observeAccount(true);
         }
         if (leadAdoption && !verifiedLeadAdoption) return;

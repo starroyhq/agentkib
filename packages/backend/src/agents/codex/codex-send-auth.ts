@@ -28,9 +28,10 @@ export function codexCredentialVersion(home: string): string | undefined {
 const verified = new WeakMap<object, { version: string; until: number }>();
 const generations = new WeakMap<object, object>();
 
-export function invalidateCodexSendAccount(scope: object) {
+export function invalidateCodexSendAccount(scope: object, reason?: unknown) {
   verified.delete(scope);
-  generations.set(scope, {});
+  // Codex emits this after discovering routing for the same authenticated owner.
+  if (reason !== "workspaceRoutingReady") generations.set(scope, {});
 }
 
 type AccountRead = "external" | CodexAccountReadFailure | undefined;

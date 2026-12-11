@@ -204,10 +204,11 @@ async function setupWindow(browser, fixture, scope, signal) {
   assert.equal(account.account?.id, scope === "local" ? undefined : acceptanceAccountId);
   // Fixture registration uses the production preload. Opening and reading the
   // conversation use only user input in the bundled renderer below.
-  await page.evaluate(async (workspace) => {
+  const workspaceId = await page.evaluate(async (workspace) => {
     const project = await window.agentkibDesktop.workspace.add(workspace);
     await window.agentkibDesktop.workspace.refreshSessions(project.id, true);
     await window.agentkibDesktop.home.refreshDiscovery(true);
+    return project.id;
   }, fixture.workspace);
   const ids = await until("the two fixture sessions in the catalog", signal, async () => {
     const { sessions } = await conversation(page, "/catalog");
@@ -222,9 +223,18 @@ async function setupWindow(browser, fixture, scope, signal) {
   try {
     await page
       .locator(".activity-bar-item")
-      .and(page.getByRole("button", { name: /^(Sessions|会话|對話|会話)$/ }))
+      .and(page.getByRole("button", { name: /^(Workbench|工作台|ワークベンチ)$/ }))
       .click();
-    await entryButton(directoryRow(page, ids.other)).click();
+    const tree = page.locator(".session-directory-tree");
+    const folder = tree.locator(
+      "[data-directory-anchor=" + JSON.stringify("workspace:" + workspaceId) + "]",
+    );
+    if ((await folder.getAttribute("aria-expanded")) === "false") await folder.click();
+    await entryButton(directoryRow(tree, ids.other)).click();
+    await page
+      .locator("section.reader-scroll")
+      .getByText("AT01 other reply", { exact: true })
+      .waitFor();
   } catch (error) {
     const snapshot = await page
       .locator("body")

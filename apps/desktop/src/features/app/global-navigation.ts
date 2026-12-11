@@ -1,14 +1,7 @@
-import { Award, FolderGit2, Gauge, Home, Library, MessageSquareText } from "lucide-react";
+import { Award, Gauge, Home, Library } from "lucide-react";
 import type { ComponentType } from "react";
 import type { SidebarEntry } from "@/components/AppSidebar";
-import {
-  AwardSolid,
-  FolderGitSolid,
-  GaugeSolid,
-  HomeSolid,
-  LibrarySolid,
-  MessageSquareTextSolid,
-} from "@/components/SidebarActiveIcons";
+import { AwardSolid, GaugeSolid, HomeSolid, LibrarySolid } from "@/components/SidebarActiveIcons";
 import {
   globalNavigationRoutes,
   type GlobalNavigationRouteId,
@@ -20,11 +13,9 @@ const routeIcons: Record<
   { icon: ComponentType<{ size?: number }>; activeIcon: ComponentType<{ size?: number }> }
 > = {
   home: { icon: Home, activeIcon: HomeSolid },
-  sessions: { icon: MessageSquareText, activeIcon: MessageSquareTextSolid },
-  workspaces: { icon: FolderGit2, activeIcon: FolderGitSolid },
   catalog: { icon: Library, activeIcon: LibrarySolid },
-  quota: { icon: Gauge, activeIcon: GaugeSolid },
   insights: { icon: Award, activeIcon: AwardSolid },
+  quota: { icon: Gauge, activeIcon: GaugeSolid },
 };
 
 const globalNav: SidebarEntry<GlobalPage>[] = globalNavigationRoutes.map((route) => ({

@@ -109,11 +109,12 @@ describe("workspace recent sessions", () => {
       filter: "all",
       creatingConversation: false,
     });
+    useSessionViewStore.setState({ collapsed: { [workspace.id]: true } });
+    doubles.navigate.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "View all" }));
-    expect(doubles.navigate).toHaveBeenLastCalledWith({
-      to: "/workspace/$workspaceId/sessions",
-      params: { workspaceId: workspace.id },
-    });
+    expect(doubles.navigate).not.toHaveBeenCalled();
+    expect(useSessionViewStore.getState().collapsed[workspace.id]).toBe(false);
+    expect(useSessionViewStore.getState().expandedProjects[workspace.id]).toBe(true);
   });
   it("keeps disabled indexing and empty history distinct", () => {
     const view = render(<WorkspaceRecentSessions workspace={workspace} enabled={false} />);

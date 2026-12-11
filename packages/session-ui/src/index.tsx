@@ -289,7 +289,13 @@ export {
   SessionContextUsageGauge,
   type SessionContextUsageGaugeProps,
 } from "./session-context-usage-gauge";
-export { useTranscriptFollow } from "./use-transcript-follow";
+export {
+  useTranscriptFollow,
+  captureTranscriptPosition,
+  applyTranscriptPosition,
+  type TranscriptReadingPosition,
+  type TranscriptReadingPositionStore,
+} from "./use-transcript-follow";
 export {
   createWarmSessionStreamPool,
   warmSessionAuthority,

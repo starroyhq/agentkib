@@ -24,6 +24,10 @@ import type { ArtifactPanelsUI } from "./artifact-panel";
 import type { InteractionLocale } from "./interaction-model";
 import type { LivePreviewProps } from "./conversation/sessions/live-preview";
 import type { TranscriptLinkActivation } from "./transcript-file-links";
+import type {
+  TranscriptReadingPosition,
+  TranscriptReadingPositionStore,
+} from "./use-transcript-follow";
 import type { createComposerAttachmentDrafts } from "./use-composer-attachments";
 import type { WarmSessionStreamPool } from "./warm-session-stream";
 
@@ -105,6 +109,8 @@ type RetainedSessionWindow = {
   readonly revision: number;
   getDraft(sessionId: string): string;
   setDraft(sessionId: string, text: string): void;
+  getTranscriptPosition?(sessionId: string): TranscriptReadingPosition | undefined;
+  setTranscriptPosition?(sessionId: string, position: TranscriptReadingPosition | undefined): void;
   getDisplayLive(sessionId: string): Live | undefined;
   publishLive(live: Live | undefined): void;
   acceptAccess(access: Access): void;
@@ -244,4 +250,17 @@ export function useSessionPlatform(): SessionPlatform {
 
 export function useOptionalSessionPlatform(): SessionPlatform | null {
   return useContext(SessionPlatformContext);
+}
+
+export function retainedReadingPosition(
+  retention: RetainedSessionWindow | undefined,
+  allowed: () => boolean,
+): TranscriptReadingPositionStore | undefined {
+  if (!retention?.getTranscriptPosition || !retention.setTranscriptPosition) return undefined;
+  return {
+    read: (id) => (allowed() ? retention.getTranscriptPosition?.(id) : undefined),
+    write: (id, position) => {
+      if (id && allowed()) retention.setTranscriptPosition?.(id, position);
+    },
+  };
 }

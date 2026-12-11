@@ -22,8 +22,6 @@ import { useSidebarLayout } from "@/features/app/useSidebarLayout";
 import { retainedScrollOffsets } from "@/features/app/retained-scroll-offsets";
 import { WindowNavigationControls } from "@/features/app/WindowNavigationControls";
 import { useSidebarWidthStore } from "@/features/app/sidebar-width-store";
-import { useAppStore } from "@/stores/app-store";
-import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { WindowToolbar } from "@/components/WindowToolbar";
 import { cn } from "cn";
 import { useQuotaSnapshot } from "@/features/quota/quota-query";
@@ -38,8 +36,6 @@ function SettingsLayout() {
     settingsSection?: SettingsSection;
     settingsTarget?: SettingsTarget;
   };
-  const favoriteWorkspaceIds = useAppStore((state) => state.favoriteWorkspaceIds);
-  const workspaceState = useWorkspaceStore();
   const sidebarWidth = useSidebarWidthStore();
   const { maxWidth, visibleWidth, canResize } = useSidebarLayout();
   const scrollRef = useRetainedScroll(locationKey, retainedScrollOffsets);
@@ -58,25 +54,6 @@ function SettingsLayout() {
       collapsed={false}
       entries={app.navigation}
       quotaSnapshot={quota.data}
-      favoriteWorkspaceIds={favoriteWorkspaceIds}
-      workspaces={[...app.workspaces].sort((left, right) => {
-        const leftFavorite = favoriteWorkspaceIds.indexOf(left.id);
-        const rightFavorite = favoriteWorkspaceIds.indexOf(right.id);
-        if (leftFavorite >= 0 || rightFavorite >= 0) {
-          if (leftFavorite < 0) return 1;
-          if (rightFavorite < 0) return -1;
-          return leftFavorite - rightFavorite;
-        }
-        return left.name.localeCompare(right.name);
-      })}
-      workspacesPending={app.workspacesPending}
-      workspacesError={app.workspacesError}
-      onRetryWorkspaces={() => void app.retryWorkspaces()}
-      changeCount={
-        workspaceState.changeSet?.changes.length ?? (workspaceState.handoffLaunchRequest ? 1 : 0)
-      }
-      onWorkspaceNavigate={() => undefined}
-      onOpenWorkspace={(workspace, page) => void app.openWorkspace(workspace, page)}
       onNavigate={app.navigateGlobal}
       onSettings={app.openSettings}
       onRemoteSettings={() => void app.openSettings("remote")}

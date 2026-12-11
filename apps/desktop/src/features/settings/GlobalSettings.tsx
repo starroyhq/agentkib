@@ -41,6 +41,7 @@ import { useAppDialogs } from "@/components/AppDialogProvider";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { ObsidianSettingsCard } from "@/features/obsidian/ObsidianIntegration";
 import { QuotaDiagnostics } from "@/features/quota/QuotaDiagnostics";
+import { WorkspaceStoragePage } from "@/features/workspace/WorkspaceStoragePage";
 import { RemoteGatewaysSettings } from "./RemoteGateways";
 import { AgentToolsSettings } from "./AgentToolsSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
@@ -72,6 +73,7 @@ import type {
   InsightsStatus,
   LocalePreference,
   QuotaCollectorStatus,
+  RefreshJobStatus,
   RefreshState,
   RemoteGatewaySummary,
   RuntimeInfo,
@@ -111,6 +113,7 @@ export type GlobalSettingsProps = {
   agentsContent?: ReactNode;
   runtime?: RuntimeInfo;
   workspaces: WorkspaceSummary[];
+  storageJob?: RefreshJobStatus;
   discovery?: DiscoveryReport;
   insightsStatus?: InsightsStatus;
   insightsRefreshState?: RefreshState;
@@ -138,6 +141,7 @@ export function GlobalSettings({
   agentsContent,
   runtime,
   workspaces,
+  storageJob,
   discovery,
   insightsStatus,
   insightsRefreshState,
@@ -409,6 +413,15 @@ export function GlobalSettings({
             onChanged={onLocaleChanged}
             onIndexCleared={onSessionIndexCleared}
           />
+        </SettingsAnchor>
+      </SettingsPage>
+    );
+  if (section === "storage")
+    return (
+      <SettingsPage variant="management">
+        <SettingsPageHeader title={tr("settings.section.storage")} />
+        <SettingsAnchor target="storage-usage">
+          <WorkspaceStoragePage workspaces={workspaces} job={storageJob} />
         </SettingsAnchor>
       </SettingsPage>
     );

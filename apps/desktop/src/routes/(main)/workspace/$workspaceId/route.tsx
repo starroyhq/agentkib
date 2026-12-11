@@ -52,7 +52,10 @@ import {
   preparedManifestBaseline,
   resolveRefreshedManifest,
 } from "@/features/workspace/manifest-draft";
-import { Copy, MoreHorizontal, RefreshCw } from "lucide-react";
+import { Copy, MoreHorizontal, RefreshCw, ShieldCheck } from "lucide-react";
+import { Tabs, TabsList, TabsTrigger } from "@agentkib/ui/tabs";
+import { workspaceSearchForPage, type AppSearch } from "@/features/app/app-route";
+import { workspaceConfigTabs } from "@/features/workspace/workspace-navigation";
 function WorkspaceActions({
   workspace,
   onError,
@@ -168,6 +171,21 @@ function WorkspaceLayout() {
     setMessage,
   } = workspaceState;
   const currentPage = getPage(location.pathname);
+  const changeCount =
+    workspaceState.changeSet?.changes.length ?? (workspaceState.handoffLaunchRequest ? 1 : 0);
+  const navigateTab = (page: Page) => {
+    if (useWorkspaceStore.getState().applyingChanges) {
+      void dialogs.notify?.(tr("workspace.changesApplying"));
+      return;
+    }
+    void navigate({
+      to: (page === "overview"
+        ? "/workspace/$workspaceId"
+        : `/workspace/$workspaceId/${page}`) as never,
+      params: { workspaceId } as never,
+      search: (current) => workspaceSearchForPage(current as AppSearch, page) as never,
+    });
+  };
   const e2ChangesPage =
     currentPage === "changes" &&
     (workspaceState.changeSetOrigin === "standard" || workspaceState.changeSetOrigin === "doctor");
@@ -574,6 +592,38 @@ function WorkspaceLayout() {
           />
         </div>
       </section>
+
+      <Tabs value={currentPage} onValueChange={(next) => navigateTab(next as Page)}>
+        <TabsList
+          variant="line"
+          aria-label={tr("workbench.projectSettingsDiagnostics")}
+          className="h-auto w-full flex-wrap justify-start gap-1 border-b border-border pb-2"
+        >
+          {workspaceConfigTabs.map(({ page, label, icon: Icon }) => (
+            <TabsTrigger key={page} value={page} className="h-8 flex-none gap-1.5 px-3 text-xs">
+              <Icon size={14} aria-hidden="true" />
+              <span>{tr(label)}</span>
+            </TabsTrigger>
+          ))}
+          {(changeCount > 0 || currentPage === "changes") && (
+            <TabsTrigger value="changes" className="h-8 flex-none gap-1.5 px-3 text-xs">
+              <GitCompareArrows size={14} aria-hidden="true" />
+              <span>{tr("nav.changes")}</span>
+              {changeCount > 0 && (
+                <em className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold leading-none not-italic text-primary-foreground tabular-nums">
+                  {changeCount}
+                </em>
+              )}
+            </TabsTrigger>
+          )}
+          {currentPage === "doctor" && (
+            <TabsTrigger value="doctor" className="h-8 flex-none gap-1.5 px-3 text-xs">
+              <ShieldCheck size={14} aria-hidden="true" />
+              <span>{tr("nav.doctor")}</span>
+            </TabsTrigger>
+          )}
+        </TabsList>
+      </Tabs>
 
       {appliedChanges?.workspaceId === workspaceId &&
         appliedChanges.project === project &&

@@ -52,19 +52,12 @@ describe("keyboard shortcuts", () => {
 
   it("keeps page shortcuts in key order with the matching sidebar labels", () => {
     const entries = createGlobalNavigation(3);
-    expect(entries.map((entry) => entry.id)).toEqual([
-      "home",
-      "sessions",
-      "workspaces",
-      "catalog",
-      "quota",
-      "insights",
-    ]);
-    const definitions = shortcutsForGroup("navigation").slice(0, 6);
+    expect(entries.map((entry) => entry.id)).toEqual(["home", "catalog", "insights", "quota"]);
+    const definitions = shortcutsForGroup("navigation").filter((definition) =>
+      definition.id.startsWith("navigate-"),
+    );
     expect(definitions.map((definition) => definition.id)).toEqual([
       "navigate-home",
-      "navigate-sessions",
-      "navigate-workspaces",
       "navigate-catalog",
       "navigate-insights",
       "navigate-quota",
@@ -74,10 +67,11 @@ describe("keyboard shortcuts", () => {
         definition.labelKey,
       );
     }
-    expect(definitions.map((definition) => definition.key)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(entries.find((entry) => entry.id === "home")?.label).toBe("nav.workbench");
+    expect(definitions.map((definition) => definition.key)).toEqual(["1", "2", "3", "4"]);
     expect(entries.find((entry) => entry.id === "catalog")?.badge).toBe(3);
-    expect(formatShortcut(getShortcutDefinition("navigate-sessions"), "macos")).toBe("⌘2");
-    expect(ariaShortcut(getShortcutDefinition("navigate-sessions"), "linux")).toBe("Control+2");
+    expect(formatShortcut(getShortcutDefinition("navigate-catalog"), "macos")).toBe("⌘2");
+    expect(ariaShortcut(getShortcutDefinition("navigate-catalog"), "linux")).toBe("Control+2");
   });
 
   it("matches shifted shortcuts without accepting the unshifted key", () => {

@@ -1596,4 +1596,90 @@ describe("useAppNavigation guards", () => {
     expect(useWorkspaceStore.getState().selectedWorkspace).toBe(workspace);
     expect(useWorkspaceStore.getState().manifest).toBe(manifest);
   });
+
+  it("restores the last workbench session or project when returning from another section, while menu bar home always opens overview", async () => {
+    const workspace: WorkspaceSummary = {
+      id: "workspace-1",
+      path: "/workspace",
+      name: "Workspace",
+      status: "healthy",
+      asset_count: 0,
+      warning_count: 0,
+      sources: [],
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(homeKeys.workspaces(), [workspace]);
+    queryClient.setQueryData(homeKeys.memories(), []);
+    queryClient.setQueryData(homeKeys.refreshJobs(), []);
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    testDoubles.location.pathname = "/sessions";
+    testDoubles.search = { sessionId: "session-42" };
+    const { result, rerender } = renderHook(() => useAppNavigation(), { wrapper });
+
+    // Move out of Workbench to Catalog, then return via rail/shortcut Workbench action.
+    testDoubles.location.pathname = "/catalog";
+    testDoubles.search = {};
+    rerender();
+    act(() => result.current.navigateGlobal("home"));
+    expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+      to: "/sessions",
+      search: { sessionId: "session-42" },
+    });
+
+    // Menu bar page: "home" always opens Pending Overview ("/"), even from Catalog.
+    testDoubles.navigate.mockClear();
+    act(() => {
+      useAppStore.getState().setNavigationRequest({ page: "home", configure_popover: false });
+    });
+    expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+      to: "/",
+      search: {},
+    });
+
+    // Native macOS View -> Workbench (Cmd+1) restores the last Workbench session from Catalog.
+    testDoubles.navigate.mockClear();
+    act(() => {
+      useAppStore.getState().setNavigationRequest({
+        page: "home",
+        restore_workbench: true,
+        configure_popover: false,
+      });
+    });
+    expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+      to: "/sessions",
+      search: { sessionId: "session-42" },
+    });
+
+    // Clicking Workbench while already inside Workbench opens Pending Overview ("/").
+    testDoubles.location.pathname = "/sessions";
+    testDoubles.search = { sessionId: "session-42" };
+    rerender();
+    testDoubles.navigate.mockClear();
+    act(() => result.current.navigateGlobal("home"));
+    expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+      to: "/",
+      search: {},
+    });
+
+    // Last Workbench view can also be a project settings page.
+    testDoubles.location.pathname = "/workspace/workspace-1/assets";
+    testDoubles.search = {};
+    rerender();
+    testDoubles.location.pathname = "/insights";
+    rerender();
+    testDoubles.navigate.mockClear();
+    await act(async () => {
+      result.current.navigateGlobal("home");
+      await Promise.resolve();
+    });
+    expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+      to: "/workspace/$workspaceId/assets",
+      params: { workspaceId: "workspace-1" },
+      search: {},
+    });
+    queryClient.clear();
+  });
 });

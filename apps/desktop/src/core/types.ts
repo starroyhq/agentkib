@@ -1228,11 +1228,13 @@ export interface AppNavigationRequest {
     | "discovery"
     | "integrations"
     | "privacy"
+    | "storage"
     | "diagnostics"
     | "remote";
   provider?: string;
   window?: QuotaWindowSelector;
   configure_popover?: boolean;
+  restore_workbench?: boolean;
   /** With page "sessions": the session to open, once the session list has it. */
   session_id?: string;
   /** With page "sessions" and `session_id`: the turn to scroll to via source-jump. */

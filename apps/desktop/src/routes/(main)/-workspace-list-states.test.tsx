@@ -418,15 +418,13 @@ it("keeps pagination for multiple pages and places the count by the list title",
   expect(screen.queryByText("Workspace 0")).not.toBeInTheDocument();
 });
 
-it("preserves the space view switch", async () => {
+it("routes the space view switch into Settings disk usage", async () => {
   start(true);
   fireEvent.click(await screen.findByRole("button", { name: tr("workspace.view.storage") }));
   expect(doubles.navigate).toHaveBeenCalledWith({
-    to: "/workspaces",
-    search: expect.any(Function),
+    to: "/settings",
+    search: { settingsSection: "storage" },
   });
-  const request = doubles.navigate.mock.calls.at(-1)![0];
-  expect(request.search({})).toEqual({ workspaceView: "storage" });
 });
 
 it("keeps the existing apply lock when adding from an empty workspace page", async () => {

@@ -33,8 +33,10 @@ describe("ShortcutHelpDialog", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.getByText("Navigation")).toBeTruthy();
     expect(screen.getByText("Actions")).toBeTruthy();
-    expect(screen.getByText("Home")).toBeTruthy();
+    expect(screen.getByText("Workbench")).toBeTruthy();
     expect(screen.getByText("Ctrl+1")).toBeTruthy();
+    expect(screen.queryByText("Ctrl+5")).toBeNull();
+    expect(screen.queryByText("Ctrl+6")).toBeNull();
     expect(screen.getByText("Ctrl+Shift+O")).toBeTruthy();
     expect(screen.getByText("Toggle sidebar")).toBeTruthy();
   });
@@ -46,15 +48,8 @@ describe("ShortcutHelpDialog", () => {
       await act(() => changeLocale(locale));
       try {
         const entries = createGlobalNavigation(0);
-        // The sidebar from top to bottom, with Quota at its foot last.
-        const pagesInShortcutOrder = [
-          "home",
-          "sessions",
-          "workspaces",
-          "catalog",
-          "insights",
-          "quota",
-        ];
+        // The rail from top to bottom, with Quota at its foot last.
+        const pagesInShortcutOrder = ["home", "catalog", "insights", "quota"];
         const expectedPages = pagesInShortcutOrder.map((page, index) => [
           tr(entries.find((entry) => entry.id === page)!.label),
           `${platform === "macos" ? "⌘" : "Ctrl+"}${index + 1}`,
@@ -77,7 +72,7 @@ describe("ShortcutHelpDialog", () => {
         expect(navigationRows().filter(([label]) => label === tr("menu.settings"))).toEqual([
           [tr("menu.settings"), settingsShortcut],
         ]);
-        expect(screen.getByText(tr("sessions.nav"))).toBeVisible();
+        expect(screen.getByText(tr("nav.workbench"))).toBeVisible();
         expect(screen.getByText(tr("nav.catalog"))).toBeVisible();
       } finally {
         await act(() => changeLocale("en-US"));

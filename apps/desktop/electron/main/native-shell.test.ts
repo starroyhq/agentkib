@@ -547,20 +547,18 @@ describe("native text selection menu", () => {
 
 describe("native navigation shortcuts", () => {
   it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
-    "dispatches all six sidebar destinations with matching labels in %s",
+    "dispatches the four primary destinations and retires 5 and 6 in %s",
     (locale) => {
       const { shell, showMainWindow } = start(locale);
       const items = submenu(shell.translate("menu.view")).filter((item) =>
-        /^CmdOrCtrl\+[1-6]$/.test(item.accelerator ?? ""),
+        /^CmdOrCtrl\+[1-9]$/.test(item.accelerator ?? ""),
       );
       const entries = [
-        { id: "home", label: "nav.home" },
-        { id: "sessions", label: "sessions.nav" },
-        { id: "workspaces", label: "nav.workspaces" },
+        { id: "home", label: "nav.workbench", restore_workbench: true },
         { id: "catalog", label: "nav.catalog" },
         { id: "insights", label: "nav.insights" },
         { id: "quota", label: "nav.quota" },
-      ];
+      ] as const;
       expect(items.map((item) => item.label)).toEqual(
         entries.map((entry) => shell.translate(entry.label)),
       );
@@ -569,17 +567,20 @@ describe("native navigation shortcuts", () => {
         "CmdOrCtrl+2",
         "CmdOrCtrl+3",
         "CmdOrCtrl+4",
-        "CmdOrCtrl+5",
-        "CmdOrCtrl+6",
       ]);
       for (const item of items) Reflect.apply(item.click!, undefined, []);
       expect(electron.send.mock.calls).toEqual(
         entries.map((entry) => [
           "agentkib:navigate",
-          { page: entry.id, settings_section: undefined, configure_popover: false },
+          {
+            page: entry.id,
+            settings_section: undefined,
+            configure_popover: false,
+            ...("restore_workbench" in entry ? { restore_workbench: true } : {}),
+          },
         ]),
       );
-      expect(showMainWindow).toHaveBeenCalledTimes(6);
+      expect(showMainWindow).toHaveBeenCalledTimes(4);
     },
   );
 

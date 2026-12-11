@@ -25,6 +25,7 @@ import { homeKeys } from "@/features/home/home-query";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { useAppStore } from "@/stores/app-store";
+import { WorkbenchOverview, type WorkbenchOverviewHub } from "@/features/home/WorkbenchOverview";
 import { Route } from "./index";
 
 const doubles = vi.hoisted(() => ({
@@ -175,7 +176,7 @@ describe("home add actions", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens the workspaces that need attention from the upkeep card without checking tools", async () => {
+  it("omits the retired home side column while keeping session overview active without checking tools", async () => {
     doubles.workspaces = [workspace];
     doubles.doctorSummaries = {
       [workspace.id]: {
@@ -189,14 +190,16 @@ describe("home add actions", () => {
     };
     useAppStore.setState({ runtime: { session_index_enabled: true } as RuntimeInfo });
     doubles.managed.mockReturnValue({ sessions: [], ready: true, usable: true });
-    const name = "1 workspace has configuration problems";
-    await renderHome(() => screen.findByRole("button", { name }));
-    fireEvent.click(screen.getByRole("button", { name }));
-    expect(doubles.navigate).toHaveBeenCalledWith({
-      to: "/workspaces",
-      search: { workspaceStatus: "attention" },
-    });
-    expect(api.agentTools).not.toHaveBeenCalled();
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    try {
+      await renderHome(() => screen.findByRole("button", { name: "Start session" }));
+      expect(
+        screen.queryByRole("button", { name: "1 workspace has configuration problems" }),
+      ).toBeNull();
+      expect(api.agentTools).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { desktopConversation?: unknown }).desktopConversation;
+    }
   });
 
   it("opens a recent session from the catalog in the session page", async () => {
@@ -458,5 +461,72 @@ describe("home add actions", () => {
     expect(
       screen.queryByRole("heading", { name: tr("onboarding.foundSessions", { count: 1 }) }),
     ).toBeNull();
+  });
+
+  it("shows loading skeleton instead of empty home when the workbench hub is loading workspaces", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const hub: WorkbenchOverviewHub = {
+      workspaces: [],
+      workspacesLoading: true,
+      workspacesError: "",
+      sessions: [],
+      ready: false,
+      usable: false,
+      catalogError: "",
+      catalogRefreshing: false,
+      retryCatalogRead: vi.fn().mockResolvedValue(undefined),
+      retryWorkspaces: vi.fn(),
+    };
+    function HubHarness() {
+      const app = useAppNavigation({ kind: "global", page: "home" });
+      return (
+        <AppNavigationProvider value={{ app } as AppNavigationContextValue}>
+          <WorkbenchOverview hub={hub} />
+        </AppNavigationProvider>
+      );
+    }
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <HubHarness />
+      </QueryClientProvider>,
+    );
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: tr("home.addWorkspace") })).toBeNull();
+    expect(screen.queryByText(tr("home.emptyTitle"))).toBeNull();
+  });
+
+  it("offers retry instead of empty home when the workbench hub workspace read fails", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const retryWorkspaces = vi.fn();
+    const hub: WorkbenchOverviewHub = {
+      workspaces: [],
+      workspacesLoading: false,
+      workspacesError: "Could not read workspaces",
+      sessions: [],
+      ready: true,
+      usable: true,
+      catalogError: "",
+      catalogRefreshing: false,
+      retryCatalogRead: vi.fn().mockResolvedValue(undefined),
+      retryWorkspaces,
+    };
+    function HubHarness() {
+      const app = useAppNavigation({ kind: "global", page: "home" });
+      return (
+        <AppNavigationProvider value={{ app } as AppNavigationContextValue}>
+          <WorkbenchOverview hub={hub} />
+        </AppNavigationProvider>
+      );
+    }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <HubHarness />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not read workspaces");
+    expect(screen.queryByRole("button", { name: tr("home.addWorkspace") })).toBeNull();
+    expect(screen.queryByText(tr("home.emptyTitle"))).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: tr("common.retry") }));
+    expect(retryWorkspaces).toHaveBeenCalledOnce();
   });
 });

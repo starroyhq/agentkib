@@ -244,13 +244,19 @@ async function renderDesktop(indexedSession: ConversationSessionSummary = sessio
     staticData: { appRoute: { kind: "global", page: "home" } },
     component: () => <h1>Home content</h1>,
   });
+  const catalog = createRoute({
+    getParentRoute: () => main,
+    path: "/catalog",
+    staticData: { appRoute: { kind: "global", page: "catalog" } },
+    component: () => <h1>Catalog content</h1>,
+  });
   const sessions = createRoute({
     getParentRoute: () => main,
     path: "/sessions",
     component: sessionsRoute.options.component,
     staticData: sessionsRoute.options.staticData,
   });
-  const routeTree = root.addChildren([main.addChildren([home, sessions])]);
+  const routeTree = root.addChildren([main.addChildren([home, catalog, sessions])]);
   const router = createRouter({
     routeTree,
     history: createMemoryHistory({ initialEntries: [`/sessions?sessionId=${session.id}`] }),
@@ -413,7 +419,7 @@ it("restores a running conversation and its editable draft while verifying acces
 
   vi.useFakeTimers();
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("nav.home") }));
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
   });
   expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
   await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000 - 1));
@@ -434,7 +440,7 @@ it("restores a running conversation and its editable draft while verifying acces
   const requestsBeforeReturn = host.request.mock.calls.length;
   const releaseAccess = host.holdAccess();
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
   });
   expect(host.request.mock.calls.slice(requestsBeforeReturn)).toContainEqual(["access", undefined]);
   expect(screen.getByText("Existing window history")).toBeVisible();
@@ -482,9 +488,9 @@ it("keeps a long draft after leaving the conversation for Home and returning", a
     });
   const draft = "draft ".repeat(50_000);
   fireEvent.change(editor(), { target: { value: draft } });
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("nav.home") })));
-  expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("nav.catalog") })));
+  expect(screen.getByRole("heading", { name: "Catalog content" })).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("nav.workbench") })));
   await waitFor(() => expect(editor().value.length).toBe(draft.length));
   expect(editor().value === draft).toBe(true);
 });
@@ -508,7 +514,7 @@ it("removes both running indicators when the turn ends while on Home", async () 
   host.subscribe.mockClear();
   const subscription = host.envelope(0).subscriptionId;
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("nav.home") }));
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
   });
   expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
   expect(host.unsubscribe).not.toHaveBeenCalledWith(subscription);
@@ -522,7 +528,7 @@ it("removes both running indicators when the turn ends while on Home", async () 
 
   const releaseAccess = host.holdAccess();
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
   });
   expect(host.request).toHaveBeenCalledWith("access", undefined);
   expect(screen.getByText("Existing window history")).toBeVisible();
@@ -558,11 +564,11 @@ it("removes retained history when the return access check reports that access en
     expect(host.request).toHaveBeenCalledWith(`read-state?sessionId=${session.id}`, undefined),
   );
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("nav.home") }));
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
   });
   const releaseAccess = host.holdAccess();
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
   });
   expect(screen.getByText("Existing window history")).toBeVisible();
 
@@ -581,11 +587,11 @@ it("removes the preview if the parked stream disconnects before access is verifi
   );
   const subscription = host.envelope(0).subscriptionId;
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("nav.home") }));
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
   });
   const releaseAccess = host.holdAccess();
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
   });
   expect(screen.getByText("Existing window history")).toBeVisible();
 

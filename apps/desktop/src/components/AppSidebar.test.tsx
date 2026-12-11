@@ -3,7 +3,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState, useSyncExternalStore } from "react";
 import { UserTodoProvider } from "@agentkib/session-ui";
-import { WebClient } from "@agentkib/web-client";
+import { WebClient, type ConversationTaskSummary } from "@agentkib/web-client";
+import { deferred } from "@/test/deferred";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
@@ -11,12 +12,11 @@ import { AppSidebar } from "./AppSidebar";
 import { ShortcutHelpProvider } from "@/features/app/ShortcutHelpContext";
 import { createGlobalNavigation } from "@/features/app/global-navigation";
 import { useAppStore } from "@/stores/app-store";
-import type { WorkspaceSummary } from "@/core/types";
-import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { Dialog } from "@/features/sessions/conversation/components/dialog";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
 
+const directoryMounts = vi.hoisted(() => ({ count: 0 }));
 let mockDrawerState: "enabled" | "disabled" | "hidden" = "enabled";
 const mockDrawerListeners = new Set<() => void>();
 function setMockDrawerState(next: "enabled" | "disabled" | "hidden") {
@@ -30,29 +30,35 @@ function subscribeMockDrawerState(listener: () => void) {
   };
 }
 
-vi.mock("@/features/sessions/SessionDirectory", () => ({
-  SessionDirectory: () => {
-    const drawerState = useSyncExternalStore(subscribeMockDrawerState, () => mockDrawerState);
-    return (
-      <div>
-        <button type="button" data-session-entry="">
-          Example session
-        </button>
-        {drawerState !== "hidden" && (
-          <section data-worker-drawer="">
-            <button
-              type="button"
-              className="worker-drawer-header-btn"
-              disabled={drawerState === "disabled"}
-            >
-              Worker (2)
-            </button>
-          </section>
-        )}
-      </div>
-    );
-  },
-}));
+vi.mock("@/features/sessions/SessionDirectory", async () => {
+  const { useEffect } = await import("react");
+  return {
+    SessionDirectory: () => {
+      const drawerState = useSyncExternalStore(subscribeMockDrawerState, () => mockDrawerState);
+      useEffect(() => {
+        directoryMounts.count += 1;
+      }, []);
+      return (
+        <div>
+          <button type="button" data-session-entry="">
+            Example session
+          </button>
+          {drawerState !== "hidden" && (
+            <section data-worker-drawer="">
+              <button
+                type="button"
+                className="worker-drawer-header-btn"
+                disabled={drawerState === "disabled"}
+              >
+                Worker (2)
+              </button>
+            </section>
+          )}
+        </div>
+      );
+    },
+  };
+});
 
 function createControllableDesktopLayout(initialDesktop: boolean) {
   const original = window.matchMedia;
@@ -97,150 +103,11 @@ function mockDesktopLayout(desktop: boolean) {
 describe("AppSidebar v8 navigation", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
+    directoryMounts.count = 0;
     setMockDrawerState("enabled");
     useAppStore.getState().reset();
   });
   afterEach(cleanup);
-
-  it.each([0, 2])(
-    "keeps the pending changes entry but only badges a positive count: %i",
-    (count) => {
-      const workspace: WorkspaceSummary = {
-        id: "fixture",
-        name: "Example",
-        path: "/example",
-        status: "healthy",
-        asset_count: 0,
-        warning_count: 0,
-        sources: [],
-      };
-      useSidebarViewStore.setState({ expandedWorkspaces: { fixture: true } });
-      render(
-        <AppSidebar
-          active="workspaces"
-          activeWorkspaceId="fixture"
-          workspaces={[workspace]}
-          workspacePage="changes"
-          changeCount={count}
-          entries={createGlobalNavigation(0)}
-          onNavigate={vi.fn()}
-          onSettings={vi.fn()}
-          collapsed={false}
-        />,
-      );
-      const entry = screen.getByRole("button", { name: /Pending changes/ });
-      expect(entry).toBeTruthy();
-      expect(entry.querySelector("em")?.textContent ?? null).toBe(count ? String(count) : null);
-      useSidebarViewStore.setState({ expandedWorkspaces: {} });
-    },
-  );
-
-  it("toggles the current workspace by name and opens other workspaces expanded", async () => {
-    useSidebarViewStore.setState({ expandedWorkspaces: {} });
-    const workspace: WorkspaceSummary = {
-      id: "current",
-      name: "Current workspace",
-      path: "/current",
-      status: "healthy",
-      asset_count: 0,
-      warning_count: 0,
-      sources: [],
-    };
-    const other = { ...workspace, id: "other", name: "Other workspace", path: "/other" };
-    const onOpenWorkspace = vi.fn();
-    const { container } = render(
-      <AppSidebar
-        active="workspaces"
-        activeWorkspaceId={workspace.id}
-        workspaces={[workspace, other]}
-        entries={createGlobalNavigation(0)}
-        onNavigate={vi.fn()}
-        onSettings={vi.fn()}
-        onOpenWorkspace={onOpenWorkspace}
-        collapsed={false}
-      />,
-    );
-    const user = userEvent.setup();
-    const currentRow = container.querySelectorAll(".workspace-sidebar-group")[0];
-    expect(currentRow.querySelector(".workspace-sidebar-children")).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: workspace.name }));
-    expect(currentRow.querySelector(".workspace-sidebar-children")).toBeNull();
-    await user.click(screen.getByRole("button", { name: workspace.name }));
-    expect(currentRow.querySelector(".workspace-sidebar-children")).toBeTruthy();
-    expect(onOpenWorkspace).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: other.name }));
-    expect(onOpenWorkspace).toHaveBeenCalledWith(other);
-    expect(container.querySelectorAll(".workspace-sidebar-children")).toHaveLength(2);
-    useSidebarViewStore.setState({ expandedWorkspaces: {} });
-  });
-
-  it("lists a worktree under its main checkout and says whose worktree it is", () => {
-    useSidebarViewStore.setState({ expandedWorkspaces: {} });
-    const checkout = {
-      repository_group_id: "repo",
-      kind: "primary" as const,
-      primary_path: "/work/atlas",
-      name: null,
-      branch: "main",
-      status: "present" as const,
-    };
-    const base = { status: "healthy" as const, asset_count: 0, warning_count: 0, sources: [] };
-    const main: WorkspaceSummary = {
-      ...base,
-      id: "main",
-      name: "atlas",
-      path: "/work/atlas",
-      checkout,
-    };
-    const worktree: WorkspaceSummary = {
-      ...base,
-      id: "feature",
-      name: "atlas",
-      path: "/work/atlas-feature",
-      checkout: { ...checkout, kind: "worktree", name: "feature", branch: "qa/feature" },
-    };
-    const gone: WorkspaceSummary = {
-      ...base,
-      id: "gone",
-      name: "gone",
-      path: "/work/atlas/.claude/worktrees/gone",
-      checkout: { ...checkout, kind: "worktree", name: "gone", status: "deleted" },
-    };
-    const other: WorkspaceSummary = { ...base, id: "other", name: "Other", path: "/other" };
-    const { container } = render(
-      <AppSidebar
-        active="workspaces"
-        workspaces={[worktree, other, gone, main]}
-        entries={createGlobalNavigation(0)}
-        onNavigate={vi.fn()}
-        onSettings={vi.fn()}
-        collapsed={false}
-      />,
-    );
-    const groups = [...container.querySelectorAll<HTMLElement>(".workspace-sidebar-group")];
-    expect(groups.map((group) => [group.textContent, group.dataset.worktreeOf ?? null])).toEqual([
-      ["Other", null],
-      ["atlas", null],
-      ["atlas", "main"],
-      ["gone", "main"],
-    ]);
-    const label = tr("workspace.worktree.present", {
-      name: "feature",
-      primary: "atlas",
-      branch: "qa/feature",
-    });
-    const nested = within(groups[2]).getByRole("button", { name: "atlas" });
-    expect(nested.getAttribute("aria-description")).toBe(label);
-    expect(nested.getAttribute("title")).toBe(`atlas\n${label}`);
-    const primary = within(groups[1]).getByRole("button", { name: "atlas" });
-    expect(primary.getAttribute("aria-description")).toBeNull();
-    expect(primary.getAttribute("title")).toBe("atlas");
-    expect(
-      within(groups[3]).getByRole("button", { name: "gone" }).getAttribute("aria-description"),
-    ).toBe(tr("workspace.worktree.deleted", { name: "gone" }));
-    expect(groups[3].querySelector("svg.opacity-45")).toBeTruthy();
-    expect(groups[2].querySelector("svg.opacity-45")).toBeNull();
-  });
 
   it.each([
     ["zh-CN", "设置", "远程连接"],
@@ -376,31 +243,7 @@ describe("AppSidebar v8 navigation", () => {
     }
   });
 
-  it("names workspace toggles by workspace and shows an empty state without workspaces", () => {
-    const workspace: WorkspaceSummary = {
-      id: "repo",
-      name: "repo",
-      path: "/repo",
-      status: "healthy",
-      asset_count: 0,
-      warning_count: 0,
-      sources: [],
-    };
-    const props = {
-      active: "workspaces" as const,
-      entries: createGlobalNavigation(0),
-      onNavigate: vi.fn(),
-      onSettings: vi.fn(),
-      collapsed: false,
-    };
-    const view = render(<AppSidebar {...props} workspaces={[workspace]} />);
-    expect(screen.getByRole("button", { name: "Expand repo" })).toBeTruthy();
-    view.unmount();
-    render(<AppSidebar {...props} workspaces={[]} />);
-    expect(screen.getByText(tr("sidebar.noWorkspaces"))).toBeTruthy();
-  });
-
-  it("merges the home action into the brand and keeps global search available", async () => {
+  it("merges Home, Sessions, and Workspaces into Workbench and keeps global search with separator", async () => {
     const onOpenSearch = vi.fn();
     const onNavigate = vi.fn();
     const { container } = render(
@@ -416,19 +259,22 @@ describe("AppSidebar v8 navigation", () => {
     const header = container.querySelector(".app-activity-bar")!;
     const search = within(header as HTMLElement).getByRole("button", { name: tr("search.open") });
     expect(search.getAttribute("aria-keyshortcuts")).toBe("Control+K");
-    const home = within(header as HTMLElement).getByRole("button", { name: tr("nav.home") });
-    expect(header.querySelector(".activity-bar-brand")).toBe(home);
-    expect(home.querySelector("img")).toBeTruthy();
-    expect(home.getAttribute("aria-current")).toBe("page");
-    expect(home.getAttribute("aria-keyshortcuts")).toBe("Control+1");
-    expect(screen.getAllByRole("button", { name: tr("nav.home") })).toHaveLength(1);
-    await userEvent.setup().click(home);
+    const workbench = within(header as HTMLElement).getByRole("button", {
+      name: tr("nav.workbench"),
+    });
+    expect(header.querySelector(".activity-bar-brand")).toBe(workbench);
+    expect(workbench.querySelector("img")).toBeTruthy();
+    expect(workbench.getAttribute("aria-current")).toBe("page");
+    expect(workbench.getAttribute("aria-keyshortcuts")).toBe("Control+1");
+    expect(screen.getAllByRole("button", { name: tr("nav.workbench") })).toHaveLength(1);
+    expect(header.querySelector(".activity-bar-separator")).toBeTruthy();
+    await userEvent.setup().click(workbench);
     expect(onNavigate).toHaveBeenCalledWith("home");
     await userEvent.setup().click(search);
     expect(onOpenSearch).toHaveBeenCalledOnce();
   });
 
-  it("badges Home with both to-dos and sessions waiting for the person", async () => {
+  it("badges Workbench in amber with to-dos and waiting sessions, capping display at 99+", async () => {
     const client = new WebClient(undefined, { type: "same-origin" });
     const empty = { count: 0, entries: [] };
     const asking = {
@@ -438,38 +284,15 @@ describe("AppSidebar v8 navigation", () => {
       summary: "Question",
       agent: "codex",
     };
-    vi.spyOn(client, "taskSummary").mockResolvedValue({
-      version: "1",
-      groups: {
-        pendingApproval: empty,
-        pendingAnswer: { count: 1, entries: [asking] },
-        running: empty,
-        needsReview: empty,
-        failed: empty,
-        completed: empty,
-      },
-      coverage: { complete: true, sources: [] },
-      userTodos: {
-        count: 1,
-        entries: [
-          {
-            id: "todo",
-            workspaceId: "w1",
-            number: 1,
-            revision: 1,
-            kind: "action",
-            title: "Confirm the test result",
-            body: "Test body",
-            urgency: "normal",
-            source: { state: "active", sessionId: "lead" },
-            state: "open",
-            deferred: false,
-            createdAt: "2026-12-05T12:00:00Z",
-            updatedAt: "2026-12-05T12:01:00Z",
-          },
-        ],
-      },
-    });
+    const approvals = Array.from({ length: 99 }, (_, index) => ({
+      sessionId: `approval-${index}`,
+      workspaceId: "w1",
+      time: null,
+      summary: `Approval ${index}`,
+      agent: "codex" as const,
+    }));
+    const summaryRequest = deferred<ConversationTaskSummary>();
+    vi.spyOn(client, "taskSummary").mockReturnValue(summaryRequest.promise);
     render(
       <UserTodoProvider
         client={client}
@@ -491,9 +314,45 @@ describe("AppSidebar v8 navigation", () => {
         />
       </UserTodoProvider>,
     );
-    const home = screen.getByRole("button", { name: tr("nav.home") });
-    await waitFor(() => expect(home.querySelector("em")?.textContent).toBe("2"));
-    expect(home.getAttribute("aria-description")).toBe(tr("home.itemCount", { count: 2 }));
+    await act(async () => {
+      summaryRequest.resolve({
+        version: "1",
+        groups: {
+          pendingApproval: { count: approvals.length, entries: approvals },
+          pendingAnswer: { count: 1, entries: [asking] },
+          running: empty,
+          needsReview: empty,
+          failed: empty,
+          completed: empty,
+        },
+        coverage: { complete: true, sources: [] },
+        userTodos: {
+          count: 1,
+          entries: [
+            {
+              id: "todo",
+              workspaceId: "w1",
+              number: 1,
+              revision: 1,
+              kind: "action",
+              title: "Confirm the test result",
+              body: "Test body",
+              urgency: "normal",
+              source: { state: "active", sessionId: "lead" },
+              state: "open",
+              deferred: false,
+              createdAt: "2026-12-05T12:00:00Z",
+              updatedAt: "2026-12-05T12:01:00Z",
+            },
+          ],
+        },
+      });
+      await summaryRequest.promise;
+    });
+    const workbench = screen.getByRole("button", { name: tr("nav.workbench") });
+    expect(workbench.querySelector("em")?.textContent).toBe("99+");
+    expect(workbench.querySelector("em")?.classList.contains("workbench-pending-badge")).toBe(true);
+    expect(workbench.getAttribute("aria-description")).toBe(tr("home.itemCount", { count: 101 }));
   });
 
   it("exposes settings and remote connection actions directly in the activity bar", async () => {
@@ -519,12 +378,12 @@ describe("AppSidebar v8 navigation", () => {
     expect(useAppStore.getState().sidebarCollapsed).toBe(true);
   });
 
-  it("keeps quota in the footer in place of refresh and preserves navigation", async () => {
+  it("keeps the session directory mounted across workbench views and hides it on catalog", async () => {
     const user = userEvent.setup();
     const onNavigate = vi.fn();
     const { container, rerender } = render(
       <AppSidebar
-        active="sessions"
+        active="home"
         entries={createGlobalNavigation(0)}
         onNavigate={onNavigate}
         onSettings={() => undefined}
@@ -534,26 +393,37 @@ describe("AppSidebar v8 navigation", () => {
     );
     const sidebar = container.querySelector(".app-sidebar")!;
     expect(sidebar.classList.contains("app-sidebar-sessions")).toBe(true);
+    expect(directoryMounts.count).toBe(1);
     const primary = sidebar.querySelector(".activity-bar-navigation")!;
     const names = within(primary as HTMLElement)
       .getAllByRole("button")
       .map((button) => button.getAttribute("aria-label"));
-    expect(names).toEqual([
-      tr("sessions.nav"),
-      tr("nav.workspaces"),
-      tr("nav.catalog"),
-      tr("nav.insights"),
-    ]);
+    expect(names).toEqual([tr("nav.catalog"), tr("nav.insights")]);
     expect(
-      within(primary as HTMLElement).queryByRole("button", { name: tr("nav.agents") }),
+      within(primary as HTMLElement).queryByRole("button", { name: tr("sessions.nav") }),
     ).toBeNull();
-    const sessions = screen.getByRole("button", { name: tr("sessions.nav") });
-    expect(sessions.getAttribute("aria-current")).toBe("page");
-    expect(sessions.getAttribute("aria-keyshortcuts")).toBe(
+    expect(
+      within(primary as HTMLElement).queryByRole("button", { name: tr("nav.workspaces") }),
+    ).toBeNull();
+    const catalog = screen.getByRole("button", { name: tr("nav.catalog") });
+    expect(catalog.getAttribute("aria-keyshortcuts")).toBe(
       currentAppPlatform() === "macos" ? "Meta+2" : "Control+2",
     );
     expect(within(sidebar as HTMLElement).getByText("Example session")).toBeTruthy();
-    expect(screen.getByRole("button", { name: tr("nav.catalog") })).toBeTruthy();
+
+    // Switching right-pane workbench subviews keeps the exact same SessionDirectory mount.
+    rerender(
+      <AppSidebar
+        active="home"
+        entries={createGlobalNavigation(0)}
+        onNavigate={onNavigate}
+        onSettings={() => undefined}
+        collapsed={false}
+        context={{ kind: "sessions" }}
+      />,
+    );
+    expect(directoryMounts.count).toBe(1);
+
     const footer = sidebar.querySelector(".activity-bar-footer")!;
     const quota = within(footer as HTMLElement).getByRole("button", { name: tr("nav.quota") });
     expect(footer.querySelector("button")).toBe(quota);
@@ -562,8 +432,6 @@ describe("AppSidebar v8 navigation", () => {
     await user.click(quota);
     expect(onNavigate).toHaveBeenCalledWith("quota");
     expect(screen.getByRole("button", { name: tr("nav.insights") })).toBeTruthy();
-    await user.click(sessions);
-    expect(onNavigate).toHaveBeenCalledWith("sessions");
     rerender(
       <AppSidebar
         active="catalog"
@@ -602,7 +470,9 @@ describe("AppSidebar v8 navigation", () => {
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
         <AppSidebar
           active="home"
-          entries={[{ id: "home", label: "nav.home", icon: () => null, shortcut: "navigate-home" }]}
+          entries={[
+            { id: "home", label: "nav.workbench", icon: () => null, shortcut: "navigate-home" },
+          ]}
           onNavigate={() => undefined}
           onSettings={() => undefined}
           collapsed={false}
@@ -612,9 +482,9 @@ describe("AppSidebar v8 navigation", () => {
     );
 
     expect(container.querySelectorAll("kbd")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "Home" }).getAttribute("aria-keyshortcuts")).toBe(
-      "Control+1",
-    );
+    expect(
+      screen.getByRole("button", { name: tr("nav.workbench") }).getAttribute("aria-keyshortcuts"),
+    ).toBe("Control+1");
   });
 
   it("only exposes agent filters backed by installation metadata", () => {
@@ -1006,7 +876,7 @@ describe("AppSidebar v8 navigation", () => {
 
       const workerButton = screen.getByRole("button", { name: "Worker (2)" });
       expect(document.activeElement).not.toBe(workerButton);
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Home" }));
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Workbench" }));
     } finally {
       raf.restore();
       rects.mockRestore();
@@ -1068,7 +938,7 @@ describe("AppSidebar v8 navigation", () => {
 
       const workerButton = screen.getByRole("button", { name: "Worker (2)" });
       expect(document.activeElement).not.toBe(workerButton);
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Home" }));
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Workbench" }));
     } finally {
       raf.restore();
       rects.mockRestore();

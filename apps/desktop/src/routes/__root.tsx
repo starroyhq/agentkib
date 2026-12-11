@@ -5,7 +5,7 @@ import { useI18n } from "@/core/useI18n";
 import { GlobalSearchDialog } from "@/features/app/GlobalSearchDialog";
 import { AppNavigationProvider } from "@/features/app/AppNavigationContext";
 import { appSearchSchema } from "@/features/app/app-search-schema";
-import { routeFromMatches, type AppSearch } from "@/features/app/app-route";
+import { isWorkbenchRoute, routeFromMatches, type AppSearch } from "@/features/app/app-route";
 import { AppRuntimeBridge } from "@/features/app/AppRuntimeBridge";
 import { SidebarPanelProvider } from "@/features/app/SidebarPanel";
 import { ShortcutHelpDialog } from "@/features/app/ShortcutHelpDialog";
@@ -41,8 +41,8 @@ function RootLayout() {
     onToggleSidebar: () => {
       if (route.kind === "settings") return;
       if (
-        route.kind !== "global" ||
-        ["workspaces", "agents", "sessions", "catalog"].includes(route.page)
+        isWorkbenchRoute(route) ||
+        (route.kind === "global" && ["agents", "catalog"].includes(route.page))
       ) {
         setSidebarCollapsed((value) => !value);
       }
@@ -78,6 +78,7 @@ function RootLayout() {
             onNavigate={app.navigateGlobal}
             onOpenWorkspace={(workspace) => void app.openWorkspace(workspace)}
             onOpenSession={(session) => {
+              useSessionViewStore.getState().setCreatingConversation(false);
               useSessionViewStore.getState().revealSession(session);
               app.navigateGlobal("sessions", false, { sessionId: session.id });
             }}

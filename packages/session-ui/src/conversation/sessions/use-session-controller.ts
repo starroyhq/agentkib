@@ -170,7 +170,7 @@ import {
   type InteractionIdentity,
   type InteractionOperation,
 } from "../../interaction-outcomes";
-import type { SessionPlatform } from "../../session-platform";
+import { retainedReadingPosition, type SessionPlatform } from "../../session-platform";
 import type {
   ControllerBindings,
   ControllerWords,
@@ -224,6 +224,10 @@ export function useSessionController<Words extends ControllerWords>(
   const canRetainPage = useCallback(
     () => !retention || selectedWindowRevision.current === retention.revision,
     [retention],
+  );
+  const readingPosition = useMemo(
+    () => retainedReadingPosition(retention, canRetainPage),
+    [retention, canRetainPage],
   );
   const warmNavigation = useRef<WarmSessionNavigation>({});
   const [selectionVisit, setSelectionVisit] = useState(0);
@@ -2783,6 +2787,7 @@ export function useSessionController<Words extends ControllerWords>(
     setHistoryReferences,
     resourceDraft,
     attachmentDrafts: retention?.attachmentDrafts ?? localAttachmentDrafts,
+    readingPosition,
     addHistoryReference,
     usageEpoch,
     settingsObservation,

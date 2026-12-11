@@ -1,22 +1,14 @@
 /**
  * Single source of truth for primary desktop navigation routes and their keyboard shortcuts.
- * `⌘1`–`⌘6` follow the sidebar from top to bottom, with Quota at its foot last.
+ * `⌘1`–`⌘4` follow the rail from top to bottom, with Quota at its foot last.
  */
-export type GlobalNavigationRouteId =
-  | "home"
-  | "sessions"
-  | "workspaces"
-  | "catalog"
-  | "quota"
-  | "insights";
+export type GlobalNavigationRouteId = "home" | "catalog" | "insights" | "quota";
 
 export type GlobalNavigationShortcutId =
   | "navigate-home"
-  | "navigate-sessions"
-  | "navigate-workspaces"
   | "navigate-catalog"
-  | "navigate-quota"
-  | "navigate-insights";
+  | "navigate-insights"
+  | "navigate-quota";
 
 export interface GlobalNavigationRoute {
   readonly id: GlobalNavigationRouteId;
@@ -29,44 +21,30 @@ export interface GlobalNavigationRoute {
 export const globalNavigationRoutes: readonly GlobalNavigationRoute[] = [
   {
     id: "home",
-    label: "nav.home",
+    label: "nav.workbench",
     shortcutId: "navigate-home",
     shortcutKey: "1",
-    nativeMac: true,
-  },
-  {
-    id: "sessions",
-    label: "sessions.nav",
-    shortcutId: "navigate-sessions",
-    shortcutKey: "2",
-    nativeMac: true,
-  },
-  {
-    id: "workspaces",
-    label: "nav.workspaces",
-    shortcutId: "navigate-workspaces",
-    shortcutKey: "3",
     nativeMac: true,
   },
   {
     id: "catalog",
     label: "nav.catalog",
     shortcutId: "navigate-catalog",
-    shortcutKey: "4",
-    nativeMac: true,
-  },
-  {
-    id: "quota",
-    label: "nav.quota",
-    shortcutId: "navigate-quota",
-    shortcutKey: "6",
+    shortcutKey: "2",
     nativeMac: true,
   },
   {
     id: "insights",
     label: "nav.insights",
     shortcutId: "navigate-insights",
-    shortcutKey: "5",
+    shortcutKey: "3",
+    nativeMac: true,
+  },
+  {
+    id: "quota",
+    label: "nav.quota",
+    shortcutId: "navigate-quota",
+    shortcutKey: "4",
     nativeMac: true,
   },
 ];

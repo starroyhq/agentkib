@@ -4,6 +4,7 @@ import {
   createSessionMenuCapabilitiesCache,
   createWarmSessionStreamPool,
   warmSessionAuthority,
+  type TranscriptReadingPosition,
 } from "@agentkib/session-ui";
 import type {
   Access,
@@ -31,6 +32,8 @@ export function createDesktopWarmSessionStreamPool(client: WebClient) {
   return createWarmSessionStreamPool(client, 1);
 }
 
+const MAX_RETAINED_TRANSCRIPT_POSITIONS = 50;
+
 function createWindowConversation() {
   const client = createDesktopConversationClient();
   const warmStreams = createDesktopWarmSessionStreamPool(client);
@@ -39,6 +42,7 @@ function createWindowConversation() {
   const menuCapabilitiesCache = createSessionMenuCapabilitiesCache();
   // Keep unsent text until the user clears it or the window's scope changes.
   const drafts = new Map<string, string>();
+  const transcriptPositions = new Map<string, TranscriptReadingPosition>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
@@ -63,8 +67,21 @@ function createWindowConversation() {
       else drafts.delete(id);
       notify();
     },
+    getTranscriptPosition(id: string) {
+      return transcriptPositions.get(id);
+    },
+    setTranscriptPosition(id: string, position: TranscriptReadingPosition | undefined) {
+      transcriptPositions.delete(id);
+      if (!position) return;
+      transcriptPositions.set(id, position);
+      if (transcriptPositions.size > MAX_RETAINED_TRANSCRIPT_POSITIONS) {
+        const oldest = transcriptPositions.keys().next().value;
+        if (oldest !== undefined) transcriptPositions.delete(oldest);
+      }
+    },
     clearPresentation() {
       drafts.clear();
+      transcriptPositions.clear();
       attachmentDrafts.clear();
       menuCapabilitiesCache.clear();
       activeLive = undefined;

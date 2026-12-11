@@ -7,6 +7,7 @@ import { Button } from "@agentkib/ui/button";
 import { useNavigate } from "@tanstack/react-router";
 import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
 import { api } from "@/core/api";
+import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionHub } from "./SessionHubContext";
 import { useSessionViewStore } from "./session-view-store";
@@ -15,6 +16,7 @@ import { withAsyncCleanup } from "@/lib/utils";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { DesktopConversationPane } from "./DesktopConversationPane";
 import { NewSessionPane } from "./new-session/NewSessionPane";
+import { WorkbenchOverview } from "@/features/home/WorkbenchOverview";
 import { SessionNotice as Notice } from "./SessionNotice";
 import {
   startDesktopNewSession,
@@ -27,11 +29,12 @@ import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
 export function SessionHubPage() {
   const { localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
+  const appNav = useOptionalAppNavigationContext();
   const navigate = useNavigate();
   const entry = useDesktopNewSessionEntry(hub);
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selected = hub.selected;
-  const showNewSession = entry.state === "ready" && (!selected || creating);
+  const showNewSession = entry.state === "ready" && creating;
   useEffect(() => {
     const key = getShortcutDefinition("new-session");
     const onKeyDown = (event: KeyboardEvent) => {
@@ -45,11 +48,15 @@ export function SessionHubPage() {
       )
         return;
       event.preventDefault();
-      startDesktopNewSession({ selected, select: hub.select });
+      startDesktopNewSession({
+        selected,
+        select: hub.select,
+        guard: appNav?.app.leaveWorkspaceIfActive,
+      });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [entry.state, selected, hub.select]);
+  }, [entry.state, selected, hub.select, appNav]);
   const continuation = useSessionViewStore((state) => state.historyContinuation);
   const continuationDialog = continuation ? (
     <SessionHistoryContinuationDialog request={continuation} />
@@ -72,7 +79,11 @@ export function SessionHubPage() {
     hub.selected?.workspace_id,
     hub.selected?.id,
   ]);
-  const { historyRef, loadEarlier } = useSessionHistoryScroll(sessionKey, history);
+  const { historyRef, loadEarlier } = useSessionHistoryScroll(
+    sessionKey,
+    history,
+    hub.selected?.remote ? undefined : hub.selected?.id,
+  );
   const viewingSession =
     hub.runtimeReady && !hub.workspacesLoading && hub.enabled && !creating && !hub.selected?.remote
       ? hub.selected?.id
@@ -147,11 +158,11 @@ export function SessionHubPage() {
             viewportRef={historyRef}
           />
         </div>
-      ) : entry.state === "workspaces-unavailable" ? (
+      ) : creating && entry.state === "workspaces-unavailable" ? (
         <SessionEntryState icon={CircleAlert} title={tr("sessions.directoryNotUpdated")}>
           <Button onClick={hub.retryWorkspaces}>{tr("sessions.retry")}</Button>
         </SessionEntryState>
-      ) : entry.state === "no-agent" ? (
+      ) : creating && entry.state === "no-agent" ? (
         <SessionEntryState icon={Bot} title={tr("sessions.noAvailableAgent")}>
           {hasDesktopConversation() && (
             <Button
@@ -163,8 +174,14 @@ export function SessionHubPage() {
             </Button>
           )}
         </SessionEntryState>
-      ) : (
+      ) : creating ? (
         <EmbeddedSessionLoading label={tr("sessions.loading")} />
+      ) : (
+        <div className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain">
+          <div className="mx-auto w-full max-w-[1500px] px-6 pb-10 pt-5 max-[640px]:px-4">
+            <WorkbenchOverview hub={hub} />
+          </div>
+        </div>
       )}
     </div>
   );

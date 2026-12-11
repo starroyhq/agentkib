@@ -50,6 +50,9 @@ vi.mock("./new-session/NewSessionComposer", () => ({
   ),
 }));
 vi.mock("./new-session/use-add-workspace", () => ({ useAddWorkspace: () => vi.fn() }));
+vi.mock("@/features/home/WorkbenchOverview", () => ({
+  WorkbenchOverview: () => <div data-testid="workbench-overview">Pending overview</div>,
+}));
 vi.mock("@/core/conversation-bridge", () => ({
   hasDesktopConversation: () => true,
   createDesktopConversationClient: () => ({}),
@@ -146,6 +149,7 @@ beforeEach(() => {
   mocks.controlled = [session("previous")];
   useAppStore.getState().setRuntime({ session_index_enabled: true } as RuntimeInfo);
   useSessionViewStore.getState().resetFilters();
+  useSessionViewStore.setState({ newSessionFocus: 0 });
   useSessionViewStore.getState().setCreatingConversation(true);
 });
 afterEach(() => {
@@ -259,14 +263,18 @@ describe("desktop creation selection handoff", () => {
       for (const changed of mocks.catalogListeners) changed();
     });
 
-  it("opens a new session from a cold visit only once the directory lists it", async () => {
+  it("opens a new session from an explicit new-session trigger only once the directory lists it", async () => {
     useSessionViewStore.getState().setCreatingConversation(false);
     mocks.refresh.mockImplementation(async () => mocks.controlled);
     const router = renderHub();
+    await act(async () => {
+      await router.load();
+    });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
     fireEvent.click(await screen.findByText("Start session"));
     await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
     // The sessions page drops a selection its directory cannot find, so nothing opens yet.
-    expect(useSessionViewStore.getState().creatingConversation).toBe(false);
+    expect(useSessionViewStore.getState().creatingConversation).toBe(true);
     expect(router.state.location.search).toEqual({});
     expect(screen.getByText("Start session")).toBeVisible();
     listCreated();
@@ -278,7 +286,7 @@ describe("desktop creation selection handoff", () => {
   });
 
   it("moves focus to the end of the existing draft on a repeated new-session shortcut", async () => {
-    useSessionViewStore.getState().setCreatingConversation(false);
+    useSessionViewStore.getState().setCreatingConversation(true);
     const router = renderHub();
     const input = (await screen.findByRole("textbox", {
       name: "First message",
@@ -286,9 +294,11 @@ describe("desktop creation selection handoff", () => {
     fireEvent.change(input, { target: { value: "Keep this draft" } });
     input.setSelectionRange(0, 0);
     fireEvent.keyDown(input, { key: "n", ctrlKey: true });
-    await waitFor(() => expect(input).toHaveFocus());
+    await waitFor(() => {
+      expect(input).toHaveFocus();
+      expect(input.selectionStart).toBe(input.value.length);
+    });
     expect(input).toHaveValue("Keep this draft");
-    expect(input.selectionStart).toBe(input.value.length);
     expect(router.state.location.search).toEqual({});
     expect(screen.getByRole("textbox", { name: "First message" })).toBe(input);
   });

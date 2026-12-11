@@ -3,6 +3,63 @@ import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "
 const NEAR_END = 96;
 const INPUT_WINDOW_MS = 500;
 
+export interface TranscriptReadingPosition {
+  following: boolean;
+  scrollTop: number;
+  anchorEventId?: string;
+  anchorOffset?: number;
+}
+
+export interface TranscriptReadingPositionStore {
+  read: (sessionId: string) => TranscriptReadingPosition | undefined;
+  write: (sessionId: string, position: TranscriptReadingPosition | undefined) => void;
+}
+
+export function captureTranscriptPosition(viewport: HTMLElement): TranscriptReadingPosition {
+  const viewportTop = viewport.getBoundingClientRect().top;
+  let anchorEventId: string | undefined;
+  let anchorOffset: number | undefined;
+  for (const node of viewport.querySelectorAll<HTMLElement>("[data-event-id]")) {
+    if (node.closest("[hidden]")) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > viewportTop) {
+      anchorEventId = node.dataset.eventId;
+      anchorOffset = rect.top - viewportTop;
+      break;
+    }
+  }
+  return {
+    following: false,
+    scrollTop: viewport.scrollTop,
+    ...(anchorEventId !== undefined ? { anchorEventId, anchorOffset } : {}),
+  };
+}
+
+export function applyTranscriptPosition(
+  viewport: HTMLElement,
+  position: TranscriptReadingPosition,
+): boolean {
+  const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+  if (position.anchorEventId) {
+    const target = Array.from(viewport.querySelectorAll<HTMLElement>("[data-event-id]")).find(
+      (node) => node.dataset.eventId === position.anchorEventId && !node.closest("[hidden]"),
+    );
+    if (target) {
+      const rect = target.getBoundingClientRect();
+      if (rect.height > 0) {
+        const viewportTop = viewport.getBoundingClientRect().top;
+        const nextTop =
+          viewport.scrollTop + (rect.top - viewportTop - (position.anchorOffset ?? 0));
+        viewport.scrollTop = Math.max(0, Math.min(nextTop, maxScroll));
+        return true;
+      }
+    }
+  }
+  if (maxScroll <= 0 && position.scrollTop > 0) return false;
+  viewport.scrollTop = Math.max(0, Math.min(position.scrollTop, maxScroll));
+  return true;
+}
+
 /** Follow is reader intent, not a conclusion drawn from layout-generated scrolls. */
 export function useTranscriptFollow({
   viewportRef,
@@ -10,21 +67,35 @@ export function useTranscriptFollow({
   enabled,
   layoutVersion,
   onFollowingChange,
+  historyReady = true,
+  sourceJumpActive = false,
+  readingPosition,
 }: {
   viewportRef: RefObject<HTMLElement | null>;
   sessionId: string | undefined;
   enabled: boolean;
   layoutVersion: readonly unknown[];
   onFollowingChange?: (following: boolean) => void;
+  historyReady?: boolean;
+  sourceJumpActive?: boolean;
+  readingPosition?: TranscriptReadingPositionStore;
 }) {
   const following = useRef(true);
   const frame = useRef<number | null>(null);
   const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputUntil = useRef(0);
+  const initializedSession = useRef<string | undefined>(undefined);
   const previousSession = useRef(sessionId);
   const previousLayout = useRef<readonly unknown[]>([]);
   const notify = useRef(onFollowingChange);
   const active = useRef(enabled);
+  const readingPositionRef = useRef(readingPosition);
+  const historyReadyRef = useRef(historyReady);
+  const sourceJumpActiveRef = useRef(sourceJumpActive);
+  const pendingRestore = useRef<{
+    sessionId: string;
+    position: TranscriptReadingPosition;
+  } | null>(null);
   const [content, contentRef] = useState<HTMLDivElement | null>(null);
   const [bottomState, setBottomState] = useState({ sessionId, enabled, away: false });
   if (bottomState.sessionId !== sessionId || bottomState.enabled !== enabled)
@@ -52,6 +123,34 @@ export function useTranscriptFollow({
     settleTimer.current = null;
     inputUntil.current = 0;
   }, []);
+  const persistPosition = useCallback(
+    (nextFollowing: boolean) => {
+      if (!sessionId || pendingRestore.current || !historyReadyRef.current) return;
+      if (nextFollowing) {
+        readingPositionRef.current?.write(sessionId, undefined);
+        return;
+      }
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      readingPositionRef.current?.write(sessionId, captureTranscriptPosition(viewport));
+    },
+    [sessionId, viewportRef],
+  );
+  const tryRestore = useCallback(() => {
+    const pending = pendingRestore.current;
+    if (!pending || pending.sessionId !== sessionId) return false;
+    if (sourceJumpActiveRef.current) {
+      pendingRestore.current = null;
+      return false;
+    }
+    if (!active.current || !historyReadyRef.current) return false;
+    const viewport = viewportRef.current;
+    if (!viewport) return false;
+    if (!applyTranscriptPosition(viewport, pending.position)) return false;
+    pendingRestore.current = null;
+    updateBottomState();
+    return true;
+  }, [sessionId, updateBottomState, viewportRef]);
   const setFollowing = useCallback((value: boolean) => {
     if (following.current === value) return;
     following.current = value;
@@ -73,31 +172,59 @@ export function useTranscriptFollow({
     });
   }, [updateBottomState, viewportRef]);
   const pause = useCallback(() => {
+    pendingRestore.current = null;
     cancelFrame();
     cancelInput();
     setFollowing(false);
-  }, [cancelFrame, cancelInput, setFollowing]);
+    persistPosition(false);
+  }, [cancelFrame, cancelInput, persistPosition, setFollowing]);
   const resume = useCallback(() => {
+    pendingRestore.current = null;
     cancelInput();
     setFollowing(true);
+    persistPosition(true);
     schedule();
-  }, [cancelInput, schedule, setFollowing]);
+  }, [cancelInput, persistPosition, schedule, setFollowing]);
 
   useLayoutEffect(() => {
     notify.current = onFollowingChange;
     active.current = enabled;
+    readingPositionRef.current = readingPosition;
+    historyReadyRef.current = historyReady;
+    sourceJumpActiveRef.current = sourceJumpActive;
+    if (sourceJumpActive && pendingRestore.current?.sessionId === sessionId) {
+      pendingRestore.current = null;
+    }
     if (!enabled) {
       cancelFrame();
       cancelInput();
     }
-    if (previousSession.current !== sessionId) {
+    if (initializedSession.current !== sessionId) {
       cancelFrame();
       cancelInput();
+      initializedSession.current = sessionId;
       previousSession.current = sessionId;
       previousLayout.current = [];
-      setFollowing(true);
+      const saved = !sourceJumpActive && sessionId ? readingPosition?.read(sessionId) : undefined;
+      if (saved && !saved.following) {
+        pendingRestore.current = { sessionId: sessionId!, position: saved };
+        setFollowing(false);
+      } else {
+        pendingRestore.current = null;
+        setFollowing(true);
+      }
     }
-  }, [cancelFrame, cancelInput, enabled, onFollowingChange, sessionId, setFollowing]);
+  }, [
+    cancelFrame,
+    cancelInput,
+    enabled,
+    historyReady,
+    onFollowingChange,
+    readingPosition,
+    sessionId,
+    setFollowing,
+    sourceJumpActive,
+  ]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -109,6 +236,7 @@ export function useTranscriptFollow({
     let previousTop = viewport.scrollTop;
     const distance = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
     const intent = (up = false) => {
+      pendingRestore.current = null;
       cancelFrame();
       cancelInput();
       inputUntil.current = performance.now() + INPUT_WINDOW_MS;
@@ -147,6 +275,7 @@ export function useTranscriptFollow({
       }
       previousTop = top;
       updateBottomState();
+      persistPosition(following.current);
     };
     const wheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.deltaY === 0) return;
@@ -206,13 +335,20 @@ export function useTranscriptFollow({
     window.addEventListener("pointercancel", pointerup, { passive: true });
     const resized = () => {
       if (stopped) return;
+      if (tryRestore()) {
+        previousTop = viewport.scrollTop;
+        return;
+      }
       updateBottomState();
       schedule();
     };
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resized) : null;
     observer?.observe(viewport);
     if (content) observer?.observe(content);
-    if (following.current && performance.now() >= inputUntil.current) {
+    if (pendingRestore.current?.sessionId === sessionId) {
+      if (tryRestore()) previousTop = viewport.scrollTop;
+      else updateBottomState();
+    } else if (following.current && performance.now() >= inputUntil.current) {
       // Anchor synchronously before first paint so switching to a long session never flashes the top.
       const bottom = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
       if (Math.abs(viewport.scrollTop - bottom) > 0.5) viewport.scrollTop = bottom;
@@ -244,12 +380,18 @@ export function useTranscriptFollow({
     content,
     enabled,
     pause,
+    persistPosition,
     schedule,
     sessionId,
     setFollowing,
+    tryRestore,
     updateBottomState,
     viewportRef,
   ]);
+
+  useLayoutEffect(() => {
+    if (historyReady) tryRestore();
+  }, [historyReady, tryRestore]);
 
   // The list of render inputs can include pending local rows as well as native
   // events. A pending row need not advance the server's content version.
@@ -260,7 +402,11 @@ export function useTranscriptFollow({
       layoutVersion.some((value, index) => !Object.is(value, previous[index]))
     ) {
       previousLayout.current = layoutVersion;
-      if (!following.current) updateBottomState();
+      if (pendingRestore.current?.sessionId === sessionId) {
+        tryRestore();
+      } else if (!following.current) {
+        updateBottomState();
+      }
       schedule();
     }
   });

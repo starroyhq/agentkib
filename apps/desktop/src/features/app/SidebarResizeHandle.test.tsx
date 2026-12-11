@@ -72,12 +72,12 @@ describe("shared sidebar resize handle", () => {
       container
         .querySelector<HTMLElement>(".app-shell")
         ?.style.getPropertyValue("--sidebar-expanded-width"),
-    ).toBe("400px");
+    ).toBe("380px");
     rerender(shell(true));
-    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "400");
+    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "380");
     fireEvent.doubleClick(screen.getByRole("separator"));
-    await waitFor(() => expect(saveWidth).toHaveBeenLastCalledWith(270));
-    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "270");
+    await waitFor(() => expect(saveWidth).toHaveBeenLastCalledWith(274));
+    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "274");
   });
 
   it("previews a clamped drag and writes only on pointer release", async () => {
@@ -86,11 +86,11 @@ describe("shared sidebar resize handle", () => {
     fireEvent.pointerDown(handle, { button: 0, clientX: 250, pointerId: 1, isPrimary: true });
     expect(handle.setPointerCapture).toHaveBeenCalledWith(1);
     fireEvent.pointerMove(handle, { clientX: 900, pointerId: 1 });
-    expect(handle).toHaveAttribute("aria-valuenow", "400");
+    expect(handle).toHaveAttribute("aria-valuenow", "380");
     expect(container.querySelector(".app-shell")).toHaveClass("app-shell-sidebar-resizing");
     expect(saveWidth).not.toHaveBeenCalled();
     fireEvent.pointerUp(handle, { clientX: 900, pointerId: 1 });
-    await waitFor(() => expect(saveWidth).toHaveBeenCalledExactlyOnceWith(400));
+    await waitFor(() => expect(saveWidth).toHaveBeenCalledExactlyOnceWith(380));
     expect(container.querySelector(".app-shell")).not.toHaveClass("app-shell-sidebar-resizing");
   });
 
@@ -113,18 +113,18 @@ describe("shared sidebar resize handle", () => {
   it("hides for collapsed and drawer modes, and keeps the saved width when resizing the window", async () => {
     render(shell());
     await act(async () => {
-      await useSidebarWidthStore.getState().save(400);
+      await useSidebarWidthStore.getState().save(380);
     });
     act(() => useAppStore.getState().setSidebarCollapsed(true));
     expect(screen.queryByRole("separator")).toBeNull();
     act(() => useAppStore.getState().setSidebarCollapsed(false));
-    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "400");
+    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "380");
     act(() => resizeWindow(1024));
     expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "332");
     act(() => resizeWindow(900));
     expect(screen.queryByRole("separator")).toBeNull();
     act(() => resizeWindow(1440));
-    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "400");
+    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "380");
     expect(saveWidth).toHaveBeenCalledTimes(1);
   });
 

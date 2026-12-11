@@ -54,15 +54,15 @@ describe("optional boolean IPC validation", () => {
   });
 });
 describe("sidebar width IPC validation", () => {
-  it.each([250, 325, 400])("accepts integer %s", (width) => {
+  it.each([240, 274, 325, 380])("accepts integer %s", (width) => {
     expect(requireSidebarWidthPreference(width)).toBe(width);
   });
 
-  it.each([null, undefined, "300", 249, 401, 300.5, NaN, Infinity])(
+  it.each([null, undefined, "300", 239, 381, 400, 401, 300.5, NaN, Infinity])(
     "rejects invalid width %s",
     (width) => {
       expect(() => requireSidebarWidthPreference(width)).toThrow(
-        "sidebar width preference must be an integer between 250 and 400",
+        "sidebar width preference must be an integer between 240 and 380",
       );
     },
   );
@@ -106,6 +106,11 @@ describe("main window requests from the menu bar popover", () => {
     expect(requireMainWindowRequest({ page: "settings", settings_section: "remote" })).toEqual({
       page: "settings",
       settings_section: "remote",
+      configure_popover: false,
+    });
+    expect(requireMainWindowRequest({ page: "settings", settings_section: "storage" })).toEqual({
+      page: "settings",
+      settings_section: "storage",
       configure_popover: false,
     });
   });

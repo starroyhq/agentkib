@@ -8,6 +8,7 @@ import { changeLocale, formatDateTime, initializeI18n, tr } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { GlobalSettingsProps } from "./GlobalSettings";
 import { GlobalSettings } from "./GlobalSettings";
+import { SettingsSidebar } from "./SettingsSidebar";
 
 const noop = async () => undefined;
 const baseProps: GlobalSettingsProps = {
@@ -394,5 +395,18 @@ describe("GlobalSettings diagnostics health", () => {
     expect(
       screen.getByText("Detailed source diagnostics are unavailable in this runtime."),
     ).toBeTruthy();
+  });
+
+  it("exposes Disk usage in Settings sidebar and renders storage overview under the storage section", async () => {
+    const onSelect = vi.fn();
+    const sidebar = render(<SettingsSidebar active="general" onSelect={onSelect} />);
+    const storageNav = screen.getByRole("button", { name: tr("settings.section.storage") });
+    expect(storageNav).toBeTruthy();
+    fireEvent.click(storageNav);
+    expect(onSelect).toHaveBeenCalledWith("storage", undefined);
+    sidebar.unmount();
+
+    render(<GlobalSettings {...baseProps} section={"storage" as GlobalSettingsProps["section"]} />);
+    expect(screen.getByRole("heading", { name: tr("settings.section.storage") })).toBeTruthy();
   });
 });

@@ -27,7 +27,7 @@ describe("SettingsSidebar v9 navigation", () => {
     expect(screen.getByRole("button", { name: "Obsidian" })).toBeTruthy();
   });
 
-  it("shows eleven settings sections including Sessions and Notifications without a back entry", () => {
+  it("shows twelve settings sections including Sessions, Notifications, and Disk usage without a back entry", () => {
     const { container } = render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
         <SettingsSidebar active="general" onSelect={() => undefined} />
@@ -43,7 +43,8 @@ describe("SettingsSidebar v9 navigation", () => {
     expect(screen.getByRole("searchbox", { name: "Search settings…" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sessions" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Notifications" })).toBeTruthy();
-    expect(screen.getAllByRole("button")).toHaveLength(11);
+    expect(screen.getByRole("button", { name: "Disk usage" })).toBeTruthy();
+    expect(screen.getAllByRole("button")).toHaveLength(12);
     expect(screen.getByRole("button", { name: "Remote connections" })).toBeTruthy();
   });
 

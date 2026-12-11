@@ -1,22 +1,9 @@
-import { useDelayedBusy, useUserTodos } from "@agentkib/session-ui";
-import { SkeletonListRows } from "@/components/ui/skeleton-layouts";
+import "./workbench-shell.css";
 import { navigationStyles } from "@/components/navigationStyles";
 import { Button } from "@agentkib/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
-import {
-  Bot,
-  ChevronRight,
-  FolderGit2,
-  GitCompareArrows,
-  Menu,
-  MonitorSmartphone,
-  Settings,
-  SlidersHorizontal,
-  Split,
-  Star,
-  X,
-} from "lucide-react";
+import { Bot, Menu, MonitorSmartphone, Settings, SlidersHorizontal, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
 import { SidebarSearchButton } from "./SidebarSearchButton";
@@ -28,17 +15,15 @@ import {
   getShortcutDefinition,
   type ShortcutId,
 } from "@/core/keyboard-shortcuts";
-import type { QuotaSnapshot, WorkspaceSummary } from "@/core/types";
+import type { QuotaSnapshot } from "@/core/types";
 import { QuotaNavigationButton } from "@/features/quota/QuotaNavigationButton";
-import type { GlobalPage, Page } from "@/features/app/app-route";
+import type { GlobalPage } from "@/features/app/app-route";
 import { useRetainedScroll } from "@/features/app/useRetainedScroll";
 import { SidebarPanelTarget } from "@/features/app/SidebarPanel";
-import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import {
-  workspaceTaskEntries,
-  workspaceDevelopmentEntries,
-} from "@/features/workspace/workspace-navigation";
-import { workspaceTreeEntries, workspaceWorktreeLabel } from "@/features/workspace/workspace-tree";
+  formatWorkbenchPendingCount,
+  useWorkbenchPendingCount,
+} from "@/features/app/workbench-badge";
 import { SessionDirectory } from "@/features/sessions/SessionDirectory";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { RemoteConnectionPanel } from "@/features/remote/RemoteConnectionPanel";
@@ -79,26 +64,15 @@ export function AppSidebar(props: {
   searchOpen?: boolean;
   collapsed: boolean;
   context?: AppSidebarContext;
-  workspaces?: WorkspaceSummary[];
-  workspacesPending?: boolean;
-  workspacesError?: string;
-  onRetryWorkspaces?: () => void;
-  favoriteWorkspaceIds?: string[];
-  onOpenWorkspace?: (workspace: WorkspaceSummary, page?: Page) => void;
   onCollapsedChange?: (collapsed: boolean) => void;
-  activeWorkspaceId?: string;
-  workspacePage?: Page;
-  changeCount?: number;
-  onWorkspaceNavigate?: (page: Page) => void;
   secondary?: ReactNode;
   mobileDrawer?: { open: boolean; setOpen: (open: boolean) => void };
 }) {
   const { t: tr } = useTranslation();
   const { active, context, collapsed } = props;
-  const todos = useUserTodos();
-  const homeBadge = todos?.summary ? (todos.attentionCount ?? 0) + todos.summary.count : undefined;
-  const showWorkspaceLoading = useDelayedBusy(Boolean(props.workspacesPending));
-  const hasPanel = ["workspaces", "sessions", "agents", "catalog", "settings"].includes(active);
+  const workbenchBadge = useWorkbenchPendingCount();
+  const isWorkbenchPanel = active === "home" || active === "sessions" || active === "workspaces";
+  const hasPanel = isWorkbenchPanel || ["agents", "catalog", "settings"].includes(active);
   const [localMobileOpen, setLocalMobileOpen] = useState(false);
   const mobileOpen = props.mobileDrawer?.open ?? localMobileOpen;
   const setMobileOpen = props.mobileDrawer?.setOpen ?? setLocalMobileOpen;
@@ -117,20 +91,11 @@ export function AppSidebar(props: {
   const workerDrawerFocusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
   const handledDrawerFocusTickRef = useRef(workerDrawerFocusTick);
   const pendingDrawerFocusRef = useRef<"idle" | "expanding" | "waiting">("idle");
-  const expandedWorkspaces = useSidebarViewStore((state) => state.expandedWorkspaces);
-  const setWorkspaceExpanded = useSidebarViewStore((state) => state.setWorkspaceExpanded);
   const platform = currentAppPlatform();
 
   useEffect(() => {
     if (props.searchOpen || active === "settings") setMobileOpen(false);
   }, [active, props.searchOpen, setMobileOpen]);
-  useEffect(() => {
-    if (
-      props.activeWorkspaceId &&
-      !(props.activeWorkspaceId in useSidebarViewStore.getState().expandedWorkspaces)
-    )
-      setWorkspaceExpanded(props.activeWorkspaceId, true);
-  }, [props.activeWorkspaceId, setWorkspaceExpanded]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
@@ -297,7 +262,7 @@ export function AppSidebar(props: {
     };
   }, [workerDrawerFocusTick, collapsed, mobileOpen, active, desktopLayout]);
   const navigate = (page: GlobalPage) => {
-    const needsPanel = ["workspaces", "sessions", "agents", "catalog"].includes(page);
+    const needsPanel = ["home", "workspaces", "sessions", "agents", "catalog"].includes(page);
     if (needsPanel && active !== "settings") {
       // 窄窗口抽屉里面板本来就展开；只有桌面布局才需要（并持久化）展开偏好，
       // 否则在抽屉里点一下会悄悄改掉桌面端的折叠设置。
@@ -308,29 +273,8 @@ export function AppSidebar(props: {
   const panelTitle =
     active === "settings"
       ? tr("nav.settings")
-      : tr(props.entries.find((entry) => entry.id === active)?.label ?? "nav.workspaces");
-  const renderWorkspaceEntry = ({
-    page,
-    label,
-    icon: Icon,
-  }: (typeof workspaceTaskEntries)[number] | (typeof workspaceDevelopmentEntries)[number]) => (
-    <Button
-      key={page}
-      variant="bare"
-      size="content"
-      data-sidebar-navigate
-      className={cn(
-        navigationStyles.appSidebarItem,
-        "workspace-sidebar-child min-h-[34px] gap-2 py-[7px] px-2 text-xs!",
-        props.workspacePage === page && navigationStyles.appSidebarItemActive,
-      )}
-      aria-current={props.workspacePage === page ? "page" : undefined}
-      onClick={() => props.onWorkspaceNavigate?.(page)}
-    >
-      <Icon size={15} />
-      <span className="truncate">{tr(label)}</span>
-    </Button>
-  );
+      : tr(props.entries.find((entry) => entry.id === active)?.label ?? "nav.workbench");
+
   const renderActivityEntry = ({
     id,
     label,
@@ -340,7 +284,13 @@ export function AppSidebar(props: {
     shortcut,
   }: SidebarEntry<GlobalPage>) => {
     const translatedLabel = tr(label);
-    const shownBadge = id === "home" ? (homeBadge ?? badge) : badge;
+    const shownBadge = id === "home" ? (workbenchBadge ?? badge) : badge;
+    const badgeText =
+      id === "home"
+        ? formatWorkbenchPendingCount(shownBadge)
+        : shownBadge && shownBadge > 0
+          ? String(shownBadge)
+          : undefined;
     if (id === "quota")
       return (
         <QuotaNavigationButton
@@ -376,7 +326,9 @@ export function AppSidebar(props: {
                 shortcut ? ariaShortcut(getShortcutDefinition(shortcut), platform) : undefined
               }
               aria-controls={
-                ["workspaces", "sessions", "agents", "catalog"].includes(id) ? panelId : undefined
+                ["home", "workspaces", "sessions", "agents", "catalog"].includes(id)
+                  ? panelId
+                  : undefined
               }
               onClick={() => navigate(id)}
             >
@@ -399,16 +351,18 @@ export function AppSidebar(props: {
                 <Icon size={20} />
               )}
               <span className="sr-only">{translatedLabel}</span>
-              {!!shownBadge && (
+              {!!badgeText && (
                 <em
                   className={cn(
                     "activity-bar-badge absolute top-px right-0 min-w-[15px] h-[15px] px-[3px] rounded-[8px] text-[9px] leading-[15px] not-italic",
-                    id === "catalog"
-                      ? "bg-warning text-white"
-                      : "bg-sidebar-primary text-sidebar-primary-foreground",
+                    id === "home"
+                      ? "workbench-pending-badge"
+                      : id === "catalog"
+                        ? "bg-warning text-white"
+                        : "bg-sidebar-primary text-sidebar-primary-foreground",
                   )}
                 >
-                  {shownBadge}
+                  {badgeText}
                 </em>
               )}
             </Button>
@@ -454,7 +408,7 @@ export function AppSidebar(props: {
         aria-label={mobileOpen ? tr("common.primaryNavigation") : undefined}
         className={cn(
           "app-sidebar app-sidebar-dual",
-          active === "sessions" && "app-sidebar-sessions",
+          isWorkbenchPanel && "app-sidebar-sessions",
           collapsed && "app-sidebar-panel-collapsed",
           !hasPanel && "app-sidebar-no-panel",
           mobileOpen && "app-sidebar-open",
@@ -475,6 +429,7 @@ export function AppSidebar(props: {
               className="activity-bar-search"
             />
           )}
+          <div className="activity-bar-separator" role="presentation" aria-hidden="true" />
           <nav
             className="activity-bar-navigation flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto [scrollbar-width:none]"
             aria-label={tr("common.primaryNavigation")}
@@ -550,7 +505,7 @@ export function AppSidebar(props: {
           inert={!hasPanel || (collapsed && !mobileOpen)}
         >
           <div className="app-sidebar-content">
-            {active !== "sessions" && (
+            {!isWorkbenchPanel && (
               <div className="app-sidebar-header">
                 <h2 className="context-sidebar-title m-0 px-2 text-[14px] font-[650] text-sidebar-foreground">
                   {panelTitle}
@@ -561,174 +516,9 @@ export function AppSidebar(props: {
               ref={scrollRef}
               className={cn(
                 "context-sidebar-scroll",
-                active === "sessions" && "flex flex-col !overflow-hidden !px-0",
+                isWorkbenchPanel && "flex flex-col !overflow-hidden !px-0",
               )}
             >
-              {active === "workspaces" && (
-                <nav
-                  className="workspace-sidebar-directory grid gap-1.5"
-                  aria-label={tr("sidebar.allWorkspaces")}
-                >
-                  {workspaceTreeEntries(props.workspaces ?? []).map(({ workspace, primary }) => {
-                    const selected = props.activeWorkspaceId === workspace.id;
-                    const expanded = expandedWorkspaces[workspace.id] ?? selected;
-                    // A worktree sits under its main checkout and says whose it is.
-                    const worktreeText = workspaceWorktreeLabel(workspace, primary, tr);
-                    return (
-                      <div
-                        key={workspace.id}
-                        className={cn("workspace-sidebar-group", primary && "ml-4")}
-                        data-worktree-of={primary?.id}
-                      >
-                        <div
-                          className={cn(
-                            "workspace-sidebar-row flex items-center rounded-[8px]",
-                            selected &&
-                              "workspace-sidebar-row-active bg-[color-mix(in_srgb,var(--sidebar-accent)_50%,transparent)]",
-                          )}
-                        >
-                          <Button
-                            variant="bare"
-                            size="content"
-                            className="workspace-sidebar-toggle grid w-[22px] h-9 flex-[0_0_22px] place-items-center text-muted-foreground rounded-[6px] [&_svg]:transition-transform [&_svg]:duration-160 [&_svg]:ease-[ease] motion-reduce:[&_svg]:transition-none"
-                            aria-label={tr(
-                              expanded ? "sidebar.collapseWorkspace" : "sidebar.expandWorkspace",
-                              { name: workspace.name },
-                            )}
-                            aria-expanded={expanded}
-                            onClick={() => setWorkspaceExpanded(workspace.id, !expanded)}
-                          >
-                            <ChevronRight size={14} className={cn(expanded && "rotate-90")} />
-                          </Button>
-                          <Button
-                            variant="bare"
-                            size="content"
-                            className={cn(
-                              navigationStyles.appSidebarItem,
-                              "workspace-sidebar-name min-w-0 gap-[7px] pl-0.5 pr-1.5",
-                            )}
-                            data-sidebar-navigate
-                            title={
-                              worktreeText ? `${workspace.name}\n${worktreeText}` : workspace.name
-                            }
-                            aria-description={worktreeText ?? undefined}
-                            onClick={() => {
-                              setWorkspaceExpanded(workspace.id, selected ? !expanded : true);
-                              if (!selected) props.onOpenWorkspace?.(workspace);
-                            }}
-                          >
-                            {worktreeText ? (
-                              <Split
-                                size={16}
-                                aria-hidden="true"
-                                className={cn(
-                                  workspace.checkout?.status === "deleted" && "opacity-45",
-                                )}
-                              />
-                            ) : (
-                              <FolderGit2 size={16} />
-                            )}
-                            <span className="min-w-0 flex-1 truncate text-left">
-                              {workspace.name}
-                            </span>
-                            {workspace.status === "attention" && (
-                              <span
-                                className="app-sidebar-status-dot size-[0.4375rem] shrink-0 rounded-full bg-[var(--amber)]"
-                                aria-label={tr("status.workspace.attention")}
-                              />
-                            )}
-                            {props.favoriteWorkspaceIds?.includes(workspace.id) && (
-                              <Star size={12} className="fill-current opacity-60" />
-                            )}
-                          </Button>
-                        </div>
-                        {expanded && (
-                          <div className="workspace-sidebar-children grid gap-0.5 mt-1 mb-2 ml-2.5 pl-2.5 border-l border-sidebar-border">
-                            {selected ? (
-                              <>
-                                {workspaceTaskEntries.map(renderWorkspaceEntry)}
-                                <div className="workspace-sidebar-divider mx-2 my-1 border-t border-sidebar-border" />
-                                {workspaceDevelopmentEntries.map(renderWorkspaceEntry)}
-                                {(!!props.changeCount || props.workspacePage === "changes") && (
-                                  <Button
-                                    variant="bare"
-                                    size="content"
-                                    data-sidebar-navigate
-                                    className={cn(
-                                      navigationStyles.appSidebarItem,
-                                      "workspace-sidebar-child min-h-[34px] gap-2 py-[7px] px-2 text-xs!",
-                                      props.workspacePage === "changes" &&
-                                        navigationStyles.appSidebarItemActive,
-                                    )}
-                                    aria-current={
-                                      props.workspacePage === "changes" ? "page" : undefined
-                                    }
-                                    onClick={() => props.onWorkspaceNavigate?.("changes")}
-                                  >
-                                    <GitCompareArrows size={15} />
-                                    <span>{tr("nav.changes")}</span>
-                                    {!!props.changeCount && (
-                                      <em className="app-sidebar-item-badge grid min-w-5 h-5 place-items-center rounded-[0.4375rem] bg-sidebar-primary px-[0.3rem] text-sidebar-primary-foreground text-[0.6875rem] tabular-nums font-[650] leading-none">
-                                        {props.changeCount}
-                                      </em>
-                                    )}
-                                  </Button>
-                                )}
-                              </>
-                            ) : (
-                              [...workspaceTaskEntries, ...workspaceDevelopmentEntries].map(
-                                ({ page, label, icon: Icon }) => (
-                                  <Button
-                                    key={page}
-                                    variant="bare"
-                                    size="content"
-                                    data-sidebar-navigate
-                                    className={cn(
-                                      navigationStyles.appSidebarItem,
-                                      "workspace-sidebar-child min-h-[34px] gap-2 py-[7px] px-2 text-xs!",
-                                    )}
-                                    onClick={() => props.onOpenWorkspace?.(workspace, page)}
-                                  >
-                                    <Icon size={15} />
-                                    {tr(label)}
-                                  </Button>
-                                ),
-                              )
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {!props.workspaces?.length && showWorkspaceLoading && (
-                    <div role="status" aria-label={tr("common.loading")}>
-                      <SkeletonListRows count={4} compact />
-                    </div>
-                  )}
-                  {!props.workspaces?.length && props.workspacesError && (
-                    <div className="grid justify-items-start gap-2 px-3 py-4">
-                      <p role="alert" className="text-sm text-destructive-text">
-                        {props.workspacesError}
-                      </p>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        type="button"
-                        onClick={props.onRetryWorkspaces}
-                      >
-                        {tr("errors.retryPage")}
-                      </Button>
-                    </div>
-                  )}
-                  {!props.workspaces?.length &&
-                    !props.workspacesPending &&
-                    !props.workspacesError && (
-                      <p className="px-3 py-6 text-sm text-muted-foreground">
-                        {tr("sidebar.noWorkspaces")}
-                      </p>
-                    )}
-                </nav>
-              )}
               {context?.kind === "agents" && (
                 <div className="app-sidebar-group grid gap-0.5 agent-sidebar-filters mb-3">
                   {agentFilters.map(([id, label]) => (
@@ -751,7 +541,7 @@ export function AppSidebar(props: {
                   ))}
                 </div>
               )}
-              {active === "sessions" && (
+              {isWorkbenchPanel && (
                 <div className="app-sidebar-session-directory min-h-0 flex flex-1 flex-col mt-0 border-t-0">
                   <SessionDirectory />
                 </div>

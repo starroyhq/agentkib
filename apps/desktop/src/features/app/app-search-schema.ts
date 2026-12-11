@@ -46,6 +46,7 @@ export const appSearchSchema = z.object({
       "remote",
       "integrations",
       "privacy",
+      "storage",
       "diagnostics",
     ] satisfies SettingsSection[])
     .optional()

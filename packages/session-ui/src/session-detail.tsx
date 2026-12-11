@@ -24,10 +24,11 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
-import { useTranscriptFollow } from "./use-transcript-follow";
+import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import type { SessionIndexEntry } from "./session-index-source";
 import { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
+import { useUserTodos } from "./user-todo/use-user-todos";
 
 type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   loading: string;
@@ -43,6 +44,7 @@ export interface SessionDetailProps {
   jumpLabel: string;
   sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
+  readingPosition?: TranscriptReadingPositionStore;
   history: {
     page?: ConversationEventPage | null;
     live?:
@@ -119,6 +121,7 @@ export function SessionDetail({
   jumpLabel,
   sourceJumpEnabled,
   viewportRef,
+  readingPosition,
   history,
   operations,
   beforeTranscript,
@@ -192,10 +195,17 @@ export function SessionDetail({
           ? undefined
           : live.streamText
       : undefined;
+  const todos = useUserTodos();
+  const sourceJumpActive = Boolean(
+    sourceJumpEnabled && todos?.sourceJump?.turnId && todos.sourceJump.sessionId === sessionId,
+  );
   const { awayFromBottom, contentRef, pause, resume } = useTranscriptFollow({
     viewportRef,
     sessionId,
     enabled: true,
+    historyReady: Boolean(page && page.events.length > 0),
+    sourceJumpActive,
+    readingPosition,
     layoutVersion: [
       page?.events,
       liveStreamText,

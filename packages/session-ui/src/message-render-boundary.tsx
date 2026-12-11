@@ -12,6 +12,7 @@ export class MessageRenderBoundary extends Component<
   }
 
   render() {
+    // Plaintext fallback for a failed message render.
     return this.state.failed ? this.props.errorContent : this.props.children;
   }
 }

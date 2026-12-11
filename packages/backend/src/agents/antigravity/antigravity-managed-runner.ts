@@ -9,7 +9,7 @@ import {
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
-import { antigravityTurnFailure } from "./antigravity-turn-failure";
+import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -659,8 +659,11 @@ export class AntigravityManagedRunner {
       if (!event) throw new Error(`Antigravity ACP ${method} timed out`);
       if (event.type === "response" && event.id === id) {
         if (event.method !== method) throw new Error("Antigravity ACP response method mismatch");
-        if (event.error)
+        if (event.error) {
+          const refusal = antigravityAttachFailure(method, event.error.code);
+          if (refusal) throw new AcpUndispatchedError(refusal);
           throw new Error(`Antigravity ACP ${method} failed: ${event.error.message}`);
+        }
         return event.result;
       }
       this.#apply(event, true);

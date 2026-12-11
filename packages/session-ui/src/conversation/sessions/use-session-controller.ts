@@ -31,7 +31,6 @@ import {
   recordRefreshedHistory,
   historyBeforeRefresh,
   isOlderSourcePage,
-  mergeRefreshedHistoryEvents,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -100,14 +99,7 @@ import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   cacheConversationPage,
   createTranscriptPageCache,
-  oldestIncompleteHistoryTurn,
-  mergeLatestHistoryWarnings,
-  mergeLatestPage,
-  mergeOpeningHistory,
-  mergeOrderedPersistedHistory,
-  retainHistoryForSource,
   observeNativeHistorySource,
-  mergeNativeCoverage,
   hasAppliedNewerHistory,
   type NativeCoverage,
   createHistoryPagination,
@@ -118,6 +110,14 @@ import {
   subscribeSessionInvalidation,
 } from "@agentkib/conversation-state";
 import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
+import {
+  historyPageState,
+  mergeRefreshedHistoryPage,
+  projectOpeningHistoryPage,
+  retainHistoryPageState,
+  withHistoryCoverage,
+  type HistoryPageState,
+} from "./session-history-projection";
 import {
   applyCatalogReadState,
   applyScopedCatalogPatch,
@@ -280,11 +280,8 @@ export function useSessionController<Words extends ControllerWords>(
     [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
-    [{ page, historyDetailTurnId, historyPaginationReady }, publishPage] = useState<{
-      page?: ConversationEventPage;
-      historyDetailTurnId?: string;
-      historyPaginationReady: boolean;
-    }>({ historyPaginationReady: false }),
+    [{ page, historyDetailTurnId, historyPaginationReady }, publishPage] =
+      useState<HistoryPageState>({ historyPaginationReady: false }),
     [loadingEarlier, setLoadingEarlier] = useState(false),
     [live, publishLive] = useState<Live>(),
     [controlReady, publishControlReady] = useState(false),
@@ -422,15 +419,8 @@ export function useSessionController<Words extends ControllerWords>(
       earlierFlight.current = undefined;
       setLoadingEarlier(false);
     }
-    const detailTurnId = pagination && oldestIncompleteHistoryTurn(next, pagination);
-    const historyPaginationReady = pagination?.initialized === true;
-    publishPage((state) =>
-      state.page === next &&
-      state.historyDetailTurnId === detailTurnId &&
-      state.historyPaginationReady === historyPaginationReady
-        ? state
-        : { page: next, historyDetailTurnId: detailTurnId, historyPaginationReady },
-    );
+    const nextState = historyPageState(next, pagination);
+    publishPage((state) => retainHistoryPageState(state, nextState));
   }, []);
   // The byte- and count-bounded cache fills the reader while its fresh history loads.
   const [pageCache] = useState(
@@ -1295,52 +1285,29 @@ export function useSessionController<Words extends ControllerWords>(
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
               const sameDelivery = delivered === liveDelivery.current;
-              const {
-                page: history,
-                changedSource,
-                previousItems,
-                direction,
-              } = historyBeforeRefresh(coverage, previous, rawHistory, sameDelivery, attempt);
-              // Admission contention does not invalidate loaded history. A
-              // bounded latest page can begin with a history-only tool result,
-              // so a missing overlap cannot justify dropping earlier pages.
-              const merged =
-                preserveHistory || changedSource || coverage.preserveItemsOutsideCoverage
-                  ? {
-                      ...history,
-                      events: mergeOrderedPersistedHistory(
-                        previousItems,
-                        history.events,
-                        direction,
-                        nativeCoverage.current.preserveItemsOutsideCoverage,
-                      ),
-                      warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),
-                    }
-                  : mergeLatestPage(previous && { ...previous, events: previousItems }, history);
-              // A read started before a native update must not replace its newer
-              // item content or drop a reply appended while that read was pending.
-              const result = {
-                ...merged,
-                events: mergeRefreshedHistoryEvents(
-                  merged.events,
-                  history.events,
-                  sameDelivery,
-                  coverage,
-                ),
-              };
+              const fresh = historyBeforeRefresh(
+                coverage,
+                previous,
+                rawHistory,
+                sameDelivery,
+                attempt,
+              );
+              const result = mergeRefreshedHistoryPage(
+                previous,
+                fresh,
+                coverage,
+                preserveHistory,
+                sameDelivery,
+              );
               const nextCursor = recordRefreshedHistory(
                 coverage,
                 previous,
                 result,
-                history,
+                fresh.page,
                 attempt.id,
                 sameDelivery,
               );
-              return {
-                ...result,
-                next_cursor: nextCursor,
-                events: mergeNativeCoverage(result.events, nativeCoverage.current),
-              };
+              return withHistoryCoverage(result, nextCursor, nativeCoverage.current);
             });
             if (restoreAnchor) restoreAnchor();
             return historyRead;
@@ -1957,21 +1924,13 @@ export function useSessionController<Words extends ControllerWords>(
               );
               completeHistoryRead(coverage, attempt);
               if (epoch === readinessEpoch.current) setError(!!coverage.historyRecoveryFailed);
-              setPage((previous) => ({
-                ...(newerHistory && previous ? previous : history),
-                next_cursor: nextCursor,
-                events: mergeNativeCoverage(
-                  mergeOpeningHistory(
-                    replacedSource
-                      ? []
-                      : retainHistoryForSource(previous?.events ?? [], pagination),
-                    history.events,
-                    !newerHistory && delivered === liveDelivery.current,
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
-                  coverage,
-                ),
-              }));
+              setPage((previous) =>
+                projectOpeningHistoryPage(previous, history, nextCursor, coverage, pagination, {
+                  newerHistory,
+                  replacedSource,
+                  sameDelivery: delivered === liveDelivery.current,
+                }),
+              );
             }
             return historyRead;
           });

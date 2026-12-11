@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState } from "react";
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { createDesktopConversationClient } from "@/core/conversation-bridge";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sessionReason } from "../../session-copy";
@@ -56,7 +57,10 @@ beforeEach(() => {
     live: live({}),
   } as unknown as SessionController;
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 // The reader says where the read state syncs as well; the composer's notice is one of them.
 const notices = () =>
   screen
@@ -65,6 +69,41 @@ const notices = () =>
     .join("\n");
 
 describe("Devin composer notices", () => {
+  it("resumes delegation from the session banner through the desktop Project Agent bridge", async () => {
+    const conversationRequest = vi.fn().mockResolvedValue({
+      status: 404,
+      body: { error: "not_found", controlOutcome: "not-dispatched" },
+    });
+    const projectAgentRequest = vi.fn().mockResolvedValue({ lead: { paused: false } });
+    vi.stubGlobal("desktopConversation", { request: conversationRequest });
+    vi.stubGlobal("agentkibDesktop", { claude: { request: projectAgentRequest } });
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    state.session = {
+      ...state.session,
+      client: createDesktopConversationClient(),
+      current: {
+        ...state.session.current!,
+        orchestration: { role: "lead", workers: 1, paused: true, reason: "user-paused" },
+      },
+      refresh,
+    };
+
+    render(<SessionReader />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+    });
+
+    expect(projectAgentRequest).toHaveBeenCalledExactlyOnceWith({
+      operation: "lead-resume",
+      sessionId: "s",
+    });
+    expect(conversationRequest).not.toHaveBeenCalledWith(
+      "managed/project-agent",
+      expect.anything(),
+    );
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(true, true);
+  });
+
   it.each([false, true])(
     "keeps Devin's composer usable without quota controls (%s)",
     (scheduled) => {

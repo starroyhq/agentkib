@@ -61,6 +61,7 @@ import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 import { isSessionInputControl } from "./pending-controls";
+import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
 import type { SessionComposerProps } from "./session-composer";
 import {
@@ -123,6 +124,7 @@ export type ReaderContextUsageProps = {
 
 type SessionReaderProps = {
   session: ReaderSession;
+  projectAgentClient?: Pick<ProjectAgentPanelClient, "manageProjectAgent">;
   agent: string;
   addContextLabel: string;
   explainReason: (reason: string) => string;
@@ -160,6 +162,7 @@ type SessionReaderProps = {
 
 export function SessionReader({
   session,
+  projectAgentClient,
   agent,
   addContextLabel,
   explainReason,
@@ -370,13 +373,14 @@ export function SessionReader({
   const mayResumeDelegation =
     kind === "desktop" || (access.device?.accessMode === "full" && access.device?.manage === true);
   const delegationState = delegationStates[selected] ?? { busy: false };
+  const delegationClient = projectAgentClient ?? client;
   const resumeDelegation = () => {
     const target = selected;
     if (delegationStates[target]?.busy) return;
     const update = (next: { busy: boolean; failure?: string }) =>
       setDelegationStates((states) => ({ ...states, [target]: next }));
     update({ busy: true });
-    void client.manageProjectAgent({ sessionId: target, operation: "resume" }).then(
+    void delegationClient.manageProjectAgent({ sessionId: target, operation: "resume" }).then(
       () => {
         update({ busy: false });
         return session.refresh(true, true);

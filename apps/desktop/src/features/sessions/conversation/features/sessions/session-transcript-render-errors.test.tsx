@@ -119,6 +119,49 @@ describe("session transcript render errors", () => {
     expect(container).not.toHaveTextContent("fixture-hidden-page");
   });
 
+  it("isolates a Worker report reply that fails to render from the rest of the conversation", () => {
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+    const envelope = "Fixture report metadata";
+    const reports = [brokenText, "Another visible Worker reply"].map(
+      (reply, index): ConversationEvent => ({
+        ...message(`report-${index}`, envelope),
+        kind: "user-message",
+        worker_reports: {
+          reportId: `fixture-report-${index}`,
+          parts: [
+            {
+              kind: "turn-ended",
+              outcome: "completed",
+              workerSessionId: `fixture-worker-${index}`,
+              workerName: `Fixture Worker ${index + 1}`,
+              agent: "codex",
+              occurredAt: "2026-12-01T00:00:00Z",
+              requiresUser: true,
+              reply,
+            },
+          ],
+        },
+      }),
+    );
+    const { container } = render(
+      <SessionTranscript {...props} events={[...reports, message("after", "Message after")]} />,
+    );
+    const plaintext = screen.getByText(/\*\*Fixture message\*\*/, {
+      selector: "[data-worker-report-reply] p",
+    });
+    expect(plaintext.textContent).toBe(brokenText);
+    expect(plaintext.querySelector("a, button")).toBeNull();
+    expect(
+      screen.getByText("Another visible Worker reply", {
+        selector: "[data-worker-report-reply] p",
+      }),
+    ).toBeVisible();
+    expect(screen.getByText("Message after")).toBeVisible();
+    expect(container).not.toHaveTextContent(envelope);
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+    expect(diagnostic.mock.calls[0]).toContain(markdownError);
+  });
+
   it.each([
     ["en-US", "This message can't be displayed."],
     ["zh-CN", "此消息无法显示。"],

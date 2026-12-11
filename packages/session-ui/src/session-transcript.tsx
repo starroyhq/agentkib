@@ -17,7 +17,7 @@ import {
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
-import { MessageRenderBoundary } from "./message-render-boundary";
+import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
 import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
@@ -474,7 +474,7 @@ type MessageRowsProps = Omit<ComponentProps<typeof EventRow>, "event"> & {
   pending?: PendingSend;
 };
 
-function PlainTextMessage({ events, locale }: Pick<MessageRowsProps, "events" | "locale">) {
+function PlainTextMessageRows({ events, locale }: Pick<MessageRowsProps, "events" | "locale">) {
   const text = events
     .filter(
       (event) =>
@@ -488,20 +488,13 @@ function PlainTextMessage({ events, locale }: Pick<MessageRowsProps, "events" | 
     .map(messageBody)
     .filter((body) => body.trim())
     .join("\n\n");
-  return (
-    <p
-      data-event-id={events[0]?.id}
-      className={`m-0 min-w-0 max-w-full whitespace-pre-wrap break-words ${text ? "" : "text-muted-foreground"}`}
-    >
-      {text || transcriptProcessCopy(locale).messageUnavailable}
-    </p>
-  );
+  return <PlainTextMessage text={text} locale={locale} eventId={events[0]?.id} />;
 }
 
 function MessageRows(props: MessageRowsProps) {
   return (
     <MessageRenderBoundary
-      errorContent={<PlainTextMessage events={props.events} locale={props.locale} />}
+      errorContent={<PlainTextMessageRows events={props.events} locale={props.locale} />}
     >
       <MessageRowsContent {...props} />
     </MessageRenderBoundary>

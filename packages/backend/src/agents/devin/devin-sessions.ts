@@ -27,6 +27,7 @@ import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
 import { AUTO_CONTINUE_TEXT } from "../../usage-limit";
+import { projectDevinClipboardImages } from "./devin-clipboard-images";
 import { devinSessionDatabase } from "./devin-session-home";
 export {
   devinConfigHome,
@@ -1045,7 +1046,7 @@ export class DevinSessions {
                   item.result ? (bodies.get(item.result.node)?.content ?? null) : null,
                   context,
                 )
-              : messageEvent(item, bodies.get(item.node.node));
+              : projectDevinClipboardImages(messageEvent(item, bodies.get(item.node.node)));
           bytes += eventBytes(event);
           if (events.length && bytes > MAX_PAGE_BYTES) break;
           events.unshift(event);

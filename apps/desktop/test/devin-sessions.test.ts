@@ -886,6 +886,66 @@ describe("Devin sessions", () => {
     });
   });
 
+  describe("clipboard image markers in history", () => {
+    const first = "[Image 1: /var/folders/fixture/T/devin-pasted-images/one.png]";
+    const second = "[Image 2: C:\\Temp\\devin-pasted-images\\two.webp]";
+    const png = { mime_type: "image/png", base64_data: PNG };
+
+    it.each([
+      {
+        label: "shows two structured images with the text that accompanied them",
+        content: `${first} ${second}\r\n\r\nCompare these images`,
+        images: [png, png],
+        expected: "Compare these images",
+      },
+      {
+        label: "leaves only the structured image when the pasted image has no caption",
+        content: first,
+        images: [png],
+        expected: null,
+      },
+      {
+        label: "keeps compact plain labels when Devin saved only paths",
+        content: `${first}\n${second}\n\nCompare these images`,
+        images: [],
+        expected: "[Image 1] [Image 2]\n\nCompare these images",
+      },
+      {
+        label: "keeps a quoted marker as user text",
+        content: `\`\`\`text\n${first}\n\`\`\``,
+        images: [],
+        expected: `\`\`\`text\n${first}\n\`\`\``,
+      },
+      {
+        label: "does not treat a lookalike path or an inline citation as a clipboard marker",
+        content: `[Image 1: /workspace/one.png]\n\nExample ${first}`,
+        images: [],
+        expected: `[Image 1: /workspace/one.png]\n\nExample ${first}`,
+      },
+    ])("$label", ({ content, images, expected }) => {
+      const home = temp();
+      const project = path.join(home, "project");
+      mkdirSync(project);
+      const file = path.join(home, "sessions.db");
+      const db = database(file);
+      const id = "clipboard-fixture";
+      db.session(id, project, 1);
+      db.message(id, { node: 1, parent: null, role: "user", input: true, content, images });
+      db.close();
+
+      const reader = new DevinSessions({}, file);
+      const [message] = reader.events(id, project, null, 100).events;
+      const expectedImages = images.map((_, index) => ({
+        id: `devin-image-1-${index}`,
+        mimeType: "image/png",
+      }));
+      expect(message).toMatchObject({ content: expected, attachment_count: images.length });
+      expect(message?.images ?? []).toEqual(expectedImages);
+      for (const image of expectedImages)
+        expect(reader.image(id, project, image.id)).toEqual({ mimeType: "image/png", base64: PNG });
+    });
+  });
+
   it("leaves out AgentKib's continue after a usage limit, as Claude Code shows none of its own", async () => {
     const { project, file, readers, id } = fixture();
     const db = new DatabaseSync(file);

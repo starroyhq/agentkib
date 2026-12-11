@@ -54,7 +54,11 @@ import {
   LeadReportNotDispatched,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
-import { defaultLeadScope } from "../../../packages/backend/src/orchestration-registry";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
+import { queuedLeadReportAuthority } from "../../../packages/backend/src/orchestration/queued-lead-report";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
@@ -64,10 +68,16 @@ import {
 } from "../../../packages/backend/src/orchestration-service";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
+import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import {
+  readWorkerReportMessageIds,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -271,8 +281,18 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   }
   if (method === "session/cancel") return finish({ result: { stopReason: "cancelled" } });
   if (method === "session/prompt") {
+    const text = (params.prompt ?? []).map((block) => block.text ?? "").join("");
     append("prompt-blocks.log", JSON.stringify(params.prompt));
-    append("prompts.log", (params.prompt ?? []).map((block) => block.text ?? "").join(""));
+    append("prompts.log", text);
+    if (read("echo-user-prompts")) {
+      const messageId = require("node:crypto").randomUUID();
+      append("echoed-prompts.log", JSON.stringify({ messageId, text }));
+      send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: params.sessionId, update: {
+          sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text },
+        },
+      } });
+    }
     pending = id;
     if (read("turn-approval")) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
       sessionId: params.sessionId,
@@ -437,6 +457,7 @@ process.on("SIGHUP", () => process.exit(0));
       chmodSync(executable, 0o711);
     },
     requireApproval: () => writeFileSync(path.join(bin, "turn-approval"), "1"),
+    echoUserPrompts: () => writeFileSync(path.join(bin, "echo-user-prompts"), "1"),
     holdUsage: () => writeFileSync(path.join(bin, "hold-usage"), ""),
     releaseUsage: () => rmSync(path.join(bin, "hold-usage"), { force: true }),
     usage,
@@ -1062,6 +1083,183 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       } finally {
         await releaseWriter?.();
       }
+    },
+  );
+
+  it.each(["direct", "queued", "merged", "retried", "edited"] as const)(
+    "projects the verified Devin report card after %s delivery",
+    async (delivery) => {
+      const deviceId = "lead-device";
+      const createdAt = "2026-12-11T00:00:00.000Z";
+      const authority = queuedLeadReportAuthority({
+        registry: () => registry,
+        enabled: () => true,
+        ready: () => true,
+        wake: () => {},
+      });
+      const f = fixture(undefined, { serialLeadReports: () => authority });
+      const registry = new LeadRegistry(f.root, "boot");
+      registry.create({
+        sessionId: f.id,
+        deviceId,
+        createdAt,
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      const queue = () =>
+        f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }) as Promise<{
+          data: Array<{ id: string; text: string; clientUserMessageId: string }>;
+        }>;
+      const reports = new MessageLeadReports({
+        dataDir: () => f.root,
+        live: f.live,
+        queue,
+        receipt: leadReportReceiptReader(() => f.root),
+        control: (value, report) =>
+          f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      const onTurnEnd = () => {
+        const ended = Promise.withResolvers<void>();
+        f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+        return ended.promise;
+      };
+      f.echoUserPrompts();
+      const runningEnded = delivery === "direct" ? undefined : onTurnEnd();
+      if (runningEnded) {
+        f.turn({ hold: true });
+        expect(await f.send("Already running")).toMatchObject({ accepted: true });
+      }
+      const deliveries = (delivery === "merged" ? ["First", "Second"] : ["First"]).map((name) => {
+        const reply = `${name} result`;
+        const text = `[AgentKib report] ${reply}`;
+        return {
+          reportId: randomUUID(),
+          text,
+          parts: [
+            {
+              text,
+              meta: {
+                workerSessionId: `worker-${name}`,
+                workerName: name,
+                agent: "codex" as const,
+                kind: "turn-ended" as const,
+                outcome: "completed" as const,
+                occurredAt: createdAt,
+                requiresUser: false,
+                reply,
+              },
+            },
+          ],
+        };
+      });
+      const directEnded = delivery === "direct" ? onTurnEnd() : undefined;
+      for (const [index, report] of deliveries.entries()) {
+        rememberWorkerReport(f.root, f.id, report);
+        await expect(
+          reports.send(f.id, deviceId, report.text, () => true, report.reportId),
+        ).resolves.toBe(index > 0);
+        expect(readControlReceipt(f.root, { requestId: report.reportId, deviceId })).toMatchObject({
+          status: "accepted",
+          operation: runningEnded ? (index ? "queue-update" : "queue-add") : "send",
+        });
+      }
+      let text = deliveries.map((report) => report.text).join("\n\n");
+      if (runningEnded) {
+        const { data } = await queue();
+        expect(data).toEqual([
+          expect.objectContaining({
+            text,
+            clientUserMessageId: deliveries.at(-1)!.reportId,
+          }),
+        ]);
+        if (delivery === "edited") {
+          text += "\nEdited by the user.";
+          expect(
+            await f.control("queue-update", { deviceId, queuedSubmissionId: data[0]!.id, text }),
+          ).toMatchObject({ accepted: true });
+        }
+        f.turn();
+        await runningEnded;
+        const dispatch = async () => {
+          const [session] = await f.web.serialScheduleList();
+          const next = session!.next!;
+          expect(next.itemId).toBe(data[0]!.id);
+          expect(deliveries.map(({ reportId }) => reportId)).not.toContain(next.requestId);
+          const attempt = {
+            sessionId: f.id,
+            deviceId,
+            runtimeBootId: session!.runtimeBootId,
+            expectedRevision: session!.revision,
+            itemId: next.itemId,
+            requestId: next.requestId,
+          };
+          const prepared = await f.web.serialSchedule({
+            operation: "schedule-prepare",
+            ...attempt,
+          });
+          const result = await f.web.serialSchedule({
+            ...attempt,
+            operation: "schedule-dispatch",
+            permitId: prepared.permitId,
+          });
+          return { requestId: next.requestId, result };
+        };
+        let refusedId: string | undefined;
+        if (delivery === "retried") {
+          vi.spyOn(DevinManagedRunner.prototype, "send").mockRejectedValueOnce(
+            new Error("session-busy"),
+          );
+          const refused = await dispatch();
+          expect(refused.result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+          });
+          refusedId = refused.requestId;
+          expect(readWorkerReportMessageIds(f.root, f.id, refusedId, text)).toBeUndefined();
+        }
+        const ended = onTurnEnd();
+        const sent = await dispatch();
+        expect(sent.result).toMatchObject({ accepted: true, scheduleNative: true });
+        expect(sent.requestId).not.toBe(refusedId);
+        if (delivery === "merged")
+          expect(
+            readWorkerReportMessageIds(f.root, f.id, sent.requestId, deliveries[0]!.text),
+          ).toBeUndefined();
+        expect(await queue()).toMatchObject({ data: [] });
+        await ended;
+      } else {
+        await directEnded;
+      }
+      const echoed = f.log("echoed-prompts.log").trim().split("\n");
+      expect(echoed).toHaveLength(runningEnded ? 2 : 1);
+      const native = JSON.parse(echoed.at(-1)!);
+      expect(native).toMatchObject({ text, messageId: expect.any(String) });
+      const nativeId = `devin-${native.messageId}`;
+      const reportMessage = { ...f.history[0]!, id: nativeId, turn_id: nativeId, content: text };
+      const sameText = {
+        ...reportMessage,
+        id: "devin-unrelated-user-message",
+        turn_id: "devin-unrelated-user-message",
+      };
+      f.history.push(reportMessage, sameText);
+      vi.spyOn(f.readers, "events").mockResolvedValue({
+        events: f.history,
+        next_cursor: null,
+        warnings: [],
+      });
+      const request = { operation: "events", sessionId: f.id, limit: 20 };
+      const page = await f.web.request(request);
+      const web = await new SessionSentAttachments(f.root, f.environment).response(request, page);
+      const desktop = snapshotHistoryFromPage(page, f.root, f.id);
+      const view = {
+        reportId: deliveries[0]!.reportId,
+        parts: deliveries.flatMap(({ parts }) => parts.map(({ meta }) => meta)),
+      };
+      const expected =
+        delivery === "edited" ? reportMessage : { ...reportMessage, worker_reports: view };
+      expect(web).toEqual({ ...page, events: [...f.history.slice(0, -2), expected, sameText] });
+      expect(desktop.items.slice(-2)).toEqual([expected, sameText]);
     },
   );
 

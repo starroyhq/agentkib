@@ -180,12 +180,11 @@ export function SidebarWorkerRow({
           onClick={onSelect}
           className={cn(
             "flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
-            selected && "font-semibold",
             !readOnly && "cursor-grab active:cursor-grabbing",
           )}
         >
           <AgentIcon agent={worker.agent} compact />
-          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <span className="min-w-0 flex-1 truncate font-normal">{title}</span>
           {detail?.role?.label && (
             <span
               data-worker-role-chip=""

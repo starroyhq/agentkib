@@ -22,10 +22,11 @@ import {
 } from "@agentkib/session-ui";
 import { OrchestrationIcon, orchestrationText, toggleLeadWorkersLabel } from "@agentkib/session-ui";
 import { WorktreeMark, worktreeCopy, worktreeLabel } from "@agentkib/session-ui";
+import { Collapsible } from "@base-ui/react/collapsible";
 import { NativeSelect } from "@agentkib/ui/native-select";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
-import { useId, useState, useRef, useLayoutEffect, Fragment, type ReactNode } from "react";
+import { useId, useState, useRef, useLayoutEffect, type ReactNode } from "react";
 import {
   Bot,
   ChevronDown,
@@ -452,6 +453,7 @@ export function SessionCatalog({
                   </div>
                   {open && (
                     <WindowedSessionRows
+                      id={`${optionsId}-sessions-${group.id}`}
                       items={visible}
                       rowKey={({ session }) => session.id}
                       estimate={({ session, workers }) =>
@@ -523,9 +525,7 @@ export function SessionCatalog({
                               >
                                 <AgentMark agent={s.agent} />
                                 <span className="grid min-w-0 flex-1">
-                                  <strong className="truncate text-[13px] font-normal">
-                                    {title}
-                                  </strong>
+                                  <span className="truncate text-[13px] font-normal">{title}</span>
                                   {runtime?.inlineLabel && (
                                     <small className="whitespace-normal text-xs text-muted-foreground">
                                       {runtime.inlineLabel}
@@ -577,6 +577,9 @@ export function SessionCatalog({
                                   size="sm"
                                   data-lead-workers-toggle={s.id}
                                   aria-expanded={workersOpen}
+                                  aria-controls={
+                                    workersOpen ? `${optionsId}-workers-${s.id}` : undefined
+                                  }
                                   aria-label={toggleLabel}
                                   title={toggleLabel}
                                   onClick={() => toggleLeadWorkers(s.id)}
@@ -614,7 +617,11 @@ export function SessionCatalog({
                           ? sessionGroupActivity(workers, locale)
                           : undefined;
                         return (
-                          <Fragment key={topSession.id}>
+                          <Collapsible.Root
+                            key={topSession.id}
+                            open={workersOpen}
+                            className="contents"
+                          >
                             {renderCatalogRow(
                               topSession,
                               false,
@@ -622,10 +629,13 @@ export function SessionCatalog({
                               workersOpen,
                               workerActivity,
                             )}
-                            {workers.length > 0 && workersOpen && (
-                              <div
+                            {workers.length > 0 && (
+                              <Collapsible.Panel
+                                id={`${optionsId}-workers-${topSession.id}`}
+                                inert={!workersOpen}
+                                aria-hidden={!workersOpen || undefined}
                                 data-lead-workers-group={topSession.id}
-                                className="ml-4 space-y-1 border-l border-border/70 pl-2"
+                                className="ml-4 h-[var(--collapsible-panel-height)] space-y-1 overflow-hidden border-l border-border/70 pl-2 opacity-100 transition-[height,opacity] duration-[180ms] ease-out motion-reduce:transition-none data-[starting-style]:h-0 data-[starting-style]:opacity-0 data-[ending-style]:h-0 data-[ending-style]:opacity-0"
                               >
                                 <WindowedSessionRows
                                   items={workers}
@@ -637,15 +647,16 @@ export function SessionCatalog({
                                   listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
                                   render={(worker) => renderCatalogRow(worker, true)}
                                 />
-                              </div>
+                              </Collapsible.Panel>
                             )}
-                          </Fragment>
+                          </Collapsible.Root>
                         );
                       }}
                     />
                   )}
                   {open && !searching && hasOverflow && (
                     <ProjectSessionOverflow
+                      listId={`${optionsId}-sessions-${group.id}`}
                       expanded={showAll}
                       onToggle={() => toggleProjectSessions(group.id)}
                       locale={locale}

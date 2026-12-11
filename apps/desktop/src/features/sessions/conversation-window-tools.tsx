@@ -2,7 +2,7 @@ import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { managedAgentOf, sessionProviderDeclaration } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
-import { FolderOpen } from "lucide-react";
+import { PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
   requestReadStateRefresh,
@@ -153,7 +153,7 @@ export function ConversationWindowTools({
               aria-expanded={filesOpen}
               onClick={() => onFilesOpenChange(!filesOpen)}
             >
-              <FolderOpen className="size-4" aria-hidden="true" />
+              <PanelRight className="size-4" aria-hidden="true" />
             </Button>,
             slots.files,
           )

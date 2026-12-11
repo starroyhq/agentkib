@@ -1,5 +1,6 @@
 import { useState, type FocusEvent } from "react";
 import { catalogCopy } from "./catalog-copy";
+import { animateSidebarFold } from "./sidebar-fold-motion";
 import { SessionContinuationDot, type sessionGroupActivity } from "./session-continuation";
 
 export function useDirectoryFocusedSession() {
@@ -25,12 +26,14 @@ export function useDirectoryFocusedSession() {
 }
 
 export function ProjectSessionOverflow({
+  listId,
   expanded,
   onToggle,
   locale,
   activity,
   className,
 }: {
+  listId: string;
   expanded: boolean;
   onToggle: () => void;
   locale: keyof typeof catalogCopy;
@@ -43,9 +46,12 @@ export function ProjectSessionOverflow({
     <button
       type="button"
       className={`flex w-full items-center justify-between rounded-lg pr-3 text-left text-xs text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring ${className}`}
+      aria-controls={listId}
       aria-expanded={expanded}
       aria-label={!expanded && activity?.label ? `${label}, ${activity.label}` : label}
-      onClick={onToggle}
+      onClick={(event) =>
+        animateSidebarFold(event.currentTarget.ownerDocument.getElementById(listId), onToggle)
+      }
     >
       {label}
       {!expanded && activity?.label && (

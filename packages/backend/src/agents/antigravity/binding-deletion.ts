@@ -1,13 +1,17 @@
 import { z } from "zod";
 import {
+  beginManagedLedgerWrite,
   claimManagedCommand,
   finishManagedCommand,
-  managedSessionHasPendingCommands,
   notifyManagedCommandResolution,
+  openManagedLedger,
+  readPendingManagedCommands,
+  replayManagedCommand,
+  resolvePreparedManagedCommand,
+  type PendingManagedCommand,
   withManagedLedgerReader,
 } from "../../managed-ledger";
-import { controlReceiptFingerprint } from "../../sessions/control-receipts";
-import { stableJson } from "../../sessions/control-admission";
+import { controlReceiptFingerprint, stableJson } from "../../sessions/control-receipts";
 import {
   managedBindingHostId,
   readManagedBinding,
@@ -60,6 +64,19 @@ function workerHasUnsettledWork(dataDir: string, sessionId: string): boolean {
       },
       "no-wait",
     ) === true
+  );
+}
+
+function interruptedDelete(command: PendingManagedCommand, binding: ManagedBinding, boot: string) {
+  const evidence = command.evidence;
+  return (
+    command.phase === "prepared" &&
+    evidence?.operation === "delete" &&
+    evidence.executionMode === "antigravity-acp-managed" &&
+    evidence.workspaceId === binding.workspaceId &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    evidence.runtimeBootId !== boot
   );
 }
 
@@ -126,9 +143,78 @@ export class AntigravityBindingDeletion {
       return binding;
   }
 
+  #hasBlockingReceipt(binding: ManagedBinding, except?: string) {
+    return readPendingManagedCommands(this.host.dataDir, binding.sessionId).some(
+      (command) =>
+        command.requestId !== except &&
+        !interruptedDelete(command, binding, this.host.runtimeBootId),
+    );
+  }
+
+  #settleInterruptedDeletes(binding: ManagedBinding, requestId?: string) {
+    const { dataDir, runtimeBootId } = this.host;
+    const pending = readPendingManagedCommands(dataDir, binding.sessionId).filter(
+      (command) =>
+        (!requestId || command.requestId === requestId) &&
+        interruptedDelete(command, binding, runtimeBootId),
+    );
+    if (!pending.length) return;
+    const database = openManagedLedger(dataDir);
+    if (!database) throw new AcpUndispatchedError("session-unavailable");
+    try {
+      beginManagedLedgerWrite(database);
+      // A delete commits the retirement and its receipt together. Under the same lease,
+      // an earlier boot's prepared delete could only have been interrupted before commit.
+      for (const { requestId } of pending) {
+        resolvePreparedManagedCommand(database, binding.sessionId, {
+          requestId,
+          result: {
+            sessionId: binding.sessionId,
+            requestId,
+            runtimeBootId,
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            reason: "request-interrupted",
+          },
+        });
+      }
+      database.exec("COMMIT");
+    } finally {
+      database.close();
+    }
+    for (const { requestId } of pending) notifyManagedCommandResolution(dataDir, requestId);
+  }
+
+  #recoverInterruptedReplay(
+    request: z.infer<typeof schema>,
+    fingerprint: string,
+    replay: Record<string, unknown>,
+  ) {
+    if (
+      replay.reason !== "request-interrupted" ||
+      request.runtimeBootId === this.host.runtimeBootId
+    )
+      return replay;
+    try {
+      const binding = this.#binding(request.sessionId);
+      if (!binding || this.active(binding.sessionId)) return replay;
+      const release = acquireAntigravitySessionLease(this.host.dataDir, binding.sessionId);
+      try {
+        this.#settleInterruptedDeletes(binding, request.requestId);
+        return replayManagedCommand(this.host.dataDir, request.requestId, fingerprint) ?? replay;
+      } finally {
+        release();
+      }
+    } catch {
+      return replay;
+    }
+  }
+
   feature(id: string, enabled: boolean) {
     try {
-      if (!this.#binding(id)) return;
+      const binding = this.#binding(id);
+      if (!binding) return;
       if (!enabled || !this.state.enabled())
         return { available: false, reason: "control-disabled" };
       if (
@@ -138,7 +224,7 @@ export class AntigravityBindingDeletion {
         workerHasUnsettledWork(this.host.dataDir, id)
       )
         return { available: false, reason: "session-busy" };
-      if (managedSessionHasPendingCommands(this.host.dataDir, id))
+      if (this.#hasBlockingReceipt(binding))
         return { available: false, reason: "control-outcome-unconfirmed" };
       return { available: true };
     } catch {
@@ -171,7 +257,7 @@ export class AntigravityBindingDeletion {
       expectedRevision: request.expectedRevision,
       executionMode: "antigravity-acp-managed",
     });
-    if (replay) return replay;
+    if (replay) return this.#recoverInterruptedReplay(request, fingerprint, replay);
     if (this.active(sessionId)) return refused("session-busy");
     this.#active.add(sessionId);
     let release: (() => void) | undefined;
@@ -189,11 +275,11 @@ export class AntigravityBindingDeletion {
           workerHasUnsettledWork(dataDir, sessionId)
         )
           throw new AcpUndispatchedError("session-busy");
-        if (managedSessionHasPendingCommands(dataDir, sessionId, requestId))
-          throw new AcpUndispatchedError("control-outcome-unconfirmed");
         const binding = this.#binding(sessionId);
         if (!binding || binding.workspaceId !== workspaceId)
           throw new AcpUndispatchedError("session-unavailable");
+        if (this.#hasBlockingReceipt(binding, requestId))
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
         return binding;
       };
       const binding = current();
@@ -222,6 +308,7 @@ export class AntigravityBindingDeletion {
         this.state.trajectory(binding.nativeId).cliDatabaseIdentity !== expectedNative
       )
         return refused("session-unavailable");
+      this.#settleInterruptedDeletes(binding);
       const accepted = {
         ...result,
         accepted: true,

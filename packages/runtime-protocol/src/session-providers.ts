@@ -473,13 +473,14 @@ const MANAGEMENT_CAPABILITIES = {
   "claude-code": ["rename", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
   devin: ["rename", "delete"],
-  antigravity: ["delete"],
+  antigravity: [],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 
 const CONDITIONAL_MANAGEMENT_CAPABILITIES: Partial<
-  Record<SessionProviderAgent, { action: SessionManagementCapability; reason: string }>
+  Record<SessionProviderAgent, { action: SessionManagementCapability; reason?: string }>
 > = {
   "claude-code": { action: "archive", reason: REMOTE_ERROR_CODES.claudeTranscriptMissing },
+  antigravity: { action: "delete" },
 };
 
 /** A conditional action occupies a menu slot only when the host offers it for this session. */
@@ -493,11 +494,12 @@ export function sessionManagementCapabilities(
   if (!isSessionProviderAgent(agent)) return [];
   const registered = MANAGEMENT_CAPABILITIES[agent];
   const conditional = CONDITIONAL_MANAGEMENT_CAPABILITIES[agent];
-  return conditional &&
-    capabilities?.reason === conditional.reason &&
-    capabilities.features?.[conditional.action]?.available === true
-    ? [...registered, conditional.action]
-    : registered;
+  if (!conditional) return registered;
+  const feature = capabilities?.features?.[conditional.action];
+  const offered = conditional.reason
+    ? capabilities?.reason === conditional.reason && feature?.available === true
+    : feature !== undefined;
+  return offered ? [...registered, conditional.action] : registered;
 }
 
 const resumeCommandScopes: Readonly<

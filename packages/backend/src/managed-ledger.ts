@@ -970,20 +970,11 @@ export function managedSessionHasUnknownCommands(dataDir: string, sessionId: str
   return managedSessionHasCommand(dataDir, sessionId, false);
 }
 
-export function managedSessionHasPendingCommands(
-  dataDir: string,
-  sessionId: string,
-  exceptRequestId?: string,
-): boolean {
-  return managedSessionHasCommand(dataDir, sessionId, true, exceptRequestId);
+export function managedSessionHasPendingCommands(dataDir: string, sessionId: string): boolean {
+  return managedSessionHasCommand(dataDir, sessionId, true);
 }
 
-function managedSessionHasCommand(
-  dataDir: string,
-  sessionId: string,
-  includePrepared: boolean,
-  exceptRequestId?: string,
-) {
+function managedSessionHasCommand(dataDir: string, sessionId: string, includePrepared: boolean) {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return false;
   try {
@@ -991,10 +982,9 @@ function managedSessionHasCommand(
     const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
     const row = database
       .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}
-          AND request_id IS NOT ?) AS found`,
+        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}) AS found`,
       )
-      .get(sessionId, exceptRequestId ?? null) as { found: number };
+      .get(sessionId) as { found: number };
     return row.found === 1;
   } finally {
     releaseManagedLedgerReader(database);

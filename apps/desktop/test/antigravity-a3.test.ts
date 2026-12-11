@@ -55,6 +55,10 @@ import { leadReportAttemptId } from "../../../packages/backend/src/orchestration
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
+import {
+  controlReceiptFingerprint,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-receipts";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
@@ -1170,6 +1174,71 @@ it("keeps the binding and the lease when the deleting runtime cannot confirm run
   acquireManagedSessionLease(f.root, f.workerId)();
 });
 
+it.each(["retry directly", "replay the original"] as const)(
+  "allows an explicit deletion after a pre-commit interruption: %s",
+  async (recovery) => {
+    const f = await fixture({ offlineLead: true });
+    await f.useDirectoryPeer();
+    const binding = registerDefaultWorker(f);
+    const previous = f.makeRuntime("bound-delete-before-commit");
+    const before = await previous.live(f.workerId);
+    const interrupted = {
+      operation: "delete",
+      sessionId: f.workerId,
+      requestId: randomUUID(),
+      deviceId,
+      expectedRevision: before.revision,
+      runtimeBootId: before.runtimeBootId,
+      experimentalEnabled: true,
+    };
+    claimManagedCommand(
+      f.root,
+      interrupted.requestId,
+      f.workerId,
+      controlReceiptFingerprint(stableJson(interrupted)),
+      deviceId,
+      {
+        operation: "delete",
+        workspaceId,
+        runtimeBootId: interrupted.runtimeBootId,
+        expectedRevision: interrupted.expectedRevision,
+        executionMode: "antigravity-acp-managed",
+      },
+    );
+    await previous.close();
+
+    const restarted = f.makeRuntime("bound-delete-after-interruption");
+    const current = await restarted.live(f.workerId);
+    if (recovery === "replay the original") {
+      const release = acquireManagedSessionLease(f.root, f.workerId);
+      try {
+        expect(await restarted.web.managedDelete(interrupted)).toMatchObject({
+          controlOutcome: "unknown",
+        });
+      } finally {
+        release();
+      }
+      expect(await restarted.web.managedDelete(interrupted)).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "request-interrupted",
+      });
+    }
+    expect(readManagedBinding(f.root, binding).status).toBe("active");
+    const request = {
+      ...interrupted,
+      requestId: randomUUID(),
+      runtimeBootId: current.runtimeBootId,
+      expectedRevision: current.revision,
+    };
+    expect(await restarted.web.managedDelete(request)).toMatchObject({
+      accepted: true,
+      deleted: true,
+    });
+    expect(receipt(f.root, interrupted.requestId)).toMatchObject({ status: "not-dispatched" });
+    expect(readManagedBinding(f.root, binding).status).toBe("retired");
+  },
+);
+
 it("keeps the accepted deletion receipt when directory cleanup is interrupted", async () => {
   const f = await fixture({ offlineLead: true });
   await f.useDirectoryPeer();
@@ -1231,71 +1300,88 @@ it("rejects bound deletion with queued work before closing the runner", async ()
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
 });
 
-it.each(["active-turn", "pending-receipt", "other-runtime", "unsettled-worker-task"])(
-  "preserves the original binding if deletion meets %s",
-  async (fence) => {
-    const f = await fixture({ offlineLead: true });
-    await f.useDirectoryPeer();
-    const binding = registerDefaultWorker(f);
-    const run = f.makeRuntime(`bound-delete-${fence}`);
-    let release: (() => void) | undefined;
-    if (fence === "active-turn") {
-      expect(await run.direct(f.workerId, "send", { text: "Fixture active input" })).toMatchObject({
-        accepted: true,
-      });
-      await f.peer("test-worker").prompt();
-    } else if (fence === "pending-receipt") {
-      const pending = randomUUID();
-      claimManagedCommand(f.root, pending, f.workerId, pending, deviceId, { operation: "send" });
-      dispatchManagedCommand(f.root, pending);
-    } else if (fence === "other-runtime") {
-      release = acquireManagedSessionLease(f.root, f.workerId);
-    } else {
-      await run.assign();
-      const owner = run.orchestration.registry.leadOfLane(f.workerId)!;
-      const database = openManagedLedger(f.root)!;
-      try {
-        rememberWorkerTask(
-          database,
-          owner.lead.sessionId,
-          owner.lane.id,
-          randomUUID(),
-          "worker-send",
-        );
-      } finally {
-        database.close();
-      }
-    }
+it.each([
+  "active-turn",
+  "pending-receipt",
+  "prepared-current-delete",
+  "dispatched-previous-delete",
+  "other-runtime",
+  "unsettled-worker-task",
+])("preserves the original binding if deletion meets %s", async (fence) => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime(`bound-delete-${fence}`);
+  let release: (() => void) | undefined;
+  if (fence === "active-turn") {
+    expect(await run.direct(f.workerId, "send", { text: "Fixture active input" })).toMatchObject({
+      accepted: true,
+    });
+    await f.peer("test-worker").prompt();
+  } else if (fence === "pending-receipt") {
+    const pending = randomUUID();
+    claimManagedCommand(f.root, pending, f.workerId, pending, deviceId, { operation: "send" });
+    dispatchManagedCommand(f.root, pending);
+  } else if (fence === "prepared-current-delete" || fence === "dispatched-previous-delete") {
+    const pending = randomUUID();
+    const live = await run.live(f.workerId);
+    const current = fence === "prepared-current-delete";
+    claimManagedCommand(f.root, pending, f.workerId, pending, deviceId, {
+      operation: "delete",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: current ? live.runtimeBootId : "previous-boot",
+    });
+    if (!current) dispatchManagedCommand(f.root, pending);
+  } else if (fence === "other-runtime") {
+    release = acquireManagedSessionLease(f.root, f.workerId);
+  } else {
+    await run.assign();
+    const owner = run.orchestration.registry.leadOfLane(f.workerId)!;
+    const database = openManagedLedger(f.root)!;
     try {
-      const current = await run.live(f.workerId);
-      const request = {
-        operation: "delete",
-        sessionId: f.workerId,
-        requestId: randomUUID(),
-        deviceId,
-        expectedRevision: current.revision,
-        runtimeBootId: current.runtimeBootId,
-        experimentalEnabled: true,
-      };
-      const reason = {
-        "active-turn": "session-busy",
-        "pending-receipt": "control-outcome-unconfirmed",
-        "other-runtime": "session-managed-by-another-runtime",
-        "unsettled-worker-task": "session-busy",
-      }[fence];
-      expect(await run.web.managedDelete(request)).toMatchObject({
-        accepted: false,
-        controlOutcome: "not-dispatched",
-        reason,
-      });
-      expect(readManagedBinding(f.root, binding).status).toBe("active");
-      expect(f.store.sessions.get(f.workerId)).not.toBeNull();
-      expect(f.peers.every(({ client }) => client.transportOpen)).toBe(true);
+      rememberWorkerTask(
+        database,
+        owner.lead.sessionId,
+        owner.lane.id,
+        randomUUID(),
+        "worker-send",
+      );
     } finally {
-      release?.();
+      database.close();
     }
-  },
-);
+  }
+  try {
+    const current = await run.live(f.workerId);
+    const request = {
+      operation: "delete",
+      sessionId: f.workerId,
+      requestId: randomUUID(),
+      deviceId,
+      expectedRevision: current.revision,
+      runtimeBootId: current.runtimeBootId,
+      experimentalEnabled: true,
+    };
+    const reason = {
+      "active-turn": "session-busy",
+      "pending-receipt": "control-outcome-unconfirmed",
+      "prepared-current-delete": "control-outcome-unconfirmed",
+      "dispatched-previous-delete": "control-outcome-unconfirmed",
+      "other-runtime": "session-managed-by-another-runtime",
+      "unsettled-worker-task": "session-busy",
+    }[fence];
+    expect(await run.web.managedDelete(request)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+    });
+    expect(readManagedBinding(f.root, binding).status).toBe("active");
+    expect(f.store.sessions.get(f.workerId)).not.toBeNull();
+    expect(f.peers.every(({ client }) => client.transportOpen)).toBe(true);
+  } finally {
+    release?.();
+  }
+});
 
 it("does not hand the lease to another runtime before the old ACP exit is confirmed", async () => {
   const f = await fixture({ offlineLead: true });

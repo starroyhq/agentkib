@@ -30,7 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.38.2 更新
+## 0.38.3 更新
+
+- 使用 ChatGPT 账号登录的 Codex Worker 恢复可派工，CLI 的路由通知不再作废有效账户。
+- Worker 显示名去重在桌面和配对 Web 行为一致。
+
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0383)。
+
+<details><summary>0.38.2 更新</summary>
 
 - 桌面侧栏合并为唯一的「工作台」：首页、会话和工作区共用一棵项目树，切换分区时草稿和阅读位置都会保留。
 - 使用 API key 登录的 Codex Worker 恢复可派工，所有写入一律服从会话的待发队列。
@@ -38,6 +45,8 @@ Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商
 - Antigravity App 正在使用会话时，AgentKib 保持只读且不启动哨兵进程。
 
 详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0382)。
+
+</details>
 
 ## 第一次使用
 

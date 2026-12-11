@@ -1,7 +1,5 @@
 import { createHmac } from "node:crypto";
-import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { isLiveSessionAgent, type LiveSessionAgent } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   beginManagedLedgerWrite,
@@ -9,39 +7,26 @@ import {
   resolvePreparedManagedCommand,
   withManagedLedgerReader,
 } from "../managed-ledger";
+import {
+  managedBindingColumns as columns,
+  managedBindingIdentitySchema as identitySchema,
+  managedBindingRowSchema as rowSchema,
+  managedBindingSlotRows,
+  type ManagedBinding,
+  type ManagedBindingIdentity,
+  type ManagedBindingStorageScope,
+} from "./managed-binding-record";
+import { managedSlotIdSchema as slotIdSchema } from "./managed-slot-id";
+import {
+  sharedSlotLeaseMatches,
+  sharedSlotReserved,
+  type SharedSlotLeaseHandle,
+} from "./shared-slot-leases";
 
-const slotIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
+export type { ManagedBinding, ManagedBindingIdentity } from "./managed-binding-record";
+
 const timeSchema = z.number().int().nonnegative();
-const storageScopeSchema = z.enum(["provider-default", "session-slot"]);
-type ManagedBindingStorageScope = z.infer<typeof storageScopeSchema>;
-const absolutePath = z.string().refine((value) => path.isAbsolute(value) && !value.includes("\0"));
-const identityFields = z.object({
-  sessionId: z.string().min(1),
-  provider: z.custom<LiveSessionAgent>(isLiveSessionAgent),
-  nativeId: z.string().min(1),
-  slotId: slotIdSchema.nullable(),
-  verifiedCwd: absolutePath,
-  workspaceId: z.string().min(1),
-  workspaceRoot: absolutePath.nullable(),
-  hostId: z.string().min(1),
-  storageScope: storageScopeSchema,
-  ownershipMode: z.enum(["agentkib-managed", "imported-copy", "compat-default"]),
-});
-const validStorage = ({ storageScope, slotId }: z.infer<typeof identityFields>) =>
-  (storageScope === "provider-default") === (slotId === null);
-const identitySchema = identityFields.refine(validStorage);
-const rowSchema = identityFields
-  .extend({ createdAt: timeSchema, retiredAt: timeSchema.nullable() })
-  .refine((row) => validStorage(row) && (row.retiredAt === null || row.retiredAt >= row.createdAt));
-export type ManagedBindingIdentity = z.infer<typeof identitySchema>;
-export type ManagedBinding = z.infer<typeof rowSchema>;
 type BindingScope = Pick<ManagedBindingIdentity, "sessionId" | "hostId" | "provider">;
-
-const columns = `session_id AS sessionId, provider, native_id AS nativeId, slot_id AS slotId,
-  verified_cwd AS verifiedCwd, workspace_id AS workspaceId,
-  workspace_root AS workspaceRoot, host_id AS hostId,
-  storage_scope AS storageScope, ownership_mode AS ownershipMode,
-  created_at AS createdAt, retired_at AS retiredAt`;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS managed_bindings (
@@ -199,12 +184,41 @@ export function registerManagedBinding(
   now = Date.now(),
 ): Registration {
   const identity = identitySchema.parse(input);
+  if (identity.storageScope === "shared-slot") return { status: "scope-mismatch" };
+  return registerBinding(dataDir, identity, now);
+}
+
+/** The shared process owner holds the auth lock; the ledger independently checks its epoch. */
+export function registerSharedManagedBinding(
+  dataDir: string,
+  input: ManagedBindingIdentity,
+  lease: SharedSlotLeaseHandle,
+  now = Date.now(),
+): Registration {
+  const identity = identitySchema.parse(input);
+  if (
+    identity.storageScope !== "shared-slot" ||
+    identity.ownershipMode !== "agentkib-managed" ||
+    identity.slotId !== lease.slotId ||
+    identity.hostId !== lease.bindingHostId
+  )
+    return { status: "scope-mismatch" };
+  return registerBinding(dataDir, identity, now, lease);
+}
+
+function registerBinding(
+  dataDir: string,
+  identity: ManagedBindingIdentity,
+  now: number,
+  lease?: SharedSlotLeaseHandle,
+): Registration {
   const createdAt = timeSchema.parse(now);
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
     ensureSchema(database);
     return withWrite(database, () => {
+      if (lease && !sharedSlotLeaseMatches(database, lease)) return { status: "scope-mismatch" };
       const existing = readBinding(database, identity);
       if (existing.status === "scope-mismatch") return { status: "scope-mismatch" };
       if ("binding" in existing) {
@@ -216,13 +230,10 @@ export function registerManagedBinding(
       }
 
       const { slotId, storageScope, provider, hostId, nativeId } = identity;
-      // Any epoch or tombstone owns its slot. The writer transaction serializes competing claims.
       if (
         (slotId !== null &&
-          database
-            .prepare(`SELECT 1 FROM managed_bindings
-          WHERE storage_scope=? AND slot_id=? LIMIT 1`)
-            .get(storageScope, slotId)) ||
+          ((storageScope !== "shared-slot" && sharedSlotReserved(database, slotId)) ||
+            slotConflicts(database, identity, slotId))) ||
         database
           .prepare(`SELECT 1 FROM managed_bindings
           WHERE host_id=? AND provider=? AND storage_scope=? AND coalesce(slot_id, '')=?
@@ -243,6 +254,22 @@ export function registerManagedBinding(
   } finally {
     database.close();
   }
+}
+
+/** A physical slot is never shared across scopes, providers, or duplicate native IDs. */
+function slotConflicts(database: DatabaseSync, identity: ManagedBindingIdentity, slotId: string) {
+  for (const row of managedBindingSlotRows(database, slotId)) {
+    const parsed = rowSchema.safeParse(row);
+    if (
+      identity.storageScope !== "shared-slot" ||
+      !parsed.success ||
+      parsed.data.storageScope !== "shared-slot" ||
+      parsed.data.provider !== identity.provider ||
+      parsed.data.nativeId === identity.nativeId
+    )
+      return true;
+  }
+  return false;
 }
 
 /** Count every owner, including unknown future rows. Cleanup must protect unverifiable slots. */

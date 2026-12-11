@@ -1,7 +1,15 @@
 // @vitest-environment node
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -111,6 +119,7 @@ it("persists intent before activation and keeps the old epoch from retiring its 
     process: identity,
   });
   expect(registerSharedManagedBinding(f.dir, f.binding, first.lease).status).toBe("created");
+  expect(beginSharedSlotLease(f.dir, { ...f.lease, slotId: "slot-b" }).status).toBe("busy");
   expect(retireSharedSlotLease(f.dir, { ...first.lease, state: "active" }, 130)).toBe(true);
 
   const second = beginSharedSlotLease(f.dir, { ...f.lease, hostInstanceId: "runtime-two" }, 140);
@@ -364,10 +373,32 @@ const ledgerDamage: Record<string, Damage> = {
     );
     if (random(2)) db.exec("DELETE FROM managed_bindings");
   },
-  "auth root names a missing directory": (db, { dir }, random) => {
+  "unsettled auth root names a missing directory": (db, { dir }, random) => {
     const missing = path.join(dir, `missing-${random(9999)}`);
     db.prepare("UPDATE managed_shared_slots SET auth_base=?").run(missing);
-    db.prepare("UPDATE managed_shared_slot_leases SET auth_base=?").run(missing);
+    db.prepare("UPDATE managed_shared_slot_leases SET auth_base=?, state='active'").run(missing);
+  },
+  "lease points to a complete foreign auth root": (db, { dir, newest }, random) => {
+    const other = path.join(dir, `other-${random(9999)}`);
+    mkdirSync(other);
+    const current = db.prepare("SELECT * FROM managed_shared_slot_leases").get()!;
+    db.prepare("INSERT INTO managed_shared_slots(slot_id, auth_base) VALUES(?, ?)").run(
+      "other-slot",
+      other,
+    );
+    db.prepare(`INSERT INTO managed_shared_slot_leases
+      (auth_base, slot_id, lease_epoch, host_instance_id, binding_host_id, pid, pgid, start_time, state, recorded_at)
+      VALUES(?, 'other-slot', 1, 'other-host', 'other-salt', ?, ?, ?, 'retired', ?)`).run(
+      other,
+      current.pid,
+      current.pgid,
+      current.start_time,
+      current.recorded_at,
+    );
+    db.prepare("UPDATE managed_shared_slots SET auth_base=? WHERE slot_id=?").run(
+      other,
+      newest.slotId,
+    );
   },
   "foreign owner without a lease": (db, { dir, earlier }, random) => {
     const other = path.join(dir, `other-${random(9999)}`);
@@ -447,26 +478,11 @@ it.each([0x1008, 0x2d81, 0x51a7, 0x8d9b, 0x913c, 0xb0a6, 0xdb5c, 0xff1d])(
     const random = ledgerRandom(seed);
     for (const [fault, damage] of Object.entries(ledgerDamage)) {
       const history = retiredLeaseHistory(random);
-      const { dir, file, next, newest } = history;
-      const db = new DatabaseSync(file);
+      const db = new DatabaseSync(history.file);
       try {
         db.exec("PRAGMA ignore_check_constraints=ON");
         damage(db, history, random);
-        const before = sqliteLedgerState(db);
-
-        expect
-          .soft(() => readSharedSlotLease(dir, next.authBase), fault)
-          .toThrow("invalid-shared-slot-lease");
-        expect
-          .soft(() => reusableSharedSlot(dir, next.authBase, next.bindingHostId), fault)
-          .toThrow("invalid-shared-slot-lease");
-        expect
-          .soft(() => beginSharedSlotLease(dir, next), fault)
-          .toThrow("invalid-shared-slot-lease");
-        expect
-          .soft(() => beginSharedSlotLease(dir, newest), fault)
-          .toThrow("invalid-shared-slot-lease");
-        expect.soft(sqliteLedgerState(db), fault).toEqual(before);
+        expectRejectedWithoutCommit(db, history, fault);
       } finally {
         db.close();
       }
@@ -504,6 +520,83 @@ it("does not replace a coherent retired lease whose epoch has no safe successor"
   } finally {
     db.close();
   }
+});
+
+function expectRejectedWithoutCommit(
+  db: DatabaseSync,
+  { dir, next, newest }: History,
+  fault: string,
+) {
+  const before = {
+    ledger: sqliteLedgerState(db),
+    schema: db.prepare("SELECT * FROM sqlite_schema ORDER BY name").all(),
+    version: db.prepare("PRAGMA data_version").get(),
+  };
+  for (const [operation, run] of [
+    ["read", () => readSharedSlotLease(dir, next.authBase)],
+    ["reuse", () => reusableSharedSlot(dir, next.authBase, next.bindingHostId)],
+    ["new slot", () => beginSharedSlotLease(dir, next)],
+    ["original slot", () => beginSharedSlotLease(dir, newest)],
+  ] as const) {
+    expect.soft(run, `${fault} · ${operation}`).toThrow("invalid-shared-slot-lease");
+    expect
+      .soft(
+        {
+          ledger: sqliteLedgerState(db),
+          schema: db.prepare("SELECT * FROM sqlite_schema ORDER BY name").all(),
+          version: db.prepare("PRAGMA data_version").get(),
+        },
+        `${fault} · ${operation} committed a change`,
+      )
+      .toEqual(before);
+  }
+}
+
+it.each([
+  ["zero epoch", "lease_epoch=0"],
+  ["text epoch", "lease_epoch='unknown'"],
+  ["BLOB auth root", "auth_base=x'01ff'"],
+  ["unknown state", "state='unrecognized'"],
+  ["negative timestamp", "recorded_at=-1"],
+  ["active without identity", "state='active',pid=NULL,pgid=NULL,start_time=NULL"],
+])("rejects the critical %s boundary independently of the seed", (fault, assignment) => {
+  const history = retiredLeaseHistory(ledgerRandom(0x711b));
+  const db = new DatabaseSync(history.file);
+  try {
+    db.exec("PRAGMA ignore_check_constraints=ON");
+    db.exec(`UPDATE managed_shared_slot_leases SET ${assignment}`);
+    expectRejectedWithoutCommit(db, history, fault);
+  } finally {
+    db.close();
+  }
+});
+
+it("uses complete retired history even when an unrelated auth directory was moved", () => {
+  const f = fixture();
+  const a = active(f);
+  expect(registerSharedManagedBinding(f.dir, f.binding, a).status).toBe("created");
+  expect(retireSharedSlotLease(f.dir, { ...a, state: "active" })).toBe(true);
+  const b = { ...f.lease, authBase: path.join(f.dir, "other-auth"), slotId: "other-slot" };
+  mkdirSync(b.authBase);
+  const second = beginSharedSlotLease(f.dir, b);
+  if (second.status !== "reserved") throw new Error("fixture could not reserve other root");
+  expect(activateSharedSlotLease(f.dir, second.lease, identity)).toBe(true);
+  expect(retireSharedSlotLease(f.dir, { ...second.lease, state: "active" })).toBe(true);
+  renameSync(a.authBase, path.join(f.dir, "moved-auth"));
+
+  expect(readSharedSlotLease(f.dir, a.authBase)).toMatchObject({ state: "retired" });
+  expect(readSharedSlotLease(f.dir, b.authBase)).toMatchObject({ state: "retired" });
+  expect(reusableSharedSlot(f.dir, b.authBase, b.bindingHostId)).toBeNull();
+  expect(beginSharedSlotLease(f.dir, { ...b, slotId: "other-new-slot" })).toMatchObject({
+    status: "reserved",
+    lease: { leaseEpoch: 2 },
+  });
+  const c = { ...f.lease, authBase: path.join(f.dir, "fresh-auth"), slotId: "fresh-slot" };
+  mkdirSync(c.authBase);
+  expect(beginSharedSlotLease(f.dir, c)).toMatchObject({
+    status: "reserved",
+    lease: { leaseEpoch: 1 },
+  });
 });
 
 function sqliteLedgerState(db: DatabaseSync) {

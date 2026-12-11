@@ -118,7 +118,7 @@ function parseLease(row: unknown): SharedSlotLease {
 }
 
 // Evidence is sufficient only when both tables agree: each retained owner has a
-// canonical auth root and that root has one valid lease matching an owned slot.
+// normalized auth root and one valid lease matching an owned slot.
 // Its epoch must cover every slot ever allocated to the root. Shared bindings,
 // including tombstones, must resolve to an owner even when they name an older slot.
 function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | null {
@@ -147,8 +147,13 @@ function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | 
         return invalidEvidence();
       leases.set(lease.authBase, lease);
     }
-    for (const root of counts.keys())
-      if (!leases.has(root) || !isCanonicalAuthBase(root)) return invalidEvidence();
+    for (const root of counts.keys()) {
+      const lease = leases.get(root);
+      // An already retired root only supplies historical evidence. An unsettled
+      // root must still be attributable to its live directory before proceeding.
+      if (!lease || (lease.state !== "retired" && !isCanonicalAuthBase(root)))
+        return invalidEvidence();
+    }
   }
 
   // Bindings do not carry an auth root. Every slot they reference must resolve to an owner

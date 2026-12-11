@@ -59,7 +59,15 @@ const quote: ResolvedHistoryReference = {
 beforeEach(() => sessionStorage.clear());
 afterEach(cleanup);
 
-type Accepted = { status: "accepted" };
+type Accepted =
+  | { status: "accepted" }
+  | {
+      accepted: true;
+      controlOutcome: "accepted";
+      requestId: string;
+      sessionId: string;
+      runtimeBootId: string;
+    };
 
 async function open(
   scenario: Scenario,
@@ -308,6 +316,11 @@ async function open(
       );
     },
     publishLive: (patch: Partial<Live>) => emitLive!(patch),
+    holdNextLiveRead() {
+      const gate = deferred<void>();
+      holdLive = gate.promise;
+      return gate.resolve;
+    },
     startControlRead() {
       const gate = deferred<void>();
       holdLive = gate.promise;
@@ -372,6 +385,113 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+it.each(["running", "idle", "refused"] as const)(
+  "offers the current Claude follow-up after the first reply even when a live read stalls (%s)",
+  async (phase) => {
+    const nativeInputs: string[] = [];
+    const firstAck = deferred<Accepted>();
+    const followupEntered = deferred<void>();
+    const host = await open(
+      nextRevision,
+      async (attempt) => {
+        if (attempt === 1) {
+          nativeInputs.push(host.writes[0]!.text);
+          return firstAck.promise;
+        }
+        followupEntered.resolve();
+        if (phase === "refused") throw new ApiError(409, "operation_busy", "not-dispatched");
+        nativeInputs.push(host.writes[attempt - 1]!.text);
+        return { status: "accepted" };
+      },
+      undefined,
+      async () => {
+        nativeInputs.push(host.steers.at(-1)!.text);
+        followupEntered.resolve();
+        return { status: "accepted" };
+      },
+    );
+    const releaseRead = host.holdNextLiveRead();
+    let first!: ReturnType<typeof host.send>;
+    try {
+      await act(async () => {
+        host.view.result.current.setMessage("First turn");
+      });
+      await act(async () => {
+        first = host.send();
+        expect(host.writes).toHaveLength(1);
+        firstAck.resolve({
+          accepted: true,
+          controlOutcome: "accepted",
+          requestId: host.writes[0]!.requestId,
+          sessionId: "session",
+          runtimeBootId: "runtime",
+        });
+      });
+      await act(async () => {
+        host.publishLive({
+          status: "running",
+          turnId: "turn-shown",
+          revision: nextRevision.shown.revision + 1,
+          sendEnabled: false,
+          stopEnabled: true,
+        });
+      });
+      await waitFor(() =>
+        expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+      );
+      await act(async () => {
+        host.view.result.current.setMessage(draft);
+        host.publishItem({
+          id: "reply-visible",
+          kind: "agent-message",
+          content: "First reply",
+          turn_id: "turn-shown",
+          attachment_count: 0,
+          truncated: false,
+        });
+        if (phase !== "running")
+          host.publishLive({
+            status: "idle",
+            revision: nextRevision.shown.revision + 2,
+            sendEnabled: true,
+            stopEnabled: false,
+          });
+      });
+      const snapshot = host.view.result.current;
+      expect(snapshot.page?.events.find(({ id }) => id === "reply-visible")?.content).toBe(
+        "First reply",
+      );
+      expect(snapshot.busy).toBe(false);
+      expect(snapshot.controlReady).toBe(true);
+      expect(snapshot.canSend).toBe(phase !== "running");
+      if (phase === "running") expect(snapshot.capabilities?.features.steer?.available).toBe(true);
+      expect(nativeInputs).toEqual(["First turn"]);
+
+      let followup!: ReturnType<typeof host.steer> | ReturnType<typeof host.send>;
+      await act(async () => {
+        followup = phase === "running" ? host.steer() : host.send();
+        await Promise.race([
+          followupEntered.promise,
+          followup.then(() => {
+            throw new Error("Follow-up settled before reaching the host");
+          }),
+        ]);
+      });
+      releaseRead();
+      await act(async () => followup);
+      expect(host.writes).toHaveLength(phase === "running" ? 1 : 2);
+      expect(host.steers).toHaveLength(phase === "running" ? 1 : 0);
+      if (phase === "running")
+        expect(host.steers[0]).toMatchObject({ text: draft, turnId: "turn-shown" });
+      expect(nativeInputs).toEqual(phase === "refused" ? ["First turn"] : ["First turn", draft]);
+      expect(host.view.result.current.message).toBe(phase === "refused" ? draft : "");
+    } finally {
+      releaseRead();
+      await act(async () => first);
+    }
+  },
+);
 
 it.each([
   { state: "ended", supported: true, refusal: false, sends: 1, steers: 0 },

@@ -1377,7 +1377,34 @@ export function createSessionControl<Pending extends SessionControlPending>({
         removeSubmittedText();
       }
       setModal(undefined);
-      await refresh();
+      const current = liveValue.current;
+      const observedManagedSend =
+        kind === "send" &&
+        hostAdmission &&
+        command === undefined &&
+        prompt === undefined &&
+        result?.accepted === true &&
+        "controlOutcome" in result &&
+        result.controlOutcome === "accepted" &&
+        result.requestId === requestId &&
+        result.sessionId === id &&
+        "runtimeBootId" in result &&
+        result.runtimeBootId === live.runtimeBootId &&
+        !isQueuedSendAcknowledgement(result) &&
+        result.nativeMessageId !== null &&
+        mutating.current === "send" &&
+        streamReady.current &&
+        controlReadyRef.current &&
+        !refreshRequired.current &&
+        !controlReconciliationPending.current &&
+        stillCurrent() &&
+        !!live.runtimeBootId &&
+        current?.sessionId === id &&
+        current.runtimeBootId === live.runtimeBootId &&
+        current.executionMode === live.executionMode;
+      // The acknowledged send has settled. The active stream reports its turn
+      // and the host still validates the next write against the current state.
+      if (!observedManagedSend) await refresh();
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);

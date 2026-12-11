@@ -20,6 +20,7 @@ import {
 } from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
+import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
@@ -675,15 +676,46 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
       });
-      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
-        status: 200,
-        body: { accepted: true },
-      });
-      expect(await host.http(queuePath)).toMatchObject({
-        status: 200,
-        body: { paused: false, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
-      });
-      await host.tickClaudeQueue();
+      // Settings can wake the scheduler before the HTTP reply reaches the client.
+      const settled = Promise.withResolvers<Record<string, unknown>>();
+      const schedule = SerialSessionQueue.prototype.schedule;
+      const observeDispatch = vi
+        .spyOn(SerialSessionQueue.prototype, "schedule")
+        .mockImplementation(async function (this: SerialSessionQueue, request) {
+          const result = await schedule.call(this, request);
+          if (
+            request &&
+            typeof request === "object" &&
+            "operation" in request &&
+            request.operation === "schedule-dispatch" &&
+            "itemId" in request &&
+            request.itemId === queuedSubmissionId
+          )
+            settled.resolve(result);
+          return result;
+        });
+      try {
+        expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
+          status: 200,
+          body: { accepted: true, completed: true },
+        });
+        await host.tickClaudeQueue();
+        expect(await settled.promise).toMatchObject({ accepted: true, scheduleNative: true });
+      } finally {
+        observeDispatch.mockRestore();
+      }
+      expect(
+        acp.frames.filter(
+          ({ method }) => method === "session/prompt" || method === "session/set_config_option",
+        ),
+      ).toMatchObject([
+        { method: "session/prompt" },
+        {
+          method: "session/set_config_option",
+          params: { sessionId: nativeId, configId: "mode", value: "plan" },
+        },
+        { method: "session/prompt" },
+      ]);
     }
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
     if (editor === "desktop") {

@@ -30,14 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.38.1 更新
+## 0.38.2 更新
 
-- 在桌面侧栏指派、移出 Worker。汇报和索引预览优先显示会话名称。
-- 直接在原卡片查看审批和提问的处理结果。托管 Claude Code 的旧轮次无法续跑时，仍能在原会话发送新消息。
-- Codex 启动期间仍可查看待发消息。暂停委派时，项目 Agent 的任务会留在 AgentKib 待发队列里。
-- 从本机 Devin 会话菜单复制恢复命令，在 Devin CLI 中打开原会话。
+- 桌面侧栏合并为唯一的「工作台」：首页、会话和工作区共用一棵项目树，切换分区时草稿和阅读位置都会保留。
+- 使用 API key 登录的 Codex Worker 恢复可派工，所有写入一律服从会话的待发队列。
+- 洞察改为按需采集，不再后台运行；人工停止轮次会在原生边界暂停队列。
+- Antigravity App 正在使用会话时，AgentKib 保持只读且不启动哨兵进程。
 
-详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0381)。
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0382)。
 
 ## 第一次使用
 

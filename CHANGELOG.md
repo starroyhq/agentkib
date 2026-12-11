@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.38.2
+
+### English
+
+- The desktop sidebar is now a single **Workbench**. Home, sessions, and workspaces share one project tree; switching sections keeps your drafts, reading positions, and the Workers drawer. `⌘1–4` switch the four main sections on macOS, and the sidebar width you set is remembered.
+- Codex Workers that use API key sign-in can be dispatched again. AgentKib no longer mistakes them for signed-out when the CLI reports that no OpenAI sign-in is required. Accounts that do require sign-in are still refused. A cold-resumed Codex process whose first account check times out gets one follow-up check in the same process before the turn proceeds.
+- Messages, answers, dispatches, and Worker reports all respect the per-session pending queue. A stale enqueue is refused consistently instead of writing out of order, and checking the same request again returns the original outcome.
+- While Antigravity App is using a session, AgentKib stays read-only and does not launch sentinel processes. An idle connection is confirmed closed before a takeover, and explicit continuation reuses the original session without automatic dispatching.
+- Insights are collected on demand by freshness. Opening AgentKib, waking your computer, or leaving it idle no longer starts background collection.
+- Stopping a turn yourself pauses the session's queue at the native boundary. Queued items keep their order when you resume, and work paused by the orchestration keeps its earlier meaning.
+- Manually added workspaces that are temporarily offline show their attention state and keep their identity when the folder returns. When one provider cannot read its sessions, the notice names the affected workspaces and keeps their existing rows.
+- The macOS menu bar popover shows up to four to-dos when nothing is live. When approvals or questions arrive, at least one stays visible and the overflow moves to the main window.
+- Session actions follow what the current platform can actually do. On restricted platforms, assign, pause, and resume entries stay hidden, and removing a managed member asks for confirmation first.
+- Desktop can start a provider's local sign-in from the account entries. Each provider uses its own isolated environment, and the read-only status check does not refresh tokens.
+- A managed Claude Code conversation is reopened for writing only after its original process is confirmed gone. Older records stay readable, and no original input is replayed during recovery.
+- Long Codex histories no longer duplicate entries when pages overlap. Your reading anchor survives refreshes, compaction, and appended pages.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0382).
+
+### 简体中文
+
+- 桌面侧栏合并为唯一的「工作台」。首页、会话和工作区共用同一棵项目树；切换分区时草稿、阅读位置和 Worker 抽屉都会保留。macOS 上 `⌘1–4` 切换四个主分区，侧栏宽度会被记住。
+- 使用 API key 登录的 Codex Worker 恢复可派工。CLI 明确无需 OpenAI 登录时，不再被误判为未登录；确实需要登录的账号仍会被拒绝。冷接回的 Codex 进程首次核对账号超时时，会在同进程补核一次再继续。
+- 消息、作答、派工和 Worker 汇报一律服从会话的待发队列。过期的入队请求一律拒绝而不是乱序写入，重查同一请求返回原结果。
+- Antigravity App 正在使用会话时，AgentKib 保持只读且不启动哨兵进程。空闲连接确认退出后才交接，显式续接沿用原会话和权限档，不自动派发。
+- 洞察改为按新鲜度按需采集。启动、唤醒或空闲时不再进行后台采集。
+- 人工停止轮次会在原生边界暂停该会话的队列。恢复后待发项保持原顺序，编排代停的语义不变。
+- 手动添加的工作区暂时离线时显示需要处理，文件夹恢复后沿用原身份。单个 Provider 读不出会话时，提示会指明受影响的工作区并保留原有行。
+- macOS 菜单栏弹窗在空闲时最多显示 4 条待办。审批或提问到达时至少保留一条可见，溢出的部分移到主窗口。
+- 会话操作以当前平台实际能力为准。受限平台上不显示指派、暂停和恢复入口，移出受管成员前需要确认。
+- 桌面可从账户入口启动各 Provider 的本机登录。每个 Provider 使用自己的隔离环境，只读状态检查不刷新令牌。
+- 托管 Claude Code 会话确认原进程退出后才重新打开写入。旧记录保持可读，恢复过程中不重放原始输入。
+- 长 Codex 历史翻页交叠时不再出现重复条目。刷新、压缩和追加页面后，阅读锚点仍然保留。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0382)。
+
+### 繁體中文
+
+- 桌面側欄合併為唯一的「工作台」。首頁、對話和工作區共用同一棵專案樹；切換分區時草稿、閱讀位置和 Worker 抽屜都會保留。macOS 上 `⌘1–4` 切換四個主分區，側欄寬度會被記住。
+- 使用 API key 登入的 Codex Worker 恢復可派工。CLI 明確無需 OpenAI 登入時，不再被誤判為未登入；確實需要登入的帳號仍會被拒絕。冷接回的 Codex 程序首次核對帳號逾時時，會在同一程序補核一次再繼續。
+- 訊息、作答、派工和 Worker 回報一律服從對話的待發佇列。過期的入佇列請求一律拒絕而非亂序寫入，重查同一請求會回傳原結果。
+- Antigravity App 正在使用對話時，AgentKib 保持唯讀且不啟動哨兵程序。閒置連線確認退出後才交接，明確接續沿用原對話和權限檔，不自動派發。
+- 洞察改為按新鮮度按需採集。啟動、喚醒或閒置時不再進行背景採集。
+- 手動停止輪次會在原生邊界暫停該對話的佇列。恢復後待發項目保持原順序，編排代停的語義不變。
+- 手動新增的工作區暫時離線時會顯示需要處理，資料夾恢復後沿用原身份。單一 Provider 讀不出對話時，提示會指明受影響的工作區並保留原有列。
+- macOS 選單列彈出視窗在閒置時最多顯示 4 條待辦。核准或提問到達時至少保留一條可見，溢出的部分移到主視窗。
+- 對話操作以目前平台實際能力為準。受限平台上不顯示指派、暫停和恢復入口，移出受管成員前需要確認。
+- 桌面可從帳戶入口啟動各 Provider 的本機登入。每個 Provider 使用自己的隔離環境，唯讀狀態檢查不刷新權杖。
+- 託管 Claude Code 對話確認原程序退出後才重新開啟寫入。舊記錄保持可讀，恢復過程中不重播原始輸入。
+- 長 Codex 歷史翻頁交疊時不再出現重複條目。重新整理、壓縮和追加頁面後，閱讀錨點仍然保留。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0382)。
+
+### 日本語
+
+- デスクトップのサイドバーが 1 つの「ワークベンチ」に統合されました。ホーム、セッション、ワークスペースが 1 つのプロジェクトツリーを共有し、セクションを切り替えても下書き、閲読位置、Workers ドロワーが保持されます。macOS では `⌘1–4` で 4 つのメインセクションを切り替えられ、サイドバーの幅も記憶されます。
+- API key でサインインしている Codex Worker への割り当てが再び利用できます。CLI が OpenAI サインイン不要と返す場合に、サインアウトと誤判定されなくなりました。サインインが必要なアカウントは引き続き拒否されます。コールド再開した Codex プロセスで最初のアカウント確認がタイムアウトした場合、同じプロセスで一度だけ再確認してから続行します。
+- メッセージ、回答、割り当て、Worker の報告はすべてセッションごとの送信待ちキューに従います。期限切れのエンキューは順序を乱して書き込まれるのではなく一貫して拒否され、同じリクエストを再確認すると元の結果が返ります。
+- Antigravity App がセッションを使用中は、AgentKib は読み取り専用のままで、センチネルプロセスを起動しません。アイドルな接続は終了が確認されてから引き継がれ、明示的な継続は元のセッションと権限を引き継ぎ、自動では割り当てられません。
+- インサイトは鮮度に応じたオンデマンド収集になりました。起動時、スリープ復帰時、アイドル時にバックグラウンド収集が実行されなくなりました。
+- 自分でターンを停止すると、そのセッションのキューがネイティブの境界で一時停止します。再開時に送信待ちの項目は元の順序を保ち、オーケストレーションによる停止の意味も変わりません。
+- 手動で追加したワークスペースが一時的にオフラインになると、注意が必要な状態で表示され、フォルダーが戻ると同じ identity を引き継ぎます。1 つのプロバイダーがセッションを読めない場合、影響を受けるワークスペースが明示され、既存の行が保持されます。
+- macOS のメニューバーポップオーバーは、ライブ項目がないとき最大 4 件の ToDo を表示します。承認や質問が届くと少なくとも 1 件が表示されたままになり、あふれた分はメインウィンドウに移ります。
+- セッション操作は現在のプラットフォームが実際に対応している内容に従います。制限のあるプラットフォームでは割り当て、一時停止、再開の項目が表示されず、管理中のメンバーを削除する前に確認が求められます。
+- デスクトップではアカウントの項目から各プロバイダーのローカルサインインを開始できます。プロバイダーごとに独立した環境を使い、読み取り専用の状態確認でトークンは更新されません。
+- 管理中の Claude Code セッションは、元のプロセスの終了が確認されてから書き込み用に再度開かれます。古い記録は引き続き読め、復旧時に元の入力が再生されることはありません。
+- 長い Codex の履歴でページが重なっても項目が重複しなくなりました。再読み込み、圧縮、ページの追加の後も閲読アンカーが保持されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0382)をご覧ください。
+
 ## 0.38.1
 
 ### English

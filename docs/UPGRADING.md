@@ -47,6 +47,24 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0382"></a>
+
+### Updating to 0.38.2
+
+Use the normal update path from 0.38.1. The data schema is unchanged, and your sessions, bindings, and settings migrate automatically.
+
+The desktop navigation has changed. **Home**, **Sessions**, and **Workspaces** are now sections of a single **Workbench** entry in the sidebar. `⌘1–4` switch the four sections on macOS, and the old `⌘5`/`⌘6` shortcuts are retired. Existing deep links, including menu bar and notification targets, still land on the original conversation. If your sidebar width was between 381 and 400 pixels, it is read back as the new 380-pixel maximum without rewriting your stored setting.
+
+Codex Workers signed in with an API key can be dispatched again without any action on your side. If a Worker is still reported as unavailable, open its session once so the host re-reads the account state.
+
+Insights are no longer collected in the background. Open the insights panel or use its manual refresh when you want current usage data.
+
+Antigravity sessions stay read-only while Antigravity App is using them. Quit the session in the App before assigning or writing from AgentKib; the handoff completes after the idle connection is confirmed closed.
+
+#### Going back to 0.38.1
+
+Let active turns and Worker reports finish, and review queued messages before downgrading. The schema is unchanged, so 0.38.1 reads the same data, including the new managed bindings table. The older release restores separate Home, Sessions, and Workspaces entries and does not have the Workbench, API key dispatch fix, or on-demand insights.
+
 <a id="updating-to-0381"></a>
 
 ### Updating to 0.38.1
@@ -229,6 +247,24 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0382"></a>
+
+### 更新至 0.38.2
+
+从 0.38.1 按常规方式更新。数据 schema 不变，会话、绑定和设置自动迁移。
+
+桌面导航有变化。「首页」「会话」「工作区」合并为侧栏唯一的「工作台」入口。macOS 上 `⌘1–4` 切换四个分区，原 `⌘5`/`⌘6` 快捷键退役。包括菜单栏和通知在内的深链仍会落到原会话。如果侧栏宽度原来在 381 到 400 像素之间，会按新的 380 像素上限读回，不改写你存下的设置。
+
+使用 API key 登录的 Codex Worker 恢复可派工，无需任何操作。如果个别 Worker 仍显示不可用，打开一次它的会话让宿主重新读取账号状态。
+
+洞察不再后台采集。需要最新用量数据时，打开洞察面板或手动刷新。
+
+Antigravity App 正在使用的会话保持只读。从 AgentKib 指派或写入前，请先在 App 里退出该会话；空闲连接确认退出后交接完成。
+
+#### 降级至 0.38.1
+
+降级前等待运行中的轮次结束、Worker 汇报处理完毕，并检查待发消息。schema 不变，0.38.1 可以读取同一份数据，包括新增的受管绑定表。旧版恢复独立的首页、会话、工作区入口，没有工作台、API key 派工修复和按需洞察。
 
 <a id="更新至-0381"></a>
 

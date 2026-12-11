@@ -44,6 +44,7 @@ on:
       - "packages/backend/src/agents/codex/managed-records.ts"
       - "packages/backend/src/agents/devin/devin-session-settings.ts"
       - "packages/backend/src/agents/dsh/dsh-bridge.ts"
+      - "packages/backend/src/agents/antigravity/shared-process*.ts"
       - "packages/backend/src/agent-tools.ts"
       - "packages/backend/src/changes.ts"
       - "packages/backend/src/history-search.ts"

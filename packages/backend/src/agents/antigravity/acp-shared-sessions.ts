@@ -25,6 +25,10 @@ export class AcpSharedSessions {
 
   constructor(private readonly refused: (reason: string) => Error) {}
 
+  get busy() {
+    return this.#prompts.size > 0 || this.#waiting.size > 0;
+  }
+
   generation(id: string) {
     return this.#sessions.get(id)?.generation ?? 0;
   }

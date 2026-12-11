@@ -237,6 +237,7 @@ type AcpTransportOptions = {
   version?: string;
   afterExit?(): void;
   sharedSessions?: { promptTimeout?: number };
+  stopChild?(pid: number): void;
 };
 
 type PendingRequest = {
@@ -316,6 +317,7 @@ export class AntigravityAcp {
     options: AcpTransportOptions & {
       onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
       beforeLoginRetirement?(): (() => void) | undefined;
+      exitConfirmed?: Promise<void>;
     } = {},
   ): AntigravityAcp {
     if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
@@ -326,11 +328,17 @@ export class AntigravityAcp {
       throw new Error("ACP timeout must be positive");
     if (options.deadline !== undefined && !Number.isFinite(options.deadline))
       throw new Error("Invalid ACP deadline");
-    const child = spawnVerifiedAcp(ticket, args, cwd, env, options.beforeLoginRetirement);
+    const child = spawnVerifiedAcp(
+      ticket,
+      args,
+      cwd,
+      env,
+      options.beforeLoginRetirement,
+      options.exitConfirmed,
+    );
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
     child.on("error", (error) => client.#poison(error));
-    options.onSpawn?.(client, child);
     if (process.platform === "win32" && child.pid) {
       try {
         client.#tree = windowsProcessTree(child.pid);
@@ -347,6 +355,7 @@ export class AntigravityAcp {
           void confirmGroupExit(child.pid, afterExit).catch(() => undefined);
       });
     }
+    options.onSpawn?.(client, child);
     return client;
   }
   get compatibility(): AcpCompatibility | null {
@@ -363,6 +372,25 @@ export class AntigravityAcp {
   }
   get childPid(): number | undefined {
     return this.#child?.pid;
+  }
+  supportsSharedLifecycle(): boolean {
+    const support = this.#ready();
+    return !!(
+      this.#shared &&
+      support?.loadSession &&
+      support.closeSession &&
+      support.resumeSession
+    );
+  }
+  /** Includes native prompts retained after a local timeout. */
+  get sharedWorkPending(): boolean {
+    return (
+      !this.#shared ||
+      this.#newUnconfirmed ||
+      this.#shared.busy ||
+      this.#pending.size > 0 ||
+      this.#permissions.size > 0
+    );
   }
   initialize(): Promise<AcpId> {
     return this.#serialize(async () => {
@@ -439,7 +467,11 @@ export class AntigravityAcp {
       return this.#request(method, params, null, beforeDispatch);
     });
   }
-  newSession(cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
+  newSession(
+    cwd: string,
+    mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
     return this.#serialize(() => {
       this.#ready();
       if (
@@ -449,7 +481,7 @@ export class AntigravityAcp {
       )
         throw new AcpUndispatchedError("operation-busy");
       this.#shared?.assertCapacity();
-      return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null);
+      return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, beforeDispatch);
     });
   }
   loadSession(
@@ -597,10 +629,14 @@ export class AntigravityAcp {
     value: AcpId,
     option: string | null,
     beforeDispatch?: () => void,
+    session?: string,
   ): Promise<void> {
     const permission = this.#permissions.get(value);
     return this.#serialize(() => {
-      if (this.#shared && this.#permissions.get(value) !== permission)
+      if (
+        (session !== undefined && permission?.sessionId !== session) ||
+        (this.#shared && this.#permissions.get(value) !== permission)
+      )
         throw new AcpUndispatchedError("approval-not-waiting");
       return this.#respondPermission(value, option, beforeDispatch);
     }, permission?.sessionId ?? null);
@@ -1127,6 +1163,8 @@ export class AntigravityAcp {
         tree.terminate();
         tree.close();
       }
+    } else if (this.#child?.pid && this.options.stopChild) {
+      this.options.stopChild(this.#child.pid);
     } else if (this.#child?.pid) {
       try {
         if (process.platform !== "win32") process.kill(-this.#child.pid, "SIGKILL");

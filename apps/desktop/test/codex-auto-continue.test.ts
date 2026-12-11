@@ -938,6 +938,9 @@ describe("cold Codex Worker dispatch account preflight", () => {
     ["login required", { account: null, requiresOpenaiAuth: true }, "not-logged-in"],
     ["missing requirement", { account: null }, "not-logged-in"],
     ["malformed requirement", { account: null, requiresOpenaiAuth: "false" }, "not-logged-in"],
+    ["null requirement", { account: null, requiresOpenaiAuth: null }, "not-logged-in"],
+    ["zero requirement", { account: null, requiresOpenaiAuth: 0 }, "not-logged-in"],
+    ["empty requirement", { account: null, requiresOpenaiAuth: "" }, "not-logged-in"],
     ["credentials change", { account: null, requiresOpenaiAuth: false }, "credentials-changed"],
   ] as const)(
     "checks the hot Worker's account before a delegated send with %s",

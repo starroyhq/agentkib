@@ -10,7 +10,7 @@ import {
   REMOTE_ROUTE,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WebAccessService } from "../electron/main/web/service";
+import { WebAccessService } from "./service";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {

@@ -1,13 +1,36 @@
-import { createElement, useLayoutEffect, useMemo, useRef, type ComponentType } from "react";
+import {
+  createElement,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type ComponentType,
+  type RefObject,
+} from "react";
 import type { FileReferenceLines } from "@agentkib/conversation-state";
 import type { ArtifactEntry, ArtifactPreviewKind, ArtifactTicket } from "@agentkib/web-client";
+import type { InteractionLocale } from "./interaction-model";
 import { SafeMarkdown } from "./safe-markdown";
+import "./artifact-panel.css";
+
+export function isMarkdownFileName(name?: string): boolean {
+  return /\.(?:md|markdown|mdown)$/i.test(name ?? "");
+}
+
+export function hasValidLineRange(text: string | undefined, lines?: FileReferenceLines): boolean {
+  if (text === undefined || !lines) return false;
+  const rows = text.split("\n");
+  const lineCount = !text || text.endsWith("\n") ? rows.length - 1 : rows.length;
+  return lines.start >= 1 && lines.start <= lineCount;
+}
 
 export interface ArtifactViewerProps {
   entry?: ArtifactEntry;
   ticket?: ArtifactTicket;
   text?: string;
   lines?: FileReferenceLines;
+  locale?: InteractionLocale;
+  markdownView?: "preview" | "source";
+  scrollContainer?: RefObject<HTMLElement | null>;
   onMediaRef?: (node: HTMLMediaElement | null) => void;
   onLoadedMetadata?: () => void;
   onMediaError?: () => void;
@@ -31,7 +54,14 @@ const Download: ComponentType<ArtifactViewerProps> = ({ ticket, openLabel = "打
       {openLabel}
     </a>
   ) : null;
-function TextPreview({ entry, text, lines }: ArtifactViewerProps) {
+function TextPreview({
+  entry,
+  text,
+  lines,
+  locale,
+  markdownView,
+  scrollContainer,
+}: ArtifactViewerProps) {
   const scroller = useRef<HTMLPreElement>(null);
   const marker = useRef<HTMLElement>(null);
   const range = useMemo(() => {
@@ -46,25 +76,29 @@ function TextPreview({ entry, text, lines }: ArtifactViewerProps) {
       after: rows.length > end ? "\n" + rows.slice(end).join("\n") : "",
     };
   }, [text, lines]);
+  const showRenderedMarkdown =
+    isMarkdownFileName(entry?.name) && (markdownView ? markdownView === "preview" : !range);
   useLayoutEffect(() => {
-    const view = scroller.current;
+    if (showRenderedMarkdown) return;
+    const view = scrollContainer?.current ?? scroller.current;
     const target = marker.current;
-    if (view && target)
+    if (view && target) {
       view.scrollTop +=
         target.getBoundingClientRect().top - view.getBoundingClientRect().top - view.clientTop;
-  }, [range]);
+    }
+  }, [range, scrollContainer, showRenderedMarkdown]);
   if (text === undefined) return null;
-  // Markdown's rendered blocks don't preserve source line numbers.
-  if (!range && /\.(?:md|markdown|mdown)$/i.test(entry?.name ?? ""))
+  if (showRenderedMarkdown) {
     return (
-      <div className="max-h-[50dvh] overflow-auto">
-        <SafeMarkdown text={text} />
+      <div className="agentkib-artifact-markdown aui-markdown min-w-0 max-w-full">
+        <SafeMarkdown text={text} locale={locale} />
       </div>
     );
+  }
   return (
     <pre
       ref={scroller}
-      className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs"
+      className="min-w-0 max-w-full whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/30 p-3 font-mono text-xs leading-relaxed"
     >
       {range ? (
         <>
@@ -88,7 +122,7 @@ const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> 
       <img
         src={ticket.url}
         alt={entry?.name ?? ""}
-        className="max-h-[60dvh] max-w-full object-contain"
+        className="h-auto max-w-full object-contain"
         referrerPolicy="no-referrer"
       />
     ) : null,
@@ -99,7 +133,7 @@ const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> 
         src={ticket.url}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        className="h-[55dvh] w-full rounded border"
+        className="min-h-[400px] h-full w-full flex-1 rounded border"
       />
     ) : null,
   video: ({ ticket, onMediaRef, onLoadedMetadata, onMediaError }) =>
@@ -112,7 +146,7 @@ const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> 
         preload="metadata"
         onLoadedMetadata={onLoadedMetadata}
         onError={onMediaError}
-        className="max-h-[55dvh] w-full"
+        className="w-full max-w-full"
       />
     ) : null,
   audio: ({ ticket, onMediaRef, onLoadedMetadata, onMediaError }) =>
@@ -124,6 +158,7 @@ const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> 
         preload="metadata"
         onLoadedMetadata={onLoadedMetadata}
         onError={onMediaError}
+        className="max-w-full"
       />
     ) : null,
   pdf: Download,

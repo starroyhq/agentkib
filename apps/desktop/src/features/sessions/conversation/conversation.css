@@ -107,67 +107,67 @@
   }
 }
 
-/* Keep the transcript proportions consistent while SafeMarkdown renders
-   persisted agent output. */
+/* Keep transcript and side-panel Markdown proportions consistent while SafeMarkdown renders
+   persisted output and authorized files. */
 @layer components {
-  .agentkib-conversation .aui-markdown {
+  .aui-markdown {
     @apply min-w-0 break-words leading-[1.72];
     overflow-wrap: anywhere;
   }
-  .agentkib-conversation .aui-markdown p {
+  .aui-markdown p {
     @apply mb-3.5;
   }
-  .agentkib-conversation .aui-markdown p:last-child {
+  .aui-markdown p:last-child {
     @apply mb-0;
   }
-  .agentkib-conversation .aui-markdown h1 {
+  .aui-markdown h1 {
     @apply mt-5 mb-4 text-2xl font-semibold first:mt-0;
   }
-  .agentkib-conversation .aui-markdown h2 {
+  .aui-markdown h2 {
     @apply mt-5 mb-3.5 text-xl font-semibold first:mt-0;
   }
-  .agentkib-conversation .aui-markdown h3 {
+  .aui-markdown h3 {
     @apply mt-4 mb-2.5 text-lg font-semibold first:mt-0;
   }
-  .agentkib-conversation .aui-markdown ul {
+  .aui-markdown ul {
     @apply my-3 list-disc space-y-1 pl-6;
   }
-  .agentkib-conversation .aui-markdown ol {
+  .aui-markdown ol {
     @apply my-3 list-decimal space-y-1 pl-6;
   }
-  .agentkib-conversation .aui-markdown blockquote {
+  .aui-markdown blockquote {
     @apply my-4 border-l-2 pl-4 text-muted-foreground;
   }
-  .agentkib-conversation .aui-markdown pre:not(.session-code-block-content) {
+  .aui-markdown pre:not(.session-code-block-content) {
     @apply my-4 max-w-full overflow-auto rounded-xl border bg-muted/40 p-4 text-xs leading-6;
   }
-  .agentkib-conversation .aui-markdown code {
+  .aui-markdown code {
     @apply rounded bg-muted px-1 py-0.5 text-[0.9em];
   }
-  .agentkib-conversation .aui-markdown pre code {
+  .aui-markdown pre code {
     @apply bg-transparent p-0;
   }
-  .agentkib-conversation .aui-markdown .aui-table-scroll {
+  .aui-markdown .aui-table-scroll {
     @apply my-4 max-w-full overflow-x-auto rounded-xl border border-border/80 bg-card;
   }
-  .agentkib-conversation .aui-markdown table {
+  .aui-markdown table {
     @apply my-0 w-full border-collapse text-xs leading-5;
     overflow-wrap: break-word;
     word-break: normal;
   }
-  .agentkib-conversation .aui-markdown thead th {
+  .aui-markdown thead th {
     @apply border-b border-border/80 px-3 py-2 text-left font-medium whitespace-nowrap text-foreground;
     background-color: color-mix(in srgb, var(--foreground) 4%, var(--background));
   }
-  .agentkib-conversation .aui-markdown tbody td {
+  .aui-markdown tbody td {
     @apply border-b border-border/60 px-3 py-2 text-left align-top text-foreground;
     min-width: 6rem;
   }
-  .agentkib-conversation .aui-markdown tbody tr:last-child td {
+  .aui-markdown tbody tr:last-child td {
     @apply border-b-0;
   }
-  .agentkib-conversation .aui-markdown th:not(:last-child),
-  .agentkib-conversation .aui-markdown td:not(:last-child) {
+  .aui-markdown th:not(:last-child),
+  .aui-markdown td:not(:last-child) {
     @apply border-r border-border/50;
   }
   .agentkib-conversation [data-message-role="user"] .aui-markdown .aui-table-scroll {
@@ -182,15 +182,15 @@
   .agentkib-conversation [data-message-role="user"] .aui-markdown thead th {
     background-color: color-mix(in srgb, currentColor 10%, transparent);
   }
-  .agentkib-conversation .aui-markdown a {
+  .aui-markdown a {
     @apply text-accent-foreground underline underline-offset-4;
   }
-  .agentkib-conversation .aui-markdown .aui-local-path {
+  .aui-markdown .aui-local-path {
     @apply inline-flex max-w-full items-center gap-1 rounded-md border border-border/75 px-1.5 py-0.5 align-baseline font-mono text-[0.85em] leading-snug text-foreground/90;
     background-color: var(--surface-subtle, var(--muted));
     word-break: break-all;
   }
-  .agentkib-conversation .aui-markdown button.aui-local-path {
+  .aui-markdown button.aui-local-path {
     @apply cursor-pointer transition-colors hover:border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring;
   }
   /* Inline code, quotes and links inherit the text color of the user message bubble. */

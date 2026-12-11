@@ -4,10 +4,10 @@
 
 ### English
 
-- The desktop sidebar is now a single **Workbench**. Home, sessions, and workspaces share one project tree; switching sections keeps your drafts, reading positions, and the Workers drawer. `⌘1–4` switch the four main sections on macOS, and the sidebar width you set is remembered.
+- The desktop sidebar now centers on a single **Workbench**. Home, sessions, and workspaces share one project tree; switching sections keeps your drafts, reading positions, and the Workers drawer, and the Project Agent panel no longer repeats the Worker list. `⌘1–4` switch the four main entries—Workbench, Library, Insights, and Quota—on macOS, and the sidebar width you set is remembered.
 - Codex Workers that use API key sign-in can be dispatched again. AgentKib no longer mistakes them for signed-out when the CLI reports that no OpenAI sign-in is required. Accounts that do require sign-in are still refused. A cold-resumed Codex process whose first account check times out gets one follow-up check in the same process before the turn proceeds.
 - Messages, answers, dispatches, and Worker reports all respect the per-session pending queue. A stale enqueue is refused consistently instead of writing out of order, and checking the same request again returns the original outcome.
-- While Antigravity App is using a session, AgentKib stays read-only and does not launch sentinel processes. An idle connection is confirmed closed before a takeover, and explicit continuation reuses the original session without automatic dispatching.
+- While Antigravity App is using a session, AgentKib stays read-only and does not launch sentinel processes. An idle connection is confirmed closed before a takeover, and explicit continuation reuses the original session and its permission profile without automatic dispatching.
 - Insights are collected on demand by freshness. Opening AgentKib, waking your computer, or leaving it idle no longer starts background collection.
 - Stopping a turn yourself pauses the session's queue at the native boundary. Queued items keep their order when you resume, and work paused by the orchestration keeps its earlier meaning.
 - Manually added workspaces that are temporarily offline show their attention state and keep their identity when the folder returns. When one provider cannot read its sessions, the notice names the affected workspaces and keeps their existing rows.
@@ -21,7 +21,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0382).
 
 ### 简体中文
 
-- 桌面侧栏合并为唯一的「工作台」。首页、会话和工作区共用同一棵项目树；切换分区时草稿、阅读位置和 Worker 抽屉都会保留。macOS 上 `⌘1–4` 切换四个主分区，侧栏宽度会被记住。
+- 桌面侧栏合并为唯一的「工作台」。首页、会话和工作区共用同一棵项目树；切换分区时草稿、阅读位置和 Worker 抽屉都会保留，项目 Agent 面板不再重复列出 Worker。macOS 上 `⌘1–4` 切换「工作台」「资源库」「洞察」「额度」四个主入口，侧栏宽度会被记住。
 - 使用 API key 登录的 Codex Worker 恢复可派工。CLI 明确无需 OpenAI 登录时，不再被误判为未登录；确实需要登录的账号仍会被拒绝。冷接回的 Codex 进程首次核对账号超时时，会在同进程补核一次再继续。
 - 消息、作答、派工和 Worker 汇报一律服从会话的待发队列。过期的入队请求一律拒绝而不是乱序写入，重查同一请求返回原结果。
 - Antigravity App 正在使用会话时，AgentKib 保持只读且不启动哨兵进程。空闲连接确认退出后才交接，显式续接沿用原会话和权限档，不自动派发。
@@ -38,7 +38,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0382).
 
 ### 繁體中文
 
-- 桌面側欄合併為唯一的「工作台」。首頁、對話和工作區共用同一棵專案樹；切換分區時草稿、閱讀位置和 Worker 抽屜都會保留。macOS 上 `⌘1–4` 切換四個主分區，側欄寬度會被記住。
+- 桌面側欄合併為唯一的「工作台」。首頁、對話和工作區共用同一棵專案樹；切換分區時草稿、閱讀位置和 Worker 抽屜都會保留，專案 Agent 面板不再重複列出 Worker。macOS 上 `⌘1–4` 切換「工作台」「資源庫」「洞察」「額度」四個主入口，側欄寬度會被記住。
 - 使用 API key 登入的 Codex Worker 恢復可派工。CLI 明確無需 OpenAI 登入時，不再被誤判為未登入；確實需要登入的帳號仍會被拒絕。冷接回的 Codex 程序首次核對帳號逾時時，會在同一程序補核一次再繼續。
 - 訊息、作答、派工和 Worker 回報一律服從對話的待發佇列。過期的入佇列請求一律拒絕而非亂序寫入，重查同一請求會回傳原結果。
 - Antigravity App 正在使用對話時，AgentKib 保持唯讀且不啟動哨兵程序。閒置連線確認退出後才交接，明確接續沿用原對話和權限檔，不自動派發。
@@ -55,7 +55,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0382).
 
 ### 日本語
 
-- デスクトップのサイドバーが 1 つの「ワークベンチ」に統合されました。ホーム、セッション、ワークスペースが 1 つのプロジェクトツリーを共有し、セクションを切り替えても下書き、閲読位置、Workers ドロワーが保持されます。macOS では `⌘1–4` で 4 つのメインセクションを切り替えられ、サイドバーの幅も記憶されます。
+- デスクトップのサイドバーが 1 つの「ワークベンチ」に統合されました。ホーム、セッション、ワークスペースが 1 つのプロジェクトツリーを共有し、セクションを切り替えても下書き、閲読位置、Workers ドロワーが保持され、プロジェクト Agent パネルで Worker の一覧が重複しなくなりました。macOS では `⌘1–4` でワークベンチ、ライブラリ、インサイト、クォータの 4 つのメインエントリーを切り替えられ、サイドバーの幅も記憶されます。
 - API key でサインインしている Codex Worker への割り当てが再び利用できます。CLI が OpenAI サインイン不要と返す場合に、サインアウトと誤判定されなくなりました。サインインが必要なアカウントは引き続き拒否されます。コールド再開した Codex プロセスで最初のアカウント確認がタイムアウトした場合、同じプロセスで一度だけ再確認してから続行します。
 - メッセージ、回答、割り当て、Worker の報告はすべてセッションごとの送信待ちキューに従います。期限切れのエンキューは順序を乱して書き込まれるのではなく一貫して拒否され、同じリクエストを再確認すると元の結果が返ります。
 - Antigravity App がセッションを使用中は、AgentKib は読み取り専用のままで、センチネルプロセスを起動しません。アイドルな接続は終了が確認されてから引き継がれ、明示的な継続は元のセッションと権限を引き継ぎ、自動では割り当てられません。

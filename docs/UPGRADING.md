@@ -53,9 +53,9 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 Use the normal update path from 0.38.1. The data schema is unchanged, and your sessions, bindings, and settings migrate automatically.
 
-The desktop navigation has changed. **Home**, **Sessions**, and **Workspaces** are now sections of a single **Workbench** entry in the sidebar. `⌘1–4` switch the four sections on macOS, and the old `⌘5`/`⌘6` shortcuts are retired. Existing deep links, including menu bar and notification targets, still land on the original conversation. If your sidebar width was between 381 and 400 pixels, it is read back as the new 380-pixel maximum without rewriting your stored setting.
+The desktop navigation has changed. **Home**, **Sessions**, and **Workspaces** are now sections of a single **Workbench** entry in the sidebar. The four main entries are **Workbench**, **Library**, **Insights**, and **Quota**, switched with `⌘1–4` on macOS. Note the remapping: `⌘2` now opens Library, `⌘3` Insights, and `⌘4` Quota. The old `⌘5`/`⌘6` shortcuts are retired. Existing deep links, including menu bar and notification targets, still land on the original conversation. If your sidebar width was between 381 and 400 pixels, it is read back as the new 380-pixel maximum without rewriting your stored setting.
 
-Codex Workers signed in with an API key can be dispatched again without any action on your side. If a Worker is still reported as unavailable, open its session once so the host re-reads the account state.
+Codex Workers signed in with an API key can be dispatched again without any action on your side. If a Worker was previously refused as unavailable for this reason, dispatch it again.
 
 Insights are no longer collected in the background. Open the insights panel or use its manual refresh when you want current usage data.
 
@@ -63,7 +63,7 @@ Antigravity sessions stay read-only while Antigravity App is using them. Quit th
 
 #### Going back to 0.38.1
 
-Let active turns and Worker reports finish, and review queued messages before downgrading. The schema is unchanged, so 0.38.1 reads the same data, including the new managed bindings table. The older release restores separate Home, Sessions, and Workspaces entries and does not have the Workbench, API key dispatch fix, or on-demand insights.
+Let active turns and Worker reports finish, and review queued messages before downgrading. The schema is unchanged, so 0.38.1 reads the same data. The older release restores separate Home, Sessions, and Workspaces entries and does not have the Workbench, API key dispatch fix, or on-demand insights.
 
 <a id="updating-to-0381"></a>
 
@@ -254,9 +254,9 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 从 0.38.1 按常规方式更新。数据 schema 不变，会话、绑定和设置自动迁移。
 
-桌面导航有变化。「首页」「会话」「工作区」合并为侧栏唯一的「工作台」入口。macOS 上 `⌘1–4` 切换四个分区，原 `⌘5`/`⌘6` 快捷键退役。包括菜单栏和通知在内的深链仍会落到原会话。如果侧栏宽度原来在 381 到 400 像素之间，会按新的 380 像素上限读回，不改写你存下的设置。
+桌面导航有变化。「首页」「会话」「工作区」合并为侧栏唯一的「工作台」入口。四个主入口为「工作台」「资源库」「洞察」「额度」，macOS 上用 `⌘1–4` 切换。注意键位重排：`⌘2` 现在打开资源库，`⌘3` 洞察，`⌘4` 额度。原 `⌘5`/`⌘6` 快捷键退役。包括菜单栏和通知在内的深链仍会落到原会话。如果侧栏宽度原来在 381 到 400 像素之间，会按新的 380 像素上限读回，不改写你存下的设置。
 
-使用 API key 登录的 Codex Worker 恢复可派工，无需任何操作。如果个别 Worker 仍显示不可用，打开一次它的会话让宿主重新读取账号状态。
+使用 API key 登录的 Codex Worker 恢复可派工，无需任何操作。如果个别 Worker 此前因此被判不可用，再派工一次即可。
 
 洞察不再后台采集。需要最新用量数据时，打开洞察面板或手动刷新。
 
@@ -264,7 +264,7 @@ Antigravity App 正在使用的会话保持只读。从 AgentKib 指派或写入
 
 #### 降级至 0.38.1
 
-降级前等待运行中的轮次结束、Worker 汇报处理完毕，并检查待发消息。schema 不变，0.38.1 可以读取同一份数据，包括新增的受管绑定表。旧版恢复独立的首页、会话、工作区入口，没有工作台、API key 派工修复和按需洞察。
+降级前等待运行中的轮次结束、Worker 汇报处理完毕，并检查待发消息。schema 不变，0.38.1 可以读取同一份数据。旧版恢复独立的首页、会话、工作区入口，没有工作台、API key 派工修复和按需洞察。
 
 <a id="更新至-0381"></a>
 

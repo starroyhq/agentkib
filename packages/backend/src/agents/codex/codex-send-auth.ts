@@ -33,9 +33,12 @@ export function invalidateCodexSendAccount(scope: object) {
   generations.set(scope, {});
 }
 
-async function accountReadFailure(
+type AccountRead = "external" | CodexAccountReadFailure | undefined;
+
+async function readCodexAccount(
   read: () => Promise<unknown>,
-): Promise<CodexAccountReadFailure | undefined> {
+  allowExternal: boolean,
+): Promise<AccountRead> {
   let result: unknown;
   try {
     result = await read();
@@ -45,10 +48,13 @@ async function accountReadFailure(
     if (error instanceof CodexAppServerError) return { reason: "rpc-error", rpcCode: error.code };
     return { reason: "read-error" };
   }
-  if (!result || typeof result !== "object" || !("account" in result))
+  if (!result || typeof result !== "object" || Array.isArray(result) || !("account" in result))
     return { reason: "invalid-response" };
   const { account } = result;
-  if (account === null) return { reason: "not-logged-in" };
+  if (account === null)
+    return allowExternal && "requiresOpenaiAuth" in result && result.requiresOpenaiAuth === false
+      ? "external"
+      : { reason: "not-logged-in" };
   if (
     !account ||
     typeof account !== "object" ||
@@ -66,6 +72,7 @@ export async function assertCodexSendAccount(
   home: string,
   read: (timeoutMs?: number) => Promise<unknown>,
   startupProbe?: CodexAccountStartupProbe,
+  allowExternal = false,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
@@ -74,13 +81,19 @@ export async function assertCodexSendAccount(
   const generation = generations.get(scope);
   const sameCredentials = () =>
     version === codexCredentialVersion(home) && generations.get(scope) === generation;
+  const checkCredentials = (account: AccountRead): AccountRead =>
+    (!account || account === "external") && !sameCredentials()
+      ? { reason: "credentials-changed" }
+      : account;
   const started = performance.now();
-  let failure = await accountReadFailure(read);
+  let account = await readCodexAccount(read, allowExternal);
   const trace = { kind: "codex-account-read" as const, startupProbe };
   // Only a cold read timeout is retryable. Keep the original credential
   // evidence until the retry completes so an account switch cannot authorize it.
   if (
-    failure?.reason === "timeout" &&
+    account &&
+    account !== "external" &&
+    account.reason === "timeout" &&
     startupProbe !== undefined &&
     version !== undefined &&
     sameCredentials()
@@ -93,44 +106,46 @@ export async function assertCodexSendAccount(
       reason: "timeout",
     });
     const retriedAt = performance.now();
-    failure = await accountReadFailure(() => read(4_000));
-    if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
+    account = checkCredentials(await readCodexAccount(() => read(4_000), allowExternal));
     recordLocalRuntimeTrace({
       ...trace,
       durationMs: performance.now() - retriedAt,
       attempt: 2,
-      ...(failure
-        ? ({ outcome: "failed", ...failure } as const)
+      ...(account && account !== "external"
+        ? ({ outcome: "failed", ...account } as const)
         : ({ outcome: "recovered" } as const)),
     });
   } else {
-    if (!failure && !sameCredentials()) failure = { reason: "credentials-changed" };
-    if (failure)
+    account = checkCredentials(account);
+    if (account && account !== "external")
       recordLocalRuntimeTrace({
         ...trace,
         durationMs: performance.now() - started,
         attempt: 1,
         outcome: "failed",
-        ...failure,
+        ...account,
       });
   }
-  if (failure) {
+  if (account && account !== "external") {
     invalidateCodexSendAccount(scope);
     throw new Error(CODEX_AUTH_UNAVAILABLE);
   }
-  if (version !== undefined) verified.set(scope, { version, until: performance.now() + 2_000 });
+  // An external provider's exemption applies to this read of the writer.
+  if (account === undefined && version !== undefined)
+    verified.set(scope, { version, until: performance.now() + 2_000 });
 }
 
 export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
-  startupProbe?: CodexAccountStartupProbe,
+  options: { startupProbe?: CodexAccountStartupProbe; allowExternal?: boolean } = {},
 ): Promise<void> {
   return assertCodexSendAccount(
     session,
     home,
     (timeoutMs = 2_500) =>
       session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
-    startupProbe,
+    options.startupProbe,
+    options.allowExternal,
   );
 }

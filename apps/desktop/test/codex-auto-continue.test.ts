@@ -933,6 +933,64 @@ describe("cold Codex Worker dispatch account preflight", () => {
     arguments: { worker: "worker-1", text: "Synthetic task", title: "Task" },
   };
 
+  it.each([
+    ["no OpenAI login required", { account: null, requiresOpenaiAuth: false }, null],
+    ["login required", { account: null, requiresOpenaiAuth: true }, "not-logged-in"],
+    ["missing requirement", { account: null }, "not-logged-in"],
+    ["malformed requirement", { account: null, requiresOpenaiAuth: "false" }, "not-logged-in"],
+    ["credentials change", { account: null, requiresOpenaiAuth: false }, "credentials-changed"],
+  ] as const)(
+    "checks the hot Worker's account before a delegated send with %s",
+    async (kind, account, reason) => {
+      const { f, service, leadId, deviceId } = await leadWithColdWorker();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const runner = f.servers.at(-1)!;
+      runner.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      const read = vi.fn((method, params, server) => {
+        if (method !== "account/read") return;
+        expect(server).toBe(runner);
+        expect(params).toEqual({ refreshToken: false });
+        if (kind === "credentials change")
+          writeFileSync(path.join(f.home, "auth.json"), "replacement fixture credentials");
+        return account;
+      });
+      f.intercept(read);
+      const { client } = await connectLead(service, leadId);
+      const reply = JSON.parse((await client.callTool(sendTask)).content[0].text);
+      const reads = read.mock.calls.filter(([method]) => method === "account/read");
+      expect(reads).toHaveLength(1);
+      const starts = f.methods.filter((method) => method === "turn/start").length;
+      const diagnostics = trace.mock.calls
+        .map(([event]) => parseLocalRuntimeTraceRow({ v: 1, at: 1, ...event }))
+        .filter((row) => row?.kind === "codex-account-read");
+      if (reason) {
+        expect(reply).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "account_unavailable",
+        });
+        expect(diagnostics).toMatchObject([{ attempt: 1, outcome: "failed", reason }]);
+        expect(starts).toBe(1);
+        expect(readControlReceipt(f.root, { requestId: reply.requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+        });
+      } else {
+        expect(reply).toMatchObject({
+          accepted: true,
+          controlOutcome: "accepted",
+          operation: "send",
+        });
+        expect(diagnostics).toEqual([]);
+        expect(starts).toBe(2);
+        expect(readControlReceipt(f.root, { requestId: reply.requestId, deviceId })).toMatchObject({
+          status: "accepted",
+        });
+      }
+    },
+  );
+
   it.each(["before native write", "after native write"] as const)(
     "preserves the native write boundary when the MCP caller stops waiting %s",
     async (timing) => {
@@ -3367,9 +3425,14 @@ describe("Codex start probes", () => {
 });
 
 describe("Codex queued messages", () => {
-  it.each(["start reply", "start history", "recovery history"] as const)(
-    "settles an edited hosted Worker dispatch card from %s",
-    async (evidence) => {
+  it.each([
+    ["start reply", "signed-in"],
+    ["start history", "signed-in"],
+    ["recovery history", "signed-in"],
+    ["start reply", "external"],
+  ] as const)(
+    "settles an edited hosted Worker dispatch card from %s (%s)",
+    async (evidence, accountMode) => {
       const f = fixture();
       f.setServerUserAgent("agentkib/0.167.0");
       const provider = f.web.codexSessionProvider() as CodexSessionProvider;
@@ -3465,6 +3528,8 @@ describe("Codex queued messages", () => {
       };
       if (evidence === "start history") f.setReadTurns([turn]);
       f.intercept((method) => {
+        if (accountMode === "external" && method === "account/read")
+          return { account: null, requiresOpenaiAuth: false };
         if (evidence === "recovery history" && method === "thread/queue/add")
           return new Error("lost native add reply");
         if (method !== "thread/queue/start") return;
@@ -3482,6 +3547,8 @@ describe("Codex queued messages", () => {
       });
       const recover = evidence === "recovery history";
       expect(dispatched).toMatchObject({ controlOutcome: recover ? "unknown" : "accepted" });
+      if (accountMode === "external")
+        expect(f.methods.filter((method) => method === "thread/queue/start")).toHaveLength(1);
       if (recover) {
         expect(card()).toEqual({ status: "queued" });
         expect(taskStarted).not.toHaveBeenCalled();

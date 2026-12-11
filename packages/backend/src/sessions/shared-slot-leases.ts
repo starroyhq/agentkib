@@ -18,21 +18,24 @@ const processSchema = z
     startTime: z.string().min(1).max(128),
   })
   .refine(({ pid, pgid }) => pid === pgid);
+const authBaseSchema = z
+  .string()
+  .refine(
+    (value) =>
+      path.isAbsolute(value) &&
+      path.normalize(value) === value &&
+      path.resolve(value) === value &&
+      !value.includes("\0"),
+  );
 const reservationSchema = z.object({
-  authBase: z
-    .string()
-    .refine(
-      (value) =>
-        path.isAbsolute(value) &&
-        path.normalize(value) === value &&
-        path.resolve(value) === value &&
-        !value.includes("\0"),
-    ),
+  authBase: authBaseSchema,
   slotId: sharedSlotIdSchema,
   hostInstanceId: z.string().min(1).max(256),
   bindingHostId: z.string().min(1).max(256),
 });
-const handleSchema = reservationSchema.extend({ leaseEpoch: z.number().int().positive() });
+const leaseEpochSchema = z.number().int().positive();
+const handleSchema = reservationSchema.extend({ leaseEpoch: leaseEpochSchema });
+const ownerSchema = reservationSchema.pick({ authBase: true, slotId: true });
 const rowSchema = handleSchema.extend({
   state: z.enum(["intent", "active", "retired"]),
   pid: processSchema.shape.pid.nullable(),
@@ -99,50 +102,66 @@ function schemaPresent(database: DatabaseSync) {
   return leases;
 }
 
-function hasUnownedSharedBindings(database: DatabaseSync, slotsPresent: boolean) {
-  if (!hasTable(database, "managed_bindings")) return false;
-  // Binding rows carry no auth root. Without a slot owner they could belong to any root.
-  const unowned = slotsPresent
-    ? `AND NOT EXISTS (
-      SELECT 1 FROM managed_shared_slots slot WHERE slot.slot_id = binding.slot_id
-    )`
-    : "";
-  return !!database
-    .prepare(`SELECT 1 FROM managed_bindings binding
-      WHERE binding.storage_scope='shared-slot' ${unowned} LIMIT 1`)
-    .get();
+function invalidEvidence(): never {
+  throw new Error("invalid-shared-slot-lease");
 }
 
-function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | null {
-  const tablesPresent = schemaPresent(database);
-  const row = tablesPresent
-    ? database
-        .prepare(`SELECT ${fields} FROM managed_shared_slot_leases WHERE auth_base=?`)
-        .get(authBase)
-    : undefined;
-  if (!row) {
-    if (
-      (tablesPresent &&
-        database
-          .prepare("SELECT 1 FROM managed_shared_slots WHERE auth_base=? LIMIT 1")
-          .get(authBase)) ||
-      hasUnownedSharedBindings(database, tablesPresent)
-    )
-      throw new Error("invalid-shared-slot-lease");
-    return null;
-  }
+function parseLease(row: unknown): SharedSlotLease {
   const parsed = rowSchema.safeParse(row);
-  if (!parsed.success) throw new Error("invalid-shared-slot-lease");
+  if (!parsed.success) return invalidEvidence();
   const { pid, pgid, startTime, state, ...lease } = parsed.data;
-  const owner = database
-    .prepare("SELECT auth_base FROM managed_shared_slots WHERE slot_id=?")
-    .get(lease.slotId);
-  if (owner?.auth_base !== authBase) throw new Error("invalid-shared-slot-lease");
   if (pid === null && pgid === null && startTime === null && state !== "active")
     return { ...lease, state, process: null };
   const child = processSchema.safeParse({ pid, pgid, startTime });
-  if (!child.success || state === "intent") throw new Error("invalid-shared-slot-lease");
+  if (!child.success || state === "intent") return invalidEvidence();
   return { ...lease, state, process: child.data };
+}
+
+// Evidence is sufficient only when both tables agree: each retained owner has a
+// canonical auth root and that root has one valid lease matching an owned slot.
+// Its epoch must cover every slot ever allocated to the root. Shared bindings,
+// including tombstones, must resolve to an owner even when they name an older slot.
+function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | null {
+  const slots = new Map<string, string>();
+  const leases = new Map<string, SharedSlotLease>();
+  if (schemaPresent(database)) {
+    const counts = new Map<string, number>();
+    for (const row of database
+      .prepare("SELECT slot_id AS slotId, auth_base AS authBase FROM managed_shared_slots")
+      .iterate()) {
+      const owner = ownerSchema.safeParse(row);
+      if (!owner.success || slots.has(owner.data.slotId)) return invalidEvidence();
+      const { slotId, authBase: root } = owner.data;
+      slots.set(slotId, root);
+      counts.set(root, (counts.get(root) ?? 0) + 1);
+    }
+    for (const row of database
+      .prepare(`SELECT ${fields} FROM managed_shared_slot_leases`)
+      .iterate()) {
+      const lease = parseLease(row);
+      if (
+        leases.has(lease.authBase) ||
+        slots.get(lease.slotId) !== lease.authBase ||
+        lease.leaseEpoch < (counts.get(lease.authBase) ?? 0)
+      )
+        return invalidEvidence();
+      leases.set(lease.authBase, lease);
+    }
+    for (const root of counts.keys())
+      if (!leases.has(root) || !isCanonicalAuthBase(root)) return invalidEvidence();
+  }
+
+  // Bindings do not carry an auth root. Every slot they reference must resolve to an owner
+  // in the same ledger, including bindings from older salts and retired bindings.
+  if (hasTable(database, "managed_bindings")) {
+    for (const { slotId } of database
+      .prepare(
+        "SELECT DISTINCT slot_id AS slotId FROM managed_bindings WHERE storage_scope='shared-slot'",
+      )
+      .iterate())
+      if (typeof slotId !== "string" || !slots.has(slotId)) return invalidEvidence();
+  }
+  return leases.get(authBase) ?? null;
 }
 
 function writeLease<T>(dataDir: string, create: boolean, run: (database: DatabaseSync) => T) {
@@ -207,37 +226,57 @@ export function sharedSlotReserved(database: DatabaseSync, slotId: string) {
   );
 }
 
+function isCanonicalAuthBase(authBase: string) {
+  try {
+    return canonicalize(authBase) === authBase && isDirectory(authBase);
+  } catch {
+    return false;
+  }
+}
+
 function assertCanonicalAuthBase(authBase: string) {
-  if (canonicalize(authBase) !== authBase || !isDirectory(authBase))
-    throw new Error("invalid-shared-slot-auth-base");
+  if (!isCanonicalAuthBase(authBase)) throw new Error("invalid-shared-slot-auth-base");
+}
+
+function withSharedSlotReader<T>(dataDir: string, read: (database: DatabaseSync) => T) {
+  return withManagedLedgerReader(
+    dataDir,
+    (database) => {
+      database.exec("BEGIN");
+      try {
+        return read(database);
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    },
+    "no-wait",
+  );
 }
 
 /** Read recovery evidence. The caller fails closed on any read or validation error. */
 export function readSharedSlotLease(dataDir: string, authBase: string) {
-  return withManagedLedgerReader(
-    dataDir,
-    (database) => readLease(database, reservationSchema.shape.authBase.parse(authBase)),
-    "no-wait",
-  );
+  const root = authBaseSchema.parse(authBase);
+  return withSharedSlotReader(dataDir, (database) => readLease(database, root));
 }
 
 /** Find the original storage even after the last attempted lease switched slots. */
 export function reusableSharedSlot(dataDir: string, authBase: string, bindingHostId: string) {
   assertCanonicalAuthBase(authBase);
   const salt = reservationSchema.shape.bindingHostId.parse(bindingHostId);
-  return withManagedLedgerReader(
-    dataDir,
-    (database) => {
-      if (!readLease(database, authBase)) return null;
-      const ids = usableSlotIds(database, authBase, salt);
-      if (ids.length > 1) throw new Error("invalid-shared-slot-lease");
-      return ids[0] ?? null;
-    },
-    "no-wait",
-  );
+  return withSharedSlotReader(dataDir, (database) => {
+    if (!readLease(database, authBase)) return null;
+    const ids = usableSlotIds(database, authBase, salt);
+    if (ids.length > 1) return invalidEvidence();
+    return ids[0] ?? null;
+  });
 }
 
-/** The caller holds the live lock for the canonical authentication directory. */
+/**
+ * The caller holds the live auth lock. Reserve iff the ledger is consistent, the slot
+ * passes binding checks, and the root has no history (epoch 1) or a retired lease
+ * with a representable successor (previous epoch + 1). INTENT and ACTIVE remain held.
+ * Only the latest lease is stored. A coherent rollback needs evidence outside this ledger.
+ */
 export function beginSharedSlotLease(
   dataDir: string,
   input: Reservation,
@@ -263,15 +302,9 @@ export function beginSharedSlotLease(
       )
     )
       return { status: "conflict" };
-    const foreign = database
-      .prepare("SELECT 1 FROM managed_shared_slot_leases WHERE slot_id=? AND auth_base<>?")
-      .get(reservation.slotId, reservation.authBase);
-    if (foreign) return { status: "conflict" };
-
-    const lease = handleSchema.parse({
-      ...reservation,
-      leaseEpoch: (previous?.leaseEpoch ?? 0) + 1,
-    });
+    const nextEpoch = leaseEpochSchema.safeParse((previous?.leaseEpoch ?? 0) + 1);
+    if (!nextEpoch.success) return invalidEvidence();
+    const lease = { ...reservation, leaseEpoch: nextEpoch.data };
     if (!owner)
       database
         .prepare("INSERT INTO managed_shared_slots(slot_id,auth_base) VALUES(?,?)")

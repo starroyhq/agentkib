@@ -293,69 +293,218 @@ it("backs out a failed reservation atomically, keeping the prior evidence", () =
   });
 });
 
-const leaseEvidenceCases = [
-  ["both", false, false, false, "first-use"],
-  ["both", false, false, true, "invalid"],
-  ["both", false, true, false, "invalid"],
-  ["both", false, true, true, "invalid"],
-  ["both", true, false, false, "invalid"],
-  ["both", true, false, true, "invalid"],
-  ["both", true, true, false, "held"],
-  ["both", true, true, true, "held"],
-  ["lease only", false, false, false, "invalid"],
-  ["lease only", false, false, true, "invalid"],
-  ["lease only", true, false, false, "invalid"],
-  ["lease only", true, false, true, "invalid"],
-  ["owner only", false, false, false, "invalid"],
-  ["owner only", false, false, true, "invalid"],
-  ["owner only", false, true, false, "invalid"],
-  ["owner only", false, true, true, "invalid"],
-  ["neither", false, false, false, "first-use"],
-  ["neither", false, false, true, "invalid"],
-] as const;
+function ledgerRandom(seed: number) {
+  return (limit: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 0x100000000) * limit);
+  };
+}
 
-it.each(leaseEvidenceCases)(
-  "handles %s tables with lease=%s owner=%s binding=%s as %s",
-  (tables, hasLease, hasOwner, hasBinding, expected) => {
-    const f = fixture();
-    const lease = active(f);
-    if (hasBinding)
-      expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
-    const db = new DatabaseSync(f.file);
-    try {
-      const leaseTable = tables === "both" || tables === "lease only";
-      const ownerTable = tables === "both" || tables === "owner only";
-      if (!leaseTable) db.exec("DROP TABLE managed_shared_slot_leases");
-      else if (!hasLease) db.exec("DELETE FROM managed_shared_slot_leases");
-      if (!ownerTable) db.exec("DROP TABLE managed_shared_slots");
-      else if (!hasOwner) db.exec("DELETE FROM managed_shared_slots");
+function retiredLeaseHistory(random: ReturnType<typeof ledgerRandom>) {
+  const f = fixture();
+  const epochs = 2 + random(3);
+  let time = 100 + random(1000);
+  const history = Array.from({ length: epochs }, (_, index) => {
+    const suffix = `${index}-${random(9999)}`;
+    const reservation = beginSharedSlotLease(
+      f.dir,
+      { ...f.lease, slotId: `slot-${suffix}`, bindingHostId: `salt-${suffix}` },
+      ++time,
+    );
+    if (reservation.status !== "reserved") throw new Error("fixture lease not reserved");
+    const { lease } = reservation;
+    expect(lease.leaseEpoch).toBe(index + 1);
+    expect(activateSharedSlotLease(f.dir, lease, identity, ++time)).toBe(true);
+    const binding = {
+      ...f.binding,
+      slotId: lease.slotId,
+      hostId: lease.bindingHostId,
+      sessionId: `session-${suffix}`,
+      nativeId: `native-${suffix}`,
+    };
+    expect(registerSharedManagedBinding(f.dir, binding, lease, ++time).status).toBe("created");
+    if (random(2) === 0)
+      expect(retireManagedBinding(f.dir, binding, ++time).status).toBe("retired");
+    expect(retireSharedSlotLease(f.dir, { ...lease, state: "active" }, ++time)).toBe(true);
+    return lease;
+  });
 
-      const read = () => readSharedSlotLease(f.dir, lease.authBase);
-      const reuse = () => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId);
-      const reserve = () => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" });
-      if (expected === "first-use") {
-        expect(read()).toBeNull();
-        expect(reuse()).toBeNull();
-        expect(reserve()).toMatchObject({ status: "reserved", lease: { leaseEpoch: 1 } });
-      } else if (expected === "held") {
-        expect(read()).toMatchObject({ state: "active", leaseEpoch: 1 });
-        expect(reuse()).toBe(hasBinding ? lease.slotId : null);
-        expect(reserve()).toEqual({ status: "busy" });
-      } else {
+  const newest = history[epochs - 1]!;
+  return {
+    ...f,
+    newest,
+    predecessor: history[epochs - 2]!,
+    earlier: history[random(epochs - 1)]!,
+    next: { ...f.lease, slotId: `fresh-${random(9999)}`, bindingHostId: "fresh-salt" },
+    lastTime: time,
+  };
+}
+
+type History = ReturnType<typeof retiredLeaseHistory>;
+type Damage = (db: DatabaseSync, history: History, random: ReturnType<typeof ledgerRandom>) => void;
+
+const ledgerDamage: Record<string, Damage> = {
+  "missing tables": (db, _history, random) => {
+    const table = random(2) ? "managed_shared_slots" : "managed_shared_slot_leases";
+    db.exec(`DROP TABLE ${table}`);
+    if (random(2))
+      db.exec(
+        "DROP TABLE IF EXISTS managed_shared_slots; DROP TABLE IF EXISTS managed_shared_slot_leases",
+      );
+  },
+  "missing rows": (db, _history, random) => {
+    db.exec("DELETE FROM managed_shared_slot_leases");
+    if (random(2)) db.exec("DELETE FROM managed_shared_slots");
+  },
+  "empty or malformed auth root": (db, { newest }, random) => {
+    db.exec("DELETE FROM managed_shared_slot_leases");
+    const badRoots = ["", " ", `relative-${random(9999)}`, `${newest.authBase}${path.sep}.`];
+    db.prepare("UPDATE managed_shared_slots SET auth_base=?").run(
+      badRoots[random(badRoots.length)]!,
+    );
+    if (random(2)) db.exec("DELETE FROM managed_bindings");
+  },
+  "auth root names a missing directory": (db, { dir }, random) => {
+    const missing = path.join(dir, `missing-${random(9999)}`);
+    db.prepare("UPDATE managed_shared_slots SET auth_base=?").run(missing);
+    db.prepare("UPDATE managed_shared_slot_leases SET auth_base=?").run(missing);
+  },
+  "foreign owner without a lease": (db, { dir, earlier }, random) => {
+    const other = path.join(dir, `other-${random(9999)}`);
+    mkdirSync(other);
+    db.prepare("UPDATE managed_shared_slots SET auth_base=? WHERE slot_id=?").run(
+      other,
+      earlier.slotId,
+    );
+  },
+  "missing owner for the lease": (db, { newest }) => {
+    db.prepare("DELETE FROM managed_shared_slots WHERE slot_id=?").run(newest.slotId);
+  },
+  "unusable historical slot ID": (db, { earlier }, random) => {
+    const badSlots = ["", `../${random(9999)}`, `UPPER-${random(9999)}`, "con"];
+    const badSlot = badSlots[random(badSlots.length)]!;
+    db.prepare("UPDATE managed_shared_slots SET slot_id=? WHERE slot_id=?").run(
+      badSlot,
+      earlier.slotId,
+    );
+    db.prepare("UPDATE managed_bindings SET slot_id=? WHERE slot_id=?").run(
+      badSlot,
+      earlier.slotId,
+    );
+  },
+  "binding points outside the ledger": (db, { earlier }, random) => {
+    db.prepare("UPDATE managed_bindings SET slot_id=? WHERE slot_id=?").run(
+      `unowned-${random(9999)}`,
+      earlier.slotId,
+    );
+  },
+  "restore older retired lease without newer ownership": (
+    db,
+    { predecessor, newest, lastTime },
+    random,
+  ) => {
+    db.prepare(`UPDATE managed_shared_slot_leases
+      SET slot_id=?, lease_epoch=?, binding_host_id=?, recorded_at=? WHERE auth_base=?`).run(
+      predecessor.slotId,
+      predecessor.leaseEpoch,
+      predecessor.bindingHostId,
+      lastTime - 1 - random(2),
+      newest.authBase,
+    );
+    db.prepare("DELETE FROM managed_shared_slots WHERE slot_id=?").run(newest.slotId);
+  },
+  "epoch below the retained ownership history": (db, { newest }, random) => {
+    db.prepare("UPDATE managed_shared_slot_leases SET lease_epoch=?").run(
+      1 + random(newest.leaseEpoch - 1),
+    );
+  },
+  "unusable lease values": (db, _history, random) => {
+    const statements = [
+      "lease_epoch=0",
+      `lease_epoch=${random(9999)}.5`,
+      `host_instance_id=''`,
+      `binding_host_id=''`,
+      `state='future-${random(9999)}'`,
+      `recorded_at=-${1 + random(9999)}`,
+    ];
+    db.exec(`UPDATE managed_shared_slot_leases SET ${statements[random(statements.length)]}`);
+  },
+  "contradictory process identity and retirement": (db, _history, random) => {
+    const statements = [
+      "state='active', pid=NULL, pgid=NULL, start_time=NULL",
+      "state='intent'",
+      "state='retired', pgid=NULL",
+      `state='retired', pgid=pid+${1 + random(9999)}`,
+      "state='retired', start_time=''",
+    ];
+    db.exec(`UPDATE managed_shared_slot_leases SET ${statements[random(statements.length)]}`);
+  },
+};
+
+it.each([0x1008, 0x2d81, 0x51a7, 0x8d9b, 0x913c, 0xb0a6, 0xdb5c, 0xff1d])(
+  "rejects generated insufficient lease evidence without changing the ledger (seed %i)",
+  (seed) => {
+    const random = ledgerRandom(seed);
+    for (const [fault, damage] of Object.entries(ledgerDamage)) {
+      const history = retiredLeaseHistory(random);
+      const { dir, file, next, newest } = history;
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("PRAGMA ignore_check_constraints=ON");
+        damage(db, history, random);
         const before = sqliteLedgerState(db);
-        expect.soft(read).toThrow("invalid-shared-slot-lease");
-        expect.soft(reuse).toThrow("invalid-shared-slot-lease");
-        expect.soft(reserve).toThrow("invalid-shared-slot-lease");
+
         expect
-          .soft(() => beginSharedSlotLease(f.dir, f.lease))
+          .soft(() => readSharedSlotLease(dir, next.authBase), fault)
           .toThrow("invalid-shared-slot-lease");
-        expect(sqliteLedgerState(db)).toEqual(before);
+        expect
+          .soft(() => reusableSharedSlot(dir, next.authBase, next.bindingHostId), fault)
+          .toThrow("invalid-shared-slot-lease");
+        expect
+          .soft(() => beginSharedSlotLease(dir, next), fault)
+          .toThrow("invalid-shared-slot-lease");
+        expect
+          .soft(() => beginSharedSlotLease(dir, newest), fault)
+          .toThrow("invalid-shared-slot-lease");
+        expect.soft(sqliteLedgerState(db), fault).toEqual(before);
+      } finally {
+        db.close();
       }
-    } finally {
-      db.close();
     }
   },
 );
+
+it("continues complete generated retirement histories at precisely the next epoch", () => {
+  const random = ledgerRandom(0xe104);
+  for (let run = 0; run < 8; run++) {
+    const { dir, next, newest } = retiredLeaseHistory(random);
+    expect(readSharedSlotLease(dir, next.authBase)).toMatchObject({
+      ...newest,
+      state: "retired",
+    });
+    expect(beginSharedSlotLease(dir, next)).toMatchObject({
+      status: "reserved",
+      lease: { leaseEpoch: newest.leaseEpoch + 1 },
+    });
+  }
+});
+
+it("does not replace a coherent retired lease whose epoch has no safe successor", () => {
+  const { dir, file, next } = retiredLeaseHistory(ledgerRandom(0x1f2a));
+  const db = new DatabaseSync(file);
+  try {
+    db.prepare("UPDATE managed_shared_slot_leases SET lease_epoch=?").run(Number.MAX_SAFE_INTEGER);
+    const before = sqliteLedgerState(db);
+    expect(readSharedSlotLease(dir, next.authBase)).toMatchObject({
+      state: "retired",
+      leaseEpoch: Number.MAX_SAFE_INTEGER,
+    });
+    expect(() => beginSharedSlotLease(dir, next)).toThrow("invalid-shared-slot-lease");
+    expect(sqliteLedgerState(db)).toEqual(before);
+  } finally {
+    db.close();
+  }
+});
 
 function sqliteLedgerState(db: DatabaseSync) {
   const rows = (table: string) => {

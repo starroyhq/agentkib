@@ -10,6 +10,7 @@ import type { BackendStore } from "../../store";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
+import type { AntigravitySessionLease } from "./session-lease";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
 export type AntigravityTarget = {
@@ -51,6 +52,7 @@ function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBinding | u
 
 export type AntigravityRunnerRecord = AntigravityTarget & {
   runner: AntigravityManagedRunner;
+  lease?: AntigravitySessionLease;
   /** The Project Agent worker tools this connection offered, if any. */
   leadUrl: string | null;
   idleCliVersion: AntigravityTrajectoryVersion;

@@ -28,10 +28,15 @@ import {
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
 } from "../../../packages/backend/src/local-runtime-trace";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import {
   managedBindingHostId,
+  readManagedBinding,
   registerManagedBinding,
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
@@ -44,6 +49,7 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { rememberWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import { leadReportAttemptId } from "../../../packages/backend/src/orchestration/lead-report-identities";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
@@ -1059,6 +1065,238 @@ it("resumes the bound default Worker without listing, holding its lease until th
   acquireManagedSessionLease(f.root, f.workerId)();
 });
 
+it("holds the existing lease across confirmed exit and bound deletion, then replays the original receipt", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete");
+  const exiting = Promise.withResolvers<void>();
+  const exited = Promise.withResolvers<void>();
+  const spawn = vi.mocked(AntigravityAcp.spawn);
+  const makePeer = spawn.getMockImplementation()!;
+  spawn.mockImplementationOnce((ticket, args, cwd, env, options) =>
+    makePeer(ticket, args, cwd, env, {
+      ...options,
+      afterExit: () => {
+        exiting.resolve();
+        void exited.promise.then(() => options?.afterExit?.());
+      },
+    }),
+  );
+  expect(await run.web.sessionProviderSettingsState({ sessionId: f.workerId })).toMatchObject({
+    available: true,
+  });
+  const current = await run.live(f.workerId);
+  const request = {
+    operation: "delete",
+    sessionId: f.workerId,
+    requestId: randomUUID(),
+    deviceId,
+    expectedRevision: current.revision,
+    runtimeBootId: current.runtimeBootId,
+    experimentalEnabled: true,
+  };
+  const remove = run.web.managedDelete(request);
+  try {
+    expect(await Promise.race([exiting.promise.then(() => "closing"), remove])).toBe("closing");
+    expect(readManagedBinding(f.root, binding).status).toBe("active");
+    expect(() => acquireManagedSessionLease(f.root, f.workerId)).toThrow(
+      "session-managed-by-another-runtime",
+    );
+    const forget = f.store.sessions.forget.bind(f.store.sessions);
+    vi.spyOn(f.store.sessions, "forget").mockImplementationOnce((ids) => {
+      expect(readManagedBinding(f.root, binding).status).toBe("retired");
+      expect(() => acquireManagedSessionLease(f.root, f.workerId)).toThrow(
+        "session-managed-by-another-runtime",
+      );
+      forget(ids);
+    });
+  } finally {
+    exited.resolve();
+  }
+  const result = await remove;
+  expect(result).toMatchObject({ accepted: true, deleted: true, requestId: request.requestId });
+  expect(await run.web.managedDelete(request)).toEqual(result);
+  expect(f.store.sessions.get(f.workerId)).toBeNull();
+  expect(f.peer("test-worker").frames.some(({ method }) => method === "session/delete")).toBe(
+    false,
+  );
+  acquireManagedSessionLease(f.root, f.workerId)();
+});
+
+it("keeps the binding and the lease when the deleting runtime cannot confirm runner exit", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete-unconfirmed-exit");
+  const exited = Promise.withResolvers<void>();
+  const spawn = vi.mocked(AntigravityAcp.spawn);
+  const makePeer = spawn.getMockImplementation()!;
+  spawn.mockImplementationOnce((ticket, args, cwd, env, options) =>
+    makePeer(ticket, args, cwd, env, {
+      ...options,
+      afterExit: () => void exited.promise.then(() => options?.afterExit?.()),
+    }),
+  );
+  try {
+    expect(await run.web.sessionProviderSettingsState({ sessionId: f.workerId })).toMatchObject({
+      available: true,
+    });
+    const current = await run.live(f.workerId);
+    const request = {
+      operation: "delete",
+      sessionId: f.workerId,
+      requestId: randomUUID(),
+      deviceId,
+      expectedRevision: current.revision,
+      runtimeBootId: current.runtimeBootId,
+      experimentalEnabled: true,
+    };
+    expect(await run.web.managedDelete(request)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    });
+    expect(readManagedBinding(f.root, binding).status).toBe("active");
+    expect(f.store.sessions.get(f.workerId)).not.toBeNull();
+    expect(() => acquireManagedSessionLease(f.root, f.workerId)).toThrow(
+      "session-managed-by-another-runtime",
+    );
+    expect(receipt(f.root, request.requestId)).toMatchObject({ status: "not-dispatched" });
+  } finally {
+    exited.resolve();
+    await exited.promise;
+  }
+  acquireManagedSessionLease(f.root, f.workerId)();
+});
+
+it("keeps the accepted deletion receipt when directory cleanup is interrupted", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete-projection-failure");
+  const current = await run.live(f.workerId);
+  const request = {
+    operation: "delete",
+    sessionId: f.workerId,
+    requestId: randomUUID(),
+    deviceId,
+    expectedRevision: current.revision,
+    runtimeBootId: current.runtimeBootId,
+    experimentalEnabled: true,
+  };
+  vi.spyOn(f.store.sessions, "forget").mockImplementationOnce(() => {
+    throw new Error("synthetic catalog write failure");
+  });
+  const result = await run.web.managedDelete(request);
+  expect(result).toMatchObject({ accepted: true, deleted: true });
+  expect(readManagedBinding(f.root, binding).status).toBe("retired");
+  expect(f.store.sessions.get(f.workerId)).not.toBeNull();
+  const restarted = f.makeRuntime("bound-delete-after-projection-failure");
+  expect(await restarted.web.managedDelete(request)).toEqual(result);
+  expect(await restarted.live(f.workerId)).toMatchObject({
+    status: "unsupported",
+    reason: "session-unavailable",
+  });
+  expect(f.peers).toHaveLength(0);
+});
+
+it("rejects bound deletion with queued work before closing the runner", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete-queued");
+  expect(await run.direct(f.workerId, "queue-add", { text: "Fixture queued input" })).toMatchObject(
+    {
+      accepted: true,
+    },
+  );
+  const current = await run.live(f.workerId);
+  const request = {
+    operation: "delete",
+    sessionId: f.workerId,
+    requestId: randomUUID(),
+    deviceId,
+    expectedRevision: current.revision,
+    runtimeBootId: current.runtimeBootId,
+    experimentalEnabled: true,
+  };
+  expect(await run.web.managedDelete(request)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-busy",
+  });
+  expect(readManagedBinding(f.root, binding).status).toBe("active");
+  expect(await run.queue(f.workerId)).toMatchObject({ data: [expect.anything()] });
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
+
+it.each(["active-turn", "pending-receipt", "other-runtime", "unsettled-worker-task"])(
+  "preserves the original binding if deletion meets %s",
+  async (fence) => {
+    const f = await fixture({ offlineLead: true });
+    await f.useDirectoryPeer();
+    const binding = registerDefaultWorker(f);
+    const run = f.makeRuntime(`bound-delete-${fence}`);
+    let release: (() => void) | undefined;
+    if (fence === "active-turn") {
+      expect(await run.direct(f.workerId, "send", { text: "Fixture active input" })).toMatchObject({
+        accepted: true,
+      });
+      await f.peer("test-worker").prompt();
+    } else if (fence === "pending-receipt") {
+      const pending = randomUUID();
+      claimManagedCommand(f.root, pending, f.workerId, pending, deviceId, { operation: "send" });
+      dispatchManagedCommand(f.root, pending);
+    } else if (fence === "other-runtime") {
+      release = acquireManagedSessionLease(f.root, f.workerId);
+    } else {
+      await run.assign();
+      const owner = run.orchestration.registry.leadOfLane(f.workerId)!;
+      const database = openManagedLedger(f.root)!;
+      try {
+        rememberWorkerTask(
+          database,
+          owner.lead.sessionId,
+          owner.lane.id,
+          randomUUID(),
+          "worker-send",
+        );
+      } finally {
+        database.close();
+      }
+    }
+    try {
+      const current = await run.live(f.workerId);
+      const request = {
+        operation: "delete",
+        sessionId: f.workerId,
+        requestId: randomUUID(),
+        deviceId,
+        expectedRevision: current.revision,
+        runtimeBootId: current.runtimeBootId,
+        experimentalEnabled: true,
+      };
+      const reason = {
+        "active-turn": "session-busy",
+        "pending-receipt": "control-outcome-unconfirmed",
+        "other-runtime": "session-managed-by-another-runtime",
+        "unsettled-worker-task": "session-busy",
+      }[fence];
+      expect(await run.web.managedDelete(request)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+      expect(readManagedBinding(f.root, binding).status).toBe("active");
+      expect(f.store.sessions.get(f.workerId)).not.toBeNull();
+      expect(f.peers.every(({ client }) => client.transportOpen)).toBe(true);
+    } finally {
+      release?.();
+    }
+  },
+);
+
 it("does not hand the lease to another runtime before the old ACP exit is confirmed", async () => {
   const f = await fixture({ offlineLead: true });
   await f.useDirectoryPeer();
@@ -1066,20 +1304,26 @@ it("does not hand the lease to another runtime before the old ACP exit is confir
   const first = f.makeRuntime("bound-worker-first");
   const second = f.makeRuntime("bound-worker-second");
   await first.assign();
+  const exiting = Promise.withResolvers<void>();
   const exited = Promise.withResolvers<void>();
+  let closing: Promise<void> | undefined;
   const spawn = vi.mocked(AntigravityAcp.spawn);
   const peer = spawn.getMockImplementation()!;
   spawn.mockImplementationOnce((ticket, args, cwd, env, options) =>
     peer(ticket, args, cwd, env, {
       ...options,
-      afterExit: () => void exited.promise.then(() => options?.afterExit?.()),
+      afterExit: () => {
+        exiting.resolve();
+        void exited.promise.then(() => options?.afterExit?.());
+      },
     }),
   );
   try {
     expect(await first.web.sessionProviderSettingsState({ sessionId: f.workerId })).toMatchObject({
       available: true,
     });
-    await first.close();
+    closing = first.close();
+    expect(await Promise.race([exiting.promise.then(() => "closing"), closing])).toBe("closing");
     expect(f.peer("test-worker").client.transportOpen).toBe(false);
     expect(await second.invoke("worker_send", { ...worker, text: "Wait for exit" })).toMatchObject({
       accepted: false,
@@ -1089,7 +1333,7 @@ it("does not hand the lease to another runtime before the old ACP exit is confir
     expect(f.peers).toHaveLength(1);
   } finally {
     exited.resolve();
-    await exited.promise;
+    await closing;
   }
   expect(await second.invoke("worker_send", { ...worker, text: "After exit" })).toMatchObject({
     accepted: true,

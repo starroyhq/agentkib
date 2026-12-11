@@ -209,3 +209,28 @@ export class BoundedTaskQueue {
     await this.drain();
   }
 }
+
+export function trackRuntimeOperation<T>(
+  operations: Set<Promise<unknown>>,
+  run: () => Promise<T>,
+): Promise<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (error: unknown) => void;
+  const pending = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  // Track before calling the operation, while preserving synchronous admission
+  // so a subscription installed immediately after this call cannot be missed.
+  operations.add(pending);
+  void pending.then(
+    () => operations.delete(pending),
+    () => operations.delete(pending),
+  );
+  try {
+    resolve(run());
+  } catch (error) {
+    reject(error);
+  }
+  return pending;
+}

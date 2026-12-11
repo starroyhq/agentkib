@@ -14,6 +14,7 @@ export function projectAntigravityQuery(
   live: Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport },
   acpEnabled: boolean,
   runtimeBootId: string,
+  deleteFeature?: { available: boolean; reason?: string },
 ) {
   const experimental = request.experimentalEnabled === true;
   if (live.status === "unsupported") {
@@ -48,6 +49,7 @@ export function projectAntigravityQuery(
     return {
       ...live,
       features: {
+        ...(deleteFeature && { delete: deleteFeature }),
         ...Object.fromEntries(
           operations.map((operation) => [operation, { available: false, reason: live.reason }]),
         ),
@@ -61,6 +63,7 @@ export function projectAntigravityQuery(
   const reason = experimental ? live.reason : "control-disabled";
   const canSend = experimental && live.status === "idle" && live.sendEnabled === true;
   const features = {
+    ...(deleteFeature && { delete: deleteFeature }),
     send: canSend
       ? { available: true }
       : {

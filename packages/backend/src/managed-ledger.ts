@@ -876,7 +876,7 @@ type PreparedSettingsReceipt = {
   result: Record<string, unknown>;
 };
 
-function resolvePreparedSettings(
+export function resolvePreparedManagedCommand(
   database: DatabaseSync,
   sessionId: string,
   { requestId, result }: PreparedSettingsReceipt,
@@ -899,7 +899,7 @@ export function saveManagedSettingsReceipt(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    resolvePreparedSettings(database, record.id, { requestId, result });
+    resolvePreparedManagedCommand(database, record.id, { requestId, result });
     const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
     if (managedAttributionChanged(previous, record))
@@ -970,11 +970,20 @@ export function managedSessionHasUnknownCommands(dataDir: string, sessionId: str
   return managedSessionHasCommand(dataDir, sessionId, false);
 }
 
-export function managedSessionHasPendingCommands(dataDir: string, sessionId: string): boolean {
-  return managedSessionHasCommand(dataDir, sessionId, true);
+export function managedSessionHasPendingCommands(
+  dataDir: string,
+  sessionId: string,
+  exceptRequestId?: string,
+): boolean {
+  return managedSessionHasCommand(dataDir, sessionId, true, exceptRequestId);
 }
 
-function managedSessionHasCommand(dataDir: string, sessionId: string, includePrepared: boolean) {
+function managedSessionHasCommand(
+  dataDir: string,
+  sessionId: string,
+  includePrepared: boolean,
+  exceptRequestId?: string,
+) {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return false;
   try {
@@ -982,9 +991,10 @@ function managedSessionHasCommand(dataDir: string, sessionId: string, includePre
     const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
     const row = database
       .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}) AS found`,
+        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}
+          AND request_id IS NOT ?) AS found`,
       )
-      .get(sessionId) as { found: number };
+      .get(sessionId, exceptRequestId ?? null) as { found: number };
     return row.found === 1;
   } finally {
     releaseManagedLedgerReader(database);
@@ -1303,7 +1313,7 @@ export function persistManagedSnapshot(
         }
       }
     }
-    if (receipt) resolvePreparedSettings(database, expected.id, receipt);
+    if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
     database.exec("COMMIT");
     if (currentNative !== updates.nativeId)
       changedManagedScope(dataDir, expected.id, currentNative, updates.nativeId);

@@ -78,6 +78,10 @@ ACP v1 的 `session/new` 没有导入外部历史的参数。Antigravity CLI 1.2
 
 等待恢复的 Antigravity 汇报计入项目 Agent 面板。请在该面板恢复委派，继续投递已核实未派发的汇报。没有归属证据的旧汇报按原有规则投递。
 
+## AgentKib 里删除已绑定会话
+
+删除只对已有宿主绑定、仍属于原工作区的默认库会话开放。会话有运行轮次、待审操作、排队或未确认回执时，先结清再删除。删除会关闭 AgentKib 持有的会话进程，撤掉 AgentKib 的会话记录，并保留原生默认库里的会话。重启和刷新不会补回已删除的会话。
+
 ## 源码与验收
 
 [Antigravity 会话 Provider](../../packages/backend/src/agents/antigravity/session-provider.ts)发布控制能力和可用状态。[历史读取](../../packages/backend/src/agents/antigravity/history-reader.ts)处理本机 App／IDE 与 ACP 记录。已有待发消息仍保存在 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)。

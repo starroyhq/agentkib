@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { capturePersonStop } from "./person-stop";
@@ -7,6 +8,19 @@ import {
   finishManagedCommand,
   replayManagedCommand,
 } from "../managed-ledger";
+
+export function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .filter((key) => record[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
 
 export function controlReceiptFingerprint(input: string): string {
   return createHash("sha256").update(input).digest("hex");
@@ -78,4 +92,40 @@ export function finishControlReceiptInTransaction(
       receipt.deviceId,
       JSON.stringify(receipt.evidence),
     );
+}
+
+/** A receipt is still available when the committed deletion already removed the catalog row. */
+export async function managedDeleteWithReceipt(
+  dataDir: string,
+  value: unknown,
+  providerFor: (
+    sessionId: string,
+  ) => { managedDelete?(request: unknown): Promise<unknown> } | undefined,
+  replayMissing: (sessionId: string) => boolean,
+) {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    !("sessionId" in value) ||
+    typeof value.sessionId !== "string"
+  )
+    throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+  const provider = providerFor(value.sessionId);
+  if (
+    replayMissing(value.sessionId) &&
+    "requestId" in value &&
+    typeof value.requestId === "string" &&
+    "operation" in value &&
+    value.operation === "delete"
+  ) {
+    const replay = replayManagedCommand(
+      dataDir,
+      value.requestId,
+      controlReceiptFingerprint(stableJson(value)),
+    );
+    if (replay && replay.sessionId === value.sessionId && replay.deleted === true) return replay;
+  }
+  if (!provider?.managedDelete) throw new Error("unsupported-session-provider-operation");
+  return provider.managedDelete(value);
 }

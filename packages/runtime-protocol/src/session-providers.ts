@@ -473,7 +473,7 @@ const MANAGEMENT_CAPABILITIES = {
   "claude-code": ["rename", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
   devin: ["rename", "delete"],
-  antigravity: [],
+  antigravity: ["delete"],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 
 const CONDITIONAL_MANAGEMENT_CAPABILITIES: Partial<

@@ -178,6 +178,7 @@ export class SessionReaders {
     this.#devin = new DevinSessions(env);
     const context: SessionHistoryContext = {
       store,
+      providerEnvironment: providerPolicy && { dataDir: providerPolicy.dataDir, environment: env },
       codex: this.#codex,
       claude: this.#claude,
       antigravity: this.#antigravity,
@@ -247,6 +248,25 @@ export class SessionReaders {
     } catch {
       if (this.#codexRefLoad === load) this.#codexRefLoad = undefined;
     }
+  }
+
+  reconcileCatalog(store: SessionStore): void {
+    for (const reader of this.#history.values()) {
+      try {
+        reader.reconcileCatalog?.(store);
+      } catch {
+        console.warn("Managed session catalog: startup reconciliation unavailable");
+      }
+    }
+  }
+
+  projectListing(
+    agent: SessionAgent,
+    store: SessionStore,
+    workspaceId: string,
+    listing: NativeListing,
+  ) {
+    return this.#history.get(agent)?.projectListing?.(store, workspaceId, listing) ?? listing;
   }
 
   catalogSweepAgents() {
@@ -864,7 +884,9 @@ export class SessionReaders {
       throw new Error("Conversation provider is unavailable");
     const collection = sessionCollection(summary.workspace_id);
     const reader = this.#history.get(agent);
+    reader?.assertCatalogReadable?.(id, summary);
     const verifyIndexedBinding = (workspace?: string) => {
+      reader?.assertCatalogReadable?.(id, summary);
       const current = this.store.get(id);
       if (
         !current ||

@@ -54,11 +54,12 @@ import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
+import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
 import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
-import { currentTask } from "./task-executor";
+import { currentTask, trackRuntimeOperation } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
   admitAcpSend,
@@ -249,6 +250,8 @@ export class WebReadRequests {
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
     sessionGone?: (sessionId: string) => Promise<void>,
   ) {
+    const forgetSession = (id: string) =>
+      sessionIndex ? sessionIndex.forget([id]) : store.sessions.forget([id]);
     this.#codex = new CodexSessionProvider({
       store,
       sessions,
@@ -284,6 +287,8 @@ export class WebReadRequests {
     });
     this.#antigravity = new AntigravitySessionProvider({
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
+      forgetSession,
+      queueHasWork: (id) => this.#serialQueue.hasWork(id),
       store,
       sessions,
       dataDir,
@@ -343,8 +348,7 @@ export class WebReadRequests {
       launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
       queueHasWork: (sessionId) => this.#serialQueue.hasWork(sessionId),
-      forgetSession: (id) =>
-        this.sessionIndex ? this.sessionIndex.forget([id]) : store.sessions.forget([id]),
+      forgetSession,
       sessionGone,
       userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
@@ -419,10 +423,14 @@ export class WebReadRequests {
 
   async #close(): Promise<void> {
     const readerClosed = this.#codex.closeReader();
-    this.#antigravity.close();
+    const antigravityClosed = this.#antigravity.close();
     this.#devin.close();
     this.#codex.closeFollowers();
-    const initialClose = Promise.allSettled([readerClosed, ...this.#codex.closeRunners()]);
+    const initialClose = Promise.allSettled([
+      readerClosed,
+      antigravityClosed,
+      ...this.#codex.closeRunners(),
+    ]);
     // Keep the store and ledger alive until cancelled startups and controls have
     // recorded their real dispatch outcomes. Admission is fenced synchronously.
     await Promise.allSettled([...this.#operations]);
@@ -440,25 +448,7 @@ export class WebReadRequests {
 
   #runOperation<T>(run: () => Promise<T>): Promise<T> {
     if (this.#shuttingDown) return Promise.reject(new Error("backend-closing"));
-    let resolve!: (value: T | PromiseLike<T>) => void;
-    let reject!: (error: unknown) => void;
-    const pending = new Promise<T>((done, fail) => {
-      resolve = done;
-      reject = fail;
-    });
-    // Track before calling the operation, while preserving synchronous admission
-    // so a subscription installed immediately after this call cannot be missed.
-    this.#operations.add(pending);
-    void pending.then(
-      () => this.#operations.delete(pending),
-      () => this.#operations.delete(pending),
-    );
-    try {
-      resolve(run());
-    } catch (error) {
-      reject(error);
-    }
-    return pending;
+    return trackRuntimeOperation(this.#operations, run);
   }
 
   /**
@@ -772,13 +762,14 @@ export class WebReadRequests {
   }
 
   managedDelete(value: unknown) {
-    return this.#runOperation(async () => {
-      if (!isObject(value) || typeof value.sessionId !== "string")
-        throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
-      const provider = this.#sessionProviderForSession(value.sessionId);
-      if (!provider?.managedDelete) throw new Error("unsupported-session-provider-operation");
-      return provider.managedDelete(value);
-    });
+    return this.#runOperation(() =>
+      managedDeleteWithReceipt(
+        this.dataDir,
+        value,
+        (id) => this.#sessionProviderForSession(id),
+        (id) => !this.store.sessions.get(id),
+      ),
+    );
   }
 
   managedSettingsState(value: unknown) {

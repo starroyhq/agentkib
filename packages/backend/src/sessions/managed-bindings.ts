@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
+  resolvePreparedManagedCommand,
   withManagedLedgerReader,
 } from "../managed-ledger";
 
@@ -124,7 +125,10 @@ function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
   const row = database
     .prepare(`SELECT ${columns} FROM managed_bindings WHERE session_id=?`)
     .get(scope.sessionId);
-  if (!row) return { status: "missing" };
+  return row ? classifyBinding(row, scope) : { status: "missing" };
+}
+
+function classifyBinding(row: unknown, scope: Omit<BindingScope, "sessionId">): BindingRead {
   const parsed = rowSchema.safeParse(row);
   if (
     !parsed.success ||
@@ -133,6 +137,34 @@ function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
   )
     return { status: "scope-mismatch" };
   return { status: parsed.data.retiredAt === null ? "active" : "retired", binding: parsed.data };
+}
+
+/** A catalog batch checks these exact keys without waiting on a busy ledger. */
+export function readManagedBindings(
+  dataDir: string,
+  scope: Omit<BindingScope, "sessionId">,
+  sessionIds: readonly string[],
+): Map<string, BindingRead> {
+  if (!sessionIds.length) return new Map();
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (database) => {
+        const found = new Map<string, BindingRead>();
+        if (!tableExists(database)) return found;
+        const rows = database
+          .prepare(`SELECT ${columns} FROM managed_bindings
+      WHERE session_id IN (SELECT value FROM json_each(?))`)
+          .iterate(JSON.stringify(sessionIds));
+        for (const row of rows) {
+          if (typeof row.sessionId !== "string") continue;
+          found.set(row.sessionId, classifyBinding(row, scope));
+        }
+        return found;
+      },
+      "no-wait",
+    ) ?? new Map()
+  );
 }
 
 export function readManagedBinding(dataDir: string, scope: BindingScope): BindingRead {
@@ -240,9 +272,11 @@ export function readManagedSlotOwners(
 }
 
 /** Callers supply a currently visible, authorized workspace and verify cwd before projecting. */
-export function listActiveManagedBindings(
+export function listManagedBindings(
   dataDir: string,
-  scope: Pick<ManagedBindingIdentity, "hostId" | "provider" | "workspaceId"> & {
+  scope: Pick<ManagedBindingIdentity, "hostId" | "provider"> & {
+    workspaceId?: string;
+    activeOnly?: true;
     afterSessionId?: string;
     limit: number;
   },
@@ -250,28 +284,41 @@ export function listActiveManagedBindings(
   const limit = z.number().int().min(1).max(200).parse(scope.limit);
   const empty = { bindings: [] as ManagedBinding[], nextSessionId: null };
   return (
-    withManagedLedgerReader(dataDir, (database) => {
-      if (!tableExists(database)) return empty;
-      const rows = database
-        .prepare(`SELECT ${columns} FROM managed_bindings
-        WHERE host_id=? AND provider=? AND workspace_id=? AND session_id>? AND retired_at IS NULL
+    withManagedLedgerReader(
+      dataDir,
+      (database) => {
+        if (!tableExists(database)) return empty;
+        const rows = database
+          .prepare(`SELECT ${columns} FROM managed_bindings
+        WHERE host_id=? AND provider=? AND session_id>?
+          ${scope.workspaceId ? "AND workspace_id=?" : ""}
+          ${scope.activeOnly ? "AND retired_at IS NULL" : ""}
         ORDER BY session_id LIMIT ?`)
-        .all(
-          scope.hostId,
-          scope.provider,
-          scope.workspaceId,
-          scope.afterSessionId ?? "",
-          limit + 1,
-        );
-      const bindings = rows.slice(0, limit).flatMap((row) => {
-        const parsed = rowSchema.safeParse(row);
-        return parsed.success ? [parsed.data] : [];
-      });
-      // Page across unknown future rows even if this page yields no usable bindings.
-      const nextSessionId = rows.length > limit ? String(rows[limit - 1]?.sessionId) : null;
-      return { bindings, nextSessionId };
-    }) ?? empty
+          .all(
+            scope.hostId,
+            scope.provider,
+            scope.afterSessionId ?? "",
+            ...(scope.workspaceId ? [scope.workspaceId] : []),
+            limit + 1,
+          );
+        const bindings = rows.slice(0, limit).flatMap((row) => {
+          const parsed = rowSchema.safeParse(row);
+          return parsed.success ? [parsed.data] : [];
+        });
+        // Page across unknown future rows even if this page yields no usable bindings.
+        const nextSessionId = rows.length > limit ? String(rows[limit - 1]?.sessionId) : null;
+        return { bindings, nextSessionId };
+      },
+      "no-wait",
+    ) ?? empty
   );
+}
+
+export function listActiveManagedBindings(
+  dataDir: string,
+  scope: Parameters<typeof listManagedBindings>[1] & { workspaceId: string },
+) {
+  return listManagedBindings(dataDir, { ...scope, activeOnly: true });
 }
 
 /** Commit point for explicit deletion, after the caller stops the runner and holds its lock. */
@@ -279,6 +326,7 @@ export function retireManagedBinding(
   dataDir: string,
   expected: ManagedBindingIdentity,
   now = Date.now(),
+  receipt?: Parameters<typeof resolvePreparedManagedCommand>[2],
 ): BindingRead {
   const identity = identitySchema.parse(expected);
   const retiredAt = timeSchema.parse(now);
@@ -291,11 +339,12 @@ export function retireManagedBinding(
       const existing = readBinding(database, identity);
       if (!("binding" in existing)) return existing;
       if (!sameIdentity(existing.binding, identity)) return { status: "scope-mismatch" };
-      if (existing.status === "retired") return existing;
+      if (existing.status === "retired") return receipt ? { status: "scope-mismatch" } : existing;
       const at = Math.max(retiredAt, existing.binding.createdAt);
       database
         .prepare("UPDATE managed_bindings SET retired_at=? WHERE session_id=?")
         .run(at, identity.sessionId);
+      if (receipt) resolvePreparedManagedCommand(database, identity.sessionId, receipt);
       return { status: "retired", binding: { ...existing.binding, retiredAt: at } };
     });
   } finally {

@@ -259,6 +259,7 @@ function WorkerAssignmentDialog({
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
     id: number;
+    readId: number;
     key: string;
     value: AssignmentOptions | null;
     failure?: ProjectAgentFailure;
@@ -277,6 +278,7 @@ function WorkerAssignmentDialog({
   const retries = useRef(0);
   const pending = useRef<
     | {
+        readId: number;
         key: string;
         promise: Promise<{ value: AssignmentOptions | null; failure?: ProjectAgentFailure }>;
       }
@@ -332,7 +334,17 @@ function WorkerAssignmentDialog({
     ]),
   );
   const requestKey = JSON.stringify([scopeKey, candidateStateKey]);
-  const currentResponse = response?.key === requestKey ? response : undefined;
+  const [readInstance, setReadInstance] = useState(() => ({
+    key: requestKey,
+    id: 1,
+  }));
+  const currentRead =
+    readInstance.key === requestKey ? readInstance : { key: requestKey, id: readInstance.id + 1 };
+  if (readInstance.key !== requestKey) {
+    setReadInstance(currentRead);
+  }
+  const currentResponse =
+    response?.readId === currentRead.id && response.key === requestKey ? response : undefined;
   const result = currentResponse?.value;
   const options = result ?? previous;
   const readFailure = result === null ? currentResponse?.failure : undefined;
@@ -371,13 +383,15 @@ function WorkerAssignmentDialog({
       }
     };
     const request: {
+      readId: number;
       key: string;
       promise: Promise<{ value: AssignmentOptions | null; failure?: ProjectAgentFailure }>;
     } =
-      pending.current?.key === requestKey
+      pending.current?.readId === currentRead.id && pending.current.key === requestKey
         ? pending.current
         : (() => {
             const entry = {
+              readId: currentRead.id,
               key: requestKey,
               promise: undefined as unknown as Promise<{
                 value: AssignmentOptions | null;
@@ -391,7 +405,12 @@ function WorkerAssignmentDialog({
     void request.promise.then((outcome) => {
       if (!active || pending.current !== request) return;
       pending.current = undefined;
-      setResponse({ id: ++nextResponseIdRef.current, key: requestKey, ...outcome });
+      setResponse({
+        id: ++nextResponseIdRef.current,
+        readId: currentRead.id,
+        key: requestKey,
+        ...outcome,
+      });
       if (!outcome.value) return;
       const cached = assignmentCache.get(bridge) ?? new Map<string, AssignmentOptions>();
       cached.delete(scope);
@@ -404,7 +423,7 @@ function WorkerAssignmentDialog({
     return () => {
       active = false;
     };
-  }, [bridge, busy, candidateKey, locale, requestKey, scope, session.id]);
+  }, [bridge, busy, candidateKey, currentRead.id, locale, requestKey, scope, session.id]);
 
   useEffect(() => {
     if (!readFailed || !previous || busy || retries.current >= MAX_REFRESH_RETRIES) return;

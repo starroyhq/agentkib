@@ -2,6 +2,7 @@
 import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
 import {
   copyFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -11,8 +12,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
+import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
+import * as nativeProcess from "../../../packages/backend/src/native-process";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import {
@@ -31,6 +39,11 @@ vi.mock("node:child_process", async (original) => {
   return { ...childProcess, execFile: vi.fn(childProcess.execFile) };
 });
 
+vi.mock("node:timers/promises", async (original) => {
+  const timers = await original<typeof import("node:timers/promises")>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
+
 let root: string | undefined;
 afterEach(() => {
   if (root) rmSync(root, { recursive: true, force: true });
@@ -43,6 +56,172 @@ function fixture() {
   writeFileSync(file, "synthetic executable identity", { mode: 0o700 });
   return { cwd, file };
 }
+
+function onTransportPlatform<T>(platform: NodeJS.Platform, action: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+  try {
+    return action();
+  } finally {
+    Object.defineProperty(process, "platform", descriptor);
+  }
+}
+
+function leaseFixture(platform: NodeJS.Platform, pid?: number) {
+  const { cwd } = fixture();
+  mkdirSync(path.join(cwd, "codex-managed"), { mode: 0o700 });
+  const acquire = () => acquireManagedSessionLease(cwd, "antigravity-exit-proof");
+  const release = acquire();
+  onTestFinished(release);
+  const afterExit = vi.fn(release);
+  const child = Object.assign(new ChildProcess(), {
+    pid,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+  });
+  const childKill = vi.spyOn(child, "kill").mockReturnValue(true);
+  vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockReturnValue(child);
+  const client = onTransportPlatform(platform, () =>
+    AntigravityAcp.spawn({} as AcpLaunchTicket, [], cwd, {}, { afterExit }),
+  );
+  return {
+    acquire,
+    afterExit,
+    child,
+    childKill,
+    close: () => onTransportPlatform(platform, () => child.emit("close", 0, null)),
+    shutdown: () => onTransportPlatform(platform, () => client.shutdown()),
+  };
+}
+
+const processProbeError = (code: string) => Object.assign(new Error(code), { code });
+
+describe("Antigravity ACP transport exit proof", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(delay).mockReset();
+  });
+
+  it.each(["ESRCH", "EPERM"] as const)(
+    "retains the Unix lease until exit is proven (%s)",
+    async (code) => {
+      // Only the transport sees a simulated platform. Lease checks use the real host.
+      const pid = 61_048;
+      const paused = Promise.withResolvers<void>();
+      const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+      const timer = vi.mocked(delay).mockImplementation(() => paused.promise);
+      const f = leaseFixture("linux", pid);
+      try {
+        f.shutdown();
+        expect(f.afterExit).not.toHaveBeenCalled();
+        expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+        f.close();
+        expect(f.afterExit).not.toHaveBeenCalled();
+        expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+        expect(probe.mock.calls).toEqual([
+          [-pid, "SIGKILL"],
+          [-pid, 0],
+        ]);
+        expect(timer).toHaveBeenCalledExactlyOnceWith(25, undefined, { ref: false });
+
+        probe.mockImplementation(() => {
+          throw processProbeError(code);
+        });
+        paused.resolve();
+        await paused.promise;
+        expect(probe.mock.calls).toEqual([
+          [-pid, "SIGKILL"],
+          [-pid, 0],
+          [-pid, 0],
+        ]);
+        expect(timer).toHaveBeenCalledTimes(1);
+        if (code === "ESRCH") {
+          expect(f.afterExit).toHaveBeenCalledTimes(1);
+          f.acquire()();
+        } else {
+          expect(f.afterExit).not.toHaveBeenCalled();
+          expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+        }
+      } finally {
+        probe.mockImplementation(() => {
+          throw processProbeError("EPERM");
+        });
+        paused.resolve();
+        await paused.promise;
+      }
+    },
+  );
+
+  it("bounds retries while the Unix group stays alive", async () => {
+    const pid = 61_050;
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+    const timer = vi.mocked(delay).mockImplementation(async (ms) => {
+      elapsed += Number(ms);
+      if (elapsed > 2_000) throw new Error("fixture exceeded the exit deadline");
+    });
+    const f = leaseFixture("linux", pid);
+    f.close();
+    // Drain the simulated timer chain without waiting for its wall-clock deadline.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(elapsed).toBe(2_000);
+    expect(probe).toHaveBeenCalledTimes(82); // shutdown plus 81 probes, including the deadline
+    expect(f.afterExit).not.toHaveBeenCalled();
+    expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+  });
+
+  it("releases after the failed spawn closes when there is no child PID", () => {
+    const f = leaseFixture("linux");
+    const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+    f.child.emit("error", new Error("fixture spawn failed"));
+    expect(f.afterExit).not.toHaveBeenCalled();
+    f.close();
+    expect(f.afterExit).toHaveBeenCalledTimes(1);
+    expect(probe).not.toHaveBeenCalled();
+    f.acquire()();
+  });
+
+  it.each(["confirmed", "unconfirmed"] as const)(
+    "waits for the Windows job object proof (%s)",
+    async (outcome) => {
+      // Only the ACP call sees Windows. The assertion uses the host's real file lease.
+      const finished = Promise.withResolvers<void>();
+      const tree = {
+        terminate: vi.fn(),
+        close: vi.fn(),
+        terminateAndConfirm: vi.fn(() => finished.promise),
+      };
+      vi.spyOn(nativeProcess, "windowsProcessTree").mockReturnValue(tree);
+      const f = leaseFixture("win32", 61_049);
+      try {
+        f.shutdown();
+        expect(f.childKill).not.toHaveBeenCalled();
+        expect(tree.terminateAndConfirm).toHaveBeenCalledTimes(1);
+        expect(f.afterExit).not.toHaveBeenCalled();
+        expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+        f.close();
+        expect(f.afterExit).not.toHaveBeenCalled();
+
+        if (outcome === "confirmed") {
+          finished.resolve();
+          await finished.promise;
+          expect(f.afterExit).toHaveBeenCalledTimes(1);
+          f.acquire()();
+        } else {
+          finished.reject(new Error("fixture job exit unconfirmed"));
+          await finished.promise.catch(() => undefined);
+          expect(tree.close).toHaveBeenCalledTimes(1);
+          expect(f.afterExit).not.toHaveBeenCalled();
+          expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+        }
+      } finally {
+        finished.resolve();
+        await finished.promise.catch(() => undefined);
+      }
+    },
+  );
+});
 
 describe("ACP launch boundary", () => {
   it.skipIf(process.platform !== "darwin")(

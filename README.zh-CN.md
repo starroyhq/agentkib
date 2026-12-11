@@ -33,7 +33,7 @@ Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商
 ## 0.38.3 更新
 
 - 使用 ChatGPT 账号登录的 Codex Worker 恢复可派工，CLI 的路由通知不再作废有效账户。
-- Worker 显示名去重在桌面、Web 和手机行为一致。
+- Worker 显示名去重在桌面和配对 Web 行为一致。
 
 详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0383)。
 

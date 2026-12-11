@@ -33,7 +33,7 @@ The Windows release workflow can build an x64 MSIX for Microsoft Store submissio
 ## What’s new in 0.38.3
 
 - Codex Workers signed in with a ChatGPT account can be dispatched again; a routing notice from the CLI no longer cancels the verified account.
-- Worker display-name deduplication is now consistent across desktop, Web, and phone.
+- Worker display-name deduplication is now consistent across desktop and paired Web.
 
 See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0383).
 

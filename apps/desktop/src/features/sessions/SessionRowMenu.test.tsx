@@ -763,6 +763,24 @@ describe("a session row's menu on the desktop", () => {
     ).toBeInTheDocument();
   });
 
+  it.each([true, false])(
+    "shows AGY deletion only when the host advertises it (available=%s)",
+    async (available) => {
+      features({ delete: { available } });
+      open(
+        { ...summary("antigravity"), projectAgent: { lead: false, worker: false } },
+        { canPin: false, sidebar: {} },
+      );
+      expect(screen.queryByRole("menuitem", { name: copy.delete })).toBeNull();
+      await act(async () => {
+        await client.sessionCapabilities.mock.results.at(-1)?.value;
+      });
+      const item = screen.getByRole("menuitem", { name: copy.delete });
+      if (available) expect(item).not.toHaveAttribute("aria-disabled", "true");
+      else expect(item).toHaveAttribute("aria-disabled", "true");
+    },
+  );
+
   it("carries host provider.projectAgent when reusing active Desktop capabilities without refetching", () => {
     const capture: { current: ReturnType<typeof useDesktopConversationWindow> } = { current: null };
     function CaptureWindow() {

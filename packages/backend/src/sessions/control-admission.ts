@@ -8,7 +8,9 @@ import {
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
 import type { SerialSessionQueue } from "./serial-session-queue";
-import { admitControlReceipt } from "./control-receipts";
+import { admitControlReceipt, stableJson } from "./control-receipts";
+
+export { stableJson };
 
 const managedControlFields = z
   .object({
@@ -185,19 +187,4 @@ export async function admitManagedControl<Request extends ManagedControlRequest>
     admission.count -= 1;
     if (admission.count === 0) context.controlSessions.delete(id);
   }
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (isObject(value))
-    return `{${Object.keys(value)
-      .sort()
-      .filter((key) => value[key] !== undefined)
-      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
 }

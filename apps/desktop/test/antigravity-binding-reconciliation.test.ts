@@ -1,7 +1,17 @@
 // @vitest-environment node
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigravity/antigravity-local-history";
+import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { HistorySearch } from "../../../packages/backend/src/history-search";
+import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { McpHub } from "../../../packages/backend/src/mcp-hub";
+import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
+import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
@@ -14,6 +24,8 @@ import {
   type ManagedBindingIdentity,
 } from "../../../packages/backend/src/sessions/managed-bindings";
 import { antigravityBindingReconciliationFixture } from "./fixtures/antigravity-binding-reconciliation";
+
+afterEach(() => vi.restoreAllMocks());
 
 it("reopens the committed default binding and native file after interruption before projection", () => {
   const f = antigravityBindingReconciliationFixture();
@@ -135,4 +147,123 @@ it("reopens a still-active default binding with its old workspace ID after exclu
     ).toEqual([]);
     expect(existsSync(f.nativeFile)).toBe(true);
   });
+});
+
+async function startLifecycle(f: ReturnType<typeof antigravityBindingReconciliationFixture>) {
+  vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+  vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+  vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
+  vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+  const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue({
+    incomplete: false,
+    sessions: [],
+  });
+  const backend = new TypeScriptBackend({
+    HOME: f.home,
+    USERPROFILE: f.home,
+    APPDATA: path.join(f.home, "appdata"),
+    AGENTKIB_HOME: path.join(f.home, "agentkib"),
+    CLAUDE_CONFIG_DIR: path.join(f.home, "claude"),
+    CODEX_HOME: path.join(f.home, "codex"),
+    DEVIN_SESSIONS_DIR: path.join(f.home, "devin"),
+    DSH_HOME: path.join(f.home, "dsh"),
+    XDG_CONFIG_HOME: path.join(f.home, "config"),
+    XDG_DATA_HOME: path.join(f.home, "data"),
+    AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    PATH: f.home,
+  });
+  onTestFinished(() => backend.closeAsync());
+  const rpc = async (method: string, params: Record<string, unknown>) => {
+    const response = await backend.handleAsync({ jsonrpc: "2.0", id: 1, method, params });
+    expect(response.error).toBeUndefined();
+    return response.result;
+  };
+  await rpc(BACKEND_INITIALIZE, { dataDir: f.dataDir });
+  return { rpc, list };
+}
+
+it("restores the original projection at startup without ACP and retains it across an empty scan", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding, 100).status).toBe("created");
+  const { rpc, list } = await startLifecycle(f);
+  const workspace = { workspaceId: f.binding.workspaceId };
+  const row = {
+    id: f.binding.sessionId,
+    workspace_id: workspace.workspaceId,
+    availability: "readable",
+  };
+  expect(list).not.toHaveBeenCalled();
+  expect(await rpc(RUNTIME_METHODS.workspaceSessions, workspace)).toEqual([
+    expect.objectContaining(row),
+  ]);
+  expect(
+    await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, { ...workspace, force: true }),
+  ).toEqual([expect.objectContaining(row)]);
+});
+
+it("clears an interrupted delete at startup and ignores the same session in the next native list", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  f.project();
+  expect(retireManagedBinding(f.dataDir, f.binding).status).toBe("retired");
+  const { rpc, list } = await startLifecycle(f);
+  const workspace = { workspaceId: f.binding.workspaceId };
+  expect(await rpc(RUNTIME_METHODS.workspaceSessions, workspace)).toEqual([]);
+  list.mockResolvedValue({ incomplete: false, sessions: [f.native] });
+  expect(
+    await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, { ...workspace, force: true }),
+  ).toEqual([]);
+  expect(list).toHaveBeenCalled();
+  expect(readManagedBinding(f.dataDir, f.binding).status).toBe("retired");
+  expect(existsSync(f.nativeFile)).toBe(true);
+});
+
+it("does not reparent the default binding when an excluded directory is registered again", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  f.project();
+  f.withStore((store) => store.workspaces.excludeWorkspace(f.binding.workspaceId));
+  const workspaceId = f.withStore(f.addWorkspace);
+  expect(workspaceId).not.toBe(f.binding.workspaceId);
+  const { rpc, list } = await startLifecycle(f);
+  list.mockResolvedValue({ incomplete: false, sessions: [f.native] });
+  expect(await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, { workspaceId, force: true })).toEqual(
+    [],
+  );
+  expect(list).toHaveBeenCalled();
+  expect(readManagedBinding(f.dataDir, f.binding)).toMatchObject({
+    status: "active",
+    binding: { workspaceId: f.binding.workspaceId },
+  });
+  expect(existsSync(f.nativeFile)).toBe(true);
+});
+
+it("retains the binding but does not project it without native library identity", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  unlinkSync(f.nativeFile);
+  const { rpc } = await startLifecycle(f);
+  expect(
+    await rpc(RUNTIME_METHODS.workspaceSessions, { workspaceId: f.binding.workspaceId }),
+  ).toEqual([]);
+  expect(readManagedBinding(f.dataDir, f.binding).status).toBe("active");
+});
+
+it("filters a retired CLI session even if native discovery returns its App alias", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  expect(retireManagedBinding(f.dataDir, f.binding).status).toBe("retired");
+  const { rpc, list } = await startLifecycle(f);
+  list.mockResolvedValue({
+    incomplete: false,
+    sessions: [{ ...f.native, native_ref: antigravityLocalRef("app", f.binding.nativeId) }],
+  });
+  expect(
+    await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+      workspaceId: f.binding.workspaceId,
+      force: true,
+    }),
+  ).toEqual([]);
+  expect(list).toHaveBeenCalled();
+  expect(existsSync(f.nativeFile)).toBe(true);
 });

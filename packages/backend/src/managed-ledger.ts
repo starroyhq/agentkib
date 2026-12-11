@@ -876,7 +876,7 @@ type PreparedSettingsReceipt = {
   result: Record<string, unknown>;
 };
 
-function resolvePreparedSettings(
+export function resolvePreparedManagedCommand(
   database: DatabaseSync,
   sessionId: string,
   { requestId, result }: PreparedSettingsReceipt,
@@ -899,7 +899,7 @@ export function saveManagedSettingsReceipt(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    resolvePreparedSettings(database, record.id, { requestId, result });
+    resolvePreparedManagedCommand(database, record.id, { requestId, result });
     const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
     if (managedAttributionChanged(previous, record))
@@ -1303,7 +1303,7 @@ export function persistManagedSnapshot(
         }
       }
     }
-    if (receipt) resolvePreparedSettings(database, expected.id, receipt);
+    if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
     database.exec("COMMIT");
     if (currentNative !== updates.nativeId)
       changedManagedScope(dataDir, expected.id, currentNative, updates.nativeId);

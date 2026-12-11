@@ -7,6 +7,7 @@ import {
   managedBindingHostId,
   type ManagedBindingIdentity,
 } from "../../../../packages/backend/src/sessions/managed-bindings";
+import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
 
 const nativeId = "11111111-2222-4333-8444-555555555555";
@@ -52,31 +53,34 @@ export function antigravityBindingReconciliationFixture() {
     ownershipMode: "compat-default",
   }));
 
+  const native: NativeSession = {
+    native_ref: nativeId,
+    agent: "antigravity",
+    title: "Synthetic AGY conversation",
+    created_at: null,
+    updated_at: null,
+    message_count: 1,
+    git_branch: null,
+    archived: false,
+    sidechain: false,
+    availability: "readable",
+    origin: "interactive",
+    cwd: workspace,
+  };
+
   function project() {
-    withStore((store) =>
-      store.sessions.sync(
-        binding.workspaceId,
-        "antigravity",
-        [
-          {
-            native_ref: nativeId,
-            agent: "antigravity",
-            title: "Synthetic AGY conversation",
-            created_at: null,
-            updated_at: null,
-            message_count: 1,
-            git_branch: null,
-            archived: false,
-            sidechain: false,
-            availability: "readable",
-            origin: "interactive",
-            cwd: workspace,
-          },
-        ],
-        false,
-      ),
-    );
+    withStore((store) => store.sessions.sync(binding.workspaceId, "antigravity", [native], false));
   }
 
-  return { dataDir, home, nativeFile, workspace, binding, withStore, addWorkspace, project };
+  return {
+    dataDir,
+    home,
+    nativeFile,
+    workspace,
+    binding,
+    native,
+    withStore,
+    addWorkspace,
+    project,
+  };
 }

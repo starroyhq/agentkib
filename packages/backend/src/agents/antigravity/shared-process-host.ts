@@ -91,12 +91,13 @@ const host: AntigravitySharedProcessHost = {
       ticket,
       ["acp", "--gemini-dir", authBase, "--app-data-dir", path.relative(authBase, slotDir)],
       slotDir,
-      environment,
+      childEnvironment(environment),
       {
         timeout: 10_000,
         sharedSessions: {},
         beforeLoginRetirement,
         exitConfirmed,
+        loginEnvironment: environment,
         afterExit: () => {
           if (onExit()) confirmExit();
         },
@@ -118,6 +119,14 @@ const host: AntigravitySharedProcessHost = {
     );
   },
 };
+
+/** Native app-data and auth directories are explicit; the CLI uses the OS login context. */
+function childEnvironment(environment: NodeJS.ProcessEnv) {
+  const inherited = { ...environment };
+  for (const key of ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_HOME"])
+    delete inherited[key];
+  return inherited;
+}
 
 /** There is one in-process owner per canonical auth root across provider instances. */
 export function antigravitySharedProcess(options: AntigravitySharedProcessOptions) {

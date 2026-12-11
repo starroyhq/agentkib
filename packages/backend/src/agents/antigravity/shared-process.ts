@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { acpObject } from "../../acp-json";
+import { acpObject, stringifyAcpJson } from "../../acp-json";
 import { canonicalize } from "../../paths";
 import {
   activateSharedSlotLease,
@@ -70,6 +70,9 @@ type Attach = {
 type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
   turnUncertain?: true;
+  loading?: (event: AcpEvent) => void;
+  restored?: (value: unknown) => void;
+  readHistory?: (verify: () => void) => Promise<Record<string, unknown>[]>;
 };
 type Connection = {
   lease: SharedSlotLeaseHandle;
@@ -78,6 +81,7 @@ type Connection = {
   waiting: Map<AcpId, (event: AcpEvent | null) => void>;
   earlyReplies: Map<AcpId, AcpEvent>;
   operations: number;
+  onClosed: Set<() => void>;
   closing: boolean;
 };
 
@@ -99,6 +103,9 @@ export class AntigravitySharedProcess {
 
   get hasProcess(): boolean {
     return !!this.#starting || !!this.#current || this.#uncertain;
+  }
+  get promptAttachmentSupport() {
+    return this.#current?.client.promptAttachmentSupport;
   }
 
   /** Explicit recovery only. An intent has no identity with which to prove exit. */
@@ -155,6 +162,33 @@ export class AntigravitySharedProcess {
     return true;
   }
 
+  withSlotCustody<T>(slotId: string, nativeId: string, run: () => T): T {
+    if (this.#uncertain || this.#starting) throw unavailable();
+    const { authBase, bindingHostId, dataDir } = this.options;
+    const current = this.#current;
+    if (current) {
+      if (
+        current.closing ||
+        !current.client.transportOpen ||
+        current.lease.slotId !== slotId ||
+        current.refs.has(nativeId)
+      )
+        throw unavailable();
+      return run();
+    }
+    const { unlock } = this.host.lock(authBase, dataDir);
+    try {
+      if (
+        reusableSharedSlot(dataDir, authBase, bindingHostId) !== slotId ||
+        readSharedSlotLease(dataDir, authBase)?.state !== "retired"
+      )
+        throw unavailable();
+      return run();
+    } finally {
+      unlock();
+    }
+  }
+
   async connect(target: Attach) {
     const connection = await this.#connection(target.slotId);
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
@@ -180,6 +214,78 @@ export class AntigravitySharedProcess {
         throw error;
       }
     });
+  }
+
+  #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
+
+  history(
+    target: Omit<Attach, "onEvent" | "mcpServers" | "beforeDispatch"> & {
+      beforeDispatch: () => void;
+    },
+  ) {
+    const id = target.nativeId;
+    const scoped = JSON.stringify([target.slotId, id, target.workspace]);
+    const pending = this.#readFlights.get(scoped);
+    if (pending)
+      return pending.then((updates) => {
+        target.beforeDispatch();
+        return updates;
+      });
+    const reading = this.#readHistory(target).finally(() => this.#readFlights.delete(scoped));
+    this.#readFlights.set(scoped, reading);
+    return reading;
+  }
+
+  async #readHistory(target: Parameters<AntigravitySharedProcess["history"]>[0]) {
+    const connection = await this.#connection(target.slotId);
+    if (target.slotId !== connection.lease.slotId) throw unavailable();
+    return this.#operation(connection, async () => {
+      const resident = connection.refs.get(target.nativeId);
+      if (resident) {
+        if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
+          throw new AcpUndispatchedError("session-busy");
+        return resident.readHistory(target.beforeDispatch);
+      }
+      const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
+      connection.refs.set(target.nativeId, reference);
+      try {
+        return await this.#loadHistory(
+          connection,
+          target.nativeId,
+          reference,
+          target.beforeDispatch,
+        );
+      } finally {
+        this.#forget(connection, target.nativeId, reference);
+      }
+    });
+  }
+
+  async #loadHistory(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    verify?: () => void,
+  ) {
+    const updates: Record<string, unknown>[] = [];
+    let bytes = 0;
+    let rejected = false;
+    reference.loading = (event) => {
+      if (event.type !== "session-update" || rejected) return;
+      bytes += Buffer.byteLength(stringifyAcpJson(event.update));
+      if (updates.length >= 100_000 || bytes > 256 * 1024 * 1024) rejected = true;
+      else updates.push(event.update);
+    };
+    try {
+      await this.#request(connection, () =>
+        connection.client.loadSession(id, reference.workspace, [], verify),
+      );
+      await this.#request(connection, () => connection.client.closeSession(id, verify));
+      if (rejected) throw unavailable();
+      return updates;
+    } finally {
+      delete reference.loading;
+    }
   }
 
   async create(target: Omit<Attach, "nativeId" | "slotId">) {
@@ -208,7 +314,7 @@ export class AntigravitySharedProcess {
       if (connection.refs.get(id) !== reference) throw unavailable();
       if (changing) throw new AcpUndispatchedError("operation-busy");
     };
-    const change = (action: () => Promise<unknown>) =>
+    const change = <T>(action: () => Promise<T>) =>
       this.#operation(connection, async () => {
         checked();
         changing = true;
@@ -218,10 +324,42 @@ export class AntigravitySharedProcess {
           changing = false;
         }
       });
+    reference.readHistory = (verify) =>
+      change(async () => {
+        if (reference.turnUncertain || connection.client.hasActivePrompt(id))
+          throw new AcpUndispatchedError("session-busy");
+        await this.#request(connection, () => connection.client.closeSession(id, verify));
+        try {
+          const updates = await this.#loadHistory(connection, id, reference, verify);
+          reference.restored?.(await this.#resume(connection, id, reference, verify));
+          return updates;
+        } catch (error) {
+          this.#forget(connection, id, reference);
+          throw error;
+        }
+      });
     return {
       nativeId: id,
       lease: connection.lease,
       configuration,
+      get transportOpen() {
+        return (
+          !connection.closing &&
+          connection.client.transportOpen &&
+          connection.refs.get(id) === reference
+        );
+      },
+      onRestored: (callback: (value: unknown) => void) => {
+        reference.restored = callback;
+      },
+      onTransportClosed: (release: () => void) => {
+        if (connection.closing) release();
+        else connection.onClosed.add(release);
+        return () => connection.onClosed.delete(release);
+      },
+      get compatibility() {
+        return connection.client.compatibility;
+      },
       prompt: (input: Parameters<AntigravityAcp["prompt"]>[1], verify?: () => void) =>
         this.#operation(connection, async () => {
           checked();
@@ -339,7 +477,7 @@ export class AntigravitySharedProcess {
           if (reference && event.type === "request-unknown" && event.method === "session/prompt")
             reference.turnUncertain = true;
           try {
-            reference?.onEvent(event);
+            (reference?.loading ?? reference?.onEvent)?.(event);
           } catch {
             // Projection failures are local to the session that owns the event.
           }
@@ -357,6 +495,14 @@ export class AntigravitySharedProcess {
     for (const settle of connection.waiting.values()) settle(null);
     connection.waiting.clear();
     connection.earlyReplies.clear();
+    for (const notify of connection.onClosed) {
+      try {
+        notify();
+      } catch {
+        // Isolate observers during transport teardown.
+      }
+    }
+    connection.onClosed.clear();
     connection.client.shutdown();
   }
 
@@ -472,6 +618,7 @@ export class AntigravitySharedProcess {
         waiting: new Map(),
         earlyReplies: new Map(),
         operations: 0,
+        onClosed: new Set(),
         closing: false,
       };
       this.#current = connection;

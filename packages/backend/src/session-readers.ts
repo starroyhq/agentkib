@@ -178,7 +178,11 @@ export class SessionReaders {
     this.#devin = new DevinSessions(env);
     const context: SessionHistoryContext = {
       store,
-      providerEnvironment: providerPolicy && { dataDir: providerPolicy.dataDir, environment: env },
+      providerEnvironment: providerPolicy && {
+        dataDir: providerPolicy.dataDir,
+        environment: env,
+        launchRevision: () => providerPolicy.launchRevision("antigravity"),
+      },
       codex: this.#codex,
       claude: this.#claude,
       antigravity: this.#antigravity,
@@ -908,8 +912,9 @@ export class SessionReaders {
       // Resolve ownership and the transcript together for each request.
       const source = await reader.resolve(id, workspace);
       verifyIndexedBinding(workspace);
-      if (!source) throw new Error("Conversation transcript is no longer available");
-      return { summary, ...source };
+      if (source) return { summary, ...source };
+      if (agent !== "antigravity")
+        throw new Error("Conversation transcript is no longer available");
     }
     const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;

@@ -27,6 +27,7 @@ export class AntigravitySessionLease {
   constructor(private readonly unlock: () => void) {}
 
   confirmExit = () => {
+    if (this.#exited) return;
     this.#exited = true;
     try {
       if (!this.#retiring) this.unlock();
@@ -72,6 +73,11 @@ export async function closeBoundAntigravityRunners(
   }>,
 ): Promise<void> {
   const closing = [...records].map(({ runner, lease }) => {
+    if (runner.sharedLease)
+      return runner.closeShared().then(
+        () => true,
+        () => false,
+      );
     runner.close();
     return lease?.waitForExit();
   });

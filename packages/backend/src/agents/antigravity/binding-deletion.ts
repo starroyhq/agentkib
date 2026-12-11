@@ -24,7 +24,7 @@ import { lexicalPathIdentity } from "../../paths";
 import type { BackendStore } from "../../store";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
-import { bindingWorkspace, defaultManagedBinding } from "./binding-catalog";
+import { bindingWorkspace, eligibleAntigravityBinding } from "./binding-catalog";
 import { acquireAntigravitySessionLease, waitForAntigravityExit } from "./session-lease";
 import type { AntigravityRunnerRecord } from "./session-target";
 
@@ -95,7 +95,8 @@ export class AntigravityBindingDeletion {
       enabled(): boolean;
       revision(id: string): number;
       busy(id: string): boolean;
-      trajectory(nativeId: string): AntigravityTrajectoryVersion;
+      trajectory(nativeId: string, binding?: ManagedBinding): AntigravityTrajectoryVersion;
+      withSlotCustody?<T>(slotId: string, nativeId: string, run: () => T): T | undefined;
       runner(id: string): AntigravityRunnerRecord | undefined;
       forgetRunner(id: string, record: AntigravityRunnerRecord): void;
     },
@@ -137,7 +138,7 @@ export class AntigravityBindingDeletion {
       cwd &&
       lexicalPathIdentity(cwd) === lexicalPathIdentity(binding.verifiedCwd) &&
       store.sessions.id(binding.provider, binding.nativeId) === id &&
-      defaultManagedBinding(binding) &&
+      eligibleAntigravityBinding(binding) &&
       bindingWorkspace(store.workspaces, binding)
     )
       return binding;
@@ -291,7 +292,7 @@ export class AntigravityBindingDeletion {
       if (request.expectedRevision !== this.state.revision(sessionId))
         return refused("stale-or-disabled-control");
       const record = this.state.runner(sessionId);
-      const expectedNative = this.state.trajectory(binding.nativeId).cliDatabaseIdentity;
+      const expectedNative = this.state.trajectory(binding.nativeId, binding).cliDatabaseIdentity;
       if (
         !expectedNative ||
         (record && record.idleCliVersion.cliDatabaseIdentity !== expectedNative)
@@ -301,8 +302,17 @@ export class AntigravityBindingDeletion {
       release = held?.release ?? acquireAntigravitySessionLease(dataDir, sessionId);
       if (record) {
         if (!record.lease) return refused("session-unavailable");
-        record.runner.close();
-        if (held && !(await waitForAntigravityExit(held.exited))) {
+        if (binding.storageScope === "shared-slot") {
+          await record.runner.closeShared(() => {
+            if (current().createdAt !== binding.createdAt)
+              throw new AcpUndispatchedError("session-unavailable");
+          });
+        } else record.runner.close();
+        if (
+          binding.storageScope !== "shared-slot" &&
+          held &&
+          !(await waitForAntigravityExit(held.exited))
+        ) {
           console.warn("Antigravity bound session deletion: runner exit unconfirmed");
           return refused("session-unavailable");
         }
@@ -310,10 +320,9 @@ export class AntigravityBindingDeletion {
       }
       if (
         current().createdAt !== binding.createdAt ||
-        this.state.trajectory(binding.nativeId).cliDatabaseIdentity !== expectedNative
+        this.state.trajectory(binding.nativeId, binding).cliDatabaseIdentity !== expectedNative
       )
         return refused("session-unavailable");
-      this.#settleInterruptedDeletes(binding);
       const accepted = {
         ...result,
         accepted: true,
@@ -322,11 +331,14 @@ export class AntigravityBindingDeletion {
         controlOutcome: "accepted",
         deleted: true,
       };
-      if (
-        retireManagedBinding(dataDir, binding, Date.now(), { requestId, result: accepted })
-          .status !== "retired"
-      )
-        return refused("session-unavailable");
+      const retire = () => {
+        this.#settleInterruptedDeletes(binding);
+        return retireManagedBinding(dataDir, binding, Date.now(), { requestId, result: accepted });
+      };
+      const retired = binding.slotId
+        ? this.state.withSlotCustody?.(binding.slotId, binding.nativeId, retire)
+        : retire();
+      if (retired?.status !== "retired") return refused("session-unavailable");
       try {
         this.host.forgetSession(sessionId);
       } catch {

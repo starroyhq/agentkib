@@ -2766,28 +2766,11 @@ export class TypeScriptBackend {
             controlOutcome: "not-dispatched",
             reason: "workspace-not-allowed",
           };
-        switch (target.agent) {
-          case "claude-code":
-            if (this.#claudeSessionProvider)
-              return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
-            break;
-          case "codex":
-            return this.#withWebRead((owner) =>
-              (owner.codexSessionProvider() as CodexSessionProvider).restartWorker(
-                request,
-                beforeDispatch,
-              ),
-            );
-          case "devin":
-            return this.#withWebRead((owner) =>
-              owner.devinSessionProvider().restartWorker(request, beforeDispatch),
-            );
-        }
-        return {
-          accepted: false,
-          controlOutcome: "not-dispatched",
-          reason: "worker-restart-unsupported",
-        };
+        if (target.agent === "claude-code" && this.#claudeSessionProvider)
+          return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
+        return this.#withWebRead((owner) =>
+          owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch),
+        );
       },
       events: async (sessionId, limit) => {
         const bridge = dsh(sessionId);

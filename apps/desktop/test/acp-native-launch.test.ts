@@ -19,6 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { macProcessExecutableIdentity } from "../../../packages/backend/src/mac-owned-process-tree";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import * as nativeProcess from "../../../packages/backend/src/native-process";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
@@ -258,6 +259,36 @@ describe("ACP launch boundary", () => {
         expect(signing).not.toHaveBeenCalled();
       } finally {
         unlock();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "launches Antigravity ACP as a kernel-confirmed process group leader",
+    async () => {
+      const { cwd, file } = fixture();
+      writeFileSync(file, "#!" + process.execPath + "\nprocess.stdin.resume();\n", { mode: 0o700 });
+      vi.mocked(execFile).mockImplementationOnce((...args) => {
+        expect(args[0]).toBe("/usr/bin/codesign");
+        const callback = args.at(-1) as (error: null) => void;
+        queueMicrotask(() => callback(null));
+        return new ChildProcess();
+      });
+      const environment = { HOME: cwd };
+      const ticket = await prepareAntigravityControlLaunch(file, () => 1, environment);
+      const closed = Promise.withResolvers<void>();
+      const client = AntigravityAcp.spawn(ticket, [], cwd, environment, {
+        sharedSessions: {},
+        onSpawn: (_client, child) => child.once("close", () => closed.resolve()),
+      });
+      try {
+        const pid = client.childPid;
+        if (!pid) throw new Error("fixture ACP child did not start");
+        expect(macProcessExecutableIdentity(pid)).toMatchObject({ pid, pgid: pid });
+      } finally {
+        // Close this known fixture by PID, even if the separate-group assertion fails.
+        if (client.childPid) process.kill(client.childPid, "SIGTERM");
+        await closed.promise;
       }
     },
   );

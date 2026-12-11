@@ -137,8 +137,10 @@ function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
 
 export function readManagedBinding(dataDir: string, scope: BindingScope): BindingRead {
   return (
-    withManagedLedgerReader(dataDir, (database) =>
-      tableExists(database) ? readBinding(database, scope) : null,
+    withManagedLedgerReader(
+      dataDir,
+      (database) => (tableExists(database) ? readBinding(database, scope) : null),
+      "no-wait",
     ) ?? { status: "missing" }
   );
 }

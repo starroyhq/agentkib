@@ -29,6 +29,12 @@ import {
   parseLocalRuntimeTraceRow,
 } from "../../../packages/backend/src/local-runtime-trace";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
+import {
+  managedBindingHostId,
+  registerManagedBinding,
+  retireManagedBinding,
+} from "../../../packages/backend/src/sessions/managed-bindings";
 import {
   leadReportReceiptReader,
   LeadReportNotDispatched,
@@ -1008,6 +1014,183 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
   },
 );
 
+function registerDefaultWorker(f: Awaited<ReturnType<typeof fixture>>, hostId?: string) {
+  const workspace = f.store.workspacePath(workspaceId);
+  f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", workspace, f.workerId);
+  const binding = {
+    sessionId: f.workerId,
+    nativeId: "test-worker",
+    provider: "antigravity" as const,
+    slotId: null,
+    workspaceId,
+    workspaceRoot: workspace,
+    verifiedCwd: workspace,
+    hostId: hostId ?? managedBindingHostId(f.store.sessions.identitySalt()),
+    storageScope: "provider-default" as const,
+    ownershipMode: "compat-default" as const,
+  };
+  expect(registerManagedBinding(f.root, binding).status).toBe("created");
+  return binding;
+}
+
+it("resumes the bound default Worker without listing, holding its lease until the runner closes", async () => {
+  const f = await fixture({ offlineLead: true });
+  const directory = await f.useDirectoryPeer();
+  registerDefaultWorker(f);
+  directory.setListing(() => []);
+  const run = f.makeRuntime("bound-worker");
+  await run.assign();
+
+  expect(await run.invoke("worker_send", { ...worker, text: "Resume once" })).toMatchObject({
+    accepted: true,
+    controlOutcome: "accepted",
+  });
+  expect(directory.frames()).toEqual([]);
+  const resident = f.peer("test-worker");
+  expect(resident.frames.filter(({ method }) => method === "session/resume")).toHaveLength(1);
+  const prompt = await resident.prompt();
+  expect(resident.prompts()).toHaveLength(1);
+  expect(() => acquireManagedSessionLease(f.root, f.workerId)).toThrow(
+    "session-managed-by-another-runtime",
+  );
+  resident.finish(prompt.id);
+  await run.waitLive(f.workerId, (view) => view.completedTurnId === String(prompt.id));
+  await run.close();
+  acquireManagedSessionLease(f.root, f.workerId)();
+});
+
+it("does not hand the lease to another runtime before the old ACP exit is confirmed", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  registerDefaultWorker(f);
+  const first = f.makeRuntime("bound-worker-first");
+  const second = f.makeRuntime("bound-worker-second");
+  await first.assign();
+  const exited = Promise.withResolvers<void>();
+  const spawn = vi.mocked(AntigravityAcp.spawn);
+  const peer = spawn.getMockImplementation()!;
+  spawn.mockImplementationOnce((ticket, args, cwd, env, options) =>
+    peer(ticket, args, cwd, env, {
+      ...options,
+      afterExit: () => void exited.promise.then(() => options?.afterExit?.()),
+    }),
+  );
+  try {
+    expect(await first.web.sessionProviderSettingsState({ sessionId: f.workerId })).toMatchObject({
+      available: true,
+    });
+    await first.close();
+    expect(f.peer("test-worker").client.transportOpen).toBe(false);
+    expect(await second.invoke("worker_send", { ...worker, text: "Wait for exit" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-managed-by-another-runtime",
+    });
+    expect(f.peers).toHaveLength(1);
+  } finally {
+    exited.resolve();
+    await exited.promise;
+  }
+  expect(await second.invoke("worker_send", { ...worker, text: "After exit" })).toMatchObject({
+    accepted: true,
+    controlOutcome: "accepted",
+  });
+  expect(f.peers).toHaveLength(2);
+  expect(f.peer("test-worker").prompts().map(promptText)).toEqual(["After exit"]);
+});
+
+it("refuses bound cold attachment while another runtime holds the session lease", async () => {
+  const f = await fixture({ offlineLead: true });
+  const directory = await f.useDirectoryPeer();
+  registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-worker-busy");
+  await run.assign();
+  const release = acquireManagedSessionLease(f.root, f.workerId);
+  try {
+    expect(await run.invoke("worker_send", { ...worker, text: "Do not send" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-managed-by-another-runtime",
+    });
+    expect(directory.frames()).toEqual([]);
+    expect(f.peers).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
+it.each(["retired", "other-host", "changed-registration", "removed-registration"] as const)(
+  "does not fall back to native listing when the existing binding is %s",
+  async (change) => {
+    const f = await fixture({ offlineLead: true });
+    const directory = await f.useDirectoryPeer();
+    const binding = registerDefaultWorker(
+      f,
+      change === "other-host" ? "different-host" : undefined,
+    );
+    if (change === "retired") retireManagedBinding(f.root, binding);
+    const run = f.makeRuntime("bound-worker-rejected");
+    if (change !== "other-host" && change !== "retired") {
+      await run.assign();
+      if (change === "changed-registration")
+        f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
+      else vi.spyOn(f.store.workspaces, "scopeRegistration").mockReturnValue(undefined);
+    }
+    expect(await run.live(f.workerId)).toMatchObject({
+      status: "unsupported",
+      reason: "session-unavailable",
+    });
+    expect(directory.frames()).toEqual([]);
+    expect(f.peers).toEqual([]);
+  },
+);
+
+it("checks the bound database version at the native resume write", async () => {
+  const f = await fixture({ offlineLead: true });
+  const directory = await f.useDirectoryPeer();
+  registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-worker-before-resume");
+  await run.assign();
+  const resume = AntigravityAcp.prototype.resumeSession;
+  vi.spyOn(AntigravityAcp.prototype, "resumeSession").mockImplementationOnce(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    f.updateCliVersion("changed-before-write");
+    return resume.apply(this, args);
+  });
+
+  expect(await run.invoke("worker_send", { ...worker, text: "Do not write" })).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(directory.frames()).toEqual([]);
+  expect(f.peers.flatMap(({ frames }) => frames.map(({ method }) => method))).toEqual([
+    "initialize",
+  ]);
+  acquireManagedSessionLease(f.root, f.workerId)();
+});
+
+it("refuses a bound Worker before prompt if its binding retires during attachment", async () => {
+  const f = await fixture({ offlineLead: true });
+  const directory = await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-worker-mid-attach");
+  await run.assign();
+  f.afterNextAttachment(() => {
+    retireManagedBinding(f.root, binding);
+  });
+  expect(await run.invoke("worker_send", { ...worker, text: "Do not send" })).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(directory.frames()).toEqual([]);
+  expect(f.peer("test-worker").prompts()).toEqual([]);
+  acquireManagedSessionLease(f.root, f.workerId)();
+});
+
 it("lists twice for cold Worker dispatch, then sends again on the resident without listing", async () => {
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
@@ -1131,6 +1314,7 @@ it("carries a structured refusal when the native database changes during listing
     {
       store: f.store,
       sessions: f.readers,
+      dataDir: f.root,
     },
     {
       enabled: () => true,

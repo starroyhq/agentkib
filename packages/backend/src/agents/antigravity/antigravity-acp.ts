@@ -3,13 +3,14 @@ import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import type { Readable, Writable } from "node:stream";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { acpObject, parseAcpJson, stringifyAcpJson } from "../../acp-json";
 import {
   acpPromptAttachmentSupport,
   type AcpPromptAttachmentSupport,
   type AcpPromptBlock,
 } from "../../acp-prompt-attachments";
-import { windowsProcessTree, type NativeProcessTree } from "../../native-process";
+import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
 import { hasText } from "../../session-events";
 import { versionAtLeast } from "../../native-version";
 
@@ -207,7 +208,27 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
-type AcpTransportOptions = { timeout?: number; deadline?: number; version?: string };
+type AcpTransportOptions = {
+  timeout?: number;
+  deadline?: number;
+  version?: string;
+  afterExit?(): void;
+};
+
+/** The leader can exit before the remaining members of its detached group. */
+async function confirmGroupExit(pid: number, afterExit: () => void) {
+  const deadline = performance.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(-pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") afterExit();
+      return;
+    }
+    if (performance.now() >= deadline) return;
+    await delay(25, undefined, { ref: false });
+  }
+}
 
 /** Pull-based framed I/O applies stream backpressure while commands remain independently writable. */
 export class AntigravityAcp {
@@ -229,7 +250,7 @@ export class AntigravityAcp {
   #frameBytes = 0;
   #buffer: Buffer = Buffer.alloc(0);
   #child?: ChildProcess;
-  #tree?: NativeProcessTree;
+  #tree?: WindowsProcessTree;
   constructor(
     readonly reader: Readable,
     readonly writer: Writable,
@@ -273,6 +294,15 @@ export class AntigravityAcp {
       } catch (error) {
         client.#poison(error as Error);
       }
+    }
+    if (options.afterExit) {
+      const afterExit = options.afterExit;
+      child.once("close", () => {
+        client.shutdown();
+        if (!child.pid) afterExit();
+        else if (process.platform !== "win32")
+          void confirmGroupExit(child.pid, afterExit).catch(() => undefined);
+      });
     }
     return client;
   }
@@ -345,8 +375,13 @@ export class AntigravityAcp {
   ): Promise<AcpId> {
     return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
   }
-  resumeSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
-    return this.#attach("session/resume", value, cwd, mcpServers);
+  resumeSession(
+    value: string,
+    cwd: string,
+    mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
+    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
   }
   #attach(
     method: "session/load" | "session/resume",
@@ -773,9 +808,17 @@ export class AntigravityAcp {
     this.writer.destroy();
     this.reader.destroy();
     if (this.#tree) {
-      this.#tree.terminate();
-      this.#tree.close();
+      const tree = this.#tree;
       this.#tree = undefined;
+      if (this.options.afterExit) {
+        void tree
+          .terminateAndConfirm()
+          .then(this.options.afterExit)
+          .catch(() => tree.close());
+      } else {
+        tree.terminate();
+        tree.close();
+      }
     } else if (this.#child?.pid) {
       try {
         if (process.platform !== "win32") process.kill(-this.#child.pid, "SIGKILL");
@@ -783,7 +826,7 @@ export class AntigravityAcp {
       } catch {
         this.#child.kill("SIGKILL");
       }
-    }
+    } else if (!this.#child) this.options.afterExit?.();
   }
 }
 

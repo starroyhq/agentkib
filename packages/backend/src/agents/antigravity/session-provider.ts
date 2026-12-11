@@ -61,6 +61,7 @@ import {
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
+import { connectAntigravityWithLease } from "./session-lease";
 import { antigravityAcpArgs } from "./antigravity-sessions";
 import { projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
@@ -166,9 +167,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   readonly #store: AntigravityLocalStore;
   readonly #listRecovery: AntigravityListRecovery;
   readonly #targets: AntigravityTargets;
+  #closed = false;
   get acpEnabled(): boolean {
     return (
-      this.#acpEnabled && (!this.host.launchRevision || this.host.launchRevision() !== undefined)
+      !this.#closed &&
+      this.#acpEnabled &&
+      (!this.host.launchRevision || this.host.launchRevision() !== undefined)
     );
   }
   #runners = new Map<string, AntigravityRunnerRecord>();
@@ -276,6 +280,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
   }
   close(): void {
+    this.#closed = true;
     this.#listRecovery.close();
     this.#unobserveRoles();
     this.#attachmentProbe?.client?.shutdown();
@@ -992,14 +997,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       workspace,
       registeredWorkspace,
       catalogWorkspace,
-      listedVersion,
+      attachmentVersion,
     } = target;
     const launchRevision = this.host.launchRevision?.();
     const { version, verify } = await this.#promptAdmission(nativeId);
     if (
-      listedVersion &&
-      (listedVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
-        listedVersion.cli !== version.cli)
+      attachmentVersion &&
+      (attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
+        attachmentVersion.cli !== version.cli)
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     const verifyAttachment = () => {
@@ -1013,7 +1018,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return current;
     };
     let record: AntigravityRunnerRecord | undefined;
-    const runner = await AntigravityManagedRunner.connect(
+    const runner = await connectAntigravityWithLease(
+      this.host.dataDir,
+      target.binding?.sessionId,
+      verifyAttachment,
       this.host.sessions.antigravityControlExecutable(),
       workspace,
       nativeId,
@@ -1053,6 +1061,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#savedSettings(nativeId),
         confirmSettings: true,
+        verifyManagedWrite: target.binding
+          ? (operation) => {
+              verifyAttachment();
+              if (operation === "attach") verify();
+            }
+          : undefined,
         canRetireForLogin: () =>
           this.#runners.get(sessionId) === record &&
           record !== undefined &&
@@ -1083,6 +1097,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspace,
         registeredWorkspace,
         catalogWorkspace,
+        binding: target.binding,
         runner,
         leadUrl: leadTools?.url ?? null,
         idleCliVersion,
@@ -1244,10 +1259,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (!this.acpEnabled) throw new Error("session-unavailable");
         if (this.#runners.get(request.sessionId) !== record)
           throw new Error("stale-or-disabled-control");
-        if (request.operation === "send") {
+        if (request.operation === "send" || record.binding) {
           this.#targets.verifyBinding(request.sessionId, record);
           if (record.launchRevision !== this.host.launchRevision?.())
             throw new AcpUndispatchedError("stale-or-disabled-control");
+          if (
+            record.binding &&
+            this.#trajectoryVersion(record.nativeId).cliDatabaseIdentity !==
+              record.idleCliVersion.cliDatabaseIdentity
+          )
+            throw new AcpUndispatchedError("session-open-elsewhere");
         }
         if (request.operation === "send" || request.operation === "settings")
           this.#savedSettings(record.nativeId);

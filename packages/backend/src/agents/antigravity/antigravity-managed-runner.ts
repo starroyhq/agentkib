@@ -326,10 +326,9 @@ export class AntigravityManagedRunner {
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
     runner.#cli = true;
-    attached.onRestored((value) => {
-      if (!runner?.connected) return;
-      runner.#readConfig(value);
-      runner.invalidateSettingsScope();
+    attached.onRestored(async (value, configure) => {
+      if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
+      await runner.#restoreSharedSettings(value, configure);
     });
     attached.onTransportClosed(() => {
       if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
@@ -445,13 +444,31 @@ export class AntigravityManagedRunner {
           );
       });
     }
+    const shared = this.#shared;
+    await this.#restoreSharedSettings(configuration, (id, value) =>
+      shared.setConfigOption(id, value, verify),
+    );
+    this.#onIdle?.();
+    this.#turnId = null;
+    this.#completedTurn = null;
+    this.#planProgress = null;
+    this.#cancellingAt = null;
+    this.#status = "idle";
+    this.#approvals.clear();
+    this.#reason = null;
+    this.invalidateSettingsScope();
+  }
+
+  async #restoreSharedSettings(
+    configuration: unknown,
+    configure: (id: string, value: string) => Promise<unknown>,
+  ) {
     this.#readConfig(configuration);
     const expected = this.#expectedSettings ?? {};
     this.#settingOptions = true;
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
-        if (this.option(id) !== value)
-          this.#readConfig(await this.#shared.setConfigOption(id, value, verify));
+        if (this.option(id) !== value) this.#readConfig(await configure(id, value));
       }
       this.#verifySettings(expected);
     } catch (error) {
@@ -461,13 +478,6 @@ export class AntigravityManagedRunner {
       this.#settingOptions = false;
     }
     this.#onIdle?.();
-    this.#turnId = null;
-    this.#completedTurn = null;
-    this.#planProgress = null;
-    this.#cancellingAt = null;
-    this.#status = "idle";
-    this.#approvals.clear();
-    this.#reason = null;
     this.invalidateSettingsScope();
   }
 

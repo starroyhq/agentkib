@@ -71,7 +71,10 @@ type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
   turnUncertain?: true;
   loading?: (event: AcpEvent) => void;
-  restored?: (value: unknown) => void;
+  restored?: (
+    value: unknown,
+    configure: (key: string, value: string) => Promise<unknown>,
+  ) => Promise<void>;
   readHistory?: (verify: () => void) => Promise<Record<string, unknown>[]>;
 };
 type Connection = {
@@ -331,9 +334,18 @@ export class AntigravitySharedProcess {
         await this.#request(connection, () => connection.client.closeSession(id, verify));
         try {
           const updates = await this.#loadHistory(connection, id, reference, verify);
-          reference.restored?.(await this.#resume(connection, id, reference, verify));
+          const configuration = await this.#resume(connection, id, reference, verify);
+          await reference.restored?.(configuration, (key, value) =>
+            this.#request(connection, () =>
+              connection.client.setConfigOption(id, key, value, verify),
+            ),
+          );
           return updates;
         } catch (error) {
+          // If the session resumed but readback failed, close the unverified attachment.
+          await this.#request(connection, () => connection.client.closeSession(id, verify)).catch(
+            () => undefined,
+          );
           this.#forget(connection, id, reference);
           throw error;
         }
@@ -349,7 +361,7 @@ export class AntigravitySharedProcess {
           connection.refs.get(id) === reference
         );
       },
-      onRestored: (callback: (value: unknown) => void) => {
+      onRestored: (callback: NonNullable<Reference["restored"]>) => {
         reference.restored = callback;
       },
       onTransportClosed: (release: () => void) => {

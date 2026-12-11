@@ -28,7 +28,7 @@ type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: str
 const workspaceId = "work";
 const deviceId = "desktop-local";
 
-function fixture(invalidWorkspace = false) {
+function fixture(invalidWorkspace = false, resetOnResume = false) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "work");
@@ -174,8 +174,24 @@ function fixture(invalidWorkspace = false) {
                   respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/close":
+                  respond({ id, result: { configOptions: choices } });
+                  break;
                 case "session/resume":
+                  respond({
+                    id,
+                    result: {
+                      configOptions: resetOnResume
+                        ? choices.map((option) =>
+                            option.id === "mode"
+                              ? { ...option, currentValue: "unverified-default" }
+                              : option,
+                          )
+                        : choices,
+                    },
+                  });
+                  break;
                 case "session/set_config_option":
+                  expect(params).toMatchObject({ configId: "mode", value: "default" });
                   respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/cancel":
@@ -379,7 +395,7 @@ it("refuses the first prompt when the slot identifies a different workspace", as
 });
 
 it("reads the idle session through the shared transport while leaving the running neighbor alone", async () => {
-  const f = fixture();
+  const f = fixture(false, true);
   const a = await f.create();
   const b = await f.create();
   expect([a, b]).toMatchObject([{ accepted: true }, { accepted: true }]);
@@ -387,6 +403,11 @@ it("reads the idle session through the shared transport while leaving the runnin
   await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
   const page = await f.readers.events({ sessionId: b.sessionId, limit: 10 });
   expect(page.events).toMatchObject([{ kind: "agent-message", content: "Stored shared reply" }]);
+  expect(
+    f.writes
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => params.sessionId),
+  ).toEqual([f.nativeId(b.sessionId)]);
   // A failed/busy history read cannot close the running session.
   await expect(f.readers.events({ sessionId: a.sessionId, limit: 10 })).rejects.toThrow(
     "session-busy",

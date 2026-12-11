@@ -7,7 +7,10 @@ import {
   CodexAppServerError,
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
-import { assertCodexSendAccount } from "../../../packages/backend/src/agents/codex/codex-send-auth";
+import {
+  assertCodexRunnerAccount,
+  assertCodexSendAccount,
+} from "../../../packages/backend/src/agents/codex/codex-send-auth";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { parseLocalRuntimeTraceRow } from "../../../packages/backend/src/local-runtime-trace";
 
@@ -29,6 +32,7 @@ it.each([
   ["read-error", new Error("private-message"), undefined],
   ["disconnected", new CodexAppServerDisconnected("private-connection-detail"), undefined],
   ["not-logged-in", { account: null }, undefined],
+  ["not-logged-in", { account: null, requiresOpenaiAuth: false }, undefined],
   ["invalid-response", { account: { email: "private-email" } }, undefined],
 ] as const)(
   "classifies a non-retryable Codex account read as %s",
@@ -120,4 +124,19 @@ it("refuses a successful retry when the credential file changes during the read"
     { attempt: 1, outcome: "retrying", reason: "timeout", startupProbe: "worker-send" },
     { attempt: 2, outcome: "failed", reason: "credentials-changed", startupProbe: "worker-send" },
   ]);
+});
+
+it("requires a fresh external-provider observation for each managed dispatch", async () => {
+  const { home, rows } = await probe();
+  const session = {
+    request: vi
+      .fn()
+      .mockResolvedValueOnce({ account: null, requiresOpenaiAuth: false })
+      .mockResolvedValueOnce({ account: null, requiresOpenaiAuth: true }),
+  };
+  const authorize = () => assertCodexRunnerAccount(session, home, { allowExternal: true });
+  await expect(authorize()).resolves.toBeUndefined();
+  await expect(authorize()).rejects.toThrow("account_unavailable");
+  expect(session.request).toHaveBeenCalledTimes(2);
+  expect(rows()).toMatchObject([{ attempt: 1, outcome: "failed", reason: "not-logged-in" }]);
 });

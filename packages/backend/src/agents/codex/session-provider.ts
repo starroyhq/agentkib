@@ -759,9 +759,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
     const input = await this.#managedInput(request, selected, runner);
     const session = runner.session;
-    await assertCodexSendAccount(session, home, () =>
-      session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, 2_500),
-    );
+    await assertCodexRunnerAccount(session, home, { allowExternal: true });
     await runner.bridge.flush();
     guard();
     return this.#hostQueue.dispatch({
@@ -4894,7 +4892,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         try {
           const session = runner.session;
           const verify = (startupProbe?: CodexAccountStartupProbe) =>
-            assertCodexRunnerAccount(session, this.#assertManagedHome(record), startupProbe);
+            assertCodexRunnerAccount(session, this.#assertManagedHome(record), {
+              startupProbe,
+              allowExternal: Boolean(workerOwner || workerTurn),
+            });
           if (
             checkAuth &&
             !quitResume &&

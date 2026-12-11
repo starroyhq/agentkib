@@ -27,6 +27,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -319,6 +320,7 @@ export function SessionDirectory({
     };
   });
   const visibleProjects = new Map(projects.map((project) => [project.group.id, project]));
+  const overflowId = useId();
   const overflowKey = (id: string) => `project-more:${id}`;
   const agentMotion = useSessionDirectoryAgentMotion({
     viewport: scrollRef,
@@ -605,6 +607,7 @@ export function SessionDirectory({
                   aria-hidden={!expanded || undefined}
                 >
                   <WindowedSessionRows
+                    id={`${overflowId}-${group.id}`}
                     items={expanded || agentMotion.active ? workerGroups : []}
                     rowKey={({ session }) => session.id}
                     listLabel={label ?? group.name}
@@ -762,7 +765,6 @@ export function SessionDirectory({
                                 <SessionDirectoryEntry
                                   session={rowSession}
                                   sessions={hub.sessions}
-                                  selected={selectedId === rowSession.id}
                                   hideIndicators
                                 />
                                 {rowSession.pinned === true && (
@@ -886,6 +888,7 @@ export function SessionDirectory({
                       visible={!!project?.toggle && agentMotion.isVisible(overflowSlot)}
                     >
                       <ProjectSessionOverflow
+                        listId={`${overflowId}-${group.id}`}
                         expanded={!!view.expandedProjects[group.id]}
                         onToggle={() => view.toggleProjectSessions(group.id)}
                         locale={locale}

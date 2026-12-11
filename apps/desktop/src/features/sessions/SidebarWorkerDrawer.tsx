@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
 import {
+  animateSidebarFold,
   extractProjectAgentFailure,
   SessionContinuationDot,
   sessionGroupActivity,
@@ -386,7 +387,11 @@ export function SidebarWorkerDrawer({
             onKeyDown={(event) => {
               if (event.key === "Escape") setKeyboardFocusHint(false);
             }}
-            onClick={() => setExpanded(!expanded)}
+            onClick={(event) =>
+              animateSidebarFold(event.currentTarget.closest("[data-worker-drawer]"), () =>
+                setExpanded(!expanded),
+              )
+            }
             className="worker-drawer-header-btn flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-semibold disabled:opacity-100"
           >
             {expanded ? (

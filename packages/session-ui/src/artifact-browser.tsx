@@ -664,18 +664,17 @@ export function ArtifactBrowser({
       </div>
     );
   }
-  if (!access?.device?.files && !alternate) return null;
-
   return (
     <>
-      {showTrigger && (
+      {showTrigger && access?.device?.files && (
         <Button variant="ghost" className="min-h-11" onClick={() => setOpen(true)}>
           <FolderOpen size={16} />
           {copy.title}
         </Button>
       )}
-      {(open || alternate) && (
+      {(access?.device?.files || alternate) && (
         <ArtifactPanel
+          open={open || !!alternate}
           alternate={alternate?.content}
           labelledBy={alternate?.labelledBy ?? titleId}
           onClose={alternate?.onClose ?? (() => setOpen(false))}
@@ -762,7 +761,7 @@ export function ArtifactBrowser({
                   : "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
               }
             >
-              {tab === "preview" && livePreview}
+              {tab === "preview" && open && livePreview}
               {tab === "diff" && (
                 <>
                   <div className="flex items-center gap-2">

@@ -156,6 +156,7 @@ function WindowedRow({
 
 /** Keeps the complete result set while rendering the rows around the viewport. */
 export function WindowedSessionRows<Item>({
+  id,
   items,
   rowKey,
   estimate,
@@ -165,6 +166,7 @@ export function WindowedSessionRows<Item>({
   listLabel,
   render,
 }: {
+  id?: string;
   items: readonly Item[];
   rowKey: (item: Item) => string;
   estimate: number | ((item: Item) => number);
@@ -307,6 +309,7 @@ export function WindowedSessionRows<Item>({
     : keys.map((_, index) => index);
   return (
     <div
+      id={id}
       ref={root}
       role={listLabel === undefined ? "presentation" : "list"}
       aria-label={listLabel}

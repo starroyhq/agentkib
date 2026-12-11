@@ -580,6 +580,7 @@ export {
 export { SessionInteractionDock } from "./session-interaction-dock";
 export { catalogCopy, catalogCopyForSurface } from "./catalog-copy";
 export { ProjectSessionOverflow, useDirectoryFocusedSession } from "./project-session-overflow";
+export { animateSidebarFold } from "./sidebar-fold-motion";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";
 export {
   OrchestrationIcon,

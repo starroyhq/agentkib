@@ -286,8 +286,9 @@ function openManagedLedgerForRead(
 export function withManagedLedgerReader<T>(
   dataDir: string,
   read: (database: DatabaseSync) => T,
+  mode?: "no-wait",
 ): T | null {
-  const database = openManagedLedgerForRead(dataDir);
+  const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return null;
   try {
     return read(database);

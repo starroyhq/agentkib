@@ -10,6 +10,7 @@ import {
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { antigravityTurnFailure } from "./antigravity-turn-failure";
+import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -87,26 +88,12 @@ function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
 
-function textUpdate(update: JsonRecord): string | null {
-  if (
-    update.sessionUpdate !== "agent_message_chunk" ||
-    !isRecord(update.content) ||
-    update.content.type !== "text" ||
-    typeof update.content.text !== "string"
-  )
-    return null;
-  return update.content.text;
-}
-
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Owns one verified native Antigravity ACP session and publishes bounded live projections. */
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  verifyManagedWrite?(operation: "attach" | "settings"): void;
+  lease?: { transfer(): void; release(): void };
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -119,7 +106,6 @@ export type AntigravityAttachOptions = {
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
 };
 
-/** Why Antigravity could not run a turn, in the reason codes clients explain. */
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
 
 export class AntigravityManagedRunner {
@@ -164,7 +150,6 @@ export class AntigravityManagedRunner {
   #reason: string | null = null;
   #cancellingAt: number | null = null;
   #closed = false;
-  #pump?: Promise<void>;
   #compactions = new AcpCompactionState();
   #liveCompactionIds = new Set<string>();
   #usage: ContextUsage = { available: false, state: "unavailable" };
@@ -214,8 +199,10 @@ export class AntigravityManagedRunner {
         timeout: ATTACH_TIMEOUT_MS,
         version: "0.15.1",
         beforeLoginRetirement: () => retire?.(),
+        afterExit: options.lease?.release,
       },
     );
+    options.lease?.transfer();
     const runner = new AntigravityManagedRunner(
       client,
       sessionId,
@@ -255,10 +242,11 @@ export class AntigravityManagedRunner {
         if (!compatibility?.loadSession && !compatibility?.resumeSession)
           throw new Error("Antigravity ACP server cannot resume or load native sessions");
         const method = compatibility.resumeSession ? "session/resume" : "session/load";
-        const attach =
-          method === "session/resume"
-            ? await client.resumeSession(sessionId, workspace, mcpServers)
-            : await client.loadSession(sessionId, workspace, mcpServers);
+        const { verifyManagedWrite } = options;
+        const write = verifyManagedWrite && (() => verifyManagedWrite("attach"));
+        const attach = await (
+          method === "session/resume" ? client.resumeSession : client.loadSession
+        ).call(client, sessionId, workspace, mcpServers, write);
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
       await options.beforeConfigure?.(runner.sessionId);
@@ -279,7 +267,9 @@ export class AntigravityManagedRunner {
         let changed: unknown;
         try {
           changed = await runner.#waitForResponse(
-            await client.setConfigOption(runner.sessionId, id, value),
+            await client.setConfigOption(runner.sessionId, id, value, () =>
+              options.verifyManagedWrite?.("settings"),
+            ),
             "session/set_config_option",
             deadline,
           );
@@ -307,7 +297,7 @@ export class AntigravityManagedRunner {
       runner.#status = "idle";
       runner.#settingsRevisionFloor = runner.#revision = initialRevision;
       runner.#publishSnapshot();
-      runner.#pump = runner.#consume();
+      void runner.#consume();
       retire = () =>
         options.canRetireForLogin?.(runner) &&
         runner.#idleForWrite() &&

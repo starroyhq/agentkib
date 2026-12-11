@@ -1,6 +1,11 @@
 import { within } from "../../files";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
+import {
+  managedBindingHostId,
+  readManagedBinding,
+  type ManagedBinding,
+} from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { AcpUndispatchedError } from "./antigravity-acp";
@@ -13,6 +18,7 @@ export type AntigravityTarget = {
   workspace: string;
   registeredWorkspace: string;
   catalogWorkspace: string | null;
+  binding?: ManagedBinding;
 };
 
 export function sameTarget(a: AntigravityTarget, b: AntigravityTarget): boolean {
@@ -21,7 +27,25 @@ export function sameTarget(a: AntigravityTarget, b: AntigravityTarget): boolean 
     a.workspaceId === b.workspaceId &&
     lexicalPathIdentity(a.workspace) === lexicalPathIdentity(b.workspace) &&
     lexicalPathIdentity(a.registeredWorkspace) === lexicalPathIdentity(b.registeredWorkspace) &&
-    a.catalogWorkspace === b.catalogWorkspace
+    a.catalogWorkspace === b.catalogWorkspace &&
+    sameManagedBinding(a.binding, b.binding)
+  );
+}
+
+function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBinding | undefined) {
+  if (!a || !b) return a === b;
+  return (
+    a.sessionId === b.sessionId &&
+    a.hostId === b.hostId &&
+    a.provider === b.provider &&
+    a.nativeId === b.nativeId &&
+    a.workspaceId === b.workspaceId &&
+    a.workspaceRoot === b.workspaceRoot &&
+    a.verifiedCwd === b.verifiedCwd &&
+    a.storageScope === b.storageScope &&
+    a.slotId === b.slotId &&
+    a.ownershipMode === b.ownershipMode &&
+    a.createdAt === b.createdAt
   );
 }
 
@@ -38,7 +62,7 @@ export type AntigravityRunnerRecord = AntigravityTarget & {
 
 export type LookupTarget = AntigravityTarget & {
   residentSend?: AntigravityRunnerRecord;
-  listedVersion?: AntigravityTrajectoryVersion;
+  attachmentVersion?: AntigravityTrajectoryVersion;
   residentRead?: AntigravityRunnerRecord;
   activeRead?: true;
 };
@@ -64,6 +88,7 @@ export function readableRunner(
 export class AntigravityTargets {
   constructor(
     private readonly host: {
+      dataDir: string;
       store: BackendStore;
       sessions: SessionReaders;
       launchRevision?(): number | undefined;
@@ -82,8 +107,53 @@ export class AntigravityTargets {
     return lexicalPathIdentity(canonicalize(cwd));
   }
 
+  #managedBinding(sessionId: string): ManagedBinding | undefined {
+    try {
+      const result = readManagedBinding(this.host.dataDir, {
+        sessionId,
+        provider: "antigravity",
+        hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
+      });
+      if (result.status === "missing") return undefined;
+      if (
+        result.status === "active" &&
+        result.binding.storageScope === "provider-default" &&
+        result.binding.ownershipMode !== "imported-copy"
+      )
+        return result.binding;
+    } catch {
+      // Older sessions also require a successful ledger read to prove they have no binding.
+    }
+    throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  #boundTarget(binding: ManagedBinding): AntigravityTarget {
+    try {
+      const registration = this.host.store.workspaces.scopeRegistration(binding.workspaceId);
+      if (!registration) throw new AcpUndispatchedError("session-unavailable");
+      const registeredWorkspace = canonicalize(registration);
+      const workspace = canonicalize(binding.verifiedCwd);
+      const catalogWorkspace = this.catalogWorkspace(binding.sessionId);
+      if (catalogWorkspace !== lexicalPathIdentity(workspace))
+        throw new AcpUndispatchedError("session-unavailable");
+      return {
+        nativeId: binding.nativeId,
+        workspaceId: binding.workspaceId,
+        workspace,
+        registeredWorkspace,
+        catalogWorkspace,
+        binding,
+      };
+    } catch {
+      throw new AcpUndispatchedError("session-unavailable");
+    }
+  }
+
   verifyBinding(sessionId: string, target: AntigravityTarget): void {
-    const { sessions } = this.host.store;
+    const { sessions, workspaces } = this.host.store;
+    const binding = this.#managedBinding(sessionId);
+    if (!sameManagedBinding(binding, target.binding))
+      throw new AcpUndispatchedError("session-unavailable");
     const current = sessions.get(sessionId);
     const hint = sessions.nativeRefHint(sessionId);
     if (
@@ -97,6 +167,19 @@ export class AntigravityTargets {
       throw new AcpUndispatchedError("session-unavailable");
     try {
       const workspace = lexicalPathIdentity(target.workspace);
+      if (binding) {
+        const registered = workspaces.scopeRegistration(binding.workspaceId);
+        if (
+          !registered ||
+          lexicalPathIdentity(canonicalize(registered)) !==
+            lexicalPathIdentity(target.registeredWorkspace) ||
+          (binding.workspaceRoot !== null &&
+            lexicalPathIdentity(binding.workspaceRoot) !==
+              lexicalPathIdentity(target.registeredWorkspace)) ||
+          lexicalPathIdentity(binding.verifiedCwd) !== workspace
+        )
+          throw new AcpUndispatchedError("session-unavailable");
+      }
       if (
         lexicalPathIdentity(canonicalize(this.host.store.workspacePath(target.workspaceId))) ===
           lexicalPathIdentity(target.registeredWorkspace) &&
@@ -155,19 +238,25 @@ export class AntigravityTargets {
     if (hint?.startsWith("antigravity-local-v1-") || summary.availability === "metadata-only")
       throw new Error("session-read-only");
     if (summary.availability !== "readable") throw new Error("session-unavailable");
+    const binding = this.#managedBinding(sessionId);
     const resident = this.checks.runner(sessionId);
-    const registeredWorkspace = canonicalize(this.host.store.workspacePath(summary.workspace_id));
+    const bound = binding && this.#boundTarget(binding);
+    const registeredWorkspace =
+      bound?.registeredWorkspace ??
+      canonicalize(this.host.store.workspacePath(summary.workspace_id));
+    if (bound) this.verifyBinding(sessionId, bound);
     if (
       allowActiveRunner &&
       resident?.runner.connected &&
       resident.runner.running &&
+      (!bound || sameTarget(resident, bound)) &&
       resident.workspaceId === summary.workspace_id &&
       (!hint || hint === resident.nativeId) &&
       within(resident.workspace, registeredWorkspace)
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.checks.checkWritable();
-    const hintedVersion = hint ? this.checks.checkTrajectory(hint) : undefined;
+    const hintedVersion = hint && !bound ? this.checks.checkTrajectory(hint) : undefined;
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident))
       return { ...resident, residentSend: resident };
     if (
@@ -178,6 +267,7 @@ export class AntigravityTargets {
       hint === resident.nativeId &&
       resident.workspaceId === summary.workspace_id &&
       within(resident.workspace, registeredWorkspace) &&
+      (!bound || sameTarget(resident, bound)) &&
       resident.launchRevision === this.host.launchRevision?.()
     )
       return {
@@ -186,8 +276,17 @@ export class AntigravityTargets {
         workspace: resident.workspace,
         registeredWorkspace: resident.registeredWorkspace,
         catalogWorkspace: resident.catalogWorkspace,
+        binding: bound?.binding,
         residentRead: resident,
       };
+    if (bound) {
+      this.verifyBinding(sessionId, bound);
+      const attachmentVersion = this.checks.checkTrajectory(bound.nativeId);
+      if (attachmentVersion.cliDatabaseIdentity === null)
+        throw new AcpUndispatchedError("session-unavailable");
+      return { ...bound, attachmentVersion };
+    }
+    // Compatibility: unbound default sessions still require the native directory.
     const resolved = await this.host.sessions.resolve(sessionId);
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
@@ -209,15 +308,15 @@ export class AntigravityTargets {
       if (nativeId !== hint) this.checks.checkTrajectory(nativeId);
       return target;
     }
-    const listedVersion = this.checks.checkTrajectory(nativeId);
+    const attachmentVersion = this.checks.checkTrajectory(nativeId);
     if (
       nativeId === hint &&
       hintedVersion &&
-      (listedVersion.cliDatabaseIdentity !== hintedVersion.cliDatabaseIdentity ||
-        listedVersion.cli !== hintedVersion.cli)
+      (attachmentVersion.cliDatabaseIdentity !== hintedVersion.cliDatabaseIdentity ||
+        attachmentVersion.cli !== hintedVersion.cli)
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
-    return { ...target, listedVersion };
+    return { ...target, attachmentVersion };
   }
 
   async read<T>(
@@ -243,6 +342,7 @@ export class AntigravityTargets {
       )
         target = await this.lookup(sessionId);
     }
+    if (target.binding) this.verifyBinding(sessionId, target);
     return use(target);
   }
 }

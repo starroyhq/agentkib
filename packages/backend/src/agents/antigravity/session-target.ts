@@ -122,7 +122,7 @@ export class AntigravityTargets {
       )
         return result.binding;
     } catch {
-      // A failed read cannot prove that this session has no binding.
+      // A failed ledger read also blocks legacy sessions: their lack of a binding is unproven.
     }
     throw new AcpUndispatchedError("session-unavailable");
   }

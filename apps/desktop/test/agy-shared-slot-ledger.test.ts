@@ -293,74 +293,126 @@ it("backs out a failed reservation atomically, keeping the prior evidence", () =
   });
 });
 
-it("does not treat a half-created or corrupted ledger as a free slot", () => {
+const leaseEvidenceCases = [
+  ["both", false, false, false, "first-use"],
+  ["both", false, false, true, "invalid"],
+  ["both", false, true, false, "invalid"],
+  ["both", false, true, true, "invalid"],
+  ["both", true, false, false, "invalid"],
+  ["both", true, false, true, "invalid"],
+  ["both", true, true, false, "held"],
+  ["both", true, true, true, "held"],
+  ["lease only", false, false, false, "invalid"],
+  ["lease only", false, false, true, "invalid"],
+  ["lease only", true, false, false, "invalid"],
+  ["lease only", true, false, true, "invalid"],
+  ["owner only", false, false, false, "invalid"],
+  ["owner only", false, false, true, "invalid"],
+  ["owner only", false, true, false, "invalid"],
+  ["owner only", false, true, true, "invalid"],
+  ["neither", false, false, false, "first-use"],
+  ["neither", false, false, true, "invalid"],
+] as const;
+
+it.each(leaseEvidenceCases)(
+  "handles %s tables with lease=%s owner=%s binding=%s as %s",
+  (tables, hasLease, hasOwner, hasBinding, expected) => {
+    const f = fixture();
+    const lease = active(f);
+    if (hasBinding)
+      expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
+    const db = new DatabaseSync(f.file);
+    try {
+      const leaseTable = tables === "both" || tables === "lease only";
+      const ownerTable = tables === "both" || tables === "owner only";
+      if (!leaseTable) db.exec("DROP TABLE managed_shared_slot_leases");
+      else if (!hasLease) db.exec("DELETE FROM managed_shared_slot_leases");
+      if (!ownerTable) db.exec("DROP TABLE managed_shared_slots");
+      else if (!hasOwner) db.exec("DELETE FROM managed_shared_slots");
+
+      const read = () => readSharedSlotLease(f.dir, lease.authBase);
+      const reuse = () => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId);
+      const reserve = () => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" });
+      if (expected === "first-use") {
+        expect(read()).toBeNull();
+        expect(reuse()).toBeNull();
+        expect(reserve()).toMatchObject({ status: "reserved", lease: { leaseEpoch: 1 } });
+      } else if (expected === "held") {
+        expect(read()).toMatchObject({ state: "active", leaseEpoch: 1 });
+        expect(reuse()).toBe(hasBinding ? lease.slotId : null);
+        expect(reserve()).toEqual({ status: "busy" });
+      } else {
+        const before = sqliteLedgerState(db);
+        expect.soft(read).toThrow("invalid-shared-slot-lease");
+        expect.soft(reuse).toThrow("invalid-shared-slot-lease");
+        expect.soft(reserve).toThrow("invalid-shared-slot-lease");
+        expect
+          .soft(() => beginSharedSlotLease(f.dir, f.lease))
+          .toThrow("invalid-shared-slot-lease");
+        expect(sqliteLedgerState(db)).toEqual(before);
+      }
+    } finally {
+      db.close();
+    }
+  },
+);
+
+function sqliteLedgerState(db: DatabaseSync) {
+  const rows = (table: string) => {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))
+      return null;
+    return db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
+  };
+  return {
+    leases: rows("managed_shared_slot_leases"),
+    owners: rows("managed_shared_slots"),
+    bindings: rows("managed_bindings"),
+  };
+}
+
+it("allows a new auth root while another auth root has complete lease evidence", () => {
   const f = fixture();
   const lease = active(f);
   expect(registerSharedManagedBinding(f.dir, f.binding, lease).status).toBe("created");
-  const db = new DatabaseSync(f.file);
-  try {
-    db.exec("DROP TABLE managed_shared_slot_leases");
-    expect(() => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "slot-b" })).toThrow(
-      "invalid-shared-slot-lease",
-    );
-    expect(db.prepare("SELECT slot_id FROM managed_shared_slots").all()).toEqual([
-      { slot_id: f.lease.slotId },
-    ]);
-  } finally {
-    db.close();
-  }
+  const other = { ...f.lease, authBase: path.join(f.dir, "other-auth"), slotId: "other-slot" };
+  mkdirSync(other.authBase);
+
+  expect(readSharedSlotLease(f.dir, other.authBase)).toBeNull();
+  expect(reusableSharedSlot(f.dir, other.authBase, other.bindingHostId)).toBeNull();
+  expect(beginSharedSlotLease(f.dir, other)).toMatchObject({
+    status: "reserved",
+    lease: { leaseEpoch: 1 },
+  });
+  expect(readSharedSlotLease(f.dir, lease.authBase)).toMatchObject({ state: "active" });
 });
 
-it("preserves the slot owner when the lease row is missing", () => {
+it("detects an unowned shared tombstone even when another auth root has complete evidence", () => {
   const f = fixture();
   const lease = active(f);
+  expect(registerSharedManagedBinding(f.dir, f.binding, lease).status).toBe("created");
+  expect(retireManagedBinding(f.dir, f.binding).status).toBe("retired");
+  const other = {
+    ...f.lease,
+    authBase: path.join(f.dir, "other-auth"),
+    slotId: "other-slot",
+    bindingHostId: "other-salt",
+  };
+  mkdirSync(other.authBase);
+  expect(beginSharedSlotLease(f.dir, other).status).toBe("reserved");
   const db = new DatabaseSync(f.file);
   try {
-    db.exec("DELETE FROM managed_shared_slot_leases");
+    db.prepare("DELETE FROM managed_shared_slot_leases WHERE auth_base=?").run(lease.authBase);
+    db.prepare("DELETE FROM managed_shared_slots WHERE slot_id=?").run(lease.slotId);
 
-    expect
-      .soft(() => readSharedSlotLease(f.dir, lease.authBase))
-      .toThrow("invalid-shared-slot-lease");
-    expect
-      .soft(() => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId))
-      .toThrow("invalid-shared-slot-lease");
-    expect.soft(() => beginSharedSlotLease(f.dir, f.lease)).toThrow("invalid-shared-slot-lease");
-    expect
-      .soft(() => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" }))
-      .toThrow("invalid-shared-slot-lease");
-    expect(db.prepare("SELECT slot_id, auth_base FROM managed_shared_slots").all()).toEqual([
-      { slot_id: lease.slotId, auth_base: lease.authBase },
-    ]);
-    expect(db.prepare("SELECT * FROM managed_shared_slot_leases").all()).toEqual([]);
-  } finally {
-    db.close();
-  }
-});
-
-it("preserves a shared binding when both lease tables are missing", () => {
-  const f = fixture();
-  const lease = active(f);
-  expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
-  const db = new DatabaseSync(f.file);
-  try {
-    db.exec("DROP TABLE managed_shared_slot_leases; DROP TABLE managed_shared_slots");
-
-    expect
-      .soft(() => readSharedSlotLease(f.dir, lease.authBase))
-      .toThrow("invalid-shared-slot-lease");
-    expect
-      .soft(() => reusableSharedSlot(f.dir, lease.authBase, lease.bindingHostId))
-      .toThrow("invalid-shared-slot-lease");
-    expect
-      .soft(() => beginSharedSlotLease(f.dir, { ...f.lease, slotId: "fresh-slot" }))
-      .toThrow("invalid-shared-slot-lease");
-    expect(
-      db.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'managed_shared_%'").all(),
-    ).toEqual([]);
-    expect(readManagedBinding(f.dir, f.binding)).toEqual({
-      status: "active",
-      binding: { ...f.binding, createdAt: 120, retiredAt: null },
-    });
+    const before = sqliteLedgerState(db);
+    expect(() =>
+      beginSharedSlotLease(f.dir, {
+        ...f.lease,
+        slotId: "fresh-slot",
+        bindingHostId: "new-salt",
+      }),
+    ).toThrow("invalid-shared-slot-lease");
+    expect(sqliteLedgerState(db)).toEqual(before);
   } finally {
     db.close();
   }

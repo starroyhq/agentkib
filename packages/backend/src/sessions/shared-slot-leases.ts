@@ -99,24 +99,34 @@ function schemaPresent(database: DatabaseSync) {
   return leases;
 }
 
+function hasUnownedSharedBindings(database: DatabaseSync, slotsPresent: boolean) {
+  if (!hasTable(database, "managed_bindings")) return false;
+  // Binding rows carry no auth root. Without a slot owner they could belong to any root.
+  const unowned = slotsPresent
+    ? `AND NOT EXISTS (
+      SELECT 1 FROM managed_shared_slots slot WHERE slot.slot_id = binding.slot_id
+    )`
+    : "";
+  return !!database
+    .prepare(`SELECT 1 FROM managed_bindings binding
+      WHERE binding.storage_scope='shared-slot' ${unowned} LIMIT 1`)
+    .get();
+}
+
 function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | null {
-  if (!schemaPresent(database)) {
-    // Binding rows carry no auth root, so a leftover shared row might belong to this lease.
-    if (
-      hasTable(database, "managed_bindings") &&
-      database
-        .prepare("SELECT 1 FROM managed_bindings WHERE storage_scope='shared-slot' LIMIT 1")
-        .get()
-    )
-      throw new Error("invalid-shared-slot-lease");
-    return null;
-  }
-  const row = database
-    .prepare(`SELECT ${fields} FROM managed_shared_slot_leases WHERE auth_base=?`)
-    .get(authBase);
+  const tablesPresent = schemaPresent(database);
+  const row = tablesPresent
+    ? database
+        .prepare(`SELECT ${fields} FROM managed_shared_slot_leases WHERE auth_base=?`)
+        .get(authBase)
+    : undefined;
   if (!row) {
     if (
-      database.prepare("SELECT 1 FROM managed_shared_slots WHERE auth_base=? LIMIT 1").get(authBase)
+      (tablesPresent &&
+        database
+          .prepare("SELECT 1 FROM managed_shared_slots WHERE auth_base=? LIMIT 1")
+          .get(authBase)) ||
+      hasUnownedSharedBindings(database, tablesPresent)
     )
       throw new Error("invalid-shared-slot-lease");
     return null;

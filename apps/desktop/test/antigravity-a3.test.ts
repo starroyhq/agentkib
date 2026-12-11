@@ -69,7 +69,13 @@ vi.mock(import("../../../packages/backend/src/agents/acp/native-launch"), async 
   prepareAntigravityLaunch: vi.fn(async () => ({})),
 }));
 
-type Frame = { method?: string; id?: number; params?: Record<string, unknown>; result?: unknown };
+type Frame = {
+  method?: string;
+  id?: number;
+  params?: Record<string, unknown>;
+  result?: unknown;
+  error?: { code: number; message: string };
+};
 type View = Record<string, unknown>;
 const deviceId = "local-test";
 const workspaceId = "fixture";
@@ -95,6 +101,7 @@ function acpPeer(
   afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
   loadHistory = false,
   listSessions?: (cwd: unknown) => View[],
+  resumeError?: () => Frame["error"],
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -139,11 +146,17 @@ function acpPeer(
         });
       if (frame.method === "session/list" && listSessions)
         send({ id: frame.id, result: { sessions: listSessions(frame.params?.cwd) } });
-      if (frame.method === "session/resume")
+      if (frame.method === "session/resume") {
+        const error = resumeError?.();
         send({
           id: frame.id,
-          result: { sessionId: frame.params?.sessionId, configOptions: configOptions() },
+          ...(error
+            ? { error }
+            : {
+                result: { sessionId: frame.params?.sessionId, configOptions: configOptions() },
+              }),
         });
+      }
       if (frame.method === "session/set_config_option") {
         const id = String(frame.params?.configId);
         config[id] = String(frame.params?.value);
@@ -298,6 +311,7 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
   const peers: Peer[] = [];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
+  let resumeFailure: Frame["error"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
     const peer = acpPeer(
       options,
@@ -305,6 +319,7 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       afterConfigure,
       loadHistory,
       options?.deadline === undefined ? undefined : listSessions,
+      () => resumeFailure,
     );
     peers.push(peer);
     return peer.client;
@@ -480,6 +495,9 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
+    },
+    refuseResume(error?: Frame["error"]) {
+      resumeFailure = error;
     },
     root,
     store,
@@ -1042,6 +1060,39 @@ function registerDefaultWorker(f: Awaited<ReturnType<typeof fixture>>, hostId?: 
   expect(registerManagedBinding(f.root, binding).status).toBe("created");
   return binding;
 }
+
+it.each([
+  [-32002, "session-unavailable"],
+  [-32000, "antigravity-login-required"],
+] as const)(
+  "maps native attach failure %s without discarding a binding or sending a prompt",
+  async (code, reason) => {
+    const f = await fixture({ offlineLead: true });
+    const directory = await f.useDirectoryPeer();
+    const binding = registerDefaultWorker(f);
+    const run = f.makeRuntime("bound-attach-error");
+    f.refuseResume({ code, message: "Local detail should not be sent to the client" });
+    expect(await run.direct(f.workerId, "send", { text: "Blocked" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+    });
+    expect(readManagedBinding(f.root, binding).status).toBe("active");
+    expect(f.store.sessions.get(f.workerId)).not.toBeNull();
+    expect(directory.frames()).toEqual([]);
+    expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+    f.refuseResume();
+    expect(await run.direct(f.workerId, "send", { text: "Recovered" })).toMatchObject({
+      accepted: true,
+    });
+    const peer = f.peers.at(-1)!;
+    const input = await peer.prompt();
+    expect(peer.frames.filter(({ method }) => method === "session/resume")).toHaveLength(1);
+    expect(peer.prompts()).toHaveLength(1);
+    peer.finish(input.id);
+    await run.waitLive(f.workerId, (view) => view.completedTurnId === String(input.id));
+  },
+);
 
 it("resumes the bound default Worker without listing, holding its lease until the runner closes", async () => {
   const f = await fixture({ offlineLead: true });

@@ -10,6 +10,7 @@ import {
 import { sessionCopy, sessionReason } from "../../session-copy";
 import { sessionBannerAtComposer, sessionConnectionBanner } from "@agentkib/session-ui";
 import { DesktopSessionOperations } from "./desktop-session-operations";
+import { desktopProjectAgentClient } from "./project-agent-adapter";
 import { SessionComposer } from "../../desktop-session-composer";
 import { useSessionPanels } from "@agentkib/session-ui";
 import { useSession } from "../../desktop-session-context";
@@ -53,6 +54,7 @@ export function SessionReader({
   return (
     <SharedSessionReader
       session={session}
+      projectAgentClient={desktopProjectAgentClient}
       panels={panels}
       agent={agentName(current?.agent)}
       addContextLabel={sessionCopy[locale].addContext}

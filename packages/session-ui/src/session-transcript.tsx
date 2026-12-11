@@ -17,6 +17,7 @@ import {
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
+import { MessageRenderBoundary } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
 import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
@@ -466,18 +467,54 @@ function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefine
   );
 }
 
-function MessageRows({
+type MessageRowsProps = Omit<ComponentProps<typeof EventRow>, "event"> & {
+  events: ConversationEvent[];
+  beforeActions?: ReactNode;
+  receiptPhase?: MessageReceiptPhase;
+  pending?: PendingSend;
+};
+
+function PlainTextMessage({ events, locale }: Pick<MessageRowsProps, "events" | "locale">) {
+  const text = events
+    .filter(
+      (event) =>
+        (event.kind === "user-message" || event.kind === "agent-message") &&
+        typeof event.content === "string" &&
+        !event.questionnaire &&
+        !event.worker_reports &&
+        !event.worker_dispatch &&
+        !isClaudeUpdateSummary(event),
+    )
+    .map(messageBody)
+    .filter((body) => body.trim())
+    .join("\n\n");
+  return (
+    <p
+      data-event-id={events[0]?.id}
+      className={`m-0 min-w-0 max-w-full whitespace-pre-wrap break-words ${text ? "" : "text-muted-foreground"}`}
+    >
+      {text || transcriptProcessCopy(locale).messageUnavailable}
+    </p>
+  );
+}
+
+function MessageRows(props: MessageRowsProps) {
+  return (
+    <MessageRenderBoundary
+      errorContent={<PlainTextMessage events={props.events} locale={props.locale} />}
+    >
+      <MessageRowsContent {...props} />
+    </MessageRenderBoundary>
+  );
+}
+
+function MessageRowsContent({
   events,
   beforeActions,
   receiptPhase,
   pending,
   ...rowProps
-}: Omit<ComponentProps<typeof EventRow>, "event"> & {
-  events: ConversationEvent[];
-  beforeActions?: ReactNode;
-  receiptPhase?: MessageReceiptPhase;
-  pending?: PendingSend;
-}) {
+}: MessageRowsProps) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
   const text = events

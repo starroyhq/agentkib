@@ -181,6 +181,7 @@ import {
   leadInstructions,
   MAX_TEXT,
   MAX_TITLE,
+  missingWorkerWriteArgumentReason,
   terminalWorkerToolSpecs,
   workerToolReadOnly,
   workerTools,
@@ -2172,6 +2173,8 @@ export class OrchestrationService {
         lead.reason !== "authorization-changed";
       if (mutating && lead.paused && !cancelReview)
         return refuse("delegation-paused", { why: lead.reason });
+      const reasonDetail = missingWorkerWriteArgumentReason(name, input);
+      if (reasonDetail) return refuse(REMOTE_ERROR_CODES.invalidRequestDetail, { reasonDetail });
       switch (name) {
         case "worker_review": {
           const call = async () =>

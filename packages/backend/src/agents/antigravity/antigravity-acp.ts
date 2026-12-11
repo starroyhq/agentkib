@@ -385,12 +385,12 @@ export class AntigravityAcp {
   /** Includes native prompts retained after a local timeout. */
   get sharedWorkPending(): boolean {
     return (
-      !this.#shared ||
-      this.#newUnconfirmed ||
-      this.#shared.busy ||
-      this.#pending.size > 0 ||
-      this.#permissions.size > 0
+      !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
     );
+  }
+  /** An unidentified native session is never adopted by retrying its create. */
+  get unconfirmedCreate(): boolean {
+    return this.#newUnconfirmed;
   }
   initialize(): Promise<AcpId> {
     return this.#serialize(async () => {

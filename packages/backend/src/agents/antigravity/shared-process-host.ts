@@ -108,7 +108,15 @@ const host: AntigravitySharedProcessHost = {
     const identity = macProcessExecutableIdentity(pid);
     return identity ? { kind: "live", ...identity } : { kind: "gone" };
   },
-  terminate: terminateOwnedAntigravityGroup,
+  async terminate(owned, options) {
+    // Recovery can signal an orphan only when the selected executable is still trusted.
+    await prepareAntigravityControlLaunch(
+      options.executable,
+      options.launchRevision,
+      options.environment,
+    );
+    return terminateOwnedAntigravityGroup(owned, options.executable);
+  },
   now: Date.now,
   wait: (ms) => delay(ms),
   async spawn(options, slotDir, onExit, beforeLoginRetirement) {

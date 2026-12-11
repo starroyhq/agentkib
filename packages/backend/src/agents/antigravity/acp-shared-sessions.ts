@@ -195,6 +195,7 @@ export class AcpSessionCommandQueue {
         run: async () => {
           remove();
           try {
+            // The timeout callback can itself be late after an event-loop stall.
             if (performance.now() >= deadline) throw this.refused("operation-busy");
             resolve(await operation());
           } catch (error) {

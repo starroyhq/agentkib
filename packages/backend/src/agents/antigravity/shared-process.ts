@@ -29,6 +29,12 @@ export type SharedProcessObservation =
   | ({ kind: "live"; executable: string } & ProcessIdentity)
   | { kind: "gone" };
 
+export class AcpSharedOutcomeUnknown extends Error {
+  constructor() {
+    super("Antigravity ACP request outcome unknown");
+  }
+}
+
 export type AntigravitySharedProcessOptions = {
   dataDir: string;
   authBase: string;
@@ -40,7 +46,7 @@ export type AntigravitySharedProcessOptions = {
 export type AntigravitySharedProcessHost = {
   lock(authBase: string, dataDir: string): () => void;
   inspect(pid: number): SharedProcessObservation;
-  terminate(process: ProcessIdentity, executable: string): Promise<boolean>;
+  terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
@@ -223,6 +229,8 @@ export class AntigravitySharedProcess {
         change(async () => {
           await this.#request(connection, () => connection.client.closeSession(id, verify));
           try {
+            // Resume has no history replay window. The ACP client keeps the new
+            // generation closed to updates until its first native prompt starts.
             const resumed = await this.#resume(connection, id, reference, verify);
             delete reference.turnUncertain;
             return resumed;
@@ -252,18 +260,23 @@ export class AntigravitySharedProcess {
       return await run();
     } finally {
       connection.operations--;
+      this.#retireAfterUnknownCreate(connection);
     }
+  }
+
+  #retireAfterUnknownCreate(connection: Connection) {
+    if (connection.client.unconfirmedCreate && connection.refs.size === 0) this.retireIfUnused();
   }
 
   async #request(connection: Connection, send: () => Promise<AcpId>): Promise<unknown> {
     const id = await send();
-    if (connection.closing) throw unavailable();
+    if (connection.closing) throw new AcpSharedOutcomeUnknown();
     const received = connection.earlyReplies.get(id);
     connection.earlyReplies.delete(id);
     const event =
       received ??
       (await new Promise<AcpEvent | null>((resolve) => connection.waiting.set(id, resolve)));
-    if (event?.type !== "response") throw unavailable();
+    if (event?.type !== "response") throw new AcpSharedOutcomeUnknown();
     if (event.error)
       throw Object.assign(new Error("Antigravity ACP request rejected"), {
         code: event.error.code,
@@ -301,6 +314,7 @@ export class AntigravitySharedProcess {
             // Projection failures are local to the session that owns the event.
           }
         }
+        this.#retireAfterUnknownCreate(connection);
       }
     } catch {
       this.#shutdown(connection);
@@ -320,7 +334,8 @@ export class AntigravitySharedProcess {
     if (this.#uncertain) throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing || !this.#current.client.transportOpen) throw unavailable();
+      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
+      if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
     this.#starting = this.#start(expectedSlot);
@@ -368,11 +383,14 @@ export class AntigravitySharedProcess {
           if (
             observed.pgid !== previous.process.pgid ||
             observed.executable !== executable ||
-            !(await this.host.terminate(previous.process, executable))
+            !(await this.host.terminate(previous.process, this.options))
           )
             throw unavailable();
         }
-        if (observed.kind === "gone" && !(await this.host.terminate(previous.process, executable)))
+        if (
+          observed.kind === "gone" &&
+          !(await this.host.terminate(previous.process, this.options))
+        )
           throw unavailable();
         if (!retireSharedSlotLease(dataDir, previous, this.host.now())) throw unavailable();
       }

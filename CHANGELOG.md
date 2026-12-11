@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.38.3
+
+### English
+
+- Codex Workers signed in with a ChatGPT account can be dispatched again. A routing-ready notice from the Codex CLI no longer invalidates the verified account it precedes. Sign-out and genuine credential changes are still refused as before.
+- Worker display-name deduplication now uses a fixed Unicode 18.0 table on every platform. Case folding, whitespace, and Greek or Turkish edge cases behave identically on desktop, Web, and phone, independent of each operating system's Unicode version.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0383).
+
+### 简体中文
+
+- 使用 ChatGPT 账号登录的 Codex Worker 恢复可派工。Codex CLI 的路由就绪通知不再使紧随其后的有效账户失效。登出和真实凭据换代仍会被拒绝。
+- Worker 显示名去重在所有平台改用固定的 Unicode 18.0 表。大小写折叠、空白字符和希腊、土耳其语边角情形在桌面、Web 和手机上行为一致，不再受各操作系统 Unicode 版本影响。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0383)。
+
+### 繁體中文
+
+- 使用 ChatGPT 帳號登入的 Codex Worker 恢復可派工。Codex CLI 的路由就緒通知不再使緊隨其後的有效帳戶失效。登出和真實憑證換代仍會被拒絕。
+- Worker 顯示名去重在所有平台改用固定的 Unicode 18.0 表。大小寫摺疊、空白字元和希臘、土耳其語邊角情形在桌面、Web 和手機上行為一致，不再受各作業系統 Unicode 版本影響。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0383)。
+
+### 日本語
+
+- ChatGPT アカウントでサインインしている Codex Worker への割り当てが再び利用できます。Codex CLI のルーティング準備完了の通知で、その後に届く有効なアカウントが無効化されなくなりました。サインアウトや実際の資格情報の変更は、これまでどおり拒否されます。
+- Worker の表示名の重複排除が、すべてのプラットフォームで固定の Unicode 18.0 テーブルを使うようになりました。大文字小文字の畳み込み、空白文字、ギリシャ語・トルコ語の境界ケースがデスクトップ、Web、携帯で同じ動作になり、OS ごとの Unicode バージョンに左右されなくなりました。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0383)をご覧ください。
+
 ## 0.38.2
 
 ### English

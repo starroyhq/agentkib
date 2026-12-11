@@ -30,7 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.38.2
+## What’s new in 0.38.3
+
+- Codex Workers signed in with a ChatGPT account can be dispatched again; a routing notice from the CLI no longer cancels the verified account.
+- Worker display-name deduplication is now consistent across desktop, Web, and phone.
+
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0383).
+
+<details><summary>What was new in 0.38.2</summary>
 
 - The desktop sidebar is now a single Workbench: home, sessions, and workspaces share one project tree, and switching sections keeps your drafts and reading positions.
 - Codex Workers signed in with an API key can be dispatched again, and every write respects the session’s pending queue.
@@ -38,6 +45,8 @@ The Windows release workflow can build an x64 MSIX for Microsoft Store submissio
 - While Antigravity App is using a session, AgentKib stays read-only and does not launch sentinel processes.
 
 See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0382).
+
+</details>
 
 ## Get started
 

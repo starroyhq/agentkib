@@ -47,6 +47,18 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0383"></a>
+
+### Updating to 0.38.3
+
+Use the normal update path from 0.38.2. The data schema is unchanged.
+
+Codex Workers signed in with a ChatGPT account can be dispatched again. If a Worker was refused as unavailable before updating, dispatch it once more; there is no need to sign in again or recreate the Worker.
+
+#### Going back to 0.38.2
+
+Let active turns finish before downgrading. The schema is unchanged and 0.38.2 reads the same data. The older release again refuses dispatch when the Codex CLI reports its routing-ready notice before the account reply.
+
 <a id="updating-to-0382"></a>
 
 ### Updating to 0.38.2
@@ -247,6 +259,18 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0383"></a>
+
+### 更新至 0.38.3
+
+从 0.38.2 按常规方式更新。数据 schema 不变。
+
+使用 ChatGPT 账号登录的 Codex Worker 恢复可派工。更新前被判不可用的 Worker 再派工一次即可，无需重新登录或重建。
+
+#### 降级至 0.38.2
+
+降级前等待运行中的轮次结束。schema 不变，0.38.2 可以读取同一份数据。旧版在 Codex CLI 先报告路由就绪通知时会再次拒绝派工。
 
 <a id="更新至-0382"></a>
 

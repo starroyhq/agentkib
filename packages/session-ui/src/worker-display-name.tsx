@@ -1,5 +1,8 @@
 import type { SessionOrchestration } from "@agentkib/web-client";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { normalizeWorkerIdentityKey, trimEcmaWhitespace } from "./generated/worker-identity-case";
+
+export { normalizeWorkerIdentityKey };
 
 export interface WorkerDisplaySession {
   id: string;
@@ -58,7 +61,7 @@ function identityId(id: string): string {
 }
 
 function normalizeIdentityKey(value: string | null | undefined): string {
-  return value?.trim().toLowerCase() ?? "";
+  return normalizeWorkerIdentityKey(value);
 }
 
 function shortSessionSuffix(sessionId: string | null | undefined): string | undefined {
@@ -91,7 +94,7 @@ function deduplicateRoleLabel(
   displayName: string,
   roleLabel: string | null | undefined,
 ): string | undefined {
-  const trimmed = roleLabel?.trim();
+  const trimmed = roleLabel ? trimEcmaWhitespace(roleLabel) : "";
   if (!trimmed) return undefined;
   return normalizeIdentityKey(trimmed) === normalizeIdentityKey(displayName) ? undefined : trimmed;
 }
@@ -140,7 +143,8 @@ export function createWorkerDisplayNameResolver({
 }): WorkerDisplayNameResolver {
   const formatTitle =
     displayTitle ??
-    ((title: string | null | undefined, untitledLabel: string) => title?.trim() || untitledLabel);
+    ((title: string | null | undefined, untitledLabel: string) =>
+      trimEcmaWhitespace(title ?? "") || untitledLabel);
   const titleOf = resolveTitle ?? ((session) => formatTitle(session.title, untitled));
 
   const canonicalById = new Map<string, WorkerDisplaySession>();
@@ -353,7 +357,7 @@ export function resolveWorkerRoleChangeName(
 ): string {
   const lookup = normalizeLookupId(workerSessionId, resolver.normalizeId);
   const matched = lookup ? resolver.sessionsById.get(lookup) : undefined;
-  const catalogTitle = matched ? resolver.titleOf(matched).trim() : "";
+  const catalogTitle = matched ? trimEcmaWhitespace(resolver.titleOf(matched)) : "";
 
   const currentWorker = workers.find((worker) => {
     const workerLookup = normalizeLookupId(worker.sessionId, resolver.normalizeId);
@@ -366,7 +370,7 @@ export function resolveWorkerRoleChangeName(
   });
   if (currentWorker) {
     if (catalogTitle) return catalogTitle;
-    return currentWorker.name.trim() || genericWorkerLabel;
+    return trimEcmaWhitespace(currentWorker.name) || genericWorkerLabel;
   }
 
   if (catalogTitle) return catalogTitle;

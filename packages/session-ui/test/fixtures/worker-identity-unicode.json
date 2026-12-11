@@ -1,0 +1,393 @@
+{
+  "schemaVersion": 1,
+  "unicodeVersion": "18.0.0",
+  "generatorVersion": 1,
+  "dataSha256": "65140e80ab48036fd1704e9d2144b6b2c856438ae90dc45768f545def978c3a1",
+  "normalizationCases": [
+    {
+      "id": "sigma-standalone",
+      "input": "Σ",
+      "expectedTrimmed": "Σ",
+      "expectedKey": "σ",
+      "note": "Standalone U+03A3 has no preceding cased character, so Final_Sigma does not trigger."
+    },
+    {
+      "id": "sigma-word-final",
+      "input": "ΟΣ",
+      "expectedTrimmed": "ΟΣ",
+      "expectedKey": "ος",
+      "note": "Word-final U+03A3 after pure Cased U+039F maps to U+03C2."
+    },
+    {
+      "id": "sigma-medial",
+      "input": "ΟΣΑ",
+      "expectedTrimmed": "ΟΣΑ",
+      "expectedKey": "οσα",
+      "note": "Medial U+03A3 followed by pure Cased U+0391 maps to U+03C3."
+    },
+    {
+      "id": "sigma-after-case-ignorable",
+      "input": "Α\u2019Σ",
+      "expectedTrimmed": "Α\u2019Σ",
+      "expectedKey": "α\u2019ς",
+      "note": "Case_Ignorable U+2019 between U+0391 and U+03A3 is skipped for Before_C."
+    },
+    {
+      "id": "sigma-before-case-ignorable-then-cased",
+      "input": "ΑΣ\u2019Β",
+      "expectedTrimmed": "ΑΣ\u2019Β",
+      "expectedKey": "ασ\u2019β",
+      "note": "Case_Ignorable U+2019 between U+03A3 and U+0392 is skipped for After_C."
+    },
+    {
+      "id": "sigma-pair",
+      "input": "ΣΣ",
+      "expectedTrimmed": "ΣΣ",
+      "expectedKey": "σς",
+      "note": "First U+03A3 is medial (no preceding cased); second is word-final."
+    },
+    {
+      "id": "sigma-unicode-18-armenian-case-ignorable",
+      "input": "A\u0558Σ",
+      "expectedTrimmed": "A\u0558Σ",
+      "expectedKey": "a\u0558ς",
+      "note": "U+0558 (added in Unicode 18.0) is Case_Ignorable; Electron ICU 78.2 / Unicode 17 leaves it non-ignorable and emits U+03C3."
+    },
+    {
+      "id": "sigma-cased-and-case-ignorable-alone",
+      "input": "\u0345Σ",
+      "expectedTrimmed": "\u0345Σ",
+      "expectedKey": "\u0345σ",
+      "note": "U+0345 is both Cased and Case_Ignorable, so it does not satisfy pure Cased Before_C."
+    },
+    {
+      "id": "sigma-after-pure-cased-and-ypogegrammeni",
+      "input": "Α\u0345Σ",
+      "expectedTrimmed": "Α\u0345Σ",
+      "expectedKey": "α\u0345ς",
+      "note": "U+0345 is skipped as Case_Ignorable, revealing preceding pure Cased U+0391."
+    },
+    {
+      "id": "sigma-trailing-ypogegrammeni",
+      "input": "ΑΣ\u0345",
+      "expectedTrimmed": "ΑΣ\u0345",
+      "expectedKey": "ας\u0345",
+      "note": "Trailing U+0345 is skipped as Case_Ignorable, so Final_Sigma still triggers."
+    },
+    {
+      "id": "dotted-i-single",
+      "input": "İ",
+      "expectedTrimmed": "İ",
+      "expectedKey": "i\u0307",
+      "note": "Unconditional SpecialCasing expands U+0130 to U+0069 + U+0307."
+    },
+    {
+      "id": "dotted-i-word",
+      "input": "İnceleme",
+      "expectedTrimmed": "İnceleme",
+      "expectedKey": "i\u0307nceleme",
+      "note": "Unconditional SpecialCasing expansion in word-initial position."
+    },
+    {
+      "id": "unicode-18-closed-omega-single",
+      "input": "꟝",
+      "expectedTrimmed": "꟝",
+      "expectedKey": "ɷ",
+      "note": "U+A7DD -> U+0277 added in Unicode 18.0 (unmapped in Unicode 17 / Electron ICU 78.2)."
+    },
+    {
+      "id": "unicode-18-closed-omega-title",
+      "input": "꟝ Review",
+      "expectedTrimmed": "꟝ Review",
+      "expectedKey": "ɷ review",
+      "note": "Unicode 18.0 mapping inside a multi-word title."
+    },
+    {
+      "id": "supplementary-deseret-single",
+      "input": "𐐀",
+      "expectedTrimmed": "𐐀",
+      "expectedKey": "𐐨",
+      "note": "Supplementary plane Deseret surrogate pair U+10400 -> U+10428."
+    },
+    {
+      "id": "supplementary-deseret-before-sigma",
+      "input": "𐐀Σ",
+      "expectedTrimmed": "𐐀Σ",
+      "expectedKey": "𐐨ς",
+      "note": "Supplementary plane pure Cased U+10400 satisfies Before_C for Final_Sigma."
+    },
+    {
+      "id": "cyrillic-cherokee-sharp-s",
+      "input": "Ԥ Ꭰ ẞ",
+      "expectedTrimmed": "Ԥ Ꭰ ẞ",
+      "expectedKey": "ԥ ꭰ ß",
+      "note": "Non-Latin single-code-point lowercase mappings."
+    },
+    {
+      "id": "trim-ecma-whitespace-boundaries",
+      "input": "\u00a0\ufeff\u2028QA\u2029\u3000",
+      "expectedTrimmed": "QA",
+      "expectedKey": "qa",
+      "note": "Strips NBSP (U+00A0), BOM (U+FEFF), Line/Paragraph separators (U+2028/U+2029), and ideographic space (U+3000)."
+    },
+    {
+      "id": "trim-all-ascii-and-unicode-spaces",
+      "input": "\t\n\u000b\f\r \u1680\u2000\u200a\u202f\u205fReview",
+      "expectedTrimmed": "Review",
+      "expectedKey": "review",
+      "note": "Strips ASCII control whitespace and Unicode Space_Separator members in ECMAScript."
+    },
+    {
+      "id": "trim-preserves-nel",
+      "input": "\u0085QA\u0085",
+      "expectedTrimmed": "\u0085QA\u0085",
+      "expectedKey": "\u0085qa\u0085",
+      "note": "U+0085 NEL is NOT ECMAScript whitespace and must be preserved."
+    },
+    {
+      "id": "trim-preserves-zwsp",
+      "input": "\u200bQA\u200b",
+      "expectedTrimmed": "\u200bQA\u200b",
+      "expectedKey": "\u200bqa\u200b",
+      "note": "U+200B ZWSP is NOT ECMAScript whitespace and must be preserved."
+    },
+    {
+      "id": "trim-preserves-mvs",
+      "input": "\u180eQA\u180e",
+      "expectedTrimmed": "\u180eQA\u180e",
+      "expectedKey": "\u180eqa\u180e",
+      "note": "U+180E Mongolian Vowel Separator is NOT ECMAScript whitespace and must be preserved."
+    },
+    {
+      "id": "empty-and-whitespace-only",
+      "input": "\u00a0\ufeff\u2028 \t\r\n",
+      "expectedTrimmed": "",
+      "expectedKey": "",
+      "note": "Whitespace-only string normalizes to empty string."
+    }
+  ],
+  "untitledTitleCases": [
+    {
+      "id": "null-title",
+      "title": null,
+      "untitled": "Untitled",
+      "expectedTitle": "Untitled"
+    },
+    {
+      "id": "empty-title",
+      "title": "",
+      "untitled": "Untitled",
+      "expectedTitle": "Untitled"
+    },
+    {
+      "id": "ascii-spaces-title",
+      "title": "   \t\r\n",
+      "untitled": "Untitled",
+      "expectedTitle": "Untitled"
+    },
+    {
+      "id": "ecma-unicode-whitespace-title",
+      "title": "\u00a0\ufeff\u2028\u2029\u3000",
+      "untitled": "Untitled",
+      "expectedTitle": "Untitled"
+    },
+    {
+      "id": "nel-only-title-preserved",
+      "title": "\u0085",
+      "untitled": "Untitled",
+      "expectedTitle": "\u0085"
+    },
+    {
+      "id": "zwsp-only-title-preserved",
+      "title": "\u200b",
+      "untitled": "Untitled",
+      "expectedTitle": "\u200b"
+    }
+  ],
+  "identityCollisionCases": [
+    {
+      "id": "unicode-18-closed-omega-exact-dedupe-and-collision",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-a7dd-1111",
+          "title": "꟝",
+          "roleLabel": "ɷ",
+          "expectedDisplayName": "꟝",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "1111"
+        },
+        {
+          "sessionId": "session-a7dd-2222",
+          "title": "꟝",
+          "roleLabel": null,
+          "expectedDisplayName": "꟝",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "2222"
+        }
+      ]
+    },
+    {
+      "id": "final-sigma-exact-match-collides",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-sig1-3333",
+          "title": "ΟΣ",
+          "roleLabel": "ος",
+          "expectedDisplayName": "ΟΣ",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "3333"
+        },
+        {
+          "sessionId": "session-sig1-4444",
+          "title": "ΟΣ",
+          "roleLabel": null,
+          "expectedDisplayName": "ΟΣ",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "4444"
+        }
+      ]
+    },
+    {
+      "id": "non-final-sigma-preserves-role-no-collision",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-sig2-5555",
+          "title": "ΟΣ",
+          "roleLabel": "οσ",
+          "expectedDisplayName": "ΟΣ",
+          "expectedRoleLabel": "οσ",
+          "expectedDisambiguator": null
+        },
+        {
+          "sessionId": "session-sig2-6666",
+          "title": "ΟΣ",
+          "roleLabel": null,
+          "expectedDisplayName": "ΟΣ",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": null
+        }
+      ]
+    },
+    {
+      "id": "unicode-18-armenian-final-sigma-collides",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-arm-7777",
+          "title": "A\u0558Σ",
+          "roleLabel": "a\u0558ς",
+          "expectedDisplayName": "A\u0558Σ",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "7777"
+        },
+        {
+          "sessionId": "session-arm-8888",
+          "title": "A\u0558Σ",
+          "roleLabel": null,
+          "expectedDisplayName": "A\u0558Σ",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "8888"
+        }
+      ]
+    },
+    {
+      "id": "dotted-i-expanded-match-collides-plain-i-preserved",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-dot-1111",
+          "title": "İnceleme",
+          "roleLabel": "i\u0307nceleme",
+          "expectedDisplayName": "İnceleme",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "1111"
+        },
+        {
+          "sessionId": "session-dot-2222",
+          "title": "İnceleme",
+          "roleLabel": null,
+          "expectedDisplayName": "İnceleme",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "2222"
+        },
+        {
+          "sessionId": "session-dot-3333",
+          "title": "İnceleme",
+          "roleLabel": "inceleme",
+          "expectedDisplayName": "İnceleme",
+          "expectedRoleLabel": "inceleme",
+          "expectedDisambiguator": null
+        }
+      ]
+    },
+    {
+      "id": "supplementary-deseret-exact-dedupe-and-collision",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-des-aaaa",
+          "title": "𐐀",
+          "roleLabel": "𐐨",
+          "expectedDisplayName": "𐐀",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "aaaa"
+        },
+        {
+          "sessionId": "session-des-bbbb",
+          "title": "𐐀",
+          "roleLabel": null,
+          "expectedDisplayName": "𐐀",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "bbbb"
+        }
+      ]
+    },
+    {
+      "id": "nel-preserved-prevents-false-dedupe",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-nel-cccc",
+          "title": "\u0085QA\u0085",
+          "roleLabel": "QA",
+          "expectedDisplayName": "\u0085QA\u0085",
+          "expectedRoleLabel": "QA",
+          "expectedDisambiguator": null
+        },
+        {
+          "sessionId": "session-nel-dddd",
+          "title": "\u0085QA\u0085",
+          "roleLabel": null,
+          "expectedDisplayName": "\u0085QA\u0085",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": null
+        }
+      ]
+    },
+    {
+      "id": "whitespace-only-titles-resolve-to-untitled-and-collide",
+      "untitled": "Untitled",
+      "peers": [
+        {
+          "sessionId": "session-ws-eeee",
+          "title": "\u00a0\ufeff\u2028",
+          "roleLabel": null,
+          "expectedDisplayName": "Untitled",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "eeee"
+        },
+        {
+          "sessionId": "session-ws-ffff",
+          "title": "\u2029\u3000",
+          "roleLabel": null,
+          "expectedDisplayName": "Untitled",
+          "expectedRoleLabel": null,
+          "expectedDisambiguator": "ffff"
+        }
+      ]
+    }
+  ]
+}

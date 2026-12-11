@@ -73,6 +73,11 @@ jobs:
           node packages/runtime-protocol/scripts/generate-remote-contract.mjs --check --base "$REMOTE_CONTRACT_BASE_SHA"
           node --test packages/runtime-protocol/test/remote-contract.test.ts
 
+      - name: Verify worker identity Unicode 18.0 tables and fixtures
+        run: |
+          node packages/session-ui/scripts/generate-worker-identity-case.mjs --check
+          node --test packages/session-ui/test/worker-identity-unicode.test.ts
+
       - name: Verify desktop test partition
         run: node .github/scripts/verify-ci-quality-partition.mjs
 

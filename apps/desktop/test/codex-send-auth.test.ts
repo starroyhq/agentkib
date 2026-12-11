@@ -10,6 +10,7 @@ import {
 import {
   assertCodexRunnerAccount,
   assertCodexSendAccount,
+  invalidateCodexSendAccount,
 } from "../../../packages/backend/src/agents/codex/codex-send-auth";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { parseLocalRuntimeTraceRow } from "../../../packages/backend/src/local-runtime-trace";
@@ -139,4 +140,18 @@ it("requires a fresh external-provider observation for each managed dispatch", a
   await expect(authorize()).rejects.toThrow("account_unavailable");
   expect(session.request).toHaveBeenCalledTimes(2);
   expect(rows()).toMatchObject([{ attempt: 1, outcome: "failed", reason: "not-logged-in" }]);
+});
+
+it("clears the cached account when workspace routing becomes ready", async () => {
+  const { home } = await probe();
+  const scope = {};
+  const read = vi.fn().mockResolvedValueOnce(account).mockResolvedValueOnce({ account: null });
+  await assertCodexSendAccount(scope, home, read);
+  await assertCodexSendAccount(scope, home, read);
+  expect(read).toHaveBeenCalledOnce();
+
+  invalidateCodexSendAccount(scope, "workspaceRoutingReady");
+
+  await expect(assertCodexSendAccount(scope, home, read)).rejects.toThrow("account_unavailable");
+  expect(read).toHaveBeenCalledTimes(2);
 });

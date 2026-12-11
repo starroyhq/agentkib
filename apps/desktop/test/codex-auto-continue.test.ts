@@ -934,6 +934,57 @@ describe("cold Codex Worker dispatch account preflight", () => {
   };
 
   it.each([
+    ["routing ready", { authMode: "chatgpt", reason: "workspaceRoutingReady" }, true],
+    ["missing update reason", { authMode: "chatgpt" }, false],
+    ["unknown update reason", { authMode: "chatgpt", reason: "unknown" }, false],
+    ["replaced credentials", { authMode: "chatgpt", reason: "workspaceRoutingReady" }, false],
+  ] as const)(
+    "checks the cold Worker's account after %s before the read reply",
+    async (scenario, update, accepted) => {
+      const { f, service, leadId, deviceId } = await leadWithColdWorker();
+      const { client } = await connectLead(service, leadId);
+      const auth = path.join(f.home, "auth.json");
+      writeFileSync(auth, "initial synthetic credentials");
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      f.intercept((method, params, server) => {
+        if (method !== "account/read") return;
+        expect(params).toEqual({ refreshToken: false });
+        server.emit("notification", { method: "account/updated", params: update });
+        if (scenario === "replaced credentials") writeFileSync(auth, "new synthetic credentials");
+        return { account: { type: "chatgpt" }, requiresOpenaiAuth: true };
+      });
+
+      const reply = JSON.parse((await client.callTool(sendTask)).content[0].text);
+      const outcome = accepted ? "accepted" : "not-dispatched";
+      expect(reply).toMatchObject({
+        accepted,
+        controlOutcome: outcome,
+        ...(!accepted && { reason: "account_unavailable" }),
+      });
+      expect(f.methods.filter((method) => method === "account/read")).toHaveLength(1);
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(accepted ? 1 : 0);
+      expect(readControlReceipt(f.root, { requestId: reply.requestId, deviceId })).toMatchObject({
+        status: outcome,
+      });
+      const diagnostics = trace.mock.calls
+        .map(([event]) => event)
+        .filter((event) => event.kind === "codex-account-read");
+      expect(diagnostics).toMatchObject(
+        accepted
+          ? []
+          : [
+              {
+                attempt: 1,
+                outcome: "failed",
+                reason: "credentials-changed",
+                startupProbe: "worker-send",
+              },
+            ],
+      );
+    },
+  );
+
+  it.each([
     ["no OpenAI login required", { account: null, requiresOpenaiAuth: false }, null],
     ["login required", { account: null, requiresOpenaiAuth: true }, "not-logged-in"],
     ["missing requirement", { account: null }, "not-logged-in"],

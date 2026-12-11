@@ -133,6 +133,37 @@ function fixture(agent: NativeSession["agent"]) {
 }
 
 describe("history search sanitizer upgrades", () => {
+  it("withdraws old Devin clipboard snippets while retaining other search generations", () => {
+    const devin = fixture("devin");
+    const codex = fixture("codex");
+    const old = open(devin.filename, true);
+    const raw = "[Image 1: /var/folders/fixture/T/devin-pasted-images/one.png]";
+    devin.save(old, [{ ...devin.record, content: raw }], "old-devin-revision");
+    codex.save(
+      old,
+      [{ ...codex.record, content: "Other searchable message" }],
+      codex.currentRevision,
+    );
+    const formerLocation = old.query({ query: "devin-pasted-images" }, devin.allowed, () => {})
+      .hits[0]!.location;
+    old.db.prepare("UPDATE metadata SET value='6' WHERE key='source_validation_version'").run();
+    close(old);
+
+    expect(() => open(devin.filename, false)).toThrow("Obsolete content search source validation");
+    const rebuilt = open(devin.filename, true);
+    const reader = open(devin.filename, false);
+    for (const store of [rebuilt, reader]) {
+      expect(store.query({ query: "devin-pasted-images" }, devin.allowed, () => {}).hits).toEqual(
+        [],
+      );
+      expect(() => store.locate(formerLocation, devin.allowed)).toThrow("history-source-stale");
+      expect(store.cachedSourceRevision(devin.session)).toBeUndefined();
+      expect(store.cachedSourceRevision(codex.session)).toBe(codex.currentRevision);
+    }
+    devin.save(rebuilt, [{ ...devin.record, content: "[Image 1]" }], "current-devin-revision");
+    expect(reader.query({ query: "[Image 1]" }, devin.allowed, () => {}).hits).toHaveLength(1);
+  });
+
   it.each(
     SESSION_AGENTS.flatMap((agent) =>
       (["reader-first", "writer-first"] as const).map((order) => ({ agent, order })),

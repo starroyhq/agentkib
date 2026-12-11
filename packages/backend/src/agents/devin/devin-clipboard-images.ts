@@ -1,32 +1,25 @@
-import type { ConversationEvent } from "../../session-events";
-
 const clipboardImagePath =
   /^(?:[a-z]:)?\/(?:[^/]+\/)*devin-pasted-images\/[^/]+\.(?:png|jpe?g|webp|gif)$/i;
 
 /** Display Devin's leading clipboard annotations without treating a text path as an attachment. */
-export function projectDevinClipboardImages(event: ConversationEvent): ConversationEvent {
-  const { content } = event;
-  if (event.kind !== "user-message" || !content?.startsWith("[Image ")) return event;
+export function devinClipboardImageText(content: string, renderedImages: number): string {
+  if (!content.startsWith("[Image ")) return content;
 
-  const marker = /\[Image ([1-9]\d*): ([^\]\r\n]+)\][ \t]*(?:\r?\n(?=\[Image ))?/y;
+  const marker = /\[Image ([1-9]\d*): ([^\]\r\n]+)\]([ \t]*(?:\r?\n[ \t]*)*)/y;
   const labels: string[] = [];
   let end = 0;
+  let separator = "";
   for (let match = marker.exec(content); match; match = marker.exec(content)) {
-    if (!clipboardImagePath.test(match[2]!.replaceAll("\\", "/"))) return event;
+    if (!clipboardImagePath.test(match[2]!.replaceAll("\\", "/"))) return content;
     labels.push(`[Image ${match[1]}]`);
     end = marker.lastIndex;
+    separator = match[3]!;
   }
-  if (!labels.length) return event;
-
-  const remaining = content.slice(end);
-  const separator = /^\r?\n\r?\n/.exec(remaining);
-  if (!separator && remaining.trim()) return event;
-
-  const caption = separator ? remaining.slice(separator[0].length) : "";
-  // The existing gallery and attachment count cover messages with native image records.
-  const text =
-    labels.length === event.attachment_count
-      ? caption
-      : [labels.join(" "), caption].filter(Boolean).join("\n\n");
-  return { ...event, content: text || null };
+  if (!labels.length) return content;
+  const caption = content.slice(end).trim();
+  if (caption && !separator.includes("\n")) return content;
+  // Keep the short labels when the visible image list cannot account for all markers.
+  return labels.length === renderedImages
+    ? caption
+    : [labels.join(" "), caption].filter(Boolean).join("\n\n");
 }

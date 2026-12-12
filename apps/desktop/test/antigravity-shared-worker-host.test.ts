@@ -14,9 +14,12 @@ import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/a
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
 import {
+  activateSharedSlotLease,
   beginSharedSlotLease,
   readSharedSlotLease,
+  retireSharedSlotLease,
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
+import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
@@ -287,14 +290,35 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
-    leaveStaleIntent: (slotId: string) => {
+    isRecoverableWriter: (identity: { pid: number; pgid: number; startTime: string }) => {
+      const executable = realpathSync(process.execPath);
+      vi.spyOn(processIdentity, "macProcessExecutableIdentity").mockReturnValue({
+        ...identity,
+        executable,
+      });
+      return new AntigravitySharedBindings({
+        dataDir: data,
+        environment: env,
+        store,
+        sessions: readers,
+      }).recoverableProcess(identity.pid, executable);
+    },
+    leaveStaleIntent: (
+      slotId: string,
+      process?: { pid: number; pgid: number; startTime: string },
+    ) => {
       const request = {
         authBase: path.join(home, ".gemini"),
         slotId,
         hostInstanceId: "interrupted-host",
         bindingHostId: hostId,
       };
-      expect(beginSharedSlotLease(data, request).status).toBe("reserved");
+      const reservation = beginSharedSlotLease(data, request);
+      if (reservation.status !== "reserved") throw new Error("fixture lease not reserved");
+      if (process) {
+        expect(activateSharedSlotLease(data, reservation.lease, process)).toBe(true);
+        expect(retireSharedSlotLease(data, { ...reservation.lease, state: "active" })).toBe(true);
+      }
       return () => readSharedSlotLease(data, request.authBase);
     },
     reuseNextNativeId: (id: string) => {
@@ -419,6 +443,15 @@ it("registers both Workers before their first prompt and closes or restarts only
       .filter(({ method }) => method === "session/resume")
       .map(({ params }) => params.sessionId),
   ).toEqual([bId]);
+});
+
+it("lets the writer gate pass a positively identified retired worker to the startup fence", () => {
+  const f = fixture();
+  const evidence = { pid: 7001, pgid: 7001, startTime: "old-start" };
+  const readLease = f.leaveStaleIntent("prior-slot", evidence);
+  expect(readLease()).toMatchObject({ state: "retired", process: evidence });
+  expect(f.isRecoverableWriter(evidence)).toBe(true);
+  expect(f.isRecoverableWriter({ ...evidence, startTime: "reused" })).toBe(false);
 });
 
 it("lets explicit deletion settle a stale intent without reopening the shared session", async () => {

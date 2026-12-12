@@ -68,7 +68,7 @@ export class AntigravitySharedBindings {
       return false;
     }
     const lease = readSharedSlotLease(dataDir, authBase);
-    if (lease?.state !== "active" || lease.process.pid !== pid) return false;
+    if (!lease?.process || lease.process.pid !== pid) return false;
     const observed = macProcessExecutableIdentity(pid);
     return (
       observed?.startTime === lease.process.startTime &&

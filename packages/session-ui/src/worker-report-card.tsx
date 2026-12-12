@@ -13,6 +13,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
+import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import { SafeMarkdown } from "./safe-markdown";
 import {
   resolveWorkerDisplayName,
@@ -232,7 +233,9 @@ function WorkerReplyBody({
         }
       >
         <div className="select-text">
-          <SafeMarkdown text={reply} locale={locale} />
+          <MessageRenderBoundary errorContent={<PlainTextMessage text={reply} locale={locale} />}>
+            <SafeMarkdown text={reply} locale={locale} />
+          </MessageRenderBoundary>
         </div>
         {collapsed && (
           <div

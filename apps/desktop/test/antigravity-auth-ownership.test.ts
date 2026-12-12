@@ -21,6 +21,7 @@ import { AntigravitySessions } from "../../../packages/backend/src/agents/antigr
 import {
   acquireAntigravityAuthLease,
   previewAntigravityAuthTakeover,
+  reconcileExitedAntigravityAuthLease,
   releaseAntigravityAuthOwnership,
   takeOverAntigravityAuthOwnership,
 } from "../../../packages/backend/src/agents/antigravity/shared-process-ownership";
@@ -88,7 +89,7 @@ function fixture() {
     mkdirSync(fullPath);
     return fullPath;
   };
-  const auth = directory("auth");
+  const auth = directory(".gemini");
   const primary = directory("owner");
   const secondary = directory("successor");
   const other = directory("unrelated");
@@ -174,6 +175,58 @@ describe.skipIf(process.platform !== "darwin")(
       expect(f.entries()).toEqual([]);
       acquireAntigravityAuthLease(f.auth, f.secondary)();
     });
+
+    it.each(["different owner", "pending takeover"] as const)(
+      "preserves the exited lease during cold reconciliation with %s",
+      (blocker) => {
+        const f = fixture();
+        onTestFinished(f.unlock);
+        const pid = 70_010;
+        const processIdentity = { pid, pgid: pid, startTime: "1797010100:243875" };
+        const lease = f.begin();
+        expect(activateSharedSlotLease(f.primary, lease, processIdentity)).toBe(true);
+        const active = readSharedSlotLease(f.primary, f.auth);
+        expect(active).toMatchObject({ ...lease, state: "active", process: processIdentity });
+        f.unlock();
+
+        const ownerPath = path.join(f.root, f.owner);
+        const blockedMarker =
+          blocker === "different owner"
+            ? f.successor
+            : `ledger-takeover-pending-${ownerHash(f.secondary)}-${ownerHash(f.primary)}-12345`;
+        const blockedPath = path.join(f.root, blockedMarker);
+        if (blocker === "different owner") renameSync(ownerPath, blockedPath);
+        else mkdirSync(blockedPath, { mode: 0o700 });
+        const before = f.entries();
+
+        const kill = process.kill;
+        const probe = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (target === -pid) {
+            expect(signal).toBe(0);
+            throw Object.assign(new Error("fixture group exited"), { code: "ESRCH" });
+          }
+          return kill(target, signal);
+        });
+        onTestFinished(() => probe.mockRestore());
+        const reconcile = () =>
+          reconcileExitedAntigravityAuthLease(f.primary, { HOME: path.dirname(f.auth) });
+
+        reconcile();
+        expect(probe).toHaveBeenCalledWith(-pid, 0);
+        expect(readSharedSlotLease(f.primary, f.auth)).toEqual(active);
+        expect(f.entries()).toEqual(before);
+
+        if (blocker === "different owner") renameSync(blockedPath, ownerPath);
+        else rmdirSync(blockedPath);
+        reconcile();
+        expect(readSharedSlotLease(f.primary, f.auth)).toMatchObject({
+          ...lease,
+          state: "retired",
+          process: processIdentity,
+        });
+        expect(f.entries()).toEqual([f.owner]);
+      },
+    );
 
     it("does not erase the only fence for an unverified intent or missing ledger", () => {
       const f = fixture();

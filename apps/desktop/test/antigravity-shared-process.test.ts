@@ -57,7 +57,7 @@ function fixture(promptTimeout?: number) {
   const events: AcpEvent[] = [];
   let client: AntigravityAcp;
   let reply: (frame: Record<string, unknown>) => void;
-  let observedExit: (() => void) | undefined;
+  let observedExit: (() => boolean) | undefined;
   let omitCreateReply = false;
   let sessionCounter = 0;
   let delayedResume: Record<string, unknown> | undefined;
@@ -269,6 +269,39 @@ it("waits for process-group exit and committed retirement when the backend close
     ...session.lease,
     state: "retired",
   });
+});
+
+it("reports failed retirement as unconfirmed even after verified group exit", async () => {
+  const f = fixture();
+  const { dataDir, authBase } = f.options;
+  const session = await f.processOwner.create(f.target("first"));
+  await session.close();
+  const active = readSharedSlotLease(dataDir, authBase);
+  expect(active).toMatchObject({ ...session.lease, state: "active" });
+
+  const db = openManagedLedger(dataDir);
+  if (!db) throw new Error("fixture ledger missing");
+  try {
+    db.exec(`
+      CREATE TRIGGER reject_retirement BEFORE UPDATE OF state ON managed_shared_slot_leases
+      WHEN NEW.state = 'retired'
+      BEGIN
+        SELECT RAISE(ABORT, 'fixture retirement write failure');
+      END;
+    `);
+  } finally {
+    db.close();
+  }
+
+  const closing = f.processOwner.close();
+  expect(f.client.transportOpen).toBe(false);
+  expect(f.exit()).toBe(false);
+  await expect(closing).resolves.toBe(false);
+  // A repeated exit callback must still see the owner's uncertain state.
+  expect(f.exit()).toBe(false);
+  expect(f.processOwner.hasProcess).toBe(true);
+  expect(f.trace).toEqual(["spawn"]);
+  expect(readSharedSlotLease(dataDir, authBase)).toEqual(active);
 });
 
 it("reports unconfirmed shutdown without releasing an unretired lease", async () => {

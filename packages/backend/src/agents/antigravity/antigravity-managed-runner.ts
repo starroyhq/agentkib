@@ -407,6 +407,10 @@ export class AntigravityManagedRunner {
     this.observeTurn = observer;
   }
 
+  get pendingHistory(): Promise<unknown> | undefined {
+    return this.#shared?.pendingHistory();
+  }
+
   get sharedLease() {
     return this.#shared?.lease;
   }

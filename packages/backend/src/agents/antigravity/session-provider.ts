@@ -313,27 +313,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.control(value);
   }
 
-  /**
-   * A session's effective ACP options. AgentKib keeps the confirmed choices for the next load.
-   */
+  /** A session's effective ACP options, including the confirmed choices for the next load. */
   async settingsState(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
     let record: AntigravityRunnerRecord;
     try {
-      record = await this.#targets.read(sessionId, false, (target) => {
-        const resident = target.residentRead;
-        if (resident) {
-          if (
-            !resident.runner.snapshot().sendEnabled ||
-            this.#trajectoryVersion(target.nativeId).cliDatabaseIdentity ===
-              resident.idleCliVersion.cliDatabaseIdentity
-          )
-            return resident;
-          // A new database needs a fresh native lookup before attaching another runner.
-          return this.#runner(sessionId, "settings");
-        }
-        return this.#runner(sessionId, "settings", undefined, target);
-      });
+      record = await this.#targets.readSettings(sessionId, (target) =>
+        this.#runner(sessionId, "settings", undefined, target),
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : "session-unavailable";
       this.#listRecovery.observe(sessionId, reason);

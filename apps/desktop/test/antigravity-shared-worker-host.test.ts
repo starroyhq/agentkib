@@ -30,6 +30,7 @@ import {
 import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { projectSettings } from "../electron/main/web/session-projection";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
 const workspaceId = "work";
@@ -82,20 +83,37 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
     {
       id: "model",
       name: "Model",
       type: "select",
       currentValue: "synthetic",
-      options: [{ value: "synthetic", name: "Synthetic" }],
+      options: [
+        { value: "synthetic", name: "Synthetic" },
+        { value: "second", name: "Second" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Reasoning",
+      type: "select",
+      currentValue: "low",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
     },
     {
       id: "mode",
       name: "Mode",
       type: "select",
       currentValue: "default",
-      options: [{ value: "default", name: "Default" }],
+      options: [
+        { value: "default", name: "Default" },
+        { value: "request-review", name: "Review" },
+      ],
     },
   ];
   vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation(
@@ -122,6 +140,12 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
           summary.exec(
             "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
           );
+          const selections = new Map<string, Record<string, string>>();
+          const optionsFor = (nativeId: string) =>
+            choices.map((option) => ({
+              ...option,
+              currentValue: selections.get(nativeId)?.[option.id] ?? option.currentValue,
+            }));
           const input = new PassThrough();
           respond = (frame: unknown) =>
             input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
@@ -169,7 +193,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                   promptReplies.set(params.sessionId, frame);
                   break;
                 }
-                case "session/load":
+                case "session/load": {
                   respond({
                     method: "session/update",
                     params: {
@@ -180,8 +204,13 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                       },
                     },
                   });
-                  respond({ id, result: { configOptions: choices } });
+                  const reply = () =>
+                    respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                  if (holdLoad) holdLoad(reply);
+                  else reply();
+                  holdLoad = undefined;
                   break;
+                }
                 case "session/close":
                   respond({ id, result: { configOptions: choices } });
                   break;
@@ -195,7 +224,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                               ? { ...option, currentValue: "unverified-default" }
                               : option,
                           )
-                        : choices,
+                        : optionsFor(params.sessionId),
                     },
                   });
                   break;
@@ -204,10 +233,14 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                     configId: string;
                     value: string;
                   };
-                  expect(choices).toContainEqual(
-                    expect.objectContaining({ id: configId, currentValue: value }),
+                  expect(choices.find((option) => option.id === configId)?.options).toContainEqual(
+                    expect.objectContaining({ value }),
                   );
-                  respond({ id, result: { configOptions: choices } });
+                  selections.set(params.sessionId, {
+                    ...selections.get(params.sessionId),
+                    [configId]: value,
+                  });
+                  respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
                   break;
                 }
                 case "session/cancel":
@@ -290,6 +323,22 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    holdNextLoad: () => {
+      const started = Promise.withResolvers<() => void>();
+      holdLoad = started.resolve;
+      return started.promise;
+    },
+    removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
+    settings: (sessionId: string) =>
+      web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+    async finishTurn(sessionId: string) {
+      const idle = Promise.withResolvers<void>();
+      publish.mockImplementation((id, type, _payload, live) => {
+        if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve();
+      });
+      done(nativeId(sessionId));
+      await idle.promise;
+    },
     isRecoverableWriter: (identity: { pid: number; pgid: number; startTime: string }) => {
       const executable = realpathSync(process.execPath);
       vi.spyOn(processIdentity, "macProcessExecutableIdentity").mockReturnValue({
@@ -595,8 +644,8 @@ it("reads the idle session through the shared transport while leaving the runnin
   expect(
     f.writes
       .filter(({ method }) => method === "session/set_config_option")
-      .map(({ params }) => params.sessionId),
-  ).toEqual([f.nativeId(b.sessionId)]);
+      .map(({ params }) => params),
+  ).toMatchObject([{ sessionId: f.nativeId(b.sessionId), configId: "mode", value: "default" }]);
   // A failed/busy history read cannot close the running session.
   await expect(f.readers.events({ sessionId: a.sessionId, limit: 10 })).rejects.toThrow(
     "session-busy",
@@ -681,4 +730,151 @@ it("permits the App and positively identified orphan only for shared-storage wri
   expect(
     antigravityWriterPresent([app, owner, unrelated].join("\n"), () => false, true, scoped),
   ).toBe(true);
+});
+
+const composerChoices = {
+  models: [
+    { id: "synthetic", efforts: ["low", "high"] },
+    { id: "second", efforts: ["low", "high"] },
+  ],
+  permissionModes: [{ id: "default" }, { id: "request-review" }],
+};
+
+it("keeps shared Worker choices after the turn and applies settings for the next turn", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  expect(projectSettings(await f.settings(sessionId), undefined, true)).toMatchObject({
+    options: composerChoices,
+    writable: { model: { available: false } },
+  });
+  await f.finishTurn(sessionId);
+  const settings = await f.settings(sessionId);
+  expect(projectSettings(settings, undefined, true)).toMatchObject({
+    available: true,
+    options: composerChoices,
+    writable: {
+      model: { available: true },
+      effort: { available: true },
+      permissionMode: { available: true },
+    },
+  });
+  expect(
+    await f.web.managedControl(
+      {
+        operation: "settings",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        runtimeBootId: settings.runtimeBootId,
+        expectedRevision: settings.revision,
+        expectedSettingsScope: settings.settingsScope,
+        model: "second",
+        effort: "high",
+        permissionMode: "request-review",
+      },
+      true,
+    ),
+  ).toMatchObject({ accepted: true, completed: true, appliesTo: "next-turn" });
+  expect(
+    f.writes
+      .filter((frame) => frame.method === "session/set_config_option")
+      .map((frame) => frame.params),
+  ).toMatchObject([
+    { sessionId: f.nativeId(sessionId), configId: "model", value: "second" },
+    { sessionId: f.nativeId(sessionId), configId: "thought_level", value: "high" },
+    { sessionId: f.nativeId(sessionId), configId: "mode", value: "request-review" },
+  ]);
+  const updated = await f.settings(sessionId);
+  expect(projectSettings(updated, undefined, true)).toMatchObject({
+    options: composerChoices,
+    current: { modelId: "second", effort: "high", permissionMode: "request-review" },
+  });
+  expect(
+    await f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        runtimeBootId: updated.runtimeBootId,
+        expectedRevision: updated.revision,
+        text: "Next synthetic turn",
+      },
+      false,
+    ),
+  ).toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+  expect(f.writes.some(({ method }) => method === "session/resume")).toBe(false);
+});
+
+it("rejects resident settings when the shared Worker database disappears", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.removeTrajectory(f.nativeId(sessionId));
+  expect(await f.settings(sessionId)).toMatchObject({
+    available: false,
+    reason: "session-unavailable",
+  });
+});
+
+it.each(["history first", "history during attach"] as const)(
+  "reads shared Worker choices during a cold history load (%s)",
+  async (order) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    expect(f.confirmExit()).toBe(true);
+    const started = f.holdNextLoad();
+    const attach = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<null>();
+    let initial: ReturnType<typeof f.settings> | undefined;
+    if (order === "history during attach") {
+      // Let target lookup finish, then stop the cold attach at its writer check.
+      vi.mocked(f.readers.antigravityWriter.sharedRefusal)
+        .mockResolvedValueOnce(null)
+        .mockImplementationOnce(() => {
+          attach.resolve();
+          return proceed.promise;
+        });
+      initial = f.settings(sessionId);
+      await attach.promise;
+    }
+    const history = f.readers.events({ sessionId, limit: 10 });
+    const release = await started;
+    const settings = initial ?? f.settings(sessionId);
+    proceed.resolve(null);
+    const neighbor = await f.create();
+    expect(neighbor.accepted).toBe(true);
+    release();
+    await history;
+    for (const result of [await settings, await f.settings(sessionId)]) {
+      expect(projectSettings(result, undefined, true)).toMatchObject({
+        available: true,
+        options: composerChoices,
+        writable: { model: { available: true } },
+      });
+    }
+    expect(f.writes.filter(({ method }) => method === "session/resume")).toHaveLength(1);
+  },
+);
+
+it("rechecks the writer before exposing shared settings after a resident history replay", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const started = f.holdNextLoad();
+  const history = f.readers.events({ sessionId, limit: 10 });
+  const release = await started;
+  const settings = f.settings(sessionId);
+  const other = await f.create();
+  expect(projectSettings(await f.settings(other.sessionId), undefined, true)).toMatchObject({
+    options: composerChoices,
+  });
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue("session-open-elsewhere");
+  release();
+  await history;
+  expect(await settings).toMatchObject({ available: false, reason: "session-open-elsewhere" });
 });

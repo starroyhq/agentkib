@@ -68,6 +68,19 @@ type Attach = {
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
 };
+type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
+
+function historyKey(target: HistoryTarget) {
+  return JSON.stringify([target.slotId, target.nativeId, target.workspace]);
+}
+
+/** History holds the session before a settings read or a cold resume can proceed. */
+export class AntigravityHistoryBusy extends AcpUndispatchedError {
+  constructor(readonly pending: Promise<unknown>) {
+    super("operation-busy");
+  }
+}
+
 type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
   turnUncertain?: true;
@@ -226,7 +239,11 @@ export class AntigravitySharedProcess {
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
       throw unavailable();
     return this.#operation(connection, async () => {
-      if (connection.refs.has(target.nativeId)) throw new AcpUndispatchedError("operation-busy");
+      if (connection.refs.has(target.nativeId)) {
+        const pending = this.#readFlights.get(historyKey(target));
+        if (pending) throw new AntigravityHistoryBusy(pending);
+        throw new AcpUndispatchedError("operation-busy");
+      }
       const reference = {
         workspace: canonicalize(target.workspace),
         mcpServers: target.mcpServers,
@@ -250,13 +267,8 @@ export class AntigravitySharedProcess {
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(
-    target: Omit<Attach, "onEvent" | "mcpServers" | "beforeDispatch"> & {
-      beforeDispatch: () => void;
-    },
-  ) {
-    const id = target.nativeId;
-    const scoped = JSON.stringify([target.slotId, id, target.workspace]);
+  history(target: HistoryTarget & { beforeDispatch: () => void }) {
+    const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     if (pending)
       return pending.then((updates) => {
@@ -341,6 +353,11 @@ export class AntigravitySharedProcess {
   }
 
   #reference(connection: Connection, id: string, reference: Reference, configuration: unknown) {
+    const scoped = historyKey({
+      nativeId: id,
+      slotId: connection.lease.slotId,
+      workspace: reference.workspace,
+    });
     let changing = false;
     const checked = () => {
       if (connection.refs.get(id) !== reference) throw unavailable();
@@ -383,6 +400,7 @@ export class AntigravitySharedProcess {
       nativeId: id,
       lease: connection.lease,
       configuration,
+      pendingHistory: () => this.#readFlights.get(scoped),
       get transportOpen() {
         return (
           !connection.closing &&

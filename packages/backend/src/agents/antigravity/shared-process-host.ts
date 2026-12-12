@@ -6,9 +6,10 @@ import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { AntigravityAcp } from "./antigravity-acp";
 import {
-  acquireAntigravityAuthLease,
+  acquireAntigravityAuthOwnershipLease,
   antigravityProcessGroupGone,
   ensurePrivateDirectory,
+  scanAntigravityAuthProcesses,
 } from "./shared-process-ownership";
 import {
   AntigravitySharedProcess,
@@ -57,7 +58,8 @@ export async function terminateOwnedAntigravityGroup(
 }
 
 const host: AntigravitySharedProcessHost = {
-  lock: acquireAntigravityAuthLease,
+  lock: acquireAntigravityAuthOwnershipLease,
+  scanOwnership: scanAntigravityAuthProcesses,
   inspect(pid) {
     const identity = macProcessExecutableIdentity(pid);
     return identity ? { kind: "live", ...identity } : { kind: "gone" };

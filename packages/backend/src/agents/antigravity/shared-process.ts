@@ -45,7 +45,8 @@ export type AntigravitySharedProcessOptions = {
   launchRevision?: () => number | undefined;
 };
 export type AntigravitySharedProcessHost = {
-  lock(authBase: string, dataDir: string): () => void;
+  lock(authBase: string, dataDir: string): { unlock: () => void; ownershipExisted: boolean };
+  scanOwnership(authBase: string, executable: string): void;
   inspect(pid: number): SharedProcessObservation;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
   spawn(
@@ -116,7 +117,7 @@ export class AntigravitySharedProcess {
     }
     // A vanished root cannot supply a live lock. The ledger transaction still
     // checks the exact handle before retiring; no process is inferred from intent.
-    if (!missing) unlock = this.host.lock(authBase, dataDir);
+    if (!missing) unlock = this.host.lock(authBase, dataDir).unlock;
     try {
       return retireSharedSlotLease(dataDir, { ...expected, state: "intent" }, this.host.now());
     } finally {
@@ -401,8 +402,16 @@ export class AntigravitySharedProcess {
     };
 
     try {
-      unlock = this.host.lock(authBase, dataDir);
-      const previous = readSharedSlotLease(dataDir, authBase);
+      const ownership = this.host.lock(authBase, dataDir);
+      unlock = ownership.unlock;
+      let previous: ReturnType<typeof readSharedSlotLease>;
+      try {
+        previous = readSharedSlotLease(dataDir, authBase);
+      } catch (error) {
+        // An unreadable ledger supplies no process identity and still blocks startup.
+        if (ownership.ownershipExisted) this.host.scanOwnership(authBase, executable);
+        throw error;
+      }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
       if (previous?.state === "intent") throw unavailable();
@@ -432,6 +441,8 @@ export class AntigravitySharedProcess {
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);
       const spacing = lastActivity + START_SPACING_MS - this.host.now();
       if (spacing > 0) await this.host.wait(spacing);
+      if (ownership.ownershipExisted && !previous?.process)
+        this.host.scanOwnership(authBase, executable);
       const slotId = reusable ?? randomUUID();
       const reservation = beginSharedSlotLease(
         dataDir,

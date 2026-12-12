@@ -14,10 +14,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
-import { macProcessExecutableIdentity } from "../../../packages/backend/src/mac-owned-process-tree";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import * as macProcesses from "../../../packages/backend/src/mac-owned-process-tree";
+import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
+import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import {
   acquireAntigravityAuthLease,
+  previewAntigravityAuthTakeover,
   releaseAntigravityAuthOwnership,
   takeOverAntigravityAuthOwnership,
 } from "../../../packages/backend/src/agents/antigravity/shared-process-ownership";
@@ -27,6 +30,53 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
+
+const confirm = (oldDataDir: string, dataDir: string) =>
+  ({ oldDataDir, dataDir, oldDirectoryAbandoned: true, residualRiskAccepted: true }) as const;
+const executable = realpathSync(process.execPath);
+const uid = process.geteuid?.() ?? 501;
+const observation = (pid: number, ppid: number, path = executable) => ({
+  pid,
+  ppid,
+  executable: path,
+  uid,
+  pgid: pid,
+  startTime: "1797010100:243875",
+});
+
+function mockScan(
+  authBase: string,
+  parent?: "orphan" | "external" | "zombie" | "unreadable" | "agentkib",
+) {
+  const child = observation(70_001, parent === "orphan" ? 1 : 70_000);
+  const localParent = observation(
+    70_000,
+    10,
+    parent === "agentkib" ? "/Applications/Renamed.app/Contents/MacOS/AgentKib" : "/bin/zsh",
+  );
+  const argv = ["agy", "acp", "--gemini-dir", authBase];
+  vi.spyOn(AntigravitySessions.prototype, "controlExecutable").mockReturnValue(executable);
+  vi.spyOn(nativeLaunch, "prepareAntigravityTerminalLaunch").mockResolvedValue({
+    executable,
+    check: "",
+  });
+  const list = vi.spyOn(macProcesses, "macProcessList").mockReturnValue(
+    parent
+      ? [
+          { ...child, zombie: false },
+          { ...localParent, zombie: parent === "zombie" },
+        ]
+      : [],
+  );
+  const observe = vi.spyOn(macProcesses, "macProcessObservation").mockImplementation((pid) => {
+    if (pid === child.pid) return child;
+    if (pid === localParent.pid && parent === "unreadable") throw new Error("private detail");
+    return pid === localParent.pid ? localParent : null;
+  });
+  const readArgs = vi.spyOn(macProcesses, "macProcessArguments").mockReturnValue(argv);
+  onTestFinished(() => vi.restoreAllMocks());
+  return { list, observe, readArgs, child, localParent, argv };
+}
 
 const ownerHash = (directory: string) => createHash("sha256").update(directory).digest("hex");
 
@@ -89,7 +139,7 @@ describe.skipIf(process.platform !== "darwin")(
         await childExit;
       });
       await once(child, "spawn");
-      const identity = macProcessExecutableIdentity(child.pid!);
+      const identity = macProcesses.macProcessExecutableIdentity(child.pid!);
       if (!identity) throw new Error("Fixture child identity missing");
       expect(
         activateSharedSlotLease(f.primary, lease, {
@@ -142,26 +192,41 @@ describe.skipIf(process.platform !== "darwin")(
       expect(f.entries()).toEqual([f.owner]);
     });
 
-    it("requires the root lock, confirmed exact original path and positive ENOENT before takeover", () => {
+    it("requires the root lock, each confirmation, the exact original path and positive ENOENT", async () => {
       const f = fixture();
-      const migrate = (oldDataDir = f.primary, confirmed = true) =>
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, { oldDataDir, confirmed });
+      mockScan(f.auth);
+      const migrate = (
+        oldDataDir = f.primary,
+        confirmation: unknown = confirm(oldDataDir, f.secondary),
+      ) =>
+        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          oldDataDir,
+          confirmation: confirmation as ReturnType<typeof confirm>,
+        });
       try {
-        expect(() => migrate()).toThrow("session-managed-by-another-runtime");
+        await expect(migrate()).rejects.toThrow("session-managed-by-another-runtime");
       } finally {
         f.unlock();
       }
-      expect(() => migrate()).toThrow("session-unavailable");
+      await expect(migrate()).rejects.toThrow("session-unavailable");
       rmdirSync(f.primary);
       symlinkSync(f.other, f.primary);
-      expect(() => migrate()).toThrow("session-unavailable");
+      await expect(migrate()).rejects.toThrow("session-unavailable");
       rmSync(f.primary);
-      expect(() => migrate(f.other + "/missing")).toThrow("session-unavailable");
-      expect(() => migrate(f.primary, false)).toThrow("session-unavailable");
+      await expect(migrate(f.other + "/missing")).rejects.toThrow("session-unavailable");
+      await expect(
+        migrate(f.primary, { ...confirm(f.primary, f.secondary), residualRiskAccepted: false }),
+      ).rejects.toThrow("session-unavailable");
+      await expect(
+        migrate(f.primary, { ...confirm(f.primary, f.secondary), oldDirectoryAbandoned: false }),
+      ).rejects.toThrow("session-unavailable");
+      await expect(migrate(f.primary, confirm(f.primary, f.other))).rejects.toThrow(
+        "session-unavailable",
+      );
       expect(() => acquireAntigravityAuthLease(f.auth, f.secondary)).toThrow("session-unavailable");
       expect(f.entries()).toEqual([f.owner]);
 
-      migrate();
+      await migrate();
       expect(f.entries()).toEqual([
         f.successor,
         expect.stringMatching(new RegExp(`^takeover-${ownerHash(f.primary)}-\\d+$`)),
@@ -171,29 +236,179 @@ describe.skipIf(process.platform !== "darwin")(
       expect(() => acquireAntigravityAuthLease(f.auth, f.primary)).toThrow("session-unavailable");
     });
 
-    it("blocks ordinary acquisition throughout takeover and resumes only with the same successor", () => {
+    it("blocks ordinary acquisition throughout takeover and rescans only for the same successor", async () => {
       const f = fixture();
       f.unlock();
       rmdirSync(f.primary);
+      const scan = mockScan(f.auth, "orphan");
       const pending = `ledger-takeover-pending-${ownerHash(f.primary)}-${ownerHash(f.secondary)}-12345`;
       renameSync(path.join(f.root, f.owner), path.join(f.root, pending));
 
       expect(() => acquireAntigravityAuthLease(f.auth, f.secondary)).toThrow("session-unavailable");
       expect(() => acquireAntigravityAuthLease(f.auth, f.other)).toThrow("session-unavailable");
-      expect(() =>
+      await expect(
         takeOverAntigravityAuthOwnership(f.auth, f.other, {
           oldDataDir: f.primary,
-          confirmed: true,
+          confirmation: confirm(f.primary, f.secondary),
         }),
-      ).toThrow("session-unavailable");
+      ).rejects.toThrow("session-unavailable");
+      expect(scan.list).not.toHaveBeenCalled();
       mkdirSync(path.join(f.root, f.successor));
       expect(() => acquireAntigravityAuthLease(f.auth, f.secondary)).toThrow("session-unavailable");
 
-      takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
-        oldDataDir: f.primary,
-        confirmed: true,
-      });
+      const resume = () =>
+        takeOverAntigravityAuthOwnership(f.auth, f.secondary, { oldDataDir: f.primary });
+      await expect(resume()).rejects.toMatchObject({ scan: { status: "blocked" } });
+      expect(f.entries()).toEqual([pending, f.successor].sort());
+      scan.list.mockReturnValue([]);
+      await resume();
+      expect(scan.list).toHaveBeenCalledTimes(2);
       expect(f.entries()).toEqual([f.successor, `takeover-${ownerHash(f.primary)}-12345`]);
+    });
+    it.each(["orphan", "zombie", "unreadable", "agentkib"] as const)(
+      "blocks %s candidates without changing the owner or signalling a process",
+      async (parent) => {
+        const f = fixture();
+        f.unlock();
+        rmdirSync(f.primary);
+        const { list, child, argv } = mockScan(f.auth, parent);
+        const actualList = list.getMockImplementation()!;
+        let ownershipAtScan: string[] = [];
+        let contention: unknown;
+        list.mockImplementation(() => {
+          ownershipAtScan = f.entries();
+          try {
+            acquireAntigravityAuthLease(f.auth, f.secondary)();
+          } catch (error) {
+            contention = error;
+          }
+          return actualList();
+        });
+        const signal = vi.spyOn(process, "kill");
+        await expect(
+          takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+            oldDataDir: f.primary,
+            confirmation: confirm(f.primary, f.secondary),
+          }),
+        ).rejects.toMatchObject({
+          scan: {
+            status: "blocked",
+            processes: [
+              { pid: child.pid, pgid: child.pgid, startTime: child.startTime, executable, argv },
+            ],
+          },
+        });
+        expect(contention).toEqual(new Error("session-managed-by-another-runtime"));
+        expect(ownershipAtScan).toEqual([f.owner]);
+        expect(f.entries()).toEqual([f.owner]);
+        expect(signal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["list", "argv"] as const)(
+      "keeps the original marker when %s cannot be read",
+      async (stage) => {
+        const f = fixture();
+        f.unlock();
+        rmdirSync(f.primary);
+        const scan = mockScan(f.auth, "external");
+        (stage === "list" ? scan.list : scan.readArgs).mockImplementation(() => {
+          throw new Error("private detail");
+        });
+        await expect(
+          takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+            oldDataDir: f.primary,
+            confirmation: confirm(f.primary, f.secondary),
+          }),
+        ).rejects.toMatchObject({
+          message: "session-unavailable",
+          scan: { status: "unavailable" },
+        });
+        expect(f.entries()).toEqual([f.owner]);
+      },
+    );
+
+    it("previews both paths without mutating, then rescans inside the confirmed takeover", async () => {
+      const f = fixture();
+      f.unlock();
+      rmdirSync(f.primary);
+      const { list } = mockScan(f.auth, "orphan");
+      const candidates = list.getMockImplementation()!;
+      list.mockReturnValueOnce([]);
+      await expect(previewAntigravityAuthTakeover(f.auth, f.secondary, f.primary)).resolves.toEqual(
+        {
+          oldDataDir: f.primary,
+          dataDir: f.secondary,
+          owner: ownerHash(f.primary),
+          resuming: false,
+          scan: { status: "clear", processes: [] },
+        },
+      );
+      expect(f.entries()).toEqual([f.owner]);
+      list.mockImplementation(candidates);
+      await expect(
+        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          oldDataDir: f.primary,
+          confirmation: confirm(f.primary, f.secondary),
+        }),
+      ).rejects.toMatchObject({ scan: { status: "blocked" } });
+      expect(f.entries()).toEqual([f.owner]);
+      expect(list).toHaveBeenCalledTimes(2);
+    });
+
+    it("fails closed if candidate identity changes after its arguments were read", async () => {
+      const f = fixture();
+      f.unlock();
+      rmdirSync(f.primary);
+      const { child, localParent, observe } = mockScan(f.auth, "external");
+      let observations = 0;
+      observe.mockImplementation((pid) =>
+        pid === child.pid ? { ...child, ppid: observations++ === 0 ? child.ppid : 1 } : localParent,
+      );
+      await expect(
+        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          oldDataDir: f.primary,
+          confirmation: confirm(f.primary, f.secondary),
+        }),
+      ).rejects.toMatchObject({ scan: { status: "unavailable" } });
+      expect(f.entries()).toEqual([f.owner]);
+    });
+
+    it("reports an external live parent without blocking and matches only exact argv and executable", async () => {
+      const f = fixture();
+      f.unlock();
+      rmdirSync(f.primary);
+      const { child, localParent, list, readArgs, observe } = mockScan(f.auth, "external");
+      const lookalikes = [
+        observation(71_001, 1),
+        observation(71_002, 1, "/elsewhere/agy"),
+        observation(71_003, 1),
+        { ...observation(71_004, 1), uid: uid + 1 },
+      ];
+      list.mockReturnValue(
+        [child, localParent, ...lookalikes].map((entry) => ({ ...entry, zombie: false })),
+      );
+      observe.mockImplementation(
+        (pid) => [child, localParent, ...lookalikes].find((entry) => entry.pid === pid) ?? null,
+      );
+      readArgs.mockImplementation(({ pid }) =>
+        pid === child.pid
+          ? ["agy", "acp", `--gemini-dir=${f.auth}`]
+          : ["agy", "acp", `--gemini-dir ${f.auth}`, "--gemini-dir", `${f.auth}-another`],
+      );
+      await expect(
+        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          oldDataDir: f.primary,
+          confirmation: confirm(f.primary, f.secondary),
+        }),
+      ).resolves.toMatchObject({
+        oldDataDir: f.primary,
+        dataDir: f.secondary,
+        owner: ownerHash(f.primary),
+        scan: { status: "clear", processes: [{ pid: child.pid, classification: "external" }] },
+      });
+      expect(f.entries()).toHaveLength(2);
+      expect(readArgs.mock.calls.map(([entry]) => entry.pid)).toEqual([child.pid, 71_001, 71_003]);
     });
   },
 );

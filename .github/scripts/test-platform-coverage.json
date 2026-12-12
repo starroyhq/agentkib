@@ -104,6 +104,7 @@
   "apps/desktop/test/history-search-native-send.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/history-search-store.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/live-tool-details.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/local-runtime-service.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/local-runtime-trace.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mac-owned-process-tree.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/managed-ledger-io.test.ts": {"jobs": ["desktop"]},

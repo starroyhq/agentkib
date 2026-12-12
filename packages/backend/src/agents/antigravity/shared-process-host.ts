@@ -74,7 +74,7 @@ const host: AntigravitySharedProcessHost = {
     return terminateOwnedAntigravityGroup(owned, options.executable);
   },
   now: Date.now,
-  wait: (ms) => delay(ms),
+  wait: (ms, signal) => delay(ms, undefined, { signal }),
   async spawn(options, slotDir, onExit, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
@@ -149,4 +149,17 @@ export function antigravitySharedProcess(options: AntigravitySharedProcessOption
   const owner = new AntigravitySharedProcess(options, host);
   owners.set(options.authBase, owner);
   return owner;
+}
+
+/** Includes shared connections opened for history before a control provider was created. */
+export async function closeAntigravitySharedProcesses(dataDir: string) {
+  if (!owners.size) return;
+  const directory = canonicalize(dataDir);
+  await Promise.all(
+    [...owners].map(async ([authBase, owner]) => {
+      if (owner.options.dataDir !== directory) return;
+      if (await owner.close()) owners.delete(authBase);
+      else console.warn("Antigravity shutdown: shared process retirement unconfirmed");
+    }),
+  );
 }

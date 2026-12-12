@@ -68,7 +68,7 @@ function onTransportPlatform<T>(platform: NodeJS.Platform, action: () => T): T {
   }
 }
 
-function leaseFixture(platform: NodeJS.Platform, pid?: number) {
+function leaseFixture(platform: NodeJS.Platform, pid?: number, shared = false) {
   const { cwd } = fixture();
   mkdirSync(path.join(cwd, "codex-managed"), { mode: 0o700 });
   const acquire = () => acquireManagedSessionLease(cwd, "antigravity-exit-proof");
@@ -83,7 +83,13 @@ function leaseFixture(platform: NodeJS.Platform, pid?: number) {
   const childKill = vi.spyOn(child, "kill").mockReturnValue(true);
   vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockReturnValue(child);
   const client = onTransportPlatform(platform, () =>
-    AntigravityAcp.spawn({} as AcpLaunchTicket, [], cwd, {}, { afterExit }),
+    AntigravityAcp.spawn(
+      {} as AcpLaunchTicket,
+      [],
+      cwd,
+      {},
+      { afterExit, ...(shared ? { sharedSessions: {} } : {}) },
+    ),
   );
   return {
     acquire,
@@ -152,6 +158,27 @@ describe("Antigravity ACP transport exit proof", () => {
       }
     },
   );
+
+  it("waits through a transient EPERM before settling a shared macOS process", async () => {
+    const pid = 61_049;
+    const paused = Promise.withResolvers<void>();
+    const probe = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      if (signal === 0) throw processProbeError("EPERM");
+      return true;
+    });
+    vi.mocked(delay).mockImplementation(() => paused.promise);
+    const f = leaseFixture("darwin", pid, true);
+    f.close();
+    expect(f.afterExit).not.toHaveBeenCalled();
+    expect(() => f.acquire()).toThrow("session-managed-by-another-runtime");
+    probe.mockImplementation(() => {
+      throw processProbeError("ESRCH");
+    });
+    paused.resolve();
+    await paused.promise;
+    expect(f.afterExit).toHaveBeenCalledTimes(1);
+    f.acquire()();
+  });
 
   it("bounds retries while the Unix group stays alive", async () => {
     const pid = 61_050;

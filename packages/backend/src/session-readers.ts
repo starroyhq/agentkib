@@ -289,6 +289,14 @@ export class SessionReaders {
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
     return this.#history.get(agent)?.catalogListing?.(paths);
   }
+  reconcileAntigravitySharedLease() {
+    if (this.providerPolicy)
+      this.#antigravity.reconcileSharedLease(this.providerPolicy.dataDir, this.env);
+  }
+  closeSharedProcesses() {
+    if (this.providerPolicy)
+      return this.#antigravity.closeSharedProcesses(this.providerPolicy.dataDir);
+  }
   close(): void {
     this.#codex.close();
     this.#antigravity.close();

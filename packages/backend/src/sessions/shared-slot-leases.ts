@@ -165,8 +165,13 @@ function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | 
   return leases.get(authBase) ?? null;
 }
 
-function writeLease<T>(dataDir: string, create: boolean, run: (database: DatabaseSync) => T) {
-  const database = openManagedLedger(dataDir, create);
+function writeLease<T>(
+  dataDir: string,
+  create: boolean,
+  run: (database: DatabaseSync) => T,
+  busyTimeout?: number,
+) {
+  const database = openManagedLedger(dataDir, create, busyTimeout);
   if (!database) return null;
   try {
     beginManagedLedgerWrite(database);
@@ -368,22 +373,28 @@ export function retireSharedSlotLease(
   dataDir: string,
   handle: SharedSlotLeaseHandle & { state: "intent" | "active" },
   now = Date.now(),
+  { busyTimeout }: { busyTimeout?: number } = {},
 ): boolean {
   const lease = handleSchema.parse(handle);
   const state = z.enum(["intent", "active"]).parse(handle.state);
   const recordedAt = timeSchema.parse(now);
   return (
-    writeLease(dataDir, false, (database) => {
-      const current = readLease(database, lease.authBase);
-      if (!current || current.state !== state) return false;
-      return (
-        database
-          .prepare(`UPDATE managed_shared_slot_leases SET
+    writeLease(
+      dataDir,
+      false,
+      (database) => {
+        const current = readLease(database, lease.authBase);
+        if (!current || current.state !== state) return false;
+        return (
+          database
+            .prepare(`UPDATE managed_shared_slot_leases SET
         state='retired',recorded_at=max(recorded_at,$recordedAt)
       WHERE ${byHandle} AND state=$state`)
-          .run({ ...lease, state, recordedAt }).changes === 1
-      );
-    }) === true
+            .run({ ...lease, state, recordedAt }).changes === 1
+        );
+      },
+      busyTimeout,
+    ) === true
   );
 }
 

@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { spawn } from "node:child_process";
+import { PassThrough, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs, {
@@ -69,6 +71,17 @@ import {
   isScopedSubscriptionRequest,
   SessionStreamHub,
 } from "../../../packages/backend/src/session-stream";
+import {
+  activateSharedSlotLease,
+  beginSharedSlotLease,
+  readSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
+import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
+import { antigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process-host";
+import { acquireAntigravityAuthLease } from "../../../packages/backend/src/agents/antigravity/shared-process-ownership";
+import { macProcessExecutableIdentity } from "../../../packages/backend/src/mac-owned-process-tree";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { BackendStore } from "../../../packages/backend/src/store";
 import type {
@@ -197,6 +210,175 @@ async function fixture() {
   const setup = await prepare();
   return { ...setup, daemon: await setup.serve() };
 }
+
+it.skipIf(process.platform !== "darwin")(
+  "keeps host shutdown pending until a shared process opened outside WebRead retires",
+  async () => {
+    const setup = await fixture();
+    const authBase = path.join(setup.directory, "home", ".gemini");
+    mkdirSync(authBase);
+    const executable = realpathSync(process.execPath);
+    const ticket = {} as nativeLaunch.AcpLaunchTicket;
+    vi.spyOn(nativeLaunch, "prepareAntigravityControlLaunch").mockResolvedValue(ticket);
+    const child = spawn(executable, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const exited = once(child, "close");
+    cleanups.push(async () => {
+      child.stdin.end();
+      await exited;
+    });
+    await once(child, "spawn");
+    const shutdownStarted = Promise.withResolvers<void>();
+    let confirmGroupExit: (() => void) | undefined;
+    vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
+      const input = new PassThrough();
+      const writer = new Writable({
+        write(chunk, _encoding, done) {
+          const frame = parseAcpJson(chunk) as { id: bigint; method: string };
+          const result =
+            frame.method === "initialize"
+              ? {
+                  protocolVersion: 1n,
+                  agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+                  agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { resume: {}, close: {} },
+                  },
+                }
+              : frame.method === "session/new"
+                ? { sessionId: "synthetic" }
+                : {};
+          input.write(stringifyAcpJson({ jsonrpc: "2.0", id: frame.id, result }) + "\n");
+          done();
+        },
+      });
+      const client = new AntigravityAcp(input, writer, { sharedSessions: {}, timeout: 500 });
+      vi.spyOn(client, "childPid", "get").mockReturnValue(child.pid!);
+      const shutdown = client.shutdown.bind(client);
+      vi.spyOn(client, "shutdown").mockImplementation(() => {
+        shutdown();
+        shutdownStarted.resolve();
+      });
+      confirmGroupExit = options?.afterExit;
+      return client;
+    });
+    const owner = antigravitySharedProcess({
+      authBase,
+      dataDir: setup.dataDir,
+      bindingHostId: "fixture-epoch",
+      executable,
+      environment: {},
+    });
+    const session = await owner.create({ workspace: setup.dataDir, onEvent: () => {} });
+    await session.close();
+    const finished = vi.fn();
+    const closing = setup.daemon.close();
+    void closing.then(finished);
+    const first = await Promise.race([
+      shutdownStarted.promise.then(() => "shutdown"),
+      closing.then(() => "closed"),
+    ]);
+    try {
+      expect(first).toBe("shutdown");
+      expect(finished).not.toHaveBeenCalled();
+      expect(readSharedSlotLease(setup.dataDir, authBase)?.state).toBe("active");
+      expect(() => acquireAntigravityAuthLease(authBase, setup.dataDir)).toThrow(
+        "session-managed-by-another-runtime",
+      );
+    } finally {
+      child.stdin.end();
+      await exited;
+      confirmGroupExit?.();
+      await closing;
+    }
+    expect(readSharedSlotLease(setup.dataDir, authBase)).toMatchObject({
+      ...session.lease,
+      state: "retired",
+    });
+    acquireAntigravityAuthLease(authBase, setup.dataDir)();
+  },
+);
+
+it.skipIf(process.platform !== "darwin")(
+  "reconciles an exited shared ACP lease before the next zero-message runtime is ready",
+  async () => {
+    const setup = await prepare();
+    const authBase = path.join(setup.directory, "home", ".gemini");
+    mkdirSync(authBase);
+    const unlock = acquireAntigravityAuthLease(authBase, setup.dataDir);
+    cleanups.push(unlock);
+    const reservation = beginSharedSlotLease(setup.dataDir, {
+      authBase,
+      slotId: "synthetic-shared-slot",
+      hostInstanceId: "prior-backend",
+      bindingHostId: "binding-epoch",
+    });
+    if (reservation.status !== "reserved") throw new Error("could not reserve fixture lease");
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    const exited = once(child, "exit");
+    cleanups.push(async () => {
+      child.stdin.end();
+      await exited;
+    });
+    await once(child, "spawn");
+    const pid = child.pid!;
+    const identity = macProcessExecutableIdentity(pid);
+    if (!identity) throw new Error("missing fixture process identity");
+    const { pgid, startTime } = identity;
+    expect(
+      activateSharedSlotLease(setup.dataDir, reservation.lease, { pid, pgid, startTime }),
+    ).toBe(true);
+    unlock();
+    const active = readSharedSlotLease(setup.dataDir, authBase);
+    expect(active?.state).toBe("active");
+
+    const live = await setup.serve();
+    // A live process without its old host lock is still not known to have exited.
+    expect(readSharedSlotLease(setup.dataDir, authBase)).toEqual(active);
+    expect(child.exitCode).toBeNull();
+    await live.close();
+    child.stdin.end();
+    await exited;
+
+    const otherHost = acquireAntigravityAuthLease(authBase, setup.dataDir);
+    cleanups.push(otherHost);
+    const busy = await setup.serve();
+    expect(readSharedSlotLease(setup.dataDir, authBase)).toEqual(active);
+    await busy.close();
+    otherHost();
+
+    const kill = process.kill;
+    const probe = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === -pgid && signal === 0)
+        throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return kill(pid, signal);
+    });
+    const unknown = await setup.serve();
+    try {
+      expect(readSharedSlotLease(setup.dataDir, authBase)).toEqual(active);
+      expect(probe).toHaveBeenCalledWith(-pgid, 0);
+      expect(probe.mock.calls.filter(([pid]) => pid === -pgid)).toEqual([[-pgid, 0]]);
+    } finally {
+      probe.mockRestore();
+      await unknown.close();
+    }
+
+    const cold = await setup.serve();
+    const desktop = await setup.attach("zero-message-restart");
+    expect(desktop.handshake.boot).toBeTruthy();
+    expect(readSharedSlotLease(setup.dataDir, authBase)).toEqual({
+      ...active,
+      state: "retired",
+      recordedAt: expect.any(Number),
+    });
+    await cold.close();
+  },
+);
 
 it("limits provider account actions to the admitted desktop socket and fixed inputs", async () => {
   const setup = await fixture();

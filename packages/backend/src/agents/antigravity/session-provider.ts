@@ -245,9 +245,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#listRecovery.close();
     this.#unobserveRoles();
     this.#options.close();
-    const closing = closeBoundAntigravityRunners(this.#runners.values()).finally(() =>
-      this.#shared.retireIfUnused(),
-    );
+    const closing = closeBoundAntigravityRunners(this.#runners.values());
     this.#runners.clear();
     this.#retiredRevisions.clear();
     return closing;

@@ -246,6 +246,51 @@ it("shares concurrent attach and restarts only the requested session while its p
   expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)?.state).toBe("retired");
 });
 
+it("waits for process-group exit and committed retirement when the backend closes", async () => {
+  const f = fixture();
+  const session = await f.processOwner.create(f.target("first"));
+  await session.close();
+  const closing = f.processOwner.close();
+  const completed = vi.fn();
+  void closing.then(completed);
+  await Promise.resolve();
+  expect(completed).not.toHaveBeenCalled();
+  expect(f.client.transportOpen).toBe(false);
+  expect(f.trace).toEqual(["spawn"]);
+  expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
+    ...session.lease,
+    state: "active",
+  });
+  await expect(f.processOwner.create(f.target("late"))).rejects.toThrow("session-unavailable");
+  expect(f.exit()).toBe(true);
+  await expect(closing).resolves.toBe(true);
+  expect(f.trace).toEqual(["spawn", "unlock"]);
+  expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
+    ...session.lease,
+    state: "retired",
+  });
+});
+
+it("reports unconfirmed shutdown without releasing an unretired lease", async () => {
+  const f = fixture();
+  const session = await f.processOwner.create(f.target("first"));
+  await session.close();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const closing = f.processOwner.close();
+    await vi.advanceTimersByTimeAsync(2_500);
+    await expect(closing).resolves.toBe(false);
+    expect(f.trace).toEqual(["spawn"]);
+    expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)?.state).toBe("active");
+    // A later positive callback can still settle the original lease.
+    expect(f.exit()).toBe(true);
+    expect(f.trace).toEqual(["spawn", "unlock"]);
+    expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)?.state).toBe("retired");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("recovers from an unknown create only after peer work finishes and child exit is proven", async () => {
   const f = fixture();
   const settled = Promise.withResolvers<AcpEvent>();
@@ -527,7 +572,7 @@ it("waits for verified orphan exit before replacement and spaces replacement lau
   f.exit();
   vi.mocked(f.launch.wait).mockClear();
   const replacement = await f.processOwner.connect(f.target("A"));
-  expect(f.launch.wait).toHaveBeenCalledWith(15_000);
+  expect(f.launch.wait).toHaveBeenCalledWith(15_000, expect.any(AbortSignal));
   expect(replacement.lease.leaseEpoch).toBe(a.lease.leaseEpoch + 1);
   await replacement.close();
   f.processOwner.beforeLoginRetirement()?.();

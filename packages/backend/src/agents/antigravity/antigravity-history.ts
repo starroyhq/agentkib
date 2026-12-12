@@ -8,6 +8,8 @@ import {
   parseRef,
   preferLocalRecord,
 } from "./antigravity-local-history";
+import { closeAntigravitySharedProcesses } from "./shared-process-host";
+import { reconcileExitedAntigravityAuthLease } from "./shared-process-ownership";
 import { AntigravityHistoryWorker } from "./antigravity-history-worker";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
@@ -54,6 +56,17 @@ export class AntigravityHistory {
     this.writer.close();
     this.#acp.close();
     return this.#history.close();
+  }
+  closeSharedProcesses(dataDir: string) {
+    return closeAntigravitySharedProcesses(dataDir);
+  }
+  reconcileSharedLease(dataDir: string, environment: NodeJS.ProcessEnv) {
+    try {
+      reconcileExitedAntigravityAuthLease(dataDir, environment);
+    } catch {
+      // Startup may overlap an existing owner or a busy ledger. Keep its evidence intact.
+      console.warn("Antigravity startup: shared process retirement unconfirmed");
+    }
   }
   controlExecutable() {
     if (!this.#acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);

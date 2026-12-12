@@ -23,6 +23,7 @@ import {
   readManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
 import {
+  canConfigureUnboundSharedSession,
   readManagedBinding,
   readManagedSlotOwners,
   registerManagedBinding,
@@ -178,6 +179,41 @@ it("accepts distinct native IDs only under the current lease and preserves the o
     retired: 0,
   });
   expect(readManagedBinding(f.dir, f.binding)).toMatchObject({ binding: f.binding });
+});
+
+it("limits temporary configuration to unbound IDs under the current lease", () => {
+  const f = fixture();
+  const lease = active(f);
+  const eligible = (id: string) =>
+    canConfigureUnboundSharedSession(f.dir, lease, f.binding.provider, id);
+  expect(eligible("fresh")).toBe(true);
+  expect(registerSharedManagedBinding(f.dir, f.binding, lease, 120).status).toBe("created");
+  expect(eligible(f.binding.nativeId)).toBe(false);
+  expect(retireManagedBinding(f.dir, f.binding, 130).status).toBe("retired");
+  const db = new DatabaseSync(f.file);
+  try {
+    db.prepare("UPDATE managed_bindings SET host_id=? WHERE session_id=?").run(
+      "old-salt",
+      f.binding.sessionId,
+    );
+    expect(eligible(f.binding.nativeId)).toBe(false);
+    expect(eligible("fresh")).toBe(true);
+    db.prepare("UPDATE managed_bindings SET ownership_mode=? WHERE session_id=?").run(
+      "future-mode",
+      f.binding.sessionId,
+    );
+    expect(eligible("fresh")).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
+it("does not authorize temporary configuration with a retired lease or a missing ledger", () => {
+  const f = fixture();
+  const lease = active(f);
+  expect(retireSharedSlotLease(f.dir, { ...lease, state: "active" }, 120)).toBe(true);
+  for (const dir of [f.dir, path.join(f.dir, "absent")])
+    expect(canConfigureUnboundSharedSession(dir, lease, f.binding.provider, "fresh")).toBe(false);
 });
 
 it("protects a retired ID across salt change and rejects unverifiable rows", () => {

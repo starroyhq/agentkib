@@ -244,7 +244,7 @@ function assertCanonicalAuthBase(authBase: string) {
   if (!isCanonicalAuthBase(authBase)) throw new Error("invalid-shared-slot-auth-base");
 }
 
-function withSharedSlotReader<T>(dataDir: string, read: (database: DatabaseSync) => T) {
+export function withSharedSlotReader<T>(dataDir: string, read: (database: DatabaseSync) => T) {
   return withManagedLedgerReader(
     dataDir,
     (database) => {

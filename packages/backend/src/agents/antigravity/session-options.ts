@@ -3,27 +3,38 @@ import os from "node:os";
 import path from "node:path";
 import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
 import { canonicalize } from "../../paths";
+import { canConfigureUnboundSharedSession } from "../../sessions/managed-bindings";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import {
+  AcpUndispatchedError,
   AntigravityAcp,
   initializeAcpProbe,
   MAX_ACP_PROMPT_BYTES,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
-import { antigravityChoices } from "./antigravity-config-options";
+import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
 import {
   AntigravityManagedRunner,
   type AntigravityAttachOptions,
 } from "./antigravity-managed-runner";
+import { isRecord } from "./antigravity-frame-value";
 import { antigravityAcpArgs } from "./antigravity-sessions";
 
 const OPTION_CACHE_MS = 10 * 60_000;
+const MODEL_PROBE_BUDGET_MS = 5_000;
 const ATTACHMENT_PROBE_CACHE_MS = 60_000;
 const ATTACHMENT_PROBE_TIMEOUT_MS = 3_000;
 
 export class AntigravityOptions {
-  #options: { at: number; choices: Promise<Record<string, unknown>> } | undefined;
+  #options:
+    | {
+        at: number;
+        executable: string;
+        revision: number | undefined;
+        choices: Promise<Record<string, unknown>>;
+      }
+    | undefined;
   #attachmentProbe?: {
     executable: string;
     at: number;
@@ -44,6 +55,7 @@ export class AntigravityOptions {
   ) {}
 
   close() {
+    this.#options = undefined;
     this.#attachmentProbe?.client?.shutdown();
     this.#attachmentProbe = undefined;
   }
@@ -61,12 +73,22 @@ export class AntigravityOptions {
         reason: error instanceof Error ? error.message : "antigravity-cli-unavailable",
       };
     }
-    if (!this.#options || Date.now() - this.#options.at > OPTION_CACHE_MS) {
+    const revision = this.host.launchRevision?.();
+    if (
+      !this.#options ||
+      this.#options.executable !== executable ||
+      this.#options.revision !== revision ||
+      Date.now() - this.#options.at > OPTION_CACHE_MS
+    ) {
       const choices = (async () => {
         const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-antigravity-"));
         let runner: AntigravityManagedRunner | undefined;
         let shared: AntigravityAttachOptions["shared"];
         try {
+          const verify = () => {
+            if (!this.host.enabled() || this.host.launchRevision?.() !== revision)
+              throw new AcpUndispatchedError("stale-or-disabled-control");
+          };
           shared = this.host.shared(executable);
           runner = await AntigravityManagedRunner.connect(
             executable,
@@ -82,16 +104,10 @@ export class AntigravityOptions {
               shared,
               launchRevision: this.host.launchRevision,
               beforeAttach: () => this.host.checkWritable(),
+              verifyManagedWrite: verify,
             },
           );
-          return {
-            ...antigravityChoices(runner.configOptions),
-            defaults: {
-              model: runner.option("model") ?? null,
-              effort: runner.option("thought_level") ?? null,
-              permissionMode: runner.option("mode") ?? null,
-            },
-          };
+          return await this.#creationChoices(runner, verify);
         } finally {
           try {
             if (runner?.sharedLease) await runner.closeShared();
@@ -102,7 +118,7 @@ export class AntigravityOptions {
           }
         }
       })();
-      this.#options = { at: Date.now(), choices };
+      this.#options = { at: Date.now(), executable, revision, choices };
       choices.catch(() => {
         if (this.#options?.choices === choices) this.#options = undefined;
       });
@@ -119,6 +135,56 @@ export class AntigravityOptions {
         reason: error instanceof Error ? error.message : "antigravity-options-unavailable",
       };
     }
+  }
+
+  async #creationChoices(runner: AntigravityManagedRunner, verify: () => void) {
+    // Only the selected model owns thought_level. Keep the initial defaults and modes,
+    // then switch models on this disposable, prompt-free session, never on a user's session.
+    const verifyProbe = () => {
+      verify();
+      const lease = runner.sharedLease;
+      if (
+        lease &&
+        !canConfigureUnboundSharedSession(this.host.dataDir, lease, "antigravity", runner.sessionId)
+      )
+        throw new AcpUndispatchedError("session-unavailable");
+    };
+    const defaults = {
+      model: runner.option("model") ?? null,
+      effort: runner.option("thought_level") ?? null,
+      permissionMode: runner.option("mode") ?? null,
+    };
+    const choices = antigravityChoices(runner.configOptions);
+    const models: typeof choices.models = [];
+    const deadline = performance.now() + MODEL_PROBE_BUDGET_MS;
+    for (const model of choices.models) {
+      if (model.id === defaults.model) {
+        models.push(model);
+        continue;
+      }
+      if (performance.now() >= deadline) {
+        models.push({ ...model, efforts: [] });
+        continue;
+      }
+      await this.host.checkWritable();
+      try {
+        await runner.setOptions(
+          { model: model.id },
+          Number(runner.snapshot().revision),
+          verifyProbe,
+        );
+      } catch (error) {
+        // A model can disappear between the initial list and its selection.
+        if (isRecord(error) && error.code === -32602n) continue;
+        throw error;
+      }
+      const efforts = antigravityOptionChoices(runner.configOptions, "thought_level").map(
+        ({ id }) => id,
+      );
+      models.push({ ...model, efforts });
+    }
+    verifyProbe();
+    return { ...choices, models, defaults };
   }
 
   probeAttachments(

@@ -886,6 +886,156 @@ describe("Devin sessions", () => {
     });
   });
 
+  describe("clipboard image markers in history", () => {
+    const first = "[Image 1: /var/folders/fixture/T/devin-pasted-images/one.png]";
+    const second = "[Image 2: C:\\Temp\\devin-pasted-images\\two.webp]";
+    const png = { mime_type: "image/png", base64_data: PNG };
+
+    function clipboardFixture(content: string, images: NonNullable<Message["images"]>) {
+      const home = temp();
+      const project = path.join(home, "project");
+      mkdirSync(project);
+      const file = path.join(home, "sessions.db");
+      const db = database(file);
+      const id = "clipboard-fixture";
+      db.session(id, project, 1);
+      db.message(id, { node: 1, parent: null, role: "user", input: true, content, images });
+      db.close();
+      return { reader: new DevinSessions({}, file), id, project, file };
+    }
+
+    it.each([
+      {
+        label: "shows two structured images with the text that accompanied them",
+        content: `${first} ${second}\r\n\r\nCompare these images`,
+        images: [png, png],
+        expected: "Compare these images",
+        rendered: [0, 1],
+      },
+      {
+        label: "leaves only the structured image when the pasted image has no caption",
+        content: first,
+        images: [png],
+        expected: null,
+        rendered: [0],
+      },
+      {
+        label: "keeps compact plain labels when Devin saved only paths",
+        content: `${first}\n${second}\n\nCompare these images`,
+        images: [],
+        expected: "[Image 1] [Image 2]\n\nCompare these images",
+        rendered: [],
+      },
+      {
+        label: "keeps a label when image bytes are empty",
+        content: first,
+        images: [{ ...png, base64_data: "" }],
+        expected: "[Image 1]",
+        rendered: [],
+      },
+      {
+        label: "keeps labels when one native image has an unsupported type",
+        content: `${first} ${second}\n\nCompare these images`,
+        images: [{ ...png, mime_type: "image/tiff" }, png],
+        expected: "[Image 1] [Image 2]\n\nCompare these images",
+        rendered: [1],
+      },
+      {
+        label: "keeps a label for an oversized image",
+        content: first,
+        images: [{ ...png, base64_data: "A".repeat(12 * 1024 * 1024) }],
+        expected: "[Image 1]",
+        rendered: [],
+      },
+      {
+        label: "handles blank lines between markers and trims the caption",
+        content: `${first}\r\n \t\r\n${second}\r\n\r\n    Compare these images   \n`,
+        images: [],
+        expected: "[Image 1] [Image 2]\n\nCompare these images",
+        rendered: [],
+      },
+      {
+        label: "also accepts a caption on the line immediately after a marker",
+        content: `${first}\n Compare this image `,
+        images: [png],
+        expected: "Compare this image",
+        rendered: [0],
+      },
+      {
+        label: "leaves a blank caption absent when images cover the markers",
+        content: `${first}\n\n   \t\n`,
+        images: [png],
+        expected: null,
+        rendered: [0],
+      },
+      {
+        label: "keeps a quoted marker as user text",
+        content: `\`\`\`text\n${first}\n\`\`\``,
+        images: [],
+        expected: `\`\`\`text\n${first}\n\`\`\``,
+        rendered: [],
+      },
+      {
+        label: "does not treat a lookalike path or an inline citation as a clipboard marker",
+        content: `[Image 1: /workspace/one.png]\n\nExample ${first}`,
+        images: [],
+        expected: `[Image 1: /workspace/one.png]\n\nExample ${first}`,
+        rendered: [],
+      },
+    ])("$label", ({ content, images, expected, rendered }) => {
+      const { reader, id, project } = clipboardFixture(content, images);
+      const [message] = reader.events(id, project, null, 100).events;
+      const expectedImages = rendered.map((index) => ({
+        id: `devin-image-1-${index}`,
+        mimeType: "image/png",
+      }));
+      expect(message).toMatchObject({ content: expected, attachment_count: images.length });
+      expect(message?.images ?? []).toEqual(expectedImages);
+      for (const image of expectedImages)
+        expect(reader.image(id, project, image.id)).toEqual({ mimeType: "image/png", base64: PNG });
+    });
+
+    it("indexes the short labels and caption for search results without thumbnails", async () => {
+      const { reader, id, project } = clipboardFixture(
+        `${first}\n\n${second}\n\n  Compare these images  `,
+        [png, png],
+      );
+      const records: DevinSearchRecord[] = [];
+      await reader.scanSearchRecords(id, project, (record) => {
+        records.push(record);
+      });
+      expect(records).toMatchObject([
+        {
+          recordId: "devin-msg-1:text",
+          kind: "user",
+          content: "[Image 1] [Image 2]\n\nCompare these images",
+          truncated: false,
+        },
+      ]);
+    });
+
+    it("binds a failed image prompt to its visible content", () => {
+      const { reader, id, project, file } = clipboardFixture(`${first}\n\nLook at this`, []);
+      const time = Date.UTC(2026, 10, 12, 0, 0, 1);
+      const receipt = () => reader.readStateReply(id, project, time, time, "failed");
+      const original = receipt();
+      expect(original).toMatchObject({ turnId: "devin-msg-1", itemId: null });
+      const db = new DatabaseSync(file);
+      try {
+        const update = db.prepare(
+          "UPDATE message_nodes SET chat_message=json_set(chat_message,'$.content',?) WHERE session_id=?",
+        );
+        const movedImage = first.replace("fixture/T", "moved/T");
+        update.run(`${movedImage}\n\nLook at this`, id);
+        expect(receipt()).toEqual(original);
+        update.run(`${movedImage}\n\nA different caption`, id);
+        expect(receipt()?.evidence).not.toBe(original?.evidence);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
   it("leaves out AgentKib's continue after a usage limit, as Claude Code shows none of its own", async () => {
     const { project, file, readers, id } = fixture();
     const db = new DatabaseSync(file);

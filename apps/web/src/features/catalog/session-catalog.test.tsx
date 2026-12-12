@@ -607,4 +607,44 @@ describe("git worktrees and program-started sessions", () => {
     expect(remounted.container.querySelector('[data-lead-workers-group="lead-1"]')).toBeNull();
     expect(screen.getByRole("button", { name: "展开 1 个 Worker" })).toBeVisible();
   });
+
+  it("keeps one Worker status visible and the existing Lead row as the team entry", () => {
+    const lead = row("lead-1", "main", {
+      title: "Release lead",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = row("worker-1", "main", {
+      title: "API worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "api" },
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const onSelect = vi.fn();
+    const props = {
+      sessions: [lead, worker],
+      workspaces: [repository[0]],
+      selected: worker.id,
+      locale: "en-US" as const,
+      onSelect,
+    };
+    const { container, rerender } = render(
+      <SessionCatalog {...props} pendingSessions={{ [worker.id]: true }} />,
+    );
+    const workerButton = screen.getByRole("button", { name: /API worker/ });
+    const pending = interactionCopy["en-US"].pending;
+    const running = sessionContinuationCopy("en-US").running;
+    expect(within(workerButton).getByTitle(pending)).toBeVisible();
+    expect(within(workerButton).queryByTitle(running)).not.toBeInTheDocument();
+    expect(workerButton).toHaveAccessibleName(new RegExp(pending));
+
+    const leadButton = screen.getByRole("button", { name: /Release lead.*Project Agent/ });
+    expect(container.querySelector(`[data-lead-workers-group="${lead.id}"]`)).not.toContainElement(
+      leadButton,
+    );
+    fireEvent.click(leadButton);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(lead.id);
+
+    rerender(<SessionCatalog {...props} />);
+    expect(within(workerButton).getByTitle(running)).toBeVisible();
+    expect(within(workerButton).queryByTitle(pending)).not.toBeInTheDocument();
+  });
 });

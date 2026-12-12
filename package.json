@@ -15,6 +15,7 @@
     "build:web": "pnpm --filter @agentkib/web build",
     "build:web:hosted": "pnpm --filter @agentkib/web build:hosted",
     "test:web": "pnpm --filter @agentkib/web test",
+    "test:dsh-contract": "node scripts/test-dsh-contract.mjs",
     "build": "pnpm --filter @agentkib/desktop build",
     "dist:electron": "pnpm --filter @agentkib/desktop dist:electron",
     "benchmark:runtime": "pnpm --filter @agentkib/desktop benchmark:runtime",

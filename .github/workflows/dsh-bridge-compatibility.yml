@@ -1,0 +1,42 @@
+name: DSH bridge compatibility
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/dsh-bridge-compatibility.yml
+      - .github/scripts/dsh-bridge-compatibility.test.mjs
+      - scripts/test-dsh-contract.mjs
+      - packages/dsh-bridge-plugin/**
+      - packages/backend/src/agents/dsh/**
+      - apps/desktop/test/dsh-bridge.test.ts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-bridge-compatibility-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  contracts:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Check isolation and early exit detection
+        run: node --test .github/scripts/dsh-bridge-compatibility.test.mjs
+      - name: Run bridge contracts against the official DSH package
+        shell: bash
+        run: |
+          set -eu
+          prefix=$(mktemp -d)
+          trap 'rm -rf "$prefix"' EXIT
+          npm install --prefix "$prefix" --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.3
+          node scripts/test-dsh-contract.mjs "$prefix"

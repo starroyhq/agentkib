@@ -41,7 +41,11 @@ type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: str
 const workspaceId = "work";
 const deviceId = "desktop-local";
 
-function fixture(invalidWorkspace = false, resetOnResume = false) {
+function fixture(
+  invalidWorkspace = false,
+  resetOnResume = false,
+  efforts?: Record<string, string[]>,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "work");
@@ -121,6 +125,10 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
       ],
     },
   ];
+  if (efforts) {
+    choices[0].options = Object.keys(efforts).map((value) => ({ value, name: value }));
+    choices[2].options.push({ value: "auto", name: "Auto" });
+  }
   vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation(
     (options) =>
       (owner ??= new AntigravitySharedProcess(options, {
@@ -146,11 +154,22 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
             "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
           );
           const selections = new Map<string, Record<string, string>>();
-          const optionsFor = (nativeId: string) =>
-            choices.map((option) => ({
-              ...option,
-              currentValue: selections.get(nativeId)?.[option.id] ?? option.currentValue,
-            }));
+          const optionsFor = (nativeId: string) => {
+            const selected = selections.get(nativeId);
+            const levels = efforts?.[selected?.model ?? "synthetic"];
+            return choices.flatMap((option) => {
+              const currentValue = selected?.[option.id] ?? option.currentValue;
+              if (option.id !== "thought_level" || !levels) return [{ ...option, currentValue }];
+              if (!levels.length) return [];
+              return [
+                {
+                  ...option,
+                  currentValue: levels.includes(currentValue) ? currentValue : levels[0],
+                  options: levels.map((value) => ({ value, name: value })),
+                },
+              ];
+            });
+          };
           const input = new PassThrough();
           respond = (frame: unknown) =>
             input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
@@ -188,7 +207,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                       sessionId,
                       JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
                     );
-                  respond({ id, result: { sessionId, configOptions: choices } });
+                  respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
                   break;
                 }
                 case "session/prompt": {
@@ -239,9 +258,18 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                     configId: string;
                     value: string;
                   };
-                  expect(choices.find((option) => option.id === configId)?.options).toContainEqual(
-                    expect.objectContaining({ value }),
-                  );
+                  const available = optionsFor(params.sessionId).find(
+                    (option) => option.id === configId,
+                  )?.options;
+                  if (
+                    efforts &&
+                    (!available?.some((choice) => choice.value === value) ||
+                      (configId === "model" && value === "removed"))
+                  ) {
+                    respond({ id, error: { code: -32602n, message: "not offered" } });
+                    break;
+                  }
+                  expect(available).toContainEqual(expect.objectContaining({ value }));
                   selections.set(params.sessionId, {
                     ...selections.get(params.sessionId),
                     [configId]: value,
@@ -1003,4 +1031,144 @@ it("rechecks the writer before exposing shared settings after a resident history
   release();
   await history;
   expect(await settings).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+});
+
+const levelsByModel = {
+  synthetic: ["low", "medium", "high", "xhigh"],
+  automatic: [],
+  second: ["low", "medium", "high"],
+};
+
+it("reads per-model efforts in one throwaway session without changing the creation defaults", async () => {
+  const f = fixture(false, false, levelsByModel);
+  const read = () => f.web.sessionProviderOptions("antigravity");
+  const [catalog, concurrent] = await Promise.all([read(), read()]);
+  expect(catalog).toMatchObject({
+    available: true,
+    defaults: { model: "synthetic", effort: "low", permissionMode: "default" },
+    models: Object.entries(levelsByModel).map(([id, efforts]) => ({ id, efforts })),
+    permissionModes: expect.arrayContaining([
+      expect.objectContaining({ id: "auto", name: "Auto" }),
+    ]),
+  });
+  expect(concurrent).toEqual(catalog);
+  expect(await read()).toEqual(catalog);
+  expect(f.writes.map(({ method }) => method)).toEqual([
+    "initialize",
+    "session/new",
+    "session/set_config_option",
+    "session/set_config_option",
+    "session/close",
+  ]);
+  expect(f.writes.slice(2, 4).map(({ params }) => params)).toMatchObject([
+    { configId: "model", value: "automatic" },
+    { configId: "model", value: "second" },
+  ]);
+});
+
+const createWithAuto = (effort: string) => ({
+  requestId: randomUUID(),
+  deviceId,
+  workspaceId,
+  prompt: "Synthetic first turn",
+  model: "second",
+  effort,
+  permissionMode: "auto",
+});
+
+it("refuses an unoffered effort before writing it or Auto and replays the refusal without a prompt", async () => {
+  const f = fixture(false, false, levelsByModel);
+  const request = createWithAuto("xhigh");
+  for (let i = 0; i < 2; i++) {
+    expect(await f.web.sessionProviderCreate("antigravity", request)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "unsupported-effort",
+    });
+  }
+  expect(f.writes.map(({ method }) => method)).toEqual([
+    "initialize",
+    "session/new",
+    "session/set_config_option",
+    "session/close",
+  ]);
+  expect(f.writes[2].params).toMatchObject({ configId: "model", value: "second" });
+});
+
+it("applies a valid effort and native Auto in order before the first prompt", async () => {
+  const f = fixture(false, false, levelsByModel);
+  expect(await f.web.sessionProviderCreate("antigravity", createWithAuto("high"))).toMatchObject({
+    accepted: true,
+  });
+  expect(
+    f.writes
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => params),
+  ).toMatchObject([
+    { configId: "model", value: "second" },
+    { configId: "thought_level", value: "high" },
+    { configId: "mode", value: "auto" },
+  ]);
+  expect(f.commitsAtPrompt).toEqual(["active"]);
+});
+
+it("drops a model refused by the CLI without losing later models", async () => {
+  const f = fixture(false, false, {
+    synthetic: levelsByModel.synthetic,
+    removed: ["high"],
+    second: levelsByModel.second,
+  });
+  expect(await f.web.sessionProviderOptions("antigravity")).toMatchObject({
+    available: true,
+    models: [
+      { id: "synthetic", efforts: levelsByModel.synthetic },
+      { id: "second", efforts: levelsByModel.second },
+    ],
+  });
+  expect(f.writes.at(-1)?.method).toBe("session/close");
+});
+
+it("stops probing if the writer changes and never caches the incomplete catalog", async () => {
+  const f = fixture(false, false, levelsByModel);
+  const neighbor = await f.create();
+  const initial = f.writes.length;
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockImplementation(async () => {
+    const switched = f.writes
+      .slice(initial)
+      .some(({ method }) => method === "session/set_config_option");
+    return switched ? "session-open-elsewhere" : null;
+  });
+  expect(await f.web.sessionProviderOptions("antigravity")).toMatchObject({
+    available: false,
+    reason: "session-open-elsewhere",
+  });
+  expect(f.writes.slice(initial).map(({ method }) => method)).toEqual([
+    "session/new",
+    "session/set_config_option",
+    "session/close",
+  ]);
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(null);
+  expect(await f.web.sessionProviderOptions("antigravity")).toMatchObject({ available: true });
+  expect(f.writes.slice(initial).filter(({ method }) => method === "session/new")).toHaveLength(2);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  expect(f.commitsAtPrompt).toEqual(["active"]);
+});
+
+it("never probes a reused native ID after losing the in-memory session registry", async () => {
+  const f = fixture(false, false, levelsByModel);
+  const original = await f.create();
+  const id = f.nativeId(original.sessionId);
+  const binding = f.binding(original.sessionId);
+  expect(binding.status).toBe("active");
+  expect(f.confirmExit()).toBe(true);
+  f.reuseNextNativeId(id);
+  const start = f.writes.length;
+  const result = await f.web.sessionProviderOptions("antigravity");
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+    "initialize",
+    "session/new",
+    "session/close",
+  ]);
+  expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
+  expect(f.binding(original.sessionId)).toEqual(binding);
 });

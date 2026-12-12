@@ -7,6 +7,7 @@
 - Fixed an issue on macOS where the model, reasoning effort, and permission selectors in existing Antigravity sessions showed only “Default”.
 - Waiting for your approval no longer counts against an Antigravity turn’s response timeout. You can reopen the session and respond to the pending request without losing the connection to a timeout.
 - You can now review the file path on an Antigravity file read request and allow it once or deny it in AgentKib.
+- When you switch models while creating an Antigravity session, the reasoning effort options now match the selected model. This prevents the CLI from rejecting the first message because of an unsupported setting.
 
 See the [upgrade guide](docs/UPGRADING.md#updating-to-0391).
 
@@ -15,6 +16,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0391).
 - 修复了 macOS 上已建 Antigravity 会话的模型、推理强度和权限档位选择器只显示「默认」的问题。
 - Antigravity 等待人工审批时暂停本轮响应计时，避免因等待超时而断开连接。重新打开会话后仍可处理待审批请求。
 - 修复了 Antigravity 文件读取请求无法审批的问题。现在可以在 AgentKib 中核对文件路径，选择允许一次或拒绝。
+- 新建 Antigravity 会话时，切换模型后只显示该模型支持的推理强度，避免因档位不兼容而无法发送首条消息。
 
 详见[升级指南](docs/UPGRADING.md#更新至-0391)。
 
@@ -23,6 +25,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0391).
 - 修正 macOS 上既有 Antigravity 對話的模型、推理強度和權限等級選單只顯示「預設」的問題。
 - Antigravity 等待人工核准時暫停本輪回應計時，避免因等待逾時而中斷連線。重新開啟對話後仍可處理待核准的請求。
 - 修正無法處理 Antigravity 檔案讀取請求的問題。現在可在 AgentKib 中確認檔案路徑，選擇允許一次或拒絕。
+- 新增 Antigravity 對話時，切換模型後只會顯示該模型支援的推理強度，避免因設定不相容而無法送出第一則訊息。
 
 詳見[升級指南](docs/UPGRADING.md#更新至-0391)。
 
@@ -31,6 +34,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0391).
 - macOS で既存の Antigravity セッションを開くと、モデル、推論の強度、権限レベルの選択肢に「デフォルト」しか表示されない問題を修正しました。
 - Antigravity の承認待ち時間を、そのターンの応答制限時間から除外しました。承認待ちで接続がタイムアウトすることなく、セッションを開き直しても保留中のリクエストに応答できます。
 - Antigravity のファイル読み取りリクエストに応答できない問題を修正しました。AgentKib でファイルのパスを確認し、今回のみ許可するか拒否するかを選べます。
+- Antigravity セッションの新規作成時にモデルを切り替えると、そのモデルが対応する推論の強度だけが表示されます。非対応の設定で最初のメッセージを送信できなくなる問題を修正しました。
 
 詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0391)をご覧ください。
 

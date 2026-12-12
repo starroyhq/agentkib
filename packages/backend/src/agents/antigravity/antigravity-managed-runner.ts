@@ -16,7 +16,7 @@ import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
-import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
 import type {
   AcpEvent,
   AcpId,
@@ -369,6 +369,15 @@ export class AntigravityManagedRunner {
     for (const [id, value] of antigravitySettingsInOrder(settings)) {
       const verify = options.create && id === "mode";
       const restore = options.confirmSettings && !options.create && options.config?.[id];
+      if (options.create && options.confirmSettings && id === "thought_level") {
+        // A stale creation catalog can contain efforts offered only by the initial model.
+        if (this.option("model") !== settings.model)
+          throw new AcpUndispatchedError("session-unavailable");
+        if (
+          !antigravityOptionChoices(this.#confirmedConfig, id).some((option) => option.id === value)
+        )
+          throw new AcpUndispatchedError(REMOTE_ERROR_CODES.unsupportedEffortDetail);
+      }
       if (!restore && this.option(id) === value) continue;
       if (
         verify &&

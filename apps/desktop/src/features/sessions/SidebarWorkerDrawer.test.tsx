@@ -309,7 +309,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     );
   });
 
-  it("A4 / T8: keeps showing owner lead team when a Worker is selected, with back-to-lead bar and cross-worker switching", () => {
+  it("A4 / T8: locates the owner Lead from the drawer header without repeating the Lead row", () => {
     const lead = makeSession({
       id: "lead-1",
       agent: "claude-code",
@@ -340,13 +340,19 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const rowA = within(drawer).getByRole("button", { name: /^Worker A$/ });
     expect(rowA).toHaveAttribute("aria-current", "page");
 
-    // Back-to-lead bar jumps straight back to lead.
-    const backBar = within(drawer).getByRole("button", { name: /发布主控/ });
-    expect(backBar).toHaveTextContent(workerDrawerCopy["zh-CN"].leadTag);
-    fireEvent.click(backBar);
+    const header = drawer.querySelector<HTMLElement>("[data-worker-drawer-header]")!;
+    const locate = within(header).getByRole("button", {
+      name: workerDrawerCopy["zh-CN"].locateLeadLabel("发布主控"),
+    });
+    expect(within(drawer).queryByText("发布主控")).not.toBeInTheDocument();
+    const toggle = within(header).getByRole("button", { name: "Worker (2)" });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(locate);
     expect(hub.select).toHaveBeenCalledWith(lead.id);
 
     // Clicking Worker B switches straight to Worker B.
+    fireEvent.click(toggle);
     fireEvent.click(within(drawer).getByRole("button", { name: /^Worker B$/ }));
     expect(hub.select).toHaveBeenCalledWith(workerB.id);
 
@@ -539,9 +545,18 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     // Role chip arrives from lead-status without new backend fields.
     await waitFor(() => expect(within(drawer).getByText("前端")).toBeVisible());
 
-    // Running stop button stops without navigating away from lead.
-    const stopBtn = within(drawer).getByRole("button", { name: "停止" });
-    await user.click(stopBtn);
+    const row = drawer.querySelector<HTMLElement>(`[data-worker-row="${worker.id}"]`)!;
+    expect(row.querySelectorAll("[data-worker-status]")).toHaveLength(1);
+    expect(row.querySelector("[data-worker-status]")).toHaveAttribute(
+      "data-worker-status",
+      "running",
+    );
+    const workerButton = within(row).getByRole("button", { name: /^运行中任务\s*前端$/ });
+    const stopBtn = within(row).getByRole("button", { name: "停止" });
+    workerButton.focus();
+    await user.tab();
+    expect(stopBtn).toHaveFocus();
+    await user.keyboard("{Enter}");
     expect(hub.select).not.toHaveBeenCalled();
     expect(claudeRequest).toHaveBeenCalledWith({
       operation: "lead-worker-stop",
@@ -553,6 +568,13 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     const moreBtn = within(drawer).getByRole("button", {
       name: workerDrawerCopy["zh-CN"].workerMenuLabel("运行中任务"),
     });
+    await user.click(moreBtn);
+    const stopItem = await screen.findByRole("menuitem", { name: "停止" });
+    await user.click(stopItem);
+    expect(
+      claudeRequest.mock.calls.filter(([request]) => request.operation === "lead-worker-stop"),
+    ).toHaveLength(2);
+    expect(hub.select).not.toHaveBeenCalled();
     await user.click(moreBtn);
     const removeItem = await screen.findByRole("menuitem", { name: "移出" });
     await user.click(removeItem);

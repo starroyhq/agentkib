@@ -3476,6 +3476,45 @@ describe("Worker control outcomes", () => {
     });
   });
 
+  it("distinguishes missing Worker write arguments from an unassigned Worker in MCP", async () => {
+    const { lanes, calls } = host();
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const endpoint = await openLeadEndpoint({
+      serverName: "agentkib_workers",
+      instructions: "Isolated fixture",
+      tools: orchestration.tools(),
+      call: (name, input, callerWait) => orchestration.call(LEAD, name, input, { callerWait }),
+    });
+    cleanups.push(() => endpoint.close());
+    const client = new Client({ name: "required-worker-arguments", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+    cleanups.push(() => client.close());
+
+    const invalid = { reason: "invalid-request" };
+    const unassigned = { reason: "worker-not-assigned" };
+    const cases = [
+      ["worker_send", { text: "next task" }, { ...invalid, reasonDetail: "invalid-worker" }],
+      ["worker_send", { worker: "worker-1" }, { ...invalid, reasonDetail: "missing-text" }],
+      ["worker_send", { worker: "worker-99", text: "next task" }, unassigned],
+      ["worker_stop", {}, { ...invalid, reasonDetail: "invalid-worker" }],
+      ["worker_stop", { worker: "worker-99" }, unassigned],
+      ["worker_restart", {}, { ...invalid, reasonDetail: "invalid-worker" }],
+      ["worker_restart", { worker: "worker-99" }, unassigned],
+    ] as const;
+    for (const [name, args, expected] of cases) {
+      const result = await client.callTool({ name, arguments: args });
+      const description = JSON.stringify({ name, args });
+      expect.soft(result.isError, description).toBe(true);
+      expect.soft(parse(result.content[0]), description).toEqual({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        ...expected,
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
   it("tracks a real MCP client timeout until the lead tool returns", async () => {
     const { lanes } = host();
     const entered = Promise.withResolvers<LeadCallerWait | undefined>();

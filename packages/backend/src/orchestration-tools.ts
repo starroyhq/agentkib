@@ -1,4 +1,4 @@
-import { REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
 import type { EndpointTool } from "./orchestration-endpoint";
 import type { LeadScope } from "./orchestration-registry";
 import { workerSettingsChanging } from "./orchestration-worker-settings";
@@ -13,6 +13,12 @@ export function workerToolReadOnly(name: string, input: Record<string, unknown>)
         name === "worker_read" ||
         (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true) ||
         (name === "worker_usertodo" && input.action === "list");
+}
+
+export function missingWorkerWriteArgumentReason(name: string, input: Record<string, unknown>) {
+  if (name !== "worker_send" && name !== "worker_stop" && name !== "worker_restart") return;
+  if (input.worker === undefined) return REMOTE_ERROR_CODES.workerToolInvalidWorker;
+  if (name === "worker_send" && input.text === undefined) return REMOTE_ERROR_CODES.missingText;
 }
 
 export function terminalWorkerToolSpecs(

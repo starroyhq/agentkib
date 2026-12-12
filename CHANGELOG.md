@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.39.0
+
+### English
+
+- On macOS, create Antigravity sessions in AgentKib and assign them as Workers while Antigravity App stays open. Workers share one background process and keep separate sessions. You can see each Worker’s progress and restart one session without interrupting the other.
+- Desktop Worker rows show one status at a time and reveal actions on hover or keyboard focus. Use **Locate Project Agent** in the drawer to return to the lead session. The right sidebar button for **Files and artifacts** is now at the far right of the conversation header.
+- In Devin conversations, pasted images appear as thumbnails. Unavailable images keep their short reference numbers, and the temporary upload paths stay out of the message.
+- Devin Worker reports that pass through the pending queue retain their report cards when they arrive.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0390).
+
+### 简体中文
+
+- macOS 上可在 AgentKib 新建 Antigravity 会话并指派为 Worker，Antigravity App 可以保持打开。Worker 共用一个后台进程，各自保留独立会话。可查看每位 Worker 的进度，重启其中一个会话时另一个能继续运行。
+- 桌面 Worker 行一次只显示一个状态，悬停或键盘聚焦时显示操作。在抽屉中点「定位主控」可回到主控会话。「文件与产物」用会话顶栏最右侧的右侧栏按钮打开。
+- Devin 会话中的粘贴图片显示为缩略图。图片不可用时保留短编号，消息正文省略上传时的临时路径。
+- Devin Worker 汇报经待发队列投递后，仍显示为汇报卡片。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0390)。
+
+### 繁體中文
+
+- macOS 上可在 AgentKib 新增 Antigravity 對話並指派為 Worker，Antigravity App 可以保持開啟。Worker 共用一個背景程序，各自保留獨立對話。可查看每位 Worker 的進度，重新啟動其中一個對話時另一個能繼續執行。
+- 桌面 Worker 列一次只顯示一個狀態，游標停留或鍵盤聚焦時會顯示操作。在抽屜中點選「定位主控」可回到主控對話。「檔案與產物」從對話頂列最右側的右側欄按鈕開啟。
+- Devin 對話中貼上的圖片會顯示為縮圖。圖片無法使用時保留短編號，訊息正文省略上傳時的暫存路徑。
+- Devin Worker 回報經由待發佇列送達後，仍會顯示為回報卡片。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0390)。
+
+### 日本語
+
+- macOS では、Antigravity App を開いたまま AgentKib で Antigravity セッションを作成し、Worker に割り当てられるようになりました。Worker はバックグラウンドプロセスを共有し、各セッションは独立しています。各 Worker の進捗を確認でき、片方のセッションを再起動してももう片方は作業を続けられます。
+- デスクトップの Worker 行には状態が一つだけ表示され、マウスを重ねるかキーボードでフォーカスすると操作が表示されます。ドロワーからプロジェクト Agent のセッションに戻れます。「ファイルと成果物」は会話ヘッダーの右端にあるサイドバーボタンから開きます。
+- Devin の会話に貼り付けた画像はサムネイルで表示されます。表示できない画像には短い参照番号が残り、アップロード時の一時パスは本文に表示されません。
+- Devin Worker の報告は、送信待ちキューを経由しても報告カードとして表示されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0390)をご覧ください。
+
 ## 0.38.3
 
 ### English

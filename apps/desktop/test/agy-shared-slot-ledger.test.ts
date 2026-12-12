@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -373,11 +374,6 @@ const ledgerDamage: Record<string, Damage> = {
     );
     if (random(2)) db.exec("DELETE FROM managed_bindings");
   },
-  "unsettled auth root names a missing directory": (db, { dir }, random) => {
-    const missing = path.join(dir, `missing-${random(9999)}`);
-    db.prepare("UPDATE managed_shared_slots SET auth_base=?").run(missing);
-    db.prepare("UPDATE managed_shared_slot_leases SET auth_base=?, state='active'").run(missing);
-  },
   "lease points to a complete foreign auth root": (db, { dir, newest }, random) => {
     const other = path.join(dir, `other-${random(9999)}`);
     mkdirSync(other);
@@ -599,6 +595,50 @@ it("uses complete retired history even when an unrelated auth directory was move
   });
 });
 
+it("retires an unsettled missing root without invalidating leases in a healthy root", () => {
+  const f = fixture();
+  const missing = active(f);
+  const healthy = { ...f.lease, authBase: path.join(f.dir, "healthy"), slotId: "healthy-slot" };
+  mkdirSync(healthy.authBase);
+  const healthyLease = beginSharedSlotLease(f.dir, healthy);
+  if (healthyLease.status !== "reserved") throw new Error("fixture lease not reserved");
+  expect(activateSharedSlotLease(f.dir, healthyLease.lease, identity)).toBe(true);
+  renameSync(missing.authBase, path.join(f.dir, "moved-auth"));
+
+  expect(() => readSharedSlotLease(f.dir, missing.authBase)).toThrow("unsettled-shared-slot-root");
+  expect(readSharedSlotLease(f.dir, missing.authBase, { allowUnsettledRoot: true })).toMatchObject({
+    ...missing,
+    state: "active",
+    process: identity,
+  });
+  expect(() => beginSharedSlotLease(f.dir, f.lease)).toThrow("invalid-shared-slot-auth-base");
+  expect(() => activateSharedSlotLease(f.dir, missing, identity)).toThrow(
+    "invalid-shared-slot-auth-base",
+  );
+  expect(() => reusableSharedSlot(f.dir, missing.authBase, missing.bindingHostId)).toThrow(
+    "invalid-shared-slot-auth-base",
+  );
+  expect(readSharedSlotLease(f.dir, healthy.authBase)).toMatchObject({
+    ...healthyLease.lease,
+    state: "active",
+  });
+  const binding = { ...f.binding, slotId: healthy.slotId };
+  expect(registerSharedManagedBinding(f.dir, binding, healthyLease.lease).status).toBe("created");
+  expect(reusableSharedSlot(f.dir, healthy.authBase, healthy.bindingHostId)).toBe(healthy.slotId);
+  expect(retireSharedSlotLease(f.dir, { ...healthyLease.lease, state: "active" })).toBe(true);
+  expect(beginSharedSlotLease(f.dir, healthy)).toMatchObject({
+    status: "reserved",
+    lease: { leaseEpoch: 2 },
+  });
+  expect(retireSharedSlotLease(f.dir, { ...missing, state: "active" })).toBe(true);
+  expect(retireSharedSlotLease(f.dir, { ...missing, state: "active" })).toBe(false);
+  expect(readSharedSlotLease(f.dir, missing.authBase)).toMatchObject({
+    ...missing,
+    state: "retired",
+    process: identity,
+  });
+});
+
 function sqliteLedgerState(db: DatabaseSync) {
   const rows = (table: string) => {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))
@@ -706,22 +746,28 @@ it("requires an exact attachment path, rather than a lexical alias of the auth b
   expect(readSharedSlotLease(f.dir, f.lease.authBase)).toMatchObject({ state: "active" });
 });
 
-it("serializes competing registrations of one native ID across two processes", async () => {
-  const f = fixture();
-  const lease = active(f);
-  const entry = path.join(f.dir, "register.cjs");
-  const source = new URL(
-    "../../../packages/backend/src/sessions/managed-bindings.ts",
-    import.meta.url,
+async function raceLedger(
+  dir: string,
+  jobs: ReadonlyArray<readonly [operation: string, args: unknown[]]>,
+) {
+  const source = path.join(dir, "race.mjs");
+  const entry = path.join(dir, "race.cjs");
+  const module = (name: string) =>
+    JSON.stringify(
+      fileURLToPath(new URL(`../../../packages/backend/src/sessions/${name}.ts`, import.meta.url)),
+    );
+  writeFileSync(
+    source,
+    `export * as bindings from ${module("managed-bindings")}; export * as leases from ${module("shared-slot-leases")};`,
   );
   await build({
     configFile: false,
     logLevel: "silent",
     build: {
       target: "node22",
-      outDir: f.dir,
+      outDir: dir,
       emptyOutDir: false,
-      lib: { entry: fileURLToPath(source), formats: ["cjs"], fileName: () => "register.cjs" },
+      lib: { entry: source, formats: ["cjs"], fileName: () => "race.cjs" },
       rolldownOptions: {
         external: (id) => id.startsWith("node:") || id === "koffi",
       },
@@ -743,22 +789,23 @@ it("serializes competing registrations of one native ID across two processes", a
         ),
     );
   });
-  const race = (sessionId: string) =>
-    new Promise<string>((resolve, reject) => {
+  const run = (operation: string, args: unknown[]) =>
+    new Promise<unknown>((resolve, reject) => {
       const child = spawn(
         process.execPath,
         [
           "-e",
-          `const {registerSharedManagedBinding}=require(process.argv[1]);
+          `const { bindings, leases } = require(process.argv[1]);
+       const apis = { ...bindings, ...leases };
        process.stdout.write("ready\\n");
-       process.stdin.once("data",()=> {
-         const [dir, binding, lease] = JSON.parse(process.argv[2]);
-         const result = registerSharedManagedBinding(dir,binding,lease);
-         process.stdout.write(result.status + "\\n");
+       process.stdin.once("data", () => {
+         const result = apis[process.argv[2]](...JSON.parse(process.argv[3]));
+         process.stdout.write(JSON.stringify(result) + "\\n");
          process.stdin.destroy();
        });`,
           entry,
-          JSON.stringify([f.dir, { ...f.binding, sessionId }, lease]),
+          operation,
+          JSON.stringify(args),
         ],
         { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       );
@@ -768,7 +815,7 @@ it("serializes competing registrations of one native ID across two processes", a
       child.stdout.setEncoding("utf8").on("data", (data: string) => {
         const wasReady = stdout.startsWith("ready\n");
         stdout += data;
-        if (!wasReady && stdout.startsWith("ready\n") && ++ready === 2) barrier.resolve();
+        if (!wasReady && stdout.startsWith("ready\n") && ++ready === jobs.length) barrier.resolve();
       });
       child.stderr.setEncoding("utf8").on("data", (data: string) => {
         stderr += data;
@@ -776,18 +823,56 @@ it("serializes competing registrations of one native ID across two processes", a
       child.once("error", reject);
       child.stdin.once("error", reject);
       child.once("close", (code) => {
-        if (code === 0) resolve(stdout.trim().split("\n").at(-1)!);
+        if (code === 0) resolve(JSON.parse(stdout.trim().split("\n").at(-1)!));
         else reject(new Error("competing registration failed: " + stderr));
       });
       void barrier.promise.then(() => {
         if (child.exitCode === null) child.stdin.end("go");
       });
     });
-  expect((await Promise.all([race("left"), race("right")])).sort()).toEqual([
+  return Promise.all(jobs.map(([operation, args]) => run(operation, args)));
+}
+
+it("serializes competing registrations of one native ID across two processes", async () => {
+  const f = fixture();
+  const lease = active(f);
+  const results = await raceLedger(
+    f.dir,
+    ["left", "right"].map(
+      (sessionId) =>
+        ["registerSharedManagedBinding", [f.dir, { ...f.binding, sessionId }, lease]] as const,
+    ),
+  );
+  expect(results.map((result) => (result as { status: string }).status).sort()).toEqual([
     "conflict",
     "created",
   ]);
   expect(readManagedSlotOwners(f.dir, "shared-slot", f.lease.slotId)).toMatchObject({
     active: 1,
+  });
+}, 15_000);
+
+it("serializes two retirements of a missing root with a healthy root reservation", async () => {
+  const f = fixture();
+  const lease = active(f);
+  renameSync(lease.authBase, path.join(f.dir, "moved-auth"));
+  const other = { ...f.lease, authBase: path.join(f.dir, "healthy"), slotId: "healthy-slot" };
+  mkdirSync(other.authBase);
+  const retired = [f.dir, { ...lease, state: "active" }];
+  const [a, b, c] = await raceLedger(f.dir, [
+    ["retireSharedSlotLease", retired],
+    ["retireSharedSlotLease", retired],
+    ["beginSharedSlotLease", [f.dir, other]],
+  ]);
+  expect([a, b].sort()).toEqual([false, true]);
+  expect(c).toMatchObject({ status: "reserved", lease: { leaseEpoch: 1 } });
+  expect(readSharedSlotLease(f.dir, lease.authBase)).toMatchObject({
+    state: "retired",
+    leaseEpoch: lease.leaseEpoch,
+    process: identity,
+  });
+  expect(readSharedSlotLease(f.dir, other.authBase)).toMatchObject({
+    state: "intent",
+    leaseEpoch: 1,
   });
 }, 15_000);

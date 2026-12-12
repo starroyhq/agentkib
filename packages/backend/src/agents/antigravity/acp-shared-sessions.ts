@@ -22,8 +22,18 @@ export class AcpSharedSessions {
   readonly #sessions = new Map<string, SessionState>();
   readonly #prompts = new Map<string, bigint | null>();
   readonly #waiting = new Set<PromptWaiter>();
+  #nextGeneration = 1;
+  #needsIdleRecycle = false;
 
   constructor(private readonly refused: (reason: string) => Error) {}
+
+  get busy() {
+    return this.#prompts.size > 0 || this.#waiting.size > 0;
+  }
+
+  get needsIdleRecycle() {
+    return this.#needsIdleRecycle;
+  }
 
   generation(id: string) {
     return this.#sessions.get(id)?.generation ?? 0;
@@ -33,8 +43,22 @@ export class AcpSharedSessions {
     return this.#sessions.get(id)?.phase ?? "detached";
   }
 
-  assertCapacity() {
-    if (this.#sessions.size >= MAX_SESSION_GENERATIONS) throw this.refused("session-unavailable");
+  assertCapacity(canReclaim: (id: string) => boolean, required = 1) {
+    if (this.#sessions.size + required <= MAX_SESSION_GENERATIONS) return;
+    let hasToolHistory = false;
+    for (const [id, session] of this.#sessions) {
+      if (session.phase !== "closed") continue;
+      // Known tool IDs must keep rejecting replays even after the same session resumes.
+      if (session.tools.size) {
+        hasToolHistory = true;
+        continue;
+      }
+      if (this.#prompts.has(id) || this.queuedPrompts(id) || !canReclaim(id)) continue;
+      this.#sessions.delete(id);
+      if (this.#sessions.size + required <= MAX_SESSION_GENERATIONS) return;
+    }
+    this.#needsIdleRecycle ||= hasToolHistory;
+    throw this.refused("session-unavailable");
   }
 
   setPhase(id: string, phase: SessionPhase) {
@@ -42,7 +66,7 @@ export class AcpSharedSessions {
     if (!session) {
       if (this.#sessions.size >= MAX_SESSION_GENERATIONS) throw this.refused("session-unavailable");
       session = {
-        generation: 0,
+        generation: this.#nextGeneration++,
         phase,
         tools: new Set(),
         currentTools: new Set(),
@@ -55,7 +79,7 @@ export class AcpSharedSessions {
 
   close(id: string) {
     const session = this.setPhase(id, "closing");
-    session.generation++;
+    session.generation = this.#nextGeneration++;
     session.currentTools.clear();
     for (const waiter of this.#waiting)
       if (waiter.sessionId === id) waiter.reject(this.refused("session-unavailable"));
@@ -191,6 +215,7 @@ export class AcpSessionCommandQueue {
         run: async () => {
           remove();
           try {
+            // The timeout callback can itself be late after an event-loop stall.
             if (performance.now() >= deadline) throw this.refused("operation-busy");
             resolve(await operation());
           } catch (error) {

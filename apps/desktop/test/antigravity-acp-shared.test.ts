@@ -354,12 +354,127 @@ it("drops work queued for a closed generation before it can target the reattache
   const close = await f.client.closeSession("A");
   expect(await queued).toMatchObject({ reason: "session-unavailable" });
   f.reply(close);
-  expect(await f.client.nextEvent()).toMatchObject({ id: a, type: "request-unknown" });
-  expect(await f.client.nextEvent()).toMatchObject({ id: close, generation: 1 });
+  const retired = await f.client.nextEvent();
+  expect(retired).toMatchObject({ id: a, type: "request-unknown" });
+  const closed = await f.client.nextEvent();
+  expect(closed).toMatchObject({ id: close, type: "response" });
+  if (retired?.type !== "request-unknown" || closed?.type !== "response")
+    throw new Error("Expected close and retired prompt");
+  expect(closed.generation).toBeGreaterThan(retired.generation);
   const resume = await f.client.resumeSession("A", cwd);
   f.reply(resume);
-  expect(await f.client.nextEvent()).toMatchObject({ id: resume, generation: 1 });
+  expect(await f.client.nextEvent()).toMatchObject({ id: resume, generation: closed.generation });
   f.reply(b, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ id: b });
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
+async function fillClosedHistory(f: ReturnType<typeof peer>) {
+  await f.start("tool-owner", "evicted", "peer");
+  const toolTurn = await f.client.prompt("tool-owner", "first");
+  f.update("tool-owner", "tool_call", { toolCallId: "old-tool" });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update" });
+  f.reply(toolTurn, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: toolTurn });
+  const toolClose = await f.client.closeSession("tool-owner");
+  f.reply(toolClose);
+  expect(await f.client.nextEvent()).toMatchObject({ id: toolClose });
+
+  const retiredTurn = await f.client.prompt("evicted", "interrupted");
+  const close = await f.client.closeSession("evicted");
+  expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id: retiredTurn });
+  f.reply(close);
+  expect(await f.client.nextEvent()).toMatchObject({ id: close });
+  await fillHistory(f, 4093);
+  return retiredTurn;
+}
+
+async function fillHistory(f: ReturnType<typeof peer>, count: number, withTools = false) {
+  for (let index = 0; index < count; index++) {
+    const id = `history-${index}`;
+    const open = await f.client.newSession(cwd);
+    f.reply(open, { sessionId: id });
+    await f.client.nextEvent();
+    if (withTools) {
+      const turn = await f.client.prompt(id, "turn");
+      f.update(id, "tool_call", { toolCallId: "tool" });
+      f.reply(turn, endTurn);
+      await f.client.nextEvent();
+      await f.client.nextEvent();
+    }
+    const close = await f.client.closeSession(id);
+    f.reply(close);
+    await f.client.nextEvent();
+  }
+}
+
+it("reclaims an idle closed session at capacity and preserves its neighbor's tool history", async () => {
+  const f = peer();
+  const retired = await fillClosedHistory(f);
+  const newSession = await f.client.newSession(cwd);
+  f.reply(newSession, { sessionId: "beyond-capacity" });
+  expect(await f.client.nextEvent()).toMatchObject({ id: newSession });
+  await expect(f.client.closeSession("evicted")).rejects.toMatchObject({
+    reason: "session-unavailable",
+  });
+  const reclaimed = await f.client.resumeSession("evicted", cwd);
+  f.reply(reclaimed);
+  expect(await f.client.nextEvent()).toMatchObject({ id: reclaimed });
+  const current = await f.client.prompt("evicted", "reattached");
+  f.reply(retired, endTurn);
+  f.reply(current, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: current, sessionId: "evicted" });
+  const attach = await f.client.resumeSession("tool-owner", cwd);
+  f.reply(attach);
+  expect(await f.client.nextEvent()).toMatchObject({ id: attach });
+  const newTurn = await f.client.prompt("tool-owner", "second");
+  f.update("tool-owner", "tool_call", { toolCallId: "old-tool" });
+  f.permission(82n, "tool-owner", "old-tool");
+  f.reply(newTurn, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: newTurn });
+  expect(f.frames).toContainEqual({
+    jsonrpc: "2.0",
+    id: 82n,
+    result: { outcome: { outcome: "cancelled" } },
+  });
+});
+
+it.each(["response", "update", "approval"] as const)(
+  "keeps the peer live after a late %s for a reclaimed session",
+  async (type) => {
+    const f = peer();
+    const retiredTurn = await fillClosedHistory(f);
+    const other = await f.client.newSession(cwd);
+    f.reply(other, { sessionId: "beyond-capacity" });
+    await f.client.nextEvent();
+    const peerTurn = await f.client.prompt("peer", "still working");
+    if (type === "response") f.reply(retiredTurn, endTurn);
+    if (type === "update")
+      f.update("evicted", "agent_message_chunk", { content: { type: "text", text: "late" } });
+    if (type === "approval") f.permission(81n, "evicted", "late-tool");
+    f.reply(peerTurn, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: peerTurn, sessionId: "peer" });
+    expect(f.client.transportOpen).toBe(true);
+    if (type === "approval")
+      expect(f.frames).toContainEqual({
+        jsonrpc: "2.0",
+        id: 81n,
+        result: { outcome: { outcome: "cancelled" } },
+      });
+  },
+);
+
+it("signals idle recycle when preserving tool histories exhausts the connection", async () => {
+  const f = peer();
+  await f.start("peer");
+  await fillHistory(f, 4095, true);
+  expect(f.client.sharedNeedsIdleRecycle).toBe(false);
+  const turn = await f.client.prompt("peer", "live");
+  await expect(f.client.newSession(cwd)).rejects.toMatchObject({ reason: "session-unavailable" });
+  expect(f.client.sharedNeedsIdleRecycle).toBe(true);
+  expect(f.client.sharedWorkPending).toBe(true);
+  expect(f.client.transportOpen).toBe(true);
+  f.reply(turn, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: turn });
+  expect(f.client.sharedWorkPending).toBe(false);
 });

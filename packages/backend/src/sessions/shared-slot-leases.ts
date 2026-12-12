@@ -148,11 +148,7 @@ function readLease(database: DatabaseSync, authBase: string): SharedSlotLease | 
       leases.set(lease.authBase, lease);
     }
     for (const root of counts.keys()) {
-      const lease = leases.get(root);
-      // An already retired root only supplies historical evidence. An unsettled
-      // root must still be attributable to its live directory before proceeding.
-      if (!lease || (lease.state !== "retired" && !isCanonicalAuthBase(root)))
-        return invalidEvidence();
+      if (!leases.has(root)) return invalidEvidence();
     }
   }
 
@@ -258,10 +254,19 @@ function withSharedSlotReader<T>(dataDir: string, read: (database: DatabaseSync)
   );
 }
 
-/** Read recovery evidence. The caller fails closed on any read or validation error. */
-export function readSharedSlotLease(dataDir: string, authBase: string) {
+/** Read lease evidence. Only explicit cleanup may bypass the target root's directory check. */
+export function readSharedSlotLease(
+  dataDir: string,
+  authBase: string,
+  { allowUnsettledRoot = false }: { allowUnsettledRoot?: boolean } = {},
+) {
   const root = authBaseSchema.parse(authBase);
-  return withSharedSlotReader(dataDir, (database) => readLease(database, root));
+  return withSharedSlotReader(dataDir, (database) => {
+    const lease = readLease(database, root);
+    if (lease && lease.state !== "retired" && !allowUnsettledRoot && !isCanonicalAuthBase(root))
+      throw new Error("unsettled-shared-slot-root");
+    return lease;
+  });
 }
 
 /** Find the original storage even after the last attempted lease switched slots. */
@@ -355,7 +360,10 @@ export function activateSharedSlotLease(
   );
 }
 
-/** Called under the original lock after proving that this process has exited or was never spawned. */
+/**
+ * Retire under BEGIN IMMEDIATE with a conditional handle/state update. This
+ * settles the ledger even if the auth directory is gone; it does not prove exit.
+ */
 export function retireSharedSlotLease(
   dataDir: string,
   handle: SharedSlotLeaseHandle & { state: "intent" | "active" },

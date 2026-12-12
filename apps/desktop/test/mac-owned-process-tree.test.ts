@@ -1,14 +1,22 @@
 // @vitest-environment node
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { macBootIdentity } from "../../../packages/backend/src/mac-boot-identity";
 import {
   MacOwnedProcessTree,
   macOwnedExitConfirmed,
   macOwnedGroupRemainders,
+  macProcessExecutableIdentity,
   stopMacOwnedGroupRemainders,
 } from "../../../packages/backend/src/mac-owned-process-tree";
+import {
+  acquireAntigravityAuthLease,
+  terminateOwnedAntigravityGroup,
+} from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 
 it.skipIf(process.platform !== "darwin")(
   "reads the stable macOS machine and boot identities",
@@ -68,6 +76,47 @@ function shell(script: string): ChildProcess {
 }
 
 describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", () => {
+  it("keeps the same auth-root ledger owner after the operating system releases its lock", () => {
+    const fixture = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-auth-root-owner-")));
+    onTestFinished(() => rmSync(fixture, { recursive: true, force: true }));
+    const auth = path.join(fixture, "auth");
+    const primary = path.join(fixture, "primary");
+    const secondary = path.join(fixture, "secondary");
+    for (const directory of [auth, primary, secondary]) mkdirSync(directory);
+
+    const release = acquireAntigravityAuthLease(auth, primary);
+    try {
+      expect(() => acquireAntigravityAuthLease(auth, primary)).toThrow(
+        "session-managed-by-another-runtime",
+      );
+    } finally {
+      release();
+    }
+    expect(() => acquireAntigravityAuthLease(auth, secondary)).toThrow("session-unavailable");
+    acquireAntigravityAuthLease(auth, primary)();
+  });
+
+  it("uses kernel birth time and executable to fence signals to a detached process", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    const observed = macProcessExecutableIdentity(child.pid!);
+    const executable = realpathSync(process.execPath);
+    expect(observed).toMatchObject({ pid: child.pid, pgid: child.pid, executable });
+    if (!observed) throw new Error("missing fixture identity");
+
+    expect(
+      await terminateOwnedAntigravityGroup({ ...observed, startTime: "1:0" }, executable),
+    ).toBe(true);
+    expect(running(child.pid!)).toBe(true);
+    expect(await terminateOwnedAntigravityGroup(observed, executable)).toBe(true);
+    await exited;
+  });
+
   it("ends a root whose child has exited without being reaped", async () => {
     // The shell starts a short-lived child and becomes `sleep`, which never waits for it: the
     // child ends up exited but not reaped. Claude Code is in this state for a moment after each

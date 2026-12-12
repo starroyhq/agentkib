@@ -14,6 +14,7 @@ let api:
       info: (pid: number, flavor: number, arg: bigint, buffer: Buffer, size: number) => number;
       children: (pid: number, buffer: Buffer, size: number) => number;
       group: (type: number, group: number, buffer: Buffer, size: number) => number;
+      executable: (pid: number, buffer: Buffer, size: number) => number;
       errno: () => number;
       clearErrno: () => void;
     }
@@ -34,6 +35,7 @@ function procApi() {
     group: proc.func(
       "int proc_listpids(uint32_t type, uint32_t group, void *buffer, int buffersize)",
     ),
+    executable: proc.func("int proc_pidpath(int pid, void *buffer, uint32_t size)"),
     errno: () => ffi.decode(errnoAddress, "int"),
     clearErrno: () => ffi.encode(errnoAddress, "int", 0),
   };
@@ -69,6 +71,30 @@ function info(pid: number): ProcessInfo | null {
 
 function sameIdentity(left: Identity, right: Identity): boolean {
   return left.pid === right.pid && left.seconds === right.seconds && left.micros === right.micros;
+}
+
+/** Kernel birth and executable identity, with a second read to reject a PID change in flight. */
+export function macProcessExecutableIdentity(pid: number) {
+  const first = info(pid);
+  if (!first) return null;
+  const executable = Buffer.alloc(4096);
+  const size = procApi().executable(pid, executable, executable.length);
+  const end = executable.indexOf(0);
+  const latest = info(pid);
+  if (!latest) return null;
+  if (
+    !sameIdentity(first.identity, latest.identity) ||
+    first.group !== latest.group ||
+    size <= 0 ||
+    end <= 0
+  )
+    throw new Error("process executable identity unavailable");
+  return {
+    pid,
+    pgid: latest.group,
+    startTime: `${latest.identity.seconds}:${latest.identity.micros}`,
+    executable: executable.toString("utf8", 0, end),
+  };
 }
 
 function alive(identity: Identity): boolean {

@@ -1,3 +1,4 @@
+import { PanelRight } from "lucide-react";
 import {
   EmbeddedSessionLoading,
   EmbeddedSessionShell,
@@ -161,14 +162,21 @@ function EmbeddedShell() {
                 live={session.live?.sessionId === session.selected ? session.live : undefined}
               />
             )}
-            {session.access?.device?.files && (
-              <Button variant="ghost" onClick={() => setFilesOpen(!filesOpen)}>
-                {copy.files}
-              </Button>
-            )}
             <Button variant="ghost" onClick={() => setActionsOpen(true)}>
               {copy.actions}
             </Button>
+            {session.access?.device?.files && (
+              <Button
+                variant={filesOpen ? "secondary" : "ghost"}
+                size="icon"
+                aria-label={copy.files}
+                title={copy.files}
+                aria-expanded={filesOpen}
+                onClick={() => setFilesOpen(!filesOpen)}
+              >
+                <PanelRight aria-hidden="true" />
+              </Button>
+            )}
           </>
         )}
       </div>

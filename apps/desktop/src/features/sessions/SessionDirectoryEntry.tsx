@@ -20,13 +20,11 @@ import { WorktreeMark } from "./WorktreeMark";
 export function SessionDirectoryEntry({
   session,
   sessions,
-  selected = false,
   hideIndicators = false,
   nested = false,
 }: {
   session: ConversationSessionSummary;
   sessions: ConversationSessionSummary[];
-  selected?: boolean;
   hideIndicators?: boolean;
   nested?: boolean;
 }) {
@@ -45,9 +43,7 @@ export function SessionDirectoryEntry({
     <>
       <AgentIcon agent={session.agent} compact />
       <span className="grid min-w-0 flex-1">
-        <strong className={`truncate ${selected ? "font-[650]" : "font-[550]"}`}>
-          {displaySessionTitle(session.title, tr)}
-        </strong>
+        <span className="truncate font-normal">{displaySessionTitle(session.title, tr)}</span>
         {status?.inlineLabel && (
           <small className="whitespace-normal text-xs text-muted-foreground">
             {status.inlineLabel}

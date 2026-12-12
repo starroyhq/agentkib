@@ -156,6 +156,8 @@ export function SidebarWorkerRow({
     <div
       data-worker-row={worker.id}
       data-active={selected ? "true" : undefined}
+      data-has-actions={readOnly ? undefined : "true"}
+      data-menu-open={menuOpen ? "true" : undefined}
       onContextMenu={
         readOnly
           ? undefined
@@ -165,7 +167,7 @@ export function SidebarWorkerRow({
             }
       }
       className={cn(
-        "worker-drawer-row group/worker-row flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
+        "worker-drawer-row relative flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
       )}
     >
       <SessionDirectoryHoverCard title={title} details={hoverDetails} disabled={menuOpen}>
@@ -180,12 +182,11 @@ export function SidebarWorkerRow({
           onClick={onSelect}
           className={cn(
             "flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
-            selected && "font-semibold",
             !readOnly && "cursor-grab active:cursor-grabbing",
           )}
         >
           <AgentIcon agent={worker.agent} compact />
-          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <span className="min-w-0 flex-1 truncate font-normal">{title}</span>
           {detail?.role?.label && (
             <span
               data-worker-role-chip=""
@@ -197,12 +198,14 @@ export function SidebarWorkerRow({
         </Button>
       </SessionDirectoryHoverCard>
 
-      {showIndicator && (
-        <span
-          className="flex size-4 shrink-0 items-center justify-center"
-          data-worker-status={statusKind === "idle" ? "unread" : statusKind}
-        >
-          {statusKind === "unavailable" ? (
+      <span
+        className="worker-drawer-row-indicator flex size-6 shrink-0 items-center justify-center"
+        data-worker-status={
+          showIndicator ? (statusKind === "idle" ? "unread" : statusKind) : undefined
+        }
+      >
+        {showIndicator &&
+          (statusKind === "unavailable" ? (
             <span
               role="img"
               aria-label={indicatorLabel}
@@ -216,94 +219,93 @@ export function SidebarWorkerRow({
               waiting={statusKind === "waiting"}
               unread={isUnread}
             />
-          )}
-        </span>
-      )}
-
-      {showStop && (
-        <Button
-          type="button"
-          variant="bare"
-          size="content"
-          aria-label={management.stopWorker}
-          title={management.stopWorker}
-          disabled={stopDisabled}
-          onClick={(event) => {
-            event.stopPropagation();
-            onStop();
-          }}
-          className="worker-drawer-icon-btn inline-flex size-5 shrink-0 items-center justify-center rounded disabled:opacity-100"
-        >
-          <Square className="size-2.5 fill-current" aria-hidden="true" />
-        </Button>
-      )}
+          ))}
+      </span>
 
       {!readOnly && (
-        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                type="button"
-                variant="bare"
-                size="content"
-                aria-label={copy.workerMenuLabel(title)}
-                title={copy.workerMenuLabel(title)}
-                onClick={(event) => event.stopPropagation()}
-                className={cn(
-                  "worker-drawer-icon-btn inline-flex size-5 shrink-0 items-center justify-center rounded transition-opacity disabled:opacity-100",
-                  !selected &&
-                    !menuOpen &&
-                    "opacity-0 group-hover/worker-row:opacity-100 group-has-[:focus-visible]/worker-row:opacity-100 [@media(hover:none)]:opacity-100",
-                )}
-              />
-            }
-          >
-            <Ellipsis className="size-3.5" aria-hidden="true" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent
-            align="end"
-            side="top"
-            sideOffset={4}
-            data-solid-action-menu=""
-            data-worker-drawer-menu=""
-            className="z-80 min-w-36 border border-border bg-popover text-popover-foreground shadow-lg"
-          >
-            <DropdownMenuItem
-              disabled={roleEditDisabled}
-              className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
-              onClick={() => {
-                setMenuOpen(false);
-                onEditRole();
+        <div
+          data-worker-row-actions=""
+          className="worker-drawer-row-actions flex items-center gap-0.5"
+        >
+          {showStop && (
+            <Button
+              type="button"
+              variant="bare"
+              size="content"
+              aria-label={management.stopWorker}
+              title={management.stopWorker}
+              disabled={stopDisabled}
+              onClick={(event) => {
+                event.stopPropagation();
+                onStop();
               }}
+              className="worker-drawer-icon-btn worker-drawer-stop-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md disabled:opacity-100"
             >
-              {copy.setRoleMenu}
-            </DropdownMenuItem>
-            {showStop && (
+              <Square className="size-2.5 fill-current" aria-hidden="true" />
+            </Button>
+          )}
+
+          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="bare"
+                  size="content"
+                  aria-label={copy.workerMenuLabel(title)}
+                  title={copy.workerMenuLabel(title)}
+                  onClick={(event) => event.stopPropagation()}
+                  className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md"
+                />
+              }
+            >
+              <Ellipsis className="size-3.5" aria-hidden="true" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              side="top"
+              sideOffset={4}
+              data-solid-action-menu=""
+              data-worker-drawer-menu=""
+              className="z-80 min-w-36 border border-border bg-popover text-popover-foreground shadow-lg"
+            >
               <DropdownMenuItem
-                disabled={stopDisabled}
+                disabled={roleEditDisabled}
                 className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
                 onClick={() => {
                   setMenuOpen(false);
-                  onStop();
+                  onEditRole();
                 }}
               >
-                {management.stopWorker}
+                {copy.setRoleMenu}
               </DropdownMenuItem>
-            )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              variant="destructive"
-              disabled={busy}
-              className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
-              onClick={() => {
-                setMenuOpen(false);
-                onRemove();
-              }}
-            >
-              {management.removeWorker}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+              {showStop && (
+                <DropdownMenuItem
+                  disabled={stopDisabled}
+                  className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onStop();
+                  }}
+                >
+                  {management.stopWorker}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={busy}
+                className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onRemove();
+                }}
+              >
+                {management.removeWorker}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       )}
     </div>
   );

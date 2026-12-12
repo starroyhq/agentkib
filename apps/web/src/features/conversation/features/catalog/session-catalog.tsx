@@ -22,10 +22,11 @@ import {
 } from "@agentkib/session-ui";
 import { OrchestrationIcon, orchestrationText, toggleLeadWorkersLabel } from "@agentkib/session-ui";
 import { WorktreeMark, worktreeCopy, worktreeLabel } from "@agentkib/session-ui";
+import { Collapsible } from "@base-ui/react/collapsible";
 import { NativeSelect } from "@agentkib/ui/native-select";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
-import { useId, useState, useRef, useLayoutEffect, Fragment, type ReactNode } from "react";
+import { useId, useState, useRef, useLayoutEffect, type ReactNode } from "react";
 import {
   Bot,
   ChevronDown,
@@ -452,6 +453,7 @@ export function SessionCatalog({
                   </div>
                   {open && (
                     <WindowedSessionRows
+                      id={`${optionsId}-sessions-${group.id}`}
                       items={visible}
                       rowKey={({ session }) => session.id}
                       estimate={({ session, workers }) =>
@@ -475,6 +477,12 @@ export function SessionCatalog({
                           hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
                         ) => {
                           const runtime = sessionContinuationListState(s, locale);
+                          const pending = pendingSessions[s.id] && !runtime?.waiting;
+                          const pendingLabel = pending
+                            ? interactionCopy[locale].pending
+                            : undefined;
+                          const showRuntime = !nested || !pending;
+                          const showRuntimeDot = showRuntime && (!nested || !runtime?.inlineLabel);
                           const title = displaySessionTitle(s.title, t.untitled);
                           const fork =
                             s.origin === "interactive" &&
@@ -498,6 +506,10 @@ export function SessionCatalog({
                             s.orchestration.paused &&
                             !s.orchestration.recovering;
                           const description = `${agentName(s.agent)} · ${title}${s.availability !== "readable" ? ` · ${t.metadataOnly}` : ""}${s.archived ? ` · ${c.archived}` : ""}${fork ? ` · ${c.fork}` : ""}${s.origin === "execution" ? ` · ${w.execution}` : ""}${delegation ? ` · ${delegation}` : ""}${s.worktree ? ` · ${worktreeLabel(s.worktree, locale)}` : ""}`;
+                          const statusLabels = [
+                            runtime?.dot || runtime?.inlineLabel ? runtime.label : undefined,
+                            nested ? pendingLabel : undefined,
+                          ];
                           const toggleLabel = toggleLeadWorkersLabel(
                             leadWorkersCount,
                             workersOpen,
@@ -514,7 +526,9 @@ export function SessionCatalog({
                               <Button
                                 variant="ghost"
                                 className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
-                                aria-label={`${description}${runtime?.dot || runtime?.inlineLabel ? ` · ${runtime.label}` : ""}`}
+                                aria-label={[description, ...statusLabels]
+                                  .filter(Boolean)
+                                  .join(" · ")}
                                 title={description}
                                 aria-current={s.id === selected ? "page" : undefined}
                                 disabled={s.availability !== "readable"}
@@ -523,17 +537,15 @@ export function SessionCatalog({
                               >
                                 <AgentMark agent={s.agent} />
                                 <span className="grid min-w-0 flex-1">
-                                  <strong className="truncate text-[13px] font-normal">
-                                    {title}
-                                  </strong>
-                                  {runtime?.inlineLabel && (
+                                  <span className="truncate text-[13px] font-normal">{title}</span>
+                                  {showRuntime && runtime?.inlineLabel && (
                                     <small className="whitespace-normal text-xs text-muted-foreground">
                                       {runtime.inlineLabel}
                                     </small>
                                   )}
                                 </span>
                                 {s.pinned === true && <SessionPinnedMark locale={locale} />}
-                                {runtime?.dot && (
+                                {showRuntimeDot && runtime?.dot && (
                                   <SessionContinuationDot
                                     label={runtime.label}
                                     active={runtime.active}
@@ -542,17 +554,18 @@ export function SessionCatalog({
                                     unread={runtime.unread}
                                   />
                                 )}
-                                {runtime &&
+                                {showRuntimeDot &&
+                                  runtime &&
                                   !runtime.dot &&
                                   s.continuation?.reason === "codex-cli-version-too-old" && (
                                     <span className="shrink-0 text-xs text-muted-foreground">
                                       {runtime.label}
                                     </span>
                                   )}
-                                {pendingSessions[s.id] && !runtime?.waiting && (
+                                {pendingLabel && (
                                   <span
-                                    aria-label={interactionCopy[locale].pending}
-                                    title={interactionCopy[locale].pending}
+                                    aria-label={pendingLabel}
+                                    title={pendingLabel}
                                     className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
                                   />
                                 )}
@@ -577,6 +590,9 @@ export function SessionCatalog({
                                   size="sm"
                                   data-lead-workers-toggle={s.id}
                                   aria-expanded={workersOpen}
+                                  aria-controls={
+                                    workersOpen ? `${optionsId}-workers-${s.id}` : undefined
+                                  }
                                   aria-label={toggleLabel}
                                   title={toggleLabel}
                                   onClick={() => toggleLeadWorkers(s.id)}
@@ -614,7 +630,11 @@ export function SessionCatalog({
                           ? sessionGroupActivity(workers, locale)
                           : undefined;
                         return (
-                          <Fragment key={topSession.id}>
+                          <Collapsible.Root
+                            key={topSession.id}
+                            open={workersOpen}
+                            className="contents"
+                          >
                             {renderCatalogRow(
                               topSession,
                               false,
@@ -622,10 +642,13 @@ export function SessionCatalog({
                               workersOpen,
                               workerActivity,
                             )}
-                            {workers.length > 0 && workersOpen && (
-                              <div
+                            {workers.length > 0 && (
+                              <Collapsible.Panel
+                                id={`${optionsId}-workers-${topSession.id}`}
+                                inert={!workersOpen}
+                                aria-hidden={!workersOpen || undefined}
                                 data-lead-workers-group={topSession.id}
-                                className="ml-4 space-y-1 border-l border-border/70 pl-2"
+                                className="ml-4 h-[var(--collapsible-panel-height)] space-y-1 overflow-hidden border-l border-border/70 pl-2 opacity-100 transition-[height,opacity] duration-[180ms] ease-out motion-reduce:transition-none data-[starting-style]:h-0 data-[starting-style]:opacity-0 data-[ending-style]:h-0 data-[ending-style]:opacity-0"
                               >
                                 <WindowedSessionRows
                                   items={workers}
@@ -637,15 +660,16 @@ export function SessionCatalog({
                                   listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
                                   render={(worker) => renderCatalogRow(worker, true)}
                                 />
-                              </div>
+                              </Collapsible.Panel>
                             )}
-                          </Fragment>
+                          </Collapsible.Root>
                         );
                       }}
                     />
                   )}
                   {open && !searching && hasOverflow && (
                     <ProjectSessionOverflow
+                      listId={`${optionsId}-sessions-${group.id}`}
                       expanded={showAll}
                       onToggle={() => toggleProjectSessions(group.id)}
                       locale={locale}

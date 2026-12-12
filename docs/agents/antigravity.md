@@ -2,9 +2,11 @@
 
 Antigravity 不能直接复用 Gemini CLI 的会话适配器。两者共享 `GEMINI.md`、`.agents/skills` 和 MCP 配置约定，但会话存储、控制协议和可验证能力不同。AgentKib 将配置资产适配与会话协议适配分开实现。
 
-## 从 0.37.10 开始使用 CLI 会话
+## 在 AgentKib 中使用 CLI 会话
 
-macOS 上安装并登录官方 Antigravity CLI 后，先退出 Antigravity App、IDE 和外部 `agy`，再在 AgentKib 选工作区新建 Antigravity 会话。第一条消息开始会话。AgentKib 可继续仅存于 CLI 且归属可核验的会话。要指派 Worker，请打开主控会话的项目 Agent 面板，在 Worker 候选里选这个 CLI 会话。
+macOS 上安装并登录官方 Antigravity CLI 后，在 AgentKib 选择工作区并发送首条消息以新建会话。新会话写入 AgentKib 的共享槽，Antigravity App 可以保持打开。指派时在主控会话的项目 Agent 面板选择该会话。需要继续旧 CLI 默认库会话时，先退出 Antigravity App、IDE 和外部 `agy`。
+
+一个共享进程最多同时运行两个轮次，其余轮次进入队列。「重启 Worker」在原槽按原 ID 接回该会话。显式删除会撤下目标会话的目录行并保留退役记录。AGY 1.5.27 未声明 `session/delete`，原生文件仍留在槽内。
 
 App／IDE 会话、同时存在于 CLI 与 App／IDE 存储中的会话，以及 Windows／Linux 上的本机历史仅供浏览。Antigravity 暂不可担任项目 Agent。App 和 IDE 的本地历史也可以用于预览和交接到支持的目标。
 
@@ -14,13 +16,15 @@ App／IDE 会话、同时存在于 CLI 与 App／IDE 存储中的会话，以及
 
 | 组件                   | 已验证版本 | 用途                                                                                 |
 | ---------------------- | ---------- | ------------------------------------------------------------------------------------ |
-| Antigravity CLI        | 1.5.14     | 安装检测、版本检测；`agy acp` 提供会话列表、加载和 CLI 会话控制             |
+| Antigravity CLI        | 1.5.14、1.5.27 | 1.5.14 验证默认库。1.5.27 验证共享槽、会话级关闭及接回。 |
 | Antigravity ACP server | 1.1.1      | 旧版独立服务，仅用于读取历史（列出和加载会话）                      |
 | ACP protocol           | v1         | `session/list`、`session/load`、`session/resume`、`session/prompt`、`session/cancel` |
 
 macOS 的 ACP 默认可用。启动和版本探测都会核对实际可执行文件的 Apple Developer ID 签名、Google Team ID 及本机架构。`AGENTKIB_ANTIGRAVITY_ACP_BIN` 只提供查找路径。Windows 和 Linux 继续通过本地记录浏览。
 
-macOS 发现 Antigravity App、IDE 或外部 `agy` 仍在运行时，会拒绝控制。进程状态无法核验时同样只读。控制端在加载前后和发送前核对目标记录。分页保持原来的读取来源。这里使用进程级检查，原生逐会话互斥尚未核实。
+共享槽使用同一认证目录的一把宿主互斥锁。接回前核对槽、原生会话、登记的工作区和数据库身份，直接调用 `session/resume`。显式读取历史使用同槽的 `session/load`。外部 CLI 或无法核验的进程仍会阻止写入。默认库沿用原有进程检查和历史来源。
+
+关闭单个会话或会话 Provider 时，共享进程可继续服务其他会话。空闲回收或宿主关闭才会主动结束共享进程。共享进程自行退出时也会结算租约，锁在进程组确认退出且退役落盘后释放。
 
 上下文占用仅接收原生 `usage_update.used` 与 `size`，缺失或无效时保持未知。连接声明可选的 ACP v1 `session.compaction` 扩展；收到压缩通知时按原生 `compactionId` 保存有界生命周期、摘要块及 nullable patch，首次接收位置保持不变，历史允许从终态开始。未知状态不能确认压缩结束；压缩结束也不能确认当前轮次结束。压缩期间禁用新发送，保留停止及有效原生审批；没有这些通知时只依赖原有运行状态锁。扩展处理与离线测试通过不证明已安装服务器实际会上报它们。
 
@@ -77,6 +81,10 @@ ACP v1 的 `session/new` 没有导入外部历史的参数。Antigravity CLI 1.2
 升级时，激活前遗留的 Antigravity 队列先暂停。请在会话中核对后点「恢复」。可能已派发的旧项留待核对。升级和额度重置都不会自动重发这些项。
 
 等待恢复的 Antigravity 汇报计入项目 Agent 面板。请在该面板恢复委派，继续投递已核实未派发的汇报。没有归属证据的旧汇报按原有规则投递。
+
+## AgentKib 里删除已绑定会话
+
+删除只对已有宿主绑定、仍属于原工作区的默认库会话开放。会话有运行轮次、待审操作、排队或未确认回执时，先结清再删除。删除会关闭 AgentKib 持有的会话进程，撤掉 AgentKib 的会话记录，并保留原生默认库里的会话。重启和刷新不会补回已删除的会话。
 
 ## 源码与验收
 

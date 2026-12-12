@@ -83,7 +83,15 @@ export class SessionIndex {
     readonly store: SessionStore,
     readonly readers: Pick<SessionReaders, "list"> &
       Partial<
-        Pick<SessionReaders, "catalogListing" | "env" | "catalogSweepAgents" | "observeCatalog">
+        Pick<
+          SessionReaders,
+          | "catalogListing"
+          | "env"
+          | "catalogSweepAgents"
+          | "observeCatalog"
+          | "reconcileCatalog"
+          | "projectListing"
+        >
       >,
     readonly enabled: () => boolean,
     readonly refreshed: () => void = () => {},
@@ -94,6 +102,7 @@ export class SessionIndex {
     readonly metadataChanged: () => void = sourceChanged,
   ) {
     this.#sweepAgents = new Set(readers.catalogSweepAgents?.());
+    readers.reconcileCatalog?.(store);
     this.#syncCatalogWatch();
   }
   #syncCatalogWatch() {
@@ -486,6 +495,8 @@ export class SessionIndex {
                   .map(({ id }) => id),
               })
             : await this.readers.list(agent, workspace);
+        this.#assertCurrent(epoch);
+        listing = this.readers.projectListing?.(agent, this.store, workspaceId, listing) ?? listing;
       } catch (error) {
         this.#assertCurrent(epoch);
         const reason =
@@ -515,7 +526,7 @@ export class SessionIndex {
           this.#managed(agent, listing.sessions),
           !listing.incomplete,
           owner,
-          listing.retainedMetadataIds,
+          { metadata: listing.retainedMetadataIds, sessions: listing.retainedSessionIds },
         );
       }
       if (agent === "codex" && !this.store.codexClassificationPending(workspaceId))

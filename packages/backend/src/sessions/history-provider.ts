@@ -22,6 +22,8 @@ export interface NativeListing {
   sourceFailed?: true;
   /** Opaque IDs from a source that cannot be read in the current configuration. */
   retainedMetadataIds?: readonly string[];
+  /** Existing rows whose provider owns the projection independently of the scan. */
+  retainedSessionIds?: readonly string[];
 }
 
 export interface NativeCatalogListing extends NativeListing {
@@ -106,6 +108,9 @@ type NativeSubagentRead = HistorySource & {
 
 export type SessionHistoryProvider = {
   list(workspace: string, matches?: (nativeRef: string) => boolean): Awaitable<NativeListing>;
+  reconcileCatalog?(store: SessionStore): void;
+  assertCatalogReadable?(id: string, summary: HistorySummary): void;
+  projectListing?(store: SessionStore, workspaceId: string, listing: NativeListing): NativeListing;
   catalogListing?(paths?: readonly string[]): Awaitable<NativeCatalogListing>;
   observeCatalog?(
     generation: string,
@@ -148,7 +153,12 @@ export type SessionHistoryProvider = {
 };
 
 export type SessionHistoryContext = {
-  store: SessionIdentity;
+  store: SessionIdentity & Pick<SessionStore, "identitySalt">;
+  providerEnvironment?: {
+    dataDir: string;
+    environment: NodeJS.ProcessEnv;
+    launchRevision?(): number | undefined;
+  };
   codex: CodexSessions;
   claude: ClaudeSessions;
   antigravity: AntigravityHistory;

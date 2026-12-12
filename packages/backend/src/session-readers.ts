@@ -178,6 +178,11 @@ export class SessionReaders {
     this.#devin = new DevinSessions(env);
     const context: SessionHistoryContext = {
       store,
+      providerEnvironment: providerPolicy && {
+        dataDir: providerPolicy.dataDir,
+        environment: env,
+        launchRevision: () => providerPolicy.launchRevision("antigravity"),
+      },
       codex: this.#codex,
       claude: this.#claude,
       antigravity: this.#antigravity,
@@ -249,6 +254,25 @@ export class SessionReaders {
     }
   }
 
+  reconcileCatalog(store: SessionStore): void {
+    for (const reader of this.#history.values()) {
+      try {
+        reader.reconcileCatalog?.(store);
+      } catch {
+        console.warn("Managed session catalog: startup reconciliation unavailable");
+      }
+    }
+  }
+
+  projectListing(
+    agent: SessionAgent,
+    store: SessionStore,
+    workspaceId: string,
+    listing: NativeListing,
+  ) {
+    return this.#history.get(agent)?.projectListing?.(store, workspaceId, listing) ?? listing;
+  }
+
   catalogSweepAgents() {
     return SESSION_AGENTS.filter((agent) => this.#history.get(agent)?.observeCatalog);
   }
@@ -264,6 +288,14 @@ export class SessionReaders {
 
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
     return this.#history.get(agent)?.catalogListing?.(paths);
+  }
+  reconcileAntigravitySharedLease() {
+    if (this.providerPolicy)
+      this.#antigravity.reconcileSharedLease(this.providerPolicy.dataDir, this.env);
+  }
+  closeSharedProcesses() {
+    if (this.providerPolicy)
+      return this.#antigravity.closeSharedProcesses(this.providerPolicy.dataDir);
   }
   close(): void {
     this.#codex.close();
@@ -864,7 +896,9 @@ export class SessionReaders {
       throw new Error("Conversation provider is unavailable");
     const collection = sessionCollection(summary.workspace_id);
     const reader = this.#history.get(agent);
+    reader?.assertCatalogReadable?.(id, summary);
     const verifyIndexedBinding = (workspace?: string) => {
+      reader?.assertCatalogReadable?.(id, summary);
       const current = this.store.get(id);
       if (
         !current ||
@@ -886,8 +920,9 @@ export class SessionReaders {
       // Resolve ownership and the transcript together for each request.
       const source = await reader.resolve(id, workspace);
       verifyIndexedBinding(workspace);
-      if (!source) throw new Error("Conversation transcript is no longer available");
-      return { summary, ...source };
+      if (source) return { summary, ...source };
+      if (agent !== "antigravity")
+        throw new Error("Conversation transcript is no longer available");
     }
     const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;

@@ -408,13 +408,17 @@ export class SessionStore {
     sessions: NativeSession[],
     complete = true,
     normalizedOwner?: SessionOwner,
-    retainedMetadataIds: readonly string[] = [],
+    retention:
+      | readonly string[]
+      | { metadata?: readonly string[]; sessions?: readonly string[] } = [],
     nativeRefs?: readonly string[],
     catalog?: {
       nestedWorkspaces?: readonly string[];
       previous: ReadonlyMap<string, { workspace_id: string; updated_at: string | null }>;
     },
   ): void {
+    const retainedMetadataIds = "length" in retention ? retention : (retention.metadata ?? []);
+    const retainedSessionIds = "length" in retention ? [] : (retention.sessions ?? []);
     if (!supported.includes(agent))
       throw new Error("Conversation indexing is not supported for this Agent");
     const collection = sessionCollection(workspace);
@@ -535,8 +539,8 @@ export class SessionStore {
               agent,
               JSON.stringify(nativeRefs.map((ref) => this.id(agent, ref))),
             ) || changed;
-        } else if (retainedMetadataIds.length) {
-          const retained = JSON.stringify(retainedMetadataIds);
+        } else if (retainedMetadataIds.length || retainedSessionIds.length) {
+          const retained = JSON.stringify([...retainedMetadataIds, ...retainedSessionIds]);
           changed =
             this.#replaceRows(
               table,
@@ -546,12 +550,13 @@ export class SessionStore {
               agent,
               retained,
             ) || changed;
-          this.sql.run(
-            `UPDATE ${table} SET availability='metadata-only' WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
-            workspace,
-            agent,
-            retained,
-          );
+          if (retainedMetadataIds.length)
+            this.sql.run(
+              `UPDATE ${table} SET availability='metadata-only' WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
+              workspace,
+              agent,
+              JSON.stringify(retainedMetadataIds),
+            );
         } else {
           changed =
             this.#replaceRows(table, preparedIds, "workspace_id=? AND agent=?", workspace, agent) ||

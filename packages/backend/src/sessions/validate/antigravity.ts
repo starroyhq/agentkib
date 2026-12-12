@@ -20,6 +20,7 @@ export const validateAntigravityControl: ProviderControlValidator = (request, co
           }
         : {}),
     };
+  if (operation === "delete") return { available: true };
   if (!context.verifiedSerialQueue) return { available: false };
   return serialQueueAdmission(operation) ?? { available: false };
 };

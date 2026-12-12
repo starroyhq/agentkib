@@ -28,7 +28,6 @@
   --worker-drawer-remove-banner-bg: #b45309;
   --worker-drawer-remove-banner-fg: #ffffff;
   --worker-drawer-empty-border: #cbd5e1;
-  --worker-drawer-back-bg: #f8fafc;
   --worker-drawer-handle-pill: #cbd5e1;
   --worker-drawer-lead-pill-bg: #e2e8f0;
   --worker-drawer-lead-pill-fg: #334155;
@@ -66,7 +65,6 @@
   --worker-drawer-remove-banner-bg: #b45309;
   --worker-drawer-remove-banner-fg: #ffffff;
   --worker-drawer-empty-border: #3a4252;
-  --worker-drawer-back-bg: #151820;
   --worker-drawer-handle-pill: #475569;
   --worker-drawer-lead-pill-bg: #272c38;
   --worker-drawer-lead-pill-fg: #cbd5e1;
@@ -227,28 +225,77 @@
   color: var(--worker-drawer-fg);
 }
 
-.worker-drawer-back-bar {
-  background-color: var(--worker-drawer-back-bg);
-  border-bottom: 1px solid var(--worker-drawer-divider);
-  color: var(--worker-drawer-fg);
-}
-
-.worker-drawer-back-bar:hover {
-  background-color: var(--worker-drawer-row-hover);
-}
-
 .worker-drawer-row {
+  --worker-drawer-action-bg: var(--worker-drawer-bg);
   color: var(--worker-drawer-fg);
   border: 1.5px solid transparent;
 }
 
 .worker-drawer-row:hover {
+  --worker-drawer-action-bg: var(--worker-drawer-row-hover);
   background-color: var(--worker-drawer-row-hover);
 }
 
 .worker-drawer-row[data-active="true"] {
+  --worker-drawer-action-bg: var(--worker-drawer-row-active-bg);
   background-color: var(--worker-drawer-row-active-bg);
   border-color: var(--worker-drawer-row-active-border);
+}
+
+.worker-drawer-row-actions {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding-inline-start: 4px;
+  border-radius: 6px;
+  background-color: var(--worker-drawer-action-bg);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.worker-drawer-row[data-has-actions]:is(:focus-within:has(:focus-visible), [data-menu-open="true"])
+  .worker-drawer-row-indicator {
+  opacity: 0;
+}
+
+.worker-drawer-row:is(:focus-within:has(:focus-visible), [data-menu-open="true"])
+  .worker-drawer-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .worker-drawer-row[data-has-actions]:hover .worker-drawer-row-indicator {
+    opacity: 0;
+  }
+
+  .worker-drawer-row:hover .worker-drawer-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (hover: none) {
+  .worker-drawer-row[data-active="true"][data-has-actions] .worker-drawer-row-indicator {
+    opacity: 0;
+  }
+
+  .worker-drawer-row[data-active="true"] .worker-drawer-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .worker-drawer-row:not(:has(:focus-visible)) .worker-drawer-stop-btn {
+    position: absolute;
+    width: 0;
+    height: 0;
+    padding: 0;
+    border-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .worker-drawer-role-chip {

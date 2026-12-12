@@ -20,7 +20,7 @@ import { Outlet, useLocation, useNavigate, useRouter } from "@tanstack/react-rou
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  FolderOpen,
+  PanelRight,
   House,
   MoreHorizontal,
   Plus,
@@ -316,21 +316,6 @@ function WorkspaceShell() {
             />
             {reading ? (
               <>
-                {access?.device?.files && (
-                  <IconAction
-                    label={copy.files}
-                    render={
-                      <Button
-                        variant={filesOpen ? "secondary" : "ghost"}
-                        className={sessionActionButtonClass}
-                        aria-expanded={filesOpen}
-                        onClick={() => setFilesOpen(!filesOpen)}
-                      />
-                    }
-                  >
-                    <FolderOpen />
-                  </IconAction>
-                )}
                 <IconAction
                   label={copy.actions}
                   render={
@@ -354,6 +339,21 @@ function WorkspaceShell() {
                   variant="ghost"
                   className="size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
                 />
+                {access?.device?.files && (
+                  <IconAction
+                    label={copy.files}
+                    render={
+                      <Button
+                        variant={filesOpen ? "secondary" : "ghost"}
+                        className={sessionActionButtonClass}
+                        aria-expanded={filesOpen}
+                        onClick={() => setFilesOpen(!filesOpen)}
+                      />
+                    }
+                  >
+                    <PanelRight />
+                  </IconAction>
+                )}
               </>
             ) : (
               <Button

@@ -286,8 +286,9 @@ function openManagedLedgerForRead(
 export function withManagedLedgerReader<T>(
   dataDir: string,
   read: (database: DatabaseSync) => T,
+  mode?: "no-wait",
 ): T | null {
-  const database = openManagedLedgerForRead(dataDir);
+  const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return null;
   try {
     return read(database);
@@ -545,6 +546,8 @@ export function listManagedUsageLimits(
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 
 type ManagedCommandReplayRow = {
+  session_id: string;
+  device_id?: string | null;
   fingerprint: string;
   phase: string;
   result: string | null;
@@ -572,6 +575,7 @@ export function readManagedCommandReplay(
   dataDir: string,
   requestId: string,
   fingerprint: string,
+  settledFor?: { sessionId: string; deviceId: string; operation: string },
 ): ManagedCommandReplay | null {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return null;
@@ -582,6 +586,22 @@ export function readManagedCommandReplay(
       | undefined;
     if (!row) return null;
     if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
+    if (settledFor) {
+      if (
+        row.phase !== "resolved" ||
+        row.session_id !== settledFor.sessionId ||
+        row.device_id !== settledFor.deviceId ||
+        !row.evidence
+      )
+        return null;
+      let evidence: unknown;
+      try {
+        evidence = JSON.parse(row.evidence);
+      } catch {
+        return null;
+      }
+      if (!isObject(evidence) || evidence.operation !== settledFor.operation) return null;
+    }
     return row.result
       ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
       : { settled: false, phase: row.phase };
@@ -875,7 +895,7 @@ type PreparedSettingsReceipt = {
   result: Record<string, unknown>;
 };
 
-function resolvePreparedSettings(
+export function resolvePreparedManagedCommand(
   database: DatabaseSync,
   sessionId: string,
   { requestId, result }: PreparedSettingsReceipt,
@@ -898,7 +918,7 @@ export function saveManagedSettingsReceipt(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    resolvePreparedSettings(database, record.id, { requestId, result });
+    resolvePreparedManagedCommand(database, record.id, { requestId, result });
     const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
     if (managedAttributionChanged(previous, record))
@@ -1302,7 +1322,7 @@ export function persistManagedSnapshot(
         }
       }
     }
-    if (receipt) resolvePreparedSettings(database, expected.id, receipt);
+    if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
     database.exec("COMMIT");
     if (currentNative !== updates.nativeId)
       changedManagedScope(dataDir, expected.id, currentNative, updates.nativeId);

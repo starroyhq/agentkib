@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
 import {
+  animateSidebarFold,
   extractProjectAgentFailure,
   SessionContinuationDot,
   sessionGroupActivity,
@@ -37,7 +38,6 @@ import {
 } from "./conversation/features/sessions/project-agent-adapter";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
-import { AgentIcon } from "@/features/agents/AgentIcon";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
 import { SidebarWorkerRoleDialog } from "./SidebarWorkerRoleDialog";
@@ -335,6 +335,10 @@ export function SidebarWorkerDrawer({
   const assignDisabled = !model.canOpenAssign || operationBusy;
   const showOverTenBanner = transientOverTenNotice || (overTen && keyboardFocusHint);
   const dropBannerText = isCandidate ? copy.makeLeadAndAdd : copy.addAsWorker;
+  const locateLead =
+    model.kind === "worker-team" && model.ownerLead.availability === "readable"
+      ? copy.locateLeadLabel(displaySessionTitle(model.ownerLead.title, tr))
+      : undefined;
 
   return (
     <>
@@ -362,6 +366,7 @@ export function SidebarWorkerDrawer({
         )}
 
         <div
+          data-worker-drawer-header=""
           className={cn(
             "flex shrink-0 items-center gap-1 px-2",
             expanded ? "h-[34px]" : "h-[38px]",
@@ -386,7 +391,11 @@ export function SidebarWorkerDrawer({
             onKeyDown={(event) => {
               if (event.key === "Escape") setKeyboardFocusHint(false);
             }}
-            onClick={() => setExpanded(!expanded)}
+            onClick={(event) =>
+              animateSidebarFold(event.currentTarget.closest("[data-worker-drawer]"), () =>
+                setExpanded(!expanded),
+              )
+            }
             className="worker-drawer-header-btn flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-semibold disabled:opacity-100"
           >
             {expanded ? (
@@ -434,6 +443,20 @@ export function SidebarWorkerDrawer({
             </span>
           )}
 
+          {locateLead && (
+            <Button
+              type="button"
+              variant="bare"
+              size="content"
+              aria-label={locateLead}
+              title={locateLead}
+              onClick={() => onSelectSession(model.ownerLead.id)}
+              className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md"
+            >
+              <ArrowLeft className="size-3.5" aria-hidden="true" />
+            </Button>
+          )}
+
           {!model.readOnly && (
             <Button
               type="button"
@@ -463,26 +486,6 @@ export function SidebarWorkerDrawer({
             </Button>
           )}
         </div>
-
-        {expanded && model.kind === "worker-team" && (
-          <Button
-            type="button"
-            variant="bare"
-            size="content"
-            aria-label={copy.backToLeadLabel(displaySessionTitle(model.ownerLead.title, tr))}
-            onClick={() => onSelectSession(model.ownerLead.id)}
-            className="worker-drawer-back-bar flex h-[30px] w-full shrink-0 items-center justify-start gap-1.5 rounded-none px-2.5 text-left text-[11.5px]"
-          >
-            <ArrowLeft className="size-3 shrink-0" aria-hidden="true" />
-            <AgentIcon agent={model.ownerLead.agent} compact />
-            <span className="min-w-0 flex-1 truncate font-medium">
-              {displaySessionTitle(model.ownerLead.title, tr)}
-            </span>
-            <span className="shrink-0 text-[10.5px] text-[var(--worker-drawer-muted-fg)]">
-              · {copy.leadTag}
-            </span>
-          </Button>
-        )}
 
         {showOverTenBanner && (
           <div

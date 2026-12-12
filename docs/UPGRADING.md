@@ -47,6 +47,20 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0390"></a>
+
+### Updating to 0.39.0
+
+Use the normal update path from 0.38.3 with the same AgentKib data directory.
+
+On macOS, install and sign in to the official Antigravity CLI. Shared sessions were verified with 1.5.27. In AgentKib, choose a workspace, start a new Antigravity session, and send its first message. Then assign that session from the Project Agent panel. Antigravity App can stay open while you use sessions created this way.
+
+Existing Antigravity App and IDE conversations remain read-only in AgentKib. To continue an older CLI conversation in its default store, first exit Antigravity App, related IDEs, and external `agy` processes. [Antigravity session guide](agents/antigravity.md)
+
+#### Going back to 0.38.3
+
+Let active turns finish before downgrading. Sessions created in the 0.39.0 shared store are unavailable in 0.38.3. Keep the AgentKib data directory so a compatible version can reopen them using their saved bindings.
+
 <a id="updating-to-0383"></a>
 
 ### Updating to 0.38.3
@@ -259,6 +273,20 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0390"></a>
+
+### 更新至 0.39.0
+
+从 0.38.3 按常规方式升级，继续使用原来的 AgentKib 数据目录。
+
+macOS 上先安装并登录官方 Antigravity CLI。共享会话已用 1.5.27 验证。在 AgentKib 选择工作区，新建 Antigravity 会话并发送首条消息，再到主控会话的项目 Agent 面板指派。使用这种方式新建的会话时，Antigravity App 可以保持打开。
+
+原有的 Antigravity App 和 IDE 会话在 AgentKib 中仍可只读浏览。要继续默认库里已有的 CLI 会话，先退出 Antigravity App、相关 IDE 和外部 `agy` 进程。 [Antigravity 会话指南](agents/antigravity.md)
+
+#### 降回 0.38.3
+
+降级前先等运行中的轮次结束。0.39.0 在共享存储中新建的会话在 0.38.3 中不可用。请保留 AgentKib 数据目录，兼容版本可用原绑定重新打开这些会话。
 
 <a id="更新至-0383"></a>
 

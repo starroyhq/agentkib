@@ -245,10 +245,12 @@ export function spawnVerifiedAcp(
   cwd: string,
   env: NodeJS.ProcessEnv,
   retire?: () => (() => void) | undefined,
+  exitConfirmed?: Promise<void>,
+  loginEnvironment = env,
 ) {
   const claim = consumeClaim(ticket);
   const executable = assertClaim(claim);
-  const login = claim.antigravity && antigravityLoginGate(env);
+  const login = claim.antigravity && antigravityLoginGate(loginEnvironment);
   const release = login ? login.acquireClient() : undefined;
   let child: ChildProcess;
   try {
@@ -263,7 +265,7 @@ export function spawnVerifiedAcp(
     release?.();
     throw error;
   }
-  if (release && login) trackLoginChild(child, release, login.gate, retire);
+  if (release && login) trackLoginChild(child, release, login.gate, retire, exitConfirmed);
   const pid = child.pid;
   if (pid !== undefined) {
     ownedAcpProcesses.set(pid, child);
@@ -279,13 +281,10 @@ function trackLoginChild(
   release: () => void,
   gate: ReturnType<typeof antigravityLoginGate>["gate"],
   retire?: () => (() => void) | undefined,
+  exitConfirmed?: Promise<void>,
 ) {
-  const closed = new Promise<void>((resolve) => {
-    child.once("close", () => {
-      release();
-      resolve();
-    });
-  });
+  const exited = exitConfirmed ?? new Promise<void>((resolve) => child.once("close", resolve));
+  const closed = exited.then(release);
   gate.track({ closed, retire });
 }
 

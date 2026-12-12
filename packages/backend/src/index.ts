@@ -516,6 +516,7 @@ export class TypeScriptBackend {
     const mcpHub = this.#mcpHub;
     const remoteAgent = this.#remoteAgent;
     const webRead = this.#webRead;
+    const sessions = this.#sessions;
     const readStates = this.#readStates;
     const orchestration = this.#orchestration;
     this.#readStates = undefined;
@@ -534,8 +535,9 @@ export class TypeScriptBackend {
     const closing = (async () => {
       await this.#quitWork?.saveOnShutdown(quitWorkDecision, upgrade);
       this.#claudeBridge = undefined;
+      const methodsDrained = this.#methodScheduler.drain();
       const results = await Promise.allSettled([
-        this.#methodScheduler.drain(),
+        methodsDrained,
         this.#skills?.close(),
         this.#insightRefresh?.close(),
         orchestration?.close(),
@@ -551,7 +553,14 @@ export class TypeScriptBackend {
         Promise.resolve().then(() => remoteAgent?.close()),
         // Native CLI processes must release their workspace before shutdown is
         // acknowledged and the backing stores (or temporary workspace) close.
-        Promise.resolve().then(() => webRead?.closeAsync()),
+        Promise.resolve().then(async () => {
+          try {
+            await webRead?.closeAsync();
+          } finally {
+            await methodsDrained;
+            await sessions?.closeSharedProcesses();
+          }
+        }),
         Promise.resolve().then(() => readStates?.close()),
       ]);
       this.#reset();
@@ -960,6 +969,7 @@ export class TypeScriptBackend {
           nativeHistory,
           this.#providerPolicy,
         );
+        this.#sessions.reconcileAntigravitySharedLease();
         this.#claudeManaged = new ClaudeManagedReadOwner(
           store,
           this.#sessions,
@@ -2766,28 +2776,11 @@ export class TypeScriptBackend {
             controlOutcome: "not-dispatched",
             reason: "workspace-not-allowed",
           };
-        switch (target.agent) {
-          case "claude-code":
-            if (this.#claudeSessionProvider)
-              return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
-            break;
-          case "codex":
-            return this.#withWebRead((owner) =>
-              (owner.codexSessionProvider() as CodexSessionProvider).restartWorker(
-                request,
-                beforeDispatch,
-              ),
-            );
-          case "devin":
-            return this.#withWebRead((owner) =>
-              owner.devinSessionProvider().restartWorker(request, beforeDispatch),
-            );
-        }
-        return {
-          accepted: false,
-          controlOutcome: "not-dispatched",
-          reason: "worker-restart-unsupported",
-        };
+        if (target.agent === "claude-code" && this.#claudeSessionProvider)
+          return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
+        return this.#withWebRead((owner) =>
+          owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch),
+        );
       },
       events: async (sessionId, limit) => {
         const bridge = dsh(sessionId);

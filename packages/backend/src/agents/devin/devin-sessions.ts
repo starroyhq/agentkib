@@ -27,6 +27,7 @@ import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
 import { AUTO_CONTINUE_TEXT } from "../../usage-limit";
+import { devinClipboardImageText } from "./devin-clipboard-images";
 import { devinSessionDatabase } from "./devin-session-home";
 export {
   devinConfigHome,
@@ -783,8 +784,10 @@ function messageEvent(
   body: Body | undefined,
 ): ConversationEvent {
   const text = body?.content && /[^\p{White_Space}]/u.test(body.content) ? body.content : null;
-  const bounded = text === null ? { content: null, truncated: false } : truncateUtf8(text);
   const images = item.type === "user" ? imagesOf(item.node, body) : [];
+  const visible =
+    item.type === "user" && text ? devinClipboardImageText(text, images.length) : text;
+  const bounded = visible ? truncateUtf8(visible) : { content: null, truncated: false };
   const event: ConversationEvent = {
     id: item.id,
     kind: item.type === "user" ? "user-message" : "agent-message",
@@ -1317,7 +1320,13 @@ export class DevinSessions {
           });
         };
         if (item.type === "user")
-          await add(`${item.id}:text`, "user", null, body?.content, !!body?.truncated);
+          await add(
+            `${item.id}:text`,
+            "user",
+            null,
+            devinClipboardImageText(body?.content ?? "", 0),
+            !!body?.truncated,
+          );
         else if (item.type === "reply")
           await add(`${item.id}:text`, "assistant", null, body?.content, !!body?.truncated);
         else {

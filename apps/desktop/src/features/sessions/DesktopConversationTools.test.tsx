@@ -496,7 +496,9 @@ describe("desktop window conversation tools", () => {
       const files = await screen.findByRole("button", { name: filesName });
       const more = screen.getByRole("button", { name: tr("common.moreActions") });
       expect(files).toBeVisible();
-      expect(files.closest("[data-session-window-files-slot]")).not.toBeNull();
+      expect(files.closest("[data-session-window-files-slot]")).toBe(
+        files.closest("[data-session-window-session]")?.lastElementChild,
+      );
       expect(files.closest("[data-session-window-session]")).toHaveAttribute(
         "data-session-window-session",
         "session",

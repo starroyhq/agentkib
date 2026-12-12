@@ -32,6 +32,7 @@ export interface ArtifactPanelProps {
   children: ReactNode;
   alternate?: ReactNode;
   labelledBy: string;
+  open?: boolean;
   onClose: () => void;
 }
 
@@ -102,25 +103,41 @@ export function ArtifactWorkspace({
 }
 
 /** A stable portal host keeps media mounted when switching between docked and sheet layouts. */
-export function ArtifactPanel({ children, alternate, labelledBy, onClose }: ArtifactPanelProps) {
+export function ArtifactPanel({
+  children,
+  alternate,
+  labelledBy,
+  open = true,
+  onClose,
+}: ArtifactPanelProps) {
   const { ResizableHandle, ResizablePanel, Sheet, SheetContent } = useSessionPlatform().components;
   const geometry = useContext(ArtifactWidthContext);
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
+  const [present, setPresent] = useState(open);
+  const [wide, setWide] = useState(
+    () => window.matchMedia?.("(min-width: 1280px)")?.matches === true,
+  );
   const docked = placement ? placement !== "overlay" : wide;
+  const isFilePanel = !alternate;
+  useLayoutEffect(() => {
+    // Activity selection has its own lifetime. Closing it must not flash the file tab.
+    if (open) setPresent(isFilePanel);
+  }, [isFilePanel, open]);
   useEffect(() => {
-    const query = window.matchMedia("(min-width: 1280px)");
+    const query = window.matchMedia?.("(min-width: 1280px)");
+    if (!query) return;
     const update = () => setWide(query.matches);
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, []);
   useEffect(() => {
-    if (docked || !host) return;
+    if (!open || docked || !host) return;
     const popup = host.querySelector<HTMLElement>('[data-slot="sheet-content"]');
     if (popup && !popup.contains(document.activeElement)) popup.focus();
-  }, [docked, host]);
+  }, [docked, host, open]);
+  if (!open && !present) return null;
   const reservesWidth = placement ? placement === "center" : wide;
   const content = (
     <>
@@ -134,7 +151,10 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
       />
       {host && (
         <Sheet
-          open
+          open={open}
+          onOpenChangeComplete={(shown) => {
+            if (!shown && !open) setPresent(false);
+          }}
           modal={!docked}
           disablePointerDismissal={docked}
           onOpenChange={(open) => !open && onClose()}
@@ -147,7 +167,7 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
                 ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),360px)] rounded-xl border"
                 : placement
                   ? "rounded-xl border"
-                  : undefined
+                  : "transition-none duration-[180ms] [animation-timing-function:var(--ease-out,ease-out)] data-starting-style:translate-x-0 data-ending-style:translate-x-0 motion-safe:data-open:animate-in data-open:slide-in-from-right-full motion-safe:data-closed:animate-out data-closed:slide-out-to-right-full"
             }
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
@@ -184,7 +204,7 @@ export function ArtifactPanel({ children, alternate, labelledBy, onClose }: Arti
         minSize={reservesWidth ? (placement ? previewWidth : 320) : 0}
         maxSize={reservesWidth ? (placement ? previewWidth : "55%") : 0}
         groupResizeBehavior="preserve-pixel-size"
-        style={{ overflow: "visible" }}
+        style={{ overflow: reservesWidth && !placement ? "clip" : "visible" }}
         className="h-full min-h-0 min-w-0"
         onResize={(size) => {
           if (!placement && wide && size.inPixels >= 320) width.current = size.inPixels;

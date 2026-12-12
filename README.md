@@ -30,12 +30,22 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.38.3
+## What’s new in 0.39.0
+
+- On macOS, assign Antigravity sessions created in AgentKib as Workers while Antigravity App stays open. Each Worker shows its own progress.
+- The desktop Worker drawer brings row actions into view on hover or focus and lets you return to the Project Agent. Open **Files and artifacts** from the right sidebar button at the far end of the conversation header.
+- Devin renders pasted images as thumbnails and preserves report cards when Worker reports are sent from the pending queue.
+
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0390).
+
+<details><summary>What was new in 0.38.3</summary>
 
 - Codex Workers signed in with a ChatGPT account can be dispatched again; a routing notice from the CLI no longer cancels the verified account.
 - Worker display-name deduplication is now consistent across desktop and paired Web.
 
 See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0383).
+
+</details>
 
 <details><summary>What was new in 0.38.2</summary>
 

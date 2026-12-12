@@ -111,9 +111,6 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
             <Plus size={17} />
           </Button>
         )}
-        {interactive && (
-          <div data-session-window-files-slot className="flex shrink-0 items-center empty:hidden" />
-        )}
       </div>
       {interactive && (
         <div data-session-window-pending-slot className="flex shrink-0 items-center empty:hidden" />
@@ -188,6 +185,9 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
         />
       ) : (
         <SessionActivityButton sessionId={selected.id} locale={locale} Button={Button} />
+      )}
+      {interactive && (
+        <div data-session-window-files-slot className="flex shrink-0 items-center empty:hidden" />
       )}
     </div>
   );

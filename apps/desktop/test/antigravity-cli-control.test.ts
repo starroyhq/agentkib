@@ -12,6 +12,7 @@ import {
   antigravityTurnFailure,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
+import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -248,6 +249,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     "releases an unindexed create runner after %s directory reads",
     async (failure) => {
       const cli = fakeCli();
+      vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(false);
       const root = await realpath(await mkdtemp(join(tmpdir(), "ak-agy-create-list-failure-")));
       const store = new BackendStore(join(root, "agentkib.db"));
       const commands = new Commands();
@@ -457,6 +459,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
         modeConfirmation: turbo || nativeReview ? "confirmed" : implicit ? "missing" : confirmation,
         nativeMode: turbo ? "turbo" : undefined,
       });
+      vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(false);
       const root = await realpath(await mkdtemp(join(tmpdir(), "ak-agy-create-")));
       const store = new BackendStore(join(root, "agentkib.db"));
       const commands = new Commands();

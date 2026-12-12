@@ -1,14 +1,25 @@
 // @vitest-environment node
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { macBootIdentity } from "../../../packages/backend/src/mac-boot-identity";
 import {
   MacOwnedProcessTree,
   macOwnedExitConfirmed,
   macOwnedGroupRemainders,
+  macProcessArguments,
+  macProcessExecutableIdentity,
+  macProcessList,
+  macProcessObservation,
   stopMacOwnedGroupRemainders,
 } from "../../../packages/backend/src/mac-owned-process-tree";
+import {
+  acquireAntigravityAuthLease,
+  terminateOwnedAntigravityGroup,
+} from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 
 it.skipIf(process.platform !== "darwin")(
   "reads the stable macOS machine and boot identities",
@@ -68,6 +79,108 @@ function shell(script: string): ChildProcess {
 }
 
 describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", () => {
+  it("keeps the same auth-root ledger owner after the operating system releases its lock", () => {
+    const fixture = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-auth-root-owner-")));
+    onTestFinished(() => rmSync(fixture, { recursive: true, force: true }));
+    const auth = path.join(fixture, "auth");
+    const primary = path.join(fixture, "primary");
+    const secondary = path.join(fixture, "secondary");
+    for (const directory of [auth, primary, secondary]) mkdirSync(directory);
+
+    const release = acquireAntigravityAuthLease(auth, primary);
+    try {
+      expect(() => acquireAntigravityAuthLease(auth, primary)).toThrow(
+        "session-managed-by-another-runtime",
+      );
+    } finally {
+      release();
+    }
+    expect(() => acquireAntigravityAuthLease(auth, secondary)).toThrow("session-unavailable");
+    acquireAntigravityAuthLease(auth, primary)();
+  });
+
+  it("uses kernel birth time and executable to fence signals to a detached process", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    const observed = macProcessExecutableIdentity(child.pid!);
+    const executable = realpathSync(process.execPath);
+    expect(observed).toMatchObject({ pid: child.pid, pgid: child.pid, executable });
+    if (!observed) throw new Error("missing fixture identity");
+
+    expect(
+      await terminateOwnedAntigravityGroup({ ...observed, startTime: "1:0" }, executable),
+    ).toBe(true);
+    expect(running(child.pid!)).toBe(true);
+    expect(await terminateOwnedAntigravityGroup(observed, executable)).toBe(true);
+    await exited;
+  });
+
+  it("keeps original argument boundaries in a live same-user process", async () => {
+    const args = [
+      "-e",
+      "setInterval(() => {}, 10000)",
+      "--",
+      "",
+      "--gemini-dir",
+      "/tmp/example auth",
+      "not-a-flag --gemini-dir /tmp/not-a-root",
+      "--gemini-dir=/tmp/other auth",
+      "",
+    ];
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      env: { AK_ARGV_FIXTURE: "--gemini-dir=/tmp/environment-is-not-an-argument" },
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const pid = child.pid!;
+    const observed = macProcessObservation(pid);
+    expect(observed).toMatchObject({
+      pid,
+      pgid: pid,
+      ppid: process.pid,
+      uid: process.geteuid!(),
+      executable: realpathSync(process.execPath),
+    });
+    expect(macProcessList()).toContainEqual({
+      pid,
+      ppid: process.pid,
+      uid: process.geteuid!(),
+      zombie: false,
+    });
+    if (!observed) throw new Error("missing fixture identity");
+    expect(macProcessArguments(observed)).toEqual([process.execPath, ...args]);
+    expect(() => macProcessArguments({ ...observed, startTime: "1:0" })).toThrow(
+      "process changed during argument observation",
+    );
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await exited;
+    expect(macProcessObservation(pid)).toBeNull();
+    expect(macProcessArguments(observed)).toBeNull();
+  });
+
+  it("does not mistake an empty argv[0] for padding or read past argc", async () => {
+    const child = spawn("/bin/zsh", ["-f", "-c", "exec -a '' /bin/sleep 30"], {
+      detached: true,
+      env: { AK_ARGV_FIXTURE: "--gemini-dir=/tmp/environment-is-not-an-argument" },
+      stdio: "ignore",
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const pid = child.pid!;
+    await until(() => macProcessObservation(pid)?.executable === "/bin/sleep");
+    const observed = macProcessObservation(pid);
+    if (!observed) throw new Error("missing fixture identity");
+    expect(macProcessArguments(observed)).toEqual(["", "30"]);
+  });
+
   it("ends a root whose child has exited without being reaped", async () => {
     // The shell starts a short-lived child and becomes `sleep`, which never waits for it: the
     // child ends up exited but not reaped. Claude Code is in this state for a moment after each

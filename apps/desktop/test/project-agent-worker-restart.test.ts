@@ -97,7 +97,7 @@ async function restart(service: OrchestrationService, name = "worker-1") {
 }
 
 describe("Project Agent Worker restart", () => {
-  it.each(["codex", "claude-code", "devin"])(
+  it.each(["codex", "claude-code", "devin", "antigravity"])(
     "binds a supported %s restart to the assigned session, revision and device",
     async (agent) => {
       const f = fixture(agent);
@@ -132,20 +132,17 @@ describe("Project Agent Worker restart", () => {
     },
   );
 
-  it.each(["deepseek-harness", "antigravity"])(
-    "does not dispatch a restart for an AgentKib-run %s Worker",
-    async (agent) => {
-      const f = fixture(agent);
-      const service = f.open();
-      await assign(service);
-      expect(await restart(service)).toEqual({
-        accepted: false,
-        controlOutcome: "not-dispatched",
-        reason: "worker-restart-unsupported",
-      });
-      expect(f.restart).not.toHaveBeenCalled();
-    },
-  );
+  it("does not dispatch a restart for an AgentKib-run DeepSeek Harness Worker", async () => {
+    const f = fixture("deepseek-harness");
+    const service = f.open();
+    await assign(service);
+    expect(await restart(service)).toEqual({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-restart-unsupported",
+    });
+    expect(f.restart).not.toHaveBeenCalled();
+  });
 
   it.each(["worker-restart-not-ready", "worker-restart-native-input-pending"])(
     "returns the Claude restart refusal %s without dispatching",

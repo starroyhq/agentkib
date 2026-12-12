@@ -1,19 +1,37 @@
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { nativeBindings } from "./native-files";
 
 type Identity = { pid: number; seconds: bigint; micros: bigint };
 export type MacOwnedExitEvidence = Array<[pid: number, seconds: string, micros: string]>;
-type ProcessInfo = { identity: Identity; parent: number; group: number; status: number };
+type ProcessInfo = {
+  identity: Identity;
+  parent: number;
+  uid: number;
+  group: number;
+  status: number;
+};
 const BSD_INFO_SIZE = 136;
 const MAX_PROCESSES = 4096;
 const SZOMB = 5;
 const SSTOP = 4;
+const PROCESS_SCAN_BUFFER_LIMIT = 4 * 1024 * 1024;
+const CTL_KERN = 1;
+const KERN_PROCARGS2 = 49;
 
 let api:
   | {
       info: (pid: number, flavor: number, arg: bigint, buffer: Buffer, size: number) => number;
       children: (pid: number, buffer: Buffer, size: number) => number;
       group: (type: number, group: number, buffer: Buffer, size: number) => number;
+      executable: (pid: number, buffer: Buffer, size: number) => number;
+      sysctl: (
+        mib: Buffer,
+        count: number,
+        output: Buffer | null,
+        length: Buffer,
+        input: null,
+        inputLength: number,
+      ) => number;
       errno: () => number;
       clearErrno: () => void;
     }
@@ -33,6 +51,10 @@ function procApi() {
     children: proc.func("int proc_listchildpids(int ppid, void *buffer, int buffersize)"),
     group: proc.func(
       "int proc_listpids(uint32_t type, uint32_t group, void *buffer, int buffersize)",
+    ),
+    executable: proc.func("int proc_pidpath(int pid, void *buffer, uint32_t size)"),
+    sysctl: system.func(
+      "int sysctl(int *name, unsigned int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen)",
     ),
     errno: () => ffi.decode(errnoAddress, "int"),
     clearErrno: () => ffi.encode(errnoAddress, "int", 0),
@@ -62,6 +84,7 @@ function info(pid: number): ProcessInfo | null {
   return {
     identity: { pid: foundPid, seconds, micros },
     parent,
+    uid: bytes.readUInt32LE(20),
     group: bytes.readUInt32LE(100),
     status,
   };
@@ -69,6 +92,152 @@ function info(pid: number): ProcessInfo | null {
 
 function sameIdentity(left: Identity, right: Identity): boolean {
   return left.pid === right.pid && left.seconds === right.seconds && left.micros === right.micros;
+}
+
+function readExecutableObservation(pid: number, checkOwner: boolean) {
+  const first = info(pid);
+  if (!first || (checkOwner && first.status === SZOMB)) return null;
+  const executable = Buffer.alloc(4096);
+  const size = procApi().executable(pid, executable, executable.length);
+  const end = executable.indexOf(0);
+  const latest = info(pid);
+  if (!latest || (checkOwner && latest.status === SZOMB)) return null;
+  if (
+    !sameIdentity(first.identity, latest.identity) ||
+    first.group !== latest.group ||
+    (checkOwner && (first.parent !== latest.parent || first.uid !== latest.uid)) ||
+    size <= 0 ||
+    end <= 0
+  )
+    throw new Error("process executable identity unavailable");
+  return {
+    identity: {
+      pid,
+      pgid: latest.group,
+      startTime: `${latest.identity.seconds}:${latest.identity.micros}`,
+      executable: executable.toString("utf8", 0, end),
+    },
+    ppid: latest.parent,
+    uid: latest.uid,
+  };
+}
+
+/** Kernel birth and executable identity, with a second read to reject a PID change in flight. */
+export function macProcessExecutableIdentity(pid: number) {
+  return readExecutableObservation(pid, false)?.identity ?? null;
+}
+
+/** A live process's identity, including its effective uid and current parent. */
+export function macProcessObservation(pid: number) {
+  const row = readExecutableObservation(pid, true);
+  return row ? { ...row.identity, ppid: row.ppid, uid: row.uid } : null;
+}
+
+export function macProcessList() {
+  if (process.platform !== "darwin") throw new Error("process enumeration unavailable");
+  const output = execFileSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,stat=,uid="], {
+    encoding: "utf8",
+    env: { LC_ALL: "C" },
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 1500,
+    maxBuffer: PROCESS_SCAN_BUFFER_LIMIT,
+  });
+  const seen = new Set<number>();
+  const rows = output
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const match = /^\s*(\d+)\s+(\d+)\s+([HIRSTUZ?][A-Za-z+<>]*)\s+(-?\d+)\s*$/.exec(line);
+      if (!match) throw new Error("invalid process list");
+      const [, rawPid, rawParent, state, rawUid] = match;
+      const [pid, ppid, uid] = [Number(rawPid), Number(rawParent), Number(rawUid)];
+      // Darwin ps renders the uid_t as signed, including -2 for nobody.
+      if (
+        pid < 1 ||
+        pid > 0x7fffffff ||
+        ppid > 0x7fffffff ||
+        uid < -0x80000000 ||
+        uid > 0xffffffff ||
+        seen.has(pid)
+      )
+        throw new Error("invalid process list");
+      seen.add(pid);
+      return { pid, ppid, uid: uid >>> 0, zombie: state!.startsWith("Z") };
+    });
+  if (!seen.has(process.pid)) throw new Error("incomplete process list");
+  return rows;
+}
+
+function decodeProcessArguments(bytes: Buffer): string[] {
+  if (bytes.length < 5) throw new Error("invalid process arguments");
+  const count = bytes.readInt32LE();
+  const pathEnd = bytes.indexOf(0, 4);
+  if (pathEnd < 5) throw new Error("invalid process arguments");
+  // XNU pads the exec path to a pointer-width boundary before the argv strings. The returned
+  // leading argc remains four bytes. Skipping every NUL would swallow an empty first argument.
+  const pathBytes = pathEnd + 1 - 4; // omit the leading argc and include the terminator
+  let offset = 4 + Math.ceil(pathBytes / 8) * 8;
+  if (
+    count < 1 ||
+    count > bytes.length - offset ||
+    bytes.subarray(pathEnd, offset).some((byte) => byte !== 0)
+  )
+    throw new Error("invalid process arguments");
+  const decoder = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
+  const args: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const end = bytes.indexOf(0, offset);
+    if (end === -1) throw new Error("invalid process arguments");
+    args.push(decoder.decode(bytes.subarray(offset, end)));
+    offset = end + 1;
+  }
+  return args;
+}
+
+type MacProcessObservation = NonNullable<ReturnType<typeof macProcessObservation>>;
+
+function verifyArgumentOwner(expected: MacProcessObservation): boolean {
+  const current = macProcessObservation(expected.pid);
+  if (!current) return false;
+  if (
+    current.startTime !== expected.startTime ||
+    current.executable !== expected.executable ||
+    current.pgid !== expected.pgid ||
+    current.ppid !== expected.ppid ||
+    current.uid !== expected.uid
+  )
+    throw new Error("process changed during argument observation");
+  return true;
+}
+
+/** ps identifies candidate PIDs, but flattens spaces between argv entries. Query XNU for
+ * NUL-delimited argv and verify that the PID still names the same process around the read. */
+export function macProcessArguments(expected: MacProcessObservation): string[] | null {
+  if (!verifyArgumentOwner(expected)) return null;
+  const { sysctl } = procApi();
+  const mib = Buffer.alloc(12);
+  mib.writeInt32LE(CTL_KERN);
+  mib.writeInt32LE(KERN_PROCARGS2, 4);
+  mib.writeInt32LE(expected.pid, 8);
+  const length = Buffer.alloc(8);
+  const sized = sysctl(mib, 3, null, length, null, 0);
+  const size = Number(length.readBigUInt64LE());
+  if (sized !== 0 || size < 5 || size > PROCESS_SCAN_BUFFER_LIMIT) {
+    if (!verifyArgumentOwner(expected)) return null;
+    throw new Error("process arguments unavailable");
+  }
+
+  const bytes = Buffer.alloc(size);
+  try {
+    const read = sysctl(mib, 3, bytes, length, null, 0);
+    if (!verifyArgumentOwner(expected)) return null;
+    const used = Number(length.readBigUInt64LE());
+    if (read !== 0 || used > size) throw new Error("process arguments unavailable");
+    return decodeProcessArguments(bytes.subarray(0, used));
+  } finally {
+    // The raw response can contain environment variables after argv.
+    bytes.fill(0);
+  }
 }
 
 function alive(identity: Identity): boolean {

@@ -30,12 +30,22 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.38.3 更新
+## 0.39.0 更新
+
+- 在 macOS 上，Antigravity App 保持打开时，也可以把 AgentKib 新建的 Antigravity 会话指派为 Worker。每个 Worker 各自显示进度。
+- 桌面 Worker 抽屉在悬停或聚焦时显示行操作，并可定位主控。「文件与产物」从会话顶栏最右侧的右侧栏按钮打开。
+- Devin 会话中的粘贴图片显示为缩略图，Worker 汇报经待发队列送达后仍显示为汇报卡片。
+
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0390)。
+
+<details><summary>0.38.3 更新</summary>
 
 - 使用 ChatGPT 账号登录的 Codex Worker 恢复可派工，CLI 的路由通知不再作废有效账户。
 - Worker 显示名去重在桌面和配对 Web 行为一致。
 
 详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0383)。
+
+</details>
 
 <details><summary>0.38.2 更新</summary>
 

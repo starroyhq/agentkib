@@ -83,6 +83,7 @@ describe("session transcript render errors", () => {
     const before = screen.getByText("Message before");
     const after = screen.getByText("Message after");
     const plaintext = screen.getByText(/\*\*Fixture message\*\*/);
+    expect(plaintext).toHaveClass("select-text");
     expect(plaintext.textContent).toBe(brokenText);
     expect(plaintext.querySelector("a, em, button")).toBeNull();
     expect(before.closest("article")).toBe(plaintext.closest("article"));
@@ -104,6 +105,18 @@ describe("session transcript render errors", () => {
     expect(screen.getByText("New message")).toBeVisible();
     expect(screen.getByText(/\*\*Fixture message\*\*/)).toBe(plaintext);
     expect(diagnostic).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers the visible text of a Claude progress update", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const update: ConversationEvent = {
+      ...message("update", brokenText),
+      message_phase: "commentary",
+      claude_update_summary: true,
+    };
+    render(<SessionTranscript {...props} events={[update, message("answer", "Final answer")]} />);
+    expect(screen.getByText(/\*\*Fixture message\*\*/).textContent).toBe(brokenText);
+    expect(screen.getByText("Final answer")).toBeVisible();
   });
 
   it("keeps native user message metadata out of the plaintext fallback", () => {

@@ -30,7 +30,7 @@ export function PlainTextMessage({
   return (
     <p
       data-event-id={eventId}
-      className={`m-0 min-w-0 max-w-full whitespace-pre-wrap break-words ${text ? "" : "text-muted-foreground"}`}
+      className={`m-0 min-w-0 max-w-full select-text whitespace-pre-wrap break-words ${text ? "" : "text-muted-foreground"}`}
     >
       {text || transcriptProcessCopy(locale).messageUnavailable}
     </p>

@@ -482,8 +482,7 @@ function PlainTextMessageRows({ events, locale }: Pick<MessageRowsProps, "events
         typeof event.content === "string" &&
         !event.questionnaire &&
         !event.worker_reports &&
-        !event.worker_dispatch &&
-        !isClaudeUpdateSummary(event),
+        !event.worker_dispatch,
     )
     .map(messageBody)
     .filter((body) => body.trim())

@@ -208,7 +208,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       withSlotCustody: (slotId, nativeId, run) =>
         this.#shared
           .connection(host.sessions.antigravityControlExecutable())
-          ?.owner.withSlotCustody(slotId, nativeId, run),
+          ?.owner.withDeletionCustody(slotId, nativeId, run),
       runner: (id) => this.#runners.get(id),
       forgetRunner: (id, record) => {
         if (this.#runners.get(id) !== record) return;

@@ -13,6 +13,10 @@ import { AntigravityHistory } from "../../../packages/backend/src/agents/antigra
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
+import {
+  beginSharedSlotLease,
+  readSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
 import { Commands } from "../../../packages/backend/src/commands";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
@@ -283,6 +287,16 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    leaveStaleIntent: (slotId: string) => {
+      const request = {
+        authBase: path.join(home, ".gemini"),
+        slotId,
+        hostInstanceId: "interrupted-host",
+        bindingHostId: hostId,
+      };
+      expect(beginSharedSlotLease(data, request).status).toBe("reserved");
+      return () => readSharedSlotLease(data, request.authBase);
+    },
     reuseNextNativeId: (id: string) => {
       nextNativeId = id;
     },
@@ -405,6 +419,36 @@ it("registers both Workers before their first prompt and closes or restarts only
       .filter(({ method }) => method === "session/resume")
       .map(({ params }) => params.sessionId),
   ).toEqual([bId]);
+});
+
+it("lets explicit deletion settle a stale intent without reopening the shared session", async () => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  const nativeId = f.nativeId(created.sessionId);
+  const active = f.binding(created.sessionId);
+  if (active.status !== "active" || !active.binding.slotId)
+    throw new Error("expected a shared binding");
+  f.confirmExit();
+  const readLease = f.leaveStaleIntent(active.binding.slotId);
+  expect(readLease()?.state).toBe("intent");
+  const live = await f.live(created.sessionId);
+
+  await expect(
+    f.web.antigravitySessionProvider().managedDelete!({
+      operation: "delete",
+      sessionId: created.sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(readLease()).toMatchObject({ state: "retired", process: null });
+  expect(f.binding(created.sessionId).status).toBe("retired");
+  expect(f.hasTrajectory(nativeId)).toBe(true);
+  expect(f.launches()).toBe(1);
 });
 
 it("refuses a native ID reused by session/new before sending its first prompt", async () => {

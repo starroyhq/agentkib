@@ -166,6 +166,14 @@ export class AntigravitySharedProcess {
   }
 
   withSlotCustody<T>(slotId: string, nativeId: string, run: () => T): T {
+    return this.#withSlotCustody(slotId, nativeId, run, false);
+  }
+
+  withDeletionCustody<T>(slotId: string, nativeId: string, run: () => T): T {
+    return this.#withSlotCustody(slotId, nativeId, run, true);
+  }
+
+  #withSlotCustody<T>(slotId: string, nativeId: string, run: () => T, explicitDelete: boolean): T {
     if (this.#uncertain || this.#starting) throw unavailable();
     const { authBase, bindingHostId, dataDir } = this.options;
     const current = this.#current;
@@ -181,12 +189,19 @@ export class AntigravitySharedProcess {
     }
     const { unlock } = this.host.lock(authBase, dataDir);
     try {
+      if (reusableSharedSlot(dataDir, authBase, bindingHostId) !== slotId) throw unavailable();
+      const lease = readSharedSlotLease(dataDir, authBase);
+      if (lease?.state === "retired") return run();
+      // Only the authorized delete path may clear an exact intent within the held lock.
       if (
-        reusableSharedSlot(dataDir, authBase, bindingHostId) !== slotId ||
-        readSharedSlotLease(dataDir, authBase)?.state !== "retired"
+        explicitDelete &&
+        lease?.state === "intent" &&
+        lease.slotId === slotId &&
+        lease.bindingHostId === bindingHostId &&
+        retireSharedSlotLease(dataDir, lease, this.host.now())
       )
-        throw unavailable();
-      return run();
+        return run();
+      throw unavailable();
     } finally {
       unlock();
     }

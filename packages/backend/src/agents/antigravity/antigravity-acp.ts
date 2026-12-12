@@ -392,6 +392,10 @@ export class AntigravityAcp {
   get unconfirmedCreate(): boolean {
     return this.#newUnconfirmed;
   }
+  /** Tool histories that cannot be reclaimed while retaining their replay fence. */
+  get sharedNeedsIdleRecycle(): boolean {
+    return this.#shared?.needsIdleRecycle === true;
+  }
   initialize(): Promise<AcpId> {
     return this.#serialize(async () => {
       if (this.#initialized) throw new Error("ACP initialize already sent");
@@ -474,13 +478,9 @@ export class AntigravityAcp {
   ): Promise<AcpId> {
     return this.#serialize(() => {
       this.#ready();
-      if (
-        this.#shared &&
-        (this.#newUnconfirmed ||
-          [...this.#pending.values()].some(({ method }) => method === "session/new"))
-      )
+      if (this.#shared && (this.#newUnconfirmed || this.#sharedCreatePending()))
         throw new AcpUndispatchedError("operation-busy");
-      this.#shared?.assertCapacity();
+      this.#checkSharedCapacity();
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, beforeDispatch);
     });
   }
@@ -516,6 +516,7 @@ export class AntigravityAcp {
       const phase = this.#shared?.phase(value);
       if (phase === "closing" || phase === "attaching" || phase === "attached")
         throw new AcpUndispatchedError("session-unavailable");
+      if (phase === "detached") this.#checkSharedCapacity(this.#sharedCreatePending() ? 2 : 1);
       return this.#request(
         method,
         { sessionId: value, cwd: absolute(cwd), mcpServers },
@@ -843,6 +844,22 @@ export class AntigravityAcp {
     return [...this.#pending.values()].some(
       (entry) => entry.sessionId === sessionId && entry.method === method,
     );
+  }
+  #sharedCreatePending() {
+    return [...this.#pending.values()].some(({ method }) => method === "session/new");
+  }
+  #checkSharedCapacity(required = 1) {
+    this.#shared?.assertCapacity((session) => {
+      if (
+        this.#commands.count(session) ||
+        [...this.#pending.values()].some(({ sessionId }) => sessionId === session) ||
+        [...this.#permissions.values()].some(({ sessionId }) => sessionId === session) ||
+        [...this.#retiredPrompts.values()].includes(session)
+      )
+        return false;
+      this.#cancelled.delete(session);
+      return true;
+    }, required);
   }
   #acceptUpdate(session: string, update: Record<string, unknown>) {
     const shared = this.#shared!;

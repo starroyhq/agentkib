@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -231,7 +231,13 @@ it("shares concurrent attach and restarts only the requested session while its p
 
 it("recovers from an unknown create only after peer work finishes and child exit is proven", async () => {
   const f = fixture();
-  const a = await f.processOwner.connect(f.target("A"));
+  const settled = Promise.withResolvers<AcpEvent>();
+  const a = await f.processOwner.connect({
+    ...f.target("A"),
+    onEvent: (event) => {
+      if (event.type === "response" && event.method === "session/prompt") settled.resolve(event);
+    },
+  });
   const request = await a.prompt("keep the original turn alive");
   f.omitCreateReply();
   await expect(f.processOwner.create(f.target("unused"))).rejects.toThrow(
@@ -241,20 +247,14 @@ it("recovers from an unknown create only after peer work finishes and child exit
     reason: "operation-busy",
   });
   expect(f.client.transportOpen).toBe(true);
-  await a.restart();
-  expect(f.launch.spawn).toHaveBeenCalledOnce();
-  const next = await a.prompt("only the explicit restart may end the old turn");
+  expect(f.processOwner.retireIfUnused()).toBe(false);
   f.reply(request);
-  f.reply(next);
-  await vi.waitFor(() =>
-    expect(f.events).toContainEqual(
-      expect.objectContaining({
-        type: "response",
-        id: next,
-        sessionId: "A",
-      }),
-    ),
-  );
+  await expect(settled.promise).resolves.toMatchObject({
+    type: "response",
+    id: request,
+    sessionId: "A",
+  });
+  expect(f.client.transportOpen).toBe(true);
   await a.close();
   expect(f.client.transportOpen).toBe(false);
   expect(f.trace).toEqual(["spawn"]);
@@ -268,6 +268,28 @@ it("recovers from an unknown create only after peer work finishes and child exit
   expect(replacement.lease.leaseEpoch).toBe(a.lease.leaseEpoch + 1);
   expect(f.launch.spawn).toHaveBeenCalledTimes(2);
   expect(f.frames.filter(({ method }) => method === "session/new")).toHaveLength(2);
+  await replacement.close();
+  f.processOwner.retireIfUnused();
+  f.exit();
+});
+
+it("waits for the last reference before recycling a saturated tool history", async () => {
+  const f = fixture();
+  const a = await f.processOwner.connect(f.target("A"));
+  vi.spyOn(f.client, "sharedNeedsIdleRecycle", "get").mockReturnValue(true);
+  const b = await f.processOwner.create(f.target("B"));
+  await a.close();
+  expect(f.client.transportOpen).toBe(true);
+  expect(f.launch.spawn).toHaveBeenCalledOnce();
+
+  await b.close();
+  expect(f.client.transportOpen).toBe(false);
+  await expect(f.processOwner.create(f.target("replacement"))).rejects.toMatchObject({
+    reason: "operation-busy",
+  });
+  f.exit();
+  const replacement = await f.processOwner.create(f.target("replacement"));
+  expect(replacement.lease.leaseEpoch).toBe(a.lease.leaseEpoch + 1);
   await replacement.close();
   f.processOwner.retireIfUnused();
   f.exit();
@@ -345,6 +367,93 @@ it("does not spawn on an indeterminate old identity or an unconfirmed intent", a
   expect(intent.status).toBe("reserved");
   await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
   expect(f.launch.spawn).not.toHaveBeenCalled();
+});
+
+it("checks a retired live process before it can start a successor", async () => {
+  const f = fixture();
+  const prior = f.oldLease();
+  renameSync(prior.authBase, path.join(f.options.dataDir, "moved-auth"));
+  expect(retireSharedSlotLease(f.options.dataDir, { ...prior, state: "active" })).toBe(true);
+  mkdirSync(prior.authBase);
+  vi.mocked(f.launch.terminate).mockResolvedValueOnce(false);
+  await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+
+  vi.mocked(f.launch.terminate).mockImplementationOnce(async () => {
+    expect(f.launch.spawn).not.toHaveBeenCalled();
+    expect(readSharedSlotLease(f.options.dataDir, prior.authBase)).toMatchObject({
+      leaseEpoch: prior.leaseEpoch,
+      state: "retired",
+      process: f.identity,
+    });
+    return true;
+  });
+  const connection = await f.processOwner.connect(f.target("A"));
+  expect(f.launch.terminate).toHaveBeenCalledTimes(2);
+  expect(connection.lease.leaseEpoch).toBe(prior.leaseEpoch + 1);
+  await connection.close();
+  f.exit();
+});
+
+it("does not kill a reused PID on a retired lease, and rejects an unreadable identity", async () => {
+  const f = fixture();
+  const prior = f.oldLease();
+  expect(retireSharedSlotLease(f.options.dataDir, { ...prior, state: "active" })).toBe(true);
+  vi.mocked(f.launch.inspect).mockImplementationOnce(() => {
+    throw new Error("unavailable");
+  });
+  await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+  vi.mocked(f.launch.inspect).mockReturnValueOnce({
+    kind: "live",
+    ...f.identity,
+    startTime: "reused",
+    executable: f.options.executable,
+  });
+
+  const connection = await f.processOwner.connect(f.target("A"));
+  expect(f.launch.inspect).toHaveBeenCalledWith(f.identity.pid);
+  expect(f.launch.terminate).not.toHaveBeenCalled();
+  expect(connection.lease.leaseEpoch).toBe(prior.leaseEpoch + 1);
+  await connection.close();
+  f.exit();
+});
+
+it.each([false, true])(
+  "explicitly abandons an exact intent with root missing=%s",
+  async (missing) => {
+    const f = fixture();
+    const prior = f.oldLease(false);
+    await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+    expect(f.launch.spawn).not.toHaveBeenCalled();
+    if (missing) renameSync(prior.authBase, path.join(f.options.dataDir, "moved-auth"));
+
+    expect(f.processOwner.abandonIntent({ ...prior, leaseEpoch: prior.leaseEpoch + 1 })).toBe(
+      false,
+    );
+    expect(f.processOwner.abandonIntent(prior)).toBe(true);
+    expect(f.processOwner.abandonIntent(prior)).toBe(false);
+    expect(readSharedSlotLease(f.options.dataDir, prior.authBase)).toMatchObject({
+      state: "retired",
+      process: null,
+    });
+    if (missing) mkdirSync(prior.authBase);
+    const connection = await f.processOwner.connect(f.target("A"));
+    expect(connection.lease.leaseEpoch).toBe(prior.leaseEpoch + 1);
+    expect(f.processOwner.abandonIntent(connection.lease)).toBe(false);
+    await connection.close();
+    f.exit();
+  },
+);
+
+it("preserves the explicit intent when the auth lock is busy", () => {
+  const f = fixture();
+  const prior = f.oldLease(false);
+  vi.mocked(f.launch.lock).mockImplementationOnce(() => {
+    throw new Error("operation-busy");
+  });
+  expect(() => f.processOwner.abandonIntent(prior)).toThrow("operation-busy");
+  expect(readSharedSlotLease(f.options.dataDir, prior.authBase)).toMatchObject({ state: "intent" });
 });
 
 it("does not initialize a fresh slot for a request naming an unattested old slot", async () => {

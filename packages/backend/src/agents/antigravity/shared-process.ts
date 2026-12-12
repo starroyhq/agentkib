@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { acpObject } from "../../acp-json";
 import { canonicalize } from "../../paths";
 import {
@@ -97,6 +98,30 @@ export class AntigravitySharedProcess {
 
   get hasProcess(): boolean {
     return !!this.#starting || !!this.#current || this.#uncertain;
+  }
+
+  /** Explicit recovery only. An intent has no identity with which to prove exit. */
+  abandonIntent(expected: SharedSlotLeaseHandle): boolean {
+    const { dataDir, authBase } = this.options;
+    if (expected.authBase !== authBase || this.hasProcess) return false;
+    const evidence = readSharedSlotLease(dataDir, authBase, { allowUnsettledRoot: true });
+    if (evidence?.state !== "intent") return false;
+    let unlock: (() => void) | undefined;
+    let missing = false;
+    try {
+      lstatSync(authBase);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      missing = true;
+    }
+    // A vanished root cannot supply a live lock. The ledger transaction still
+    // checks the exact handle before retiring; no process is inferred from intent.
+    if (!missing) unlock = this.host.lock(authBase, dataDir);
+    try {
+      return retireSharedSlotLease(dataDir, { ...expected, state: "intent" }, this.host.now());
+    } finally {
+      unlock?.();
+    }
   }
 
   beforeLoginRetirement = (): (() => void) | undefined => {
@@ -260,12 +285,16 @@ export class AntigravitySharedProcess {
       return await run();
     } finally {
       connection.operations--;
-      this.#retireAfterUnknownCreate(connection);
+      this.#retireWhenUnusable(connection);
     }
   }
 
-  #retireAfterUnknownCreate(connection: Connection) {
-    if (connection.client.unconfirmedCreate && connection.refs.size === 0) this.retireIfUnused();
+  #retireWhenUnusable(connection: Connection) {
+    if (
+      connection === this.#current &&
+      (connection.client.unconfirmedCreate || connection.client.sharedNeedsIdleRecycle)
+    )
+      this.retireIfUnused();
   }
 
   async #request(connection: Connection, send: () => Promise<AcpId>): Promise<unknown> {
@@ -314,7 +343,7 @@ export class AntigravitySharedProcess {
             // Projection failures are local to the session that owns the event.
           }
         }
-        this.#retireAfterUnknownCreate(connection);
+        this.#retireWhenUnusable(connection);
       }
     } catch {
       this.#shutdown(connection);
@@ -377,10 +406,11 @@ export class AntigravitySharedProcess {
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
       if (previous?.state === "intent") throw unavailable();
-      if (previous?.state === "active") {
+      if (previous?.process) {
         const observed = this.host.inspect(previous.process.pid);
         if (observed.kind === "live" && observed.startTime === previous.process.startTime) {
           if (
+            observed.pid !== previous.process.pid ||
             observed.pgid !== previous.process.pgid ||
             observed.executable !== executable ||
             !(await this.host.terminate(previous.process, this.options))
@@ -392,7 +422,11 @@ export class AntigravitySharedProcess {
           !(await this.host.terminate(previous.process, this.options))
         )
           throw unavailable();
-        if (!retireSharedSlotLease(dataDir, previous, this.host.now())) throw unavailable();
+        if (
+          previous.state === "active" &&
+          !retireSharedSlotLease(dataDir, previous, this.host.now())
+        )
+          throw unavailable();
       }
       const lastLease = readSharedSlotLease(dataDir, authBase);
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);
@@ -461,6 +495,7 @@ export class AntigravitySharedProcess {
     } catch {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
+      // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = true;
       throw unavailable();
     }

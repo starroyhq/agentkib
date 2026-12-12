@@ -10,7 +10,10 @@ import {
   MacOwnedProcessTree,
   macOwnedExitConfirmed,
   macOwnedGroupRemainders,
+  macProcessArguments,
   macProcessExecutableIdentity,
+  macProcessList,
+  macProcessObservation,
   stopMacOwnedGroupRemainders,
 } from "../../../packages/backend/src/mac-owned-process-tree";
 import {
@@ -115,6 +118,67 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     expect(running(child.pid!)).toBe(true);
     expect(await terminateOwnedAntigravityGroup(observed, executable)).toBe(true);
     await exited;
+  });
+
+  it("keeps original argument boundaries in a live same-user process", async () => {
+    const args = [
+      "-e",
+      "setInterval(() => {}, 10000)",
+      "--",
+      "",
+      "--gemini-dir",
+      "/tmp/example auth",
+      "not-a-flag --gemini-dir /tmp/not-a-root",
+      "--gemini-dir=/tmp/other auth",
+      "",
+    ];
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      env: { AK_ARGV_FIXTURE: "--gemini-dir=/tmp/environment-is-not-an-argument" },
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const pid = child.pid!;
+    const observed = macProcessObservation(pid);
+    expect(observed).toMatchObject({
+      pid,
+      pgid: pid,
+      ppid: process.pid,
+      uid: process.geteuid!(),
+      executable: realpathSync(process.execPath),
+    });
+    expect(macProcessList()).toContainEqual({
+      pid,
+      ppid: process.pid,
+      uid: process.geteuid!(),
+      zombie: false,
+    });
+    if (!observed) throw new Error("missing fixture identity");
+    expect(macProcessArguments(observed)).toEqual([process.execPath, ...args]);
+    expect(() => macProcessArguments({ ...observed, startTime: "1:0" })).toThrow(
+      "process changed during argument observation",
+    );
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await exited;
+    expect(macProcessObservation(pid)).toBeNull();
+    expect(macProcessArguments(observed)).toBeNull();
+  });
+
+  it("does not mistake an empty argv[0] for padding or read past argc", async () => {
+    const child = spawn("/bin/zsh", ["-f", "-c", "exec -a '' /bin/sleep 30"], {
+      detached: true,
+      env: { AK_ARGV_FIXTURE: "--gemini-dir=/tmp/environment-is-not-an-argument" },
+      stdio: "ignore",
+    });
+    started.push(child);
+    await once(child, "spawn");
+    const pid = child.pid!;
+    await until(() => macProcessObservation(pid)?.executable === "/bin/sleep");
+    const observed = macProcessObservation(pid);
+    if (!observed) throw new Error("missing fixture identity");
+    expect(macProcessArguments(observed)).toEqual(["", "30"]);
   });
 
   it("ends a root whose child has exited without being reaped", async () => {

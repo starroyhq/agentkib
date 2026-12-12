@@ -1,5 +1,13 @@
 // @vitest-environment node
-import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -13,6 +21,7 @@ import {
   AntigravitySharedProcess,
   type AntigravitySharedProcessHost,
 } from "../../../packages/backend/src/agents/antigravity/shared-process";
+import { acquireAntigravityAuthOwnershipLease } from "../../../packages/backend/src/agents/antigravity/shared-process-ownership";
 import {
   activateSharedSlotLease,
   beginSharedSlotLease,
@@ -61,7 +70,13 @@ function fixture(promptTimeout?: number) {
     });
   let time = 0;
   const launch: AntigravitySharedProcessHost = {
-    lock: vi.fn(() => () => trace.push("unlock")),
+    lock: vi.fn(() => ({
+      ownershipExisted: false,
+      unlock: () => {
+        trace.push("unlock");
+      },
+    })),
+    scanOwnership: vi.fn(),
     inspect: vi.fn(() => ({ kind: "live", ...identity, executable: options.executable })),
     terminate: vi.fn(async () => true),
     now: () => time,
@@ -125,8 +140,8 @@ function fixture(promptTimeout?: number) {
     workspace,
     onEvent: (event: AcpEvent) => events.push(event),
   });
-  const oldLease = (active = true) => {
-    const row = beginSharedSlotLease(dataDir, old);
+  const oldLease = (active = true, recordedAt?: number) => {
+    const row = beginSharedSlotLease(dataDir, old, recordedAt);
     if (row.status !== "reserved") throw new Error("fixture could not reserve prior lease");
     if (active) expect(activateSharedSlotLease(dataDir, row.lease, identity)).toBe(true);
     return row.lease;
@@ -185,6 +200,7 @@ it("shares concurrent attach and restarts only the requested session while its p
     f.processOwner.connect(f.target("B")),
   ]);
   expect(f.launch.spawn).toHaveBeenCalledOnce();
+  expect(f.launch.scanOwnership).not.toHaveBeenCalled();
   expect(f.states).toEqual(new Set(["A", "B"]));
   const aRequest = await a.prompt("A has a pending turn");
   f.permission("A", 501n);
@@ -490,5 +506,129 @@ it("waits for verified orphan exit before replacement and spaces replacement lau
     state: "active",
     leaseEpoch: replacement.lease.leaseEpoch,
   });
+  f.exit();
+});
+
+it.skipIf(process.platform !== "darwin").each([
+  ["after takeover", "takeover"],
+  ["after recreating the data directory", "recreated"],
+])("scans under the root lock before reserving a lease %s", async (_label, state) => {
+  const f = fixture();
+  const { authBase } = f.options;
+  // Keep the auth root alongside the mutable data directory.
+  const dataDir = path.join(f.options.dataDir, "data");
+  mkdirSync(dataDir);
+  const initial = acquireAntigravityAuthOwnershipLease(authBase, dataDir);
+  expect(initial.ownershipExisted).toBe(false);
+  initial.unlock();
+  if (state === "takeover") {
+    // The archived marker is the final state produced by the takeover transaction.
+    mkdirSync(path.join(authBase, ".agentkib", `takeover-${"a".repeat(64)}-12345`));
+  } else {
+    rmSync(dataDir, { recursive: true });
+    mkdirSync(dataDir);
+  }
+  const processOwner = new AntigravitySharedProcess({ ...f.options, dataDir }, f.launch);
+  vi.mocked(f.launch.lock).mockImplementation((auth, data) => {
+    const ownership = acquireAntigravityAuthOwnershipLease(auth, data);
+    return {
+      ownershipExisted: ownership.ownershipExisted,
+      unlock: () => {
+        f.trace.push("unlock");
+        ownership.unlock();
+      },
+    };
+  });
+  vi.mocked(f.launch.spawn).mockImplementation(async () => {
+    f.trace.push("spawn");
+    expect(readSharedSlotLease(dataDir, authBase)?.state).toBe("intent");
+    throw new Error("stop after verifying the first spawn");
+  });
+  vi.mocked(f.launch.scanOwnership).mockImplementation(() => {
+    expect(f.trace).toEqual([]);
+    expect(readSharedSlotLease(dataDir, authBase)).toBeNull();
+    expect(() => acquireAntigravityAuthOwnershipLease(authBase, dataDir)).toThrow(
+      "session-managed-by-another-runtime",
+    );
+    f.trace.push("scan");
+    throw new Error("session-unavailable");
+  });
+  await expect(processOwner.create(f.target("blocked"))).rejects.toMatchObject({
+    reason: "session-unavailable",
+  });
+  expect(f.trace).toEqual(["scan", "unlock"]);
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+  expect(readSharedSlotLease(dataDir, authBase)).toBeNull();
+  vi.mocked(f.launch.scanOwnership).mockImplementation(() => {
+    f.trace.push("scan");
+  });
+  await expect(processOwner.create(f.target("retry"))).rejects.toMatchObject({
+    reason: "session-unavailable",
+  });
+  expect(f.trace).toEqual(["scan", "unlock", "scan", "spawn", "unlock"]);
+  expect(f.launch.spawn).toHaveBeenCalledOnce();
+});
+
+it("scans a ledger without trustworthy identity and still preserves corrupt evidence", async () => {
+  const f = fixture();
+  vi.mocked(f.launch.lock).mockReturnValue({
+    ownershipExisted: true,
+    unlock: () => {
+      f.trace.push("unlock");
+    },
+  });
+  f.oldLease();
+  const ledger = path.join(f.options.dataDir, "codex-managed", "executions.sqlite");
+  writeFileSync(ledger, "corrupt ledger");
+  await expect(f.processOwner.create(f.target("blocked"))).rejects.toMatchObject({
+    reason: "session-unavailable",
+  });
+  expect(f.launch.scanOwnership).toHaveBeenCalledOnce();
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+  expect(f.trace).toEqual(["unlock"]);
+  expect(readFileSync(ledger, "utf8")).toBe("corrupt ledger");
+});
+
+it("scans an abandoned intent without process identity after the spawn spacing wait", async () => {
+  const f = fixture();
+  const intent = f.oldLease(false, 0);
+  expect(retireSharedSlotLease(f.options.dataDir, { ...intent, state: "intent" }, 500)).toBe(true);
+  vi.mocked(f.launch.lock).mockReturnValue({
+    ownershipExisted: true,
+    unlock: () => {
+      f.trace.push("unlock");
+    },
+  });
+  let scanEvidence: unknown;
+  let waited = false;
+  vi.mocked(f.launch.scanOwnership).mockImplementation(() => {
+    waited = vi.mocked(f.launch.wait).mock.lastCall?.[0] === 15_500;
+    scanEvidence = readSharedSlotLease(f.options.dataDir, f.options.authBase);
+    throw new Error("session-unavailable");
+  });
+  await expect(f.processOwner.create(f.target("blocked"))).rejects.toMatchObject({
+    reason: "session-unavailable",
+  });
+  expect(f.launch.scanOwnership).toHaveBeenCalledOnce();
+  expect(waited).toBe(true);
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+  expect(scanEvidence).toMatchObject({ leaseEpoch: intent.leaseEpoch, state: "retired" });
+  expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toEqual(scanEvidence);
+});
+
+it("keeps the existing process-identity recovery route without scanning", async () => {
+  const f = fixture();
+  vi.mocked(f.launch.lock).mockReturnValue({
+    ownershipExisted: true,
+    unlock: () => {
+      f.trace.push("unlock");
+    },
+  });
+  f.oldLease();
+  const reference = await f.processOwner.create(f.target("usual"));
+  expect(f.launch.terminate).toHaveBeenCalledOnce();
+  expect(f.launch.scanOwnership).not.toHaveBeenCalled();
+  await reference.close();
+  f.processOwner.retireIfUnused();
   f.exit();
 });

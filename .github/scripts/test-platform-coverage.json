@@ -4,6 +4,7 @@
   ".github/scripts/claude-bridge-compatibility.test.mjs": {"jobs": ["macos", "claude-compatibility"]},
   ".github/scripts/claude-long-lead-fixture.test.mjs": {"jobs": ["helpers"]},
   ".github/scripts/claude-loopback.test.mjs": {"jobs": ["helpers", "macos"]},
+  ".github/scripts/dsh-bridge-compatibility.test.mjs": {"jobs": ["macos"]},
   ".github/scripts/headless-powershell.test.mjs": {"jobs": ["windows-helpers"]},
   ".github/scripts/windows-file-removal-diagnostics.test.mjs": {"jobs": ["helpers", "windows-helpers"], "prerequisites": {"skip": "windows-helpers"}},
   ".github/scripts/windows-installer-policy.test.mjs": {"jobs": ["helpers", "windows-installer"], "prerequisites": {"process.env.AGENTKIB_REQUIRE_NSIS_TESTS !== \"1\"": "windows-installer", "!compiler": "windows-installer", "!canExecuteNsis": "windows-installer"}},

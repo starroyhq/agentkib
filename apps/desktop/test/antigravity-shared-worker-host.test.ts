@@ -610,6 +610,66 @@ it("reads the idle session through the shared transport while leaving the runnin
   expect(f.launches()).toBe(1);
 });
 
+it("dispatches the first task to B after its history refresh restores the same control state", async () => {
+  const f = fixture(false, true);
+  const [a, b] = [await f.create(), await f.create()];
+  expect([a, b]).toMatchObject([{ accepted: true }, { accepted: true }]);
+  const bId = f.nativeId(b.sessionId);
+  const idle = Promise.withResolvers<void>();
+  const aIdle = Promise.withResolvers<void>();
+  f.publish.mockImplementation((id, type, _payload, live) => {
+    if (type !== "snapshot" || live.status !== "idle") return;
+    if (id === b.sessionId) idle.resolve();
+    if (id === a.sessionId) aIdle.resolve();
+  });
+  const priorTurn = await f.live(b.sessionId);
+  expect(priorTurn.status).toBe("running");
+  f.done(bId);
+  await idle.promise;
+  const sampled = await f.web.projectAgentWorkerSendLive(b.sessionId);
+  const request = {
+    operation: "send",
+    sessionId: b.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: sampled.runtimeBootId,
+    expectedRevision: sampled.revision,
+    experimentalEnabled: true,
+    text: "Synthetic first delegated task for B",
+  };
+
+  // The UI opens B after the dispatch snapshot and restores its settings before admission.
+  await expect(f.readers.events({ sessionId: b.sessionId, limit: 10 })).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
+  f.done(f.nativeId(a.sessionId));
+  await aIdle.promise;
+  const revalidate = vi.fn();
+  const delegated = { delegated: true, beforeWorkerDispatch: revalidate };
+  await expect(
+    f.web.managedControl(
+      { ...request, requestId: randomUUID(), expectedRevision: priorTurn.revision },
+      false,
+      delegated,
+    ),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "stale-or-disabled-control",
+  });
+  expect(revalidate).not.toHaveBeenCalled();
+  const receipt = await f.web.managedControl(request, false, delegated);
+  expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
+  expect(revalidate).toHaveBeenCalledOnce();
+  expect(
+    f.writes
+      .filter(({ method }) => method === "session/prompt")
+      .map(({ params }) => params.sessionId),
+  ).toEqual([f.nativeId(a.sessionId), bId, bId]);
+  expect(f.launches()).toBe(1);
+});
+
 it("permits the App and positively identified orphan only for shared-storage writers", () => {
   const app = "101 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity";
   const owner = "102 1 /usr/local/bin/agy";

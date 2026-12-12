@@ -463,6 +463,7 @@ export class AntigravityManagedRunner {
     configuration: unknown,
     configure: (id: string, value: string) => Promise<unknown>,
   ) {
+    const before = this.#confirmedConfig;
     this.#readConfig(configuration);
     const expected = this.#expectedSettings ?? {};
     this.#settingOptions = true;
@@ -478,7 +479,9 @@ export class AntigravityManagedRunner {
       this.#settingOptions = false;
     }
     this.#onIdle?.();
-    this.invalidateSettingsScope();
+    // An idle history replay can restore the same settings on the same runner.
+    // Only a changed control state should stale a send observed before the read.
+    if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
   async closeShared(verify?: () => void) {

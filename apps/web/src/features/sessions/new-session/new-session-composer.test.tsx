@@ -869,6 +869,55 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("antigravity-created")).toBeUndefined();
   });
 
+  it("uses the target Antigravity model's effort range and keeps native Auto", async () => {
+    const { client, onCreated } = setup();
+    const catalogs = {
+      ...options,
+      antigravity: {
+        ...options.antigravity,
+        models: [
+          { id: "wide", name: "Wide", efforts: ["low", "medium", "high", "xhigh"] },
+          { id: "narrow", name: "Narrow", efforts: ["low", "medium", "high"] },
+        ],
+        defaults: { model: "wide", effort: "high", permissionMode: "default" },
+      },
+    };
+    client.managedOptions.mockImplementation(async (agent) => catalogs[agent]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Agent: Codex" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Antigravity" }));
+    await user.click(await screen.findByRole("button", { name: settingLabel("Wide · High") }));
+    const thumb = await effortControl();
+    fireEvent.keyDown(thumb, { key: "End" });
+    await waitFor(() => expect(thumb).toHaveAttribute("aria-valuetext", "Extra high"));
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: `${modelCopy.chooseModel}: Wide`,
+      }),
+    );
+    await user.click(
+      within(await screen.findByRole("dialog", { name: modelCopy.model })).getByRole("button", {
+        name: "Narrow",
+      }),
+    );
+    await highestEffort();
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button", { name: /^Tool permissions/ }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Auto/ }));
+    await write("Update the parser");
+    fireEvent.click(send());
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("created"));
+    expect(client.managedAction).toHaveBeenCalledExactlyOnceWith(
+      "create",
+      expect.objectContaining({
+        agent: "antigravity",
+        model: "narrow",
+        effort: "high",
+        permissionMode: "auto",
+      }),
+    );
+  });
+
   it("drops a saved selection of an Agent disabled by the host policy", async () => {
     localStorage.setItem("agentkib.newSession.target", JSON.stringify({ agent: "devin" }));
     const { client } = setup({ disabledSessionProviders: { devin: "session-unavailable" } });

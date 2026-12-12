@@ -71,6 +71,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
   const publish = vi.fn();
   let owner: AntigravitySharedProcess | undefined;
   let closeOwner: (() => boolean) | undefined;
+  let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
@@ -112,7 +113,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
           mkdirSync(path.join(slot, "conversations"), { recursive: true });
           const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
           summary.exec(
-            "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
+            "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
           );
           const input = new PassThrough();
           respond = (frame: unknown) =>
@@ -137,14 +138,15 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                   });
                   break;
                 case "session/new": {
-                  const sessionId = randomUUID();
+                  const sessionId = nextNativeId ?? randomUUID();
+                  nextNativeId = undefined;
                   const trajectory = new DatabaseSync(
                     path.join(slot, "conversations", sessionId + ".db"),
                   );
-                  trajectory.exec("CREATE TABLE proof(id INT)");
+                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
                   trajectory.close();
                   summary
-                    .prepare("INSERT INTO conversation_summaries VALUES(?,?)")
+                    .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
                     .run(
                       sessionId,
                       JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
@@ -190,10 +192,17 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
                     },
                   });
                   break;
-                case "session/set_config_option":
-                  expect(params).toMatchObject({ configId: "mode", value: "default" });
+                case "session/set_config_option": {
+                  const { configId, value } = params as typeof params & {
+                    configId: string;
+                    value: string;
+                  };
+                  expect(choices).toContainEqual(
+                    expect.objectContaining({ id: configId, currentValue: value }),
+                  );
                   respond({ id, result: { configOptions: choices } });
                   break;
+                }
                 case "session/cancel":
                   respond({
                     id: promptReplies.get(params.sessionId)?.id,
@@ -267,6 +276,16 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    badPromptReply: (sessionId: string) =>
+      respond({
+        jsonrpc: "1.0",
+        id: promptReplies.get(sessionId)?.id,
+        result: { stopReason: "end_turn" },
+      }),
+    confirmExit: () => closeOwner?.(),
+    reuseNextNativeId: (id: string) => {
+      nextNativeId = id;
+    },
     done,
     live,
     reply,
@@ -386,6 +405,99 @@ it("registers both Workers before their first prompt and closes or restarts only
       .filter(({ method }) => method === "session/resume")
       .map(({ params }) => params.sessionId),
   ).toEqual([bId]);
+});
+
+it("refuses a native ID reused by session/new before sending its first prompt", async () => {
+  const f = fixture();
+  const old = await f.create();
+  expect(old.accepted).toBe(true);
+  const native = f.nativeId(old.sessionId);
+  // Lose the in-memory ID fence without changing the durable binding.
+  f.confirmExit();
+  expect(f.binding(old.sessionId).status).toBe("active");
+  f.reuseNextNativeId(native);
+
+  await expect(f.create()).resolves.toMatchObject({
+    accepted: false,
+    reason: "session-unavailable",
+  });
+  expect(f.binding(old.sessionId).status).toBe("active");
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
+
+it("records both shared turns as unknown on a bad ACP frame and resumes their original sessions without replay", async () => {
+  const f = fixture();
+  const a = await f.create();
+  const b = await f.create();
+  expect([a, b]).toMatchObject([{ accepted: true }, { accepted: true }]);
+  const sessions = [a.sessionId, b.sessionId];
+  const nativeIds = sessions.map(f.nativeId);
+  const prompts = () => f.writes.filter(({ method }) => method === "session/prompt");
+  expect(prompts().map(({ params }) => params.sessionId)).toEqual(nativeIds);
+  expect(f.launches()).toBe(1);
+
+  const observeStatuses = (status: string) => {
+    const pending = new Set(sessions);
+    return new Promise<void>((resolve, reject) => {
+      f.publish.mockImplementation((sessionId, _type, _payload, live) => {
+        if (!live || !pending.delete(sessionId)) return;
+        if (live.status !== status)
+          reject(new Error(`Expected ${status}, got ${String(live.status)}`));
+        else if (pending.size === 0) resolve();
+      });
+    });
+  };
+  const unknown = observeStatuses("outcome-unknown");
+  f.badPromptReply(nativeIds[0]);
+  await unknown;
+  for (const sessionId of sessions)
+    expect(await f.live(sessionId)).toMatchObject({
+      status: "outcome-unknown",
+      sendEnabled: false,
+      reason: "control-outcome-unconfirmed",
+    });
+  expect(f.confirmExit()).toBe(true);
+  expect(prompts()).toHaveLength(2);
+
+  for (const [index, sessionId] of sessions.entries()) {
+    const { runtimeBootId, revision } = await f.live(sessionId);
+    const receipt = await f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: `New work ${index + 1}`,
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: () => {} },
+    );
+    expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
+  }
+
+  expect(f.launches()).toBe(2);
+  expect(
+    f.writes
+      .filter(({ method }) => method === "session/resume")
+      .map(({ params }) => params.sessionId),
+  ).toEqual(nativeIds);
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
+  expect(prompts()).toHaveLength(4);
+  for (const [index, nativeId] of nativeIds.entries())
+    expect(prompts()[index + 2].params).toMatchObject({
+      sessionId: nativeId,
+      prompt: [{ type: "text", text: `New work ${index + 1}` }],
+    });
+
+  const completed = observeStatuses("idle");
+  for (const nativeId of nativeIds) f.done(nativeId);
+  await completed;
+  for (const sessionId of sessions)
+    expect(await f.live(sessionId)).toMatchObject({ status: "idle" });
 });
 
 it("refuses the first prompt when the slot identifies a different workspace", async () => {

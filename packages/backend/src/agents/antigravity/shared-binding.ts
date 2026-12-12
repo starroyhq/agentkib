@@ -163,8 +163,8 @@ export class AntigravitySharedBindings {
     )
       throw new AcpUndispatchedError("session-unavailable");
     const registered = registerSharedManagedBinding(dataDir, binding, lease);
-    if (registered.status !== "created" && registered.status !== "existing")
-      throw new AcpUndispatchedError("session-unavailable");
+    // Native session/new must allocate a new ID, even after a connection lost its in-memory history.
+    if (registered.status !== "created") throw new AcpUndispatchedError("session-unavailable");
     projectAntigravityBinding(store.sessions, registered.binding);
     return { binding: registered.binding, version };
   }

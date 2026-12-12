@@ -81,6 +81,9 @@ export function sessionInteractionItems<
 ): { items: InteractionDockItem[]; approvals: Map<string, A>; questions: Map<string, Q> } {
   const { locale, agent, ready, uncertain } = context;
   const t = interactionCardCopy(locale, context.surface);
+  // Managed ACP sessions can live in a private slot with no external approval UI.
+  const unsupported =
+    context.connection === "acp" ? interactionCardCopy(locale, "web").unsupported : t.unsupported;
   const native = sessionApprovalRuntime(live, context.connection);
   const handleThere = native?.handleThere?.(locale);
   const elsewhere = (supported: boolean): InteractionNotice | undefined =>
@@ -122,7 +125,7 @@ export function sessionInteractionItems<
       const notice =
         elsewhere(approval.supported) ??
         (!approval.supported || !model.choices.length
-          ? { tone: "neutral" as const, text: fillCopy(t.unsupported, { agent }) }
+          ? { tone: "neutral" as const, text: fillCopy(unsupported, { agent }) }
           : !permitted
             ? { tone: "lock" as const, text: t.noApprovePermission }
             : uncertain

@@ -679,12 +679,24 @@ export function approvalCardModel(
     case "tool": {
       if (nativeToolCall) {
         const call = object(approval.toolCall);
-        const name = text(call.title) ?? tool ?? t.unknownTool;
+        const raw = object(call.rawInput);
+        // A file approval must show the full target, even when its title is relative.
+        const readPath =
+          approval.supported &&
+          call.kind === "read" &&
+          Object.keys(raw).length === 1 &&
+          typeof raw.path === "string"
+            ? raw.path
+            : undefined;
+        const name =
+          (readPath ? text(call.name) : undefined) ?? text(call.title) ?? tool ?? t.unknownTool;
         icon = "tool";
         title = fillCopy(t.toolTitle, { agent, tool: name });
-        const lines = parameterLines(call.rawInput);
+        const lines = readPath
+          ? [fillCopy(t.needRead, { path: readPath })]
+          : parameterLines(call.rawInput);
         if (lines.length) block = { label: t.parameters, lines };
-        summary = name;
+        summary = readPath ? lines[0] : name;
         break;
       }
       const command = text(input.command);

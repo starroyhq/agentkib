@@ -1,6 +1,7 @@
 // @vitest-environment node
+import { performance } from "node:perf_hooks";
 import { PassThrough, Writable } from "node:stream";
-import { onTestFinished, expect, it } from "vitest";
+import { onTestFinished, expect, it, vi } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
   AntigravityAcp,
@@ -204,7 +205,120 @@ it("reports each written turn separately after transport failure", async () => {
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
 });
 
-it("keeps a timed-out native prompt counted until its original response arrives", async () => {
+it("keeps A's pending approval actionable across three peer creations and the prompt deadline", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A");
+  const a = await f.client.prompt("A", "A");
+  f.update("A", "tool_call", { toolCallId: "tool" });
+  f.permission(21n, "A", "tool");
+  await f.client.nextEvent();
+  expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 21n });
+  for (const sessionId of ["B", "C", "D"]) {
+    const create = await f.client.newSession(cwd);
+    f.reply(create, { sessionId });
+    expect(await f.client.nextEvent()).toMatchObject({ id: create });
+    const peerTurn = await f.client.prompt(sessionId, sessionId);
+    f.reply(peerTurn, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: peerTurn, sessionId });
+  }
+  now.mockReturnValue(300_001);
+  f.update("A", "tool_call_update", { toolCallId: "tool", status: "pending" });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  await expect(f.client.respondPermission(21n, "allow", undefined, "B")).rejects.toThrow(
+    "approval-not-waiting",
+  );
+  await f.client.respondPermission(21n, "allow", undefined, "A");
+  await expect(f.client.respondPermission(21n, "allow", undefined, "A")).rejects.toThrow(
+    "approval-not-waiting",
+  );
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", sessionId: "A", id: a });
+  expect(f.frames.filter(({ id }) => id === 21n)).toMatchObject([
+    { result: { outcome: { outcome: "selected", optionId: "allow" } } },
+  ]);
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(4);
+});
+
+it("keeps approval attached to A while the peer slot drains, but drops it on real disconnect", async () => {
+  const f = peer();
+  await f.start("A");
+  const a = await f.client.prompt("A", "A");
+  f.update("A", "tool_call", { toolCallId: "tool" });
+  f.permission(31n, "A", "tool");
+  await f.client.nextEvent();
+  expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 31n });
+  const create = await f.client.newSession(cwd);
+  const others = await Promise.allSettled([f.client.newSession(cwd), f.client.newSession(cwd)]);
+  expect(others).toMatchObject([
+    { status: "rejected", reason: { reason: "operation-busy" } },
+    { status: "rejected", reason: { reason: "operation-busy" } },
+  ]);
+  f.reply(create, { sessionId: "B" });
+  expect(await f.client.nextEvent()).toMatchObject({ id: create });
+  const b = await f.client.prompt("B", "B");
+  for (const sessionId of ["C", "D"]) {
+    const id = await f.client.newSession(cwd);
+    f.reply(id, { sessionId });
+    expect(await f.client.nextEvent()).toMatchObject({ id });
+  }
+  const c = f.client.prompt("C", "C");
+  const d = f.client.prompt("D", "D");
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+  f.reply(b, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: b });
+  f.reply(await c, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ sessionId: "C" });
+  f.reply(await d, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ sessionId: "D" });
+  expect(f.client.activePromptId("A")).toBe(a);
+  f.client.reader.destroy(new Error("fixture disconnect"));
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: a,
+    reason: "connection",
+  });
+  await expect(f.client.respondPermission(31n, "allow", undefined, "A")).rejects.toThrow();
+  expect(f.frames.some((frame) => frame.id === 31n)).toBe(false);
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(4);
+});
+
+it("pauses only the waiting session until the last answer and then times out an unresponsive turn", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A", "B");
+  const a = await f.client.prompt("A", "A");
+  const b = await f.client.prompt("B", "B");
+  for (const id of [31n, 32n]) {
+    f.update("A", "tool_call", { toolCallId: String(id) });
+    f.permission(id, "A", String(id));
+    await f.client.nextEvent();
+    expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id });
+  }
+  await f.client.respondPermission(31n, "allow", undefined, "A");
+  now.mockReturnValue(300_001);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: b,
+    reason: "timeout",
+  });
+  await f.client.respondPermission(32n, "allow", undefined, "A");
+  now.mockReturnValue(600_002);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: a,
+    reason: "timeout",
+  });
+  expect(f.client.transportOpen).toBe(true);
+});
+
+it("keeps a timed-out native prompt counted after cancellation until its original response arrives", async () => {
   const f = peer({ timeout: 300, promptTimeout: 110 });
   await f.start("A", "B", "C");
   const a = await f.client.prompt("A", "A");
@@ -212,6 +326,7 @@ it("keeps a timed-out native prompt counted until its original response arrives"
   f.permission(21n, "A", "current");
   await f.client.nextEvent();
   expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 21n });
+  await f.client.cancel("A");
   const b = await f.client.prompt("B", "B");
   const c = f.client.prompt("C", "C");
 

@@ -8,6 +8,28 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
   stateOnly?: true;
 }
 
+/** History replay would detach this verified live turn. Ordinary history reads still fail busy. */
+export class ActiveTurnHistoryBusy extends Error {
+  readonly reason = "session-busy";
+  constructor(readonly turnId: string) {
+    super("session-busy");
+  }
+}
+
+export async function streamHistoryForLive(live: Live, read: () => Promise<SnapshotHistory>) {
+  try {
+    return await read();
+  } catch (error) {
+    if (
+      !(error instanceof ActiveTurnHistoryBusy) ||
+      error.turnId !== live.turnId ||
+      (live.status !== "running" && live.status !== "waiting-approval")
+    )
+      throw error;
+    return { items: [], completeItems: false, stateOnly: true as const };
+  }
+}
+
 export function isReconciling(live: Live): boolean {
   const phase = live.reconciliation;
   return (

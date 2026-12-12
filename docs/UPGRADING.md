@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0391"></a>
+
+### Updating to 0.39.1
+
+Update from 0.39.0 as usual. On macOS, reopen your existing Antigravity session to choose a model, reasoning effort, and permission level. You can keep using the same conversation.
+
 <a id="updating-to-0390"></a>
 
 ### Updating to 0.39.0
@@ -273,6 +279,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0391"></a>
+
+### 更新至 0.39.1
+
+从 0.39.0 按常规方式升级。macOS 用户重新打开原有 Antigravity 会话，即可选择模型、推理强度和权限档位，无需新建会话。
 
 <a id="更新至-0390"></a>
 

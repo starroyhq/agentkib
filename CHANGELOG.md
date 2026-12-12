@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.39.1
+
+### English
+
+- Fixed an issue on macOS where the model, reasoning effort, and permission selectors in existing Antigravity sessions showed only “Default”.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0391).
+
+### 简体中文
+
+- 修复了 macOS 上已建 Antigravity 会话的模型、推理强度和权限档位选择器只显示「默认」的问题。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0391)。
+
+### 繁體中文
+
+- 修正 macOS 上既有 Antigravity 對話的模型、推理強度和權限等級選單只顯示「預設」的問題。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0391)。
+
+### 日本語
+
+- macOS で既存の Antigravity セッションを開くと、モデル、推論の強度、権限レベルの選択肢に「デフォルト」しか表示されない問題を修正しました。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0391)をご覧ください。
+
 ## 0.39.0
 
 ### English

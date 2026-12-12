@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
 import { canonicalize } from "../../paths";
+import { canConfigureUnboundSharedSession } from "../../sessions/managed-bindings";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import {
@@ -139,6 +140,15 @@ export class AntigravityOptions {
   async #creationChoices(runner: AntigravityManagedRunner, verify: () => void) {
     // Only the selected model owns thought_level. Keep the initial defaults and modes,
     // then switch models on this disposable, prompt-free session, never on a user's session.
+    const verifyProbe = () => {
+      verify();
+      const lease = runner.sharedLease;
+      if (
+        lease &&
+        !canConfigureUnboundSharedSession(this.host.dataDir, lease, "antigravity", runner.sessionId)
+      )
+        throw new AcpUndispatchedError("session-unavailable");
+    };
     const defaults = {
       model: runner.option("model") ?? null,
       effort: runner.option("thought_level") ?? null,
@@ -158,7 +168,11 @@ export class AntigravityOptions {
       }
       await this.host.checkWritable();
       try {
-        await runner.setOptions({ model: model.id }, Number(runner.snapshot().revision), verify);
+        await runner.setOptions(
+          { model: model.id },
+          Number(runner.snapshot().revision),
+          verifyProbe,
+        );
       } catch (error) {
         // A model can disappear between the initial list and its selection.
         if (isRecord(error) && error.code === -32602n) continue;
@@ -169,7 +183,7 @@ export class AntigravityOptions {
       );
       models.push({ ...model, efforts });
     }
-    verify();
+    verifyProbe();
     return { ...choices, models, defaults };
   }
 

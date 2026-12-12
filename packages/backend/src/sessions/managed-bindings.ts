@@ -21,6 +21,7 @@ import { managedSlotIdSchema as slotIdSchema } from "./managed-slot-id";
 import {
   sharedSlotLeaseMatches,
   sharedSlotReserved,
+  withSharedSlotReader,
   type SharedSlotLeaseHandle,
 } from "./shared-slot-leases";
 
@@ -258,7 +259,11 @@ function registerBinding(
 }
 
 /** A physical slot is never shared across scopes, providers, or duplicate native IDs. */
-function slotConflicts(database: DatabaseSync, identity: ManagedBindingIdentity, slotId: string) {
+function slotConflicts(
+  database: DatabaseSync,
+  identity: Pick<ManagedBindingIdentity, "storageScope" | "provider" | "nativeId">,
+  slotId: string,
+) {
   for (const row of managedBindingSlotRows(database, slotId)) {
     const parsed = rowSchema.safeParse(row);
     if (
@@ -271,6 +276,33 @@ function slotConflicts(database: DatabaseSync, identity: ManagedBindingIdentity,
       return true;
   }
   return false;
+}
+
+/** A disposable session has no registration step. Check the lease and the same ID fence
+ * as registration in a single read snapshot, including tombstones from earlier salts. */
+export function canConfigureUnboundSharedSession(
+  dataDir: string,
+  lease: SharedSlotLeaseHandle,
+  provider: ManagedBindingIdentity["provider"],
+  nativeId: string,
+): boolean {
+  try {
+    return (
+      withSharedSlotReader(
+        dataDir,
+        (database) =>
+          sharedSlotLeaseMatches(database, lease) &&
+          (!tableExists(database) ||
+            !slotConflicts(
+              database,
+              { storageScope: "shared-slot", provider, nativeId },
+              lease.slotId,
+            )),
+      ) === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Count every owner, including unknown future rows. Cleanup must protect unverifiable slots. */

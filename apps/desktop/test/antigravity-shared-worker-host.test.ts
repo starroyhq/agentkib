@@ -1153,3 +1153,22 @@ it("stops probing if the writer changes and never caches the incomplete catalog"
   expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
   expect(f.commitsAtPrompt).toEqual(["active"]);
 });
+
+it("never probes a reused native ID after losing the in-memory session registry", async () => {
+  const f = fixture(false, false, levelsByModel);
+  const original = await f.create();
+  const id = f.nativeId(original.sessionId);
+  const binding = f.binding(original.sessionId);
+  expect(binding.status).toBe("active");
+  expect(f.confirmExit()).toBe(true);
+  f.reuseNextNativeId(id);
+  const start = f.writes.length;
+  const result = await f.web.sessionProviderOptions("antigravity");
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+    "initialize",
+    "session/new",
+    "session/close",
+  ]);
+  expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
+  expect(f.binding(original.sessionId)).toEqual(binding);
+});

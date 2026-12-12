@@ -187,7 +187,7 @@ function nullableSqliteText(value: unknown): string | null {
   return value === null ? null : sqliteText(value);
 }
 
-const SOURCE_VALIDATION_VERSION = "6";
+const SOURCE_VALIDATION_VERSION = "7";
 // Casing tables can change with the bundled Node runtime as well as this algorithm.
 const NORMALIZATION_VERSION = `1:${process.versions.unicode}`;
 const openClawBindingSchema = z.object({
@@ -276,13 +276,18 @@ export class HistorySearchStore {
         this.set("version", "1");
         // Older derived caches may contain text accepted after a redaction or ownership failure.
         // Rebuild before a query worker can observe them; native history is unaffected.
-        if (
-          this.value("sanitizer_version") !== HISTORY_SEARCH_SANITIZER_VERSION ||
-          this.value("source_validation_version") !== SOURCE_VALIDATION_VERSION ||
-          this.value("normalization_version") !== NORMALIZATION_VERSION
-        )
+        const sourceValidationVersion = this.value("source_validation_version");
+        const currentTextFormat =
+          this.value("sanitizer_version") === HISTORY_SEARCH_SANITIZER_VERSION &&
+          this.value("normalization_version") === NORMALIZATION_VERSION;
+        if (!currentTextFormat || sourceValidationVersion !== SOURCE_VALIDATION_VERSION)
           this.transaction(() => {
-            this.db.exec("DELETE FROM sessions");
+            // v6 already validates other sources. Only Devin's clipboard text changed.
+            this.db.exec(
+              currentTextFormat && sourceValidationVersion === "6"
+                ? "DELETE FROM sessions WHERE agent='devin'"
+                : "DELETE FROM sessions",
+            );
             this.set("budgetExceeded", "false");
             this.set("sanitizer_version", HISTORY_SEARCH_SANITIZER_VERSION);
             this.set("source_validation_version", SOURCE_VALIDATION_VERSION);

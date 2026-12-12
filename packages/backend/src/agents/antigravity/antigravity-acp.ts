@@ -280,7 +280,7 @@ export class AntigravityAcp {
   #wakeRead?: () => void;
   #permissions = new Map<AcpId, AcpPermission>();
   #sessions = new Set<string>();
-  #active = new Set<string>();
+  #active = new Map<string, AcpId>();
   #cancelled = new Set<string>();
   #tail: Promise<unknown> = Promise.resolve();
   #queued = 0;
@@ -395,8 +395,8 @@ export class AntigravityAcp {
     return this.compatibility?.promptAttachments;
   }
 
-  hasActivePrompt(sessionId: string) {
-    return this.#active.has(sessionId);
+  activePromptId(sessionId: string) {
+    return this.#active.get(sessionId);
   }
 
   get sharedWorkPending(): boolean {
@@ -607,7 +607,7 @@ export class AntigravityAcp {
             beforeDispatch ?? (() => {}),
           );
           this.#cancelled.delete(value);
-          this.#active.add(value);
+          this.#active.set(value, request);
           if (typeof request === "bigint") shared?.startedPrompt(value, request);
           return request;
         },
@@ -682,6 +682,15 @@ export class AntigravityAcp {
       },
     });
     this.#permissions.delete(value);
+    // Only the last answer for this turn starts another native response window.
+    const session = permission.sessionId;
+    if (this.#shared && ![...this.#permissions.values()].some((p) => p.sessionId === session)) {
+      const prompt = this.#activePrompt(session);
+      if (prompt) {
+        prompt.expiresAt = this.#promptDeadline();
+        this.#wakeRead?.();
+      }
+    }
   }
   async nextEvent(timeout = this.options.timeout ?? 10_000): Promise<AcpEvent | null> {
     if (!Number.isFinite(timeout) || timeout < 0) throw new Error("Invalid ACP event timeout");
@@ -965,6 +974,10 @@ export class AntigravityAcp {
     }
     const request = { sessionId: fields.sessionId, toolCall, options };
     this.#permissions.set(requestId, request);
+    // A pending permission holds the native slot while a person decides.
+    // Cancellation, transport failure and session close remain independent.
+    const prompt = this.#activePrompt(request.sessionId);
+    if (this.#shared && prompt) prompt.expiresAt = Infinity;
     return {
       type: "permission",
       id: requestId,
@@ -993,11 +1006,7 @@ export class AntigravityAcp {
       method,
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
-      expiresAt:
-        method === "session/prompt"
-          ? performance.now() +
-            (this.options.sharedSessions?.promptTimeout ?? SHARED_PROMPT_TIMEOUT_MS)
-          : this.#operationDeadline,
+      expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
     await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
       beforeDispatch?.();
@@ -1006,6 +1015,15 @@ export class AntigravityAcp {
       this.#wakeRead?.();
     });
     return request;
+  }
+  #activePrompt(session: string) {
+    const id = this.#active.get(session);
+    return id === undefined ? undefined : this.#pending.get(id);
+  }
+  #promptDeadline() {
+    return (
+      performance.now() + (this.options.sharedSessions?.promptTimeout ?? SHARED_PROMPT_TIMEOUT_MS)
+    );
   }
   #deadline() {
     return Math.min(

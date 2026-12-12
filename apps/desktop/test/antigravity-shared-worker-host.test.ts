@@ -21,6 +21,11 @@ import {
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
 import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
+import {
+  ActiveTurnHistoryBusy,
+  streamHistoryForLive,
+} from "../../../packages/backend/src/session-stream-reconciliation";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
@@ -154,6 +159,7 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
               const frame = parseAcpJson(chunk) as Frame;
               const { id, method, params } = frame;
               writes.push(frame);
+              if (!method) return done();
               switch (method) {
                 case "initialize":
                   respond({
@@ -316,6 +322,28 @@ function fixture(invalidWorkspace = false, resetOnResume = false) {
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    permission: (sessionId: string) => {
+      const toolCall = {
+        sessionUpdate: "tool_call",
+        toolCallId: "fixture-tool",
+        name: "mcp_fixture_lookup",
+        kind: "other",
+        title: "Fixture lookup",
+        status: "pending",
+        args: { query: "fixture" },
+        rawInput: { query: "fixture" },
+      };
+      respond({ method: "session/update", params: { sessionId, update: toolCall } });
+      respond({
+        method: "session/request_permission",
+        id: 900n,
+        params: {
+          sessionId,
+          toolCall,
+          options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }],
+        },
+      });
+    },
     badPromptReply: (sessionId: string) =>
       respond({
         jsonrpc: "1.0",
@@ -657,6 +685,104 @@ it("reads the idle session through the shared transport while leaving the runnin
       .map(({ params }) => params.sessionId),
   ).toEqual([f.nativeId(b.sessionId), f.nativeId(b.sessionId)]);
   expect(f.launches()).toBe(1);
+});
+
+it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const waiting = Promise.withResolvers<void>();
+  f.publish.mockImplementation((id, _type, _payload, live) => {
+    if (id === sessionId && live?.status === "waiting-approval") waiting.resolve();
+  });
+  f.permission(f.nativeId(sessionId));
+  await waiting.promise;
+  const live = await f.live(sessionId);
+  expect(live).toMatchObject({
+    status: "waiting-approval",
+    approvals: [{ requestId: "900", supported: true }],
+  });
+  const history = async () => {
+    await f.web.request({
+      operation: "events",
+      sessionId,
+      cursor: null,
+      limit: 100,
+      retainCursor: false,
+    });
+    return { items: [], completeItems: true };
+  };
+  const hub = new SessionStreamHub(
+    live.runtimeBootId,
+    async () => ({ live, ...(await streamHistoryForLive(live, history)) }),
+    vi.fn(),
+  );
+  onTestFinished(() => hub.close());
+  const [subscription, settings] = await Promise.all([
+    hub.subscribe(sessionId),
+    f.settings(sessionId),
+  ]);
+  expect(projectSettings(settings, undefined, true)).toMatchObject({
+    options: composerChoices,
+    writable: { model: { available: false } },
+  });
+  expect(subscription.events).toMatchObject([
+    {
+      type: "snapshot",
+      payload: {
+        replaceItems: false,
+        preserveItemsOutsideCoverage: true,
+        live: { status: "waiting-approval", approvals: [{ requestId: "900", supported: true }] },
+      },
+    },
+  ]);
+  expect(f.writes.map((frame) => frame.method)).not.toContain("session/close");
+  const decision = {
+    operation: "approve",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    turnId: live.turnId,
+    experimentalEnabled: true,
+    approvalId: "900",
+    decision: "deny",
+  };
+  expect(await f.web.managedControl(decision, false)).toMatchObject({ accepted: true });
+  expect(f.writes.filter((frame) => frame.id === 900n)).toMatchObject([
+    { result: { outcome: { outcome: "selected", optionId: "deny" } } },
+  ]);
+  f.done(f.nativeId(sessionId));
+});
+
+it("never substitutes live controls for another turn, an idle session or an unverified read", async () => {
+  const busy = new ActiveTurnHistoryBusy("42");
+  const live = { status: "running", turnId: "42" };
+  await expect(
+    streamHistoryForLive(live, async () => {
+      throw busy;
+    }),
+  ).resolves.toMatchObject({
+    stateOnly: true,
+    completeItems: false,
+  });
+  for (const stale of [
+    { ...live, turnId: "43" },
+    { ...live, status: "idle" },
+  ]) {
+    await expect(
+      streamHistoryForLive(stale, async () => {
+        throw busy;
+      }),
+    ).rejects.toBe(busy);
+  }
+  for (const error of [new Error("session-busy"), new Error("session-unavailable")]) {
+    await expect(
+      streamHistoryForLive(live, async () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+  }
 });
 
 it("dispatches the first task to B after its history refresh restores the same control state", async () => {

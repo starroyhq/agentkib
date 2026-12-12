@@ -84,6 +84,7 @@ import { blockedWhileCompacting } from "./session-activity";
 import { settingsTurnLocked } from "../../session-settings-access";
 import {
   checkLiveSession,
+  matchesPendingApproval,
   readHistoryAndLive,
   retryBusyRead,
   waitForSessionRead,
@@ -1328,7 +1329,14 @@ export function useSessionController<Words extends ControllerWords>(
           // A sibling read saw newer admission contention. Its busy response
           // cannot cancel recovery, but this older idle projection is not proof
           // that the command has settled either.
-          if (!historyRead || historyRead.type === "failed") return;
+          if (!historyRead) return;
+          // History replay may require closing the very turn waiting for approval.
+          // Leave the history error visible. All access, stream and live fences still apply.
+          if (
+            historyRead.type === "failed" &&
+            !matchesPendingApproval(controlProjection.current, state, id)
+          )
+            return;
           if (contention !== readContention.current.version)
             throw new ApiError(409, "operation_busy");
           if (state instanceof ApiError) throw state;

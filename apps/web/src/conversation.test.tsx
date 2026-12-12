@@ -4687,6 +4687,56 @@ describe("shared embedded conversation", () => {
     },
   );
 
+  it("accepts a verified active approval snapshot despite a failed history read on reopen and refresh", async () => {
+    const approval: Approval = {
+      requestId: "900",
+      turnId: "5",
+      method: "session/request_permission",
+      supported: true,
+      availableDecisions: ["deny"],
+    };
+    const { client, sessions } = fixture(false, {
+      status: "waiting-approval",
+      turnId: "5",
+      runtimeBootId: "runtime",
+      sendEnabled: false,
+      stopEnabled: true,
+      executionMode: "acp-managed",
+      approvals: [approval],
+    });
+    sessions[0].agent = "antigravity";
+    const events = vi
+      .spyOn(client, "events")
+      .mockRejectedValue(new ApiError(500, "history-read-failed"));
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    expect(view.result.current.live?.status).toBe("waiting-approval");
+    expect(view.result.current.error).toBe(true);
+    expect(view.result.current.controlReady).toBe(true);
+    await act(async () => view.result.current.refresh(true));
+    expect(view.result.current.error).toBe(true);
+    expect(view.result.current.live?.approvals).toEqual([approval]);
+    expect(view.result.current.controlReady).toBe(true);
+    const verified = view.result.current.live!;
+    const live = vi.spyOn(client, "live");
+    for (const changed of [
+      { turnId: "6", approvals: [{ ...approval, turnId: "6" }] },
+      { runtimeBootId: "new-runtime" },
+      { approvals: [{ ...approval, requestId: "901" }] },
+      { status: "outcome-unknown", approvals: [] },
+    ]) {
+      live.mockResolvedValueOnce({ ...verified, ...changed });
+      await act(async () => view.result.current.refresh(true));
+      expect(view.result.current.controlReady).toBe(false);
+      await act(async () => view.result.current.refresh(true));
+      expect(view.result.current.controlReady).toBe(true);
+    }
+    events.mockRejectedValueOnce(new ApiError(403, "workspace_not_authorized"));
+    await act(async () => view.result.current.refresh(true));
+    expect(view.result.current.controlReady).toBe(false);
+  });
+
   it.each(["choose", "refresh", "earlier"])(
     "rejects a %s history read captured before a cache epoch reset",
     async (operation) => {

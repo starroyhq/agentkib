@@ -1,3 +1,4 @@
+import { ActiveTurnHistoryBusy } from "./session-stream-reconciliation";
 import { scheduleRejectionReason } from "./schedule-rejection";
 import { withSessionLockEvidence } from "./session-lock-evidence";
 import {
@@ -1221,12 +1222,17 @@ export class WebReadRequests {
     let managedRecord: ManagedRecord | undefined;
     let result;
     if (summary) {
-      result = await this.sessions.events({
-        sessionId: request.sessionId,
-        cursor: request.cursor ?? null,
-        limit: request.limit,
-        retainCursor: request.retainCursor !== false,
-      });
+      result = await this.sessions
+        .events({
+          sessionId: request.sessionId,
+          cursor: request.cursor ?? null,
+          limit: request.limit,
+          retainCursor: request.retainCursor !== false,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ActiveTurnHistoryBusy) return error;
+          throw error;
+        });
     } else {
       managedRecord = readManagedRecords(this.dataDir, this.store).find(
         (item) => item.id === request.sessionId,
@@ -1257,6 +1263,8 @@ export class WebReadRequests {
       (summary && !this.store.sessions.get(request.sessionId))
     )
       throw new Error("session-unavailable");
+    // Even a live-only snapshot requires the generation check above.
+    if (result instanceof ActiveTurnHistoryBusy) throw result;
     return result;
   }
 

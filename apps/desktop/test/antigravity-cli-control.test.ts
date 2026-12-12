@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { sessionInteractionItems } from "@agentkib/session-ui";
 import type { Live } from "@agentkib/web-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { normalizeCliToolCall } from "../../../packages/backend/src/agents/antigravity/antigravity-cli-tool-call";
+import { projectPermissionToolCall } from "../../../packages/backend/src/agents/antigravity/runner-permission";
+import { interactionEvidence } from "../../../packages/backend/src/sessions/interaction-evidence";
+import { waitingItems } from "../../../packages/backend/src/worker-report-parts";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
   AntigravityManagedRunner,
@@ -1077,3 +1081,224 @@ vi.mock(
     prepareAntigravityLaunch: vi.fn(async () => ({})),
   }),
 );
+
+// agy acp 1.5.27, disposable shared slot. The title is relative to agy's process cwd.
+const headPath = join(homedir(), "synthetic", "nested-".repeat(25), ".git", "HEAD");
+const shownHead = headPath.replace(homedir(), "$HOME");
+const fileRead = {
+  sessionUpdate: "tool_call",
+  toolCallId: "file-1",
+  kind: "read",
+  name: "read_file",
+  status: "pending",
+  title: "File ../../../../../../synthetic/work/.git/HEAD",
+  args: { Path: headPath },
+  rawInput: { Path: headPath },
+  locations: [{ path: headPath }],
+};
+
+describe("Antigravity CLI file read approvals", () => {
+  it.each(["allow", "deny"])(
+    "offers a person the exact one-time %s decision for a shared slot read",
+    async (decision) => {
+      const cli = fakeCli();
+      const pending = Promise.withResolvers<void>();
+      const runner = await AntigravityManagedRunner.connect(
+        "/bin/agy",
+        "/tmp",
+        "known",
+        {},
+        (_type, _payload, live) => {
+          if (live.status === "waiting-approval") pending.resolve();
+        },
+      );
+      try {
+        cli.prompt(() =>
+          cli.send({
+            id: 912,
+            method: "session/request_permission",
+            params: {
+              sessionId: "known",
+              toolCall: fileRead,
+              options: [
+                { optionId: "allow", name: "Allow once", kind: "allow_once" },
+                { optionId: "deny", name: "Reject", kind: "reject_once" },
+                { optionId: "always", name: "Always allow", kind: "allow_always" },
+              ],
+            },
+          }),
+        );
+        await runner.send("Read the fixture", Number(runner.snapshot().revision));
+        await pending.promise;
+        const snapshot = runner.snapshot();
+        const live = snapshot as unknown as Live;
+        const [approval] = live.approvals;
+        expect(approval).toMatchObject({
+          supported: true,
+          availableDecisions: ["allow", "deny"],
+          toolCall: {
+            kind: "read",
+            rawInput: { path: shownHead },
+            locations: [{ path: shownHead }],
+          },
+        });
+        expect(interactionEvidence("antigravity", "approval", { ...approval }).riskInput).toEqual({
+          kind: "read",
+          paths: [shownHead],
+        });
+        expect(
+          waitingItems(snapshot, {
+            workspaceIds: ["w"],
+            maxLanes: 1,
+            maxAutoTurns: 1,
+            policies: [],
+            approvals: ["command", "file-change"],
+          }),
+        ).toMatchObject([{ youMayDecide: false, changes: [{ path: shownHead }] }]);
+        const context = {
+          locale: "zh-CN" as const,
+          sessionId: "known",
+          agent: "Antigravity",
+          connection: "acp" as const,
+          canStop: true,
+          ready: true,
+          uncertain: false,
+        };
+        const access = {
+          bootId: "boot",
+          experimentalEnabled: true,
+          device: { approve: true, send: false },
+        };
+        for (const surface of ["desktop", "web"] as const) {
+          const [card] = sessionInteractionItems(live, access, { ...context, surface }).items;
+          expect(card).toMatchObject({
+            enabled: true,
+            model: {
+              summary: "读取 " + shownHead,
+              block: { lines: ["读取 " + shownHead] },
+              choices: [{ decision: "allow" }, { decision: "deny" }],
+            },
+          });
+        }
+        expect(
+          sessionInteractionItems(
+            live,
+            { ...access, device: { approve: false, send: true } },
+            context,
+          ).items[0],
+        ).toMatchObject({ enabled: false });
+        await expect(
+          runner.approve("912", approval.turnId, "always", live.revision),
+        ).rejects.toThrow();
+        expect(cli.responses()).toEqual([]);
+        await runner.approve("912", approval.turnId, decision, live.revision);
+        expect(cli.responses()).toEqual([
+          {
+            id: 912,
+            jsonrpc: "2.0",
+            result: { outcome: { outcome: "selected", optionId: decision } },
+          },
+        ]);
+      } finally {
+        runner.close();
+      }
+    },
+  );
+
+  it.each(["rawInput", "args"])("also checks a single %s input", (key) => {
+    const { args, rawInput, ...frame } = fileRead;
+    const call = normalizeCliToolCall({ ...frame, [key]: key === "args" ? args : rawInput });
+    expect(projectPermissionToolCall(call, true)).toMatchObject({
+      supported: true,
+      value: { rawInput: { path: shownHead } },
+    });
+  });
+
+  it.each([
+    ["different args", { args: { Path: "/different" } }],
+    ["different location", { locations: [{ path: "/other" }] }],
+    [
+      "an edit disguised as a read",
+      {
+        args: { ...fileRead.args, Replacement: "new" },
+        rawInput: { ...fileRead.rawInput, Replacement: "new" },
+      },
+    ],
+    ["hidden edits in args", { args: { ...fileRead.args, Target: "edit" } }],
+    ["lowercase input with conflicting args", { rawInput: { path: "/different" }, locations: [] }],
+    [
+      "a disallowed sibling key",
+      {
+        rawInput: { ...fileRead.rawInput, CommandLine: "pwd" },
+        args: { ...fileRead.args, CommandLine: "pwd" },
+      },
+    ],
+    ["a malformed duplicate", { args: [] }],
+    ["a malformed primary input", { rawInput: "invalid" }],
+    [
+      "an inconsistent tool and edit",
+      { kind: "edit", content: [{ type: "diff", path: headPath, oldText: "a", newText: "b" }] },
+    ],
+    [
+      "a diff",
+      { content: [{ type: "diff", path: headPath, oldText: "before", newText: "after" }] },
+    ],
+    ["a different operation", { kind: "edit" }],
+    ["an unknown tool", { name: "unknown" }],
+    ["an MCP tool", { name: "mcp_example_read_file" }],
+  ])("never authorizes %s from the File title", (_label, patch) => {
+    expect(
+      projectPermissionToolCall(normalizeCliToolCall({ ...fileRead, ...patch }), true).supported,
+    ).toBe(false);
+  });
+
+  it.each([
+    "",
+    "relative",
+    "../private",
+    "/work/../private",
+    "/tmp/[REDACTED]",
+    "/tmp/fake\npath",
+    "/tmp/\u202eexe",
+  ])("rejects an unreviewable Path %j", (Path) => {
+    expect(
+      projectPermissionToolCall(
+        normalizeCliToolCall({
+          ...fileRead,
+          rawInput: { Path },
+          args: { Path },
+          locations: [{ path: Path }],
+        }),
+        true,
+      ).supported,
+    ).toBe(false);
+  });
+
+  it("does not direct an unreviewable ACP approval to a native app that cannot see the slot", () => {
+    const approval = {
+      requestId: "r",
+      turnId: "turn",
+      method: "session/request_permission",
+      toolCall: fileRead,
+      supported: false,
+      availableDecisions: [],
+    };
+    const [card] = sessionInteractionItems(
+      { executionMode: "acp-managed", revision: 1, approvals: [approval] },
+      { bootId: "boot", experimentalEnabled: true, device: { approve: true, send: true } },
+      {
+        locale: "zh-CN",
+        sessionId: "known",
+        agent: "Antigravity",
+        connection: "acp",
+        canStop: true,
+        ready: true,
+        uncertain: false,
+      },
+    ).items;
+    expect(card).toMatchObject({
+      enabled: false,
+      notice: { text: "AgentKib 暂不支持处理此类请求" },
+    });
+  });
+});

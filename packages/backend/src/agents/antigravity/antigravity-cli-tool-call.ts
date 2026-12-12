@@ -1,3 +1,4 @@
+import path from "node:path";
 import { stringifyAcpJson } from "../../acp-json";
 
 type JsonRecord = Record<string, unknown>;
@@ -28,6 +29,32 @@ export function normalizeCliToolCall(source: JsonRecord): JsonRecord {
     : isRecord(source.args)
       ? source.args
       : undefined;
+  // Compatibility: agy 1.5.27 uses Path and a title relative to the ACP process directory.
+  // Trust only the native read operation and its unambiguous, absolute input.
+  if (source.name === "read_file") {
+    const unavailable = { toolCallId: source.toolCallId };
+    if (
+      source.kind !== "read" ||
+      (source.rawInput !== undefined &&
+        source.args !== undefined &&
+        stringifyAcpJson(source.rawInput) !== stringifyAcpJson(source.args))
+    )
+      return unavailable;
+    if (input && Object.hasOwn(input, "Path")) {
+      const target = input.Path;
+      if (
+        Object.keys(input).length !== 1 ||
+        typeof target !== "string" ||
+        !path.isAbsolute(target) ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target) ||
+        (source.locations !== undefined &&
+          (!Array.isArray(source.locations) ||
+            !source.locations.every((location) => isRecord(location) && location.path === target)))
+      )
+        return unavailable;
+      return { ...call, rawInput: { path: target } };
+    }
+  }
   // Locally configured MCP calls use kind "execute" but do not run a shell command.
   if (
     source.name === CONFIGURED_MCP_TOOL ||

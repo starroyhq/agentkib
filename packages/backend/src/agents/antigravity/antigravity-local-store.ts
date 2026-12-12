@@ -321,14 +321,53 @@ function storageBytes(value: unknown): number {
 }
 
 /** Offline search projections are partial history, never a writable/resumable native session. */
+export class AntigravitySharedWorkspacePending extends Error {}
+
 export class AntigravityLocalStore {
   constructor(
     readonly env: NodeJS.ProcessEnv = process.env,
     readonly observeProjectionBytes?: (bytes: number) => void,
+    readonly storage?: { sharedSlot: string },
   ) {}
   #home() {
     return this.env.HOME ?? this.env.USERPROFILE ?? homedir();
   }
+  #cliRoot() {
+    const slot = this.storage?.sharedSlot;
+    if (!slot) return safeRoot(this.#home(), "cli");
+    const info = lstatSync(slot);
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(slot) !== slot)
+      throw new Error("session-unavailable");
+    return slot;
+  }
+
+  proveSharedWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+    if (!this.storage || !UUID.test(id)) throw new Error("session-unavailable");
+    const version = this.trajectoryVersion(id);
+    if (!version.cliDatabaseIdentity || version.appIde)
+      throw new Error(version.appIde ? "session-read-only" : "session-unavailable");
+    const root = this.#cliRoot();
+    const source = root && openDatabase(root);
+    if (!source) throw new Error("session-unavailable");
+    try {
+      const row = source.db
+        .prepare(
+          `SELECT conversation_id, substr(workspace_uris,1,${MAX_METADATA + 1}) AS workspace_uris
+          FROM conversation_summaries WHERE conversation_id=?`,
+        )
+        .get(id.toLowerCase());
+      if (!row) throw new AntigravitySharedWorkspacePending("session-unavailable");
+      if (!databaseWorkspaces(row).some((cwd) => pathIdentity(cwd) === pathIdentity(workspace)))
+        throw new Error("session-unavailable");
+      source.verify();
+      if (this.trajectoryVersion(id).cliDatabaseIdentity !== version.cliDatabaseIdentity)
+        throw new Error("session-unavailable");
+      return version;
+    } finally {
+      source.db.close();
+    }
+  }
+
   /** Stat only. SQLite's shared-memory sidecar is also touched by readers. */
   trajectoryVersion(id: string, includeCli = true): AntigravityTrajectoryVersion {
     if (!UUID.test(id)) throw new Error("session-unavailable");
@@ -341,7 +380,7 @@ export class AntigravityLocalStore {
       const fileId = `${stat.dev}:${stat.ino}`;
       return { fileId, version: `${fileId}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
     };
-    const cliRoot = includeCli ? safeRoot(this.#home(), "cli") : null;
+    const cliRoot = includeCli ? this.#cliRoot() : null;
     const database = identity(cliRoot, `${stem}.db`);
     const wal = identity(cliRoot, `${stem}.db-wal`);
     if (wal && !database) throw new Error("session-unavailable");

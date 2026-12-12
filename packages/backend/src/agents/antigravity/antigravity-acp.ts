@@ -318,6 +318,7 @@ export class AntigravityAcp {
       onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
       beforeLoginRetirement?(): (() => void) | undefined;
       exitConfirmed?: Promise<void>;
+      loginEnvironment?: NodeJS.ProcessEnv;
     } = {},
   ): AntigravityAcp {
     if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
@@ -335,6 +336,7 @@ export class AntigravityAcp {
       env,
       options.beforeLoginRetirement,
       options.exitConfirmed,
+      options.loginEnvironment,
     );
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
@@ -383,6 +385,14 @@ export class AntigravityAcp {
     );
   }
   /** Includes native prompts retained after a local timeout. */
+  get promptAttachmentSupport() {
+    return this.compatibility?.promptAttachments;
+  }
+
+  hasActivePrompt(sessionId: string) {
+    return this.#active.has(sessionId);
+  }
+
   get sharedWorkPending(): boolean {
     return (
       !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0

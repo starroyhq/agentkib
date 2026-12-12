@@ -2,7 +2,7 @@ import { within } from "../../files";
 import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { NativeSession, SessionStore } from "../../session-store";
-import type { NativeListing } from "../../sessions/history-provider";
+import type { HistorySummary, NativeListing } from "../../sessions/history-provider";
 import {
   listManagedBindings,
   managedBindingHostId,
@@ -13,12 +13,20 @@ import {
 import { WorkspaceStore } from "../../workspace-store";
 import { parseRef, PREFIX } from "./antigravity-local-history";
 import { AntigravityLocalStore } from "./antigravity-local-store";
+import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 const agent = "antigravity";
 const pageSize = 100;
 
 export function defaultManagedBinding(binding: ManagedBinding) {
   return binding.storageScope === "provider-default" && binding.ownershipMode !== "imported-copy";
+}
+
+export function eligibleAntigravityBinding(binding: ManagedBinding) {
+  return (
+    defaultManagedBinding(binding) ||
+    (binding.storageScope === "shared-slot" && binding.ownershipMode === "agentkib-managed")
+  );
 }
 
 export function bindingWorkspace(store: WorkspaceStore, binding: ManagedBinding) {
@@ -62,6 +70,10 @@ function projection(binding: ManagedBinding): NativeSession {
   };
 }
 
+export function projectAntigravityBinding(store: SessionStore, binding: ManagedBinding) {
+  store.sync(binding.workspaceId, agent, [projection(binding)], false);
+}
+
 function canProject(
   store: SessionStore,
   workspaces: WorkspaceStore,
@@ -99,9 +111,39 @@ export class AntigravityBindingCatalog {
     if (
       current.status !== "active" ||
       current.binding.workspaceId !== workspaceId ||
-      !defaultManagedBinding(current.binding)
+      !eligibleAntigravityBinding(current.binding)
     )
       throw new Error("session-unavailable");
+  }
+
+  sharedSource(store: Pick<SessionStore, "identitySalt" | "id" | "get">, id: string) {
+    const current = readManagedBinding(this.dataDir, { ...scope(store), sessionId: id });
+    if (current.status === "missing") return;
+    if (current.status !== "active" || !eligibleAntigravityBinding(current.binding))
+      throw new Error("session-unavailable");
+    const { binding } = current;
+    if (binding.storageScope !== "shared-slot") return;
+    const summary: HistorySummary | undefined = store.get(id) ?? undefined;
+    if (
+      !summary ||
+      summary.workspace_id !== binding.workspaceId ||
+      store.id(agent, binding.nativeId) !== binding.sessionId
+    )
+      throw new Error("session-unavailable");
+    const local = this.#source(binding);
+    const version = local.proveSharedWorkspace(binding.nativeId, binding.verifiedCwd);
+    return {
+      binding,
+      version,
+      native: { ...projection(binding), ...summary, native_ref: binding.nativeId },
+    };
+  }
+
+  #source(binding: ManagedBinding) {
+    if (binding.storageScope !== "shared-slot" || !binding.slotId) return this.#local;
+    return new AntigravityLocalStore(this.#local.env, undefined, {
+      sharedSlot: antigravitySharedSlotPath(this.dataDir, binding.slotId),
+    });
   }
 
   reconcile(store: SessionStore, workspaceId?: string): string[] {
@@ -117,7 +159,7 @@ export class AntigravityBindingCatalog {
         limit: pageSize,
       });
       for (const binding of page.bindings) {
-        if (!defaultManagedBinding(binding)) continue;
+        if (!eligibleAntigravityBinding(binding)) continue;
         const row = store.get(binding.sessionId);
         if (!row && binding.retiredAt !== null) continue;
         if (row && row.agent !== agent) continue;
@@ -151,8 +193,10 @@ export class AntigravityBindingCatalog {
           } else if (row && row.workspace_id !== current.binding.workspaceId) {
             // A conflicting directory row cannot be used to infer an automatic move.
             store.forget([binding.sessionId]);
-          } else if (canProject(store, workspaces, this.#local, current.binding)) {
-            store.sync(binding.workspaceId, agent, [projection(current.binding)], false);
+          } else if (
+            canProject(store, workspaces, this.#source(current.binding), current.binding)
+          ) {
+            projectAntigravityBinding(store, current.binding);
             retained.push(binding.sessionId);
           } else if (row) {
             retained.push(binding.sessionId);

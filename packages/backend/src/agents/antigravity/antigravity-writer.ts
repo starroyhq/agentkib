@@ -8,6 +8,8 @@ const OBSERVATION_MS = 250;
 export function antigravityWriterPresent(
   listing: string,
   owned = isOwnedAcpProcess,
+  shared = false,
+  recoverable?: (pid: number, executable: string) => boolean,
 ): boolean | null {
   const cli = /^(?:agy|agy_acp_server(?:\.par|\.exe)?)$/i;
   const rows = new Map<number, { parent: number; executable: string }>();
@@ -24,9 +26,13 @@ export function antigravityWriterPresent(
   const trusted = new Set<number>();
   for (const [pid, { executable }] of rows) {
     const name = path.basename(executable);
-    if (/\/(?:Antigravity(?: IDE)?|Antigravity Editor)\.app\/Contents\//i.test(executable))
-      return true;
-    if (/^(?:antigravity(?: ide| editor)?(?: helper.*)?|agy-desktop-.+)$/i.test(name)) return true;
+    if (
+      /\/(?:Antigravity(?: IDE)?|Antigravity Editor)\.app\/Contents\//i.test(executable) ||
+      /^(?:antigravity(?: ide| editor)?(?: helper.*)?|agy-desktop-.+)$/i.test(name)
+    ) {
+      if (!shared) return true;
+      continue;
+    }
     if (!cli.test(name)) continue;
     if (!path.isAbsolute(executable)) return true;
     const ancestry = new Set<number>();
@@ -36,6 +42,7 @@ export function antigravityWriterPresent(
       if (ancestry.has(ancestor) || processRow?.executable !== executable) return true;
       if (trusted.has(ancestor)) break;
       ancestry.add(ancestor);
+      if (recoverable?.(ancestor, executable)) break;
       if (processRow.parent === process.pid) {
         if (!owned(ancestor, executable)) return true;
         break;
@@ -49,6 +56,7 @@ export function antigravityWriterPresent(
 
 export class AntigravityWriter {
   readonly #commands = new Commands();
+  #sharedFollowing?: Promise<string | null>;
   #cached?: { checkedAt: number; reason: string | null };
   #following?: Promise<string | null>;
 
@@ -77,7 +85,19 @@ export class AntigravityWriter {
     return following;
   }
 
-  async #probe() {
+  sharedRefusal(
+    recoverable?: (pid: number, executable: string) => boolean,
+  ): Promise<string | null> {
+    if (!AntigravityWriter.supported()) return Promise.resolve("platform-unsupported");
+    if (recoverable) return this.#probe(true, recoverable);
+    if (!this.#sharedFollowing)
+      this.#sharedFollowing = this.#probe(true).finally(() => {
+        this.#sharedFollowing = undefined;
+      });
+    return this.#sharedFollowing;
+  }
+
+  async #probe(shared = false, recoverable?: (pid: number, executable: string) => boolean) {
     try {
       const result = await this.#commands.run(
         "/bin/ps",
@@ -90,7 +110,12 @@ export class AntigravityWriter {
       );
       const present =
         result.success && !result.truncated
-          ? antigravityWriterPresent(result.bytes.toString("utf8"))
+          ? antigravityWriterPresent(
+              result.bytes.toString("utf8"),
+              isOwnedAcpProcess,
+              shared,
+              recoverable,
+            )
           : null;
       return present === null ? "session-unavailable" : present ? "session-open-elsewhere" : null;
     } catch {

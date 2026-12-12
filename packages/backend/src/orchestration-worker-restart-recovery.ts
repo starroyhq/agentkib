@@ -13,7 +13,7 @@ export type WorkerRestartLease = {
   deviceId: string;
   workspaceId: string;
   runtimeBootId: string;
-  executionMode: "claude-managed" | "codex-managed" | "devin-print";
+  executionMode: "claude-managed" | "codex-managed" | "devin-print" | "antigravity-acp-managed";
   phase: "prepared" | "dispatched" | "resolved";
   evidence: string;
   result: string | null;
@@ -79,7 +79,7 @@ export function pendingWorkerRestartLeases(
                 AND json_extract(commands.result,'$.accepted') IS NOT 1) ELSE 0 END))
         AND typeof(workspaceId)='text' AND typeof(runtimeBootId)='text'
         AND runtimeBootId<>'' AND workspaceId<>'' AND deviceId<>''
-        AND ((executionMode IN ('claude-managed','codex-managed') AND json_extract(commands.evidence,'$.operation')='worker-restart')
+        AND ((executionMode IN ('claude-managed','codex-managed','antigravity-acp-managed') AND json_extract(commands.evidence,'$.operation')='worker-restart')
           OR (executionMode='devin-print' AND json_extract(commands.evidence,'$.operation') IN ('worker-restart','stop')))
       ORDER BY attempts.attempted_at
     `)

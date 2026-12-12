@@ -9,6 +9,9 @@ import {
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
+import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
+import { AntigravityRunnerUpdates } from "./runner-updates";
+import type { AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
@@ -22,17 +25,12 @@ import type {
   AntigravityAcp,
 } from "./antigravity-acp";
 import {
-  AcpCompactionState,
   AcpUndispatchedError,
   AntigravityAcp as AcpClient,
   MAX_ACP_PROMPT_BYTES,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
-import {
-  CONFIGURED_MCP_TOOL,
-  isCliMcpToolName,
-  normalizeCliToolCall,
-} from "./antigravity-cli-tool-call";
+import { normalizeCliToolCall } from "./antigravity-cli-tool-call";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   antigravityAcpReportProof,
@@ -42,17 +40,12 @@ import {
 import type { AcpPromptBlock } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
-import {
-  createContextUsageGeneration,
-  projectContextUsage,
-  type ContextUsage,
-} from "../../context-usage";
+import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
-const MAX_APPROVAL_DETAILS_BYTES = 64 * 1024;
 const MAX_UPDATES = 4096;
 const DISPATCHING_TURN_ID = "agentkib-prompt-dispatch-in-progress";
 const PROMPT_STOP_REASONS = new Set([
@@ -94,6 +87,7 @@ export type AntigravityAttachOptions = {
   beforeConfigure?(sessionId: string): Promise<void>;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
+  shared?: { owner: AntigravitySharedProcess; slotId?: string };
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -110,6 +104,9 @@ export { antigravityTurnFailure } from "./antigravity-turn-failure";
 
 export class AntigravityManagedRunner {
   #cli = false;
+  #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
+  #sharedClose?: Promise<unknown>;
+  #releaseSharedLease?: () => void;
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
   #expectedSettings?: Record<string, string>;
@@ -150,15 +147,11 @@ export class AntigravityManagedRunner {
   #reason: string | null = null;
   #cancellingAt: number | null = null;
   #closed = false;
-  #compactions = new AcpCompactionState();
-  #liveCompactionIds = new Set<string>();
-  #usage: ContextUsage = { available: false, state: "unavailable" };
-  #usageReportId = 0;
+  readonly #updates = new AntigravityRunnerUpdates();
   readonly #usageGeneration = createContextUsageGeneration();
-  #awaitingOrdinaryContext = false;
 
   private constructor(
-    readonly client: AntigravityAcp,
+    readonly client: Pick<AntigravityAcp, "transportOpen" | "compatibility">,
     /** Empty until a session AgentKib starts gets its ID from `session/new`. */
     public sessionId: string,
     readonly workspace: string,
@@ -168,7 +161,7 @@ export class AntigravityManagedRunner {
       live: JsonRecord,
     ) => void,
     private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
-    private readonly observeTurn?: AntigravityTurnObserver,
+    private observeTurn?: AntigravityTurnObserver,
   ) {}
 
   static async connect(
@@ -188,6 +181,17 @@ export class AntigravityManagedRunner {
       (!sessionId && !options.create)
     )
       throw new Error("invalid Antigravity session target");
+    if (options.shared)
+      return this.#connectShared(
+        workspace,
+        sessionId,
+        publish,
+        recoverHistory,
+        initialRevision,
+        observeTurn,
+        options,
+        options.shared,
+      );
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     let retire: (() => (() => void) | undefined) | undefined;
     const client = AcpClient.spawn(
@@ -250,58 +254,20 @@ export class AntigravityManagedRunner {
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
       await options.beforeConfigure?.(runner.sessionId);
-      runner.#readConfig(attached);
-      // A new ACP process can report defaults after loading an existing session.
-      const settings = options.confirmSettings
-        ? runner.#attachmentSettings(options.config)
-        : (options.config ?? {});
-      for (const [id, value] of antigravitySettingsInOrder(settings)) {
-        const verify = options.create && id === "mode";
-        const restore = options.confirmSettings && !options.create && options.config?.[id];
-        if (!restore && runner.option(id) === value) continue;
-        if (
-          verify &&
-          !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
-        )
-          throw new Error("create-permission-unconfirmed");
-        let changed: unknown;
-        try {
-          changed = await runner.#waitForResponse(
-            await client.setConfigOption(runner.sessionId, id, value, () =>
-              options.verifyManagedWrite?.("settings"),
-            ),
-            "session/set_config_option",
-            deadline,
-          );
-        } catch (error) {
-          if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
-          throw error;
-        }
-        runner.#readConfig(changed);
-        if (verify && runner.option("mode") !== value)
-          throw new Error("create-permission-unconfirmed");
-      }
-      if (options.confirmSettings) {
-        runner.#verifySettings(settings);
-        runner.#expectedSettings = settings;
-      }
-      runner.#onIdle = options.onIdle;
-      runner.#onNativeMode = options.onNativeMode;
-      // Attachment replays native history. It establishes the baseline, not a live turn.
-      runner.#items.clear();
-      runner.#messageText.clear();
-      runner.#toolCalls.clear();
-      runner.#streamText = "";
-      runner.#updateCount = 0;
-      runner.#legacyMessageIndex = 0;
-      runner.#status = "idle";
-      runner.#settingsRevisionFloor = runner.#revision = initialRevision;
-      runner.#publishSnapshot();
+      await runner.#initializeSession(attached, initialRevision, options, async (id, value) =>
+        runner.#waitForResponse(
+          await client.setConfigOption(runner.sessionId, id, value, () =>
+            options.verifyManagedWrite?.("settings"),
+          ),
+          "session/set_config_option",
+          deadline,
+        ),
+      );
       void runner.#consume();
       retire = () =>
         options.canRetireForLogin?.(runner) &&
         runner.#idleForWrite() &&
-        !runner.#liveCompactionIds.size &&
+        !runner.#updates.liveCompactions.size &&
         !runner.#historySyncPending
           ? () => runner.close()
           : undefined;
@@ -312,8 +278,236 @@ export class AntigravityManagedRunner {
     }
   }
 
+  static async #connectShared(
+    workspace: string,
+    nativeId: string,
+    publish: AntigravityManagedRunner["publish"],
+    recoverHistory: AntigravityManagedRunner["recoverHistory"],
+    initialRevision: number,
+    observeTurn: AntigravityTurnObserver | undefined,
+    options: AntigravityAttachOptions,
+    shared: NonNullable<AntigravityAttachOptions["shared"]>,
+  ) {
+    let runner: AntigravityManagedRunner | undefined;
+    const target = {
+      workspace,
+      mcpServers: options.leadTools
+        ? [
+            {
+              type: "http" as const,
+              name: options.leadTools.serverName,
+              url: options.leadTools.url,
+              headers: [],
+            },
+          ]
+        : [],
+      beforeDispatch: () => options.verifyManagedWrite?.("attach"),
+      onEvent: (event: AcpEvent) => {
+        if (!runner || runner.#closed) return;
+        try {
+          runner.#apply(event, false);
+        } catch (error) {
+          runner.#fail(error);
+        }
+      },
+    };
+    await options.beforeAttach?.();
+    const attached = await (
+      options.create
+        ? shared.owner.create(target)
+        : shared.owner.connect({ ...target, nativeId, slotId: shared.slotId })
+    ).catch((error: unknown) => {
+      const code = (error as { code?: unknown })?.code;
+      const reason =
+        typeof code === "bigint" &&
+        antigravityAttachFailure(options.create ? "session/new" : "session/resume", code);
+      throw reason ? new AcpUndispatchedError(reason) : error;
+    });
+    runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
+    runner.#shared = attached;
+    runner.#cli = true;
+    attached.onRestored(async (value, configure) => {
+      if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
+      await runner.#restoreSharedSettings(value, configure);
+    });
+    attached.onTransportClosed(() => {
+      if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
+    });
+    if (options.lease) {
+      runner.ownSharedLease(options.lease.release);
+      options.lease.transfer();
+    }
+    try {
+      await options.beforeConfigure?.(runner.sessionId);
+      await runner.#initializeSession(
+        attached.configuration,
+        initialRevision,
+        options,
+        (id, value) =>
+          attached.setConfigOption(id, value, () => options.verifyManagedWrite?.("settings")),
+      );
+      return runner;
+    } catch (error) {
+      await runner
+        .closeShared(() => options.verifyManagedWrite?.("settings"))
+        .catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async #initializeSession(
+    attached: unknown,
+    initialRevision: number,
+    options: AntigravityAttachOptions,
+    configure: (id: string, value: string) => Promise<unknown>,
+  ) {
+    this.#readConfig(attached);
+    // A new ACP process can report defaults after loading an existing session.
+    const settings = options.confirmSettings
+      ? this.#attachmentSettings(options.config)
+      : (options.config ?? {});
+    for (const [id, value] of antigravitySettingsInOrder(settings)) {
+      const verify = options.create && id === "mode";
+      const restore = options.confirmSettings && !options.create && options.config?.[id];
+      if (!restore && this.option(id) === value) continue;
+      if (
+        verify &&
+        !antigravityOptionChoices(this.#configOptions, id).some(({ id }) => id === value)
+      )
+        throw new Error("create-permission-unconfirmed");
+      let changed: unknown;
+      try {
+        changed = await configure(id, value);
+      } catch (error) {
+        if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
+        throw error;
+      }
+      this.#readConfig(changed);
+      if (verify && this.option("mode") !== value) throw new Error("create-permission-unconfirmed");
+    }
+    if (options.confirmSettings) {
+      this.#verifySettings(settings);
+      this.#expectedSettings = settings;
+    }
+    this.#onIdle = options.onIdle;
+    this.#onNativeMode = options.onNativeMode;
+    // Attachment replays native history. It establishes the baseline, not a live turn.
+    this.#items.clear();
+    this.#messageText.clear();
+    this.#toolCalls.clear();
+    this.#streamText = "";
+    this.#updateCount = 0;
+    this.#legacyMessageIndex = 0;
+    this.#status = "idle";
+    this.#settingsRevisionFloor = this.#revision = initialRevision;
+    this.#publishSnapshot();
+  }
+
+  observeSharedTurn(observer: AntigravityTurnObserver) {
+    this.observeTurn = observer;
+  }
+
+  get sharedLease() {
+    return this.#shared?.lease;
+  }
+
+  ownSharedLease(release: () => void) {
+    if (!this.#shared || this.#releaseSharedLease) throw new Error("session-unavailable");
+    const forget = this.#shared.onTransportClosed(release);
+    this.#releaseSharedLease = () => {
+      forget();
+      release();
+    };
+  }
+
+  async restartShared(verify: () => void) {
+    if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
+    const previousTurn = this.#reportableTurn;
+    const partialReply = this.#streamText || null;
+    let configuration;
+    try {
+      configuration = await this.#shared.restart(verify);
+    } catch (error) {
+      if (!this.#shared.transportOpen) this.#fail(new Error("control-outcome-unconfirmed"));
+      throw error;
+    }
+    if (previousTurn && previousTurn === this.#reportableTurn) {
+      this.#reportableTurn = undefined;
+      void previousTurn.accepted.then((accepted) => {
+        if (accepted)
+          this.observeTurn?.ended(
+            previousTurn.requestId,
+            "cancelled",
+            performance.now() - previousTurn.startedAt,
+            partialReply,
+            Date.now(),
+          );
+      });
+    }
+    const shared = this.#shared;
+    await this.#restoreSharedSettings(configuration, (id, value) =>
+      shared.setConfigOption(id, value, verify),
+    );
+    this.#onIdle?.();
+    this.#turnId = null;
+    this.#completedTurn = null;
+    this.#planProgress = null;
+    this.#cancellingAt = null;
+    this.#status = "idle";
+    this.#approvals.clear();
+    this.#reason = null;
+    this.invalidateSettingsScope();
+  }
+
+  async #restoreSharedSettings(
+    configuration: unknown,
+    configure: (id: string, value: string) => Promise<unknown>,
+  ) {
+    const before = this.#confirmedConfig;
+    this.#readConfig(configuration);
+    const expected = this.#expectedSettings ?? {};
+    this.#settingOptions = true;
+    try {
+      for (const [id, value] of antigravitySettingsInOrder(expected)) {
+        if (this.option(id) !== value) this.#readConfig(await configure(id, value));
+      }
+      this.#verifySettings(expected);
+    } catch (error) {
+      this.#fail(error);
+      throw error;
+    } finally {
+      this.#settingOptions = false;
+    }
+    this.#onIdle?.();
+    // An idle history replay can restore the same settings on the same runner.
+    // Only a changed control state should stale a send observed before the read.
+    if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
+  }
+
+  async closeShared(verify?: () => void) {
+    if (!this.#shared) return;
+    if (!this.#shared.transportOpen) {
+      this.#closed = true;
+      this.#releaseSharedLease?.();
+      return;
+    }
+    this.#sharedClose ??= this.#shared.close(verify);
+    try {
+      await this.#sharedClose;
+      this.#closed = true;
+      this.#releaseSharedLease?.();
+    } catch (error) {
+      this.#sharedClose = undefined;
+      throw error;
+    }
+  }
+
   get connected(): boolean {
-    return !this.#closed && this.client.compatibility !== null;
+    return (
+      !this.#closed &&
+      this.client.compatibility !== null &&
+      (!this.#shared || this.#shared.transportOpen)
+    );
   }
 
   get policyActiveTurn(): string | null {
@@ -390,7 +584,7 @@ export class AntigravityManagedRunner {
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
         if (this.option(id) === value) continue;
-        const request = await this.client.setConfigOption(this.sessionId, id, value, () => {
+        const verify = () => {
           if (
             floor !== this.#settingsRevisionFloor ||
             (!written && !allowDisplayDrift && expectedRevision !== this.#revision)
@@ -399,10 +593,17 @@ export class AntigravityManagedRunner {
           beforeDispatch?.(id, value);
           written = true;
           this.#settingWrite = { id, value };
-        });
-        const result = await new Promise<unknown>((resolve, reject) =>
-          this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
-        );
+        };
+        const result = this.#shared
+          ? await this.#shared.setConfigOption(id, value, verify)
+          : await new Promise<unknown>((resolve, reject) => {
+              void (this.client as AntigravityAcp)
+                .setConfigOption(this.sessionId, id, value, verify)
+                .then(
+                  (request) => this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
+                  reject,
+                );
+            });
         const priorOptions = this.#confirmedConfig;
         this.#readConfig(result);
         this.#verifySettings({ [id]: value });
@@ -455,12 +656,12 @@ export class AntigravityManagedRunner {
         this.#planProgress?.turnId === (this.#turnId ?? this.#completedTurn)
           ? this.#planProgress
           : null,
-      activity: this.#liveCompactionIds.size ? "compacting" : null,
+      activity: this.#updates.liveCompactions.size ? "compacting" : null,
       usage: projectContextUsage(
-        { ...this.#usage, reportGeneration: this.#usageGeneration },
+        { ...this.#updates.usage, reportGeneration: this.#usageGeneration },
         this.#revision,
       ),
-      sendEnabled: !this.#closed && this.#idleForWrite() && !this.#liveCompactionIds.size,
+      sendEnabled: !this.#closed && this.#idleForWrite() && !this.#updates.liveCompactions.size,
       stopEnabled:
         !this.#closed &&
         this.#turnId !== null &&
@@ -508,7 +709,7 @@ export class AntigravityManagedRunner {
     if ((!text.trim() && !attachmentCount) || Buffer.byteLength(text) > MAX_ACP_PROMPT_BYTES)
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
-    if (this.#liveCompactionIds.size) throw new AcpUndispatchedError();
+    if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
     if (!this.#idleForWrite()) throw new Error("session-busy");
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
@@ -536,12 +737,15 @@ export class AntigravityManagedRunner {
             }
           : {}),
       };
-      const id = await this.client.prompt(this.sessionId, input, () => {
-        if (this.#liveCompactionIds.size) throw new AcpUndispatchedError();
+      const verify = () => {
+        if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         this.#reportableTurn = reportableTurn;
-      });
-      this.#awaitingOrdinaryContext = false;
+      };
+      const id = await (this.#shared
+        ? this.#shared.prompt(input, verify)
+        : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
+      this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);
       this.#completedTurn = null;
       this.#planProgress = null;
@@ -588,12 +792,15 @@ export class AntigravityManagedRunner {
     )
       throw new Error("stale Antigravity turn");
     try {
-      await this.client.cancel(this.sessionId, () => {
+      const verify = () => {
         if (this.#turnId !== turnId || this.#cancellingAt !== null)
           throw new AcpUndispatchedError("session-not-running");
         beforeDispatch?.();
         this.#cancellingAt = Date.now();
-      });
+      };
+      await (this.#shared
+        ? this.#shared.cancel(verify)
+        : (this.client as AntigravityAcp).cancel(this.sessionId, verify));
       if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";
@@ -620,7 +827,7 @@ export class AntigravityManagedRunner {
     if (!permission.availableDecisions.includes(optionId))
       throw new Error("Antigravity approval option is unavailable");
     try {
-      await this.client.respondPermission(permission.id, optionId, () => {
+      const verify = () => {
         if (
           this.#turnId !== turnId ||
           this.#cancellingAt !== null ||
@@ -628,7 +835,10 @@ export class AntigravityManagedRunner {
         )
           throw new AcpUndispatchedError("approval-not-waiting");
         beforeDispatch?.();
-      });
+      };
+      await (this.#shared
+        ? this.#shared.respondPermission(permission.id, optionId, verify)
+        : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
@@ -645,17 +855,20 @@ export class AntigravityManagedRunner {
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
     this.#pendingResponses.clear();
-    this.#usage = {
-      ...this.#usage,
-      state: this.#usage.available ? "stale" : "unavailable",
+    this.#updates.usage = {
+      ...this.#updates.usage,
+      state: this.#updates.usage.available ? "stale" : "unavailable",
       reason: "connection-unavailable",
     };
-    this.client.shutdown();
+    if (this.#shared) void this.closeShared().catch(() => undefined);
+    else (this.client as AntigravityAcp).shutdown();
   }
 
   async #waitForResponse(id: AcpId, method: string, deadline: number): Promise<unknown> {
     while (performance.now() < deadline) {
-      const event = await this.client.nextEvent(Math.max(0, deadline - performance.now()));
+      const event = await (this.client as AntigravityAcp).nextEvent(
+        Math.max(0, deadline - performance.now()),
+      );
       if (!event) throw new Error(`Antigravity ACP ${method} timed out`);
       if (event.type === "response" && event.id === id) {
         if (event.method !== method) throw new Error("Antigravity ACP response method mismatch");
@@ -674,7 +887,7 @@ export class AntigravityManagedRunner {
   async #consume(): Promise<void> {
     while (!this.#closed) {
       try {
-        const event = await this.client.nextEvent(POLL_MS);
+        const event = await (this.client as AntigravityAcp).nextEvent(POLL_MS);
         if (!event) {
           if (this.#cancellingAt !== null && Date.now() - this.#cancellingAt > 15_000)
             throw new Error("Antigravity stop timed out; outcome unknown");
@@ -684,7 +897,7 @@ export class AntigravityManagedRunner {
       } catch (error) {
         if (!this.#closed) {
           this.#fail(error);
-          this.client.shutdown();
+          (this.client as AntigravityAcp).shutdown();
         }
         return;
       }
@@ -695,8 +908,15 @@ export class AntigravityManagedRunner {
     let changed = false;
     let outcome: string | undefined;
     const previousStatus = this.#status;
-    const previousCompacting = this.#liveCompactionIds.size > 0;
+    const previousCompacting = this.#updates.liveCompactions.size > 0;
     let settingsChanged = false;
+    if (event.type === "request-unknown") {
+      if (event.method === "session/prompt" && this.#turnId !== null && event.reason !== "closed") {
+        this.#fail(new Error("control-outcome-unconfirmed"));
+        this.#reportableTurn = undefined;
+      }
+      return;
+    }
     if (event.type === "session-update") {
       // Antigravity announces a new session's commands before `session/new` names it.
       if (!this.sessionId && replay) return;
@@ -785,7 +1005,7 @@ export class AntigravityManagedRunner {
       if (
         settingsChanged ||
         this.#status !== previousStatus ||
-        previousCompacting !== this.#liveCompactionIds.size > 0
+        previousCompacting !== this.#updates.liveCompactions.size > 0
       )
         this.#settingsRevisionFloor = this.#revision;
       this.#publishSnapshot();
@@ -845,65 +1065,13 @@ export class AntigravityManagedRunner {
         antigravityAdoptNativeMode(this.#expectedSettings, this.option("mode"), this.#onNativeMode);
       return;
     }
-    const wasCompacting = this.#liveCompactionIds.size > 0;
-    if (this.#compactions.apply(update)) {
-      if (replay) return;
-      const id = String(update.compactionId);
-      if (update.sessionUpdate === "compaction_update") {
-        if (this.#compactions.isTerminal(id)) this.#liveCompactionIds.delete(id);
-        else this.#liveCompactionIds.add(id);
-      }
-      if (this.#liveCompactionIds.size) this.#pendingUsage();
-      else if (wasCompacting) {
-        this.#awaitingOrdinaryContext = true;
-        this.#usage = {
-          ...this.#usage,
-          state: this.#usage.available ? "stale" : "unavailable",
-          reason: "compaction-completed",
-        };
-      }
-      return;
-    }
-    if (update.sessionUpdate === "current_model_update") {
-      this.#awaitingOrdinaryContext = true;
-      this.#usage = {
-        ...this.#usage,
-        state: this.#usage.available ? "stale" : "unavailable",
-        reason: "model-context-changed",
-      };
-      return;
-    }
-    if (update.sessionUpdate === "usage_update") {
-      // ACP has no usage-to-call identity. A report after terminal compaction may
-      // still belong to compaction; require a normal prompt/output boundary first.
-      // A later active compaction can still replace the pending candidate without
-      // confirming ordinary context or promoting that report to ready.
-      if (this.#awaitingOrdinaryContext && !this.#liveCompactionIds.size) return;
-      const report = projectContextUsage({
-        available: true,
-        state: replay ? "stale" : this.#liveCompactionIds.size ? "pending" : "ready",
-        usedTokens: update.used,
-        contextWindow: update.size,
-        reportId: ++this.#usageReportId,
-        updatedAt: new Date().toISOString(),
-      })!;
-      this.#usage =
-        report.usedTokens === undefined || report.contextWindow === undefined
-          ? {
-              available: false,
-              state: "unavailable",
-              reason: "invalid-context-report",
-              reportId: this.#usageReportId,
-            }
-          : report;
-      return;
-    }
+    if (this.#updates.apply(update, replay, { pendingUsage: () => this.#pendingUsage() })) return;
     if (
       !replay &&
-      !this.#liveCompactionIds.size &&
+      !this.#updates.liveCompactions.size &&
       ["agent_message_chunk", "user_message_chunk"].includes(String(update.sessionUpdate))
     )
-      this.#awaitingOrdinaryContext = false;
+      this.#updates.awaitingBoundary = false;
     if (replay) {
       const replayText = textUpdate(update);
       if (replayText !== null && Buffer.byteLength(replayText) > MAX_CONTENT_BYTES)
@@ -1135,9 +1303,9 @@ export class AntigravityManagedRunner {
   }
 
   #pendingUsage(): void {
-    this.#usage = {
-      ...this.#usage,
-      state: this.#usage.available ? "pending" : "unavailable",
+    this.#updates.usage = {
+      ...this.#updates.usage,
+      state: this.#updates.usage.available ? "pending" : "unavailable",
       reason: "context-report-pending",
     };
   }
@@ -1150,9 +1318,9 @@ export class AntigravityManagedRunner {
     this.#approvals.clear();
     this.#cancellingAt = null;
     this.#reason = (error instanceof Error ? error.message : String(error)).slice(0, 512);
-    this.#usage = {
-      ...this.#usage,
-      state: this.#usage.available ? "stale" : "unavailable",
+    this.#updates.usage = {
+      ...this.#updates.usage,
+      state: this.#updates.usage.available ? "stale" : "unavailable",
       reason: "connection-unavailable",
     };
     this.invalidateSettingsScope();
@@ -1185,308 +1353,4 @@ export class AntigravityManagedRunner {
     }
     return true;
   }
-}
-
-function safeWebField(value: string): boolean {
-  return value.trim().length > 0 && value.length <= 256 && !/[\p{Cc}]/u.test(value);
-}
-
-function visible(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && !value.includes("[REDACTED");
-}
-
-function containsRedacted(value: unknown): boolean {
-  if (typeof value === "string") return value.includes("[REDACTED");
-  if (Array.isArray(value)) return value.some(containsRedacted);
-  if (isRecord(value)) return Object.values(value).some(containsRedacted);
-  return false;
-}
-
-function visibleActionDetail(value: unknown): boolean {
-  if (typeof value === "string") return visible(value);
-  if (Array.isArray(value)) return value.some(visibleActionDetail);
-  if (isRecord(value)) {
-    const ignored = new Set([
-      "type",
-      "kind",
-      "mimeType",
-      "status",
-      "encoding",
-      "cwd",
-      "workingDirectory",
-      "env",
-      "environment",
-      "headers",
-      "metadata",
-      "mode",
-      "operation",
-      "action",
-      "method",
-      "title",
-      "name",
-      "label",
-      "description",
-      "summary",
-      "reason",
-    ]);
-    return Object.entries(value).some(
-      ([key, child]) => !ignored.has(key) && visibleActionDetail(child),
-    );
-  }
-  return false;
-}
-
-function hasHiddenCommand(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hasHiddenCommand);
-  if (!isRecord(value)) return false;
-  return Object.entries(value).some(([key, child]) =>
-    ["command", "cmd", "script"].includes(key)
-      ? !visibleActionDetail(child)
-      : hasHiddenCommand(child),
-  );
-}
-
-function noParentSegment(value: string): boolean {
-  return !value.split(/[\\/]/).includes("..");
-}
-
-function samePermissionPath(left: string, right: string, cwd: string | null): boolean {
-  if (!visible(left) || !visible(right) || !noParentSegment(left) || !noParentSegment(right))
-    return false;
-  const normalize = (value: string) =>
-    path.resolve(path.isAbsolute(value) ? value : (cwd ?? "/"), value);
-  return normalize(left) === normalize(right);
-}
-
-function permissionLocationsMatch(
-  locations: unknown,
-  paths: string[],
-  cwd: string | null,
-): boolean {
-  if (locations === undefined) return true;
-  return (
-    Array.isArray(locations) &&
-    locations.every(
-      (location) =>
-        isRecord(location) &&
-        Object.keys(location).every((key) => ["path", "line"].includes(key)) &&
-        typeof location.path === "string" &&
-        paths.some((known) => samePermissionPath(location.path as string, known, cwd)) &&
-        (location.line === undefined ||
-          location.line === null ||
-          (Number.isInteger(location.line) &&
-            Number(location.line) >= 0 &&
-            Number(location.line) <= 0xffff_ffff)),
-    )
-  );
-}
-
-function configuredMcpDetails(input: JsonRecord) {
-  const { Arguments: args, ServerName: server, ToolName: tool } = input;
-  const label = /^[A-Za-z0-9_.-]{1,256}$/;
-  if (
-    Object.keys(input).length !== 3 ||
-    typeof server !== "string" ||
-    !label.test(server) ||
-    typeof tool !== "string" ||
-    !label.test(tool) ||
-    !isRecord(args)
-  )
-    return null;
-  // The orchestrator may delegate shell approvals to a lead, but not MCP approvals.
-  return { kind: "other", title: `${server} / ${tool}`, rawInput: args };
-}
-
-function projectPermissionToolCall(
-  source: JsonRecord,
-  cli: boolean,
-): {
-  value: JsonRecord | null;
-  supported: boolean;
-} {
-  const allowed = new Set([
-    "toolCallId",
-    "title",
-    "name",
-    "kind",
-    "status",
-    "rawInput",
-    "content",
-    "locations",
-  ]);
-  const callId = source.toolCallId;
-  if (
-    Object.keys(source).some((key) => !allowed.has(key)) ||
-    typeof callId !== "string" ||
-    !callId ||
-    Buffer.byteLength(callId) > 4096 ||
-    ["title", "name", "kind", "status"].some(
-      (key) =>
-        source[key] !== undefined &&
-        source[key] !== null &&
-        (typeof source[key] !== "string" ||
-          Buffer.byteLength(source[key]) > 16 * 1024 ||
-          source[key].includes("\0")),
-    ) ||
-    ["content", "locations"].some(
-      (key) => source[key] !== undefined && source[key] !== null && !Array.isArray(source[key]),
-    )
-  )
-    return { value: null, supported: false };
-
-  const configuredMcp = cli && source.name === CONFIGURED_MCP_TOOL;
-  const mcp = configuredMcp || (cli && source.kind === "other" && isCliMcpToolName(source.name));
-  let projected: JsonRecord;
-  try {
-    const encoded = JSON.stringify(source, (_key, value: unknown) => {
-      if (!mcp) return value;
-      // ACP preserves wire integers. The Web card must show their exact value.
-      const display = typeof value === "bigint" ? Number(value) : value;
-      if (
-        typeof display === "number" &&
-        Number.isInteger(display) &&
-        !Number.isSafeInteger(display)
-      )
-        throw new Error("unreviewable Antigravity argument");
-      return display;
-    });
-    projected = JSON.parse(sanitizeHandoffExport(encoded, "json")) as JsonRecord;
-  } catch {
-    return { value: null, supported: false };
-  }
-  if (Buffer.byteLength(JSON.stringify(projected)) > MAX_APPROVAL_DETAILS_BYTES)
-    return { value: null, supported: false };
-  const kind = projected.kind;
-  const input = projected.rawInput;
-  if (mcp) {
-    const reviewable =
-      isRecord(input) &&
-      !containsRedacted(input) &&
-      [projected.content, projected.locations].every(
-        (value) => value == null || (Array.isArray(value) && value.length === 0),
-      );
-    if (configuredMcp) {
-      const details = kind === "execute" && reviewable ? configuredMcpDetails(input) : null;
-      return { value: details ? { ...projected, ...details } : projected, supported: !!details };
-    }
-    if (isCliMcpToolName(projected.name))
-      return { value: { ...projected, title: projected.name }, supported: reviewable };
-    return { value: projected, supported: false };
-  }
-  let actionVisible = false;
-  if (["execute", "command", "terminal", "shell"].includes(String(kind)) && isRecord(input)) {
-    const command = [input.command, input.cmd, input.script].some(visible);
-    const args = [input.args, input.arguments].filter((part) => part !== undefined);
-    const cwd = input.cwd ?? input.workingDirectory;
-    actionVisible =
-      command &&
-      args.every((part) => Array.isArray(part) && part.every(visible)) &&
-      (cwd === undefined ||
-        (typeof cwd === "string" &&
-          visible(cwd) &&
-          path.isAbsolute(cwd) &&
-          noParentSegment(cwd))) &&
-      !hasHiddenCommand(input);
-  } else if (kind === "read" && isRecord(input)) {
-    const paths = [input.path, input.filePath].filter(
-      (part): part is string => typeof part === "string",
-    );
-    const cwdValue = input.cwd ?? input.workingDirectory;
-    const cwd = typeof cwdValue === "string" ? cwdValue : null;
-    actionVisible =
-      projected.content === undefined &&
-      paths.length > 0 &&
-      paths.every((part) => visible(part) && noParentSegment(part)) &&
-      (cwdValue === undefined ||
-        (typeof cwdValue === "string" &&
-          visible(cwdValue) &&
-          path.isAbsolute(cwdValue) &&
-          noParentSegment(cwdValue))) &&
-      Object.keys(input).every((key) =>
-        ["path", "filePath", "cwd", "workingDirectory"].includes(key),
-      ) &&
-      (input.path === undefined ||
-        input.filePath === undefined ||
-        (typeof input.path === "string" &&
-          typeof input.filePath === "string" &&
-          samePermissionPath(input.path, input.filePath, cwd))) &&
-      permissionLocationsMatch(projected.locations, paths, cwd);
-  } else if (kind === "edit") {
-    const inputFields = isRecord(input) ? input : null;
-    const inputChange =
-      inputFields !== null &&
-      Object.keys(inputFields).every((key) =>
-        ["path", "filePath", "cwd", "workingDirectory", "oldText", "newText"].includes(key),
-      ) &&
-      visible(inputFields?.newText) &&
-      (inputFields?.oldText === null ||
-        (visible(inputFields?.oldText) && inputFields?.oldText !== inputFields?.newText)) &&
-      [inputFields?.path, inputFields?.filePath].some(
-        (part) => visible(part) && noParentSegment(part),
-      );
-    const content = projected.content;
-    const contentChange =
-      Array.isArray(content) &&
-      content.length > 0 &&
-      content.every(
-        (part) =>
-          isRecord(part) &&
-          part.type === "diff" &&
-          visible(part.path) &&
-          noParentSegment(part.path) &&
-          visible(part.newText) &&
-          (part.oldText === null || (visible(part.oldText) && part.oldText !== part.newText)) &&
-          Object.keys(part).every((key) => ["type", "path", "oldText", "newText"].includes(key)),
-      );
-    const cwdValue = inputFields?.cwd ?? inputFields?.workingDirectory;
-    const cwd = typeof cwdValue === "string" ? cwdValue : null;
-    const inputPath = [inputFields?.path, inputFields?.filePath].find(
-      (part): part is string => typeof part === "string",
-    );
-    const locationPaths = Array.isArray(content)
-      ? content
-          .map((part) => (isRecord(part) ? part.path : undefined))
-          .filter((part): part is string => typeof part === "string")
-      : inputPath
-        ? [inputPath]
-        : [];
-    const consistentChanges =
-      !inputChange ||
-      !contentChange ||
-      (Array.isArray(content) &&
-        content.length === 1 &&
-        inputFields?.oldText === content[0]?.oldText &&
-        inputFields?.newText === content[0]?.newText &&
-        (!inputPath ||
-          (typeof content[0]?.path === "string" &&
-            samePermissionPath(inputPath, content[0].path, cwd))));
-    actionVisible =
-      Boolean(inputChange || contentChange) &&
-      consistentChanges &&
-      (input === undefined || inputChange) &&
-      (content === undefined || contentChange) &&
-      (inputFields?.path === undefined ||
-        inputFields.filePath === undefined ||
-        (typeof inputFields.path === "string" &&
-          typeof inputFields.filePath === "string" &&
-          samePermissionPath(inputFields.path, inputFields.filePath, cwd))) &&
-      (cwdValue === undefined ||
-        (typeof cwdValue === "string" &&
-          visible(cwdValue) &&
-          path.isAbsolute(cwdValue) &&
-          noParentSegment(cwdValue))) &&
-      (!inputPath || (visible(inputPath) && noParentSegment(inputPath))) &&
-      permissionLocationsMatch(projected.locations, locationPaths, cwd);
-  }
-  const hasAction =
-    (isRecord(projected.rawInput) &&
-      !containsRedacted(projected.rawInput) &&
-      visibleActionDetail(projected.rawInput)) ||
-    (Array.isArray(projected.content) &&
-      !containsRedacted(projected.content) &&
-      visibleActionDetail(projected.content));
-  return {
-    value: projected,
-    supported: actionVisible && hasAction,
-  };
 }

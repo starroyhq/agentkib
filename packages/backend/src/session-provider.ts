@@ -17,6 +17,8 @@ import {
   type SessionQuestionReplyFields,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
+import type { WorkerRestartRequest, WorkerRestartResult } from "./orchestration-service";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import { projectSessionExecution } from "./sessions/execution";
 import type { ProviderControlValidator } from "./sessions/validate/types";
@@ -30,6 +32,14 @@ export interface SessionQuery {
   experimentalEnabled?: boolean;
 }
 
+async function unsupportedWorkerRestart(): Promise<WorkerRestartResult> {
+  return {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "worker-restart-unsupported",
+  };
+}
+
 interface SessionExecutor {
   live(sessionId: string, enabled: boolean): Promise<unknown>;
   /** Running turns confirmed by resident state, without connecting to a native process. */
@@ -38,6 +48,11 @@ interface SessionExecutor {
   query(request: SessionQuery): Promise<unknown>;
   control(request: Record<string, unknown>): Promise<unknown>;
   contextUsage(sessionId: string): Promise<unknown>;
+  reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;
+  restartWorker?(
+    request: WorkerRestartRequest,
+    beforeDispatch: () => void,
+  ): Promise<WorkerRestartResult>;
   refreshWorkerUsageLimit?(sessionId: string): Promise<boolean>;
   queue?(request: Extract<SessionProviderRequest, { operation: "queue-list" }>): Promise<unknown>;
   blocksQueueAdd?(sessionId: string): boolean;
@@ -564,6 +579,10 @@ export class SessionProviderRegistry {
     private readonly enabled: (agent: LiveSessionAgent) => boolean = () => true,
   ) {
     this.#providers = providers;
+  }
+
+  restartWorker(agent: unknown, request: WorkerRestartRequest, verify: () => void) {
+    return this.get(agent)?.restartWorker?.(request, verify) ?? unsupportedWorkerRestart();
   }
 
   runningSessionIds(): Set<string> {

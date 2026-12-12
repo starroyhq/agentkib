@@ -246,10 +246,11 @@ export function spawnVerifiedAcp(
   env: NodeJS.ProcessEnv,
   retire?: () => (() => void) | undefined,
   exitConfirmed?: Promise<void>,
+  loginEnvironment = env,
 ) {
   const claim = consumeClaim(ticket);
   const executable = assertClaim(claim);
-  const login = claim.antigravity && antigravityLoginGate(env);
+  const login = claim.antigravity && antigravityLoginGate(loginEnvironment);
   const release = login ? login.acquireClient() : undefined;
   let child: ChildProcess;
   try {

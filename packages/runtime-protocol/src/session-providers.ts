@@ -427,7 +427,7 @@ const PROVIDERS = {
     commands: { source: "none" },
     projectAgent: { lead: true, worker: true },
     projectAgentPlatforms: ["darwin"],
-    projectAgentWorkerActions: ["send", "queue", "stop"],
+    projectAgentWorkerActions: ["send", "queue", "stop", "restart"],
     queue: { actions: ["list", "add", "update", "delete", "reorder", "pause", "resume"] },
     connection: { kind: "acp" },
     permissionField: "permissionMode",

@@ -1,0 +1,167 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
+import { canonicalize } from "../../paths";
+import { prepareAntigravityLaunch } from "../acp/native-launch";
+import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
+import {
+  AntigravityAcp,
+  initializeAcpProbe,
+  MAX_ACP_PROMPT_BYTES,
+  verifyAcpControlIdentity,
+} from "./antigravity-acp";
+import { antigravityChoices } from "./antigravity-config-options";
+import {
+  AntigravityManagedRunner,
+  type AntigravityAttachOptions,
+} from "./antigravity-managed-runner";
+import { antigravityAcpArgs } from "./antigravity-sessions";
+
+const OPTION_CACHE_MS = 10 * 60_000;
+const ATTACHMENT_PROBE_CACHE_MS = 60_000;
+const ATTACHMENT_PROBE_TIMEOUT_MS = 3_000;
+
+export class AntigravityOptions {
+  #options: { at: number; choices: Promise<Record<string, unknown>> } | undefined;
+  #attachmentProbe?: {
+    executable: string;
+    at: number;
+    client?: AntigravityAcp;
+    support: Promise<AcpPromptAttachmentSupport | undefined>;
+  };
+  constructor(
+    private readonly host: {
+      dataDir: string;
+      environment: NodeJS.ProcessEnv;
+      launchRevision?(): number | undefined;
+      enabled(): boolean;
+      executable(): string;
+      writerRefusal(): Promise<string | null>;
+      checkWritable(): Promise<void>;
+      shared(executable: string): AntigravityAttachOptions["shared"];
+    },
+  ) {}
+
+  close() {
+    this.#attachmentProbe?.client?.shutdown();
+    this.#attachmentProbe = undefined;
+  }
+
+  async options(): Promise<Record<string, unknown>> {
+    if (!this.host.enabled()) return { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
+    const refusal = await this.host.writerRefusal();
+    if (refusal) return { available: false, reason: refusal };
+    let executable: string;
+    try {
+      executable = this.host.executable();
+    } catch (error) {
+      return {
+        available: false,
+        reason: error instanceof Error ? error.message : "antigravity-cli-unavailable",
+      };
+    }
+    if (!this.#options || Date.now() - this.#options.at > OPTION_CACHE_MS) {
+      const choices = (async () => {
+        const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-antigravity-"));
+        let runner: AntigravityManagedRunner | undefined;
+        let shared: AntigravityAttachOptions["shared"];
+        try {
+          shared = this.host.shared(executable);
+          runner = await AntigravityManagedRunner.connect(
+            executable,
+            directory,
+            "",
+            { ...process.env, ...this.host.environment },
+            undefined,
+            undefined,
+            0,
+            undefined,
+            {
+              create: true,
+              shared,
+              launchRevision: this.host.launchRevision,
+              beforeAttach: () => this.host.checkWritable(),
+            },
+          );
+          return {
+            ...antigravityChoices(runner.configOptions),
+            defaults: {
+              model: runner.option("model") ?? null,
+              effort: runner.option("thought_level") ?? null,
+              permissionMode: runner.option("mode") ?? null,
+            },
+          };
+        } finally {
+          try {
+            if (runner?.sharedLease) await runner.closeShared();
+            else runner?.close();
+          } finally {
+            shared?.owner.retireIfUnused();
+            await rm(directory, { recursive: true, force: true });
+          }
+        }
+      })();
+      this.#options = { at: Date.now(), choices };
+      choices.catch(() => {
+        if (this.#options?.choices === choices) this.#options = undefined;
+      });
+    }
+    try {
+      return {
+        available: true,
+        messageTextLimitBytes: MAX_ACP_PROMPT_BYTES,
+        ...(await this.#options.choices),
+      };
+    } catch (error) {
+      return {
+        available: false,
+        reason: error instanceof Error ? error.message : "antigravity-options-unavailable",
+      };
+    }
+  }
+
+  probeAttachments(
+    executable: string,
+    sharedSession = false,
+  ): Promise<AcpPromptAttachmentSupport | undefined> {
+    if (sharedSession)
+      return Promise.resolve(this.host.shared(executable)?.owner.promptAttachmentSupport);
+    const cached = this.#attachmentProbe;
+    if (cached?.executable === executable && Date.now() - cached.at < ATTACHMENT_PROBE_CACHE_MS)
+      return cached.support;
+    cached?.client?.shutdown();
+    const support = this.host
+      .checkWritable()
+      .then(() =>
+        prepareAntigravityLaunch(
+          executable,
+          this.host.launchRevision,
+          false,
+          this.host.environment,
+        ),
+      )
+      .then(async (ticket) => {
+        const probe = this.#attachmentProbe;
+        if (probe?.support !== support) return undefined;
+        const client = AntigravityAcp.spawn(
+          ticket,
+          antigravityAcpArgs(executable),
+          canonicalize(this.host.dataDir),
+          this.host.environment,
+          { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
+        );
+        probe.client = client;
+        try {
+          const initialized = await initializeAcpProbe(client, ATTACHMENT_PROBE_TIMEOUT_MS);
+          verifyAcpControlIdentity(initialized);
+          return client.promptAttachmentSupport;
+        } finally {
+          client.shutdown();
+        }
+      })
+      .catch(() => undefined);
+    this.#attachmentProbe = { executable, at: Date.now(), support };
+    return support;
+  }
+}

@@ -192,8 +192,13 @@ export class WebReadRequests {
   }
 
   async reconcileWorkerRestart(lease: WorkerRestartLease): Promise<boolean> {
-    const provider = lease.executionMode === "codex-managed" ? this.#codex : this.#devin;
-    return provider.reconcileWorkerRestart(lease);
+    const providers = {
+      "claude-managed": this.claudeProvider,
+      "codex-managed": this.#codex,
+      "devin-print": this.#devin,
+      "antigravity-acp-managed": this.#antigravity,
+    };
+    return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
   }
 
   antigravitySessionProvider(): SessionProviders["antigravity"] {

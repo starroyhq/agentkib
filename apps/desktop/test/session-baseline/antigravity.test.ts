@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { AntigravityLocalStore } from "../../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -201,6 +202,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       omitted_tool_count: 0,
       warnings: [],
     });
+    vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(false);
     acp = fakeAcp();
     backend = await openBackend();
     const store = new BackendStore(join(data, "agentkib.db"));

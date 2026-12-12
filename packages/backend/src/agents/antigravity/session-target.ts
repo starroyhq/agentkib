@@ -11,6 +11,7 @@ import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravitySessionLease } from "./session-lease";
+import { eligibleAntigravityBinding } from "./binding-catalog";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
 export type AntigravityTarget = {
@@ -98,10 +99,18 @@ export class AntigravityTargets {
     private readonly checks: {
       enabled(): boolean;
       runner(id: string): AntigravityRunnerRecord | undefined;
-      checkWritable(): Promise<void>;
-      checkTrajectory(nativeId: string): AntigravityTrajectoryVersion;
+      checkWritable(binding?: ManagedBinding): Promise<void>;
+      checkTrajectory(nativeId: string, binding?: ManagedBinding): AntigravityTrajectoryVersion;
     },
   ) {}
+
+  isShared(sessionId: string) {
+    try {
+      return this.#managedBinding(sessionId)?.storageScope === "shared-slot";
+    } catch {
+      return false;
+    }
+  }
 
   catalogWorkspace(sessionId: string): string | null {
     const cwd = this.host.store.sessions.directories([sessionId]).get(sessionId)?.cwd;
@@ -117,11 +126,7 @@ export class AntigravityTargets {
         hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
       });
       if (result.status === "missing") return undefined;
-      if (
-        result.status === "active" &&
-        result.binding.storageScope === "provider-default" &&
-        result.binding.ownershipMode !== "imported-copy"
-      )
+      if (result.status === "active" && eligibleAntigravityBinding(result.binding))
         return result.binding;
     } catch {
       // Older sessions also require a successful ledger read to prove they have no binding.
@@ -205,12 +210,12 @@ export class AntigravityTargets {
       resident.runner.snapshot().status === "failed" ||
       resident.reloadBeforeNextTurn ||
       resident.launchRevision !== this.host.launchRevision?.() ||
-      this.host.store.sessions.nativeRefHint(sessionId) !== resident.nativeId
+      (!resident.binding && this.host.store.sessions.nativeRefHint(sessionId) !== resident.nativeId)
     )
       return false;
     try {
       this.verifyBinding(sessionId, resident);
-      const current = this.checks.checkTrajectory(resident.nativeId);
+      const current = this.checks.checkTrajectory(resident.nativeId, resident.binding);
       return (
         current.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity &&
         current.cli === resident.idleCliVersion.cli
@@ -257,7 +262,7 @@ export class AntigravityTargets {
       within(resident.workspace, registeredWorkspace)
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
-    await this.checks.checkWritable();
+    await this.checks.checkWritable(binding);
     const hintedVersion = hint && !bound ? this.checks.checkTrajectory(hint) : undefined;
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident))
       return { ...resident, residentSend: resident };
@@ -283,7 +288,7 @@ export class AntigravityTargets {
       };
     if (bound) {
       this.verifyBinding(sessionId, bound);
-      const attachmentVersion = this.checks.checkTrajectory(bound.nativeId);
+      const attachmentVersion = this.checks.checkTrajectory(bound.nativeId, bound.binding);
       if (attachmentVersion.cliDatabaseIdentity === null)
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };

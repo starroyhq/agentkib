@@ -154,7 +154,11 @@ export type SessionHistoryProvider = {
 
 export type SessionHistoryContext = {
   store: SessionIdentity & Pick<SessionStore, "identitySalt">;
-  providerEnvironment?: { dataDir: string; environment: NodeJS.ProcessEnv };
+  providerEnvironment?: {
+    dataDir: string;
+    environment: NodeJS.ProcessEnv;
+    launchRevision?(): number | undefined;
+  };
   codex: CodexSessions;
   claude: ClaudeSessions;
   antigravity: AntigravityHistory;

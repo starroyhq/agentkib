@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
   AntigravityAcp,
@@ -470,6 +471,34 @@ it("preserves the explicit intent when the auth lock is busy", () => {
   });
   expect(() => f.processOwner.abandonIntent(prior)).toThrow("operation-busy");
   expect(readSharedSlotLease(f.options.dataDir, prior.authBase)).toMatchObject({ state: "intent" });
+});
+
+it("still fences deletion and replacement if verified exit cannot commit retirement", async () => {
+  const f = fixture();
+  const a = await f.processOwner.connect(f.target("A"));
+  await a.close();
+  expect(f.processOwner.retireIfUnused()).toBe(true);
+  // Root disappearance now permits retirement. A busy ledger still must not unlock.
+  const db = openManagedLedger(f.options.dataDir, false);
+  if (!db) throw new Error("fixture ledger missing");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    expect(f.exit()).toBe(false);
+  } finally {
+    db.close();
+  }
+  expect(f.trace).toEqual(["spawn"]);
+  const retireBinding = vi.fn();
+  expect(() => f.processOwner.withSlotCustody(a.lease.slotId, a.nativeId, retireBinding)).toThrow(
+    "session-unavailable",
+  );
+  expect(retireBinding).not.toHaveBeenCalled();
+  await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+  expect(f.launch.spawn).toHaveBeenCalledOnce();
+  expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
+    ...a.lease,
+    state: "active",
+  });
 });
 
 it("does not initialize a fresh slot for a request naming an unattested old slot", async () => {

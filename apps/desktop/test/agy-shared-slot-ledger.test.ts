@@ -384,13 +384,15 @@ const ledgerDamage: Record<string, Damage> = {
     );
     db.prepare(`INSERT INTO managed_shared_slot_leases
       (auth_base, slot_id, lease_epoch, host_instance_id, binding_host_id, pid, pgid, start_time, state, recorded_at)
-      VALUES(?, 'other-slot', 1, 'other-host', 'other-salt', ?, ?, ?, 'retired', ?)`).run(
+      VALUES(?, 'other-slot', 2, 'other-host', 'other-salt', ?, ?, ?, 'retired', ?)`).run(
       other,
       current.pid,
       current.pgid,
       current.start_time,
       current.recorded_at,
     );
+    // The foreign root owns two slots at epoch 2. Only the original lease's
+    // claim over a slot belonging to the other root is inconsistent.
     db.prepare("UPDATE managed_shared_slots SET auth_base=? WHERE slot_id=?").run(
       other,
       newest.slotId,

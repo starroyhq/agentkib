@@ -12,6 +12,7 @@ import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravitySessionLease } from "./session-lease";
 import { eligibleAntigravityBinding } from "./binding-catalog";
+import { AntigravityHistoryBusy } from "./shared-process";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
 export type AntigravityTarget = {
@@ -324,6 +325,32 @@ export class AntigravityTargets {
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, attachmentVersion };
+  }
+
+  async readSettings(
+    sessionId: string,
+    connect: (target?: LookupTarget) => Promise<AntigravityRunnerRecord>,
+  ) {
+    const read = (target: LookupTarget) => {
+      const resident = target.residentRead;
+      if (!resident) return connect(target);
+      const pending = resident.runner.pendingHistory;
+      if (pending) throw new AntigravityHistoryBusy(pending);
+      if (!resident.runner.snapshot().sendEnabled) return resident;
+      const version = this.checks.checkTrajectory(target.nativeId, target.binding);
+      // A replaced database requires a fresh lookup before connecting another runner.
+      return version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
+        ? resident
+        : connect();
+    };
+    try {
+      return await this.read(sessionId, false, read);
+    } catch (error) {
+      if (!(error instanceof AntigravityHistoryBusy)) throw error;
+      // History borrows the native session until close or restoration. Revalidate once afterwards.
+      await error.pending;
+      return this.read(sessionId, false, read);
+    }
   }
 
   async read<T>(

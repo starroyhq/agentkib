@@ -7,6 +7,7 @@ import { groupConversationEvents, turnFileActivity } from "@agentkib/conversatio
 import { ChevronRight, CircleAlert } from "lucide-react";
 import {
   Fragment,
+  useCallback,
   useId,
   useLayoutEffect,
   useMemo,
@@ -25,6 +26,10 @@ import {
   type MessageImageLoader,
 } from "./conversation-images";
 import { displayUserMessageText } from "./message-image-text";
+import {
+  MessageErrorBoundary,
+  reportMessageRenderError,
+} from "./message-error-boundary";
 import {
   ToolDetailRow,
   TurnFileChanges,
@@ -276,6 +281,21 @@ function messageBody(event: ConversationEvent): string {
   return event.kind === "user-message"
     ? displayUserMessageText(event.content ?? "", event.images ?? [])
     : (event.content ?? "");
+}
+
+function messageFallbackText(message: TranscriptMessage): string | undefined {
+  const parts: string[] = [];
+  for (const event of message.events) {
+    if (event.kind === "tool-summary") continue;
+    try {
+      const text = messageBody(event).trim();
+      if (text) parts.push(text);
+    } catch {
+      // Broken event content must not prevent the fallback shell from rendering.
+    }
+  }
+  const value = parts.join("\n\n").trim();
+  return value || undefined;
 }
 
 function EventRow({
@@ -1067,27 +1087,33 @@ export function SessionTranscript({
       )}
       {current.messages.map((message) => (
         <Fragment key={message.id}>
-          <MessageBlock
-            message={message}
-            messageReceiptPhases={messageReceiptPhases}
-            recoverPending={[
-              ...(pendingMessagePreviews ?? []),
-              ...(pendingMessage ? [pendingMessage] : []),
-            ]}
-            labels={labels}
+          <MessageErrorBoundary
             locale={locale}
-            imageLoader={imageLoader}
-            openProcesses={openProcesses}
-            onToggleProcess={(key, open) =>
-              setOpenProcesses((value) => ({ ...value, [key]: !open }))
-            }
-            earlierProcessKey={earlierProcessKey}
-            loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
-            loadingEarlier={loadingEarlier}
-            agentMark={agentMark}
-            onOpenSession={onOpenSession}
-            reportPeers={teamReportPeers}
-          />
+            fallbackText={messageFallbackText(message)}
+            onError={reportMessageRenderError}
+          >
+            <MessageBlock
+              message={message}
+              messageReceiptPhases={messageReceiptPhases}
+              recoverPending={[
+                ...(pendingMessagePreviews ?? []),
+                ...(pendingMessage ? [pendingMessage] : []),
+              ]}
+              labels={labels}
+              locale={locale}
+              imageLoader={imageLoader}
+              openProcesses={openProcesses}
+              onToggleProcess={(key, open) =>
+                setOpenProcesses((value) => ({ ...value, [key]: !open }))
+              }
+              earlierProcessKey={earlierProcessKey}
+              loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
+              loadingEarlier={loadingEarlier}
+              agentMark={agentMark}
+              onOpenSession={onOpenSession}
+              reportPeers={teamReportPeers}
+            />
+          </MessageErrorBoundary>
           {resultMarker && resultMessage === message && (
             <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
               {resultMarker.label}

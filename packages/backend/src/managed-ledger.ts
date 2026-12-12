@@ -546,6 +546,8 @@ export function listManagedUsageLimits(
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 
 type ManagedCommandReplayRow = {
+  session_id: string;
+  device_id?: string | null;
   fingerprint: string;
   phase: string;
   result: string | null;
@@ -573,6 +575,7 @@ export function readManagedCommandReplay(
   dataDir: string,
   requestId: string,
   fingerprint: string,
+  settledFor?: { sessionId: string; deviceId: string; operation: string },
 ): ManagedCommandReplay | null {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return null;
@@ -583,6 +586,22 @@ export function readManagedCommandReplay(
       | undefined;
     if (!row) return null;
     if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
+    if (settledFor) {
+      if (
+        row.phase !== "resolved" ||
+        row.session_id !== settledFor.sessionId ||
+        row.device_id !== settledFor.deviceId ||
+        !row.evidence
+      )
+        return null;
+      let evidence: unknown;
+      try {
+        evidence = JSON.parse(row.evidence);
+      } catch {
+        return null;
+      }
+      if (!isObject(evidence) || evidence.operation !== settledFor.operation) return null;
+    }
     return row.result
       ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
       : { settled: false, phase: row.phase };

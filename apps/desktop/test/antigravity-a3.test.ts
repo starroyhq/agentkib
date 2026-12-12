@@ -31,6 +31,7 @@ import {
 import {
   claimManagedCommand,
   dispatchManagedCommand,
+  finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
@@ -57,6 +58,7 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import {
   controlReceiptFingerprint,
+  managedDeleteWithReceipt,
   stableJson,
 } from "../../../packages/backend/src/sessions/control-receipts";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
@@ -1289,6 +1291,146 @@ it.each(["retry directly", "replay the original"] as const)(
     expect(readManagedBinding(f.root, binding).status).toBe("retired");
   },
 );
+
+it("replays a settled deletion refusal after the session leaves the catalog", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete-refusal-replay");
+  const current = await run.live(f.workerId);
+  const request = {
+    operation: "delete",
+    sessionId: f.workerId,
+    requestId: randomUUID(),
+    deviceId,
+    expectedRevision: current.revision,
+    runtimeBootId: current.runtimeBootId,
+    experimentalEnabled: false,
+  };
+
+  const result = await run.web.managedDelete(request);
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "stale-or-disabled-control",
+  });
+  expect(receipt(f.root, request.requestId)).toMatchObject({
+    status: "not-dispatched",
+    ack: result,
+  });
+  f.store.sessions.forget([f.workerId]);
+  expect(f.store.sessions.get(f.workerId)).toBeNull();
+
+  const replayWithoutProvider = (value: unknown) =>
+    managedDeleteWithReceipt(
+      f.root,
+      value,
+      () => undefined,
+      (id) => !f.store.sessions.get(id),
+    );
+  await expect(replayWithoutProvider(request)).resolves.toEqual(result);
+  await expect(run.web.managedDelete(request)).resolves.toEqual(result);
+  await expect(replayWithoutProvider({ ...request, deviceId: "other-device" })).rejects.toThrow(
+    "request-id-reused-with-different-input",
+  );
+  await expect(replayWithoutProvider({ ...request, experimentalEnabled: true })).rejects.toThrow(
+    "request-id-reused-with-different-input",
+  );
+  expect(readManagedBinding(f.root, binding).status).toBe("active");
+  expect(f.peers).toHaveLength(0);
+});
+
+it.each(["operation", "session", "device"] as const)(
+  "does not replay a deletion refusal without matching %s evidence",
+  async (mismatch) => {
+    const f = await fixture({ offlineLead: true });
+    const request = {
+      operation: "delete",
+      sessionId: f.workerId,
+      requestId: randomUUID(),
+      deviceId,
+    };
+    claimManagedCommand(
+      f.root,
+      request.requestId,
+      mismatch === "session" ? randomUUID() : request.sessionId,
+      controlReceiptFingerprint(stableJson(request)),
+      mismatch === "device" ? "other-device" : request.deviceId,
+      { operation: mismatch === "operation" ? "archive" : request.operation },
+    );
+    finishManagedCommand(f.root, request.requestId, {
+      sessionId: request.sessionId,
+      requestId: request.requestId,
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+
+    await expect(
+      managedDeleteWithReceipt(
+        f.root,
+        request,
+        () => undefined,
+        () => true,
+      ),
+    ).rejects.toThrow("unsupported-session-provider-operation");
+  },
+);
+
+it("keeps a deletion refusal structured when its receipt cannot be settled", async () => {
+  const f = await fixture({ offlineLead: true });
+  await f.useDirectoryPeer();
+  const binding = registerDefaultWorker(f);
+  const run = f.makeRuntime("bound-delete-refusal-ledger-failure");
+  const current = await run.live(f.workerId);
+  const request = {
+    operation: "delete",
+    sessionId: f.workerId,
+    requestId: randomUUID(),
+    deviceId,
+    expectedRevision: current.revision,
+    runtimeBootId: current.runtimeBootId,
+    experimentalEnabled: false,
+  };
+  const ledger = openManagedLedger(f.root, true)!;
+  try {
+    ledger.exec(`
+      CREATE TRIGGER reject_deletion_receipt_update
+      BEFORE UPDATE OF result ON managed_commands
+      WHEN json_extract(OLD.evidence, '$.operation') = 'delete'
+      BEGIN
+        SELECT RAISE(ABORT, 'synthetic refusal settlement failure');
+      END
+    `);
+  } finally {
+    ledger.close();
+  }
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  await expect(run.web.managedDelete(request)).resolves.toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason: "stale-or-disabled-control",
+    requestId: request.requestId,
+  });
+  expect(warn.mock.calls).toEqual([
+    ["Antigravity bound session deletion: refusal receipt settlement failed"],
+  ]);
+  expect(receipt(f.root, request.requestId)).toMatchObject({
+    found: true,
+    status: "unknown",
+    ack: null,
+    operation: "delete",
+  });
+  f.store.sessions.forget([f.workerId]);
+  await expect(run.web.managedDelete(request)).resolves.toMatchObject({
+    controlOutcome: "unknown",
+    reason: "request-interrupted",
+  });
+  expect(readManagedBinding(f.root, binding).status).toBe("active");
+  expect(f.peers).toHaveLength(0);
+});
 
 it("keeps the accepted deletion receipt when directory cleanup is interrupted", async () => {
   const f = await fixture({ offlineLead: true });

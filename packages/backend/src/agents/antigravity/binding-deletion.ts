@@ -246,7 +246,12 @@ export class AntigravityBindingDeletion {
         controlOutcome: "not-dispatched",
         reason,
       };
-      finishManagedCommand(dataDir, requestId, answer);
+      try {
+        finishManagedCommand(dataDir, requestId, answer);
+      } catch {
+        // The refusal is known before deletion. Receipt lookup still reads the unsettled claim.
+        console.warn("Antigravity bound session deletion: refusal receipt settlement failed");
+      }
       return answer;
     };
     const fingerprint = controlReceiptFingerprint(stableJson(value));

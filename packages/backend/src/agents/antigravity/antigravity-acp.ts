@@ -248,14 +248,16 @@ type PendingRequest = {
 };
 
 /** The leader can exit before the remaining members of its detached group. */
-async function confirmGroupExit(pid: number, afterExit: () => void) {
+async function confirmGroupExit(pid: number, afterExit: () => void, shared: boolean) {
   const deadline = performance.now() + 2_000;
   for (;;) {
     try {
       process.kill(-pid, 0);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") afterExit();
-      return;
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ESRCH") return afterExit();
+      // Darwin can return EPERM while a shared group member is exiting.
+      if (!shared || code !== "EPERM") return;
     }
     if (performance.now() >= deadline) return;
     await delay(25, undefined, { ref: false });
@@ -354,7 +356,11 @@ export class AntigravityAcp {
         client.shutdown();
         if (!child.pid) afterExit();
         else if (process.platform !== "win32")
-          void confirmGroupExit(child.pid, afterExit).catch(() => undefined);
+          void confirmGroupExit(
+            child.pid,
+            afterExit,
+            process.platform === "darwin" && options.sharedSessions !== undefined,
+          ).catch(() => undefined);
       });
     }
     options.onSpawn?.(client, child);

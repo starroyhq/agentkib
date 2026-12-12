@@ -18,6 +18,7 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 const START_SPACING_MS = 15_000;
@@ -56,7 +57,7 @@ export type AntigravitySharedProcessHost = {
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
   now(): number;
-  wait(ms: number): Promise<void>;
+  wait(ms: number, signal: AbortSignal): Promise<void>;
 };
 
 type Attach = {
@@ -97,6 +98,9 @@ export class AntigravitySharedProcess {
   #starting?: Promise<Connection>;
   #current?: Connection;
   #uncertain = false;
+  readonly #stopping = new AbortController();
+  #closing?: Promise<boolean>;
+  #settledExit?: Promise<boolean>;
   #lastStart = -Infinity;
 
   constructor(
@@ -163,6 +167,16 @@ export class AntigravitySharedProcess {
     if (!stop) return false;
     stop();
     return true;
+  }
+
+  /** Host shutdown only. Session close and idle retirement keep their separate semantics. */
+  close(): Promise<boolean> {
+    if (this.#closing) return this.#closing;
+    this.#stopping.abort();
+    if (this.#current) this.#shutdown(this.#current);
+    return (this.#closing = this.#settledExit
+      ? waitForAntigravityExit(this.#settledExit)
+      : Promise.resolve(!this.#uncertain));
   }
 
   withSlotCustody<T>(slotId: string, nativeId: string, run: () => T): T {
@@ -534,7 +548,7 @@ export class AntigravitySharedProcess {
   }
 
   async #connection(expectedSlot?: string) {
-    if (this.#uncertain) throw unavailable();
+    if (this.#stopping.signal.aborted || this.#uncertain) throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
       if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
@@ -557,6 +571,10 @@ export class AntigravitySharedProcess {
     let state: "intent" | "active" = "intent";
     let childStarted = false;
     let exited = false;
+    let confirmSettlement!: (retired: boolean) => void;
+    this.#settledExit = new Promise<boolean>((resolve) => {
+      confirmSettlement = resolve;
+    });
 
     const settleExit = () => {
       if (exited) return !this.#uncertain;
@@ -567,9 +585,11 @@ export class AntigravitySharedProcess {
           throw unavailable();
         unlock?.();
         if (this.#current === connection) this.#current = undefined;
+        confirmSettlement(true);
         return true;
       } catch {
         this.#uncertain = true;
+        confirmSettlement(false);
         return false;
       }
     };
@@ -613,7 +633,8 @@ export class AntigravitySharedProcess {
       const lastLease = readSharedSlotLease(dataDir, authBase);
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);
       const spacing = lastActivity + START_SPACING_MS - this.host.now();
-      if (spacing > 0) await this.host.wait(spacing);
+      if (spacing > 0) await this.host.wait(spacing, this.#stopping.signal);
+      this.#stopping.signal.throwIfAborted();
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
       const slotId = reusable ?? randomUUID();
@@ -670,6 +691,7 @@ export class AntigravitySharedProcess {
       )
         throw unavailable();
       state = "active";
+      this.#stopping.signal.throwIfAborted();
       const ready = await client.initialize();
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();

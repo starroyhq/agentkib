@@ -32,11 +32,6 @@ export function sharedAntigravityStore(
 }
 
 export class AntigravitySharedBindings {
-  #owner?: ReturnType<typeof antigravitySharedProcess>;
-
-  retireIfUnused() {
-    this.#owner?.retireIfUnused();
-  }
   constructor(
     private readonly host: {
       dataDir: string;
@@ -88,14 +83,14 @@ export class AntigravitySharedBindings {
       throw new AcpUndispatchedError("antigravity-login-required");
     }
     return {
-      owner: (this.#owner = antigravitySharedProcess({
+      owner: antigravitySharedProcess({
         dataDir: canonicalize(dataDir),
         authBase,
         executable: canonicalize(executable),
         environment: { ...process.env, ...environment },
         bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
         launchRevision: this.host.launchRevision,
-      })),
+      }),
       slotId: binding?.slotId ?? undefined,
     };
   }

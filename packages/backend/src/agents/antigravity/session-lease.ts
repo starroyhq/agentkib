@@ -54,11 +54,11 @@ export class AntigravitySessionLease {
 }
 
 /** A missing exit event leaves the lock with the process, even after the caller times out. */
-export async function waitForAntigravityExit(exited: Promise<void>): Promise<boolean> {
+export async function waitForAntigravityExit(exited: Promise<void | boolean>): Promise<boolean> {
   const timer = new AbortController();
   try {
     return await Promise.race([
-      exited.then(() => true),
+      exited.then((confirmed) => confirmed !== false),
       delay(2_500, false, { signal: timer.signal }),
     ]);
   } finally {
@@ -73,11 +73,7 @@ export async function closeBoundAntigravityRunners(
   }>,
 ): Promise<void> {
   const closing = [...records].map(({ runner, lease }) => {
-    if (runner.sharedLease)
-      return runner.closeShared().then(
-        () => true,
-        () => false,
-      );
+    if (runner.sharedLease) return waitForAntigravityExit(runner.closeShared().catch(() => false));
     runner.close();
     return lease?.waitForExit();
   });

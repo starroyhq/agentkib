@@ -6,6 +6,7 @@ import {
   macProcessList,
   macProcessObservation,
 } from "../../mac-owned-process-tree";
+import { userHome } from "../../mcp-config-read";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { canonicalize } from "../../paths";
 import { readSharedSlotLease, retireSharedSlotLease } from "../../sessions/shared-slot-leases";
@@ -37,10 +38,11 @@ export function ensurePrivateDirectory(directory: string) {
   requirePrivateDirectory(directory);
 }
 
-function authLock(authBase: string) {
+function authLock(authBase: string, existingOnly = false) {
   if (process.platform !== "darwin" || canonicalize(authBase) !== authBase) throw unavailable();
   const root = path.join(authBase, ".agentkib");
-  ensurePrivateDirectory(root);
+  if (existingOnly) requirePrivateDirectory(root);
+  else ensurePrivateDirectory(root);
   return { root, unlock: acquirePortableFileLease(path.join(root, "shared-acp.lock")) };
 }
 
@@ -233,6 +235,34 @@ export function antigravityProcessGroupGone(pgid: number) {
     // Darwin may report EPERM while a member is exiting. Only ESRCH proves absence.
     if (code === "EPERM") return false;
     throw error;
+  }
+}
+
+/** Settle an existing owner after a crash or an interrupted quit, without launching a CLI. */
+export function reconcileExitedAntigravityAuthLease(
+  dataDir: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  if (process.platform !== "darwin") return;
+  const home = path.join(userHome(environment), ".gemini");
+  const stat = lstatSync(home, { throwIfNoEntry: false });
+  if (!stat?.isDirectory() && !stat?.isSymbolicLink()) return;
+  const authBase = canonicalize(home);
+  dataDir = canonicalize(dataDir);
+  const previous = readSharedSlotLease(dataDir, authBase);
+  if (previous?.state !== "active" || !antigravityProcessGroupGone(previous.process.pgid)) return;
+
+  const { root, unlock } = authLock(authBase, true);
+  try {
+    const { owners, pending } = entries(root);
+    const owner = ownerPrefix + ownerKey(dataDir);
+    if (owners.length !== 1 || owners[0] !== owner || pending.length) return;
+    checkedMarker(root, owner);
+    const lease = readSharedSlotLease(dataDir, authBase);
+    if (lease?.state === "active" && antigravityProcessGroupGone(lease.process.pgid))
+      retireSharedSlotLease(dataDir, lease, Date.now(), { busyTimeout: 0 });
+  } finally {
+    unlock();
   }
 }
 

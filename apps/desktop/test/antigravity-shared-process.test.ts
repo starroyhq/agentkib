@@ -423,6 +423,31 @@ it("keeps the restarted session closed to text until its first new prompt", asyn
   f.exit();
 });
 
+it("verifies each coalesced history reader independently while a native turn blocks replay", async () => {
+  const f = fixture();
+  const target = f.target("A");
+  const a = await f.processOwner.connect(target);
+  const turn = await a.prompt("pending");
+  const history = { ...target, slotId: a.lease.slotId };
+  const verified = vi.fn();
+  const first = f.processOwner.history({ ...history, beforeDispatch: verified });
+  const revoked = f.processOwner.history({
+    ...history,
+    beforeDispatch: () => {
+      throw new Error("session-unavailable");
+    },
+  });
+  await Promise.all([
+    expect(first).rejects.toMatchObject({ reason: "session-busy", turnId: String(turn) }),
+    expect(revoked).rejects.toThrow("session-unavailable"),
+  ]);
+  expect(verified).toHaveBeenCalledOnce();
+  expect(f.frames.map((frame) => frame.method)).not.toContain("session/close");
+  f.reply(turn);
+  await a.close();
+  f.exit();
+});
+
 it("keeps login and idle retirement fenced after a written prompt times out", async () => {
   const f = fixture(40);
   const a = await f.processOwner.connect(f.target("A"));

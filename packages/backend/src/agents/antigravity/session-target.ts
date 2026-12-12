@@ -1,3 +1,4 @@
+import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import { within } from "../../files";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
@@ -348,7 +349,13 @@ export class AntigravityTargets {
     } catch (error) {
       if (!(error instanceof AntigravityHistoryBusy)) throw error;
       // History borrows the native session until close or restoration. Revalidate once afterwards.
-      await error.pending;
+      try {
+        await error.pending;
+      } catch (failure) {
+        // The active turn kept its original attachment. Read its choices only
+        // after the same fresh target checks as a completed history reload.
+        if (!(failure instanceof ActiveTurnHistoryBusy)) throw failure;
+      }
       return this.read(sessionId, false, read);
     }
   }

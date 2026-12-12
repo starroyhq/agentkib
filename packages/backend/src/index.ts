@@ -209,7 +209,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
-import { reconcilingSessionSnapshot } from "./session-stream-reconciliation";
+import { reconcilingSessionSnapshot, streamHistoryForLive } from "./session-stream-reconciliation";
 import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
@@ -1377,7 +1377,7 @@ export class TypeScriptBackend {
             signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
-            const readHistory = async () =>
+            const readNativeHistory = async () =>
               snapshotHistoryFromPage(
                 await this.#requestHostSession({
                   request: {
@@ -1392,6 +1392,7 @@ export class TypeScriptBackend {
                 sessionId,
                 sentAttachments.workerDispatchAdapter,
               );
+            const readHistory = () => streamHistoryForLive(live, readNativeHistory);
             const claude = this.#claudeManaged;
             const index = this.#sessionIndex;
             const web = this.#webRead;

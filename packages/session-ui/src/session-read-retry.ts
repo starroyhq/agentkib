@@ -4,6 +4,43 @@ export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");
 }
 
+export function matchesPendingApproval(
+  current: Live | undefined,
+  fresh: Live | ApiError,
+  id: string,
+) {
+  return (
+    !(fresh instanceof ApiError) &&
+    current?.sessionId === id &&
+    fresh.sessionId === id &&
+    !!fresh.runtimeBootId &&
+    current.runtimeBootId === fresh.runtimeBootId &&
+    fresh.executionMode === "acp-managed" &&
+    current.executionMode === fresh.executionMode &&
+    current.status === "waiting-approval" &&
+    fresh.status === "waiting-approval" &&
+    !!fresh.turnId &&
+    current.turnId === fresh.turnId &&
+    [current, fresh].every(
+      (live) =>
+        !live.sendEnabled && !live.cancelling && !live.reconciliation && !live.ownershipReason,
+    ) &&
+    fresh.approvals.some(
+      (approval) =>
+        approval.method === "session/request_permission" &&
+        approval.supported &&
+        approval.turnId === fresh.turnId &&
+        current.approvals.some(
+          (previous) =>
+            previous.supported &&
+            previous.method === approval.method &&
+            previous.requestId === approval.requestId &&
+            previous.turnId === approval.turnId,
+        ),
+    )
+  );
+}
+
 export function isBusyRead(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return false;

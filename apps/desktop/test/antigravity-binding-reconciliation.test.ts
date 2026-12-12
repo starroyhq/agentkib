@@ -6,6 +6,9 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigravity/antigravity-local-history";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { ActiveTurnHistoryBusy } from "../../../packages/backend/src/session-stream-reconciliation";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
@@ -181,6 +184,34 @@ async function startLifecycle(f: ReturnType<typeof antigravityBindingReconciliat
   await rpc(BACKEND_INITIALIZE, { dataDir: f.dataDir });
   return { rpc, list };
 }
+
+it("delivers a control snapshot through sessions.subscribe while the current turn blocks replay", async () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  const { rpc } = await startLifecycle(f);
+  const { sessionId, workspaceId } = f.binding;
+  const live = {
+    sessionId,
+    workspaceId,
+    executionMode: "acp-managed",
+    turnId: "7",
+    status: "waiting-approval",
+    approvals: [{ requestId: "900", supported: true }],
+  };
+  vi.spyOn(AntigravitySessionProvider.prototype, "live").mockResolvedValue(live);
+  const events = vi
+    .spyOn(SessionReaders.prototype, "events")
+    .mockRejectedValue(new ActiveTurnHistoryBusy("7"));
+  expect(await rpc(RUNTIME_METHODS.sessionsSubscribe, { sessionId })).toMatchObject({
+    events: [
+      {
+        type: "snapshot",
+        payload: { live, replaceItems: false, preserveItemsOutsideCoverage: true },
+      },
+    ],
+  });
+  expect(events).toHaveBeenCalledWith(expect.objectContaining({ sessionId, retainCursor: false }));
+});
 
 it("restores the original projection at startup without ACP and retains it across an empty scan", async () => {
   const f = antigravityBindingReconciliationFixture();

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
 import { canonicalize } from "../../paths";
+import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
   activateSharedSlotLease,
   beginSharedSlotLease,
@@ -270,11 +271,19 @@ export class AntigravitySharedProcess {
   history(target: HistoryTarget & { beforeDispatch: () => void }) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
+    // A coalesced reader must verify its own binding even when replay is
+    // deferred for an active turn and the stream will use live controls only.
     if (pending)
-      return pending.then((updates) => {
-        target.beforeDispatch();
-        return updates;
-      });
+      return pending.then(
+        (updates) => {
+          target.beforeDispatch();
+          return updates;
+        },
+        (error: unknown) => {
+          if (error instanceof ActiveTurnHistoryBusy) target.beforeDispatch();
+          throw error;
+        },
+      );
     const reading = this.#readHistory(target).finally(() => this.#readFlights.delete(scoped));
     this.#readFlights.set(scoped, reading);
     return reading;
@@ -375,8 +384,12 @@ export class AntigravitySharedProcess {
       });
     reference.readHistory = (verify) =>
       change(async () => {
-        if (reference.turnUncertain || connection.client.hasActivePrompt(id))
-          throw new AcpUndispatchedError("session-busy");
+        if (reference.turnUncertain) throw new AcpUndispatchedError("session-busy");
+        const prompt = connection.client.activePromptId(id);
+        if (prompt !== undefined) {
+          verify();
+          throw new ActiveTurnHistoryBusy(String(prompt));
+        }
         await this.#request(connection, () => connection.client.closeSession(id, verify));
         try {
           const updates = await this.#loadHistory(connection, id, reference, verify);

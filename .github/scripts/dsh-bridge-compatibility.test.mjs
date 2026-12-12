@@ -25,18 +25,32 @@ test(
            socket.bind(0, "127.0.0.1", () => process.exit(2));
          });
          if (!["EPERM", "EACCES"].includes(error.code)) throw error;
-         console.log("IP bind denied");
+         console.log("synthetic-private-value", process.cwd());
+         console.error("synthetic-private-value", import.meta.url);
          process.exit(0);`,
       );
-      const child = spawnSync(
-        process.execPath,
-        [join(import.meta.dirname, "../../scripts/test-dsh-contract.mjs"), prefix],
-        { encoding: "utf8", timeout: 40000 },
+      const run = () =>
+        spawnSync(
+          process.execPath,
+          [join(import.meta.dirname, "../../scripts/test-dsh-contract.mjs"), prefix],
+          { encoding: "utf8", timeout: 40000 },
+        );
+      const early = run();
+      assert.ifError(early.error);
+      assert.equal(early.status, 1);
+      assert.equal(early.stdout, "");
+      // Only a denied IP bind takes the zero-exit branch in the fixture.
+      assert.equal(early.stderr, "DSH 0.2.3-alpha.3 boot incomplete\n");
+
+      writeFileSync(
+        join(pkg, "profile-boot.js"),
+        'throw new Error("synthetic-private-value " + process.cwd())',
       );
-      assert.ifError(child.error);
-      assert.match(child.stdout, /IP bind denied/, child.stderr);
-      assert.equal(child.status, 1);
-      assert.match(child.stderr, /Incomplete DSH contracts/);
+      const failure = run();
+      assert.ifError(failure.error);
+      assert.equal(failure.status, 1);
+      assert.equal(failure.stdout, "");
+      assert.equal(failure.stderr, "DSH 0.2.3-alpha.3 boot failed\n");
     } finally {
       rmSync(prefix, { recursive: true, force: true });
     }

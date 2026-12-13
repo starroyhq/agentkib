@@ -771,6 +771,37 @@ describe("NewSessionComposer", () => {
     });
   });
 
+  it.each(["direct", "receipt"])("keeps a busy first turn as a draft via %s", async (via) => {
+    doubles.client.managedAction.mockRejectedValue(
+      via === "direct"
+        ? new ApiError(409, "session-busy", "not-dispatched")
+        : new ApiError(504, "request_timeout"),
+    );
+    const props = renderComposer({ initial: { agent: "antigravity" } });
+    await write("Third turn");
+    fireEvent.click(send());
+    if (via === "receipt") {
+      await screen.findByText("Outcome unconfirmed");
+      const requestId = doubles.client.managedAction.mock.calls[0]![1].requestId as string;
+      doubles.client.receipt.mockResolvedValue({
+        found: true,
+        operation: "create",
+        requestId,
+        status: "not-dispatched",
+        ack: { reason: "session-busy" },
+      });
+      await act(async () => doubles.controlChanged?.());
+    }
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Antigravity is busy");
+    expect(alert).toHaveTextContent("Check the session list");
+    expect(alert).not.toHaveTextContent("The session was not created");
+    expect(message()).toHaveValue("Third turn");
+    expect(props.onCreated).not.toHaveBeenCalled();
+    expect(doubles.client.managedAction).toHaveBeenCalledOnce();
+    expect(send()).toBeEnabled();
+  });
+
   it("keeps the draft and says why when nothing was created", async () => {
     doubles.client.managedAction.mockRejectedValue(
       new ApiError(403, "workspace_not_authorized", "not-dispatched"),

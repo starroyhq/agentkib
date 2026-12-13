@@ -31,6 +31,10 @@ export class AcpSharedSessions {
     return this.#prompts.size > 0 || this.#waiting.size > 0;
   }
 
+  allSlotsHeldBy(matches: (sessionId: string) => boolean) {
+    return this.#prompts.size >= MAX_IN_FLIGHT && [...this.#prompts.keys()].every(matches);
+  }
+
   get needsIdleRecycle() {
     return this.#needsIdleRecycle;
   }

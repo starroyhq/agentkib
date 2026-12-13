@@ -57,6 +57,7 @@ import {
 } from "./managed-receipt-recovery";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
+import { runningCodexSessions } from "./codex-account-activity";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
   CodexAppServerError,
@@ -1015,10 +1016,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.#managedRunners.get(sessionId);
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, runner] of new Map([...this.#startingRunners, ...this.#managedRunners]))
-      if (runner.session.connected && !runner.retiring && runner.state.status === "running")
-        yield id;
+  runningSessionIds(inspect?: (id: string) => void) {
+    return runningCodexSessions(this.#startingRunners, this.#managedRunners, inspect);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */

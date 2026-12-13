@@ -6,10 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { runningCodexSessions } from "../../../packages/backend/src/agents/codex/codex-account-activity";
+import { accountBlocking } from "../../../packages/backend/src/sessions/account-blocking";
 import { Commands } from "../../../packages/backend/src/commands";
 import * as commandResolution from "../../../packages/backend/src/command-resolution";
 import { launchAccountTerminal } from "../../../packages/backend/src/sessions/interactive-terminal";
-import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
+import {
+  requestHostProviderAccount,
+  requestProviderAccount,
+} from "../../../packages/backend/src/sessions/providers";
 
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock("cross-spawn", () => ({ default: spawn }));
@@ -40,6 +45,7 @@ function fixture() {
   });
   const context = {
     commands,
+    runtime: { runningSessionIds: () => [] },
     environment: { HOME: home, CODEX_HOME: config },
     policy: { dataDir: home, isEnabled: vi.fn(() => true), launchRevision: vi.fn(() => 1) },
     launchClaude: vi.fn(async () => ({})),
@@ -146,6 +152,113 @@ it("uses Claude's existing local recovery launcher", async () => {
     requestProviderAccount({ agent: "claude-code", action: "login" }, context),
   ).resolves.toEqual({ started: "terminal" });
   expect(context.launchClaude).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it.each(["codex", "claude-code", "deepseek-harness", "devin", "antigravity"] as const)(
+  "blocks %s account launch from another window while resident work is active",
+  async (agent) => {
+    const { context } = fixture();
+    vi.spyOn(Commands.prototype, "run").mockRejectedValue(new Error("unexpected launch"));
+    const host = { environment: context.environment, launchClaudeLogin: context.launchClaude };
+    const runtime = {
+      *runningSessionIds(inspect?: (id: string) => void) {
+        inspect?.("approval");
+        inspect?.("running");
+        yield "running";
+      },
+    };
+    await expect(
+      requestHostProviderAccount({ agent, action: "login" }, host, context.policy, runtime),
+    ).rejects.toThrow("running-turn");
+    expect(context.launchClaude).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  },
+);
+
+it("counts waiting and running sessions once each in the status returned to another window", async () => {
+  const { context } = fixture();
+  const runtime = {
+    *runningSessionIds(inspect?: (id: string) => void) {
+      inspect?.("approval");
+      inspect?.("running");
+      yield "running";
+    },
+  };
+  await expect(
+    requestHostProviderAccount(
+      { agent: "deepseek-harness", action: "status" },
+      { environment: context.environment, launchClaudeLogin: context.launchClaude },
+      context.policy,
+      runtime,
+    ),
+  ).resolves.toMatchObject({
+    loginAvailable: false,
+    blocking: { reason: "running-turn", count: 2 },
+  });
+});
+
+it("counts resident Codex work awaiting input for login without inflating the running turn metric", () => {
+  const resident = (status: string, connected = true) => ({
+    session: { connected },
+    state: { status },
+  });
+  const starting = new Map([["opening", resident("starting", false)]]);
+  const runners = new Map([
+    ["turn", resident("running")],
+    ["approval", resident("awaiting-approval")],
+    ["question", resident("waiting-input")],
+    ["idle", resident("idle")],
+    ["closed", resident("running", false)],
+  ]);
+  expect([...runningCodexSessions(starting, runners)]).toEqual(["turn"]);
+  expect(
+    accountBlocking({
+      runningSessionIds: (inspect) => runningCodexSessions(starting, runners, inspect),
+    }),
+  ).toEqual({ reason: "running-turn", count: 4 });
+});
+
+it("refuses another login on the same host provider only until the handoff settles", async () => {
+  const { context } = fixture();
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const launchClaudeLogin = vi.fn().mockReturnValueOnce(held);
+  const host = { environment: context.environment, launchClaudeLogin };
+  const runtime = { runningSessionIds: () => [] };
+  const launch = () =>
+    requestHostProviderAccount(
+      { agent: "claude-code", action: "login" },
+      host,
+      context.policy,
+      runtime,
+    );
+  const first = launch();
+  try {
+    await expect(launch()).rejects.toThrow("login-in-progress");
+    expect(launchClaudeLogin).toHaveBeenCalledOnce();
+  } finally {
+    finish();
+    await first;
+  }
+  await expect(launch()).resolves.toEqual({ started: "terminal" });
+});
+
+it("rechecks the host before launching if a turn started during terminal preparation", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context } = fixture();
+  const sessions: string[] = [];
+  const runtime = { runningSessionIds: () => sessions };
+  captureTerminalScript();
+  vi.mocked(context.commands.run).mockImplementationOnce(async () => {
+    sessions.push("other-window");
+    return { bytes: Buffer.alloc(0), error: "", success: true, truncated: false, exitCode: 0 };
+  });
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, { ...context, runtime }),
+  ).rejects.toThrow("running-turn");
   expect(spawn).not.toHaveBeenCalled();
 });
 

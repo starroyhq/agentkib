@@ -1528,7 +1528,7 @@ export class DshBridge {
     return this.#state(nativeId).state?.status === "running";
   }
 
-  *runningSessionIds(): Iterable<string> {
+  *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
     for (const runtime of this.#online()) {
       const waiting = new Set([...runtime.interactions.values()].map(({ sessionId }) => sessionId));
       for (const [nativeId, state] of runtime.states) {
@@ -1538,10 +1538,11 @@ export class DshBridge {
           state.status === "running" &&
           row &&
           !row.archived &&
-          row.origin !== "subagent" &&
-          !waiting.has(nativeId)
-        )
-          yield this.options.sessionId(nativeId);
+          row.origin !== "subagent"
+        ) {
+          if (waiting.has(nativeId)) inspect?.(this.options.sessionId(nativeId));
+          else yield this.options.sessionId(nativeId);
+        }
       }
     }
   }

@@ -2312,6 +2312,14 @@ export class ClaudeManagedRunnerProcess {
     return this.state.backgroundTasks.size;
   }
 
+  get blocksLogin(): boolean {
+    if (!this.hasWorker || this.isRetiring) return false;
+    return (
+      this.backgroundTaskCount > 0 ||
+      ["starting", "running", "waiting-approval", "waiting-input"].includes(this.state.publicStatus)
+    );
+  }
+
   /** The last turn ended on a rejected login or key; the idle worker should go now. */
   get retireRequested(): boolean {
     return this.state.retireRequested && this.state.status === "idle";

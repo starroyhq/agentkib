@@ -378,13 +378,16 @@ export class TypeScriptBackend {
     readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
-  launchClaudeLogin(scope?: string) {
+  launchClaudeLogin(scope?: string, check?: () => void) {
     if (!this.#claudeManaged) throw new Error("backend-not-ready");
-    return this.#claudeManaged.launchLogin(scope);
+    return this.#claudeManaged.launchLogin(scope, check);
   }
 
   requestAgentAccount = (input: LocalAgentAccountRequest) =>
-    requestHostProviderAccount(input, this, this.#stopping ? undefined : this.#providerPolicy);
+    this.#withWebRead(({ sessionProviders }) => {
+      const policy = this.#stopping ? undefined : this.#providerPolicy;
+      return requestHostProviderAccount(input, this, policy, sessionProviders.get(input.agent));
+    });
 
   async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
     return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;

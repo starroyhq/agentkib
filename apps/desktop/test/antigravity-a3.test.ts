@@ -222,7 +222,10 @@ afterEach(async () => {
   }
 });
 
-async function fixture(leadFixture: boolean | { offlineLead: true } = false, loadHistory = false) {
+async function fixture(
+  leadFixture: boolean | { offlineLead: true; workerRef?: string } = false,
+  loadHistory = false,
+) {
   const offlineLead = typeof leadFixture === "object";
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -238,7 +241,8 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
     "healthy",
     "2026-12-02T00:00:00Z",
   );
-  const natives = ["test-lead", "test-worker"].map((ref, index): NativeSession => ({
+  const workerRef = offlineLead ? (leadFixture.workerRef ?? "test-worker") : "test-worker";
+  const natives = ["test-lead", workerRef].map((ref, index): NativeSession => ({
     native_ref: ref,
     agent: offlineLead && index === 0 ? "codex" : "antigravity",
     title: ref,
@@ -930,6 +934,123 @@ it("does not lend a queue owner's full access to another device's replacement in
   expect(await run.queue(f.workerId)).toMatchObject({
     paused: true,
     data: [{ text: "Replacement" }],
+  });
+});
+
+describe("Antigravity Worker assignment", () => {
+  const readOnly = "antigravity-acp-disabled";
+
+  async function nativeWorker() {
+    const workerRef = randomUUID();
+    const f = await fixture({ offlineLead: true, workerRef });
+    f.trajectory.mockRestore();
+    const cli = join(f.root, ".gemini", "antigravity-cli", "conversations");
+    const ide = join(f.root, ".gemini", "antigravity-ide", "conversations");
+    await mkdir(cli, { recursive: true });
+    await mkdir(ide, { recursive: true });
+    await writeFile(join(cli, `${workerRef}.db`), "CLI");
+    const addIde = () => writeFile(join(ide, `${workerRef}.pb`), "IDE");
+    const run = f.makeRuntime("assignment");
+    const options = () => run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]);
+    return { f, run, addIde, options };
+  }
+
+  it("refuses a native IDE row before probing its external writer or registering a Worker", async () => {
+    const f = await fixture({
+      offlineLead: true,
+      workerRef: `antigravity-local-v1-ide-${randomUUID()}`,
+    });
+    const run = f.makeRuntime("ide");
+    f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+    await expect(
+      run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]),
+    ).resolves.toMatchObject({
+      candidates: [
+        {
+          reason: readOnly,
+          eligibility: {
+            availability: { available: false, reason: readOnly },
+            actions: { send: false },
+          },
+        },
+      ],
+    });
+    await expect(run.assign()).rejects.toThrow(readOnly);
+    expect(run.orchestration.status(f.leadId)).toBeNull();
+    expect(f.outsideWriter).not.toHaveBeenCalled();
+    expect(f.peers).toHaveLength(0);
+  });
+
+  it("refuses a raw UUID that gained IDE history after candidate lookup", async () => {
+    const { f, run, addIde, options } = await nativeWorker();
+    await expect(options()).resolves.toMatchObject({ candidates: [{ reason: null }] });
+    await addIde();
+    f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+    await expect(run.assign()).rejects.toThrow(readOnly);
+    expect(run.orchestration.status(f.leadId)).toBeNull();
+    expect(f.peers).toHaveLength(0);
+  });
+
+  it("does not mistake a readable running CLI connection for a writable IDE Worker", async () => {
+    const { f, run, addIde, options } = await nativeWorker();
+    await expect(run.direct(f.workerId, "send", { text: "Existing turn" })).resolves.toMatchObject({
+      accepted: true,
+    });
+    const peer = f.peers[0]!;
+    const prompt = await peer.prompt();
+    await expect(options()).resolves.toMatchObject({ candidates: [{ reason: null }] });
+    await addIde();
+    await expect(run.live(f.workerId)).resolves.toMatchObject({ status: "running" });
+    await expect(options()).resolves.toMatchObject({ candidates: [{ reason: readOnly }] });
+    await expect(run.assign()).rejects.toThrow(readOnly);
+    expect(run.orchestration.status(f.leadId)).toBeNull();
+    expect(f.peers.flatMap((lane) => lane.prompts()).map(promptText)).toEqual(["Existing turn"]);
+    peer.finish(prompt.id);
+  });
+
+  it("rejects an IDE surface appearing while preparing the lead, even with a cold catalog", async () => {
+    const { f, run, addIde } = await nativeWorker();
+    vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+    const persist = vi.fn();
+    await expect(
+      run.orchestration.assignWorkers({
+        sessionId: f.leadId,
+        deviceId,
+        workspaceId,
+        workers: [f.workerId],
+        prepareLead: async (register) => {
+          await addIde();
+          return register();
+        },
+        beforeRegistration: persist,
+      }),
+    ).rejects.toThrow(readOnly);
+    expect(persist).not.toHaveBeenCalled();
+    expect(run.orchestration.status(f.leadId)).toBeNull();
+    expect(f.peers).toHaveLength(0);
+  });
+
+  it("keeps an existing CLI Worker removable but marks it view-only once IDE history exists", async () => {
+    const { f, run, addIde } = await nativeWorker();
+    await run.assign();
+    await addIde();
+    await expect(run.orchestration.overview(f.leadId, workspaceId)).resolves.toMatchObject({
+      workers: [
+        {
+          sessionId: f.workerId,
+          eligibility: {
+            availability: { available: false, reason: readOnly },
+            actions: { send: false },
+          },
+        },
+      ],
+    });
+    await expect(
+      run.invoke("worker_send", { ...worker, text: "No native write" }),
+    ).resolves.toMatchObject({ accepted: false, reason: readOnly });
+    expect(f.peers).toHaveLength(0);
+    run.orchestration.removeWorker(f.leadId, f.workerId);
+    expect(run.orchestration.status(f.leadId)?.lanes).toHaveLength(0);
   });
 });
 

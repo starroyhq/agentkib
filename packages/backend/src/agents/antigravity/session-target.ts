@@ -114,6 +114,39 @@ export class AntigravityTargets {
     }
   }
 
+  /** An App or IDE surface is view-only even when the external writer exits. */
+  isViewOnly(sessionId: string): boolean {
+    const ref =
+      this.host.store.sessions.nativeRefHint(sessionId) ?? this.checks.runner(sessionId)?.nativeId;
+    return !!ref && this.host.sessions.antigravityIsAppIdeReference(ref);
+  }
+
+  workerAssignment(target: AntigravityTarget | undefined) {
+    if (!target) return { reason: "worker-probe-failed" };
+
+    // Keep the identity resolved by this probe even on a cold catalog. A resident
+    // runner may remain readable while the files that permit writes have changed.
+    const { nativeId, binding } = target;
+    const refusal = () => {
+      if (!this.checks.enabled()) return ANTIGRAVITY_ACP_DISABLED;
+      try {
+        this.checks.checkTrajectory(nativeId, binding);
+        return null;
+      } catch (error) {
+        return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
+          ? ANTIGRAVITY_ACP_DISABLED
+          : "session-unavailable";
+      }
+    };
+    return {
+      reason: refusal(),
+      verifyAssignment: () => {
+        const blocked = refusal();
+        if (blocked) throw new Error(blocked);
+      },
+    };
+  }
+
   catalogWorkspace(sessionId: string): string | null {
     const cwd = this.host.store.sessions.directories([sessionId]).get(sessionId)?.cwd;
     if (!cwd) return null;

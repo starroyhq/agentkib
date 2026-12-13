@@ -10,6 +10,7 @@ import type { LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { parameters } from "../rpc";
 import type { WebReadRequests } from "../web-read";
+import type { AntigravitySessionProvider } from "./antigravity/session-provider";
 import type { ClaudeBridge } from "./claude/claude-bridge";
 import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude/claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
@@ -23,6 +24,8 @@ export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
   toolsReady?: boolean | null;
+  /** Local evidence only. Recheck synchronously after any lead preparation. */
+  verifyAssignment?: () => void;
 }
 
 const openedWorker = z.strictObject({
@@ -204,12 +207,15 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
               executionSide: "agentkib",
               reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
             };
-          const reason = await owner.antigravityWorkerRefusal(
-            id,
-            purpose === "dispatch" ? live : undefined,
-          );
+          const { reason, verifyAssignment } =
+            purpose === "assign"
+              ? await (
+                  owner.antigravitySessionProvider() as AntigravitySessionProvider
+                ).workerAssignment(id)
+              : { reason: await owner.antigravityWorkerRefusal(id, live) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
+            verifyAssignment,
             reason: reason
               ? (projectAgentRoleReason(reason) ?? codes.workerNotControllable)
               : undefined,

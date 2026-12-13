@@ -512,9 +512,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       capable: true,
       candidates: [
         { sessionId, reason: null },
-        { sessionId: localSessionId, reason: "worker-not-controllable" },
+        { sessionId: localSessionId, reason: "antigravity-acp-disabled" },
       ],
     });
+    await expect(
+      lead("lead-assign-workers", { workers: [sessionId, localSessionId] }),
+    ).rejects.toMatchObject({ data: { reason: "antigravity-acp-disabled" } });
+    expect(service!.status(leadId)).toBeNull();
     if (editor === "desktop") {
       await host.localClaude({ operation: "lead-designate", sessionId: leadId });
       expect(host.calls).toContainEqual(

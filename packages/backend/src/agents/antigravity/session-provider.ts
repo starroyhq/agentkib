@@ -676,9 +676,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     sessionId: string,
     supervision: boolean,
     attachments = false,
+    onTarget?: (target: AntigravityTarget) => void,
   ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
     try {
       return await this.#targets.read(sessionId, true, async (target) => {
+        onTarget?.(target);
         const executable = this.host.sessions.antigravityControlExecutable();
         const cached = target.residentRead ?? this.#runners.get(sessionId);
         const unknown =
@@ -844,9 +846,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
 
+  async workerAssignment(sessionId: string) {
+    if (this.#targets.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
+    let target: AntigravityTarget | undefined;
+    const live = await this.#live(sessionId, false, false, (resolved) => {
+      target = resolved;
+    });
+    const reason = await this.workerRefusal(sessionId, live);
+    return reason ? { reason } : this.#targets.workerAssignment(target);
+  }
+
   async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const live = snapshot ?? (await this.live(sessionId));
+    if (live.reason === "session-read-only" || this.#targets.isViewOnly(sessionId))
+      return ANTIGRAVITY_ACP_DISABLED;
     const refusal = await this.#writerRefusal(false, this.#targets.isShared(sessionId));
     if (refusal || !this.acpEnabled) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
     if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;

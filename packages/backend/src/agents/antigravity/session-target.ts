@@ -13,6 +13,7 @@ import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravitySessionLease } from "./session-lease";
 import { eligibleAntigravityBinding } from "./binding-catalog";
+import type { AntigravitySharedBindings } from "./shared-binding";
 import { AntigravityHistoryBusy } from "./shared-process";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
@@ -326,6 +327,62 @@ export class AntigravityTargets {
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, attachmentVersion };
+  }
+
+  snapshotHistoryVersion(
+    id: string,
+    live: Record<string, unknown>,
+    generation: bigint,
+    shared: AntigravitySharedBindings,
+  ) {
+    const resident = this.checks.runner(id);
+    if (
+      !resident?.binding ||
+      resident.binding.storageScope !== "shared-slot" ||
+      live.sessionId !== id ||
+      live.status !== "idle" ||
+      !live.sendEnabled ||
+      !this.checks.enabled() ||
+      !resident.runner.connected ||
+      resident.launchRevision !== this.host.launchRevision?.()
+    )
+      return null;
+    const current = resident.runner.snapshot();
+    if (current.status !== "idle" || !current.sendEnabled || live.revision !== current.revision)
+      return null;
+    this.verifyBinding(id, resident);
+    const { nativeId, workspace, binding } = resident;
+    const version = shared.source(binding)?.proveSharedWorkspace(nativeId, workspace);
+    if (
+      !version?.cli ||
+      version.cliDatabaseIdentity !== resident.idleCliVersion.cliDatabaseIdentity
+    )
+      return null;
+    return JSON.stringify([
+      String(generation),
+      resident.settingsScope,
+      current.revision,
+      version.cli,
+    ]);
+  }
+
+  async waitForIdleReplay(id: string) {
+    const runner = this.checks.runner(id)?.runner;
+    const pending = runner?.pendingHistory;
+    if (!pending || runner.snapshot().status !== "idle") return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        pending,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new AcpUndispatchedError("operation-busy")), 250);
+        }),
+      ]);
+    } catch {
+      throw new AcpUndispatchedError("operation-busy");
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async readSettings(

@@ -11,22 +11,37 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
 /** History replay would detach this verified live turn. Ordinary history reads still fail busy. */
 export class ActiveTurnHistoryBusy extends Error {
   readonly reason = "session-busy";
-  constructor(readonly turnId: string) {
+  constructor(
+    readonly turnId: string,
+    readonly uncertain = false,
+    readonly turnItems?: (turnId: string) => Live[],
+  ) {
     super("session-busy");
   }
 }
 
-export async function streamHistoryForLive(live: Live, read: () => Promise<SnapshotHistory>) {
+export async function streamHistoryForLive(
+  live: Live,
+  read: () => Promise<SnapshotHistory>,
+  project?: (page: unknown) => SnapshotHistory,
+) {
   try {
     return await read();
   } catch (error) {
-    if (
-      !(error instanceof ActiveTurnHistoryBusy) ||
-      error.turnId !== live.turnId ||
-      (live.status !== "running" && live.status !== "waiting-approval")
-    )
-      throw error;
-    return { items: [], completeItems: false, stateOnly: true as const };
+    if (!(error instanceof ActiveTurnHistoryBusy) || error.turnId !== live.turnId) throw error;
+    // A timed-out prompt may still be executing. Reopen observation only, never its controls.
+    const matches = error.uncertain
+      ? live.status === "outcome-unknown" &&
+        live.reason === "control-outcome-unconfirmed" &&
+        live.sendEnabled === false &&
+        live.stopEnabled === false &&
+        Array.isArray(live.approvals) &&
+        !live.approvals.length
+      : live.status === "running" || live.status === "waiting-approval";
+    if (!matches) throw error;
+    const items =
+      project && error.turnItems ? project({ events: error.turnItems(error.turnId) }).items : [];
+    return { items, completeItems: false, stateOnly: true as const };
   }
 }
 

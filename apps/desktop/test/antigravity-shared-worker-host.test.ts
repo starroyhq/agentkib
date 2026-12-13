@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Writable } from "node:stream";
@@ -25,6 +26,10 @@ import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
 } from "../../../packages/backend/src/session-stream-reconciliation";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromPage,
+} from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
@@ -384,6 +389,14 @@ function fixture(
       holdLoad = started.resolve;
       return started.promise;
     },
+    appendTrajectory(id: string) {
+      const db = new DatabaseSync(path.join(slotDir, "conversations", id + ".db"));
+      try {
+        db.exec("INSERT INTO proof VALUES(1)");
+      } finally {
+        db.close();
+      }
+    },
     removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
     settings: (sessionId: string) =>
       web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
@@ -722,6 +735,7 @@ it("reopens a waiting Worker with live controls when native history would interr
   f.publish.mockImplementation((id, _type, _payload, live) => {
     if (id === sessionId && live?.status === "waiting-approval") waiting.resolve();
   });
+  f.reply(f.nativeId(sessionId), "Synthetic progress");
   f.permission(f.nativeId(sessionId));
   await waiting.promise;
   const live = await f.live(sessionId);
@@ -741,7 +755,12 @@ it("reopens a waiting Worker with live controls when native history would interr
   };
   const hub = new SessionStreamHub(
     live.runtimeBootId,
-    async () => ({ live, ...(await streamHistoryForLive(live, history)) }),
+    async () => ({
+      live,
+      ...(await streamHistoryForLive(live, history, (page) =>
+        snapshotHistoryFromPage(page, f.web.dataDir, sessionId),
+      )),
+    }),
     vi.fn(),
   );
   onTestFinished(() => hub.close());
@@ -757,6 +776,9 @@ it("reopens a waiting Worker with live controls when native history would interr
     {
       type: "snapshot",
       payload: {
+        items: expect.arrayContaining([
+          expect.objectContaining({ content: "Synthetic progress", turn_id: live.turnId }),
+        ]),
         replaceItems: false,
         preserveItemsOutsideCoverage: true,
         live: { status: "waiting-approval", approvals: [{ requestId: "900", supported: true }] },
@@ -781,6 +803,56 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
+});
+
+it("reopens a timed-out turn read-only with its last verified progress and no native replay", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const id = f.nativeId(sessionId);
+  const text = Promise.withResolvers<void>();
+  const unknown = Promise.withResolvers<void>();
+  f.publish.mockImplementation((key, type, _data, live) => {
+    if (key !== sessionId) return;
+    if (type === "text-delta") text.resolve();
+    if (live?.status === "outcome-unknown") unknown.resolve();
+  });
+  f.reply(id, "Confirmed before silence");
+  await text.promise;
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 301_000);
+  // Wake the event pump after the deadline without fabricating a prompt reply.
+  f.reply(id, "");
+  await unknown.promise;
+  clock.mockRestore();
+  const live = await f.live(sessionId);
+  expect(live).toMatchObject({
+    status: "outcome-unknown",
+    sendEnabled: false,
+    stopEnabled: false,
+    approvals: [],
+  });
+  const project = (page: unknown) => snapshotHistoryFromPage(page, f.web.dataDir, sessionId);
+  const read = async () =>
+    project(
+      await f.web.request({
+        operation: "events",
+        sessionId,
+        cursor: null,
+        limit: 100,
+        retainCursor: false,
+      }),
+    );
+  await expect(read()).rejects.toMatchObject({ reason: "session-busy" });
+  const snapshot = await streamHistoryForLive(live, read, project);
+  expect(snapshot).toMatchObject({
+    completeItems: false,
+    stateOnly: true,
+    items: expect.arrayContaining([
+      expect.objectContaining({ content: "Confirmed before silence", turn_id: live.turnId }),
+    ]),
+  });
+  expect(
+    f.writes.map((frame) => frame.method).filter((name) => name?.startsWith("session/")),
+  ).toEqual(["session/new", "session/prompt"]);
 });
 
 it("never substitutes live controls for another turn, an idle session or an unverified read", async () => {
@@ -811,6 +883,137 @@ it("never substitutes live controls for another turn, an idle session or an unve
       }),
     ).rejects.toBe(error);
   }
+});
+
+it("does not detach a resident idle Worker on every subscription poll and rechecks native evidence", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  const cache = new SessionSnapshotHistory();
+  const version = async () => {
+    const provider = f.web.sessionProviders.require("antigravity");
+    return provider.snapshotHistoryVersion?.(sessionId, await f.live(sessionId), 0n) ?? null;
+  };
+  const read = () =>
+    cache.read(sessionId, version, async () =>
+      snapshotHistoryFromPage(
+        await f.web.request({
+          operation: "events",
+          sessionId,
+          cursor: null,
+          limit: 100,
+          retainCursor: false,
+        }),
+        f.web.dataDir,
+        sessionId,
+      ),
+    );
+  expect(await version()).toBeNull();
+  await f.finishTurn(sessionId);
+  const first = await read();
+  expect(first.items).toMatchObject([{ content: "Stored shared reply" }]);
+  for (let n = 0; n < 4; n++) expect(await read()).toEqual(first);
+  const loads = () => f.writes.filter((frame) => frame.method === "session/load");
+  expect(loads()).toHaveLength(1);
+  f.appendTrajectory(nativeId);
+  await read();
+  expect(loads()).toHaveLength(2);
+  f.removeTrajectory(nativeId);
+  await expect(read()).rejects.toThrow("session-unavailable");
+  expect(loads()).toHaveLength(2);
+});
+
+it.each([false, true])(
+  "rechecks the first dispatch after an overlapping idle replay (revoked=%s)",
+  async (revoked) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { runtimeBootId, revision } = await f.live(sessionId);
+    const started = f.holdNextLoad();
+    const reading = f.readers.events({ sessionId, limit: 10 });
+    const release = await started;
+    const revalidate = vi.fn();
+    const pending = f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "dispatch during replay",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+    // The synthetic transport still holds this session while the host handles another one.
+    const other = await f.create();
+    expect(other.accepted).toBe(true);
+    expect(revalidate).not.toHaveBeenCalled();
+    if (revoked)
+      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+        "session-open-elsewhere",
+      );
+    release();
+    await reading;
+    const result = await pending;
+    expect(result).toMatchObject(
+      revoked
+        ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
+        : { accepted: true },
+    );
+    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
+    expect(
+      f.writes.filter(
+        (frame) =>
+          frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId),
+      ),
+    ).toHaveLength(revoked ? 1 : 2);
+    if (!revoked) await f.finishTurn(sessionId);
+    await f.finishTurn(other.sessionId);
+  },
+);
+
+it("refuses a stalled replay before dispatch and never sends when it later completes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const started = f.holdNextLoad();
+  const reading = f.readers.events({ sessionId, limit: 10 });
+  const release = await started;
+  const revalidate = vi.fn();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pending = f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "stalled replay",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+    await vi.advanceTimersByTimeAsync(251);
+    await expect(pending).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation-busy",
+    });
+  } finally {
+    vi.useRealTimers();
+    release();
+    await reading;
+  }
+  expect(revalidate).not.toHaveBeenCalled();
+  expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
 });
 
 it("dispatches the first task to B after its history refresh restores the same control state", async () => {

@@ -42,6 +42,12 @@ async function unsupportedWorkerRestart(): Promise<WorkerRestartResult> {
 
 interface SessionExecutor {
   live(sessionId: string, enabled: boolean): Promise<unknown>;
+  /** Reuse only verified idle history. The live read still runs on every snapshot. */
+  snapshotHistoryVersion?(
+    sessionId: string,
+    live: Record<string, unknown>,
+    generation: bigint,
+  ): string | null;
   /** Running turns confirmed by resident state, without connecting to a native process. */
   runningSessionIds?(): Iterable<string>;
   workerSettingsObservation?(sessionId: string, source?: "worker"): Promise<unknown>;

@@ -326,6 +326,10 @@ export class AntigravityManagedRunner {
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
     runner.#cli = true;
+    attached.onTurnItems((turnId) => {
+      if (!runner?.connected || runner.#turnId !== turnId) return [];
+      return [...runner.#items.values()].slice(-100).filter((item) => item.turn_id === turnId);
+    });
     attached.onRestored(async (value, configure) => {
       if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
       await runner.#restoreSharedSettings(value, configure);

@@ -1377,8 +1377,11 @@ export class TypeScriptBackend {
             signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
+            const { workerDispatchAdapter } = sentAttachments;
+            const project = (page: unknown) =>
+              snapshotHistoryFromPage(page, dataDir, sessionId, workerDispatchAdapter);
             const readNativeHistory = async () =>
-              snapshotHistoryFromPage(
+              project(
                 await this.#requestHostSession({
                   request: {
                     operation: "events",
@@ -1388,11 +1391,8 @@ export class TypeScriptBackend {
                     retainCursor: false,
                   },
                 }),
-                dataDir,
-                sessionId,
-                sentAttachments.workerDispatchAdapter,
               );
-            const readHistory = () => streamHistoryForLive(live, readNativeHistory);
+            const readHistory = () => streamHistoryForLive(live, readNativeHistory, project);
             const claude = this.#claudeManaged;
             const index = this.#sessionIndex;
             const web = this.#webRead;
@@ -1431,7 +1431,12 @@ export class TypeScriptBackend {
                       sessionId,
                       async () => {
                         if (this.#webRead !== web) throw new Error("session-unavailable");
-                        const version = await web.indexedCodexHistoryVersion(sessionId);
+                        const agent = web.store.sessions.get(sessionId)?.agent;
+                        const provider = web.sessionProviders.get(agent);
+                        const version =
+                          provider?.snapshotHistoryVersion && index?.enabled()
+                            ? provider.snapshotHistoryVersion(sessionId, live, index.generation())
+                            : await web.indexedCodexHistoryVersion(sessionId);
                         if (this.#webRead !== web) throw new Error("session-unavailable");
                         return version;
                       },

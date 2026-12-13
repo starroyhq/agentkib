@@ -11,6 +11,7 @@ import {
   type AcpPromptBlock,
 } from "../../acp-prompt-attachments";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
+import { isRecord } from "./antigravity-frame-value";
 import { hasText } from "../../session-events";
 import { versionAtLeast } from "../../native-version";
 import {
@@ -245,7 +246,38 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
+  toolStatus?: Map<string, number>;
 };
+
+// Called only for accepted updates. Tool IDs have already passed the per-session cap.
+function promptProgress(prompt: PendingRequest, update: Record<string, unknown>) {
+  const { sessionUpdate, toolCallId, content, status } = update;
+  if (sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk")
+    return (
+      isRecord(content) &&
+      content.type === "text" &&
+      typeof content.text === "string" &&
+      hasText(content.text)
+    );
+  if (
+    (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") ||
+    typeof toolCallId !== "string" ||
+    !toolCallId
+  )
+    return false;
+  const states = (prompt.toolStatus ??= new Map());
+  const next =
+    status === "completed" || status === "failed"
+      ? 3
+      : status === "in_progress"
+        ? 2
+        : status === "pending"
+          ? 1
+          : 0;
+  if ((states.get(toolCallId) ?? -1) >= next) return false;
+  states.set(toolCallId, next);
+  return true;
+}
 
 /** The leader can exit before the remaining members of its detached group. */
 async function confirmGroupExit(pid: number, afterExit: () => void, shared: boolean) {
@@ -758,7 +790,19 @@ export class AntigravityAcp {
         if (typeof fields.sessionId !== "string" || typeof update.sessionUpdate !== "string")
           throw new Error("ACP protocol error: invalid session update");
         if (this.#shared) {
-          if (!this.#acceptUpdate(fields.sessionId, update)) return;
+          const session = fields.sessionId;
+          if (!this.#acceptUpdate(session, update)) return;
+          // Limit silence, not total turn length. A pending permission owns an infinite deadline.
+          const prompt = this.#activePrompt(session);
+          if (
+            prompt &&
+            prompt.generation === this.#shared.generation(session) &&
+            !this.#cancelled.has(session) &&
+            Number.isFinite(prompt.expiresAt) &&
+            prompt.expiresAt > performance.now() &&
+            promptProgress(prompt, update)
+          )
+            prompt.expiresAt = this.#promptDeadline();
           return {
             type: "session-update",
             sessionId: fields.sessionId,

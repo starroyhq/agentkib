@@ -286,6 +286,79 @@ it("keeps approval attached to A while the peer slot drains, but drops it on rea
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(4);
 });
 
+it("keeps a progressing prompt and its late approval alive while an idle neighbour times out", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A", "B");
+  const a = await f.client.prompt("A", "A");
+  const b = await f.client.prompt("B", "B");
+  now.mockReturnValue(290_000);
+  f.update("A", "tool_call", { toolCallId: "read", status: "in_progress" });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  now.mockReturnValue(300_001);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: b,
+    reason: "timeout",
+  });
+  for (const [time, kind] of [
+    [580_000, "tool_call_update"],
+    [870_000, "agent_thought_chunk"],
+    [1_160_000, "agent_message_chunk"],
+  ] as const) {
+    now.mockReturnValue(time);
+    f.update(
+      "A",
+      kind,
+      kind === "tool_call_update"
+        ? { toolCallId: "read", status: "completed" }
+        : { content: { type: "text", text: "progress" } },
+    );
+    expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  }
+  now.mockReturnValue(1_450_000);
+  f.update("A", "tool_call", { toolCallId: "next" });
+  await f.client.nextEvent();
+  f.permission(21n, "A", "next");
+  expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 21n });
+  await f.client.respondPermission(21n, "allow", undefined, "A");
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: a, sessionId: "A" });
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
+it("does not renew a prompt on metadata, empty text, stray tools or repeated tool status", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A");
+  const a = await f.client.prompt("A", "A");
+  const tool = { toolCallId: "read", status: "in_progress" };
+  f.update("A", "tool_call", tool);
+  await f.client.nextEvent();
+  now.mockReturnValue(290_000);
+  f.update("A", "tool_call_update", { toolCallId: "stray", status: "completed" });
+  f.update("A", "tool_call", tool);
+  f.update("A", "tool_call_update", tool);
+  f.update("A", "tool_call_update", { ...tool, status: "pending" });
+  f.update("A", "agent_message_chunk", { content: { type: "text", text: "" } });
+  f.update("A", "session_info_update");
+  for (let i = 0; i < 5; i++)
+    expect(await f.client.nextEvent()).toMatchObject({ type: "session-update" });
+  now.mockReturnValue(300_001);
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: a,
+    reason: "timeout",
+  });
+});
+
 it("pauses only the waiting session until the last answer and then times out an unresponsive turn", async () => {
   const now = vi.spyOn(performance, "now").mockReturnValue(0);
   onTestFinished(() => {

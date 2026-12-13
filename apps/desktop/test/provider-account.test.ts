@@ -41,7 +41,7 @@ function fixture() {
   const context = {
     commands,
     environment: { HOME: home, CODEX_HOME: config },
-    policy: { isEnabled: vi.fn(() => true), launchRevision: vi.fn(() => 1) },
+    policy: { dataDir: home, isEnabled: vi.fn(() => true), launchRevision: vi.fn(() => 1) },
     launchClaude: vi.fn(async () => ({})),
   };
   return { context, home, config, executable };

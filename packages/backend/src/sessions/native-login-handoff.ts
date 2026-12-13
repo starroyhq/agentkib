@@ -43,16 +43,21 @@ export class AntigravityLoginHandoff {
   }
 
   available(lease: Omit<LoginLease, "reserve">) {
+    return this.blockingReason(lease) === undefined;
+  }
+
+  blockingReason(
+    lease: Omit<LoginLease, "reserve">,
+  ): "login-in-progress" | "active-lease" | undefined {
     try {
-      return (
-        !this.#handoff &&
-        !this.#isPending() &&
-        !lease.busy() &&
-        (this.#clients.size !== 0 || !lease.hasClients?.()) &&
-        [...this.#clients].every(({ retire }) => retire?.() !== undefined)
-      );
+      if (this.#handoff || this.#isPending() || lease.busy()) return "login-in-progress";
+      if (
+        (!this.#clients.size && lease.hasClients?.()) ||
+        [...this.#clients].some(({ retire }) => retire?.() === undefined)
+      )
+        return "active-lease";
     } catch {
-      return false;
+      return "active-lease";
     }
   }
 

@@ -9,6 +9,7 @@ import {
   type Live,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
+import { sessionInteractionItems } from "@agentkib/session-ui";
 import { useSessionController } from "../../desktop-session-controller";
 
 beforeEach(() => sessionStorage.clear());
@@ -42,11 +43,16 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function fixture(agent: "claude-code" | "deepseek-harness" = "claude-code") {
+async function fixture(
+  agent: "claude-code" | "deepseek-harness" | "antigravity" = "claude-code",
+  initial: Partial<Live> = {},
+) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const sessionLive = (id?: string): Live =>
-    agent === "deepseek-harness" ? { ...live(id), executionMode: "dsh-follower" } : live(id);
+    agent === "deepseek-harness"
+      ? { ...live(id), executionMode: "dsh-follower" }
+      : { ...live(id), ...initial };
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string) {
       const operation = path.split("?")[0];
@@ -127,6 +133,246 @@ async function fixture(agent: "claude-code" | "deepseek-harness" = "claude-code"
     act(() => streams.get(sessionId)!.event("access-changed", "{}"));
   return { client, ...view, emit, controlChanged, ready, disconnect, changeAccess, closeStream };
 }
+
+describe("late ACP approval after sending", () => {
+  const running: Live = {
+    ...live("first", 2),
+    executionMode: "acp-managed",
+    runtimeBootId: "runtime",
+    status: "running",
+    turnId: "5",
+    sendEnabled: false,
+    stopEnabled: true,
+  };
+  const waiting: Live = {
+    ...running,
+    revision: 3,
+    status: "waiting-approval",
+    approvals: [
+      {
+        requestId: "900",
+        turnId: "5",
+        method: "session/request_permission",
+        presentation: "tool",
+        supported: true,
+        toolCall: { name: "read_file", kind: "read", rawInput: { path: "/fixture/README.md" } },
+        availableDecisions: ["allow", "deny"],
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    ],
+  };
+  const historyError = new ApiError(500, "request_failed", undefined, "history-read-failed");
+
+  async function openTurn() {
+    const host = await fixture("antigravity", {
+      executionMode: "acp-managed",
+      runtimeBootId: "runtime",
+    });
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0);
+    const request = host.client.request.bind(host.client);
+    const writes: { path: string; body: unknown }[] = [];
+    vi.spyOn(host.client, "request").mockImplementation(async (path, body, signal) => {
+      if (!["send", "approve", "stop"].includes(path)) return request(path, body, signal);
+      writes.push({ path, body });
+      return { status: "running" };
+    });
+    const events = vi.spyOn(host.client, "events");
+    const reads = vi
+      .spyOn(host.client, "live")
+      .mockResolvedValueOnce(running)
+      .mockResolvedValue(waiting);
+    act(() => host.result.current.setMessage("Check the file"));
+    return { ...host, events, reads, writes };
+  }
+
+  it.each([
+    ["blocked", "approve"],
+    ["blocked", "stop"],
+    ["available", "approve"],
+    ["available", "stop"],
+  ] as const)("with history %s, enables %s without reopening", async (history, action) => {
+    const { result, emit, events, reads, writes } = await openTurn();
+    if (history === "blocked") events.mockRejectedValue(historyError);
+    await act(async () => {
+      expect(await result.current.control("send")).toBe(true);
+    });
+    expect(events).toHaveBeenCalledTimes(1);
+    emit(1, "state", running);
+    expect(result.current.controlReady).toBe(history === "available");
+    await act(async () => {
+      emit(2, "state", waiting);
+    });
+    const session = result.current;
+    expect(session.live?.approvals).toEqual(waiting.approvals);
+    const { items } = sessionInteractionItems(session.live!, session.access!, {
+      sessionId: session.selected,
+      locale: "en-US",
+      surface: "desktop",
+      agent: "Antigravity",
+      connection: "acp",
+      canStop: session.canStop,
+      ready: session.online && session.controlReady,
+      blocked: session.blocksOutcome,
+      uncertain: false,
+    });
+    expect(items[0]).toMatchObject({ kind: "approval", enabled: true });
+    expect(result.current.controlReady).toBe(true);
+    expect(result.current.canStop).toBe(true);
+    expect(result.current.historyFailure?.reason).toBe(
+      history === "blocked" ? "history-read-failed" : undefined,
+    );
+    await act(async () => {
+      emit(3, "snapshot", { live: waiting, replaceItems: false });
+    });
+    expect(reads).toHaveBeenCalledTimes(history === "blocked" ? 2 : 1);
+    expect(writes.map(({ path }) => path)).toEqual(["send"]);
+    await act(async () => {
+      if (action === "approve")
+        await result.current.control("approve", waiting.approvals[0], "allow");
+      else await result.current.control("stop");
+    });
+    expect(writes.map(({ path }) => path)).toEqual(["send", action]);
+    expect(writes[1].body).toMatchObject({
+      sessionId: "first",
+      turnId: "5",
+      expectedRevision: 3,
+      ...(action === "approve" && { approvalId: "900", decision: "allow" }),
+    });
+  });
+
+  it("waits for the matching stream when the live read already saw the approval", async () => {
+    const { result, emit, events, reads } = await openTurn();
+    reads.mockReset().mockResolvedValue(waiting);
+    events.mockRejectedValue(historyError);
+    await act(async () => {
+      await result.current.control("send");
+    });
+    expect(result.current.controlReady).toBe(false);
+    await act(async () => {
+      emit(1, "state", waiting);
+    });
+    expect(result.current.canStop).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["changed boot", { ...waiting, runtimeBootId: "other" }],
+    [
+      "changed turn",
+      { ...waiting, turnId: "6", approvals: [{ ...waiting.approvals[0], turnId: "6" }] },
+    ],
+    [
+      "different request",
+      { ...waiting, approvals: [{ ...waiting.approvals[0], requestId: "901" }] },
+    ],
+    ["unknown outcome", { ...waiting, status: "outcome-unknown", approvals: [] }],
+    ["cancellation", { ...waiting, cancelling: true }],
+    ["still running", running],
+  ] satisfies [string, Live][])(
+    "keeps both controls fenced after a recheck reports %s",
+    async (_, response) => {
+      const { result, emit, events, reads, writes } = await openTurn();
+      events.mockRejectedValue(historyError);
+      reads.mockResolvedValue(response);
+      await act(async () => {
+        await result.current.control("send");
+      });
+      await act(async () => {
+        emit(1, "state", waiting);
+      });
+      await act(async () => {
+        emit(2, "snapshot", { live: waiting, replaceItems: false });
+      });
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(result.current.controlReady).toBe(false);
+      expect(result.current.canStop).toBe(false);
+      expect(writes.map(({ path }) => path)).toEqual(["send"]);
+    },
+  );
+
+  it("does not recheck a different turn or override an access refusal", async () => {
+    const { result, emit, events, reads } = await openTurn();
+    events
+      .mockRejectedValueOnce(historyError)
+      .mockRejectedValue(new ApiError(403, "workspace_not_authorized"));
+    await act(async () => {
+      await result.current.control("send");
+    });
+    await act(async () => {
+      emit(1, "state", {
+        ...waiting,
+        turnId: "6",
+        approvals: [{ ...waiting.approvals[0], turnId: "6" }],
+      });
+    });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(result.current.controlReady).toBe(false);
+    await act(async () => result.current.refresh());
+    await act(async () => {
+      emit(2, "state", waiting);
+    });
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(result.current.canStop).toBe(false);
+    expect(result.current.controlReady).toBe(false);
+  });
+
+  it("does not transfer the recheck to a replacement request mid-flight", async () => {
+    const { result, emit, events, reads } = await openTurn();
+    events.mockRejectedValue(historyError);
+    await act(async () => {
+      await result.current.control("send");
+    });
+    const reading = deferred<Live>();
+    const changed = {
+      ...waiting,
+      revision: 4,
+      approvals: [{ ...waiting.approvals[0], requestId: "901" }],
+    };
+    reads.mockReturnValueOnce(reading.promise);
+    await act(async () => {
+      emit(1, "state", waiting);
+    });
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(result.current.controlReady).toBe(false);
+    emit(2, "state", changed);
+    await act(async () => {
+      reading.resolve(changed);
+    });
+    expect(result.current.controlReady).toBe(false);
+    expect(result.current.canStop).toBe(false);
+  });
+
+  it("rechecks when the approval stream overtakes the failing history read", async () => {
+    const { result, emit, events, reads } = await openTurn();
+    const history = deferred<ConversationEventPage>();
+    const started = deferred<void>();
+    events.mockReturnValueOnce(history.promise).mockRejectedValue(historyError);
+    reads
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        started.resolve();
+        return running;
+      })
+      .mockResolvedValue(waiting);
+    let sending!: ReturnType<typeof result.current.control>;
+    await act(async () => {
+      sending = result.current.control("send");
+      await started.promise;
+    });
+    emit(1, "state", waiting);
+    expect(result.current.controlReady).toBe(false);
+    await act(async () => {
+      history.reject(historyError);
+      await sending;
+    });
+    expect(result.current.canStop).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("independent history display", () => {
   it("displays initial history while live checks are pending and keeps controls fenced", async () => {

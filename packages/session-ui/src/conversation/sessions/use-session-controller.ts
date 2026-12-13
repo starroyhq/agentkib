@@ -88,6 +88,8 @@ import {
   readHistoryAndLive,
   retryBusyRead,
   waitForSessionRead,
+  watchForPendingApproval,
+  type SessionRefresh,
 } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
@@ -352,6 +354,7 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailable?.binding === capabilityScope ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
+  const approvalRetry = useRef<ReturnType<typeof watchForPendingApproval>>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
   const committedModel = useRef<CommittedSettings>(undefined);
   const setLive = useCallback(
@@ -378,6 +381,8 @@ export function useSessionController<Words extends ControllerWords>(
       if (!observationOnly) controlProjection.current = next;
       liveValue.current = next;
       publishLive(next);
+      if (!next) approvalRetry.current = undefined;
+      else if (!observationOnly) approvalRetry.current?.(next);
       retention?.publishLive(canRetainPage() ? (display ?? next) : undefined);
     },
     [client, canRetainPage, retention, sessionImages],
@@ -1192,16 +1197,19 @@ export function useSessionController<Words extends ControllerWords>(
       settleResources,
     ],
   );
-  const refresh = useCallback(
+  const refresh = useCallback<SessionRefresh>(
     async function refreshCurrent(
       manual = false,
       preserveHistory = false,
       initial = false,
       signal?: AbortSignal,
+      approvalTrigger?: Live,
     ): Promise<void> {
       if (signal?.aborted) return;
+      approvalRetry.current = undefined;
       const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
-      const restart = (keepHistory: boolean) => refreshCurrent(manual, keepHistory, false, signal);
+      const restart = (keepHistory: boolean) =>
+        refreshCurrent(manual, keepHistory, false, signal, approvalTrigger);
       if (!desktop) setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
       if (manual) {
         setPairingError(undefined);
@@ -1334,9 +1342,26 @@ export function useSessionController<Words extends ControllerWords>(
           // Leave the history error visible. All access, stream and live fences still apply.
           if (
             historyRead.type === "failed" &&
-            !matchesPendingApproval(controlProjection.current, state, id)
-          )
+            !matchesPendingApproval(controlProjection.current, state, id, approvalTrigger)
+          ) {
+            if (!approvalTrigger && epoch === readinessEpoch.current) {
+              approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
+                approvalRetry.current = undefined;
+                if (
+                  g === generation.current &&
+                  epoch === readinessEpoch.current &&
+                  selection.current === id &&
+                  contention === readContention.current.version &&
+                  historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
+                  refreshRequired.current
+                )
+                  void refreshCurrent(false, true, false, signal, trigger);
+              });
+              // The stream may have overtaken either of the two reads.
+              approvalRetry.current?.(controlProjection.current);
+            }
             return;
+          }
           if (contention !== readContention.current.version)
             throw new ApiError(409, "operation_busy");
           if (state instanceof ApiError) throw state;
@@ -1864,6 +1889,7 @@ export function useSessionController<Words extends ControllerWords>(
       // The new selection owns its baseline read. An obsolete refresh cannot
       // keep it fenced, while unknown outcomes remain attached to their session.
       refreshRequired.current = false;
+      approvalRetry.current = undefined;
       selection.current = id;
       setSelectionVisit(generation.current);
       setSelected(id);

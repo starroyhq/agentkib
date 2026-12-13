@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sortSessions } from "@agentkib/session-catalog";
 import { isBusyRead, retryBusyRead } from "@agentkib/session-ui";
 import {
   applyConversationCatalogPatch,
@@ -141,6 +142,98 @@ describe("catalog activity ordering", () => {
     expect(applyConversationCatalogPatch([row], latest)).toMatchObject([
       { activityVersion: 3, ...running, title: row.title },
     ]);
+  });
+
+  const early = "2026-12-14T00:00:00Z";
+  const late = "2026-12-13T20:00:00-05:00";
+  const raised = decodePatch({ ...running, activityVersion: 29, updatedAt: late })!;
+  const delayedRow = { ...row, activityVersion: 28, updated_at: early, title: "Renamed" };
+
+  it("keeps a session raised by a patch when a slow snapshot or replacement arrives", () => {
+    const other = { ...row, id: "other", updated_at: "2026-12-14T00:30:00Z" };
+    const before = [other, { ...row, updated_at: early }];
+    const first = (rows: ConversationSessionSummary[]) => sortSessions(rows)[0]!.id;
+    expect(first(before)).toBe(other.id);
+    const current = applyConversationCatalogPatch(before, raised);
+    expect(first(current)).toBe(row.id);
+    for (const rows of [
+      mergeCatalogSessions(current, [other, delayedRow]),
+      applyConversationCatalogPatch(current, decodePatch({ row: delayedRow })!, (next) => next),
+      applyConversationCatalogPatch(
+        current,
+        decodePatch({
+          activityVersion: 28,
+          continuation: null,
+          externalTurn: null,
+          updatedAt: early,
+          title: "Renamed",
+        })!,
+      ),
+    ]) {
+      expect(first(rows)).toBe(row.id);
+      expect(rows[1]).toMatchObject({
+        ...running,
+        updated_at: late,
+        title: "Renamed",
+        activityVersion: 29,
+      });
+    }
+  });
+
+  it("keeps time independent of status versions, including timestamp-only updates", () => {
+    const current = applyConversationCatalogPatch([row], raised);
+    for (const updatedAt of [early, null, "not a timestamp"]) {
+      expect(applyConversationCatalogPatch(current, decodePatch({ updatedAt })!)).toBe(current);
+    }
+    const newerState = {
+      activityVersion: 30,
+      continuation: { status: "idle" },
+      externalTurn: null,
+    };
+    expect(mergeCatalogSessions(current, [{ ...delayedRow, ...newerState }])).toMatchObject([
+      { ...newerState, updated_at: late, title: "Renamed" },
+    ]);
+    const later = "2026-12-14T02:00:00Z";
+    expect(
+      applyConversationCatalogPatch(current, decodePatch({ updatedAt: later })!),
+    ).toMatchObject([{ updated_at: later }]);
+  });
+
+  it("retains the newest activity time while folding patches during a catalog read", () => {
+    for (const older of [decodePatch({ row: delayedRow })!, decodePatch({ updatedAt: early })!]) {
+      const pending = new Map();
+      rememberConversationCatalogPatch(pending, raised);
+      rememberConversationCatalogPatch(pending, older);
+      const replay = { updates: [...pending.values()] };
+      expect(applyConversationCatalogPatch([row], replay, (next) => next)).toMatchObject([
+        { ...running, activityVersion: 29, updated_at: late },
+      ]);
+    }
+  });
+
+  it("does not promote a whole-row timestamp to an unscoped field on replay", () => {
+    const pending = new Map();
+    rememberConversationCatalogPatch(pending, decodePatch({ row: { ...row, updated_at: late } })!);
+    rememberConversationCatalogPatch(pending, decodePatch({ row: delayedRow })!);
+    const replay = { updates: [...pending.values()] };
+    const sessions = [row];
+    expect(applyConversationCatalogPatch(sessions, replay, () => undefined)).toBe(sessions);
+    expect(applyConversationCatalogPatch(sessions, replay, (next) => next)).toMatchObject([
+      { updated_at: late, title: "Renamed" },
+    ]);
+  });
+
+  it("does not carry an activity time into a different catalog identity or a fresh scope", () => {
+    const current = applyConversationCatalogPatch([row], raised);
+    for (const next of [
+      { ...delayedRow, workspace_id: "another-workspace" },
+      { ...delayedRow, agent: "devin" as const },
+      { ...delayedRow, origin: "auxiliary" as const },
+      { ...delayedRow, id: "another-session" },
+    ]) {
+      expect(mergeCatalogSessions(current, [next])).toEqual([next]);
+    }
+    expect(mergeCatalogSessions([], [delayedRow])).toEqual([delayedRow]);
   });
 
   it("applies later whole-row metadata while retaining the newer activity", () => {

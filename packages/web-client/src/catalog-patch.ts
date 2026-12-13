@@ -266,16 +266,27 @@ export interface CatalogActivityRow {
   workspace_id: string;
   agent?: string;
   origin?: string | null;
+  updated_at?: string | null;
   activityVersion?: number;
   continuation?: Omit<Continuation, "executionLocation"> & { executionLocation?: string | null };
   externalTurn?: { status: string; startedAt?: string | null; turnId?: string | null } | null;
 }
 
 type CatalogRow = CatalogActivityRow & {
-  updated_at?: string | null;
   title?: string | null;
   archived?: boolean;
 };
+
+// The version orders status samples. A scan can sample a newer status from an
+// older index, and a timestamp-only patch need not carry a version at all.
+function newerTime(observed: string | null | undefined, incoming: string | null | undefined) {
+  if (!observed || observed === incoming) return incoming;
+  const previous = Date.parse(observed);
+  const next = Date.parse(incoming ?? "");
+  return Number.isFinite(previous) && (!Number.isFinite(next) || previous > next)
+    ? observed
+    : incoming;
+}
 
 export function preserveNewerCatalogActivity<T extends CatalogActivityRow>(
   observed: T | undefined,
@@ -286,12 +297,14 @@ export function preserveNewerCatalogActivity<T extends CatalogActivityRow>(
     observed.id !== row.id ||
     observed.workspace_id !== row.workspace_id ||
     observed.agent !== row.agent ||
-    (observed.origin === "auxiliary") !== (row.origin === "auxiliary") ||
-    !isOlderActivity(row.activityVersion, observed.activityVersion)
+    (observed.origin === "auxiliary") !== (row.origin === "auxiliary")
   )
     return row;
+  const updated_at = newerTime(observed.updated_at, row.updated_at);
+  const current = updated_at === row.updated_at ? row : { ...row, updated_at };
+  if (!isOlderActivity(row.activityVersion, observed.activityVersion)) return current;
   return {
-    ...row,
+    ...current,
     activityVersion: observed.activityVersion,
     continuation: observed.continuation,
     externalTurn: observed.externalTurn,
@@ -316,7 +329,6 @@ function updateActivityVersion(update: CatalogUpdate): number | undefined {
 
 function coalesceCatalogUpdate(previous: CatalogUpdate | undefined, update: CatalogUpdate) {
   if (!previous || update.removed || previous.removed) return update;
-  const combined = update.row ? update : { ...previous, ...update };
   if (
     (previous.row && update.row && previous.row.agent !== update.row.agent) ||
     (previous.auxiliary !== undefined &&
@@ -325,6 +337,16 @@ function coalesceCatalogUpdate(previous: CatalogUpdate | undefined, update: Cata
   )
     return update;
 
+  const combined = update.row ? { ...update } : { ...previous, ...update };
+  if (update.row) {
+    // Keep the timestamp inside the replacement so projectRow still gates it.
+    const observed = newerTime(previous.row?.updated_at, previous.updatedAt);
+    const updated_at = newerTime(observed, update.row.updated_at);
+    if (updated_at && updated_at !== update.row.updated_at)
+      combined.row = { ...update.row, updated_at };
+  } else if (update.updatedAt !== undefined) {
+    combined.updatedAt = newerTime(previous.updatedAt, update.updatedAt);
+  }
   const previousVersion = updateActivityVersion(previous);
   if (isOlderActivity(updateActivityVersion(update), previousVersion)) {
     const { continuation: _continuation, externalTurn: _externalTurn, ...metadata } = combined;
@@ -395,7 +417,9 @@ function applyFields<T extends CatalogRow>(session: T, update: CatalogUpdate): T
       ? update.externalTurn
       : session.externalTurn;
   const updated_at =
-    update.updatedAt !== undefined ? (update.updatedAt ?? undefined) : session.updated_at;
+    update.updatedAt === undefined
+      ? session.updated_at
+      : (newerTime(session.updated_at, update.updatedAt) ?? undefined);
   const title = update.title !== undefined ? (update.title ?? undefined) : session.title;
   const archived = update.archived ?? session.archived;
   if (

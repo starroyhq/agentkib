@@ -12,6 +12,7 @@ import {
 } from "../../acp-prompt-attachments";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
 import { hasText } from "../../session-events";
+import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
 import { versionAtLeast } from "../../native-version";
 import {
   ACP_SESSION_QUEUE_LIMIT,
@@ -237,6 +238,7 @@ type AcpTransportOptions = {
   version?: string;
   afterExit?(): void;
   sharedSessions?: { promptTimeout?: number };
+  allowLargeReplayImages?: boolean;
   stopChild?(pid: number): void;
 };
 
@@ -713,7 +715,7 @@ export class AntigravityAcp {
           continue;
         }
         const event = await this.#serialize(
-          () => this.#event(acpObject(parseAcpJson(frame))),
+          () => this.#event(this.#parseFrame(frame)),
           null,
           undefined,
           true,
@@ -1128,6 +1130,36 @@ export class AntigravityAcp {
       throw error;
     }
   }
+  // Only a history replay may contain a previously stored image larger than a normal RPC.
+  // The extra space belongs to that image, never to control messages or a live turn.
+  #replayImageSession() {
+    if (!this.options.allowLargeReplayImages || this.#shared) return;
+    for (const pending of this.#pending.values())
+      if (pending.method === "session/load") return pending.sessionId;
+  }
+  #parseFrame(frame: Buffer) {
+    const value = acpObject(parseAcpJson(frame));
+    if (frame.length <= MAX_ACP_FRAME_BYTES) return value;
+    const session = this.#replayImageSession();
+    if (session && value.method === "session/update" && !Object.hasOwn(value, "id")) {
+      const params = acpObject(value.params);
+      const update = acpObject(params.update);
+      if (params.sessionId === session && update.sessionUpdate === "user_message_chunk") {
+        const content = acpObject(update.content);
+        if (
+          content.type === "image" &&
+          typeof content.mimeType === "string" &&
+          content.mimeType.startsWith("image/") &&
+          typeof content.data === "string" &&
+          frame.length - content.data.length <= MAX_ACP_FRAME_BYTES &&
+          Buffer.byteLength(content.data, "base64") <= MAX_SESSION_IMAGE_BYTES &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(content.data)
+        )
+          return value;
+      }
+    }
+    throw new Error("ACP frame exceeds limit");
+  }
   async #readFrame(deadline: number): Promise<Buffer | null> {
     while (true) {
       this.#check();
@@ -1171,7 +1203,11 @@ export class AntigravityAcp {
       }
       const newline = this.#buffer.indexOf(10),
         count = newline < 0 ? this.#buffer.length : newline + 1;
-      if (this.#frameBytes + count > MAX_ACP_FRAME_BYTES)
+      const size = this.#frameBytes + count;
+      if (
+        size > MAX_ACP_FRAME_BYTES &&
+        (size > MAX_IMAGE_RECORD_BYTES || !this.#replayImageSession())
+      )
         throw new Error("ACP frame exceeds limit");
       this.#frame.push(this.#buffer.subarray(0, count));
       this.#frameBytes += count;

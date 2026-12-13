@@ -33,6 +33,57 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("ACP history image limits", () => {
+  const image = { type: "image", mimeType: "image/png", data: "A".repeat(1024 * 1024) };
+
+  async function load(allowLargeReplayImages = true) {
+    const reader = new PassThrough();
+    const client = new AntigravityAcp(reader, new PassThrough(), { allowLargeReplayImages });
+    cleanups.push(() => client.shutdown());
+    const receive = (message: Record<string, unknown>) =>
+      reader.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+    receive({
+      id: Number(await client.initialize()),
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    await client.nextEvent();
+    const id = Number(await client.loadSession("existing", process.cwd()));
+    return {
+      client,
+      reply: () => receive({ id, result: {} }),
+      replay: (content: Record<string, unknown>, sessionId = "existing", extra = {}) =>
+        receive({
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "user_message_chunk", content, ...extra } },
+        }),
+    };
+  }
+
+  it("allows the last byte of an 8 MiB image only until the load reply", async () => {
+    const f = await load();
+    f.replay({ ...image, data: Buffer.alloc(8 * 1024 * 1024).toString("base64") });
+    f.reply();
+    await expect(f.client.nextEvent()).resolves.toMatchObject({ type: "session-update" });
+    await expect(f.client.nextEvent()).resolves.toMatchObject({ type: "response" });
+    f.replay(image);
+    await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
+  });
+
+  it.each(["default", "other session", "text", "metadata", "over 8 MiB"])(
+    "keeps the input bound for %s",
+    async (kind) => {
+      const f = await load(kind !== "default");
+      if (kind === "other session") f.replay(image, "other");
+      else if (kind === "text") f.replay({ type: "text", text: image.data });
+      else if (kind === "metadata") f.replay(image, "existing", { _meta: { text: image.data } });
+      else if (kind === "over 8 MiB")
+        f.replay({ ...image, data: Buffer.alloc(8 * 1024 * 1024 + 1).toString("base64") });
+      else f.replay(image);
+      await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
+    },
+  );
+});
+
 function fixture(name: "agy" | "agy_acp_server.par" = "agy", mode = "ready") {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-acp-read-")));
   const workspace = path.join(root, "workspace");

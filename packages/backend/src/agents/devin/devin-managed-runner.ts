@@ -806,6 +806,7 @@ export class DevinManagedRunner {
     try {
       acp = AntigravityAcp.spawn(binding.ticket(), args, this.workspace, this.host.environment, {
         timeout: ACP_STEP_MS,
+        allowLargeReplayImages: true,
         onSpawn: registerDevinAcpProcess,
       });
     } catch {

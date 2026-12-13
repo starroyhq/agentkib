@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
+import { AcpReplayEnvelope } from "../acp/replay-envelope";
 import type { Readable, Writable } from "node:stream";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -240,6 +241,8 @@ type AcpTransportOptions = {
   afterExit?(): void;
   sharedSessions?: { promptTimeout?: number };
   allowLargeReplayImages?: boolean;
+  /** The caller reads history from its store, independently of the load handshake. */
+  isolateReplayUpdates?: boolean;
   stopChild?(pid: number): void;
 };
 
@@ -341,6 +344,7 @@ export class AntigravityAcp {
   #reading = false;
   #frame: Buffer[] = [];
   #frameBytes = 0;
+  #overflow?: AcpReplayEnvelope;
   #buffer: Buffer = Buffer.alloc(0);
   #child?: ChildProcess;
   #tree?: WindowsProcessTree;
@@ -765,12 +769,7 @@ export class AntigravityAcp {
             return null;
           continue;
         }
-        const event = await this.#serialize(
-          () => this.#event(this.#parseFrame(frame)),
-          null,
-          undefined,
-          true,
-        );
+        const event = await this.#serialize(() => this.#frameEvent(frame), null, undefined, true);
         if (event) return event;
         if (performance.now() >= deadline) return null;
       }
@@ -806,9 +805,17 @@ export class AntigravityAcp {
         return { type: "unsupported-request", id: request, method };
       }
       if (method === "session/update") {
-        const fields = acpObject(params),
-          update = acpObject(fields.update);
-        if (typeof fields.sessionId !== "string" || typeof update.sessionUpdate !== "string")
+        const fields = acpObject(params);
+        const update = fields.update;
+        if (!isRecord(update) || typeof update.sessionUpdate !== "string") {
+          if (
+            typeof fields.sessionId === "string" &&
+            fields.sessionId === this.#isolatedReplaySession()
+          )
+            return;
+          throw new Error("ACP protocol error: invalid session update");
+        }
+        if (typeof fields.sessionId !== "string")
           throw new Error("ACP protocol error: invalid session update");
         if (this.#shared) {
           const session = fields.sessionId;
@@ -1193,17 +1200,40 @@ export class AntigravityAcp {
       throw error;
     }
   }
-  // Only a history replay may contain a previously stored image larger than a normal RPC.
-  // The extra space belongs to that image, never to control messages or a live turn.
-  #replayImageSession() {
-    if (!this.options.allowLargeReplayImages || this.#shared) return;
+  #replaySession() {
+    if (this.#shared) return;
     for (const pending of this.#pending.values())
       if (pending.method === "session/load") return pending.sessionId;
   }
+  #isolatedReplaySession() {
+    if (this.options.isolateReplayUpdates && this.#pending.size === 1) return this.#replaySession();
+  }
+  #frameEvent(frame: Buffer | AcpReplayEnvelope) {
+    if (frame instanceof AcpReplayEnvelope) {
+      const session = this.#isolatedReplaySession();
+      if (session && frame.matches(session)) return;
+      throw new Error("ACP frame exceeds limit");
+    }
+    let value: Record<string, unknown>;
+    try {
+      value = this.#parseFrame(frame);
+    } catch (error) {
+      const session = this.#isolatedReplaySession();
+      if (session) {
+        const envelope = new AcpReplayEnvelope(Math.min(frame.length + 1, MAX_ACP_FRAME_BYTES));
+        envelope.write(frame);
+        if (envelope.matches(session)) return;
+      }
+      throw error;
+    }
+    return this.#event(value);
+  }
+  // A valid, previously stored image may exceed a normal RPC. Never expose larger
+  // control messages or live updates to consumers.
   #parseFrame(frame: Buffer) {
     const value = acpObject(parseAcpJson(frame));
     if (frame.length <= MAX_ACP_FRAME_BYTES) return value;
-    const session = this.#replayImageSession();
+    const session = this.options.allowLargeReplayImages && this.#replaySession();
     if (session && value.method === "session/update" && !Object.hasOwn(value, "id")) {
       const params = acpObject(value.params);
       const update = acpObject(params.update);
@@ -1223,7 +1253,7 @@ export class AntigravityAcp {
     }
     throw new Error("ACP frame exceeds limit");
   }
-  async #readFrame(deadline: number): Promise<Buffer | null> {
+  async #readFrame(deadline: number): Promise<Buffer | AcpReplayEnvelope | null> {
     while (true) {
       this.#check();
       if (performance.now() >= deadline) {
@@ -1268,15 +1298,25 @@ export class AntigravityAcp {
         count = newline < 0 ? this.#buffer.length : newline + 1;
       const size = this.#frameBytes + count;
       if (
+        !this.#overflow &&
         size > MAX_ACP_FRAME_BYTES &&
-        (size > MAX_IMAGE_RECORD_BYTES || !this.#replayImageSession())
-      )
-        throw new Error("ACP frame exceeds limit");
-      this.#frame.push(this.#buffer.subarray(0, count));
-      this.#frameBytes += count;
+        (size > MAX_IMAGE_RECORD_BYTES ||
+          !this.options.allowLargeReplayImages ||
+          !this.#replaySession())
+      ) {
+        if (!this.#isolatedReplaySession()) throw new Error("ACP frame exceeds limit");
+        this.#overflow = new AcpReplayEnvelope(MAX_ACP_FRAME_BYTES);
+        for (const chunk of this.#frame) this.#overflow.write(chunk);
+        this.#frame = [];
+      }
+      const chunk = this.#buffer.subarray(0, count);
+      if (this.#overflow) this.#overflow.write(chunk);
+      else this.#frame.push(chunk);
+      this.#frameBytes = size;
       this.#buffer = this.#buffer.subarray(count);
       if (newline >= 0) {
-        const frame = Buffer.concat(this.#frame, this.#frameBytes);
+        const frame = this.#overflow ?? Buffer.concat(this.#frame, this.#frameBytes);
+        this.#overflow = undefined;
         this.#frame = [];
         this.#frameBytes = 0;
         return frame;

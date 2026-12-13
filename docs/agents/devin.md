@@ -31,6 +31,8 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 
 每一轮由 AgentKib 启动一次 Devin CLI 的 ACP 服务（`devin acp`，3000.14 起用 CLI 自己的登录）：新建时 `session/new` 后发出第一条消息，继续时 `session/load` 这个会话；这一轮要用的模型和权限模式用 `session/set_config_option` 设置，然后 `session/prompt`。这一轮结束后进程退出，Devin Desktop 或终端在两轮之间可以打开这个会话。加载时 Devin 回放的历史不推给界面，进度和历史仍从 Devin 的会话库读回。停止发 `session/cancel`，5 秒内没有结束就结束进程。客户端及已有回执继续使用执行模式标识 `devin-print`。
 
+如果加载时某条回放内容损坏或过大，AgentKib 在确认它属于当前会话的历史通知后跳过该条，保留 Devin 会话库中的原记录。只有收到本次加载成功的回执才会继续发送。无法核实通知归属、加载失败或超时，仍会停止本次发送。
+
 - **版本和登录**：AgentKib 核对实际选中的 CLI 版本与 `auth status`，使用 `devin auth login` 保存的登录。低于 3000.14 的 CLI 会提示更新，CLI 未登录时提供终端登录按钮。3000.16 起必须支持 `acp --process-model in-process`，托管会话由 AgentKib 跟踪自己的进程。AgentKib 不读取或保存凭据。
 - **权限和模型**：四档对应 Devin 的 ACP 模式，整轮生效：`accept-edits`（默认，Devin 的 Code 模式：自动批准工作区内的文件修改，其他操作先问你）、`auto`（显示为“只读”，Devin 的 Ask 模式：只回答和阅读，不修改代码）、`smart`（快速模型判断安全的操作自动执行，其余先问你）、`dangerous`（Bypass，自动批准所有工具）。Devin 发来的审批进入“等待你”，只提供“允许一次”和“拒绝”，不提供会写入 Devin 配置的“始终允许”。`smart` 和 `dangerous` 只接受完全访问的设备。
   用 3000.14.30833 和 swe-2 在临时工作区实测，`auto` 下没有写入文件，`accept-edits` 下运行 shell 命令会请求一次性审批。

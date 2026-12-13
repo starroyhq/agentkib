@@ -1284,6 +1284,39 @@ describe.runIf(posix)("Devin over ACP", () => {
     expect(runner.snapshot()).toMatchObject({ status: "idle", approvals: [] });
   });
 
+  it.each([
+    ["oversized text", "x".repeat(1024 * 1024)],
+    ["invalid Unicode", "\ud800"],
+  ])("keeps dispatching on consecutive loads of a lead with %s in history", async (_, text) => {
+    const root = temp();
+    const devin = fakeDevinAcp(root);
+    devin.replay([{ sessionUpdate: "user_message_chunk", content: { type: "text", text } }]);
+    const beforeDispatch = vi.fn();
+    let done = Promise.withResolvers<string>();
+    const runner = new DevinManagedRunner(root, "known-session", {
+      ...host(devin.file, () => [], []),
+      leadTools: async () => lead,
+      turnEnded: ({ outcome }) => done.resolve(outcome),
+    });
+    try {
+      for (const message of ["first", "second"]) {
+        done = Promise.withResolvers<string>();
+        await runner.send(message, Number(runner.snapshot().revision), beforeDispatch);
+        expect(await done.promise).toBe("completed");
+      }
+      expect(beforeDispatch).toHaveBeenCalledTimes(2);
+      expect(readFileSync(devin.log, "utf8").trim().split("\n")).toEqual(
+        ["first", "second"].flatMap((message) => [
+          "mcp " + lead.serverName + " " + lead.url,
+          "load known-session",
+          "prompt " + message,
+        ]),
+      );
+    } finally {
+      runner.close();
+    }
+  });
+
   it("resumes a lead after a large history image and dispatches just the new prompt once", async () => {
     const root = temp();
     const devin = fakeDevinAcp(root);

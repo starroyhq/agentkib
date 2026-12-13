@@ -1,3 +1,4 @@
+import { userInfo } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -120,10 +121,11 @@ const host: AntigravitySharedProcessHost = {
   },
 };
 
-/** Native app-data and auth directories are explicit; the CLI uses the OS login context. */
+// The sandbox needs HOME. A temporary host HOME can hide the macOS login keychain.
+// Keep the login gate and the explicit Gemini and slot roots scoped to the host.
 function childEnvironment(environment: NodeJS.ProcessEnv) {
-  const inherited = { ...environment };
-  for (const key of ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_HOME"])
+  const inherited: NodeJS.ProcessEnv = { ...environment, HOME: userInfo().homedir };
+  for (const key of ["USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_HOME"])
     delete inherited[key];
   return inherited;
 }

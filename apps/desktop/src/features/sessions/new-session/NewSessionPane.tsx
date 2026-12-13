@@ -56,8 +56,13 @@ export function NewSessionPane({
           editorRef={editor}
           onCreated={openWhenListed}
           onAddWorkspace={addWorkspace}
-          onOpenSettings={() =>
-            void navigate({ to: "/settings", search: { settingsSection: "tools" } })
+          onOpenSettings={(target) =>
+            void navigate({
+              to: "/settings",
+              search: target
+                ? { settingsSection: "tools", settingsTarget: target }
+                : { settingsSection: "tools" },
+            })
           }
         />
       </div>

@@ -7,10 +7,13 @@ import type {
 } from "@agentkib/backend/local-runtime-ipc";
 import { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
 import type { ConversationSessionSummary } from "@/core/types";
-import { useOptionalSessionHub } from "@/features/sessions/SessionHubContext";
-import { AGENT_ACCOUNT_PROVIDERS, isAgentAccountProvider } from "./agent-account-login-reasons";
+import {
+  AGENT_ACCOUNT_PROFILES,
+  AGENT_ACCOUNT_PROVIDERS,
+  isAgentAccountProvider,
+} from "./agent-account-login-reasons";
 
-export { AGENT_ACCOUNT_PROVIDERS, isAgentAccountProvider };
+export { AGENT_ACCOUNT_PROFILES, AGENT_ACCOUNT_PROVIDERS, isAgentAccountProvider };
 
 export type AgentAccountBlockingReason =
   | "running-turn"
@@ -20,7 +23,7 @@ export type AgentAccountBlockingReason =
   | "login-in-progress";
 
 /**
- * Extends the current origin/main IPC status with optional forward-compatible fields
+ * Extends the current origin/main IPC status with optional host-provided fields
  * for K5 Antigravity auth-root and authoritative host busy guards.
  */
 export type AgentAccountStatusSnapshot = LocalAgentAccountStatus & {
@@ -172,18 +175,7 @@ export function resolveAccountActionState({
   return { kind: "ready" };
 }
 
-const EMPTY_SESSIONS: readonly ConversationSessionSummary[] = [];
-
-/**
- * Reads local desktop sessions from explicit props or SessionHubContext so both
- * Settings and inline creation/assignment flows observe live running sessions.
- */
-export function useObservedLocalSessions(
-  explicitSessions?: readonly ConversationSessionSummary[],
-): readonly ConversationSessionSummary[] {
-  const hub = useOptionalSessionHub();
-  return explicitSessions ?? hub?.sessions ?? EMPTY_SESSIONS;
-}
+export const EMPTY_LOCAL_SESSIONS: readonly ConversationSessionSummary[] = [];
 
 export function useAgentAccountStatuses({
   enabled = true,

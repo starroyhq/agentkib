@@ -2042,9 +2042,49 @@ describe("a session row's menu on the desktop", () => {
 
       const confirm = await screen.findByRole("alertdialog");
       expect(within(confirm).getByText(/While agy stays open in the terminal/)).toBeVisible();
+      expect(confirm.querySelectorAll("input, textarea, [contenteditable]")).toHaveLength(0);
       await user.click(within(confirm).getByRole("button", { name: "Open terminal to sign in" }));
       await waitFor(() =>
         expect(agentAccount).toHaveBeenCalledWith({ agent: "antigravity", action: "login" }),
+      );
+
+      // Returning to foreground after official sign-in reloads candidate eligibility automatically.
+      claudeRequest.mockResolvedValueOnce({
+        capable: true,
+        remaining: 4,
+        candidates: [
+          { sessionId: "w-agy-login", reason: null },
+          { sessionId: "w-devin-login", reason: "devin-login-required" },
+        ],
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => expect(claudeRequest).toHaveBeenCalledTimes(2));
+
+      // Lead-level login refusal also exposes confirmed inline sign-in in the dialog footer.
+      cleanup();
+      claudeRequest.mockReset().mockResolvedValueOnce({
+        capable: false,
+        reason: "claude-auth-failed",
+        remaining: 0,
+        candidates: [],
+      });
+      agentAccount.mockClear();
+      render(
+        <AppDialogProvider>
+          <SessionWorkerAssignmentDialog session={lead} sessions={[lead]} onClose={() => {}} />
+        </AppDialogProvider>,
+      );
+      const leadSignIn = await screen.findByRole("button", { name: "Sign in · Claude Code" });
+      expect(leadSignIn).toBeEnabled();
+      await user.click(leadSignIn);
+      const leadConfirm = await screen.findByRole("alertdialog");
+      await user.click(
+        within(leadConfirm).getByRole("button", { name: "Open terminal to sign in" }),
+      );
+      await waitFor(() =>
+        expect(agentAccount).toHaveBeenCalledWith({ agent: "claude-code", action: "login" }),
       );
     } finally {
       vi.unstubAllGlobals();

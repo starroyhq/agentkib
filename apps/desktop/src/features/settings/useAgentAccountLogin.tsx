@@ -19,10 +19,11 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import {
+  AGENT_ACCOUNT_PROFILES,
+  EMPTY_LOCAL_SESSIONS,
   hasDesktopAgentAccount,
   launchAgentAccountLogin,
   runningWorkByAgent,
-  useObservedLocalSessions,
   type AgentAccountBlockingReason,
   type AgentAccountStatusSnapshot,
 } from "./agent-account-query";
@@ -56,7 +57,7 @@ export function useAgentAccountLogin({
   onOutcome?: (agent: LocalAgentAccountProvider, outcome: AgentAccountLoginOutcome) => void;
 } = {}) {
   const { tr } = useI18n();
-  const sessions = useObservedLocalSessions(explicitSessions);
+  const sessions = explicitSessions ?? EMPTY_LOCAL_SESSIONS;
   const runningByAgent = useMemo(() => runningWorkByAgent(sessions), [sessions]);
   const runningRef = useRef(runningByAgent);
   useLayoutEffect(() => {
@@ -187,7 +188,8 @@ function AgentAccountConfirmDialog({
   onConfirm: () => void;
 }) {
   const { tr } = useI18n();
-  const isApp = agent === "deepseek-harness";
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
+  const isApp = profile.launcher === "application";
   const agentLabel = AGENT_LABELS[agent];
 
   return (
@@ -220,7 +222,7 @@ function AgentAccountConfirmDialog({
               ? tr("settings.accounts.confirm.sharedScopeSignedIn", { agent: agentLabel })
               : tr("settings.accounts.confirm.sharedScope", { agent: agentLabel })}
           </li>
-          {agent === "antigravity" && (
+          {profile.terminalExcludesHost && (
             <li className="text-amber-800 dark:text-amber-300">
               {tr("settings.accounts.confirm.antigravityExclusion")}
             </li>

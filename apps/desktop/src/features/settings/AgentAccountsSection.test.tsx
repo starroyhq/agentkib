@@ -12,7 +12,7 @@ import type {
 } from "@agentkib/backend/local-runtime-ipc";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
-import type { AgentAccountStatusSnapshot } from "./agent-account-query";
+import { AGENT_ACCOUNT_PROFILES, type AgentAccountStatusSnapshot } from "./agent-account-query";
 import { AgentAccountsSection } from "./AgentAccountsSection";
 
 const foregroundListeners = vi.hoisted(() => new Set<() => void>());
@@ -64,7 +64,7 @@ function setupDesktopMock(
     ): Promise<AgentAccountStatusSnapshot | LocalAgentAccountLaunch> => {
       if (request.action === "status") return statuses[request.agent];
       return {
-        started: request.agent === "deepseek-harness" ? "application" : "terminal",
+        started: AGENT_ACCOUNT_PROFILES[request.agent].launcher,
       };
     },
   );
@@ -122,8 +122,8 @@ describe("AgentAccountsSection", () => {
     expect(within(list).getByText("Check in terminal")).toBeVisible();
     expect(within(list).getByText("Managed in app")).toBeVisible();
 
-    // Credential boundary red line: zero text or key input fields.
-    expect(container.querySelectorAll("input, textarea")).toHaveLength(0);
+    // Credential boundary red line: zero text, key, or rich-text input fields.
+    expect(container.querySelectorAll("input, textarea, [contenteditable]")).toHaveLength(0);
   });
 
   it("hard-blocks sign-in when an Agent has running sessions or an active AGY shared-slot lease", async () => {
@@ -174,7 +174,7 @@ describe("AgentAccountsSection", () => {
     expect(
       within(dialog).getByText(/AgentKib does not read, store, or relay tokens or keys/),
     ).toBeVisible();
-    expect(dialog.querySelectorAll("input, textarea")).toHaveLength(0);
+    expect(dialog.querySelectorAll("input, textarea, [contenteditable]")).toHaveLength(0);
 
     // Cancelling does not invoke login.
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));

@@ -1616,10 +1616,24 @@ describe("NewSessionComposer", () => {
       expect(signIn).toBeEnabled();
       await user.click(signIn);
       const dialog = await screen.findByRole("alertdialog");
+      expect(dialog.querySelectorAll("input, textarea, [contenteditable]")).toHaveLength(0);
       await user.click(within(dialog).getByRole("button", { name: "Open terminal to sign in" }));
       await waitFor(() =>
         expect(agentAccount).toHaveBeenCalledWith({ agent: "codex", action: "login" }),
       );
+
+      cleanup();
+      agentAccount.mockClear();
+      doubles.client.managedOptions.mockResolvedValueOnce({
+        available: false,
+        reason: "claude-auth-failed",
+        workspaces: [],
+      });
+      const claudeProps = renderComposer({ initial: { agent: "claude-code" }, sessions: [] });
+      const claudeSignIn = await screen.findByRole("button", { name: "Sign in · Claude Code" });
+      expect(claudeSignIn).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+      expect(claudeProps.onOpenSettings).toHaveBeenCalledExactlyOnceWith("tools-accounts");
 
       cleanup();
       agentAccount.mockClear();

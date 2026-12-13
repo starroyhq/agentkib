@@ -37,7 +37,10 @@ import { desktopApi } from "@/core/desktop";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
-import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
+import {
+  AGENT_ACCOUNT_PROFILES,
+  loginRefusalAgent,
+} from "@/features/settings/agent-account-login-reasons";
 import { useAgentAccountLogin } from "@/features/settings/useAgentAccountLogin";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
@@ -554,7 +557,7 @@ function WorkerAssignmentDialog({
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
 
   const renderInlineLoginButton = (agent: LocalAgentAccountProvider) => {
-    const isApp = agent === "deepseek-harness";
+    const isApp = AGENT_ACCOUNT_PROFILES[agent].launcher === "application";
     const label = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
     const runningCount = accountLogin.runningCountFor(agent);
     const blocked = runningCount > 0;

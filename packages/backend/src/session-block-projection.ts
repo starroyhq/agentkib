@@ -5,13 +5,14 @@ import {
   duplicateConversationBlocks,
   mergeConversationBlocks,
 } from "@agentkib/runtime-protocol";
+import type { SessionStreamSnapshot } from "./session-stream-reconciliation";
 
 type Item = Record<string, unknown>;
 
 /** A wire address cannot be evidence for two different blocks in one source.
  * Check before either the ID map or the block map can overwrite a witness.
  * A conflicted frame is partial until an ordinary read supplies a clean page. */
-export function checkBlockFrame(previous: readonly Item[], incoming: Item[]) {
+function checkBlockFrame(previous: readonly Item[], incoming: Item[]) {
   if (!incoming.some(conversationBlockKey)) return;
   const claims = new Map<string, string>();
   const accepted: Item[] = [];
@@ -31,11 +32,48 @@ export function checkBlockFrame(previous: readonly Item[], incoming: Item[]) {
   if (accepted.length !== incoming.length) return accepted;
 }
 
-export function occupiedBlockAddress(items: readonly Item[], id: unknown, key?: string) {
-  if (!key) return false;
-  const existing = items.find((item) => item.id === id);
-  const prior = existing && conversationBlockKey(existing);
-  return !!prior && prior !== key;
+export function checkedSnapshot(previous: Item[], snapshot: SessionStreamSnapshot) {
+  const accepted = checkBlockFrame(previous, snapshot.items);
+  if (!accepted) return snapshot;
+  return {
+    ...snapshot,
+    items: [...previous, ...accepted],
+    completeItems: false,
+    authoritativeTurnIds: [],
+  };
+}
+
+export function publishedBlocks(previous: Item[], rows: Item[], payload: Item) {
+  const accepted = checkBlockFrame(previous, rows);
+  const incoming = accepted ?? rows;
+  const partial =
+    !!accepted || !Array.isArray(payload.items) || rows.length !== payload.items.length;
+  const isString = (id: unknown): id is string => typeof id === "string";
+  return {
+    incoming,
+    incomingIds: new Set(incoming.map((row) => row.id).filter(isString)),
+    complete: payload.completeItems === true && !partial,
+    replaceIds: new Set(
+      !partial && Array.isArray(payload.replaceItemIds)
+        ? payload.replaceItemIds.filter(isString)
+        : [],
+    ),
+  };
+}
+
+/** Check both witnesses in one bounded pass. A vacant address returns -1,
+ * a conflict returns null and must not be published as an ordinary update. */
+export function blockPosition(items: readonly Item[], id: string, block?: string) {
+  let match = -1;
+  for (const [index, candidate] of items.entries()) {
+    if (candidate.id === id) {
+      const key = conversationBlockKey(candidate);
+      if (block && key && key !== block) return null;
+      return match < 0 ? index : match;
+    }
+    if (match < 0 && block && conversationBlockKey(candidate) === block) match = index;
+  }
+  return match;
 }
 
 export function bindNativeBlockRemovals(

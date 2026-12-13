@@ -15,9 +15,10 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   bindNativeBlockRemovals,
-  checkBlockFrame,
+  blockPosition,
+  checkedSnapshot,
   mergePublishedSnapshotItems,
-  occupiedBlockAddress,
+  publishedBlocks,
   retainSnapshotBlockSource,
   retainedCoverage,
   SessionBlockProjection,
@@ -292,9 +293,7 @@ export class SessionStreamHub {
         snapshot = { ...snapshot, live: { ...snapshot.live, ...opening.reconciliationLive } };
       const blocks = new SessionBlockProjection(MAX_REMOVED_IDENTITIES);
       const removedItemIds = new Set<string>();
-      const accepted = checkBlockFrame([], snapshot.items);
-      if (accepted)
-        snapshot = { ...snapshot, items: accepted, completeItems: false, authoritativeTurnIds: [] };
+      snapshot = checkedSnapshot([], snapshot);
       const initialItems = blocks.project([], [...snapshot.items], removedItemIds);
       const retainedAll = this.#retainItems(initialItems);
       const completeItems = snapshot.completeItems && retainedAll;
@@ -665,16 +664,10 @@ export class SessionStreamHub {
     this.#flushProgress(sessionId, source);
     if (type === "snapshot" && Array.isArray(payload.items)) {
       source.historyRevision += 1;
-      const rows = payload.items.filter(isRecord);
-      const accepted = checkBlockFrame(source.snapshot.items, rows);
-      const incoming = accepted ?? rows;
-      const incomingIds = new Set(incoming.map((item) => item.id).filter(isString));
-      const complete =
-        payload.completeItems === true && !accepted && rows.length === payload.items.length;
-      const replaceIds = new Set(
-        !accepted && Array.isArray(payload.replaceItemIds)
-          ? payload.replaceItemIds.filter(isString)
-          : [],
+      const { incoming, incomingIds, complete, replaceIds } = publishedBlocks(
+        source.snapshot.items,
+        payload.items.filter(isRecord),
+        payload,
       );
       // The bounded snapshot may already have evicted a preview that a client still holds.
       for (const id of replaceIds)
@@ -720,7 +713,7 @@ export class SessionStreamHub {
     }
     if (type === "item-upsert" && typeof payload.id === "string") {
       const block = conversationBlockKey(payload);
-      if (occupiedBlockAddress(source.snapshot.items, payload.id, block)) return;
+      if (block && blockPosition(source.snapshot.items, payload.id, block) === null) return;
       if (payload.ephemeral === true && source.blocks.hasConfirmed(block)) return;
       source.historyRevision += 1;
       const previous = source.snapshot.items;
@@ -1048,19 +1041,8 @@ export class SessionStreamHub {
     }
 
     let items = [...source.snapshot.items];
-    // Check both witnesses in the same bounded pass, even if the block is
-    // encountered before the occupied address.
-    let existingIndex = -1;
-    for (const [index, candidate] of items.entries()) {
-      if (candidate.id === itemId) {
-        const key = conversationBlockKey(candidate);
-        if (block && key && key !== block) return;
-        if (existingIndex < 0) existingIndex = index;
-        break;
-      }
-      if (existingIndex < 0 && block && conversationBlockKey(candidate) === block)
-        existingIndex = index;
-    }
+    const existingIndex = blockPosition(items, itemId, block);
+    if (existingIndex === null) return;
     source.removedItemIds.delete(itemId);
     if (typeof payload.turnId === "string") source.removedTurnIds.delete(payload.turnId);
     const prior = existingIndex >= 0 ? items[existingIndex] : undefined;
@@ -1216,14 +1198,7 @@ export class SessionStreamHub {
     // Native snapshots own a whole transcript generation, including previews
     // without block IDs. A replacement cannot borrow an old live prefix.
     const previousItems = replacedSource ? [] : source.snapshot.items;
-    const accepted = checkBlockFrame(previousItems, next.items);
-    if (accepted)
-      next = {
-        ...next,
-        items: [...previousItems, ...accepted],
-        completeItems: false,
-        authoritativeTurnIds: [],
-      };
+    next = checkedSnapshot(previousItems, next);
     bindNativeBlockRemovals(source, blockScope);
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;

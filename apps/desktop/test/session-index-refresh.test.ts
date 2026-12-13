@@ -924,6 +924,31 @@ describe("cached directory refresh", () => {
       ),
     ).toEqual([source]);
   });
+  it("checks aliases only in the due workspace and source without loading the whole catalog twice", async () => {
+    const list = vi.fn(async () => ({
+      sessions: [],
+      incomplete: true,
+      issues: [{ code: "antigravity-acp-list", scope: "source" as const }],
+    }));
+    const f = fixture(list);
+    f.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('other','/fixture/other','Other','healthy',?)",
+      new Date().toISOString(),
+    );
+    for (const agent of SESSION_AGENTS) f.store.sync("workspace", agent, [native(agent, agent)]);
+    f.store.sync("other", "antigravity", [native("antigravity", "other")]);
+    f.store.failure("workspace", "antigravity", '["source-partial"]');
+    const rows = vi.spyOn(f.store, "list");
+    const result = await f.index.refresh({ workspaceId: "workspace" });
+    expect(list).toHaveBeenCalledExactlyOnceWith("antigravity", "/fixture/project", {
+      indexedSessionIds: [f.store.id("antigravity", "antigravity")],
+    });
+    expect(result).toHaveLength(SESSION_AGENTS.length);
+    expect(rows).toHaveBeenCalledTimes(1);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([
+      { workspaceId: "workspace", agent: "antigravity" },
+    ]);
+  });
   it("records actionable Antigravity reasons separately from unattributed records", async () => {
     const f = fixture(async (agent) =>
       agent === "antigravity"

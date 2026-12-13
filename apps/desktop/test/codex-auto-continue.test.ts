@@ -44,6 +44,7 @@ import {
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
+import { CodexExternalTurns } from "../../../packages/backend/src/agents/codex/codex-external-turns";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
   CodexTitleThreads,
@@ -1370,6 +1371,89 @@ describe("cold Codex Worker dispatch account preflight", () => {
         status: "not-dispatched",
       });
     }
+  });
+});
+
+describe("Codex account launch guard", () => {
+  it("blocks an external turn in the same profile without launching or resuming a thread", async () => {
+    const f = fixture(true);
+    vi.spyOn(CodexExternalTurns.prototype, "observe").mockResolvedValue(
+      new Map([[nativeId, { status: "running", startedAt: null }]]),
+    );
+    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toEqual({
+      reason: "running-turn",
+      count: 1,
+    });
+    expect(f.servers).toHaveLength(0);
+  });
+
+  it("observes a queued native submission after the runner closed without resuming any thread", async () => {
+    const f = fixture(true);
+    const record = {
+      id: f.summary.id,
+      workspace_id: f.summary.workspace_id,
+      workspace: f.workspace,
+      home: f.home,
+      native_id: nativeId,
+      title: f.summary.title,
+      created_at: new Date().toISOString(),
+      adopted: true,
+      released: false,
+      archived: false,
+    };
+    saveManagedRecord(f.root, record);
+    for (const fields of [
+      { archived: true },
+      { released: true },
+      { home: f.workspace },
+      { snapshot: { unwrittenNativeThread: true } },
+    ])
+      saveManagedRecord(f.root, {
+        ...record,
+        ...fields,
+        id: randomUUID(),
+        native_id: randomUUID(),
+      });
+    const other = randomUUID();
+    saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: other });
+    const provider = f.web.codexSessionProvider();
+    f.intercept((method, params) =>
+      method === "thread/queue/list" && params.threadId === nativeId
+        ? { data: [{ id: "queued", input: "do not expose" }], nextCursor: null }
+        : undefined,
+    );
+    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
+    expect(f.servers).toHaveLength(1);
+    expect(f.servers[0]?.closed).toBe(true);
+    expect(f.requests.map(({ method }) => method)).toEqual([
+      "thread/queue/list",
+      "thread/queue/list",
+    ]);
+    expect(f.requests.map(({ params }) => (params as { threadId: string }).threadId)).toEqual([
+      other,
+      nativeId,
+    ]);
+    f.setServerUserAgent("agentkib/0.147.0 (Mac OS 26.0.0; arm64) fixture");
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    expect(f.requests).toHaveLength(2);
+  });
+
+  it("uses the connected runner and fails closed for a malformed queue reply", async () => {
+    const f = fixture(true);
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers[0]!.complete();
+    await f.live();
+    const provider = f.web.codexSessionProvider();
+    const serverCount = f.servers.length;
+    const response: { data?: unknown[] } = { data: [{ id: "queued" }] };
+    f.intercept((method) => (method === "thread/queue/list" ? response : undefined));
+    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
+    response.data = [];
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    delete response.data;
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    expect(f.servers).toHaveLength(serverCount);
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 });
 

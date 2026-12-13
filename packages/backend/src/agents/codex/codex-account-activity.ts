@@ -1,3 +1,14 @@
+import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
+import { canonicalize, pathIdentity } from "../../paths";
+import type { BackendStore } from "../../store";
+import type { CodexAppServerSession } from "./codex-app-server";
+import { codexExecutable } from "./codex-executable";
+import type { CodexExternalTurns } from "./codex-external-turns";
+import { withCodexAccountServer } from "./codex-quota-reader";
+import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
+import { codexSessionHome } from "./codex-sessions";
+import { hasManagedCatalogWorkspace, readManagedCatalog } from "./managed-session-catalog";
+
 type Resident = {
   session: { connected: boolean; closed: boolean };
   retiring?: boolean;
@@ -22,4 +33,101 @@ export function* runningCodexSessions(
     )
       inspect?.(id);
   }
+}
+
+export function sameCodexHome(home: string, current: () => string): boolean {
+  try {
+    return pathIdentity(canonicalize(home)) === pathIdentity(canonicalize(current()));
+  } catch {
+    return false;
+  }
+}
+
+type QueueOwner = {
+  session: CodexAppServerSession;
+  state: { nativeId: string | null };
+  retiring?: boolean;
+};
+
+async function queued(session: CodexAppServerSession, threadId: string) {
+  // The first supported writer predates native queues. For every other
+  // release only an unambiguous empty reply permits account handoff.
+  if (codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION) return false;
+  const result = await session.request("thread/queue/list", { threadId, limit: 1 }, undefined, 650);
+  if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data))
+    throw new Error("account_unavailable");
+  if (result.data.length) return true;
+  if ("nextCursor" in result && result.nextCursor != null) throw new Error("account_unavailable");
+  return false;
+}
+
+export async function codexAccountBlock(
+  host: {
+    dataDir: string;
+    store: BackendStore;
+    environment: NodeJS.ProcessEnv;
+    assertOpen(): void;
+  },
+  runners: ReadonlyMap<string, QueueOwner>,
+  external: Pick<CodexExternalTurns, "observe">,
+): Promise<LocalAgentAccountStatus["blocking"]> {
+  const { dataDir, store, environment } = host;
+  const catalog = readManagedCatalog(dataDir);
+  if (!catalog.complete) throw new Error("account_unavailable");
+  const cold = new Set<string>();
+  const archived = new Set<string>();
+  const home = () => codexSessionHome(environment);
+  for (const record of catalog.records) {
+    const id = record.native_id;
+    if (!id || !sameCodexHome(record.home, home)) continue;
+    if (record.archived) archived.add(id.toLowerCase());
+    if (
+      record.archived ||
+      record.released ||
+      record.snapshot?.unwrittenNativeThread === true ||
+      !hasManagedCatalogWorkspace(store, record)
+    )
+      continue;
+    cold.add(id);
+  }
+  const turns = await external.observe();
+  host.assertOpen();
+  const active = new Set(
+    [...turns.keys()].map((id) => id.toLowerCase()).filter((id) => !archived.has(id)),
+  );
+  const connected = new Map<string, CodexAppServerSession>();
+  for (const runner of runners.values()) {
+    const id = runner.state.nativeId;
+    if (!id || runner.retiring || !runner.session.connected) continue;
+    active.delete(id.toLowerCase());
+    cold.delete(id);
+    connected.set(id, runner.session);
+  }
+  if (active.size) return { reason: "running-turn", count: active.size };
+  const blocked = { reason: "codex-native-queue" } as const;
+  if (cold.size) {
+    const executable = codexExecutable(environment);
+    if (!executable) throw new Error("account_unavailable");
+    // One bounded reader in the login profile for all cold threads. No
+    // writer leases, thread/resume, queue contents in responses or traces.
+    const signal = AbortSignal.timeout(5000);
+    const pending = await withCodexAccountServer(
+      executable,
+      environment,
+      signal,
+      async (server) => {
+        for (const id of cold) {
+          host.assertOpen();
+          signal.throwIfAborted();
+          if (await queued(server, id)) return true;
+        }
+        return false;
+      },
+    );
+    signal.throwIfAborted();
+    if (pending) return blocked;
+  }
+  const pending = await Promise.all([...connected].map(([id, session]) => queued(session, id)));
+  host.assertOpen();
+  return pending.some(Boolean) ? blocked : undefined;
 }

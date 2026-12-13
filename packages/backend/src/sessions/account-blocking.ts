@@ -11,7 +11,7 @@ export class AccountLoginBlocked extends Error {
   }
 }
 
-export type AccountRuntime = Pick<SessionProvider, "runningSessionIds">;
+export type AccountRuntime = Pick<SessionProvider, "runningSessionIds" | "accountBlock">;
 type Block = LocalAgentAccountStatus["blocking"];
 
 // One runtime per provider, shared by every attached desktop window. Release

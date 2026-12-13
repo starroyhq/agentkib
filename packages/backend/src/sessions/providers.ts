@@ -7,7 +7,12 @@ import type {
   LocalAgentAccountStatus,
 } from "../local-runtime-ipc";
 import { userHome } from "../mcp-config-read";
-import { accountBlocking, type AccountRuntime, withAccountLaunch } from "./account-blocking";
+import {
+  accountBlocking,
+  AccountLoginBlocked,
+  type AccountRuntime,
+  withAccountLaunch,
+} from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
@@ -174,12 +179,15 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
         loginAvailable: executable !== null,
       };
     },
-    login: ({ commands, environment }, assertEnabled) =>
-      launchAccountTerminal(commands, environment, () => {
+    login: ({ commands, environment, runtime }, assertEnabled) =>
+      launchAccountTerminal(commands, environment, async () => {
         assertEnabled();
         const executable = codexExecutable(environment);
         const home = codexSessionHome(environment);
         if (!executable || !path.isAbsolute(home)) throw new Error("account_unavailable");
+        const blocked = await runtime.accountBlock?.();
+        assertEnabled();
+        if (blocked) throw new AccountLoginBlocked(blocked.reason);
         return {
           executable,
           arguments: ["login"],
@@ -275,7 +283,16 @@ export async function requestProviderAccount(
     if (!enabled()) return { state: "unknown", loginAvailable: false };
     const status = await adapter.status(context);
     if (!enabled()) return { state: "unknown", loginAvailable: false };
-    const blocking = status.blocking ?? accountBlocking(runtime);
+    let blocking = status.blocking ?? accountBlocking(runtime);
+    if (!blocking && status.loginAvailable && runtime.accountBlock) {
+      try {
+        const native = await runtime.accountBlock();
+        if (!enabled()) return { state: "unknown", loginAvailable: false };
+        blocking = accountBlocking(runtime) ?? native;
+      } catch {
+        return { state: enabled() ? status.state : "unknown", loginAvailable: false };
+      }
+    }
     return blocking ? { ...status, loginAvailable: false, blocking } : status;
   }
   await withAccountLaunch(runtime, enabled, (check) => adapter.login(context, check));

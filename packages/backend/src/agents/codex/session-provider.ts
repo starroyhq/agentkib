@@ -57,7 +57,7 @@ import {
 } from "./managed-receipt-recovery";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
-import { runningCodexSessions } from "./codex-account-activity";
+import { codexAccountBlock, runningCodexSessions, sameCodexHome } from "./codex-account-activity";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
   CodexAppServerError,
@@ -1019,6 +1019,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   runningSessionIds(inspect?: (id: string) => void) {
     return runningCodexSessions(this.#startingRunners, this.#managedRunners, inspect);
+  }
+
+  accountBlock() {
+    return codexAccountBlock(this.host, this.#managedRunners, this.#externalTurns);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
@@ -6835,14 +6839,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   #isCodexHome(home: string): boolean {
-    try {
-      return (
-        pathIdentity(canonicalize(home)) ===
-        pathIdentity(canonicalize(this.host.sessions.codexHome()))
-      );
-    } catch {
-      return false;
-    }
+    return sameCodexHome(home, () => this.host.sessions.codexHome());
   }
 
   async #inactiveLive(

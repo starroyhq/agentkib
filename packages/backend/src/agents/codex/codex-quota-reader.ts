@@ -139,7 +139,7 @@ export async function readCodexQuota(
   }
 }
 
-async function withCodexAccountServer<T>(
+export async function withCodexAccountServer<T>(
   executable: string,
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal,

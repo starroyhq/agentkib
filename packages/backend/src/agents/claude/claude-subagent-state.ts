@@ -1,8 +1,11 @@
 import { frameOrigin } from "./claude-frame-policy";
+import { claudeApiBlockIndex, claudeApiMessageId } from "./claude-block-identity";
 import { claudeToolDetail } from "../../conversation-tools";
 import { truncateUtf8 } from "../../session-event-values";
 import type { ConversationEvent } from "../../session-events";
 import { activityTitle, firstActivitySentence } from "../../session-activity-evidence";
+import { resolveEventClock, type EventClock } from "../../sessions/event-clock";
+import { timestamp } from "../../timestamps";
 
 type Json = Record<string, unknown>;
 export type ClaudeSubagentStatus =
@@ -30,11 +33,20 @@ export interface ClaudeSubagentSnapshot {
   truncated?: boolean;
 }
 
+// Keep evidence with the bounded item so eviction and checkpoint restore include it.
+interface ObservedItem {
+  event: ConversationEvent & { ephemeral?: true };
+  clock?: EventClock;
+  messageId?: string;
+  index?: number;
+  nativeId?: string;
+}
 interface Observation {
   summary: ClaudeSubagentSnapshot;
   background: boolean;
-  items: ConversationEvent[];
+  items: ObservedItem[];
   streamId?: string;
+  streamMessageId?: string;
   serial: number;
 }
 const MAX_AGENTS = 128;
@@ -70,15 +82,30 @@ function status(value: unknown): ClaudeSubagentStatus | undefined {
       return undefined;
   }
 }
-function content(value: unknown): string {
-  if (typeof value === "string") return value;
-  return Array.isArray(value)
-    ? value
-        .flatMap((part) =>
-          record(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
-        )
-        .join("\n")
-    : "";
+function assistantMessageId(message: unknown): string | undefined {
+  if (
+    record(message) &&
+    (message.role === undefined || message.role === "assistant") &&
+    message.model !== "<synthetic>" &&
+    claudeApiMessageId(message.id)
+  )
+    return message.id;
+}
+function rowClock(frame: Json, now: number): EventClock | undefined {
+  // A stream envelope dates the delta, not the message. Only a complete row has a
+  // native message timestamp, and an untimed replay is not a fresh observation.
+  const value = frame.timestamp;
+  const iso =
+    frame.type !== "stream_event" && typeof value === "string" && /^\d{4}-/.test(value)
+      ? timestamp(value, true)
+      : null;
+  const native = iso
+    ? ({ atMs: Date.parse(iso), precisionMs: 1, source: "native" } as const)
+    : undefined;
+  return (
+    resolveEventClock(undefined, native, now) ??
+    (frame.isReplay === true ? undefined : { atMs: now, precisionMs: 1, source: "observed" })
+  );
 }
 
 /** A bounded read-only projection, deliberately separate from the parent turn's control state. */
@@ -116,7 +143,7 @@ export class ClaudeSubagentState {
   }
   events(id: string): ConversationEvent[] | null {
     const row = this.#agents.get(id);
-    return row ? structuredClone(row.items) : null;
+    return row ? structuredClone(row.items.map(({ event }) => event)) : null;
   }
 
   /** A confirmed stop kills the owned process tree; other losses only make liveness unknown. */
@@ -189,11 +216,17 @@ export class ClaudeSubagentState {
           else if (!spawned.background) this.#change(spawned, "completed");
         }
       }
-      if (owner) this.#message(owner, frame, message, blocks);
+      if (owner) this.#message(owner, frame, message);
       return;
     }
     if (frame.type === "stream_event" && owner) {
       const event = record(frame.event) ? frame.event : {};
+      if (event.type === "message_start" || event.type === "message_stop") {
+        owner.streamId = undefined;
+        owner.streamMessageId =
+          event.type === "message_start" ? assistantMessageId(event.message) : undefined;
+        return;
+      }
       if (
         event.type === "content_block_start" &&
         record(event.content_block) &&
@@ -218,13 +251,29 @@ export class ClaudeSubagentState {
             ? block.text
             : "";
       if (text) {
-        if (!owner.streamId) owner.streamId = `sub:${owner.summary.id}:stream:${++owner.serial}`;
-        const previous = owner.items.find((item) => item.id === owner.streamId)?.content ?? "";
-        const streamed = {
-          ...this.#event(owner.streamId, "agent-message", previous + text),
-          ephemeral: true,
-        };
-        this.#put(owner, streamed);
+        const index = claudeApiBlockIndex(event.index) ? event.index : undefined;
+        const messageId = owner.streamMessageId;
+        const previous = owner.items.find(
+          (item) =>
+            item.event.kind === "agent-message" &&
+            item.index === index &&
+            (messageId && index !== undefined
+              ? item.messageId === messageId
+              : item.event.id === owner.streamId),
+        );
+        if (previous && !previous.event.ephemeral) return;
+        owner.streamId = previous?.event.id ?? `sub:${owner.summary.id}:stream:${++owner.serial}`;
+        const content = (previous?.event.content ?? "") + text;
+        this.#put(
+          owner,
+          {
+            event: { ...this.#event(owner.streamId, "agent-message", content), ephemeral: true },
+            clock: rowClock(frame, Date.now()),
+            messageId,
+            index,
+          },
+          previous,
+        );
         if (active(owner.summary.status) && !owner.summary.status.startsWith("waiting"))
           this.#change(owner, "running");
       }
@@ -380,7 +429,7 @@ export class ClaudeSubagentState {
       id,
       kind,
       content: clipped.content,
-      timestamp: new Date().toISOString(),
+      timestamp: null,
       tool_name: null,
       tool_status: null,
       duration_ms: null,
@@ -388,11 +437,25 @@ export class ClaudeSubagentState {
       truncated: clipped.truncated,
     };
   }
-  #put(row: Observation, item: ConversationEvent): void {
-    const index = row.items.findIndex((previous) => previous.id === item.id);
-    if (index >= 0) this.#bytes -= Buffer.byteLength(JSON.stringify(row.items[index]));
-    if (index < 0) row.items.push(item);
-    else row.items[index] = item;
+  #put(row: Observation, item: ObservedItem, previous?: ObservedItem): void {
+    item.clock = resolveEventClock(previous?.clock, item.clock, Date.now());
+    item.event.timestamp = item.clock ? new Date(item.clock.atMs).toISOString() : null;
+    if (previous) {
+      this.#bytes -= Buffer.byteLength(JSON.stringify(previous));
+      row.items[row.items.indexOf(previous)] = item;
+    } else {
+      // A native row may supply a tool between two already streamed text blocks.
+      const { messageId, index } = item;
+      const next =
+        messageId && index !== undefined
+          ? row.items.findIndex(
+              (entry) =>
+                entry.messageId === messageId && entry.index !== undefined && entry.index > index,
+            )
+          : -1;
+      if (next < 0) row.items.push(item);
+      else row.items.splice(next, 0, item);
+    }
     this.#bytes += Buffer.byteLength(JSON.stringify(item));
     row.summary.updatedAt = new Date().toISOString();
     while (row.items.length > MAX_ITEMS) {
@@ -406,42 +469,112 @@ export class ClaudeSubagentState {
         entry.summary.truncated = true;
       }
   }
-  #message(row: Observation, frame: Json, message: Json, blocks: Json[]): void {
-    const text = content(message.content);
-    if (text) {
-      if (frame.type === "assistant" && row.streamId) {
-        row.items = row.items.filter((item) => {
-          if (item.id !== row.streamId) return true;
-          this.#bytes -= Buffer.byteLength(JSON.stringify(item));
-          return false;
-        });
-        row.streamId = undefined;
+  #message(row: Observation, frame: Json, message: Json): void {
+    const blocks = Array.isArray(message.content)
+      ? message.content
+      : [{ type: "text", text: message.content }];
+    const messageId = frame.type === "assistant" ? assistantMessageId(message) : undefined;
+    const native = identifier(frame.uuid) ?? identifier(message.id);
+    const clock = rowClock(frame, Date.now());
+    for (const [position, block] of blocks.entries()) {
+      if (!record(block)) continue;
+      if (block.type === "tool_result") {
+        const item = row.items.find(
+          ({ event }) => event.kind === "tool-summary" && event.id === block.tool_use_id,
+        );
+        if (item) {
+          const tool_status = block.is_error === true ? "failed" : "completed";
+          this.#put(row, { ...item, event: { ...item.event, tool_status } }, item);
+        }
+        continue;
       }
-      const id =
-        identifier(frame.uuid) ??
-        identifier(message.id) ??
-        `sub:${row.summary.id}:message:${++row.serial}`;
-      this.#put(
-        row,
-        this.#event(id, frame.type === "user" ? "user-message" : "agent-message", text),
-      );
-    }
-    for (const block of blocks) {
+      let event: ConversationEvent;
       if (block.type === "tool_use") {
         const id = identifier(block.id);
         if (!id || typeof block.name !== "string") continue;
-        const item = this.#event(id, "tool-summary", "");
-        item.tool_name = truncateUtf8(block.name, 256).content;
-        item.tool_status = "running";
-        item.tool = claudeToolDetail(block.name, block.input, undefined);
-        this.#put(row, item);
-      } else if (block.type === "tool_result") {
-        const item = row.items.find((entry) => entry.id === block.tool_use_id);
-        if (!item) continue;
-        this.#put(row, { ...item, tool_status: block.is_error === true ? "failed" : "completed" });
-      }
+        event = this.#event(id, "tool-summary", "");
+        event.tool_name = truncateUtf8(block.name, 256).content;
+        event.tool_status = "running";
+        event.tool = claudeToolDetail(block.name, block.input, undefined);
+      } else if (block.type === "text" && typeof block.text === "string" && block.text) {
+        const id = native
+          ? position
+            ? `${native}:text:${position}`
+            : native
+          : `sub:${row.summary.id}:message:${++row.serial}`;
+        event = this.#event(
+          id,
+          frame.type === "user" ? "user-message" : "agent-message",
+          block.text,
+        );
+      } else continue;
+      // A singleton confirmation can be any API block, not necessarily block zero.
+      const index =
+        blocks.length > 1
+          ? position
+          : claudeApiBlockIndex(frame.apiBlockIndex)
+            ? frame.apiBlockIndex
+            : undefined;
+      this.#confirm(row, { event, clock, messageId, index });
     }
     if (active(row.summary.status) && !row.summary.status.startsWith("waiting"))
       this.#change(row, "running");
+  }
+
+  #confirm(row: Observation, item: ObservedItem): void {
+    const { event, messageId, index } = item;
+    const addressed = row.items.find(
+      (entry) => entry.event.id === event.id || entry.nativeId === event.id,
+    );
+    if (
+      addressed &&
+      (addressed.event.kind !== event.kind ||
+        (addressed.messageId && messageId && addressed.messageId !== messageId) ||
+        (addressed.index !== undefined && index !== undefined && addressed.index !== index))
+    )
+      return;
+    const matches =
+      messageId && event.kind === "agent-message"
+        ? row.items.filter(
+            (entry) =>
+              entry.messageId === messageId &&
+              entry.event.kind === event.kind &&
+              (index !== undefined ? entry.index === index : entry.event.ephemeral),
+          )
+        : [];
+    // A display address cannot identify two messages. A temporary address alone
+    // is never enough to transfer the preview's clock to a native message.
+    if (
+      matches.length > 1 ||
+      (addressed && matches.length && matches[0] !== addressed) ||
+      (addressed?.event.ephemeral && matches[0] !== addressed)
+    )
+      return;
+    const previous = addressed ?? matches[0];
+    if (previous) {
+      if (!previous.event.ephemeral && previous.event.content !== event.content) return;
+      if (event.kind === "tool-summary") event.tool_status = previous.event.tool_status;
+      if (previous.event.id !== event.id) {
+        item.nativeId = event.id;
+        event.id = previous.event.id;
+      }
+      item.index ??= previous.index;
+      item.messageId ??= previous.messageId;
+      if (previous.event.id === row.streamId) row.streamId = undefined;
+    } else if (
+      event.kind === "agent-message" &&
+      !messageId &&
+      row.streamId &&
+      !row.streamMessageId
+    ) {
+      // Anonymous streams have one replaceable preview but no clock identity.
+      const preview = row.items.findIndex(
+        ({ event }) => event.id === row.streamId && event.ephemeral,
+      );
+      if (preview >= 0)
+        this.#bytes -= Buffer.byteLength(JSON.stringify(row.items.splice(preview, 1)[0]));
+      row.streamId = undefined;
+    }
+    this.#put(row, item, previous);
   }
 }

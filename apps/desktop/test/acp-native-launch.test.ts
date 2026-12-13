@@ -5,13 +5,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -19,6 +20,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  antigravitySharedProcess,
+  closeAntigravitySharedProcesses,
+} from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { macProcessExecutableIdentity } from "../../../packages/backend/src/mac-owned-process-tree";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import * as nativeProcess from "../../../packages/backend/src/native-process";
@@ -252,6 +257,63 @@ describe("Antigravity ACP transport exit proof", () => {
 });
 
 describe("ACP launch boundary", () => {
+  it.skipIf(process.platform !== "darwin")(
+    "gives the shared Antigravity sandbox the OS login HOME while keeping the host auth and slot roots",
+    async () => {
+      const { cwd, file } = fixture();
+      const dataDir = realpathSync(cwd);
+      const home = path.join(dataDir, "isolated home");
+      const authBase = path.join(home, ".gemini");
+      mkdirSync(authBase, { recursive: true });
+      const environment = {
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: home,
+        XDG_DATA_HOME: home,
+        GEMINI_HOME: home,
+        PATH: "/usr/bin:/bin",
+      };
+      vi.stubEnv("HOME", home);
+      vi.mocked(execFile).mockImplementationOnce((...args) => {
+        expect(args[0]).toBe("/usr/bin/codesign");
+        queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
+        return new ChildProcess();
+      });
+      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
+        throw new Error("stop at the native launch boundary");
+      });
+      try {
+        const owner = antigravitySharedProcess({
+          dataDir,
+          authBase,
+          environment,
+          executable: realpathSync(file),
+          bindingHostId: "synthetic-host",
+        });
+        await expect(owner.create({ workspace: dataDir, onEvent: vi.fn() })).rejects.toMatchObject({
+          reason: "session-unavailable",
+        });
+        expect(spawn).toHaveBeenCalledOnce();
+        const [, args, slot, child, , , login] = spawn.mock.calls[0]!;
+        expect(child).toEqual({ HOME: userInfo().homedir, PATH: environment.PATH });
+        expect(login).toBe(environment);
+        expect(environment.HOME).toBe(home);
+        expect(path.dirname(slot)).toBe(path.join(dataDir, "antigravity", "shared-slots"));
+        expect(args).toEqual([
+          "acp",
+          "--gemini-dir",
+          authBase,
+          "--app-data-dir",
+          path.relative(authBase, slot),
+        ]);
+      } finally {
+        spawn.mockRestore();
+        vi.unstubAllEnvs();
+        await closeAntigravitySharedProcesses(dataDir);
+      }
+    },
+  );
+
   it.skipIf(process.platform !== "darwin")(
     "rejects ACP preparation before signing during login",
     async () => {

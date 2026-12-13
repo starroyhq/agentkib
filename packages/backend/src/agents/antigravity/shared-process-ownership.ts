@@ -9,9 +9,9 @@ import {
 import { userHome } from "../../mcp-config-read";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { canonicalize } from "../../paths";
+import type { SessionReaders } from "../../session-readers";
 import { readSharedSlotLease, retireSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
-import { AntigravitySessions } from "./antigravity-sessions";
 
 const unavailable = () => new Error("session-unavailable");
 const ownerKey = (directory: string) => createHash("sha256").update(directory).digest("hex");
@@ -311,10 +311,13 @@ function takeoverState(root: string, dataDir: string, oldDataDir: string) {
   return { original, successor, oldOwner, newOwner, inProgress };
 }
 
-async function scanWithNativeExecutable(authBase: string) {
+type ControlSessions = Pick<SessionReaders, "antigravityControlExecutable">;
+
+async function scanWithNativeExecutable(authBase: string, sessions: ControlSessions) {
   let executable: string;
   try {
-    const candidate = new AntigravitySessions(process.env, () => 0).controlExecutable();
+    // Resolve under the lock using the same host overrides as the shared process.
+    const candidate = sessions.antigravityControlExecutable();
     ({ executable } = await prepareAntigravityTerminalLaunch(candidate, () => 0));
   } catch {
     throw new AuthProcessScanError({ status: "unavailable" });
@@ -324,6 +327,7 @@ async function scanWithNativeExecutable(authBase: string) {
 
 /** Local display evidence only. Takeover always scans again under its own lock. */
 export async function previewAntigravityAuthTakeover(
+  sessions: ControlSessions,
   authBase: string,
   dataDir: string,
   oldDataDir: string,
@@ -331,7 +335,7 @@ export async function previewAntigravityAuthTakeover(
   const { root, unlock } = authLock(authBase);
   try {
     const { original, inProgress } = takeoverState(root, dataDir, oldDataDir);
-    const scan = await scanWithNativeExecutable(authBase).catch((error: unknown) => {
+    const scan = await scanWithNativeExecutable(authBase, sessions).catch((error: unknown) => {
       if (error instanceof AuthProcessScanError) return error.scan;
       throw error;
     });
@@ -343,6 +347,7 @@ export async function previewAntigravityAuthTakeover(
 
 /** Local takeover only. The two confirmations concern abandonment and residual risk. */
 export async function takeOverAntigravityAuthOwnership(
+  sessions: ControlSessions,
   authBase: string,
   dataDir: string,
   { oldDataDir, confirmation }: { oldDataDir: string; confirmation?: TakeoverConfirmation },
@@ -363,7 +368,7 @@ export async function takeOverAntigravityAuthOwnership(
     )
       throw unavailable();
 
-    const scan = await scanWithNativeExecutable(authBase);
+    const scan = await scanWithNativeExecutable(authBase, sessions);
     // The native signature check awaited under the lock. Recheck the directory before mutation.
     requireAbsentCanonicalDirectory(oldDataDir);
     if (canonicalize(dataDir) !== dataDir) throw unavailable();

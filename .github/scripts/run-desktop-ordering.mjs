@@ -127,7 +127,32 @@ async function openGroup(page, project, expected) {
         );
       }),
     }));
-    await row(source).dragTo(row(target), { steps: 8, targetPosition: { x: 40, y: 5 } });
+    // Chromium can coalesce a single move-and-release into a click. Start the
+    // drag inside the source, then cross into the upper half of the target.
+    const paint = () =>
+      page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done(true))),
+          ),
+      );
+    const origin = row(source);
+    await origin.hover();
+    const start = await origin.boundingBox();
+    const end = await row(target).boundingBox();
+    assert.ok(start && end);
+    assert.equal(await origin.getAttribute("draggable"), "true");
+    await page.mouse.down();
+    try {
+      await paint();
+      await page.mouse.move(start.x + 26, start.y + start.height / 2, { steps: 5 });
+      await paint();
+      await page.mouse.move(end.x + 40, end.y + 5, { steps: 6 });
+      await page.mouse.move(end.x + 42, end.y + 5);
+      await paint();
+    } finally {
+      await page.mouse.up();
+    }
     assert.equal(await observed.evaluate(({ dropped }) => dropped), "session:" + ids[target]);
     await observed.dispose();
   };

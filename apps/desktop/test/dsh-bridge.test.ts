@@ -2445,17 +2445,15 @@ describe("DeepSeek Harness bridge", () => {
         },
       ],
     };
-    expect(latest.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
-    ]);
+    expect(latest.events).toMatchObject([{ id: "dsh-tool:0", content: null, questionnaire }]);
     expect(latest.next_cursor).toBeTruthy();
     const older = await f.bridge.events("session-a", latest.next_cursor, 1);
     expect(older.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
+      { id: latest.events[0]!.id, content: null, questionnaire },
     ]);
     const together = await f.bridge.events("session-a", null, 10);
     expect(together.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
+      { id: latest.events[0]!.id, content: null, questionnaire },
     ]);
   });
 
@@ -3903,7 +3901,7 @@ describe("DeepSeek Harness plugin projections", () => {
           truncated: false,
         },
       ]),
-    ).toEqual([expect.objectContaining({ id: "dsh-tool:x", tool_status: "failed" })]);
+    ).toEqual([expect.objectContaining({ id: "dsh:1", tool_status: "failed", timestamp: null })]);
   });
 
   it("bounds goals, commands, presets and subagents", () => {

@@ -11,6 +11,7 @@ import {
   quitInterruptionId,
 } from "agentkib-dsh-bridge/projection.js";
 import { isReparseOrSymlink } from "../../native-files";
+import { attachDshToolContext, DSH_CONTEXT_RECORDS } from "./dsh-history-projection";
 
 const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_DECODED_BYTES = 256 * 1024 * 1024;
@@ -245,7 +246,7 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
       }
       if (inPage) retain(record);
     },
-    page(limit: number): DshBridgeHistoryPage | null {
+    page(limit: number, generation: string): DshBridgeHistoryPage | null {
       if (!header) return null;
       const candidates = records.map(({ record }) => record);
       for (const record of pending.values())
@@ -258,13 +259,15 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
         if (first < candidates.length && pageChars > MAX_HISTORY_PAGE_CHARS) break;
         first -= 1;
       }
-      return {
+      const page: DshBridgeHistoryPage = structuredClone({
         sessionId: nativeId,
         ...header,
         cursor: Math.max(0, cursor),
         records: candidates.slice(first),
         nextBefore: first > 0 || hasOlder ? (candidates[first]?.seq ?? null) : null,
-      };
+      });
+      attachDshToolContext(page, candidates, first, generation);
+      return page;
     },
   };
 }
@@ -310,7 +313,11 @@ export async function readLocalDshHistory(
         : undefined;
     const projection =
       checkpoint?.projection ??
-      createHistoryProjection(nativeId, before, before === undefined ? 100 : pageSize);
+      createHistoryProjection(
+        nativeId,
+        before,
+        (before === undefined ? 100 : pageSize) + DSH_CONTEXT_RECORDS,
+      );
     // An incomplete trailing frame does not hide the already saved history.
     const offset =
       unchanged && checkpoint
@@ -322,7 +329,7 @@ export async function readLocalDshHistory(
             projection.readLine,
             false,
           );
-    const page = projection.page(pageSize);
+    const page = projection.page(pageSize, key);
     const signature =
       offset === checkpoint?.offset
         ? checkpoint.samples
@@ -342,8 +349,7 @@ export async function readLocalDshHistory(
           recentHistories.delete(recentHistories.keys().next().value!);
       }
     }
-    // Later answer events can annotate retained tool records. Earlier callers own their snapshot.
-    return page ? structuredClone(page) : null;
+    return page;
   });
 }
 

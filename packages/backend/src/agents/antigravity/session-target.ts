@@ -160,7 +160,30 @@ export class AntigravityTargets {
     }
   }
 
-  workerAssignment(target: AntigravityTarget | undefined) {
+  async workerRefusal(
+    sessionId: string,
+    live: Record<string, unknown>,
+    writerRefusal: (shared: boolean) => Promise<string | null>,
+  ) {
+    if (live.reason === "session-read-only" || this.isViewOnly(sessionId))
+      return ANTIGRAVITY_ACP_DISABLED;
+    const refusal = await writerRefusal(this.isShared(sessionId));
+    if (refusal || !this.checks.enabled()) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
+    if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
+    return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
+  }
+
+  async workerAssignment(
+    sessionId: string,
+    probe: (capture: (target: AntigravityTarget) => void) => Promise<string | null>,
+  ) {
+    if (this.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
+    let target: AntigravityTarget | undefined;
+    const reason = await probe((value) => (target = value));
+    return reason ? { reason } : this.#assignmentCheck(target);
+  }
+
+  #assignmentCheck(target: AntigravityTarget | undefined) {
     if (!target) return { reason: "worker-probe-failed" };
 
     // Keep the identity resolved by this probe even on a cold catalog. A resident

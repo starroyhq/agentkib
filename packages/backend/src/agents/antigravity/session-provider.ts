@@ -846,27 +846,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
 
-  async workerAssignment(sessionId: string) {
-    if (this.#targets.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
-    let target: AntigravityTarget | undefined;
-    const live = await this.#live(sessionId, false, false, (value) => (target = value));
-    const reason = await this.workerRefusal(sessionId, live);
-    return reason ? { reason } : this.#targets.workerAssignment(target);
+  workerAssignment(id: string) {
+    return this.#targets.workerAssignment(id, async (capture) =>
+      this.workerRefusal(id, await this.#live(id, false, false, capture)),
+    );
   }
 
   canStopUnboundTurn(id: string, live: Record<string, unknown>) {
     if (live.runtimeBootId !== this.host.runtimeBootId || this.#deletion.active(id)) return false;
     return this.#targets.canStopUnboundTurn(id, live);
   }
-  async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
+
+  async workerRefusal(id: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
-    const live = snapshot ?? (await this.live(sessionId));
-    if (live.reason === "session-read-only" || this.#targets.isViewOnly(sessionId))
-      return ANTIGRAVITY_ACP_DISABLED;
-    const refusal = await this.#writerRefusal(false, this.#targets.isShared(sessionId));
-    if (refusal || !this.acpEnabled) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
-    if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
-    return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
+    const live = snapshot ?? (await this.live(id));
+    return this.#targets.workerRefusal(id, live, (shared) => this.#writerRefusal(false, shared));
   }
 
   /** Read visible replies not yet persisted by ACP without starting a second transport. */

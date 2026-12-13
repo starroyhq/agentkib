@@ -4,6 +4,9 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "@/test/deferred";
+import { projectSettings } from "../../../../../../electron/main/web/session-projection";
+import { SessionComposerControls } from "@agentkib/session-ui";
 import { SessionReader } from "./desktop-session-reader";
 import type { SessionController } from "../../desktop-session-controller";
 const state = vi.hoisted(() => ({ session: {} as SessionController, control: vi.fn() }));
@@ -215,3 +218,87 @@ describe("Antigravity composer shortcuts", () => {
     expect(state.control).not.toHaveBeenCalled();
   });
 });
+
+it.each(["success", "failure"])(
+  "reads settings once per observation for a projected catalog row (%s)",
+  async (result) => {
+    const response = {
+      sessionId: "s",
+      ...projectSettings(
+        {
+          revision: 4,
+          available: true,
+          executionMode: "acp-managed",
+          current: { model: "a" },
+          defaults: {},
+          models: [{ id: "a", name: "Alpha", efforts: [] }],
+          applicationStatus: "confirmed",
+        },
+        undefined,
+        true,
+      ),
+    };
+    const first = deferred<typeof response>();
+    const second = deferred<typeof response>();
+    const sessionSettings = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValue(deferred<typeof response>().promise);
+    const finish = (read: typeof first) =>
+      act(async () => {
+        if (result === "failure") read.reject(new Error("unavailable"));
+        else read.resolve(response);
+      });
+    const session = {
+      ...state.session,
+      current: { ...state.session.current, projectAgent: { lead: true, worker: true } },
+      client: { sessionSettings },
+      settingsObservation: 2,
+      capabilities: { sessionId: "s", features: { "settings-state": { available: true } } },
+      access: {
+        ...state.session.access,
+        bootId: "boot",
+        device: {
+          id: "desktop-local",
+          accessMode: "full",
+          advancedControl: true,
+          settings: true,
+          send: true,
+        },
+      },
+      live: {
+        ...state.session.live,
+        revision: 4,
+        runtimeBootId: "boot",
+        executionMode: "acp-managed",
+        sendEnabled: true,
+      },
+    } as unknown as SessionController;
+    const props = {
+      resources: [],
+      setResources: vi.fn(),
+      openPhoneFiles: vi.fn(),
+      disabled: false,
+    };
+    const view = render(<SessionComposerControls session={session} {...props} />);
+    await act(async () => {});
+    expect(sessionSettings).toHaveBeenCalledTimes(1);
+    await finish(first);
+    expect(sessionSettings).toHaveBeenCalledTimes(1);
+    view.rerender(
+      <SessionComposerControls
+        session={{
+          ...session,
+          settingsObservation: 3,
+          live: result === "success" ? { ...session.live!, revision: 5 } : session.live,
+        }}
+        {...props}
+      />,
+    );
+    await act(async () => {});
+    expect(sessionSettings).toHaveBeenCalledTimes(2);
+    await finish(second);
+    expect(sessionSettings).toHaveBeenCalledTimes(2);
+  },
+);

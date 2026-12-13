@@ -43,6 +43,7 @@ import { ObsidianSettingsCard } from "@/features/obsidian/ObsidianIntegration";
 import { QuotaDiagnostics } from "@/features/quota/QuotaDiagnostics";
 import { WorkspaceStoragePage } from "@/features/workspace/WorkspaceStoragePage";
 import { RemoteGatewaysSettings } from "./RemoteGateways";
+import { AgentAccountsSection } from "./AgentAccountsSection";
 import { AgentToolsSettings } from "./AgentToolsSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { withAsyncCleanup } from "@/lib/utils";
@@ -237,6 +238,7 @@ export function GlobalSettings({
     return (
       <SettingsPage variant="workspace">
         <SettingsPageHeader title={tr("settings.section.tools")} />
+        <AgentAccountsSection />
         <AgentToolsSettings
           currentVersion={runtime?.app_version}
           updatesEnabled={runtime?.updates_enabled ?? false}

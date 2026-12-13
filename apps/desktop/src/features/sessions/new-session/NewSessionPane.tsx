@@ -50,6 +50,7 @@ export function NewSessionPane({
       <div className="w-full max-w-3xl">
         <NewSessionComposer
           workspaces={workspaces}
+          sessions={hub.sessions}
           notInstalled={notInstalled}
           initial={initial}
           editorRef={editor}

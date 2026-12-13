@@ -64,9 +64,11 @@ import {
 } from "@agentkib/ui/dropdown-menu";
 import { Input } from "@agentkib/ui/input";
 import { AGENT_LABELS } from "@/core/agents";
-import type { WorkspaceSummary } from "@/core/types";
+import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
+import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
+import { useAgentAccountLogin } from "@/features/settings/useAgentAccountLogin";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { cn } from "cn";
 import { sessionCopy, sessionReason } from "../conversation/session-copy";
@@ -95,6 +97,8 @@ export interface NewSessionComposerProps {
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
   /** Adds a workspace without leaving this page; resolves to its id, or nothing when cancelled. */
   onAddWorkspace: () => Promise<string | undefined>;
+  /** Local sessions used to enforce running-session hard blocks before inline login. */
+  sessions?: readonly ConversationSessionSummary[];
   onOpenSettings: () => void;
 }
 
@@ -372,9 +376,25 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     if (room > 0) setFiles((current) => [...current, ...list.slice(0, room)]);
   }
 
+  const accountLogin = useAgentAccountLogin({ sessions: props.sessions });
   const terminalDetail = session.failure?.detail?.replaceAll("_", "-");
   const creation = sessionCreationDescription(agent);
-  const terminalAction = creation?.terminalAction?.(terminalDetail, locale);
+  const loginFailureAgent = accountLogin.available
+    ? loginRefusalAgent(agent, terminalDetail)
+    : undefined;
+  const failureLoginRunningCount = loginFailureAgent
+    ? accountLogin.runningCountFor(loginFailureAgent)
+    : 0;
+  const unavailableLoginAgent =
+    !agentNotInstalled && accountLogin.available
+      ? loginRefusalAgent(agent, options?.reason)
+      : undefined;
+  const unavailableLoginRunningCount = unavailableLoginAgent
+    ? accountLogin.runningCountFor(unavailableLoginAgent)
+    : 0;
+  const terminalAction = loginFailureAgent
+    ? undefined
+    : creation?.terminalAction?.(terminalDetail, locale);
   const openTerminal = async () => {
     if (!terminalAction || !terminalDetail || !workspace) return;
     try {
@@ -388,6 +408,38 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     }
   };
 
+  const renderInlineAccountLogin = (
+    targetAgent: NonNullable<typeof loginFailureAgent>,
+    runningCount: number,
+  ) => {
+    const isApp = targetAgent === "deepseek-harness";
+    const label = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
+    const blocked = runningCount > 0;
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        data-account-guard={blocked ? "running" : undefined}
+        disabled={blocked || accountLogin.launchingAgent === targetAgent}
+        title={
+          blocked
+            ? tr("settings.accounts.blocked.runningCount", { count: runningCount })
+            : undefined
+        }
+        aria-label={tr("settings.accounts.actionAria", {
+          action: label,
+          agent: AGENT_LABELS[targetAgent],
+        })}
+        onClick={(event) =>
+          accountLogin.requestLogin(targetAgent, { trigger: event.currentTarget })
+        }
+      >
+        {label}
+      </Button>
+    );
+  };
+
   const notice = session.unknown ? (
     <Notice tone="warning" icon={<Hourglass className="size-3.5" />}>
       {copy.unknown}
@@ -397,7 +449,9 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       tone="error"
       icon={<CircleX className="size-3.5" />}
       action={
-        terminalAction ? (
+        loginFailureAgent ? (
+          renderInlineAccountLogin(loginFailureAgent, failureLoginRunningCount)
+        ) : terminalAction ? (
           <Button type="button" size="sm" variant="outline" onClick={() => void openTerminal()}>
             {terminalAction.label}
           </Button>
@@ -410,6 +464,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             isNewSessionPermissionFailure(session.failure.detail)
           ? session.failure.reason
           : fillCopy(copy.notCreated, { reason: session.failure.reason })}
+      {loginFailureAgent && failureLoginRunningCount > 0 && (
+        <span className="mt-1 block">
+          {tr("settings.accounts.blocked.runningCount", { count: failureLoginRunningCount })}
+        </span>
+      )}
       {terminalNote && terminalNote.detail === terminalDetail && (
         <span className="mt-1 block">{terminalNote.text}</span>
       )}
@@ -429,14 +488,23 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       tone="warning"
       icon={<TriangleAlert className="size-3.5" />}
       action={
-        <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={onOpenSettings}>
-          {agentNotInstalled ? tr("settings.section.tools") : copy.openSettings}
-        </Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {unavailableLoginAgent &&
+            renderInlineAccountLogin(unavailableLoginAgent, unavailableLoginRunningCount)}
+          <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={onOpenSettings}>
+            {agentNotInstalled ? tr("settings.section.tools") : copy.openSettings}
+          </Button>
+        </div>
       }
     >
       {agentNotInstalled
         ? missingAgentReason
         : fillCopy(copy.agentUnavailable, { reason: unavailableReason ?? "" })}
+      {unavailableLoginAgent && unavailableLoginRunningCount > 0 && (
+        <span className="mt-1 block">
+          {tr("settings.accounts.blocked.runningCount", { count: unavailableLoginRunningCount })}
+        </span>
+      )}
     </Notice>
   ) : addError ? (
     <Notice tone="error" icon={<CircleX className="size-3.5" />}>
@@ -768,6 +836,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
           />
         </Dialog>
       )}
+      {accountLogin.dialog}
     </section>
   );
 }

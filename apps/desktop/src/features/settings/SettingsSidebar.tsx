@@ -55,6 +55,7 @@ export const settingsTargets = [
   "discovery-sources",
   "discovery-roots",
   "discovery-excluded",
+  "tools-accounts",
   "tools-app",
   "tools-environment",
   "tools-actions",
@@ -237,6 +238,16 @@ const searchEntries: Array<{
     target: "discovery-excluded",
     label: "settings.excluded",
     keywords: ["settings.noExcluded"],
+  },
+  {
+    section: "tools",
+    target: "tools-accounts",
+    label: "settings.accounts.title",
+    keywords: [
+      "settings.accounts.signIn",
+      "settings.accounts.state.signedIn",
+      "settings.accounts.state.signedOut",
+    ],
   },
   {
     section: "tools",

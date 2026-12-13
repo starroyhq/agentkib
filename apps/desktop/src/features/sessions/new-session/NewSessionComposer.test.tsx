@@ -1599,4 +1599,57 @@ describe("NewSessionComposer", () => {
     await user.click(add);
     expect(props.onAddWorkspace).toHaveBeenCalledOnce();
   });
+
+  it("offers inline confirmed desktop sign-in for creation login refusals and hard-blocks while running", async () => {
+    const user = userEvent.setup();
+    const agentAccount = vi.fn().mockResolvedValue({ started: "terminal" });
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      doubles.client.managedAction.mockRejectedValueOnce(
+        new ApiError(409, "account_unavailable", "not-dispatched"),
+      );
+      renderComposer({ initial: { agent: "codex" }, sessions: [] });
+      await write("Check login recovery");
+      fireEvent.click(send());
+
+      const signIn = await screen.findByRole("button", { name: "Sign in · Codex" });
+      expect(signIn).toBeEnabled();
+      await user.click(signIn);
+      const dialog = await screen.findByRole("alertdialog");
+      await user.click(within(dialog).getByRole("button", { name: "Open terminal to sign in" }));
+      await waitFor(() =>
+        expect(agentAccount).toHaveBeenCalledWith({ agent: "codex", action: "login" }),
+      );
+
+      cleanup();
+      agentAccount.mockClear();
+      doubles.client.managedOptions.mockResolvedValueOnce({
+        available: false,
+        reason: "antigravity-login-required",
+        workspaces: [],
+      });
+      renderComposer({
+        initial: { agent: "antigravity" },
+        sessions: [
+          {
+            id: "agy-active",
+            agent: "antigravity",
+            workspace_id: "north",
+            title: "Active AGY",
+            availability: "readable",
+            created_at: "2026-12-13T00:00:00Z",
+            updated_at: "2026-12-13T00:00:00Z",
+            continuation: { status: "running" },
+          } as ConversationSessionSummary,
+        ],
+      });
+
+      const blocked = await screen.findByRole("button", { name: "Sign in · Antigravity" });
+      expect(blocked).toBeDisabled();
+      expect(blocked).toHaveAttribute("data-account-guard", "running");
+      expect(agentAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

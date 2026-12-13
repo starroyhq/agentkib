@@ -1974,6 +1974,83 @@ describe("a session row's menu on the desktop", () => {
     },
   );
 
+  it("offers inline confirmed desktop sign-in for login-refused worker candidates and hard-blocks running agents", async () => {
+    const user = userEvent.setup();
+    const agentAccount = vi.fn().mockResolvedValue({ started: "terminal" });
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      const lead = { ...summary("claude-code"), id: "lead-login", title: "Lead Session" };
+      const agyWorker = {
+        ...summary("antigravity"),
+        id: "w-agy-login",
+        title: "AGY Worker",
+      };
+      const devinWorker = {
+        ...summary("devin"),
+        id: "w-devin-login",
+        title: "Devin Worker",
+      };
+      const runningDevin = {
+        ...summary("devin"),
+        id: "w-devin-busy",
+        title: "Busy Devin",
+        continuation: { status: "running" },
+      };
+      claudeRequest.mockResolvedValueOnce({
+        capable: true,
+        remaining: 4,
+        candidates: [
+          {
+            sessionId: "w-agy-login",
+            reason: "antigravity-login-required",
+            eligibility: {
+              executionSide: "agentkib",
+              actions: {},
+              availability: { available: false, reason: "antigravity-login-required" },
+            },
+          },
+          {
+            sessionId: "w-devin-login",
+            reason: "devin-login-required",
+            eligibility: {
+              executionSide: "agentkib",
+              actions: {},
+              availability: { available: false, reason: "devin-login-required" },
+            },
+          },
+        ],
+      });
+
+      render(
+        <AppDialogProvider>
+          <SessionWorkerAssignmentDialog
+            session={lead}
+            sessions={[lead, agyWorker, devinWorker, runningDevin]}
+            onClose={() => {}}
+          />
+        </AppDialogProvider>,
+      );
+
+      const dialog = await screen.findByRole("dialog");
+      const devinSignIn = await within(dialog).findByRole("button", { name: "Sign in · Devin" });
+      expect(devinSignIn).toBeDisabled();
+      expect(devinSignIn).toHaveAttribute("data-account-guard", "running");
+
+      const agySignIn = within(dialog).getByRole("button", { name: "Sign in · Antigravity" });
+      expect(agySignIn).toBeEnabled();
+      await user.click(agySignIn);
+
+      const confirm = await screen.findByRole("alertdialog");
+      expect(within(confirm).getByText(/While agy stays open in the terminal/)).toBeVisible();
+      await user.click(within(confirm).getByRole("button", { name: "Open terminal to sign in" }));
+      await waitFor(() =>
+        expect(agentAccount).toHaveBeenCalledWith({ agent: "antigravity", action: "login" }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(["codex", "deepseek-harness", "claude-code"] as const)(
     "omits the pin item on a paired host %s sidebar row without pinningAvailable",
     (agent) => {

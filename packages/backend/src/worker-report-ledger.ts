@@ -1,4 +1,6 @@
-import { readWorkerReportTurnSources } from "./orchestration-turn-sources";
+import { readWorkerReportTurnSources, workerTurnReportId } from "./orchestration-turn-sources";
+import { isDeepStrictEqual } from "node:util";
+import type { Lead } from "./orchestration-registry";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
@@ -268,6 +270,61 @@ export function transferWorkerReportViews(
   );
 }
 
+/** Transfer can stage a view before the target has attempted delivery. A source
+ * removed in that interval must not survive in the target's first projection. */
+export function reconcileTransferredView(
+  database: DatabaseSync,
+  lead: Lead,
+  report: ReportDelivery,
+  requestId: string,
+): void {
+  if (!report.parts?.length || report.attempted || report.verifyTarget) return;
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'").get())
+    return;
+  const key = [lead.sessionId, report.reportId] as const;
+  const staged = database
+    .prepare(
+      `SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?
+       AND EXISTS (SELECT 1 FROM worker_report_messages
+         WHERE session_id=? AND proof_type='request' AND proof_id=? AND report_ids=?)`,
+    )
+    .get(...key, lead.sessionId, requestId, JSON.stringify([report.reportId]));
+  if (typeof staged?.view !== "string") return;
+  let original: WorkerReportPart[] = [];
+  try {
+    const view: unknown = JSON.parse(staged.view);
+    if (item(view) && view.reportId === report.reportId && Array.isArray(view.parts))
+      original = view.parts;
+  } catch {
+    // A damaged projection can only fall back to native text.
+  }
+  const remaining = report.parts.flatMap(({ meta }) => meta ?? []);
+  if (remaining.length === report.parts.length && isDeepStrictEqual(remaining, original)) return;
+  const events = new Map<string, WorkerReportPart | null>();
+  for (const part of original) {
+    if (part?.eventId) events.set(part.eventId, events.has(part.eventId) ? null : part);
+  }
+  const verified =
+    report.parts.map(({ text }) => text).join("\n\n") === report.text &&
+    report.parts.every(({ meta, sourceLaneIds }) => {
+      if (!meta?.eventId || !meta.workerTurnId || sourceLaneIds?.length !== 1) return false;
+      const [id] = sourceLaneIds;
+      if (!id || !report.sourceLaneIds?.includes(id)) return false;
+      const match = events.get(meta.eventId);
+      events.delete(meta.eventId);
+      return (
+        lead.lanes.some((lane) => lane.id === id && lane.sessionId === meta.workerSessionId) &&
+        workerTurnReportId(id, meta.workerTurnId, meta.kind) === meta.eventId &&
+        isDeepStrictEqual(match, meta)
+      );
+    });
+  // Keep the batch identity and all receipts and fingerprints. An empty view
+  // still identifies a report for queue authorization, but carries no card.
+  database
+    .prepare("UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=?")
+    .run(JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] }), ...key);
+}
+
 function collectView(
   database: DatabaseSync,
   sessionId: string,
@@ -282,6 +339,8 @@ function collectView(
     const row = select.get(sessionId, id) as { view: string } | undefined;
     if (!row) return;
     const view = JSON.parse(row.view) as WorkerReportView;
+    // A partial card would hide the unverified remainder of a merged message.
+    if (!view.parts.length) return;
     for (const part of view.parts) {
       const sources = readWorkerReportTurnSources(database, sessionId, part);
       parts.push(

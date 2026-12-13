@@ -26,7 +26,7 @@ import { DshHistoryImport, validateDshImportApplicationData } from "./agents/dsh
 import { dshLocalReaders } from "./agents/dsh/dsh-local-readers";
 import { DshManagedRuntime, dshHome } from "./agents/dsh/dsh-managed-runtime";
 import { probeDshWriter } from "./agents/dsh/dsh-writer";
-import { DshLaneWatch, DshLeadWatch, dshTaskStarts } from "./agents/dsh/dsh-lanes";
+import { type DshLaneWatch, DshLeadWatch, watchDshLanes } from "./agents/dsh/dsh-lanes";
 import {
   continueNativeImport,
   reconcileNativeImport,
@@ -1091,16 +1091,11 @@ export class TypeScriptBackend {
           ownTurn: (sessionId, turnId) => this.#leadOwnTurn(sessionId, turnId),
         });
         this.#dshLanes?.close();
-        const registry = () => this.#orchestration?.registry;
-        this.#dshLanes = new DshLaneWatch({
-          taskStarts: dshTaskStarts(dshBridge, registry, this.#workerObserver.taskStarted),
-          isLane: (sessionId) => !!this.#orchestration?.registry.leadOfLane(sessionId),
-          endedTurns: (sessionId) => dshBridge.endedTurns(sessionId),
-          turnEnded: async (sessionId, turnId, outcome, durationMs) =>
-            this.#orchestration?.laneTurnEnded(sessionId, turnId, outcome, durationMs),
-          waiting: async (sessionId, turnId, status) =>
-            this.#orchestration?.laneWaiting(sessionId, turnId, status),
-        });
+        this.#dshLanes = watchDshLanes(
+          dshBridge,
+          () => this.#orchestration,
+          this.#workerObserver.taskStarted,
+        );
         const claudeOwner = this.#claudeManaged;
         const codexPinProvider = () =>
           this.#webRead?.codexSessionProvider() as CodexSessionProvider | undefined;
@@ -3481,6 +3476,7 @@ export class TypeScriptBackend {
         {
           lanes: {
             taskStarted: this.#workerObserver.taskStarted,
+            terminalOwner: this.#workerObserver.terminalOwner,
             turnEnded: this.#workerObserver.turnEnded,
             waiting: this.#workerObserver.waiting,
             ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),

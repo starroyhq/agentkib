@@ -356,7 +356,7 @@ export function nextReportOfferAt(
   );
 }
 
-const MAX_REPORT_BYTES = 16_000;
+export const MAX_REPORT_BYTES = 16_000;
 
 function fitsReportBatch(first: string, second: string): boolean {
   return Buffer.byteLength(first) + Buffer.byteLength(second) + 2 <= MAX_REPORT_BYTES;

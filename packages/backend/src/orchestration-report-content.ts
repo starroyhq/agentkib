@@ -1,3 +1,4 @@
+import type { TerminalClock } from "./sessions/event-clock";
 import { workerTurnReportId } from "./orchestration-turn-sources";
 import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-protocol";
 import type { Lane, LaneAgent } from "./orchestration-registry";
@@ -23,6 +24,8 @@ export const WORKER_CAPABILITIES = {
 } satisfies Record<LaneAgent, { name: string; requiresReachability: boolean }>;
 
 export type LaneReport = {
+  clock?: TerminalClock;
+  clockOwner?: string;
   laneId: string;
   occurredAt: number;
   key: string | null;

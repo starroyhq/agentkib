@@ -1,3 +1,5 @@
+import type { TerminalClock } from "./event-clock";
+
 /** Notifications from session execution to Project Agent orchestration. */
 export type LaneObserver = {
   taskStarted?(
@@ -8,6 +10,7 @@ export type LaneObserver = {
     continuation?: boolean,
     queueItemId?: string,
   ): void;
+  terminalOwner?(sessionId: string): string | undefined;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -17,6 +20,7 @@ export type LaneObserver = {
     replyText?: string | null,
     occurredAt?: number,
     residentTerminal?: true,
+    clock?: TerminalClock,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   /**

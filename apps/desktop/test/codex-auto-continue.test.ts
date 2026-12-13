@@ -639,6 +639,81 @@ function fixture(
   };
 }
 
+describe("Codex Worker terminal evidence", () => {
+  const end = Date.parse("2026-12-01T10:00:59Z");
+
+  it("keeps the native end separate from dispatch time when a verified terminal arrives late", async () => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ turnEnded: (...args) => signal.resolve(args), waiting: () => {} });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(end + 2_000);
+      f.servers[0]!.complete({
+        startedAt: (end - 8_000) / 1000,
+        completedAt: end / 1000,
+        durationMs: 8_000,
+      });
+      expect(await signal.promise).toEqual([
+        f.summary.id,
+        "new-turn",
+        "completed",
+        8_000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          turnId: "new-turn",
+          outcome: "completed",
+          atMs: end,
+          precisionMs: 1000,
+          source: "native",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { completedAt: end / 1000, startedAt: end / 1000 + 1 },
+    { completedAt: end / 1000 + 3 },
+    { completedAt: end / 1000 + 0.123 },
+    { completedAt: String(end / 1000) },
+    { completedAt: 1e20 },
+  ])("keeps the completion without forwarding a suspect clock %j", async (terminal) => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ turnEnded: (...args) => signal.resolve(args), waiting: () => {} });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(end + 2_000);
+      f.servers[0]!.complete({ ...terminal, durationMs: 8_000 });
+      expect(await signal.promise).toEqual([f.summary.id, "new-turn", "completed", 8_000]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the original control arguments after reassignment of a running turn", async () => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    let owner = "first";
+    f.web.observeLanes({
+      terminalOwner: () => owner,
+      turnEnded: (...args) => signal.resolve(args),
+      waiting: () => {},
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    owner = "second";
+    f.servers[0]!.complete({ completedAt: end / 1000, durationMs: 8_000 });
+    expect(await signal.promise).toEqual([f.summary.id, "new-turn", "completed", 8_000]);
+  });
+});
+
 describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   const deviceId = "agentkib-local-owner";
   const input = { worker: "worker-1", text: "Synthetic task", title: "Task" };

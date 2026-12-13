@@ -49,6 +49,13 @@ export function rememberWorkerReport(
   sessionId: string,
   delivery: ReportDelivery,
 ): void {
+  write(dataDir, (database) => {
+    database.exec(TABLES);
+    insertReportView(database, sessionId, delivery);
+  });
+}
+
+function insertReportView(database: DatabaseSync, sessionId: string, delivery: ReportDelivery) {
   const parts = delivery.parts?.every(({ meta }) => meta) ? delivery.parts : undefined;
   // The request proof is needed for transfer even when there is no structured report card.
   const view: WorkerReportView = {
@@ -58,12 +65,36 @@ export function rememberWorkerReport(
       ? { omittedDetails: true }
       : {}),
   };
-  write(dataDir, (database) => {
-    database.exec(TABLES);
+  return (
     database
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
-      .run(sessionId, delivery.reportId, JSON.stringify(view));
-  });
+      .run(sessionId, delivery.reportId, JSON.stringify(view)).changes === 1
+  );
+}
+
+/** An optional first view and the mandatory attempt share one writer. A prior
+ * binding, even for different text, disqualifies this delivery from reordering. */
+export function reserveFirstReportView(
+  database: DatabaseSync,
+  sessionId: string,
+  delivery: ReportDelivery,
+  requestId: string,
+): boolean {
+  database.exec("SAVEPOINT first_report_view");
+  try {
+    database.exec(TABLES);
+    const bound = database
+      .prepare(`SELECT 1 FROM worker_report_messages WHERE session_id=?
+     AND proof_type='request' AND proof_id IN (?,?) LIMIT 1`)
+      .get(sessionId, delivery.reportId, requestId);
+    const stored = !bound && insertReportView(database, sessionId, delivery);
+    database.exec("RELEASE first_report_view");
+    return stored;
+  } catch (error) {
+    if (!database.isTransaction) throw error;
+    database.exec("ROLLBACK TO first_report_view; RELEASE first_report_view");
+    return false;
+  }
 }
 
 export function bindWorkerReportMessageInTransaction(
@@ -304,25 +335,30 @@ export function reconcileTransferredView(
   for (const part of original) {
     if (part?.eventId) events.set(part.eventId, events.has(part.eventId) ? null : part);
   }
-  const verified =
-    report.parts.map(({ text }) => text).join("\n\n") === report.text &&
-    report.parts.every(({ meta, sourceLaneIds }) => {
-      if (!meta?.eventId || !meta.workerTurnId || sourceLaneIds?.length !== 1) return false;
-      const [id] = sourceLaneIds;
-      if (!id || !report.sourceLaneIds?.includes(id)) return false;
-      const match = events.get(meta.eventId);
-      events.delete(meta.eventId);
-      return (
-        lead.lanes.some((lane) => lane.id === id && lane.sessionId === meta.workerSessionId) &&
-        workerTurnReportId(id, meta.workerTurnId, meta.kind) === meta.eventId &&
-        isDeepStrictEqual(match, meta)
-      );
-    });
+  const verified = report.parts.every(({ meta, sourceLaneIds }) => {
+    if (!meta?.eventId || !meta.workerTurnId || sourceLaneIds?.length !== 1) return false;
+    const [id] = sourceLaneIds;
+    if (!id || !report.sourceLaneIds?.includes(id)) return false;
+    const match = events.get(meta.eventId);
+    events.delete(meta.eventId);
+    return (
+      lead.lanes.some((lane) => lane.id === id && lane.sessionId === meta.workerSessionId) &&
+      workerTurnReportId(id, meta.workerTurnId, meta.kind) === meta.eventId &&
+      isDeepStrictEqual(match, meta)
+    );
+  });
+  // A cleared transfer can already carry a first-attempt permutation. Match
+  // every event and the exact joined body before preserving that view.
+  if (verified && original.length === remaining.length) {
+    const texts = new Map(report.parts.map(({ meta, text }) => [meta!.eventId, text]));
+    if (original.map((part) => texts.get(part.eventId)).join("\n\n") === report.text) return;
+  }
+  const aligned = verified && report.parts.map(({ text }) => text).join("\n\n") === report.text;
   // Keep the batch identity and all receipts and fingerprints. An empty view
   // still identifies a report for queue authorization, but carries no card.
   database
     .prepare("UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=?")
-    .run(JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] }), ...key);
+    .run(JSON.stringify({ reportId: report.reportId, parts: aligned ? remaining : [] }), ...key);
 }
 
 function collectView(

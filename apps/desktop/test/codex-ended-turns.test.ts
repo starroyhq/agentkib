@@ -126,6 +126,24 @@ it("shares lock enumeration and opens only the changed active rollout among 6000
 });
 
 describe("a Codex thread's ended turns, from its rollout", () => {
+  it("marks contradictory end markers across incremental reads without changing control fields", async () => {
+    const { home, rollout } = codexHome();
+    const turns = new CodexExternalTurns(() => home);
+    const end = "2026-11-13T10:01:00Z";
+    appendFileSync(rollout, row(end, "task_complete", "result"));
+    expect((await turns.endedTurns(THREAD))[0]).not.toHaveProperty("clockConflict");
+    appendFileSync(rollout, row("2026-11-13T10:01:01Z", "turn_aborted", "result"));
+    expect(await turns.endedTurns(THREAD)).toEqual([
+      {
+        turnId: "result",
+        outcome: "cancelled",
+        startedAt: null,
+        endedAt: end,
+        clockConflict: true,
+      },
+    ]);
+  });
+
   it("lists the turns it ended, whoever ran them, reading only what it gained", async () => {
     const { home, rollout } = codexHome();
     appendFileSync(

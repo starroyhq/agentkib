@@ -1,4 +1,7 @@
+import { nativeEndClock, type TerminalClock } from "../../sessions/event-clock";
+import type { LaneObserver } from "../../sessions/lane-observer";
 import type { CodexAppServerSession } from "./codex-app-server";
+import { codexTurnMeta } from "./codex-turn-end";
 import type {
   AppliedCodexEvent,
   ManagedCodexState,
@@ -6,6 +9,23 @@ import type {
 } from "./managed-codex-state";
 
 type JsonObject = Record<string, unknown>;
+type Owner = LaneObserver | string | true | undefined;
+export type AppliedEvent = AppliedCodexEvent & { readonly terminalClock?: TerminalClock };
+type VerifiedEnd = {
+  current: () => boolean;
+  ownerCurrent: () => boolean;
+  replyText?: string;
+  clock?: TerminalClock;
+};
+type TurnSource = {
+  id: string;
+  threadId: string;
+  owner: Owner;
+  startedAt: unknown;
+  outcome?: string;
+  clock?: TerminalClock;
+  conflict?: boolean;
+};
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -17,21 +37,19 @@ export class ManagedCodexEventBridge {
   #closing?: Promise<void>;
   #streamDirty = false;
   #checkpointTimer?: ReturnType<typeof setTimeout>;
+  #source?: TurnSource;
 
   constructor(
     readonly session: CodexAppServerSession,
     readonly state: ManagedCodexState,
     readonly persist: (state: ManagedCodexState, event?: JsonObject) => Promise<void> | void,
-    readonly onApplied?: (
-      value: unknown,
-      result: AppliedCodexEvent,
-      state: ManagedCodexState,
-    ) => void,
+    readonly onApplied?: (value: unknown, result: AppliedEvent, state: ManagedCodexState) => void,
     /**
      * Exclude auxiliary threads at intake and recheck before application, since history
      * can confirm the complete message while its preview waits in the queue.
      */
     readonly ignore?: (value: unknown) => boolean,
+    readonly terminalOwner: () => Owner = () => true,
   ) {
     session.on("notification", (value: unknown) => this.#enqueue(value));
     session.on("serverRequest", (value: unknown) => this.#enqueue(value));
@@ -61,6 +79,7 @@ export class ManagedCodexEventBridge {
     turn: JsonObject,
     current: () => boolean,
     replyText?: string,
+    clock?: TerminalClock,
   ) {
     this.#enqueue(
       { method: "turn/completed", params: { threadId, turn } },
@@ -70,7 +89,9 @@ export class ManagedCodexEventBridge {
           this.state.nativeId === threadId &&
           this.state.turnId === turn.id &&
           current(),
+        ownerCurrent: current,
         replyText,
+        clock,
       },
     );
     await this.#pending;
@@ -105,10 +126,80 @@ export class ManagedCodexEventBridge {
     }
   }
 
-  #enqueue(value: unknown, verified?: { current: () => boolean; replyText?: string }): void {
+  acceptStartedTurn(id: string, revision: number, startedAt?: unknown) {
+    this.state.acceptStartedTurn(id, revision);
+    if (this.state.nativeId) this.#start(this.state.nativeId, id, startedAt);
+  }
+
+  #start(threadId: string, id: string, startedAt: unknown) {
+    const source = this.#source;
+    if (source && source.id === id && source.threadId === threadId) {
+      source.startedAt ??= startedAt;
+      return;
+    }
+    this.#source = { id, threadId, startedAt, owner: this.terminalOwner() };
+  }
+
+  /** Capture at intake, before a queued write can outlive the assignment. All
+   * pending terminals for this turn share the conflict flag until notification. */
+  #capture(value: unknown, verified?: VerifiedEnd) {
+    if (!isObject(value) || !isObject(value.params)) return;
+    const { threadId, turn } = value.params;
+    if (typeof threadId !== "string" || !isObject(turn) || typeof turn.id !== "string") return;
+    if (value.method === "turn/started" && threadId === this.state.nativeId)
+      this.#start(threadId, turn.id, turn.startedAt);
+    const source = this.#source;
+    if (
+      value.method !== "turn/completed" ||
+      !source ||
+      threadId !== source.threadId ||
+      turn.id !== source.id ||
+      !source.owner ||
+      source.owner !== this.terminalOwner()
+    )
+      return;
+    const status = codexTurnMeta(turn)?.outcome;
+    if (!status) return;
+    const outcome = status === "aborted" ? "cancelled" : status;
+    const clock = verified
+      ? verified.clock
+      : Number.isSafeInteger(turn.completedAt)
+        ? nativeEndClock(turn.id, outcome, turn.completedAt, turn.startedAt, "seconds")
+        : undefined;
+    if (source.outcome && source.outcome !== outcome) source.conflict = true;
+    source.outcome = outcome;
+    if (!clock || clock.turnId !== source.id || clock.outcome !== outcome) return;
+    if (source.clock) {
+      const precision = Math.max(source.clock.precisionMs, clock.precisionMs);
+      if (Math.floor(source.clock.atMs / precision) !== Math.floor(clock.atMs / precision))
+        source.conflict = true;
+    }
+    source.clock = clock;
+    return (activeTurn: string | null) =>
+      activeTurn === source.id &&
+      !source.conflict &&
+      !this.#closed &&
+      (!verified || verified.ownerCurrent()) &&
+      this.session.connected &&
+      this.state.nativeId === threadId &&
+      this.state.turnId === null &&
+      this.state.lastTurnId === source.id &&
+      this.state.lastTurnOutcome === status &&
+      source.owner === this.terminalOwner() &&
+      (source.startedAt == null ||
+        (typeof source.startedAt === "number" &&
+          source.startedAt >= 0 &&
+          Math.floor(source.startedAt) <= Math.floor(clock.atMs / 1000)))
+        ? clock
+        : undefined;
+  }
+
+  #enqueue(value: unknown, verified?: VerifiedEnd): void {
     if (this.#closed || this.ignore?.(value)) return;
+    const readClock = this.#capture(value, verified);
     this.#queue(async () => {
       if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) return;
+      const activeTurn = this.state.turnId;
       const result = this.state.apply(value);
       if (result.reply) this.#reply(result.reply);
       if (result.changed) {
@@ -128,7 +219,18 @@ export class ManagedCodexEventBridge {
         const observed = verified?.replyText
           ? { ...result, turnReply: verified.replyText }
           : result;
-        this.onApplied?.(value, observed, this.state);
+        this.onApplied?.(
+          value,
+          readClock
+            ? {
+                ...observed,
+                get terminalClock() {
+                  return readClock(activeTurn);
+                },
+              }
+            : observed,
+          this.state,
+        );
       }
     });
   }

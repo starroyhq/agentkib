@@ -38,7 +38,7 @@ import {
 import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
-import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
+import { codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
@@ -125,7 +125,11 @@ import {
   ManagedCodexState,
   elicitationResponse,
 } from "./managed-codex-state";
-import { workerCompletionSnapshot } from "./codex-worker-completion";
+import {
+  codexTerminalOwner,
+  notifyCodexCompletion,
+  workerCompletionSnapshot,
+} from "./codex-worker-completion";
 import {
   runExclusiveCodexWorkerRestart,
   confirmCodexWorkerInterrupted,
@@ -781,7 +785,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           runner.state.lastTurnId !== turn.id &&
           turn.status === "inProgress"
         )
-          runner.state.acceptStartedTurn(turn.id, runner.state.revision);
+          runner.bridge.acceptStartedTurn(turn.id, runner.state.revision);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
           notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
         );
@@ -5071,7 +5075,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         )
           throw new Error("unconfirmed-turn");
         if (runner.state.turnId === null && runner.state.revision === request.expectedRevision)
-          runner.state.acceptStartedTurn(response.turn.id, request.expectedRevision);
+          runner.bridge.acceptStartedTurn(
+            response.turn.id,
+            request.expectedRevision,
+            response.turn.startedAt,
+          );
         const selectedPolicy = record.policy_id ?? "workspace-write-on-request";
         if (runner.state.lastTurnId === response.turn.id && isCodexPolicyId(selectedPolicy))
           runner.confirmedTurnPolicy = { turnId: response.turn.id, policyId: selectedPolicy };
@@ -6060,20 +6068,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             this.#hostQueue.idle(record.id);
           }
           // A new worker reports its first turn before its native ID is stored.
-          if (terminal) {
-            const outcome = codexObservedTurnOutcome(terminal, current.limitedTurn?.turnId);
-            // The bridge persists the reply before the rollout necessarily contains it.
-            this.host.observeLane((observer) => {
-              const ended = [
-                record.id,
-                String(terminal.id),
-                outcome === "aborted" ? "cancelled" : (outcome ?? "ended"),
-                meta?.duration_ms ?? null,
-              ] as const;
-              if (result.turnReply === undefined) observer.turnEnded(...ended);
-              else observer.turnEnded(...ended, undefined, result.turnReply);
-            });
-          }
+          if (terminal) notifyCodexCompletion(this.host, current, terminal, result);
           if (live.status === "awaiting-approval" || live.status === "waiting-input")
             this.host.observeLane((observer) =>
               observer.waiting(
@@ -6118,6 +6113,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (value) =>
           this.#titleThreads.owns(value) ||
           this.#managedHistory.hasCompletePreview(state.record as ManagedRecord, value),
+        () =>
+          startingRunner &&
+          !startingRunner.retiring &&
+          this.#managedRunners.get(record.id) === startingRunner
+            ? codexTerminalOwner(this.host, record.id)
+            : undefined,
       );
       startingRunner = {
         credentials,

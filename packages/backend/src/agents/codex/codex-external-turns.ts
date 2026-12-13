@@ -37,6 +37,8 @@ export type EndedTurn = {
   outcome: "completed" | "cancelled" | "failed";
   startedAt: string | null;
   endedAt: string | null;
+  /** The rollout disagrees about this terminal. Keep control fields, withhold its clock. */
+  clockConflict?: true;
   /** A distinct subsequent turn started in the same native rollout. */
   superseded?: true;
   replyText?: string;
@@ -730,6 +732,11 @@ function recordEndedTurn(scan: EndedScan, line: Buffer): void {
       outcome: previous?.outcome === "failed" ? "failed" : event.outcome,
       startedAt: scan.open.get(event.turnId) ?? previous?.startedAt ?? null,
       endedAt: previous?.endedAt ?? event.at,
+      ...((previous?.clockConflict ||
+        (previous && previous.outcome !== event.outcome) ||
+        (previous?.endedAt && event.at && previous.endedAt !== event.at)) && {
+        clockConflict: true,
+      }),
       ...(previous?.superseded ? { superseded: true } : {}),
       ...(replyText ? { replyText } : {}),
     };

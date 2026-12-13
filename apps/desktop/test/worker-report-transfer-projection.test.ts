@@ -107,7 +107,7 @@ describe("Worker report projection after Lead transfer", () => {
 
   function attempt() {
     const delivery = registry.get(source)!.reportDeliveries![0]!;
-    registry.beginReportAttempt(source, delivery);
+    registry.beginReportAttempt(source, delivery, registry.get(source)!);
     rememberWorkerReport(root, source, delivery);
     expect(
       bindWorkerReportMessage(
@@ -224,6 +224,53 @@ describe("Worker report projection after Lead transfer", () => {
       await service.close();
     }
   }
+
+  it.each([true, false])(
+    "keeps the committed permutation on clear transfer unless a source leaves (%s)",
+    async (remove) => {
+      const rows = parts.map((p, i) =>
+        i === 1 ? { ...completion(lanes[1]!, -1), occurredAt: p.occurredAt } : p,
+      );
+      registry.update(source, (lead) => {
+        const batch = lead.reportDeliveries![0]!;
+        batch.parts = rows;
+        batch.text = rows.map((p) => p.text).join("\n\n");
+        registry.reportOrder.observe(
+          lead,
+          rows,
+          rows.map(() => reportId),
+          rows.map((p) => ({
+            turnId: p.meta!.workerTurnId!,
+            outcome: "completed",
+            atMs: Date.parse(p.meta!.occurredAt),
+            precisionMs: 1,
+            source: "native",
+          })),
+        );
+      });
+      const lead = registry.get(source)!;
+      const { delivery } = registry.beginReportAttempt(source, lead.reportDeliveries![0]!, lead)!;
+      const ordered = [rows[1]!, rows[0]!, rows[2]!];
+      const text = ordered.map((p) => p.text).join("\n\n");
+      expect(delivery.text).toBe(text);
+      expect(
+        bindWorkerReportMessage(root, source, { type: "request", id: reportId }, [reportId], text),
+      ).toBe(true);
+      claimManagedCommand(root, reportId, source, "fixture", deviceId, { operation: "send" });
+      refuse();
+      const requestId = await transfer();
+      if (remove) removeC(target);
+      const expected = remove ? rows.slice(0, 2) : ordered;
+      const body = expected.map((p) => p.text).join("\n\n");
+      expect(await dispatch()).toMatchObject([{ operation: "send", requestId, text: body }]);
+      expect(project(target, requestId, body)).toMatchObject({
+        worker_reports: { parts: expected.map((p) => p.meta) },
+      });
+      expect(project(source, reportId, text)).toMatchObject({
+        worker_reports: { parts: ordered.map((p) => p.meta) },
+      });
+    },
+  );
 
   it.each([
     { removal: "before", attempted: false },

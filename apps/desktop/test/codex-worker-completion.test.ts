@@ -31,7 +31,7 @@ const completed = {
   durationMs: 235,
 };
 
-async function workerFixture() {
+async function workerFixture(owner?: () => string | undefined) {
   const session = Object.assign(new EventEmitter(), {
     connected: true,
     request: vi.fn<CodexAppServerSession["request"]>(),
@@ -50,6 +50,8 @@ async function workerFixture() {
     state,
     persist,
     onApplied,
+    undefined,
+    owner,
   );
   const notify = (method: string, turn: Record<string, unknown>) =>
     session.emit("notification", { method, params: { threadId, turn } });
@@ -117,12 +119,66 @@ describe("Codex managed Worker completion verification", () => {
     );
     expect(worker.onApplied).toHaveBeenCalledExactlyOnceWith(
       { method: "turn/completed", params: { threadId, turn: completed } },
-      expect.objectContaining({ changed: true, turnReply: "Finished fixture" }),
+      expect.objectContaining({
+        changed: true,
+        turnReply: "Finished fixture",
+        terminalClock: {
+          turnId: completed.id,
+          outcome: "completed",
+          atMs: Date.parse(terminal.endedAt!),
+          precisionMs: 1,
+          source: "native",
+        },
+      }),
       worker.bridge.state,
     );
     worker.notify("turn/completed", completed);
     await worker.bridge.flush();
     expect(worker.onApplied).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(
+    [
+      [{ ...terminal, startedAt: "2026-11-26T08:14:00.236Z" }],
+      [{ ...terminal, endedAt: "2099-11-26T08:14:00.235Z" }],
+      [terminal, { ...terminal, outcome: "failed" as const }],
+      [terminal, { ...terminal, endedAt: "2026-11-26T08:14:00.236Z" }],
+    ].map((turns) => ({ turns })),
+  )(
+    "preserves the control result without borrowing an inconsistent rollout clock %j",
+    async ({ turns }) => {
+      const worker = await workerFixture();
+      worker.endedTurns.mockResolvedValue(turns);
+      await verifyCodexWorkerCompletion(worker.bridge, () => true, worker.endedTurns);
+      expect(worker.onApplied).toHaveBeenCalledTimes(1);
+      expect(worker.onApplied.mock.calls[0]![1].terminalClock).toBeUndefined();
+      expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
+      expect(worker.request).not.toHaveBeenCalled();
+    },
+  );
+
+  it("checks the assignment again after persisting a verified completion", async () => {
+    let owner = "initial";
+    const worker = await workerFixture(() => owner);
+    worker.endedTurns.mockResolvedValue([terminal]);
+    worker.persist.mockImplementationOnce(() => {
+      owner = "replacement";
+    });
+    await verifyCodexWorkerCompletion(worker.bridge, () => true, worker.endedTurns);
+    expect(worker.onApplied).toHaveBeenCalledTimes(1);
+    expect(worker.onApplied.mock.calls[0]![1].terminalClock).toBeUndefined();
+    expect(worker.persist).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not select a clock from conflicting terminal notifications already in the bridge", async () => {
+    const worker = await workerFixture();
+    const turn = { ...completed, completedAt: Math.floor(completed.completedAt) };
+    worker.notify("turn/completed", turn);
+    worker.notify("turn/completed", { ...turn, status: "failed" });
+    await worker.bridge.flush();
+    expect(worker.onApplied).toHaveBeenCalledTimes(1);
+    expect(worker.onApplied.mock.calls[0]![1].terminalClock).toBeUndefined();
+    expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
   });
 
   it("leaves a stuck, active or unverified turn alone and spaces its read attempts", async () => {

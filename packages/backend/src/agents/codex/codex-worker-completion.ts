@@ -1,5 +1,9 @@
+import { nativeEndClock } from "../../sessions/event-clock";
+import type { LaneObserver } from "../../sessions/lane-observer";
 import type { EndedTurn } from "./codex-external-turns";
-import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
+import type { AppliedEvent, ManagedCodexEventBridge } from "./managed-codex-event-bridge";
+import type { ManagedCodexState } from "./managed-codex-state";
+import { codexObservedTurnOutcome, codexTurnMeta } from "./codex-turn-end";
 
 const QUIET_MS = 20_000;
 
@@ -11,6 +15,40 @@ type QuietWorker = {
 };
 const quietWorkers = new WeakMap<ManagedCodexEventBridge, QuietWorker>();
 
+type LaneHost = { observeLane(notify: (observer: LaneObserver) => void): void };
+
+export function codexTerminalOwner(host: LaneHost, sessionId: string) {
+  let owner: LaneObserver | string | undefined;
+  host.observeLane((observer) => {
+    owner = observer.terminalOwner ? observer.terminalOwner(sessionId) : observer;
+  });
+  return owner;
+}
+
+export function notifyCodexCompletion(
+  host: LaneHost,
+  state: ManagedCodexState,
+  turn: Record<string, unknown>,
+  result: AppliedEvent,
+) {
+  const sessionId = state.record.id;
+  const outcome = codexObservedTurnOutcome(turn, state.limitedTurn?.turnId);
+  const ended = [
+    sessionId,
+    String(turn.id),
+    outcome === "aborted" ? "cancelled" : (outcome ?? "ended"),
+    codexTurnMeta(turn)?.duration_ms ?? null,
+  ] as const;
+  // The persisted reply may not have reached the rollout yet.
+  host.observeLane((observer) => {
+    const clock = result.terminalClock;
+    if (clock && clock.turnId === turn.id && clock.outcome === ended[2])
+      observer.turnEnded(...ended, undefined, result.turnReply, undefined, undefined, clock);
+    else if (result.turnReply === undefined) observer.turnEnded(...ended);
+    else observer.turnEnded(...ended, undefined, result.turnReply);
+  });
+}
+
 /** Verify a native terminal record through the bounded rollout reader. */
 export async function verifyCodexWorkerCompletion(
   bridge: ManagedCodexEventBridge,
@@ -19,11 +57,34 @@ export async function verifyCodexWorkerCompletion(
 ): Promise<void> {
   const { nativeId, turnId } = bridge.state;
   if (!bridge.session.connected || !nativeId || !turnId || !current()) return;
-  const ended = (await endedTurns(nativeId)).find((turn) => turn.turnId === turnId);
+  const owner = bridge.terminalOwner();
+  const matches = (await endedTurns(nativeId)).filter((turn) => turn.turnId === turnId);
+  const ended = matches[0];
   if (!ended?.endedAt || ended.superseded) return;
   const completedAt = Date.parse(ended.endedAt);
   if (!Number.isFinite(completedAt)) return;
   const startedAt = ended.startedAt === null ? Number.NaN : Date.parse(ended.startedAt);
+  // The rollout's explicit task_complete / turn_aborted line, before the bridge
+  // converts it to seconds and drops an inconsistent duration.
+  const clock =
+    owner &&
+    owner === bridge.terminalOwner() &&
+    matches.every(
+      (turn) =>
+        !turn.clockConflict &&
+        !turn.superseded &&
+        turn.outcome === ended.outcome &&
+        turn.endedAt === ended.endedAt &&
+        turn.startedAt === ended.startedAt,
+    )
+      ? nativeEndClock(
+          turnId,
+          ended.outcome,
+          completedAt,
+          ended.startedAt === null ? null : startedAt,
+          "milliseconds",
+        )
+      : undefined;
   await bridge.acceptVerifiedCompletion(
     nativeId,
     {
@@ -34,6 +95,7 @@ export async function verifyCodexWorkerCompletion(
     },
     current,
     ended.replyText,
+    clock,
   );
 }
 

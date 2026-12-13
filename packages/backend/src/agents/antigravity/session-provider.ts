@@ -849,13 +849,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async workerAssignment(sessionId: string) {
     if (this.#targets.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
     let target: AntigravityTarget | undefined;
-    const live = await this.#live(sessionId, false, false, (resolved) => {
-      target = resolved;
-    });
+    const live = await this.#live(sessionId, false, false, (value) => (target = value));
     const reason = await this.workerRefusal(sessionId, live);
     return reason ? { reason } : this.#targets.workerAssignment(target);
   }
 
+  canStopUnboundTurn(id: string, live: Record<string, unknown>) {
+    if (live.runtimeBootId !== this.host.runtimeBootId || this.#deletion.active(id)) return false;
+    return this.#targets.canStopUnboundTurn(id, live);
+  }
   async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const live = snapshot ?? (await this.live(sessionId));

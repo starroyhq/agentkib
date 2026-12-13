@@ -24,6 +24,8 @@ export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
   toolsReady?: boolean | null;
+  /** Independent evidence for stopping an existing turn despite refusal of new work. */
+  canStopCurrentTurn?: boolean;
   /** Local evidence only. Recheck synchronously after any lead preparation. */
   verifyAssignment?: () => void;
 }
@@ -207,15 +209,19 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
               executionSide: "agentkib",
               reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
             };
+          const provider = owner.antigravitySessionProvider() as AntigravitySessionProvider;
           const { reason, verifyAssignment } =
             purpose === "assign"
-              ? await (
-                  owner.antigravitySessionProvider() as AntigravitySessionProvider
-                ).workerAssignment(id)
+              ? await provider.workerAssignment(id)
               : { reason: await owner.antigravityWorkerRefusal(id, live) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
+            canStopCurrentTurn:
+              purpose === "dispatch" &&
+              reason === codes.antigravityAcpDisabled &&
+              !!live &&
+              provider.canStopUnboundTurn(id, live),
             reason: reason
               ? (projectAgentRoleReason(reason) ?? codes.workerNotControllable)
               : undefined,

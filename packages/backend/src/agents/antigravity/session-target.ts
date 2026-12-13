@@ -1,5 +1,6 @@
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import { within } from "../../files";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
 import {
@@ -119,6 +120,44 @@ export class AntigravityTargets {
     const ref =
       this.host.store.sessions.nativeRefHint(sessionId) ?? this.checks.runner(sessionId)?.nativeId;
     return !!ref && this.host.sessions.antigravityIsAppIdeReference(ref);
+  }
+
+  // Compatibility: unbound turns can still be stopped on the original connection.
+  // A bound turn must pass the same trajectory check as a new write.
+  canStopUnboundTurn(sessionId: string, live: Record<string, unknown>) {
+    const record = this.checks.runner(sessionId);
+    if (
+      !record ||
+      record.binding ||
+      !this.checks.enabled() ||
+      record.launchRevision !== this.host.launchRevision?.() ||
+      !record.runner.running ||
+      !record.runner.connected ||
+      !record.runner.client.transportOpen ||
+      live.sessionId !== sessionId ||
+      live.workspaceId !== record.workspaceId ||
+      live.stopEnabled !== true ||
+      typeof live.turnId !== "string"
+    )
+      return false;
+    const current = record.runner.snapshot();
+    if (
+      !current.stopEnabled ||
+      current.cancelling ||
+      current.status !== live.status ||
+      current.turnId !== live.turnId ||
+      current.revision !== live.revision
+    )
+      return false;
+    try {
+      this.verifyBinding(sessionId, record);
+      return (
+        this.isViewOnly(sessionId) &&
+        !managedSessionHasUnknownCommands(this.host.dataDir, sessionId)
+      );
+    } catch {
+      return false;
+    }
   }
 
   workerAssignment(target: AntigravityTarget | undefined) {

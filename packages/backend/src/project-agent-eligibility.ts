@@ -44,7 +44,11 @@ export function workerEligibility(
       !["unsupported", "disconnected", "outcome-unknown"].includes(String(live.status)),
   };
   for (const operation of supported)
-    actions[operation] = reason ? false : live ? enabled[operation] : null;
+    actions[operation] = reason
+      ? operation === "stop" && facts.canStopCurrentTurn === true && enabled.stop
+      : live
+        ? enabled[operation]
+        : null;
   return { executionSide, actions, availability: roleAvailability(reason) };
 }
 

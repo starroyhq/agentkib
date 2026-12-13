@@ -1030,6 +1030,80 @@ describe("Antigravity Worker assignment", () => {
     expect(f.peers).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    "only lets the original unbound turn stop after IDE history appears (bound=%s)",
+    async (bound) => {
+      const { f, run, addIde } = await nativeWorker();
+      if (bound) registerDefaultWorker(f);
+      await run.assign();
+      const overview = () => run.orchestration.overview(f.leadId, workspaceId);
+      await expect(
+        run.invoke("worker_send", { ...worker, text: "Original" }),
+      ).resolves.toMatchObject({
+        accepted: true,
+      });
+      const peer = f.peers[0]!;
+      const prompt = await peer.prompt();
+      await expect(overview()).resolves.toMatchObject({
+        workers: [{ stopEnabled: true, eligibility: { actions: { stop: true } } }],
+      });
+      await addIde();
+      await expect(overview()).resolves.toMatchObject({
+        workers: [
+          {
+            stopEnabled: !bound,
+            eligibility: {
+              availability: { available: false, reason: readOnly },
+              actions: { send: false, stop: !bound },
+            },
+          },
+        ],
+      });
+      await expect(
+        run.invoke("worker_send", { ...worker, text: "Blocked" }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        reason: readOnly,
+      });
+      const stopped = await run.invoke("worker_stop", worker);
+      expect(stopped).toMatchObject({
+        accepted: !bound,
+        controlOutcome: bound ? "not-dispatched" : "accepted",
+      });
+      expect(f.peers).toHaveLength(1);
+      expect(peer.prompts().map(promptText)).toEqual(["Original"]);
+      expect(peer.frames.filter((frame) => frame.method === "session/cancel")).toHaveLength(
+        bound ? 0 : 1,
+      );
+      peer.finish(prompt.id, bound ? "end_turn" : "cancelled");
+    },
+  );
+
+  it("does not extend the original stop to another turn, an unknown outcome or a disabled policy", async () => {
+    let revision: number | undefined = 0;
+    vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
+    const { f, run, addIde } = await nativeWorker();
+    await run.assign();
+    await run.invoke("worker_send", { ...worker, text: "Original" });
+    const peer = f.peers[0]!;
+    const prompt = await peer.prompt();
+    await addIde();
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    const live = await run.live(f.workerId);
+    const canStop = (changes: View = {}) =>
+      provider.canStopUnboundTurn(f.workerId, { ...live, ...changes });
+    expect(canStop()).toBe(true);
+    expect(canStop({ runtimeBootId: "other" })).toBe(false);
+    expect(canStop({ workspaceId: "other" })).toBe(false);
+    expect(canStop({ turnId: "other" })).toBe(false);
+    expect(canStop({ revision: Number(live.revision) - 1 })).toBe(false);
+    expect(canStop({ status: "outcome-unknown" })).toBe(false);
+    revision = undefined;
+    expect(canStop()).toBe(false);
+    expect(peer.frames.filter((frame) => frame.method === "session/cancel")).toHaveLength(0);
+    peer.finish(prompt.id);
+  });
+
   it("keeps an existing CLI Worker removable but marks it view-only once IDE history exists", async () => {
     const { f, run, addIde } = await nativeWorker();
     await run.assign();
@@ -1170,7 +1244,7 @@ function registerDefaultWorker(f: Awaited<ReturnType<typeof fixture>>, hostId?: 
   f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", workspace, f.workerId);
   const binding = {
     sessionId: f.workerId,
-    nativeId: "test-worker",
+    nativeId: f.natives[1]!.native_ref,
     provider: "antigravity" as const,
     slotId: null,
     workspaceId,

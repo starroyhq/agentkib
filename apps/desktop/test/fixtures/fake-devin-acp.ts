@@ -80,6 +80,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       fs.writeFileSync(path.join(locks, session + ".lock"), String(process.pid));
     }
     log((method === "session/new" ? "new " : "load ") + session);
+    if (method === "session/load")
+      for (const update of JSON.parse(read("load-updates") ?? "[]"))
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: session, update } });
     return send({ jsonrpc: "2.0", id, result: { ...(method === "session/new" ? { sessionId: session } : {}), configOptions: options() } });
   }
   if (method === "session/set_config_option") {
@@ -116,6 +119,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   return {
     file,
     log,
+    replay(updates: Record<string, unknown>[]) {
+      writeFileSync(path.join(root, "load-updates"), JSON.stringify(updates));
+    },
     /** How the next turns end: after `sleep` seconds, with `error`, or asking `permission`. */
     turn({
       sleep = 0,

@@ -1284,6 +1284,40 @@ describe.runIf(posix)("Devin over ACP", () => {
     expect(runner.snapshot()).toMatchObject({ status: "idle", approvals: [] });
   });
 
+  it("resumes a lead after a large history image and dispatches just the new prompt once", async () => {
+    const root = temp();
+    const devin = fakeDevinAcp(root);
+    devin.replay([
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Old prompt" } },
+      {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "image", mimeType: "image/png", data: "A".repeat(1_084_124) },
+      },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Old answer" } },
+    ]);
+    devin.turn({ permission: permission(`mcp__${lead.serverName}__worker_list`) });
+    const done = Promise.withResolvers<string>();
+    const beforeDispatch = vi.fn();
+    const runner = new DevinManagedRunner(root, "known-session", {
+      ...host(devin.file, () => [], []),
+      leadTools: async () => lead,
+      turnEnded: ({ outcome }) => done.resolve(outcome),
+    });
+    try {
+      await runner.send("List the workers", 0, beforeDispatch);
+      expect(await done.promise).toBe("completed");
+      expect(beforeDispatch).toHaveBeenCalledTimes(1);
+      expect(readFileSync(devin.log, "utf8").trim().split("\n")).toEqual([
+        `mcp ${lead.serverName} ${lead.url}`,
+        "load known-session",
+        "prompt List the workers",
+        "permission allow_once",
+      ]);
+    } finally {
+      runner.close();
+    }
+  });
+
   it.each([lead.serverName, "session_workers"])(
     "offers a Project Agent its registered MCP server %s and allows its worker tool once",
     async (serverName) => {

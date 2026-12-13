@@ -8,6 +8,36 @@ import {
 
 type Item = Record<string, unknown>;
 
+/** A wire address cannot be evidence for two different blocks in one source.
+ * Check before either the ID map or the block map can overwrite a witness.
+ * A conflicted frame is partial until an ordinary read supplies a clean page. */
+export function checkBlockFrame(previous: readonly Item[], incoming: Item[]) {
+  if (!incoming.some(conversationBlockKey)) return;
+  const claims = new Map<string, string>();
+  const accepted: Item[] = [];
+  for (const row of previous) {
+    const key = conversationBlockKey(row);
+    if (key && typeof row.id === "string") claims.set(row.id, key);
+  }
+  for (const row of incoming) {
+    const key = conversationBlockKey(row);
+    if (key && typeof row.id === "string") {
+      const prior = claims.get(row.id);
+      if (prior && prior !== key) continue;
+      claims.set(row.id, key);
+    }
+    accepted.push(row);
+  }
+  if (accepted.length !== incoming.length) return accepted;
+}
+
+export function occupiedBlockAddress(items: readonly Item[], id: unknown, key?: string) {
+  if (!key) return false;
+  const existing = items.find((item) => item.id === id);
+  const prior = existing && conversationBlockKey(existing);
+  return !!prior && prior !== key;
+}
+
 export function bindNativeBlockRemovals(
   source: { nativeRemovalScope?: string; removedItemIds: Set<string>; removedTurnIds: Set<string> },
   scope: string | undefined,

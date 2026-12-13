@@ -38,9 +38,14 @@ export function snapshotHistoryFromPage(
   const incomplete =
     Array.isArray(page.warnings) &&
     page.warnings.some((warning) => incompleteHistoryWarnings.has(warning));
+  const items = Array.isArray(page.events) ? page.events.filter(record) : [];
   return {
-    items: Array.isArray(page.events) ? page.events.filter(record) : [],
-    completeItems: page.next_cursor === null && !incomplete,
+    items,
+    completeItems:
+      page.next_cursor === null &&
+      !incomplete &&
+      Array.isArray(page.events) &&
+      items.length === page.events.length,
     ...(blockSourceScope && { blockSourceScope }),
   };
 }

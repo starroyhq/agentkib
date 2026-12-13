@@ -26,6 +26,7 @@ import {
   extractProjectAgentFailure,
   SessionContinuationDot,
   sessionGroupActivity,
+  type SessionManagementRowMenuProps,
   WindowedSessionRows,
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
@@ -73,6 +74,7 @@ function defaultDrawerHeight(containerHeight: number): number {
 
 export function SidebarWorkerDrawer({
   model,
+  sidebarActions,
   access,
   directoryRef,
   selectedSessionId,
@@ -97,6 +99,7 @@ export function SidebarWorkerDrawer({
   onRequestRemoveWorker,
 }: {
   model: WorkerDrawerModel;
+  sidebarActions: (worker: ConversationSessionSummary) => SessionManagementRowMenuProps["sidebar"];
   access?: DrawerProviderAccess;
   directoryRef: RefObject<HTMLDivElement | null>;
   selectedSessionId?: string;
@@ -530,6 +533,8 @@ export function SidebarWorkerDrawer({
                   <SidebarWorkerRow
                     key={worker.id}
                     worker={worker}
+                    sidebar={sidebarActions(worker)}
+                    onChanged={onChanged}
                     detail={detail}
                     selected={selectedSessionId === worker.id}
                     readOnly={model.readOnly}

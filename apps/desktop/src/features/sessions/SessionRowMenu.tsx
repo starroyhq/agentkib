@@ -240,7 +240,13 @@ export function SessionRowMenu({
         pinOnly={pinOnly}
         readStateMark={readStateMark}
         sidebar={
-          sidebar ? { ...sidebar, local: sidebar.local === true && !session.remote } : undefined
+          sidebar
+            ? {
+                isMacOS: document.documentElement.dataset.platform === "macos",
+                ...sidebar,
+                local: sidebar.local === true && !session.remote,
+              }
+            : undefined
         }
         copy={copy}
         components={components}
@@ -255,9 +261,13 @@ export function SessionRowMenu({
               ? currentScope.key
               : ""
         }
-        triggerClassName="session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
+        triggerClassName={
+          sidebar?.workerMenu
+            ? "worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md"
+            : "session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
+        }
         triggerSize="sm"
-        iconSize={15}
+        iconSize={sidebar?.workerMenu ? 14 : 15}
         extraMenuItems={(features, capabilityState) => {
           const projectAgent = features?.projectAgent ?? rowProjectAgent;
           if (projectAgent?.lead === true) {

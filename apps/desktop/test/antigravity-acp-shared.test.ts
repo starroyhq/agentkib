@@ -333,6 +333,70 @@ it("keeps a progressing prompt and its late approval alive while an idle neighbo
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
 });
 
+function toolOutput(text: string) {
+  return [{ type: "content", content: { type: "text", text } }];
+}
+
+it("renews only the running tool's prompt on growing output, including partial updates", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A", "B");
+  const a = await f.client.prompt("A", "A");
+  const b = await f.client.prompt("B", "B");
+  const tool = { toolCallId: "shell", status: "in_progress", kind: "execute" };
+  f.update("A", "tool_call", { ...tool, content: toolOutput("one") });
+  await f.client.nextEvent();
+  now.mockReturnValue(290_000);
+  f.update("A", "tool_call_update", { ...tool, content: toolOutput("one two") });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  now.mockReturnValue(300_001);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id: b });
+  now.mockReturnValue(580_000);
+  f.update("A", "tool_call_update", { toolCallId: "shell", content: toolOutput("one two three") });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  now.mockReturnValue(600_001);
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: a });
+});
+
+it("does not renew on repeated, shrinking, padded or inactive tool output", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => {
+    now.mockRestore();
+  });
+  const f = peer();
+  await f.start("A");
+  const a = await f.client.prompt("A", "A");
+  const tool = { toolCallId: "shell", status: "in_progress" };
+  f.update("A", "tool_call", { ...tool, content: toolOutput("abc") });
+  f.update("A", "tool_call", { toolCallId: "finished", status: "completed" });
+  await f.client.nextEvent();
+  await f.client.nextEvent();
+  now.mockReturnValue(290_000);
+  for (const update of [
+    { ...tool, content: toolOutput("abc") },
+    { ...tool, content: toolOutput("a") },
+    { ...tool, content: toolOutput("xyz") },
+    { ...tool, content: toolOutput("a b c  \n") },
+    { ...tool, content: [{ type: "terminal", terminalId: "metadata" }] },
+    { ...tool, status: "pending", content: toolOutput("reversed") },
+    { toolCallId: "finished", status: "completed", content: toolOutput("result") },
+  ]) {
+    f.update("A", "tool_call_update", update);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "session-update" });
+  }
+  now.mockReturnValue(300_001);
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: a,
+    reason: "timeout",
+  });
+});
+
 it("does not renew a prompt on metadata, empty text, stray tools or repeated tool status", async () => {
   const now = vi.spyOn(performance, "now").mockReturnValue(0);
   onTestFinished(() => {

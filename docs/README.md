@@ -29,11 +29,12 @@ Start with the repository [README](../README.md) for the overview and downloads.
 - [项目 Agent](agents/project-agent.md)介绍如何设定项目 Agent、分配 Worker，以及怎样派工、汇报和暂停委派。
 - [达到使用上限](agents/usage-limits.md)：Claude Code、Codex、DSH 和 Devin 会话达到使用上限时的提示，以及 Claude Code、Codex 和 Devin 会话重置后像 Claude Code 一样自动继续。
 - [DeepSeek Harness](agents/deepseek-harness.md)介绍插件连接、会话读取、发送与排队。
-- [Antigravity](agents/antigravity.md)介绍 `agy acp` 的会话新建、续接和项目 Agent，以及仅本地 App 或 IDE 会话的只读边界。
+- [Antigravity](agents/antigravity.md)介绍 macOS 上 `agy acp` 的会话新建、续接与 Worker 委派，以及 App/IDE 和 Windows/Linux 本地历史的只读边界。
 - [Devin](agents/devin.md)介绍其会话库与子代理，以及通过 `devin acp` 新建会话、续接、处理审批和担任项目 Agent。
 
 ## 远程访问
 
+- [AgentKib Remote 手机端仓库](https://github.com/starroyhq/agentkib-remote)（Apache-2.0）：开源 Flutter iOS / Android 远程客户端与纯 Dart 协议包。
 - [手机访问](remote/phone-access.md)：用手机 App 或浏览器访问电脑：开通远程访问、授权档位、Codex 远控与产物查看。
 - [账号与官方中继](remote/account-relay.md)：AgentKib Remote 账号、中继流量额度和隐私。
 - [托管 Web 与局域网直连](remote/hosted-web-lan.md)：同一局域网内由浏览器直连电脑。

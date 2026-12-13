@@ -1,6 +1,6 @@
 # 手机访问、Codex 远控与产物查看
 
-这条链路在电脑上的 AgentKib 内运行。关闭手机页面不会停止任务；桌面应选择关闭窗口后保留后台运行。完全退出 AgentKib、休眠或关机会使远程服务不可用，没有安装系统守护进程。
+这条链路在电脑上的 AgentKib 内运行，可搭配开源手机客户端 [AgentKib Remote（iOS / Android）](https://github.com/starroyhq/agentkib-remote) 或手机浏览器使用。关闭手机页面不会停止任务；桌面应选择关闭窗口后保留后台运行。完全退出 AgentKib、休眠或关机会使远程服务不可用，没有安装系统守护进程。
 
 ## 桌面设置
 

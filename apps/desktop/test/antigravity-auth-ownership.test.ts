@@ -11,6 +11,7 @@ import {
   rmSync,
   rmdirSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -35,6 +36,7 @@ import {
 const confirm = (oldDataDir: string, dataDir: string) =>
   ({ oldDataDir, dataDir, oldDirectoryAbandoned: true, residualRiskAccepted: true }) as const;
 const executable = realpathSync(process.execPath);
+const hostSessions = { antigravityControlExecutable: () => executable };
 const uid = process.geteuid?.() ?? 501;
 const observation = (pid: number, ppid: number, path = executable) => ({
   pid,
@@ -56,11 +58,12 @@ function mockScan(
     parent === "agentkib" ? "/Applications/Renamed.app/Contents/MacOS/AgentKib" : "/bin/zsh",
   );
   const argv = ["agy", "acp", "--gemini-dir", authBase];
-  vi.spyOn(AntigravitySessions.prototype, "controlExecutable").mockReturnValue(executable);
-  vi.spyOn(nativeLaunch, "prepareAntigravityTerminalLaunch").mockResolvedValue({
-    executable,
-    check: "",
-  });
+  const verify = vi
+    .spyOn(nativeLaunch, "prepareAntigravityTerminalLaunch")
+    .mockImplementation(async (candidate) => ({
+      executable: candidate,
+      check: { executable: "/usr/bin/codesign", arguments: [] },
+    }));
   const list = vi.spyOn(macProcesses, "macProcessList").mockReturnValue(
     parent
       ? [
@@ -76,7 +79,7 @@ function mockScan(
   });
   const readArgs = vi.spyOn(macProcesses, "macProcessArguments").mockReturnValue(argv);
   onTestFinished(() => vi.restoreAllMocks());
-  return { list, observe, readArgs, child, localParent, argv };
+  return { verify, list, observe, readArgs, child, localParent, argv };
 }
 
 const ownerHash = (directory: string) => createHash("sha256").update(directory).digest("hex");
@@ -252,7 +255,7 @@ describe.skipIf(process.platform !== "darwin")(
         oldDataDir = f.primary,
         confirmation: unknown = confirm(oldDataDir, f.secondary),
       ) =>
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
           oldDataDir,
           confirmation: confirmation as ReturnType<typeof confirm>,
         });
@@ -300,7 +303,7 @@ describe.skipIf(process.platform !== "darwin")(
       expect(() => acquireAntigravityAuthLease(f.auth, f.secondary)).toThrow("session-unavailable");
       expect(() => acquireAntigravityAuthLease(f.auth, f.other)).toThrow("session-unavailable");
       await expect(
-        takeOverAntigravityAuthOwnership(f.auth, f.other, {
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.other, {
           oldDataDir: f.primary,
           confirmation: confirm(f.primary, f.secondary),
         }),
@@ -310,7 +313,9 @@ describe.skipIf(process.platform !== "darwin")(
       expect(() => acquireAntigravityAuthLease(f.auth, f.secondary)).toThrow("session-unavailable");
 
       const resume = () =>
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, { oldDataDir: f.primary });
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
+          oldDataDir: f.primary,
+        });
       await expect(resume()).rejects.toMatchObject({ scan: { status: "blocked" } });
       expect(f.entries()).toEqual([pending, f.successor].sort());
       scan.list.mockReturnValue([]);
@@ -339,7 +344,7 @@ describe.skipIf(process.platform !== "darwin")(
         });
         const signal = vi.spyOn(process, "kill");
         await expect(
-          takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
             oldDataDir: f.primary,
             confirmation: confirm(f.primary, f.secondary),
           }),
@@ -369,7 +374,7 @@ describe.skipIf(process.platform !== "darwin")(
           throw new Error("private detail");
         });
         await expect(
-          takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+          takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
             oldDataDir: f.primary,
             confirmation: confirm(f.primary, f.secondary),
           }),
@@ -381,6 +386,51 @@ describe.skipIf(process.platform !== "darwin")(
       },
     );
 
+    it.each(["AGENTKIB_ANTIGRAVITY_ACP_BIN", "PATH"])(
+      "blocks the orphan running the host's %s override in both preview and takeover",
+      async (key) => {
+        const f = fixture();
+        f.unlock();
+        rmdirSync(f.primary);
+        const ambient = path.join(f.other, "agy");
+        const configured = path.join(f.secondary, "agy");
+        writeFileSync(ambient, "ambient", { mode: 0o700 });
+        writeFileSync(configured, "runtime", { mode: 0o700 });
+        onTestFinished(() => {
+          vi.unstubAllEnvs();
+        });
+        vi.stubEnv("AGENTKIB_ANTIGRAVITY_ACP_BIN", key === "PATH" ? undefined : ambient);
+        vi.stubEnv("PATH", f.other);
+        const runtime = new AntigravitySessions(
+          { ...process.env, [key]: key === "PATH" ? f.secondary : configured },
+          () => 0,
+        );
+        const sessions = { antigravityControlExecutable: () => runtime.controlExecutable() };
+        const { child, verify } = mockScan(f.auth, "orphan");
+        child.executable = configured;
+        const blocked = { scan: { status: "blocked", processes: [{ executable: configured }] } };
+        const preview = () =>
+          previewAntigravityAuthTakeover(sessions, f.auth, f.secondary, f.primary);
+        const takeover = () =>
+          takeOverAntigravityAuthOwnership(sessions, f.auth, f.secondary, {
+            oldDataDir: f.primary,
+            confirmation: confirm(f.primary, f.secondary),
+          });
+        const display = await preview();
+        await expect(takeover()).rejects.toMatchObject(blocked);
+        expect(display).toMatchObject(blocked);
+        expect(verify.mock.calls.map(([candidate]) => candidate)).toEqual([configured, configured]);
+        expect(f.entries()).toEqual([f.owner]);
+
+        runtime.close();
+        const unavailable = { scan: { status: "unavailable" } };
+        await expect(preview()).resolves.toMatchObject(unavailable);
+        await expect(takeover()).rejects.toMatchObject(unavailable);
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(f.entries()).toEqual([f.owner]);
+      },
+    );
+
     it("previews both paths without mutating, then rescans inside the confirmed takeover", async () => {
       const f = fixture();
       f.unlock();
@@ -388,19 +438,19 @@ describe.skipIf(process.platform !== "darwin")(
       const { list } = mockScan(f.auth, "orphan");
       const candidates = list.getMockImplementation()!;
       list.mockReturnValueOnce([]);
-      await expect(previewAntigravityAuthTakeover(f.auth, f.secondary, f.primary)).resolves.toEqual(
-        {
-          oldDataDir: f.primary,
-          dataDir: f.secondary,
-          owner: ownerHash(f.primary),
-          resuming: false,
-          scan: { status: "clear", processes: [] },
-        },
-      );
+      await expect(
+        previewAntigravityAuthTakeover(hostSessions, f.auth, f.secondary, f.primary),
+      ).resolves.toEqual({
+        oldDataDir: f.primary,
+        dataDir: f.secondary,
+        owner: ownerHash(f.primary),
+        resuming: false,
+        scan: { status: "clear", processes: [] },
+      });
       expect(f.entries()).toEqual([f.owner]);
       list.mockImplementation(candidates);
       await expect(
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
           oldDataDir: f.primary,
           confirmation: confirm(f.primary, f.secondary),
         }),
@@ -419,7 +469,7 @@ describe.skipIf(process.platform !== "darwin")(
         pid === child.pid ? { ...child, ppid: observations++ === 0 ? child.ppid : 1 } : localParent,
       );
       await expect(
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
           oldDataDir: f.primary,
           confirmation: confirm(f.primary, f.secondary),
         }),
@@ -450,7 +500,7 @@ describe.skipIf(process.platform !== "darwin")(
           : ["agy", "acp", `--gemini-dir ${f.auth}`, "--gemini-dir", `${f.auth}-another`],
       );
       await expect(
-        takeOverAntigravityAuthOwnership(f.auth, f.secondary, {
+        takeOverAntigravityAuthOwnership(hostSessions, f.auth, f.secondary, {
           oldDataDir: f.primary,
           confirmation: confirm(f.primary, f.secondary),
         }),

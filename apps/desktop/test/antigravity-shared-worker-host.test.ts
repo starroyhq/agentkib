@@ -1,7 +1,16 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Writable } from "node:stream";
@@ -25,12 +34,17 @@ import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
 } from "../../../packages/backend/src/session-stream-reconciliation";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromPage,
+} from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   managedBindingHostId,
   readManagedBinding,
+  retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
 import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -350,6 +364,20 @@ function fixture(
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    tool(sessionId: string, toolCallId: string) {
+      respond({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId, status: "completed" },
+        },
+      });
+    },
+    replaceTrajectory(id: string) {
+      const file = path.join(slotDir, "conversations", id + ".db");
+      renameSync(file, file + ".previous");
+      copyFileSync(file + ".previous", file);
+    },
     permission: (sessionId: string) => {
       const toolCall = {
         sessionUpdate: "tool_call",
@@ -383,6 +411,14 @@ function fixture(
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
       return started.promise;
+    },
+    appendTrajectory(id: string) {
+      const db = new DatabaseSync(path.join(slotDir, "conversations", id + ".db"));
+      try {
+        db.exec("INSERT INTO proof VALUES(1)");
+      } finally {
+        db.close();
+      }
     },
     removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
     settings: (sessionId: string) =>
@@ -722,6 +758,7 @@ it("reopens a waiting Worker with live controls when native history would interr
   f.publish.mockImplementation((id, _type, _payload, live) => {
     if (id === sessionId && live?.status === "waiting-approval") waiting.resolve();
   });
+  f.reply(f.nativeId(sessionId), "Synthetic progress");
   f.permission(f.nativeId(sessionId));
   await waiting.promise;
   const live = await f.live(sessionId);
@@ -741,7 +778,12 @@ it("reopens a waiting Worker with live controls when native history would interr
   };
   const hub = new SessionStreamHub(
     live.runtimeBootId,
-    async () => ({ live, ...(await streamHistoryForLive(live, history)) }),
+    async () => ({
+      live,
+      ...(await streamHistoryForLive(live, history, (page) =>
+        snapshotHistoryFromPage(page, f.web.dataDir, sessionId),
+      )),
+    }),
     vi.fn(),
   );
   onTestFinished(() => hub.close());
@@ -757,6 +799,9 @@ it("reopens a waiting Worker with live controls when native history would interr
     {
       type: "snapshot",
       payload: {
+        items: expect.arrayContaining([
+          expect.objectContaining({ content: "Synthetic progress", turn_id: live.turnId }),
+        ]),
         replaceItems: false,
         preserveItemsOutsideCoverage: true,
         live: { status: "waiting-approval", approvals: [{ requestId: "900", supported: true }] },
@@ -781,6 +826,107 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
+});
+
+it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const id = f.nativeId(sessionId);
+  f.reply(id, "previous reply");
+  await f.finishTurn(sessionId);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  expect(
+    await f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "current input",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: () => {} },
+    ),
+  ).toMatchObject({ accepted: true });
+  const live = await f.live(sessionId);
+  const reopen = async () => {
+    const project = (page: unknown) => snapshotHistoryFromPage(page, f.web.dataDir, sessionId);
+    const snapshot = await streamHistoryForLive(
+      live,
+      async () => project(await f.readers.events({ sessionId, limit: 100 })),
+      project,
+    );
+    expect(snapshot.completeItems).toBe(false);
+    return snapshot.items;
+  };
+  const input = { turn_id: live.turnId, kind: "user-message", content: "current input" };
+  expect(await reopen()).toMatchObject([input]);
+  const end = Promise.withResolvers<void>();
+  f.publish.mockImplementation((key, type) => {
+    if (key === sessionId && type === "text-delta") end.resolve();
+  });
+  for (let i = 0; i < 100; i++) f.tool(id, `tool-${i}`);
+  f.reply(id, "latest reply");
+  await end.promise;
+  const items = await reopen();
+  expect(items).toHaveLength(100);
+  expect(items[0]).toMatchObject(input);
+  expect(items[1]).toMatchObject({ id: "tool-2" });
+  expect(items.at(-1)).toMatchObject({ content: "latest reply" });
+  expect(items.every((item) => item.turn_id === live.turnId)).toBe(true);
+});
+
+it("reopens a timed-out turn read-only with its last verified progress and no native replay", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const id = f.nativeId(sessionId);
+  const text = Promise.withResolvers<void>();
+  const unknown = Promise.withResolvers<void>();
+  f.publish.mockImplementation((key, type, _data, live) => {
+    if (key !== sessionId) return;
+    if (type === "text-delta") text.resolve();
+    if (live?.status === "outcome-unknown") unknown.resolve();
+  });
+  f.reply(id, "Confirmed before silence");
+  await text.promise;
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 301_000);
+  // Wake the event pump after the deadline without fabricating a prompt reply.
+  f.reply(id, "");
+  await unknown.promise;
+  clock.mockRestore();
+  const live = await f.live(sessionId);
+  expect(live).toMatchObject({
+    status: "outcome-unknown",
+    sendEnabled: false,
+    stopEnabled: false,
+    approvals: [],
+  });
+  const project = (page: unknown) => snapshotHistoryFromPage(page, f.web.dataDir, sessionId);
+  const read = async () =>
+    project(
+      await f.web.request({
+        operation: "events",
+        sessionId,
+        cursor: null,
+        limit: 100,
+        retainCursor: false,
+      }),
+    );
+  await expect(read()).rejects.toMatchObject({ reason: "session-busy" });
+  const snapshot = await streamHistoryForLive(live, read, project);
+  expect(snapshot).toMatchObject({
+    completeItems: false,
+    stateOnly: true,
+    items: expect.arrayContaining([
+      expect.objectContaining({ content: "Confirmed before silence", turn_id: live.turnId }),
+    ]),
+  });
+  expect(
+    f.writes.map((frame) => frame.method).filter((name) => name?.startsWith("session/")),
+  ).toEqual(["session/new", "session/prompt"]);
 });
 
 it("never substitutes live controls for another turn, an idle session or an unverified read", async () => {
@@ -811,6 +957,171 @@ it("never substitutes live controls for another turn, an idle session or an unve
       }),
     ).rejects.toBe(error);
   }
+});
+
+it("does not detach a resident idle Worker on every subscription poll and rechecks native evidence", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  const cache = new SessionSnapshotHistory();
+  const version = async () => {
+    const provider = f.web.sessionProviders.require("antigravity");
+    return provider.snapshotHistoryVersion?.(sessionId, await f.live(sessionId), 0n) ?? null;
+  };
+  const read = () =>
+    cache.read(sessionId, version, async () =>
+      snapshotHistoryFromPage(
+        await f.web.request({
+          operation: "events",
+          sessionId,
+          cursor: null,
+          limit: 100,
+          retainCursor: false,
+        }),
+        f.web.dataDir,
+        sessionId,
+      ),
+    );
+  expect(await version()).toBeNull();
+  await f.finishTurn(sessionId);
+  const first = await read();
+  expect(first.items).toMatchObject([{ content: "Stored shared reply" }]);
+  for (let n = 0; n < 4; n++) expect(await read()).toEqual(first);
+  const loads = () => f.writes.filter((frame) => frame.method === "session/load");
+  expect(loads()).toHaveLength(1);
+  f.appendTrajectory(nativeId);
+  await read();
+  expect(loads()).toHaveLength(2);
+  f.removeTrajectory(nativeId);
+  await expect(read()).rejects.toThrow("session-unavailable");
+  expect(loads()).toHaveLength(2);
+});
+
+it("invalidates idle history on revision, launch or database identity changes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const provider = f.web.sessionProviders.require("antigravity");
+  const version = (snapshot = live) => provider.snapshotHistoryVersion!(sessionId, snapshot, 0n);
+  const initial = version();
+  expect(initial).toEqual(expect.any(String));
+  expect(version({ ...live, revision: live.revision + 1 })).toBeNull();
+
+  const launch = vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(42);
+  expect(version()).toBeNull();
+  launch.mockRestore();
+  expect(version()).toBe(initial);
+
+  f.replaceTrajectory(f.nativeId(sessionId));
+  expect(version()).toBeNull();
+});
+
+it("rejects the prior idle snapshot when the original binding is retired", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const provider = f.web.sessionProviders.require("antigravity");
+  const version = () => provider.snapshotHistoryVersion!(sessionId, live, 0n);
+  expect(version()).toEqual(expect.any(String));
+  const current = f.binding(sessionId);
+  if (current.status !== "active") throw new Error("Expected active binding");
+  expect(retireManagedBinding(f.web.dataDir, current.binding).status).toBe("retired");
+  expect(version).toThrow("session-unavailable");
+});
+
+it.each([false, true])(
+  "rechecks the first dispatch after an overlapping idle replay (revoked=%s)",
+  async (revoked) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { runtimeBootId, revision } = await f.live(sessionId);
+    const started = f.holdNextLoad();
+    const reading = f.readers.events({ sessionId, limit: 10 });
+    const release = await started;
+    const revalidate = vi.fn();
+    const pending = f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "dispatch during replay",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+    // The synthetic transport still holds this session while the host handles another one.
+    const other = await f.create();
+    expect(other.accepted).toBe(true);
+    expect(revalidate).not.toHaveBeenCalled();
+    if (revoked)
+      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+        "session-open-elsewhere",
+      );
+    release();
+    await reading;
+    const result = await pending;
+    expect(result).toMatchObject(
+      revoked
+        ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
+        : { accepted: true },
+    );
+    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
+    expect(
+      f.writes.filter(
+        (frame) =>
+          frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId),
+      ),
+    ).toHaveLength(revoked ? 1 : 2);
+    if (!revoked) await f.finishTurn(sessionId);
+    await f.finishTurn(other.sessionId);
+  },
+);
+
+it("refuses a stalled replay before dispatch and never sends when it later completes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const started = f.holdNextLoad();
+  const reading = f.readers.events({ sessionId, limit: 10 });
+  const release = await started;
+  const revalidate = vi.fn();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pending = f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "stalled replay",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+    await vi.advanceTimersByTimeAsync(251);
+    await expect(pending).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation-busy",
+    });
+  } finally {
+    vi.useRealTimers();
+    release();
+    await reading;
+  }
+  expect(revalidate).not.toHaveBeenCalled();
+  expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
 });
 
 it("dispatches the first task to B after its history refresh restores the same control state", async () => {

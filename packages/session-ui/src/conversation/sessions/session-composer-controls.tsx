@@ -466,6 +466,8 @@ export function SessionComposerControls({
       ? currentUsageSettings?.current.maxContextTokens
       : undefined;
 
+  // Catalog role projection may rebuild the provider object on every render.
+  const usageKind = registeredSettings?.contextUsage;
   const applySettings = useCallback(
     (value: SessionSettings, fromLive = false) => {
       if (value.sessionId !== selected) return;
@@ -481,7 +483,7 @@ export function SessionComposerControls({
         if (desktop || !fromLive || previous?.value.sessionId !== value.sessionId)
           return { ...source, value };
         const registered = value.provider ?? previous.value.provider;
-        const usageSource = registered?.contextUsage ?? registeredSettings?.contextUsage;
+        const usageSource = registered?.contextUsage ?? usageKind;
         const keepHistory =
           previous.value.usage?.historical &&
           (usageSource !== "last-request" || previous.value.revision === value.revision);
@@ -496,15 +498,7 @@ export function SessionComposerControls({
         };
       });
     },
-    [
-      client,
-      desktop,
-      registeredSettings,
-      historyScope,
-      rememberRead,
-      selected,
-      settingsExecutionScope,
-    ],
+    [client, desktop, usageKind, historyScope, rememberRead, selected, settingsExecutionScope],
   );
 
   const loadContext = useCallback(

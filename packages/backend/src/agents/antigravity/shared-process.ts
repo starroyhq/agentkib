@@ -84,7 +84,8 @@ export class AntigravityHistoryBusy extends AcpUndispatchedError {
 
 type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
-  turnUncertain?: true;
+  turnUncertain?: string;
+  turnItems?: (turnId: string) => Record<string, unknown>[];
   loading?: (event: AcpEvent) => void;
   restored?: (
     value: unknown,
@@ -384,11 +385,14 @@ export class AntigravitySharedProcess {
       });
     reference.readHistory = (verify) =>
       change(async () => {
-        if (reference.turnUncertain) throw new AcpUndispatchedError("session-busy");
-        const prompt = connection.client.activePromptId(id);
+        const prompt = reference.turnUncertain ?? connection.client.activePromptId(id);
         if (prompt !== undefined) {
           verify();
-          throw new ActiveTurnHistoryBusy(String(prompt));
+          throw new ActiveTurnHistoryBusy(
+            String(prompt),
+            reference.turnUncertain !== undefined,
+            reference.turnItems,
+          );
         }
         await this.#request(connection, () => connection.client.closeSession(id, verify));
         try {
@@ -420,6 +424,9 @@ export class AntigravitySharedProcess {
           connection.client.transportOpen &&
           connection.refs.get(id) === reference
         );
+      },
+      onTurnItems: (read: NonNullable<Reference["turnItems"]>) => {
+        reference.turnItems = read;
       },
       onRestored: (callback: NonNullable<Reference["restored"]>) => {
         reference.restored = callback;
@@ -547,7 +554,7 @@ export class AntigravitySharedProcess {
         if (sessionId) {
           const reference = connection.refs.get(sessionId);
           if (reference && event.type === "request-unknown" && event.method === "session/prompt")
-            reference.turnUncertain = true;
+            reference.turnUncertain = String(event.id);
           try {
             (reference?.loading ?? reference?.onEvent)?.(event);
           } catch {

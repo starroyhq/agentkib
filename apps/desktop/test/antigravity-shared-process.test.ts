@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { streamHistoryForLive } from "../../../packages/backend/src/session-stream-reconciliation";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
@@ -466,6 +467,41 @@ it("keeps login and idle retirement fenced after a written prompt times out", as
   await expect(a.prompt("do not replay the prior write")).rejects.toMatchObject({
     reason: "session-unavailable",
   });
+  const verified = vi.fn();
+  const read = async () => {
+    await f.processOwner.history({
+      ...f.target("A"),
+      slotId: a.lease.slotId,
+      beforeDispatch: verified,
+    });
+    return { items: [], completeItems: true };
+  };
+  const live = {
+    turnId: String(request),
+    status: "outcome-unknown",
+    reason: "control-outcome-unconfirmed",
+    sendEnabled: false,
+    stopEnabled: false,
+    approvals: [],
+  };
+  await expect(streamHistoryForLive(live, read)).resolves.toMatchObject({
+    stateOnly: true,
+    completeItems: false,
+  });
+  expect(verified).toHaveBeenCalledOnce();
+  for (const change of [
+    { turnId: "other" },
+    { status: "running" },
+    { sendEnabled: true },
+    { stopEnabled: true },
+    { approvals: [{}] },
+    { reason: "unrelated" },
+  ]) {
+    await expect(streamHistoryForLive({ ...live, ...change }, read)).rejects.toMatchObject({
+      reason: "session-busy",
+    });
+  }
+  expect(f.frames.map((frame) => frame.method)).not.toContain("session/close");
   await a.restart();
   await a.close();
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);

@@ -326,6 +326,15 @@ export class AntigravityManagedRunner {
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
     runner.#cli = true;
+    attached.onTurnItems((turnId) => {
+      if (!runner?.connected || runner.#turnId !== turnId) return [];
+      const items = [...runner.#items.values()].filter((item) => item.turn_id === turnId);
+      if (items.length <= 100) return items;
+      // Keep the opening input as the turn boundary when the oldest updates roll off.
+      const input = items.find((item) => item.kind === "user-message");
+      const recent = items.slice(-100);
+      return input && !recent.includes(input) ? [input, ...recent.slice(1)] : recent;
+    });
     attached.onRestored(async (value, configure) => {
       if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
       await runner.#restoreSharedSettings(value, configure);

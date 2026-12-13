@@ -664,6 +664,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
   }
 
+  snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
+    return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
+  }
+
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
@@ -1111,6 +1115,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("unsupported-setting-clear");
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
       throw new Error("stale-or-disabled-control");
+    // Wait only for the replay already borrowing this session. Recheck the target before claim.
+    if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
     if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
       throw new Error("control-outcome-unconfirmed");
     const target =

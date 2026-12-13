@@ -944,6 +944,7 @@ export function SessionDirectory({
         selectedSessionId={selectedId}
         workerCandidateSessions={ownerLeadGroup?.sessions ?? []}
         dropState={workerDrop.drawerDropState}
+        dropRefusal={workerDrop.dropRefusal}
         operationBusy={workerDrop.operationBusy}
         transientOverTenNotice={workerDrop.transientOverTenNotice}
         statusRevision={drawerStatusRevision}

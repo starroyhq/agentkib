@@ -337,6 +337,100 @@ function toolOutput(text: string) {
   return [{ type: "content", content: { type: "text", text } }];
 }
 
+it.each([
+  { firstAt: 40_000, later: "ab", expected: "timeout" },
+  { firstAt: 100_000, later: "ab", expected: "timeout" },
+  { firstAt: 100_000, later: "abc", expected: "response" },
+])(
+  "tracks tool output across approval (ab at $firstAt, then $later → $expected)",
+  async ({ firstAt, later, expected }) => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    onTestFinished(() => now.mockRestore());
+    const f = peer();
+    await f.start("A");
+    const a = await f.client.prompt("A", "A");
+    const report = async (time: number, text: string) => {
+      now.mockReturnValue(time);
+      f.update("A", time === 0 ? "tool_call" : "tool_call_update", {
+        toolCallId: "X",
+        status: "in_progress",
+        content: toolOutput(text),
+      });
+      expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+    };
+    await report(0, "a");
+    if (firstAt === 40_000) await report(firstAt, "ab");
+    now.mockReturnValue(50_000);
+    f.update("A", "tool_call", { toolCallId: "Y" });
+    f.permission(21n, "A", "Y");
+    await f.client.nextEvent();
+    expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 21n });
+    if (firstAt === 100_000) await report(firstAt, "ab");
+    now.mockReturnValue(400_000);
+    await f.client.respondPermission(21n, "allow", undefined, "A");
+    await report(690_000, later);
+    now.mockReturnValue(700_001);
+    f.reply(a, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject(
+      expected === "timeout"
+        ? { type: "request-unknown", id: a, reason: "timeout" }
+        : { type: "response", id: a },
+    );
+  },
+);
+
+it.each([1, 2])(
+  "remembers tool status while B expires (pending approvals on A: %i)",
+  async (count) => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    onTestFinished(() => now.mockRestore());
+    const f = peer();
+    await f.start("A", "B");
+    const a = await f.client.prompt("A", "A");
+    const b = await f.client.prompt("B", "B");
+    f.update("A", "tool_call", { toolCallId: "X", status: "pending" });
+    await f.client.nextEvent();
+    now.mockReturnValue(50_000);
+    for (const id of [21n, 22n].slice(0, count)) {
+      f.update("A", "tool_call", { toolCallId: String(id) });
+      f.permission(id, "A", String(id));
+      await f.client.nextEvent();
+      expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id });
+    }
+    const running = { toolCallId: "X", status: "in_progress" };
+    now.mockReturnValue(100_000);
+    f.update("A", "tool_call_update", running);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+    now.mockReturnValue(300_001);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "request-unknown",
+      id: b,
+      reason: "timeout",
+    });
+    now.mockReturnValue(400_000);
+    await f.client.respondPermission(21n, "allow", undefined, "A");
+    if (count === 2) {
+      // Reading past the first answer's window must not expire A while the second is pending.
+      now.mockReturnValue(700_001);
+      f.update("A", "usage_update");
+      expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+      now.mockReturnValue(800_000);
+      await f.client.respondPermission(22n, "allow", undefined, "A");
+    }
+    const answeredAt = performance.now();
+    now.mockReturnValue(answeredAt + 290_000);
+    f.update("A", "tool_call_update", running);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+    now.mockReturnValue(answeredAt + 300_001);
+    f.reply(a, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "request-unknown",
+      id: a,
+      reason: "timeout",
+    });
+  },
+);
+
 it("renews only the running tool's prompt on growing output, including partial updates", async () => {
   const now = vi.spyOn(performance, "now").mockReturnValue(0);
   onTestFinished(() => {

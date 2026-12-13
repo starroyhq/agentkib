@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { AcpCompactionState } from "./antigravity-acp";
+import { sharedMessageId } from "./shared-messages";
 import { acpObject, acpTimestamp, stringifyAcpJson } from "../../acp-json";
 import {
   ACP_WORKER_REPORT_MESSAGE_ID_LIMIT,
@@ -434,6 +435,7 @@ function merge(
 export function parseAntigravityReplay(
   updates: Record<string, unknown>[],
   deadline = performance.now() + 15_000,
+  messageScope?: string,
 ): AntigravityReplay {
   const parsed = empty(),
     tools = new Map<string, Tool>(),
@@ -463,7 +465,11 @@ export function parseAntigravityReplay(
       }
       if (messageId !== null || lastHadId) {
         const chunk = empty();
-        pushContent(chunk, id, eventKind, role, update.content);
+        const address =
+          messageScope && messageId?.trim()
+            ? sharedMessageId(messageScope, eventKind, messageId)
+            : id;
+        pushContent(chunk, address, eventKind, role, update.content);
         merge(parsed, messages, messageId, chunk);
       } else pushContent(parsed, id, eventKind, role, update.content);
       lastHadId = messageId !== null;

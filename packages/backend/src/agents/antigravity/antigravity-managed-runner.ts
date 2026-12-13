@@ -12,6 +12,7 @@ import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
+import { SharedTurnMessages } from "./shared-messages";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
@@ -105,6 +106,8 @@ export { antigravityTurnFailure } from "./antigravity-turn-failure";
 export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
+  #sharedMessageScope?: string;
+  #sharedTurn?: SharedTurnMessages;
   #sharedClose?: Promise<unknown>;
   #releaseSharedLease?: () => void;
   #configOptions: JsonRecord[] = [];
@@ -328,12 +331,7 @@ export class AntigravityManagedRunner {
     runner.#cli = true;
     attached.onTurnItems((turnId) => {
       if (!runner?.connected || runner.#turnId !== turnId) return [];
-      const items = [...runner.#items.values()].filter((item) => item.turn_id === turnId);
-      if (items.length <= 100) return items;
-      // Keep the opening input as the turn boundary when the oldest updates roll off.
-      const input = items.find((item) => item.kind === "user-message");
-      const recent = items.slice(-100);
-      return input && !recent.includes(input) ? [input, ...recent.slice(1)] : recent;
+      return runner.#sharedTurn?.turnId === turnId ? runner.#sharedTurn.snapshot().items : [];
     });
     attached.onRestored(async (value, configure) => {
       if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
@@ -423,6 +421,10 @@ export class AntigravityManagedRunner {
 
   observeSharedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
+  }
+
+  bindSharedMessages(scope: string | undefined) {
+    this.#sharedMessageScope = scope;
   }
 
   get pendingHistory(): Promise<unknown> | undefined {
@@ -791,6 +793,13 @@ export class AntigravityManagedRunner {
         ...(reporting ? { worker_report_request_id: reporting.requestId } : {}),
       };
       this.#items.set(String(item.id), item);
+      if (this.#shared)
+        this.#sharedTurn = new SharedTurnMessages(
+          this.#turnId,
+          this.#sharedMessageScope,
+          item,
+          (messageId) => this.#items.has(messageId),
+        );
       this.#reason = null;
       this.invalidateSettingsScope();
     } catch (error) {
@@ -1030,7 +1039,8 @@ export class AntigravityManagedRunner {
         previousCompacting !== this.#updates.liveCompactions.size > 0
       )
         this.#settingsRevisionFloor = this.#revision;
-      this.#publishSnapshot();
+      this.#publishSnapshot(outcome !== undefined);
+      if (outcome !== undefined) this.#sharedTurn = undefined;
       const recovery =
         outcome !== undefined && this.#recoveringHistory && this.recoverHistory
           ? this.#recoverNativeHistory(this.recoverHistory)
@@ -1074,6 +1084,7 @@ export class AntigravityManagedRunner {
     if (!replay && ++this.#updateCount > MAX_UPDATES)
       throw new Error("too many Antigravity ACP updates");
     const turn = this.#reportableTurn;
+    if (!replay && this.#turnId) this.#sharedTurn?.observe(update);
     if (!replay && turn?.prompt) {
       turn.prompt.observe(update);
       turn.nativeStart(turn.prompt.match());
@@ -1136,15 +1147,16 @@ export class AntigravityManagedRunner {
         ephemeral: nativeId.startsWith("live:"),
       };
       this.#items.set(nativeId, item);
+      const display = this.#sharedTurn?.add(item, update.messageId) ?? item;
       if (text)
         this.publish?.(
           "text-delta",
           {
-            itemId: nativeId,
+            itemId: display.id,
             turnId: item.turn_id,
             text,
             offset: previous.length,
-            ephemeral: item.ephemeral,
+            ephemeral: display.ephemeral,
           },
           this.snapshot(),
         );
@@ -1165,8 +1177,9 @@ export class AntigravityManagedRunner {
       const id =
         typeof update.messageId === "string"
           ? update.messageId
-          : `live:${this.#turnId ?? this.#completedTurn ?? "unknown"}:user`;
-      const previous = this.#items.get(id);
+          : `live:${this.#turnId ?? this.#completedTurn ?? "unknown"}:${this.#shared ? "echo" : "user"}`;
+      const prior = this.#items.get(id);
+      const previous = this.#shared && prior?.turn_id !== this.#turnId ? undefined : prior;
       const item = {
         id,
         kind: "user-message",
@@ -1180,6 +1193,7 @@ export class AntigravityManagedRunner {
           : {}),
       };
       this.#items.set(id, item);
+      this.#sharedTurn?.add(item, update.messageId);
       if (typeof update.messageId !== "string") this.#legacyMessageIndex += 1;
     }
     if (["tool_call", "tool_call_update"].includes(String(update.sessionUpdate))) {
@@ -1198,7 +1212,7 @@ export class AntigravityManagedRunner {
         this.#toolStartedAt.set(update.toolCallId, Date.now());
       const rawName = [call.title, call.name, call.kind].find(visible);
       const toolName = rawName ? sanitizeHandoffExport(rawName, "markdown").slice(0, 512) : "tool";
-      this.#items.set(update.toolCallId, {
+      const tool = {
         id: update.toolCallId,
         kind: "tool-summary",
         turn_id: this.#turnId ?? this.#completedTurn,
@@ -1208,7 +1222,9 @@ export class AntigravityManagedRunner {
         attachment_count: 0,
         truncated: false,
         ephemeral: true,
-      });
+      };
+      this.#items.set(update.toolCallId, tool);
+      this.#sharedTurn?.add(tool);
       this.#legacyMessageIndex += 1;
     }
   }
@@ -1348,16 +1364,22 @@ export class AntigravityManagedRunner {
     this.invalidateSettingsScope();
   }
 
-  #publishSnapshot(): void {
+  #publishSnapshot(terminal = false): void {
     const completeItems = this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
     if (this.#hasCompleteNativeHistory && !completeItems) this.#historySyncPending = true;
     const snapshot = this.snapshot();
-    const items = [...this.#items.values()];
+    const turn = terminal ? this.#completedTurn : this.#turnId;
+    const active =
+      this.#sharedTurn && this.#sharedTurn.turnId === turn
+        ? this.#sharedTurn.snapshot()
+        : undefined;
+    const items = this.#shared ? (active?.items ?? []) : [...this.#items.values()];
     this.publish?.(
       "snapshot",
       {
         live: snapshot,
         items: completeItems ? items : items.slice(-100),
+        ...(active?.replaceItemIds.length && { replaceItemIds: active.replaceItemIds }),
         replaceItems: true,
         preserveItemsOutsideCoverage: true,
         completeItems,

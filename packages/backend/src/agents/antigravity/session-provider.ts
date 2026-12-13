@@ -67,6 +67,7 @@ import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions } from "./session-options";
 import { AntigravitySharedBindings } from "./shared-binding";
+import { sharedMessageScope } from "./shared-messages";
 import {
   AntigravityTargets,
   currentRunner,
@@ -525,6 +526,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         runner.observeSharedTurn(this.host.observeTurn(created));
       }
       const { version, verify } = await this.#promptAdmission(nativeId, !binding, binding);
+      if (binding)
+        runner.bindSharedMessages(sharedMessageScope(binding, version.cliDatabaseIdentity));
       record = {
         runner,
         nativeId,
@@ -1086,6 +1089,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     try {
       await this.#checkWritable(true, shared);
       const idleCliVersion = verifyAttachment();
+      if (shared)
+        runner.bindSharedMessages(sharedMessageScope(binding, idleCliVersion.cliDatabaseIdentity));
       record = {
         nativeId,
         workspaceId,

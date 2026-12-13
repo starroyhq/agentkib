@@ -2,21 +2,23 @@ import { performance } from "node:perf_hooks";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import type { AntigravitySession } from "./antigravity-sessions";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
+type HistorySession = AntigravitySession & { messageScope?: string };
 export interface AntigravityHistory {
   executable(): string;
-  resolve(nativeRef: string, deadline: number, workspace?: string): Promise<AntigravitySession>;
+  resolve(nativeRef: string, deadline: number, workspace?: string): Promise<HistorySession>;
   replay(
     nativeRef: string,
     deadline: number,
     workspace: string | undefined,
     preserveCursorSource: boolean,
-  ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }>;
+  ): Promise<{ session: HistorySession; updates: Record<string, unknown>[] }>;
 }
 interface Snapshot {
   id: bigint;
   executable: string;
   nativeRef: string;
   workspace: string;
+  messageScope?: string;
   created: number;
   bytes: number;
   events: ConversationEvent[];
@@ -117,14 +119,15 @@ export class AntigravityPaging {
           snapshot.executable === executable &&
           snapshot.nativeRef === nativeRef,
       );
-      if (
-        snapshot &&
-        (await this.history.resolve(nativeRef, deadline, workspace)).workspace ===
-          snapshot.workspace
-      ) {
-        const result = page(snapshot.events, snapshot.warnings, position.end, limit, snapshot.id);
-        check();
-        return result;
+      if (snapshot) {
+        const current = await this.history.resolve(nativeRef, deadline, workspace);
+        if (current.messageScope !== snapshot.messageScope)
+          throw new Error("Invalid Antigravity event cursor");
+        if (current.workspace === snapshot.workspace) {
+          const result = page(snapshot.events, snapshot.warnings, position.end, limit, snapshot.id);
+          check();
+          return result;
+        }
       }
     }
     const { session, updates } = await this.history.replay(
@@ -133,7 +136,7 @@ export class AntigravityPaging {
         workspace,
         position.type !== "latest",
       ),
-      parsed = parseAntigravityReplay(updates, deadline);
+      parsed = parseAntigravityReplay(updates, deadline, session.messageScope);
     check();
     const end = position.type === "latest" ? BigInt(parsed.events.length) : position.end;
     if (position.type === "legacy") {
@@ -163,6 +166,7 @@ export class AntigravityPaging {
       executable: this.history.executable(),
       nativeRef: session.id,
       workspace: session.workspace,
+      messageScope: session.messageScope,
       created: performance.now(),
       bytes,
       events: parsed.events,

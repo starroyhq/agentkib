@@ -4,41 +4,80 @@ export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");
 }
 
+function activeAcpTurn(state: Live | ApiError | undefined, id: string): state is Live {
+  return (
+    !!state &&
+    !(state instanceof ApiError) &&
+    state.sessionId === id &&
+    state.executionMode === "acp-managed" &&
+    !!state.runtimeBootId &&
+    !!state.turnId &&
+    (state.status === "running" || state.status === "waiting-approval") &&
+    !state.sendEnabled &&
+    !state.cancelling &&
+    !state.reconciliation &&
+    !state.ownershipReason
+  );
+}
+
+function pendingPermission(state: Live, item: Live["approvals"][number]) {
+  return (
+    item.supported && item.method === "session/request_permission" && item.turnId === state.turnId
+  );
+}
+
+function hasApproval(state: Live, requestId: string | number) {
+  return state.approvals.some(
+    (item) => item.requestId === requestId && pendingPermission(state, item),
+  );
+}
+
 export function matchesPendingApproval(
   current: Live | undefined,
   fresh: Live | ApiError,
   id: string,
+  trigger?: Live,
 ) {
   return (
-    !(fresh instanceof ApiError) &&
-    current?.sessionId === id &&
-    fresh.sessionId === id &&
-    !!fresh.runtimeBootId &&
+    activeAcpTurn(current, id) &&
+    activeAcpTurn(fresh, id) &&
     current.runtimeBootId === fresh.runtimeBootId &&
-    fresh.executionMode === "acp-managed" &&
-    current.executionMode === fresh.executionMode &&
+    current.turnId === fresh.turnId &&
     current.status === "waiting-approval" &&
     fresh.status === "waiting-approval" &&
-    !!fresh.turnId &&
-    current.turnId === fresh.turnId &&
-    [current, fresh].every(
-      (live) =>
-        !live.sendEnabled && !live.cancelling && !live.reconciliation && !live.ownershipReason,
-    ) &&
+    (!trigger ||
+      (trigger.runtimeBootId === fresh.runtimeBootId && trigger.turnId === fresh.turnId)) &&
     fresh.approvals.some(
       (approval) =>
-        approval.method === "session/request_permission" &&
-        approval.supported &&
-        approval.turnId === fresh.turnId &&
-        current.approvals.some(
-          (previous) =>
-            previous.supported &&
-            previous.method === approval.method &&
-            previous.requestId === approval.requestId &&
-            previous.turnId === approval.turnId,
-        ),
+        pendingPermission(fresh, approval) &&
+        hasApproval(current, approval.requestId) &&
+        (!trigger || hasApproval(trigger, approval.requestId)),
     )
   );
+}
+
+// An active turn cannot replay history. A later approval can trigger one fresh
+// verification, but a stream update alone never authorizes either control.
+export function watchForPendingApproval(
+  state: Live | ApiError,
+  id: string,
+  recheck: (trigger: Live) => void,
+) {
+  if (!activeAcpTurn(state, id)) return;
+  return (current: Live | undefined) => {
+    if (
+      activeAcpTurn(current, id) &&
+      current.runtimeBootId === state.runtimeBootId &&
+      current.turnId === state.turnId &&
+      current.status === "waiting-approval" &&
+      current.approvals.some(
+        (item) =>
+          pendingPermission(current, item) &&
+          (state.status === "running" || hasApproval(state, item.requestId)),
+      )
+    )
+      recheck(current);
+  };
 }
 
 export function isBusyRead(error: unknown): boolean {

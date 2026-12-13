@@ -55,7 +55,7 @@ Update from 0.39.0 as usual. On macOS, reopen your existing Antigravity session 
 
 When creating an Antigravity session, choose the model first. The available reasoning efforts depend on the model. If your first message was rejected because the model did not support the selected effort, choose an available level before sending again.
 
-While Antigravity is waiting for approval, the turn’s response timer pauses. You can reopen the session in AgentKib to handle a pending request. For file reads, check the path on the card, then allow the read once or deny it. If the connection was already lost before the update, check the last turn’s status before sending again.
+While Antigravity is waiting for approval, the turn’s response timer pauses. If the history temporarily fails to load, stay in the session. When an approval request arrives, AgentKib automatically rechecks whether you can respond or stop the turn. You can reopen the session in AgentKib to handle a pending request. For file reads, check the path on the card, then allow the read once or deny it. If the connection was already lost before the update, check the last turn’s status before sending again.
 
 <a id="updating-to-0390"></a>
 
@@ -292,7 +292,7 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 新建 Antigravity 会话时请先选模型。可选的推理强度会随模型变化。如果此前首条消息因模型不支持所选强度而被拒绝，请重新选择可用档位后再发送。
 
-Antigravity 等待审批时会暂停本轮响应计时。重新打开会话后，可在 AgentKib 中继续处理待审批请求。遇到文件读取请求，先核对卡片上的路径，再选择允许一次或拒绝。如果升级前连接已经中断，请先核对上一轮结果，再决定是否重发。
+Antigravity 等待审批时会暂停本轮响应计时。若历史暂时读取失败，可留在当前会话。收到审批请求时，AgentKib 会自动核验能否处理审批或停止本轮。重新打开会话后，可在 AgentKib 中继续处理待审批请求。遇到文件读取请求，先核对卡片上的路径，再选择允许一次或拒绝。如果升级前连接已经中断，请先核对上一轮结果，再决定是否重发。
 
 <a id="更新至-0390"></a>
 

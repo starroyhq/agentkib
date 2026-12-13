@@ -74,7 +74,10 @@ import { AGENT_LABELS } from "@/core/agents";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
-import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
+import {
+  AGENT_ACCOUNT_PROFILES,
+  loginRefusalAgent,
+} from "@/features/settings/agent-account-login-reasons";
 import { useAgentAccountLogin } from "@/features/settings/useAgentAccountLogin";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { cn } from "cn";
@@ -111,7 +114,7 @@ export interface NewSessionComposerProps {
   onAddWorkspace: () => Promise<string | undefined>;
   /** Local sessions used to enforce running-session hard blocks before inline login. */
   sessions?: readonly ConversationSessionSummary[];
-  onOpenSettings: () => void;
+  onOpenSettings: (target?: "tools-accounts") => void;
 }
 
 /**
@@ -445,7 +448,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     targetAgent: NonNullable<typeof loginFailureAgent>,
     runningCount: number,
   ) => {
-    const isApp = targetAgent === "deepseek-harness";
+    const isApp = AGENT_ACCOUNT_PROFILES[targetAgent].launcher === "application";
     const label = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
     const blocked = runningCount > 0;
     return (
@@ -524,7 +527,14 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {unavailableLoginAgent &&
             renderInlineAccountLogin(unavailableLoginAgent, unavailableLoginRunningCount)}
-          <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={onOpenSettings}>
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto p-0 text-xs"
+            onClick={() =>
+              unavailableLoginAgent ? onOpenSettings("tools-accounts") : onOpenSettings()
+            }
+          >
             {agentNotInstalled ? tr("settings.section.tools") : copy.openSettings}
           </Button>
         </div>

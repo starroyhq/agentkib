@@ -23,6 +23,7 @@ import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provid
 import { useConversationCatalog } from "@/features/sessions/conversation-catalog";
 import { cn } from "cn";
 import {
+  AGENT_ACCOUNT_PROFILES,
   AGENT_ACCOUNT_PROVIDERS,
   hasDesktopAgentAccount,
   resolveAccountActionState,
@@ -179,7 +180,8 @@ function AgentAccountRow({
   onSignIn: (trigger?: HTMLElement) => void;
 }) {
   const { tr } = useI18n();
-  const isApp = agent === "deepseek-harness";
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
+  const isApp = profile.launcher === "application";
   const badge = statusPresentation(agent, status, loading, failed, tr);
   const subtext = rowSubtext(agent, status, actionState, tr);
   const blocked = actionState.kind === "blocked-running";
@@ -272,7 +274,8 @@ function statusPresentation(
       className: "border-border bg-muted/50 text-muted-foreground",
     };
   }
-  if (agent === "antigravity" && status.authRoot) {
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
+  if (profile.supportsAuthRoot && status.authRoot) {
     if (!status.authRoot.present) {
       return {
         label: tr("settings.accounts.state.authRootMissing"),
@@ -312,11 +315,8 @@ function statusPresentation(
       };
     case "unsupported":
       return {
-        label:
-          agent === "deepseek-harness"
-            ? tr("settings.accounts.state.managedInApp")
-            : tr("settings.accounts.state.checkInTerminal"),
-        Icon: agent === "deepseek-harness" ? ExternalLink : TerminalSquare,
+        label: tr(profile.unsupportedStateKey),
+        Icon: profile.launcher === "application" ? ExternalLink : TerminalSquare,
         spin: false,
         className: "border-border bg-muted/50 text-muted-foreground",
       };
@@ -351,6 +351,7 @@ function rowSubtext(
   actionState: ReturnType<typeof resolveAccountActionState>,
   tr: ReturnType<typeof useI18n>["tr"],
 ): string | undefined {
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
   if (actionState.kind === "disabled-policy") {
     return tr("settings.accounts.hint.disabled");
   }
@@ -358,12 +359,10 @@ function rowSubtext(
     return blockingDescription(actionState.reason, actionState.count, tr);
   }
   if (actionState.kind === "unavailable") {
-    if (agent === "deepseek-harness") return tr("settings.accounts.hint.appUnavailable");
-    if (agent === "antigravity") return tr("settings.accounts.hint.antigravityUnavailable");
-    return tr("settings.accounts.hint.cliUnavailable");
+    return tr(profile.unavailableHintKey);
   }
-  if (agent === "antigravity") {
-    return tr("settings.accounts.hint.antigravityTerminal");
+  if (profile.idleHintKey) {
+    return tr(profile.idleHintKey);
   }
   if (status?.state === "external") {
     return tr("settings.accounts.hint.external");

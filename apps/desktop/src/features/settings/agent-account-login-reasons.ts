@@ -8,6 +8,65 @@ export const AGENT_ACCOUNT_PROVIDERS: readonly LocalAgentAccountProvider[] = [
   "deepseek-harness",
 ];
 
+export type AgentAccountProfile = {
+  /** Whether official sign-in opens a system terminal or a standalone desktop application. */
+  launcher: "terminal" | "application";
+  /** Whether status may carry an auth-root directory projection. */
+  supportsAuthRoot: boolean;
+  /** Whether keeping the official terminal process open blocks host task dispatch. */
+  terminalExcludesHost: boolean;
+  /** Message key shown when the backend reports status.state === "unsupported". */
+  unsupportedStateKey:
+    | "settings.accounts.state.checkInTerminal"
+    | "settings.accounts.state.managedInApp";
+  /** Message key shown when loginAvailable is false without an active running guard. */
+  unavailableHintKey:
+    | "settings.accounts.hint.cliUnavailable"
+    | "settings.accounts.hint.antigravityUnavailable"
+    | "settings.accounts.hint.appUnavailable";
+  /** Optional standing hint shown while the provider is idle and available. */
+  idleHintKey?: "settings.accounts.hint.antigravityTerminal";
+};
+
+export const AGENT_ACCOUNT_PROFILES: Record<LocalAgentAccountProvider, AgentAccountProfile> = {
+  codex: {
+    launcher: "terminal",
+    supportsAuthRoot: false,
+    terminalExcludesHost: false,
+    unsupportedStateKey: "settings.accounts.state.checkInTerminal",
+    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+  },
+  "claude-code": {
+    launcher: "terminal",
+    supportsAuthRoot: false,
+    terminalExcludesHost: false,
+    unsupportedStateKey: "settings.accounts.state.checkInTerminal",
+    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+  },
+  devin: {
+    launcher: "terminal",
+    supportsAuthRoot: false,
+    terminalExcludesHost: false,
+    unsupportedStateKey: "settings.accounts.state.checkInTerminal",
+    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+  },
+  antigravity: {
+    launcher: "terminal",
+    supportsAuthRoot: true,
+    terminalExcludesHost: true,
+    unsupportedStateKey: "settings.accounts.state.checkInTerminal",
+    unavailableHintKey: "settings.accounts.hint.antigravityUnavailable",
+    idleHintKey: "settings.accounts.hint.antigravityTerminal",
+  },
+  "deepseek-harness": {
+    launcher: "application",
+    supportsAuthRoot: false,
+    terminalExcludesHost: false,
+    unsupportedStateKey: "settings.accounts.state.managedInApp",
+    unavailableHintKey: "settings.accounts.hint.appUnavailable",
+  },
+};
+
 const ACCOUNT_PROVIDER_SET = new Set<string>(AGENT_ACCOUNT_PROVIDERS);
 
 export function isAgentAccountProvider(agent: string): agent is LocalAgentAccountProvider {

@@ -247,8 +247,13 @@ export function WorkbenchOverview({ hub }: { hub?: WorkbenchOverviewHub }) {
             notInstalled={notInstalled}
             onCreated={openWhenListed}
             onAddWorkspace={addWorkspace}
-            onOpenSettings={() =>
-              void navigate({ to: "/settings", search: { settingsSection: "tools" } })
+            onOpenSettings={(target) =>
+              void navigate({
+                to: "/settings",
+                search: target
+                  ? { settingsSection: "tools", settingsTarget: target }
+                  : { settingsSection: "tools" },
+              })
             }
           />
         ) : undefined

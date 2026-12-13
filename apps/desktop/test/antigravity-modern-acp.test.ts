@@ -33,12 +33,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("ACP history image limits", () => {
+describe("ACP history replay limits", () => {
   const image = { type: "image", mimeType: "image/png", data: "A".repeat(1024 * 1024) };
 
-  async function load(allowLargeReplayImages = true) {
+  async function load({ images = true, isolate = false, shared = false } = {}) {
     const reader = new PassThrough();
-    const client = new AntigravityAcp(reader, new PassThrough(), { allowLargeReplayImages });
+    const writer = new PassThrough();
+    const client = new AntigravityAcp(reader, writer, {
+      allowLargeReplayImages: images,
+      isolateReplayUpdates: isolate,
+      ...(shared && { sharedSessions: {} }),
+    });
     cleanups.push(() => client.shutdown());
     const receive = (message: Record<string, unknown>) =>
       reader.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
@@ -50,6 +55,9 @@ describe("ACP history image limits", () => {
     const id = Number(await client.loadSession("existing", process.cwd()));
     return {
       client,
+      reader,
+      id,
+      receive,
       reply: () => receive({ id, result: {} }),
       replay: (content: Record<string, unknown>, sessionId = "existing", extra = {}) =>
         receive({
@@ -72,7 +80,7 @@ describe("ACP history image limits", () => {
   it.each(["default", "other session", "text", "metadata", "over 8 MiB"])(
     "keeps the input bound for %s",
     async (kind) => {
-      const f = await load(kind !== "default");
+      const f = await load({ images: kind !== "default" });
       if (kind === "other session") f.replay(image, "other");
       else if (kind === "text") f.replay({ type: "text", text: image.data });
       else if (kind === "metadata") f.replay(image, "existing", { _meta: { text: image.data } });
@@ -82,6 +90,130 @@ describe("ACP history image limits", () => {
       await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
     },
   );
+
+  const prefix = '{"jsonrpc":"2.0","method":"session/update","params":{"update":';
+  const suffix = ',"sessionId":"existing"}}\n';
+
+  it("isolates only params.update regardless of escaped keys or unrelated metadata", async () => {
+    const f = await load({ isolate: true });
+    const body = JSON.stringify({ sessionUpdate: "tool_call", rawOutput: image.data });
+    f.reader.write(prefix.replace('"update":', '"\\u0075pdate" : ') + body + suffix);
+    f.reader.write(
+      prefix.replace('{"jsonrpc"', '{"_meta":{"update":true},"jsonrpc"') + body + suffix,
+    );
+    f.reply();
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "response",
+      method: "session/load",
+    });
+  });
+
+  it("isolates corrupt replay bodies, preserving the next update and the load rejection", async () => {
+    const f = await load({ isolate: true });
+    f.reader.write(prefix + '{"bad":!}' + suffix);
+    f.reader.write(prefix + "null" + suffix);
+    f.reader.write(prefix + '{"sessionUpdate":"tool_call","data":"');
+    f.reader.write(Buffer.from([0xff]));
+    f.reader.write('"}' + suffix);
+    f.replay({ type: "text", text: "kept" });
+    f.receive({ id: f.id, error: { code: -1, message: "denied" } });
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "session-update",
+      update: { content: { text: "kept" } },
+    });
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "response",
+      method: "session/load",
+      error: { message: "denied" },
+    });
+  });
+
+  it("drains a fragmented replay beyond the image bound without losing the next line", async () => {
+    const f = await load({ isolate: true });
+    f.reader.write(prefix + '{"sessionUpdate":"agent_message_chunk","content":{"text":"');
+    for (let i = 0; i < 13; i++) f.reader.write(image.data);
+    f.reader.write("\\");
+    await expect(f.client.nextEvent(50)).resolves.toBeNull();
+    f.reader.write(
+      '"} , \\"id\\":123"}}' +
+        suffix +
+        JSON.stringify({ jsonrpc: "2.0", id: f.id, result: {} }) +
+        "\n",
+    );
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "response",
+      method: "session/load",
+    });
+  });
+
+  it.each([
+    ["foreign update", prefix + '{"bad":!}' + suffix.replace("existing", "other")],
+    ["ambiguous session", prefix + '{"bad":!},"sessionId":"other"' + suffix],
+    ["trailing request ID", prefix + '{"bad":!}' + suffix.replace("}}\n", '},"id":7}\n')],
+    ["mixed response", prefix + '{"bad":!}' + suffix.replace("}}\n", '},"result":{}}\n')],
+    [
+      "permission request",
+      prefix.replace("session/update", "session/request_permission") + '{"bad":!}' + suffix,
+    ],
+    ["unidentified frame", '{"broken":\n'],
+  ])("never skips a malformed %s during replay", async (_, frame) => {
+    const f = await load({ isolate: true });
+    f.reader.write(frame);
+    f.reply();
+    await expect(f.client.nextEvent()).rejects.toThrow();
+  });
+
+  it("still rejects an oversized control request with its ID after the replay-sized body", async () => {
+    const f = await load({ isolate: true });
+    f.reader.write(
+      prefix + '{"text":"' + "x".repeat(13 * 1024 * 1024) + '"},"sessionId":"existing"},"id":7}\n',
+    );
+    f.reply();
+    await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
+  });
+
+  it("enforces the normal limit immediately after the load reply even when isolation is enabled", async () => {
+    const f = await load({ isolate: true });
+    f.reply();
+    f.replay({ type: "text", text: image.data });
+    await expect(f.client.nextEvent()).resolves.toMatchObject({ type: "response" });
+    await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
+  });
+
+  it("keeps shared connections strict even when the caller opts in", async () => {
+    const f = await load({ isolate: true, shared: true });
+    f.replay({ type: "text", text: image.data });
+    f.reply();
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "request-unknown",
+      method: "session/load",
+      reason: "connection",
+    });
+    await expect(f.client.nextEvent()).rejects.toThrow("ACP frame exceeds limit");
+  });
+
+  it("still cancels permission requests between bad replay entries and the load result", async () => {
+    const f = await load({ isolate: true });
+    f.replay({ type: "image", mimeType: "image/png", data: "!".repeat(1024 * 1024) });
+    f.receive({
+      method: "session/request_permission",
+      id: 91,
+      params: {
+        sessionId: "existing",
+        toolCall: { toolCallId: "test" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    f.reply();
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "permission-cancelled",
+      id: 91n,
+    });
+    await expect(f.client.nextEvent()).resolves.toMatchObject({
+      type: "response",
+      method: "session/load",
+    });
+  });
 });
 
 function fixture(name: "agy" | "agy_acp_server.par" = "agy", mode = "ready") {

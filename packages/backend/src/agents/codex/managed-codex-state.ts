@@ -1,4 +1,4 @@
-import { projectItem } from "./managed-codex-item";
+import { CodexItemClocks, projectItem } from "./managed-codex-item";
 import { tempWriteRefusal } from "./workspace-resume";
 import { isDeepStrictEqual } from "node:util";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
@@ -71,6 +71,7 @@ export class ManagedCodexState {
   #pendingTurns = new Map<string, string>();
   #resolved = new Set<string>();
   #items = new Map<string, JsonObject>();
+  readonly #itemClocks = new CodexItemClocks(MAX_ITEMS);
   /** A null entry records a finished command; undefined start time means it was already running. */
   #workerCommands?: Map<string, number | null | undefined>;
   #workerProgress = 0;
@@ -387,7 +388,7 @@ export class ManagedCodexState {
           ...(reply?.turn_id === id && isAgentReply(reply) ? { turnReply: reply.content } : {}),
         };
         // A failed turn ends with the CLI's own error text, which the rollout keeps as well.
-        const failure = turnErrorEvent(params.turn, reported);
+        const failure = turnErrorEvent(params.turn, reported, this.#itemClocks, true);
         if (failure) completion.event = meta ? { ...failure, turn_meta: meta } : failure;
         else if (meta)
           completion.event =
@@ -520,6 +521,8 @@ export class ManagedCodexState {
         // Only the user's own message precedes the model's first reply.
         if (params.item.type !== "userMessage") this.#retry = null;
         this.#items.set(id, structuredClone(params.item));
+        const observedAt = this.#itemClocks.time(this.#turn, params.item, true);
+        runtimeChanged = true;
         if (method === "item/completed") {
           const restricted =
             this.resumedTmpdir !== undefined &&
@@ -529,7 +532,7 @@ export class ManagedCodexState {
               this.resumedTmpdir,
             );
           if (restricted) this.#workspaceResumeRestriction = true;
-          const event = projectItem(params.item, this.#turn, this.#toolContext());
+          const event = projectItem(params.item, this.#turn, this.#toolContext(), observedAt);
           if (event) {
             if (event.kind === "tool-summary") {
               if (this.#turnSummary?.turnId !== this.#turn)
@@ -543,7 +546,7 @@ export class ManagedCodexState {
               if (isAgentReply(event)) this.#lastTurnReply = event;
             }
           }
-          this.#mutationRevision = ++this.#revision;
+          this.#runtimeRevision = this.#mutationRevision = ++this.#revision;
           return {
             changed: true,
             ...(event ? { event } : {}),
@@ -701,6 +704,10 @@ export class ManagedCodexState {
   ): { snapshot: JsonObject; events: JsonObject[] } {
     if (!isObject(thread) || typeof thread.id !== "string") throw new Error("invalid-thread");
     if (this.nativeId && this.nativeId !== thread.id) throw new Error("thread-identity-mismatch");
+    // This return is also persisted by the caller. Fence before projection so
+    // a stale read cannot add a ledger row or replace the current turn metadata.
+    if (readRevision !== undefined && this.#runtimeRevision > readRevision)
+      return { snapshot: this.snapshot("", false), events: [] };
     const events: JsonObject[] = [];
     let active: string | null = null;
     let activeItems: unknown[] | undefined;
@@ -715,10 +722,15 @@ export class ManagedCodexState {
       const first = events.length;
       for (const item of Array.isArray(turn.items) ? turn.items : []) {
         if (!isObject(item) || typeof turn.id !== "string") continue;
-        const event = projectItem(item, turn.id, this.#toolContext());
+        const event = projectItem(
+          item,
+          turn.id,
+          this.#toolContext(),
+          this.#itemClocks.time(turn.id, item),
+        );
         if (event) events.push(event);
       }
-      const failure = turnErrorEvent(turn, null);
+      const failure = turnErrorEvent(turn, null, this.#itemClocks);
       if (failure) events.push(failure);
       const meta = codexTurnMeta(turn);
       if (meta && typeof turn.id === "string" && turn.id) {
@@ -730,10 +742,6 @@ export class ManagedCodexState {
         else events.push(codexTurnEndEvent(turn.id, meta, null));
       }
     }
-    // History reads can finish after newer lifecycle notifications were applied.
-    // Those events, including compaction, own the current live state.
-    if (readRevision !== undefined && this.#runtimeRevision > readRevision)
-      return { snapshot: this.snapshot("", false), events };
     for (const turn of Array.isArray(thread.turns) ? thread.turns : []) {
       if (
         isObject(turn) &&
@@ -1681,10 +1689,14 @@ function codexRetry(error: JsonObject, previous: CodexApiRetry | null): CodexApi
  * The CLI's own error text for a failed turn, as the last row of that turn. The rollout keeps the
  * same text in `task_complete.error`, and its reader shows the same row.
  */
-function turnErrorEvent(turn: JsonObject, reported: string | null): JsonObject | undefined {
+function turnErrorEvent(
+  turn: JsonObject,
+  reported: string | null,
+  clocks: CodexItemClocks,
+  live = false,
+): JsonObject | undefined {
   if (typeof turn.id !== "string" || !turn.id) return undefined;
   const failed = turn.status === "failed" || (turn.status === "completed" && turn.error != null);
   const text = failed ? (codexErrorText(turn.error) ?? reported) : null;
-  // Stamped like the other live rows: `completedAt` has whole seconds and can precede them.
-  return text ? codexTurnErrorEvent(turn.id, text, new Date().toISOString()) : undefined;
+  return text ? codexTurnErrorEvent(turn.id, text, clocks.time(turn.id, null, live)) : undefined;
 }

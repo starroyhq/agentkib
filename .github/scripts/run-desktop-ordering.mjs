@@ -112,7 +112,26 @@ async function openGroup(page, project, expected) {
     else await page.keyboard.press("Escape");
     await popup.waitFor({ state: "hidden" });
   };
-  return { row, check, menu };
+  const dragBefore = async (source, target) => {
+    // A no-op and a missed drop have the same visible order. Observe the actual
+    // destination even if a catalog refresh remounts the button during the drag.
+    const observed = await page.evaluateHandle(() => ({
+      dropped: new Promise((resolve) => {
+        const signal = AbortSignal.timeout(15000);
+        signal.addEventListener("abort", () => resolve(null), { once: true });
+        document.addEventListener(
+          "drop",
+          (event) =>
+            resolve(event.target.closest("[data-session-menu-row]")?.dataset.directoryAnchor),
+          { once: true, capture: true, signal },
+        );
+      }),
+    }));
+    await row(source).dragTo(row(target), { steps: 8, targetPosition: { x: 40, y: 5 } });
+    assert.equal(await observed.evaluate(({ dropped }) => dropped), "session:" + ids[target]);
+    await observed.dispose();
+  };
+  return { row, check, menu, dragBefore };
 }
 
 await withDesktopAcceptanceSequence({
@@ -153,21 +172,14 @@ await withDesktopAcceptanceSequence({
       const other = await openGroup(page, prepared.second, "XY");
       if (stage === 0) {
         await main.check("ABC");
-        await main.row("B").evaluate((element) => {
-          element.addEventListener("drop", () => performance.mark("p36-drop"), {
-            capture: true,
-            once: true,
-          });
-        });
-        await main.row("A").dragTo(main.row("B"), { targetPosition: { x: 40, y: 5 } });
-        assert.equal(await page.evaluate(() => performance.getEntriesByName("p36-drop").length), 1);
+        await main.dragBefore("A", "B");
         await main.check("ABC");
         await main.row("A").press("Alt+ArrowUp");
         await main.check("ABC");
         await main.row("C").press("Alt+ArrowDown");
         await main.check("ABC");
         await main.menu(false);
-        await main.row("B").dragTo(main.row("A"), { targetPosition: { x: 40, y: 5 } });
+        await main.dragBefore("B", "A");
         await main.check("BAC", "BAC");
         await main.menu(true);
         await other.row("Y").press("Alt+ArrowUp");

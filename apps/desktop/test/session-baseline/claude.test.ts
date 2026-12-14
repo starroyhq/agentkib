@@ -813,7 +813,12 @@ describe.skipIf(process.platform === "win32")(
         expect(host.calls).toContainEqual({
           method: "session.request",
           target: "claude-code",
-          params: { operation, sessionId, experimentalEnabled: true },
+          params: {
+            operation,
+            sessionId,
+            experimentalEnabled: true,
+            ...(operation === "capabilities" && { queueAttachmentVersion: 1 }),
+          },
         });
       }
       await control(sessionId, "/send", "send", { text: "Initialize the runner" });

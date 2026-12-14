@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   mkdir,
   mkdtemp,
@@ -16,6 +16,7 @@ import { dirname, extname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
 import { AttachmentStore } from "./attachments";
 
 describe("private attachment input storage", () => {
@@ -69,7 +70,7 @@ describe("private attachment input storage", () => {
     await store.remove("phone", "task", uploaded.id, uploaded.version);
     expect(await store.list("phone", "task")).toEqual([]);
   });
-  it("removes a deleted conversation's uploads from every device, sent or pinned", async () => {
+  it("removes a deleted conversation's uploads from every device once the pins settle", async () => {
     const sent = await store.upload(bytes(), owner, "sent.txt", "text/plain", () => {});
     await store.input("phone", "task", [sent.id], "Read this");
     const pinned = await store.upload(
@@ -91,6 +92,7 @@ describe("private attachment input storage", () => {
       () => {},
     );
     const remove = await store.captureSessionRemoval("task");
+    await store.settle("laptop", "task", "request-1");
     expect(await remove()).toBe(2);
     expect(await store.list("phone", "task")).toEqual([]);
     expect(await store.list("laptop", "task")).toEqual([]);
@@ -101,6 +103,165 @@ describe("private attachment input storage", () => {
     store = new AttachmentStore(dir);
     expect((await store.list("phone", "other")).map((item) => item.id)).toEqual([other.id]);
   });
+  const queue = (storage: AttachmentStore, id: string, requestId: string) =>
+    storage.inputForAgent("phone", "task", [id], "read", "acp", requestId, undefined, {
+      image: false,
+      files: true,
+    });
+
+  it("protects an unresolved request from delayed deletion, including shared files and replays", async () => {
+    const pinned = await store.upload(bytes(), owner, "queued.txt", "text/plain", () => {});
+    await queue(store, pinned.id, "queued");
+    await queue(store, pinned.id, "shared");
+    await store.settle("phone", "task", "shared");
+    const remove = await store.captureSessionRemoval("task");
+    const fresh = await store.upload(bytes(), owner, "new.txt", "text/plain", () => {});
+    expect(await remove()).toBe(0);
+    store = new AttachmentStore(dir);
+    expect(await store.pendingRequests("task")).toEqual([
+      { deviceId: "phone", requestId: "queued" },
+    ]);
+    expect(await store.verifyReplay("phone", "task", [pinned.id], "read", "acp", "queued")).toBe(
+      true,
+    );
+    expect((await store.list("phone", "task")).map((item) => item.id)).toEqual([
+      pinned.id,
+      fresh.id,
+    ]);
+    expect(await readFile(join(dir, pinned.id), "utf8")).toBe("hello");
+  });
+
+  it("does not create an empty library on a read-only startup scan", async () => {
+    const absent = new AttachmentStore(join(dir, "unused"));
+    expect(await absent.pendingSessions()).toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("publishes requests under the same OS lease across independent writers", async () => {
+    const file = await store.upload(bytes(), owner, "queued.txt", "text/plain", () => {});
+    const writer = store as unknown as { saveRequests(value: unknown): Promise<void> };
+    const publish = writer.saveRequests.bind(store);
+    vi.spyOn(writer, "saveRequests").mockImplementationOnce(async (value) => {
+      expect(() => {
+        const release = acquirePortableFileLease(join(dir, "store.lock"));
+        release();
+      }).toThrow("session-managed-by-another-runtime");
+      await publish(value);
+    });
+    await queue(store, file.id, "first");
+    acquirePortableFileLease(join(dir, "store.lock"))();
+  });
+
+  it("serializes a pin with deletion, replay and a second pin through an alias of the same library", async () => {
+    const root = join(dir, "library");
+    store = new AttachmentStore(root);
+    const file = await store.upload(bytes(), owner, "queued.txt", "text/plain", () => {});
+    const alias = join(dir, "alias");
+    await symlink(root, alias, "junction");
+    const other = new AttachmentStore(alias);
+    let resume!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let enter!: () => void;
+    const saving = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const files = store as unknown as { saveRequests(value: unknown): Promise<void> };
+    const save = files.saveRequests.bind(store);
+    vi.spyOn(files, "saveRequests").mockImplementationOnce(async (value) => {
+      enter();
+      await blocked;
+      return save(value);
+    });
+    const first = queue(store, file.id, "first");
+    await saving;
+    const replay = other.verifyReplay("phone", "task", [file.id], "read", "acp", "first");
+    const removal = other.remove("phone", "task", file.id, file.version).catch((error) => error);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 72 * 3600_000);
+    const sweep = other.list("phone", "task");
+    const second = queue(other, file.id, "second");
+    const results = Promise.allSettled([first, second]);
+    try {
+      // Independent libraries must make progress while this library is busy.
+      const independent = new AttachmentStore(join(dir, "independent"));
+      const otherFile = await independent.upload(
+        bytes(),
+        owner,
+        "other.txt",
+        "text/plain",
+        () => {},
+      );
+      await queue(independent, otherFile.id, "independent");
+    } finally {
+      resume();
+      await results;
+      clock.mockRestore();
+    }
+    expect(await replay).toBe(true);
+    expect(await removal).toMatchObject({ code: "attachment_in_use" });
+    expect(await sweep).toEqual([file]);
+    await Promise.all([first, second]);
+    expect(await new AttachmentStore(root).pendingRequests("task")).toEqual([
+      { deviceId: "phone", requestId: "first" },
+      { deviceId: "phone", requestId: "second" },
+    ]);
+    expect(await readFile(join(root, file.id), "utf8")).toBe("hello");
+  });
+
+  it.each(["save", "saveRequests"] as const)(
+    "keeps the ACP pin recoverable across an interrupted %s at dispatch completion",
+    async (failure) => {
+      const file = await store.upload(bytes(), owner, "queued.txt", "text/plain", () => {});
+      await queue(store, file.id, "queued");
+      const documents = store as unknown as Record<typeof failure, () => Promise<void>>;
+      vi.spyOn(documents, failure).mockRejectedValueOnce(new Error("interrupted"));
+      await expect(store.settle("phone", "task", "queued")).rejects.toThrow("interrupted");
+      store = new AttachmentStore(dir);
+      expect(await store.pendingSessions()).toEqual(["task"]);
+      expect(await store.list("phone", "task")).toEqual([
+        { ...file, sent: failure === "saveRequests" },
+      ]);
+      await expect(store.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+        "attachment_in_use",
+      );
+      await store.settle("phone", "task", "queued");
+      expect(await store.pendingSessions()).toEqual([]);
+      expect(await store.list("phone", "task")).toEqual([{ ...file, sent: true }]);
+    },
+  );
+
+  it("ages out withdrawn ACP drafts only after the last pin, never an earlier delivered file", async () => {
+    const abandoned = await store.upload(bytes(), owner, "cancelled.txt", "text/plain", () => {});
+    const sent = await store.upload(bytes(), owner, "sent.txt", "text/plain", () => {});
+    await queue(store, abandoned.id, "one");
+    await queue(store, abandoned.id, "two");
+    await queue(store, sent.id, "delivered");
+    await store.settle("phone", "task", "delivered");
+    await queue(store, sent.id, "reused");
+    await store.settleUndispatched("phone", "task", "reused");
+    await store.settleUndispatched("phone", "task", "one");
+    expect(await store.list("phone", "task")).toEqual([abandoned, { ...sent, sent: true }]);
+    const index = JSON.parse(await readFile(join(dir, "index.json"), "utf8"));
+    await writeFile(
+      join(dir, "index.json"),
+      JSON.stringify(index.map((i: object) => ({ ...i, createdAt: 0 }))),
+    );
+    store = new AttachmentStore(dir);
+    expect(await store.pendingSessions()).toEqual(["task"]);
+    expect((await store.list("phone", "task")).map((item) => item.id)).toEqual([
+      abandoned.id,
+      sent.id,
+    ]);
+    await store.settleUndispatched("phone", "task", "two");
+    expect(await store.pendingSessions()).toEqual([]);
+    expect((await store.list("phone", "task")).map((item) => item.id)).toEqual([sent.id]);
+    await expect(readFile(join(dir, abandoned.id))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await store.verifyReplay("phone", "task", [abandoned.id], "read", "acp", "two")).toBe(
+      true,
+    );
+  });
+
   it("fails on revocation during transfer and removes partial data", async () => {
     await expect(
       store.upload(bytes(), owner, "n.txt", "text/plain", () => {

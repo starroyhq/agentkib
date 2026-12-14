@@ -32,7 +32,6 @@ import {
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
-import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -394,8 +393,17 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
+      (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
+        this.#runOperation(() => {
+          const target =
+            typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
+          if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
+          if (target.agent === "antigravity")
+            return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, queued);
+          if (target.agent === this.dshProvider.agent && this.#dshQueue)
+            return this.#dshQueue.dispatch(value, beforeDispatch, item);
+          return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
+        }),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -403,6 +411,7 @@ export class WebReadRequests {
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
+      environment,
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -667,24 +676,6 @@ export class WebReadRequests {
     }
   }
 
-  #dispatchSerialQueue(
-    value: Record<string, unknown>,
-    beforeDispatch: () => void,
-    restrictNativePolicy: boolean,
-    item: ClaudeHostWork,
-  ) {
-    return this.#runOperation(() => {
-      const target =
-        typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
-      if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity")
-        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
-      if (target.agent === this.dshProvider.agent && this.#dshQueue)
-        return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch);
-    });
-  }
-
   dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
     return this.#runOperation(() => {
       if (!this.#dshQueue) throw new Error("session-unavailable");
@@ -803,7 +794,7 @@ export class WebReadRequests {
 
   managedQuery(value: unknown) {
     return this.#runOperation(async () => {
-      const request = managedQuerySchema.parse(value);
+      const { queueAttachmentVersion, ...request } = managedQuerySchema.parse(value);
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
       const result = await provider.query(request);
@@ -819,6 +810,7 @@ export class WebReadRequests {
         result,
         request.experimentalEnabled === true,
         provider !== this.dshProvider,
+        queueAttachmentVersion === 1,
       );
       return {
         ...result,

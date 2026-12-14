@@ -5,6 +5,7 @@ import { lookupRegisteredReasonPhrase } from "../../reason-code-presentation";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 const zh = {
   queueTooLarge: "队列过大",
+  queueTextOnly: "当前只能排队发送文字。附件仍在草稿中，移除附件后即可将文字加入队列。",
   queueAttachments: "含附件的待发消息暂不支持编辑正文，可删除后重新添加。",
   keep: "保持当前设置",
   title: "Codex 控制",
@@ -106,6 +107,7 @@ export const sessionCopy: Record<Locale, Copy> = {
   "zh-Hant": {
     previewAttachment: "預覽附件",
     queueTooLarge: "佇列過大",
+    queueTextOnly: "目前只能將文字加入佇列。附件仍保留在草稿中，移除附件後即可將文字加入佇列。",
     queueAttachments: "含附件的待傳送訊息暫不支援編輯內文，可刪除後重新新增。",
     keep: "保持目前設定",
     title: "Codex 控制",
@@ -203,6 +205,8 @@ export const sessionCopy: Record<Locale, Copy> = {
   "en-US": {
     previewAttachment: "Preview attachment",
     queueTooLarge: "Queue too large",
+    queueTextOnly:
+      "This queue only accepts text. Your draft still includes the attachments. Remove them to queue the text.",
     queueAttachments:
       "Queued messages with attachments cannot be edited yet. Remove and add them again instead.",
     keep: "Keep current settings",
@@ -302,6 +306,8 @@ export const sessionCopy: Record<Locale, Copy> = {
   "ja-JP": {
     previewAttachment: "添付ファイルをプレビュー",
     queueTooLarge: "キュー上限超過",
+    queueTextOnly:
+      "現在、キューに追加できるのはテキストのみです。添付ファイルは下書きに残っています。添付ファイルを外すとテキストをキューに追加できます。",
     queueAttachments:
       "添付付きの送信待ちメッセージは編集できません。削除して追加し直してください。",
     keep: "現在の設定を保持",

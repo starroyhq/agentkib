@@ -61,7 +61,7 @@ export const queuedAcpPrompt = z
     ]),
   )
   .max(SESSION_ATTACHMENT_LIMITS.count + 1)
-  .refine((parts) => parts.filter((part) => part.type === "text").length <= 1);
+  .refine((parts) => parts.slice(1).every((part) => part.type !== "text"));
 
 export function acpPromptAttachmentSupport(
   initialized: unknown,
@@ -88,7 +88,7 @@ export function acpAttachmentFeature(support?: AcpPromptAttachmentSupport) {
   };
 }
 
-function hostAttachmentRoots(dataDir: string, environment: NodeJS.ProcessEnv): string[] {
+export function hostAttachmentRoots(dataDir: string, environment: NodeJS.ProcessEnv): string[] {
   const roots = new Set([path.join(dataDir, "attachments")]);
   try {
     const configured: unknown = JSON.parse(environment.AGENTKIB_HOST_ATTACHMENTS_DIRS ?? "[]");
@@ -107,7 +107,7 @@ function hostAttachmentRoots(dataDir: string, environment: NodeJS.ProcessEnv): s
   });
 }
 
-function readHostAttachment(
+export function readHostAttachment(
   roots: readonly string[],
   entry: z.infer<typeof attachmentInput>,
 ): { file: string; bytes: Buffer } {
@@ -145,6 +145,36 @@ export function checkedAcpPrompt(
   return checked.data;
 }
 
+export function checkedQueuedAcpPrompt(input: unknown) {
+  if (!Array.isArray(input)) throw new Error("invalid_attachments");
+  return checkedAcpPrompt(
+    input.map((entry: unknown) => {
+      if (!entry || typeof entry !== "object" || !("type" in entry))
+        throw new Error("invalid_attachments");
+      if (entry.type === "text") return entry;
+      if (entry.type !== "acpQueuedAttachmentV1") throw new Error("invalid_attachments");
+      return { ...entry, type: "acpAttachment" };
+    }),
+    queuedAcpPrompt,
+  );
+}
+
+export type QueuedAcpDispatch = {
+  readonly root: string;
+  verify(input: unknown[]): void;
+  started(turnId: string): void;
+  ended(turnId: string): void;
+};
+
+export function prepareAcpPrompt(
+  host: { dataDir: string; environment: NodeJS.ProcessEnv },
+  request: { text?: string; input?: unknown[] },
+  queued?: QueuedAcpDispatch,
+) {
+  return (support: AcpPromptAttachmentSupport | undefined) =>
+    acpPromptInput(host.dataDir, request.text, request.input, support, host.environment, queued);
+}
+
 /** Only a host-projected upload ID can open a file. The host has already checked the owner. */
 export async function acpPromptInput(
   dataDir: string,
@@ -152,11 +182,12 @@ export async function acpPromptInput(
   input: unknown[] | undefined,
   support: AcpPromptAttachmentSupport | undefined,
   environment: NodeJS.ProcessEnv = {},
+  queued?: QueuedAcpDispatch,
 ): Promise<AcpPromptBlock[]> {
   if (!input?.length) return text?.trim() ? [{ type: "text", text }] : [];
   if (!support) throw new Error("attachments-unsupported");
   const parts = checkedAcpPrompt(input);
-  const roots = hostAttachmentRoots(dataDir, environment);
+  const roots = queued ? [queued.root] : hostAttachmentRoots(dataDir, environment);
   const blocks: AcpPromptBlock[] = [];
   let inlineBytes = 0;
   for (const entry of parts) {

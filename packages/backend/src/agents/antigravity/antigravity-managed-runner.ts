@@ -31,13 +31,14 @@ import {
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { normalizeCliToolCall } from "./antigravity-cli-tool-call";
+import { isAcpPromptStopReason } from "../acp/prompt-result";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   antigravityAcpReportProof,
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptBlock } from "../../acp-prompt-attachments";
+import type { AcpPromptBlock, QueuedAcpDispatch } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
@@ -48,14 +49,6 @@ const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
 const MAX_UPDATES = 4096;
 const DISPATCHING_TURN_ID = "agentkib-prompt-dispatch-in-progress";
-const PROMPT_STOP_REASONS = new Set([
-  "end_turn",
-  "max_tokens",
-  "max_turn_requests",
-  "refusal",
-  "cancelled",
-]);
-
 type JsonRecord = Record<string, unknown>;
 type PermissionState = AcpPermission & {
   id: AcpId;
@@ -67,6 +60,7 @@ type PermissionState = AcpPermission & {
   unsupportedReason: string | null;
 };
 type ReportableSend = {
+  queued?: QueuedAcpDispatch;
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
@@ -759,9 +753,10 @@ export class AntigravityManagedRunner {
             }
           : {}),
       };
-      const verify = () => {
+      const verify = (id: AcpId) => {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
+        reportableTurn?.queued?.started(acpIdText(id));
         this.#reportableTurn = reportableTurn;
       };
       const id = await (this.#shared
@@ -1000,16 +995,14 @@ export class AntigravityManagedRunner {
         throw new Error("unexpected Antigravity prompt response");
       // A turn Antigravity could not run ends as failed; the session stays usable.
       const result = isRecord(event.result) ? event.result : {};
-      if (
-        !event.error &&
-        (typeof result.stopReason !== "string" || !PROMPT_STOP_REASONS.has(result.stopReason))
-      )
+      if (!event.error && !isAcpPromptStopReason(result.stopReason))
         throw new Error("Antigravity prompt response has no valid stop reason");
       if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
       if (event.error) {
         this.#reason = antigravityTurnFailure(event.error.message);
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
+      if (!replay) this.#reportableTurn?.queued?.ended(acpIdText(event.id));
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
       this.#status = "idle";

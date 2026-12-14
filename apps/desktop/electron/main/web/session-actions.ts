@@ -285,7 +285,11 @@ export async function admitSessionAction(
       svc.active.delete(sessionId);
       if (!settingsControl) svc.setAdmissionHolder();
       if (dispatch.newlyPinnedDevice)
-        await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(
+          dispatch.newlyPinnedDevice,
+          sessionId,
+          requestId,
+        );
     }
   }
 }
@@ -500,7 +504,7 @@ async function prepareSessionAction(
   if (policy.requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
   const serialAdd = operation === "queue-add" && isSerialQueueMode(capabilities.executionMode);
   const queueKinds =
-    serialAdd && body.attachmentIds !== undefined
+    serialAdd && svc.supportsQueuedUploads && body.attachmentIds !== undefined
       ? serialQueueAttachmentKinds(capabilities.features)
       : undefined;
   if (serialAdd) {
@@ -671,7 +675,13 @@ async function prepareSessionAction(
     // A terminal message of unknown outcome is never resent; deleting it is how it ends.
     const removable =
       policy.queueItem === "pending-or-unknown" ? ["pending", "unknown"] : ["pending"];
-    if (!target || (target.status !== undefined && !removable.includes(target.status)))
+    if (
+      !target ||
+      (target.status !== undefined && !removable.includes(target.status)) ||
+      (operation === "queue-delete" &&
+        queueEntryHasAttachments(target) &&
+        target.actions?.delete?.available === false)
+    )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);
     if (operation === "queue-update") {
       if (queueEntryHasAttachments(target) && target.actions?.update?.available !== true)
@@ -915,7 +925,11 @@ async function dispatchSessionAction(
       control.dispatched = false;
       if (refusal || queueRefusal) control.priorUncertain = false;
       if (dispatch.newlyPinnedDevice)
-        await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(
+          dispatch.newlyPinnedDevice,
+          sessionId,
+          requestId,
+        );
       if (queueRefusal) throw queueRefusal;
       if (operation === "delete" && reason === REMOTE_ERROR_CODES.permissionDenied)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);

@@ -12,6 +12,7 @@ import type { WebDevice } from "./service";
 import { snapshotField } from "./catalog-stream";
 
 interface CapabilityProjectionAccess {
+  supportsQueuedUploads?: boolean;
   lan: boolean;
   controlsEnabled: boolean;
   fullAccess: boolean;
@@ -229,7 +230,10 @@ export function projectClaudeCapabilities(
           feature.attachmentKinds
         ) {
           const { attachmentKinds: _kinds, ...textQueue } = feature;
-          const kinds = device.attachments === true && serialQueueAttachmentKinds(data.features);
+          const kinds =
+            access.supportsQueuedUploads &&
+            device.attachments === true &&
+            serialQueueAttachmentKinds(data.features);
           return [operation, kinds ? { ...textQueue, attachmentKinds: kinds } : textQueue];
         }
         return [

@@ -3,6 +3,7 @@ import { AntigravityLocalStore } from "../../../../packages/backend/src/agents/a
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { createHash, randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +25,7 @@ import type { NativeSession } from "../../../../packages/backend/src/session-sto
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
-import { startBackend, startHost } from "./harness";
+import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
 
 const nativeId = "baseline-antigravity-acp";
 const localId = "antigravity-local-v1-app-baseline";
@@ -56,10 +57,12 @@ type Frame = {
   method?: string;
   params?: object;
   result?: object;
+  error?: { code: number; message: string };
 };
 
 function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
+  let disconnect: () => void;
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
   const config: Record<string, string> = {
@@ -87,6 +90,7 @@ function fakeAcp(nativeMode = "default") {
       const answer = (frame: Omit<Frame, "jsonrpc">) =>
         fromAgent.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
       notify = answer;
+      disconnect = () => fromAgent.end();
 
       toAgent.setEncoding("utf8");
       toAgent.on("data", (data: string) => {
@@ -123,6 +127,7 @@ function fakeAcp(nativeMode = "default") {
   return {
     frames,
     notify: (frame: Omit<Frame, "jsonrpc">) => notify(frame),
+    disconnect: () => disconnect(),
     setPromptCapabilities: (value: Record<string, boolean> | undefined) => {
       promptCapabilities = value;
     },
@@ -892,7 +897,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     for (const operation of ["capabilities", "inspect", "live"]) {
       expect(host.calls).toContainEqual({
         method: "session.request",
-        params: { operation, sessionId, experimentalEnabled: true },
+        params: {
+          operation,
+          sessionId,
+          experimentalEnabled: true,
+          ...(operation === "capabilities" && { queueAttachmentVersion: 1 }),
+        },
       });
     }
     expect(acp.spawn).toHaveBeenCalledTimes(1);
@@ -1020,11 +1030,24 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ["queue-add", "intact"],
     ["send", "intact"],
     ["queue-add", "changed"],
+    ["send", "changed-at-write"],
+    ["queue-add", "unpinned-host"],
+    ["send", "unpinned-host"],
+    ["queue-add", "missing-request"],
+    ["send", "missing-request"],
+    ["queue-add", "inline-limit"],
+    ["send", "link-disabled"],
+    ["queue-add", "link"],
+    ["send", "link-error"],
+    ["queue-add", "link-disconnect"],
+    ["send", "link-invalid-response"],
     ["send", "withdrawn"],
   ])(
     "dispatches a running ACP draft only with its original attachment (%s, %s)",
     async (action, state) => {
-      acp.setPromptCapabilities({ image: true, embeddedContext: true });
+      const tooLarge = state === "link-disabled";
+      const linked = state.startsWith("link") && !tooLarge;
+      acp.setPromptCapabilities({ image: true, embeddedContext: true, resourceLink: !tooLarge });
       await accepted("send", (await live()).body, { text: "Start the ACP turn" });
       const prompts = () => acp.frames.filter(({ method }) => method === "session/prompt");
       const attached = acp.spawn.mock.calls.length;
@@ -1042,7 +1065,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           },
         });
       }
-      const data = { note: "Draft" };
+      const size = 600 * 1024 + Number(linked || tooLarge);
+      const data = {
+        note:
+          linked || tooLarge || state === "inline-limit"
+            ? "n".repeat(size - Buffer.byteLength(JSON.stringify({ note: "" })))
+            : "Draft",
+      };
       const upload = await host.http(
         `/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`,
         data,
@@ -1061,6 +1090,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           expectedRevision: (await live()).body.revision,
           ...fields,
         });
+      if (state === "unpinned-host") {
+        await expectUnpinnedQueueUploadRejected(
+          backend.rpc,
+          host.deviceId,
+          sessionId,
+          (await live()).body,
+          action,
+          upload.body,
+        );
+        expect((await host.http(queuePath)).body.data).toEqual([]);
+        expect(prompts()).toHaveLength(1);
+        return;
+      }
       const message = { requestId: randomUUID(), text: "Next", attachmentIds: [upload.body.id] };
       const receipt = () =>
         backend.rpc("control.receipt", { requestId: message.requestId, deviceId: host.deviceId });
@@ -1086,13 +1128,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       expect(await receipt()).toMatchObject({ found: true, completionObserved: false });
       await host.tickClaudeQueue();
       expect(prompts()).toHaveLength(1);
+      const remove = () =>
+        host.http("/attachments/delete", {
+          sessionId,
+          attachmentId: upload.body.id,
+          version: upload.body.version,
+        });
       if (state === "withdrawn") {
-        const remove = () =>
-          host.http("/attachments/delete", {
-            sessionId,
-            attachmentId: upload.body.id,
-            version: upload.body.version,
-          });
         expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
         expect(await queue("queue-delete", { queuedSubmissionId: id })).toMatchObject({
           status: 200,
@@ -1106,8 +1148,39 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       }
       // Change the bytes, but not the size. Dispatch must recheck the hash at the head.
       if (state === "changed") await writeFile(path, JSON.stringify({ note: "Other" }));
+      if (state === "link") {
+        // The backend's store is searched first for direct sends. Identical bytes
+        // there do not prove ownership of the queued request or protect its link.
+        const other = join(root, "backend", "attachments");
+        await mkdir(other, { recursive: true });
+        await writeFile(join(other, String(upload.body.id)), JSON.stringify(data));
+      }
+      if (state === "missing-request") await rm(join(root, "host", "attachments", "requests.json"));
+      if (state === "changed-at-write") {
+        const prompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          writeFileSync(path, JSON.stringify({ note: "Other" }));
+          return prompt.apply(this, args);
+        });
+      }
       const submit = () => acp.notify({ id: prompts()[0]!.id, result: { stopReason: "end_turn" } });
       const sent = await scheduledDispatch(id, submit);
+      if (state === "missing-request" || state === "changed-at-write" || tooLarge) {
+        expect(sent).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          scheduleNative: false,
+          schedulePaused: true,
+          reason: tooLarge ? "attachments_too_large" : "attachment_changed",
+        });
+        expect(prompts()).toHaveLength(1);
+        expect(await host.http(queuePath)).toMatchObject({ body: { paused: true, data: pending } });
+        expect(await receipt()).toMatchObject({ completionObserved: false });
+        return;
+      }
       if (state === "changed") {
         expect(sent).toMatchObject({
           accepted: false,
@@ -1134,22 +1207,44 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       } else expect(sent).toMatchObject({ accepted: true, scheduleNative: true });
       await host.tickClaudeQueue();
       expect(await host.http(queuePath)).toMatchObject({ body: { paused: false, data: [] } });
-      expect(await receipt()).toMatchObject({ completionObserved: true });
+      expect((await live()).body.status).toBe("running");
+      expect(await receipt()).toMatchObject({ completionObserved: false });
+      expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
       expect(prompts()).toHaveLength(2);
       expect(prompts()[1]!.params).toMatchObject({
         prompt: [
           { type: "text", text: "Next" },
-          {
-            type: "resource",
-            resource: {
-              uri: pathToFileURL(path).href,
-              mimeType: "text/plain",
-              blob: Buffer.from(JSON.stringify(data)).toString("base64"),
-            },
-          },
+          linked
+            ? { type: "resource_link", name: "draft.txt", uri: pathToFileURL(path).href }
+            : {
+                type: "resource",
+                resource: {
+                  uri: pathToFileURL(path).href,
+                  mimeType: "text/plain",
+                  blob: Buffer.from(JSON.stringify(data)).toString("base64"),
+                },
+              },
           { type: "text", text: expect.stringContaining("[draft.txt](") },
         ],
       });
+      if (state === "link-disconnect" || state === "link-invalid-response") {
+        if (state === "link-disconnect") acp.disconnect();
+        else acp.notify({ id: prompts()[1]!.id, result: { stopReason: "unknown" } });
+        expect((await live()).body.status).toBe("outcome-unknown");
+        expect(await receipt()).toMatchObject({ completionObserved: false });
+        expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
+        return;
+      }
+      acp.notify({
+        id: prompts()[1]!.id,
+        ...(state === "link-error"
+          ? { error: { code: -32603, message: "Fixture failed" } }
+          : { result: { stopReason: "end_turn" } }),
+      });
+      const turnId = String(prompts()[1]!.id);
+      expect((await live()).body.completedTurnId).toBe(turnId);
+      expect(await receipt()).toMatchObject({ completionObserved: true, turnId });
+      expect(await remove()).toMatchObject({ status: 200 });
     },
   );
 

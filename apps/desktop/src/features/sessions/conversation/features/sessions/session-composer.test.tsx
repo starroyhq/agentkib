@@ -850,9 +850,17 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control).not.toHaveBeenCalled();
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     expect(input).toHaveValue("Draft message");
-    expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeDisabled();
+    const button = screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd });
+    expect(button).toBeDisabled();
+    const reason =
+      "This queue only accepts text. Your draft still includes the attachments. Remove them to queue the text.";
+    expect(screen.getByText(reason)).toBeVisible();
+    expect(input).toHaveAccessibleDescription(reason);
+    expect(button).toHaveAccessibleDescription(reason);
     fireEvent.click(screen.getByRole("button", { name: "Remove attachment: note.txt" }));
     await waitFor(() => expect(screen.queryByText("note.txt")).not.toBeInTheDocument());
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+    expect(button).not.toHaveAttribute("aria-describedby");
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {

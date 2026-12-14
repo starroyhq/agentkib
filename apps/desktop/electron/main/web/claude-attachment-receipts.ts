@@ -87,6 +87,12 @@ export function serialAttachmentResult(
     return "queued";
 }
 
+export function queuedAttachmentSettlement(receipt: Record<string, unknown>) {
+  if (receipt.completionObserved !== true) return;
+  if (receipt.turnId === null) return "withdrawn";
+  if (typeof receipt.turnId === "string" && receipt.turnId.length) return "sent";
+}
+
 function serialAttachmentSettled(
   result: Record<string, unknown>,
   requestId: string,
@@ -102,7 +108,8 @@ function serialAttachmentSettled(
   if (result.status === "not-dispatched") return outcome === "not-dispatched";
   return (
     result.status === "accepted" &&
-    (outcome === "direct" || (outcome === "queued" && result.completionObserved === true))
+    (outcome === "direct" ||
+      (outcome === "queued" && queuedAttachmentSettlement(result) !== undefined))
   );
 }
 
@@ -127,8 +134,78 @@ export async function settleClaudeAttachments(
           (result.status === "not-dispatched" ||
             (result.status === "accepted" && result.completionObserved === true)))
     ) {
-      await store.settle(pending.deviceId, sessionId, pending.requestId);
+      if (
+        isSerialQueueMode(result.executionMode) &&
+        (result.status === "not-dispatched" ||
+          (snapshotField(result.ack, "queuedSubmission") !== undefined &&
+            queuedAttachmentSettlement(result) === "withdrawn"))
+      )
+        await store.settleUndispatched(pending.deviceId, sessionId, pending.requestId);
+      else await store.settle(pending.deviceId, sessionId, pending.requestId);
     } else complete = false;
   }
   return complete;
+}
+
+/** A queue can disappear from the scheduler before its native turn ends.
+ * Revisit pinned requests after boot and until every receipt is conclusive. */
+export class UploadReceiptRecovery {
+  #timer?: ReturnType<typeof setTimeout>;
+  #closed = false;
+  #running = false;
+  #again = false;
+
+  constructor(
+    private readonly store: AttachmentStore,
+    private readonly read: (params: { requestId: string; deviceId: string }) => Promise<unknown>,
+    private readonly busy: (session: string) => boolean,
+  ) {}
+
+  close() {
+    this.#closed = true;
+    clearTimeout(this.#timer);
+  }
+
+  schedule(delay = 5000) {
+    if (this.#closed || this.#timer) return;
+    if (this.#running) {
+      this.#again = true;
+      return;
+    }
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      void this.#reconcile();
+    }, delay);
+    this.#timer.unref?.();
+  }
+
+  async #reconcile() {
+    this.#running = true;
+    this.#again = false;
+    try {
+      for (const id of await this.store.pendingSessions()) {
+        if (this.#closed) return;
+        if (this.busy(id)) {
+          this.#again = true;
+          continue;
+        }
+        try {
+          const complete = await settleClaudeAttachments(
+            this.store,
+            (params) =>
+              this.#closed || this.busy(id) ? Promise.resolve(undefined) : this.read(params),
+            id,
+          );
+          if (!complete) this.#again = true;
+        } catch {
+          this.#again = true;
+        }
+      }
+    } catch {
+      this.#again = true;
+    } finally {
+      this.#running = false;
+      if (this.#again) this.schedule(30_000);
+    }
+  }
 }

@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+  ACP_QUEUE_ATTACHMENTS_CAPABILITY,
   ACP_SEND_QUEUE_CAPABILITY,
   PROTOCOL_VERSION,
   REMOTE_CAPABILITIES,
@@ -184,6 +185,7 @@ export function runtimeHandshake(
     capabilities: [
       ...REMOTE_CAPABILITIES.runtime,
       REMOTE_CAPABILITIES.access.sendQueueVersion,
+      ACP_QUEUE_ATTACHMENTS_CAPABILITY,
       ACP_SEND_QUEUE_CAPABILITY,
     ],
     boot,

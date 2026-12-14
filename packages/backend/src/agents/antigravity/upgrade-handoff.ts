@@ -52,17 +52,27 @@ export function hasUnaccountedAntigravityWork(host: Host, target: AntigravityTar
         JOIN orchestration_leads lead ON lead.session_id=task.lead_id
         JOIN json_each(lead.record,'$.lanes') lane
           ON json_extract(lane.value,'$.id')=task.lane_id
-        JOIN managed_commands cmd ON cmd.request_id=task.request_id AND cmd.session_id=?
-        WHERE json_extract(lane.value,'$.sessionId')=cmd.session_id
+        LEFT JOIN managed_commands cmd ON cmd.request_id=task.request_id AND cmd.session_id=?
+        WHERE json_extract(lane.value,'$.sessionId')=?
           AND json_extract(lane.value,'$.workspaceId')=?
-          AND json_extract(cmd.evidence,'$.workspaceId')=?
-          AND json_extract(cmd.evidence,'$.executionMode')='antigravity-acp-managed'
-          AND json_extract(cmd.evidence,'$.operation')='send'
-          AND json_type(cmd.evidence,'$.runtimeBootId')='text'
-          AND json_extract(cmd.evidence,'$.runtimeBootId')!=?
-          AND (cmd.phase='dispatched' OR
-               (cmd.phase='resolved' AND json_extract(cmd.result,'$.accepted')=1
-                 AND coalesce(json_extract(cmd.result,'$.controlOutcome'),'accepted')='accepted'))
+          AND json_extract(cmd.evidence,'$.runtimeBootId') IS NOT ?
+          AND (
+            task.turn_id IS NOT NULL
+            OR EXISTS (
+              SELECT 1 FROM orchestration_report_keys report
+              WHERE report.lead_id=task.lead_id AND report.lane_id=task.lane_id
+                AND report.event_key='task-unknown:' || task.request_id
+            )
+            OR (
+              json_extract(cmd.evidence,'$.workspaceId')=?
+              AND json_extract(cmd.evidence,'$.executionMode')='antigravity-acp-managed'
+              AND json_extract(cmd.evidence,'$.operation')='send'
+              AND (cmd.phase='dispatched' OR
+                   (cmd.phase='resolved' AND json_extract(cmd.result,'$.accepted')=1
+                     AND json_extract(cmd.result,'$.queuedSubmission.id') IS NULL
+                     AND coalesce(json_extract(cmd.result,'$.controlOutcome'),'accepted')='accepted'))
+            )
+          )
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_report_keys report
             WHERE report.lead_id=task.lead_id AND report.lane_id=task.lane_id
@@ -70,7 +80,13 @@ export function hasUnaccountedAntigravityWork(host: Host, target: AntigravityTar
           )
         LIMIT 65
       `)
-            .all(binding.sessionId, binding.workspaceId, binding.workspaceId, host.runtimeBootId);
+            .all(
+              binding.sessionId,
+              binding.sessionId,
+              binding.workspaceId,
+              host.runtimeBootId,
+              binding.workspaceId,
+            );
           if (work.length > 64) return true;
           return work.some((row) => {
             const {

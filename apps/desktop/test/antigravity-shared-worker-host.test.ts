@@ -1458,109 +1458,133 @@ it.each([false, true])(
   },
 );
 
-it("keeps an accepted prior-host Worker task fenced even with an unknown report and an idle native session", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const lease = f.activeLease();
-  const binding = f.binding(sessionId);
-  if (binding.status !== "active" || lease?.state !== "active") throw new Error("unbound fixture");
-  const oldBoot = randomUUID();
-  const registry = new LeadRegistry(f.web.dataDir, oldBoot);
-  const leadId = "old-lead";
-  registry.create({
-    sessionId: leadId,
-    createdAt: "2026-12-14T00:00:00Z",
-    deviceId,
-    paused: false,
-    reason: null,
-    scope: defaultLeadScope([workspaceId]),
-  });
-  const lane = {
-    id: "old-lane",
-    name: "worker-5",
-    sessionId,
-    agent: "antigravity" as const,
-    workspaceId,
-    createdAt: "2026-12-14T00:00:00Z",
-    policyId: null,
-    title: null,
-    reportedTurns: [],
-    lastReport: null,
-  };
-  registry.registerWorkers(leadId, () => [lane], null);
-  const requestId = randomUUID();
-  registry.rememberWorkerTask(leadId, lane.id, requestId, undefined, "worker-send");
-  claimManagedCommand(f.web.dataDir, requestId, sessionId, "prior-turn", deviceId, {
-    operation: "send",
-    agySlot: {
-      hostInstanceId: lease.hostInstanceId,
-      leaseEpoch: lease.leaseEpoch,
+it.each(["accepted", "missing command", "queued", "queued then started"] as const)(
+  "rechecks prior-host Worker work with %s evidence and an idle native session",
+  async (evidence) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const lease = f.activeLease();
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active" || lease?.state !== "active")
+      throw new Error("unbound fixture");
+    const oldBoot = randomUUID();
+    const registry = new LeadRegistry(f.web.dataDir, oldBoot);
+    const leadId = "old-lead";
+    registry.create({
+      sessionId: leadId,
+      createdAt: "2026-12-14T00:00:00Z",
+      deviceId,
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope([workspaceId]),
+    });
+    const lane = {
+      id: "old-lane",
+      name: "worker-5",
+      sessionId,
+      agent: "antigravity" as const,
+      workspaceId,
+      createdAt: "2026-12-14T00:00:00Z",
+      policyId: null,
+      title: null,
+      reportedTurns: [],
+      lastReport: null,
+    };
+    registry.registerWorkers(leadId, () => [lane], null);
+    const requestId = randomUUID();
+    registry.rememberWorkerTask(leadId, lane.id, requestId, undefined, "worker-send");
+    if (evidence !== "missing command") {
+      claimManagedCommand(f.web.dataDir, requestId, sessionId, "prior-turn", deviceId, {
+        operation: "send",
+        agySlot: {
+          hostInstanceId: lease.hostInstanceId,
+          leaseEpoch: lease.leaseEpoch,
+          bindingCreatedAt: binding.binding.createdAt,
+          bindingHostId: binding.binding.hostId,
+          slotId: binding.binding.slotId,
+        },
+        runtimeBootId: oldBoot,
+        executionMode: "antigravity-acp-managed",
+        workspaceId,
+      });
+      finishManagedCommand(f.web.dataDir, requestId, {
+        accepted: true,
+        completed: false,
+        requestId,
+        sessionId,
+        runtimeBootId: oldBoot,
+        ...(evidence.startsWith("queued")
+          ? {
+              queuedSubmission: {
+                id: "prior-queue-item",
+                requestId: "prior-queue-execution",
+                clientUserMessageId: requestId,
+                status: "queued",
+              },
+            }
+          : {}),
+      });
+    }
+    if (evidence === "queued then started")
+      expect(registry.taskStarted(sessionId, requestId, "prior-native-turn")).toBe(true);
+    if (evidence === "missing command" || evidence === "accepted")
+      registry.updateReports(leadId, (lead, keys) =>
+        keys.rememberDurable(lead.lanes[0]!, "task-unknown:" + requestId),
+      );
+    const live = await f.live(sessionId);
+    if (evidence === "queued") {
+      expect(live).toMatchObject({ status: "idle", sendEnabled: true });
+      return;
+    }
+    expect(live).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+    const start = f.writes.length;
+    await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(f.writes.slice(start)).toEqual([]);
+    if (evidence !== "accepted") return;
+    const handoff = {
+      upgradeId: oldBoot,
+      runtimeBootId: oldBoot,
+      sessionId,
+      workspaceId,
+      deviceId,
+      turnId: null,
+      requestId,
+      nativeId: binding.binding.nativeId,
       bindingCreatedAt: binding.binding.createdAt,
-      bindingHostId: binding.binding.hostId,
-      slotId: binding.binding.slotId,
-    },
-    runtimeBootId: oldBoot,
-    executionMode: "antigravity-acp-managed",
-    workspaceId,
-  });
-  finishManagedCommand(f.web.dataDir, requestId, {
-    accepted: true,
-    completed: false,
-    requestId,
-    sessionId,
-    runtimeBootId: oldBoot,
-  });
-  registry.updateReports(leadId, (lead, keys) =>
-    keys.rememberDurable(lead.lanes[0]!, "task-unknown:" + requestId),
-  );
-  const live = await f.live(sessionId);
-  expect(live).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
-  const start = f.writes.length;
-  await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
-    accepted: false,
-    controlOutcome: "not-dispatched",
-    reason: "control-outcome-unconfirmed",
-  });
-  expect(f.writes.slice(start)).toEqual([]);
-  const handoff = {
-    upgradeId: oldBoot,
-    runtimeBootId: oldBoot,
-    sessionId,
-    workspaceId,
-    deviceId,
-    turnId: null,
-    requestId,
-    nativeId: binding.binding.nativeId,
-    bindingCreatedAt: binding.binding.createdAt,
-    slotId: lease.slotId,
-    leaseEpoch: lease.leaseEpoch,
-    hostInstanceId: lease.hostInstanceId,
-    bindingHostId: lease.bindingHostId,
-    leadId,
-    leadCreatedAt: lane.createdAt,
-    laneId: lane.id,
-  };
-  const proved = {
-    kind: "drained" as const,
-    admissionFrozen: true,
-    originalWorkVerified: true,
-    terminalConfirmed: true,
-    descendantsVerified: true,
-  };
-  // The qualified evidence source must attest the previous lease and original work together.
-  expect(
-    recordAntigravityUpgradeHandoff(
-      f.web.dataDir,
-      { ...handoff, leaseEpoch: lease.leaseEpoch + 1 },
-      proved,
-    ),
-  ).toBe(true);
-  expect(await f.live(sessionId)).toMatchObject({ sendEnabled: false });
-  expect(recordAntigravityUpgradeHandoff(f.web.dataDir, handoff, proved)).toBe(true);
-  expect(await f.live(sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
-  expect(f.writes.slice(start)).toEqual([]);
-});
+      slotId: lease.slotId,
+      leaseEpoch: lease.leaseEpoch,
+      hostInstanceId: lease.hostInstanceId,
+      bindingHostId: lease.bindingHostId,
+      leadId,
+      leadCreatedAt: lane.createdAt,
+      laneId: lane.id,
+    };
+    const proved = {
+      kind: "drained" as const,
+      admissionFrozen: true,
+      originalWorkVerified: true,
+      terminalConfirmed: true,
+      descendantsVerified: true,
+    };
+    // The qualified evidence source must attest the previous lease and original work together.
+    expect(
+      recordAntigravityUpgradeHandoff(
+        f.web.dataDir,
+        { ...handoff, leaseEpoch: lease.leaseEpoch + 1 },
+        proved,
+      ),
+    ).toBe(true);
+    expect(await f.live(sessionId)).toMatchObject({ sendEnabled: false });
+    expect(recordAntigravityUpgradeHandoff(f.web.dataDir, handoff, proved)).toBe(true);
+    expect(await f.live(sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(f.writes.slice(start)).toEqual([]);
+  },
+);
 
 it("freezes new AGY writes and records only the exact positively drained work for upgrade", async () => {
   const f = fixture();

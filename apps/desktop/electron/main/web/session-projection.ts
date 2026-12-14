@@ -1021,6 +1021,7 @@ async function respondSessionCapabilities(
   const access = {
     lan: svc.options.mode === "lan",
     controlsEnabled: svc.controlsEnabled(sessionId, latest),
+    supportsQueuedUploads: svc.supportsQueuedUploads,
     fullAccess: svc.isFullAccess(latest),
     deleteRestricted:
       hash !== "desktop-local" &&

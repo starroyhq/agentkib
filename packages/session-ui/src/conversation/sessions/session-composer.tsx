@@ -743,10 +743,9 @@ export function SessionComposer({
   const steer = queueCapabilities?.features.steer;
   const steerOffered = current?.id === selected && registeredRunningSteer(provider);
   const steerReady = steerOffered && queueAccessGranted(access) && steer?.available === true;
-  const queueAddReady =
-    queueDraftAllowed &&
-    queueActionGranted(queuePanel, "add", access) &&
-    queueAdd?.available === true;
+  const queueAddGranted =
+    queueActionGranted(queuePanel, "add", access) && queueAdd?.available === true;
+  const queueAddReady = queueDraftAllowed && queueAddGranted;
   const resourceNeedsMessage =
     resourceIds.length > 0 && !draft.trim() && !attachmentIds.length && !historyReferences.length;
   const [promptForMessage, setPromptForMessage] = useState(false);
@@ -1035,6 +1034,20 @@ export function SessionComposer({
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
   const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
+  const queueHintId = useId();
+  const textOnlyDescription =
+    serialQueue &&
+    sendTarget === "queue-add" &&
+    canSendFollowUp &&
+    queueAddGranted &&
+    uploadPermission &&
+    attachmentIds.length > 0 &&
+    !queueKinds?.files &&
+    !queueKinds?.image &&
+    !resourceIds.length &&
+    !historyReferences.length
+      ? queueHintId
+      : undefined;
   useEffect(() => {
     const first = firstMessage.current;
     if (!first) return;
@@ -1091,6 +1104,7 @@ export function SessionComposer({
         runningReady || (queueHeld && !localCommandReady && !!draft.trim()) ? runningLabel : t.send
       }
       title={runningReady ? runningTitle : undefined}
+      descriptionId={textOnlyDescription}
       loading={waitingForSettings || showSending}
       disabled={
         (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
@@ -1141,6 +1155,7 @@ export function SessionComposer({
         editor={{
           id: "message",
           "aria-label": t.message,
+          "aria-describedby": textOnlyDescription,
           value: composerValue,
           onChange: (event) => {
             draftEdits.current++;
@@ -1319,6 +1334,15 @@ export function SessionComposer({
       />
       {/* These come and go. Floating above the composer, they never move it. */}
       <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
+        {textOnlyDescription && (
+          <p
+            id={textOnlyDescription}
+            role="status"
+            className={`${floatingNotice} bg-background text-muted-foreground`}
+          >
+            {copy.queueTextOnly}
+          </p>
+        )}
         {terminalInteraction && (
           <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
             {terminalInteraction}

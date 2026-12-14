@@ -18,14 +18,18 @@ import {
   sessionRouteMessageLimit,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MAX_ACP_PROMPT_BYTES } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  AntigravityAcp,
+  MAX_ACP_PROMPT_BYTES,
+} from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
+import { DevinManagedRunner } from "../../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import { DevinSessionSettings } from "../../../../packages/backend/src/agents/devin/devin-session-settings";
 import { DevinSessions } from "../../../../packages/backend/src/agents/devin/devin-sessions";
 import { BackendStore } from "../../../../packages/backend/src/store";
-import { startBackend, startHost } from "./harness";
+import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
 
 // Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
@@ -98,6 +102,9 @@ if (args.length === 1 && args[0] === "--version") {
     }
     if (method === "session/load") {
       turn.acp = ["session/load", params.sessionId];
+      const edit = process.env.FIXTURE_HOLD + ".edit";
+      if (existsSync(edit))
+        require("node:fs").writeFileSync(readFileSync(edit, "utf8"), JSON.stringify({ note: "edited file" }));
       return send({ jsonrpc: "2.0", id, result: { configOptions: options() } });
     }
     if (method === "session/set_config_option") {
@@ -108,11 +115,21 @@ if (args.length === 1 && args[0] === "--version") {
       turn.prompt = (params.prompt ?? []).map((block) => block.text ?? "").join("");
       if (process.env.FIXTURE_ATTACHMENTS) turn.blocks = params.prompt;
       log(turn);
+      const queued = process.env.FIXTURE_ATTACHMENTS && turn.prompt.startsWith("Next");
+      if (queued) send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Received" } },
+      } });
       pending = id;
       // A held synthetic turn must not keep the CLI alive after stdin ends.
       clearInterval(holdTimer);
       holdTimer = setInterval(() => {
-        if (existsSync(process.env.FIXTURE_HOLD)) return;
+        if (existsSync(process.env.FIXTURE_HOLD + (queued ? ".next" : ""))) return;
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".disconnect")) process.exit(0);
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".error")) {
+          clearInterval(holdTimer);
+          return send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Fixture failed" } });
+        }
         finish("end_turn");
       }, 20).unref();
       return;
@@ -271,6 +288,8 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
             })
         : [],
     release: () => rmSync(hold),
+    hold,
+    attachmentsDir: join(root, "host", "attachments"),
   };
 }
 
@@ -343,6 +362,16 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "keep"],
     ["queue-add", "lose"],
     ["queue-add", "workspace-moved"],
+    ["queue-add", "unpinned-host"],
+    ["send", "unpinned-host"],
+    ["queue-add", "missing-request"],
+    ["send", "missing-request"],
+    ["queue-add", "changed-on-load"],
+    ["send", "changed-on-load"],
+    ["send", "changed-at-write"],
+    ["queue-add", "link"],
+    ["send", "link-error"],
+    ["queue-add", "link-disconnect"],
   ])(
     "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
     async (action, state) => {
@@ -361,12 +390,26 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       ).toMatchObject({ status: 200 });
       const running = (await f.live()).body;
       expect(running.status).toBe("running");
-      const data = { note: "queued file" };
+      const link = state.startsWith("link");
+      const data = { note: link ? "n".repeat(600 * 1024) : "queued file" };
       const upload = await f.http(
         `/attachments?sessionId=${sessionId}&name=next.txt&mime=text%2Fplain`,
         data,
       );
       expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
+      if (state === "unpinned-host") {
+        await expectUnpinnedQueueUploadRejected(
+          f.rpc,
+          f.deviceId,
+          sessionId,
+          running,
+          action,
+          upload.body,
+        );
+        expect((await queue()).body.data).toEqual([]);
+        expect(prompts()).toHaveLength(1);
+        return;
+      }
       const message = {
         sessionId,
         bootId,
@@ -413,6 +456,36 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           store.close();
         }
       }
+      const file = join(f.attachmentsDir, String(upload.body.id));
+      if (state === "missing-request") rmSync(join(f.attachmentsDir, "requests.json"));
+      if (state === "changed-on-load") writeFileSync(f.hold + ".edit", file);
+      if (state === "changed-at-write") {
+        const prompt = AntigravityAcp.prototype.prompt;
+        const intercept = vi
+          .spyOn(AntigravityAcp.prototype, "prompt")
+          .mockImplementationOnce(function (this: AntigravityAcp, ...args) {
+            writeFileSync(file, JSON.stringify({ note: "edited file" }));
+            return prompt.apply(this, args);
+          });
+        cleanups.push(() => intercept.mockRestore());
+      }
+      writeFileSync(f.hold + ".next", "");
+      if (state === "link-error") writeFileSync(f.hold + ".error", "");
+      if (state === "link-disconnect") writeFileSync(f.hold + ".disconnect", "");
+      const received = Promise.withResolvers<void>();
+      const ended = Promise.withResolvers<void>();
+      const next = AntigravityAcp.prototype.nextEvent;
+      const observe = vi
+        .spyOn(AntigravityAcp.prototype, "nextEvent")
+        .mockImplementation(async function (this: AntigravityAcp, timeout) {
+          const event = await next.call(this, timeout);
+          if (
+            event?.type === "session-update" &&
+            event.update.sessionUpdate === "agent_message_chunk"
+          )
+            received.resolve();
+          return event;
+        });
       const settled = Promise.withResolvers<Record<string, unknown>>();
       const schedule = SerialSessionQueue.prototype.schedule;
       const spy = vi
@@ -434,7 +507,11 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         f.release();
         await f.tickClaudeQueue();
         const dispatched = await settled.promise;
-        if (state !== "keep") {
+        if (!link && state !== "keep") {
+          if (state.startsWith("changed-"))
+            expect(readFileSync(file, "utf8")).toBe(JSON.stringify({ note: "edited file" }));
+          if (state.startsWith("changed-") || state === "missing-request")
+            expect(dispatched.reason).toBe("attachment_changed");
           expect(dispatched).toMatchObject({
             accepted: false,
             controlOutcome: "not-dispatched",
@@ -456,26 +533,69 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         }
         expect(dispatched).toMatchObject({ accepted: true, scheduleNative: true });
         expect((await queue()).body.data).toEqual([]);
+        await received.promise;
+        const remove = () =>
+          f.http("/attachments/delete", {
+            sessionId,
+            attachmentId: upload.body.id,
+            version: upload.body.version,
+          });
+        const second = (await f.live()).body;
+        expect(second).toMatchObject({ status: "running", turnId: expect.any(String) });
         expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-          completionObserved: true,
+          completionObserved: false,
         });
-        await expect.poll(prompts).toMatchObject([
+        expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
+        expect(prompts()).toMatchObject([
           { prompt: "Hold" },
           {
             blocks: [
               { type: "text", text: "Next" },
-              {
-                type: "resource",
-                resource: {
-                  mimeType: "text/plain",
-                  blob: Buffer.from(JSON.stringify(data)).toString("base64"),
-                },
-              },
+              link
+                ? { type: "resource_link", name: "next.txt" }
+                : {
+                    type: "resource",
+                    resource: {
+                      mimeType: "text/plain",
+                      blob: Buffer.from(JSON.stringify(data)).toString("base64"),
+                    },
+                  },
               { type: "text", text: expect.stringContaining("[next.txt](") },
             ],
           },
         ]);
+        // Wait for the provider to consume the terminal frame (or observe EOF).
+        const snapshot = DevinManagedRunner.prototype.snapshot;
+        const terminal = vi
+          .spyOn(DevinManagedRunner.prototype, "snapshot")
+          .mockImplementation(function (this: DevinManagedRunner) {
+            const live = snapshot.call(this);
+            if (live.completedTurnId === second.turnId) ended.resolve();
+            return live;
+          });
+        try {
+          rmSync(f.hold + ".next");
+          await ended.promise;
+        } finally {
+          terminal.mockRestore();
+        }
+        if (state === "link-disconnect") {
+          expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+            completionObserved: false,
+          });
+          expect(await remove()).toMatchObject({
+            status: 409,
+            body: { error: "attachment_in_use" },
+          });
+          return;
+        }
+        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+          completionObserved: true,
+          turnId: second.turnId,
+        });
+        expect(await remove()).toMatchObject({ status: 200 });
       } finally {
+        observe.mockRestore();
         spy.mockRestore();
       }
     },
@@ -577,7 +697,12 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         },
         ...["live", "capabilities", "inspect"].map((operation) => ({
           method: "session.request",
-          params: { operation, sessionId, experimentalEnabled: true },
+          params: {
+            operation,
+            sessionId,
+            experimentalEnabled: true,
+            ...(operation === "capabilities" && { queueAttachmentVersion: 1 }),
+          },
         })),
       ]),
     );

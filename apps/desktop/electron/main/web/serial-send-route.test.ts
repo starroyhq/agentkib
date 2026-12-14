@@ -27,6 +27,7 @@ function fixture(
   serialQueueSupported = true,
   queueKinds?: SessionAttachmentKinds,
   mode = "devin-print",
+  uploadHandshake = true,
 ) {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-serial-send-route-"));
   const sessionId = "fixture-session";
@@ -66,6 +67,7 @@ function fixture(
       boot: snapshot.runtimeBootId,
       capabilities: [
         REMOTE_CAPABILITIES.access.sendQueueVersion,
+        ...(uploadHandshake ? ["acp-queued-attachments-v1"] : []),
         ...(serialQueueSupported ? [ACP_SEND_QUEUE_CAPABILITY] : []),
       ],
     }),
@@ -83,7 +85,11 @@ function fixture(
           executionMode: snapshot.executionMode,
           features: {
             attachments: { available: true, attachmentKinds: { image: true, files: true } },
-            "queue-add": { available: true, attachmentKinds: queueKinds },
+            "queue-add": {
+              available: true,
+              attachmentKinds:
+                !uploadHandshake || request.queueAttachmentVersion === 1 ? queueKinds : undefined,
+            },
             "queue-delete": { available: true },
           },
         };
@@ -173,7 +179,12 @@ describe("serial send route", () => {
           },
         },
         { ...device, attachments },
-        { lan: false, controlsEnabled: true, fullAccess: true },
+        {
+          lan: false,
+          controlsEnabled: true,
+          fullAccess: true,
+          supportsQueuedUploads: f.web.supportsQueuedUploads,
+        },
         true,
       ).features["queue-add"];
     expect(project(true, { image: false, files: true })).toEqual({
@@ -182,6 +193,39 @@ describe("serial send route", () => {
     });
     expect(project(false, { image: true, files: true })).toEqual({ available: true });
     expect(project(true)).toEqual({ available: true });
+  });
+
+  it.each(["send", "queue-add"])(
+    "requires a separate upload handshake for %s",
+    async (operation) => {
+      const f = fixture(true, { image: false, files: true }, "devin-print", false);
+      f.updateLive({ status: "running", sendEnabled: false });
+      const { id, remove } = await f.upload();
+      const submit = operation === "send" ? f.post : f.add;
+      expect(await submit({ attachmentIds: [id], allowQueue: true })).toMatchObject({
+        status: 409,
+      });
+      expect(f.send).not.toHaveBeenCalled();
+      expect(await remove()).toMatchObject({ status: 200 });
+    },
+  );
+
+  it.each(["send", "queue-add"])("binds %s replay to upload order", async (operation) => {
+    const f = fixture(true, { image: false, files: true });
+    f.updateLive({ status: "running", sendEnabled: false });
+    const ids = [(await f.upload()).id, (await f.upload()).id];
+    const submit = (attachmentIds: string[]) =>
+      (operation === "send" ? f.post : f.add)({ attachmentIds, allowQueue: true });
+    const first = await submit(ids);
+    expect(first.status).toBe(200);
+    f.setReceipt({
+      operation,
+      ack: first.body,
+      status: "accepted",
+      publicInputHash: f.send.mock.calls[0][0].publicInputHash,
+    });
+    expect((await submit([...ids].reverse())).status).toBe(409);
+    expect(f.send).toHaveBeenCalledOnce();
   });
 
   it.each(["send", "queue-add"])(
@@ -278,6 +322,9 @@ describe("serial send route", () => {
       ]);
       expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
       f.setReceipt({ ...receipt, completionObserved: true });
+      // A bare completion bit is not evidence of a native turn or a withdrawal.
+      expect((await remove()).status).toBe(409);
+      f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
       expect(await remove()).toMatchObject({ status: 200 });
       f.updateLive({ revision: 2 });
       expect(await submit()).toEqual(original);
@@ -418,6 +465,46 @@ describe("serial send route", () => {
     expect(await remove()).toMatchObject({ status: 200 });
   });
 
+  it.each(["withdrawn", "finished"])(
+    "reconciles a %s pin on startup without a reader",
+    async (state) => {
+      const f = fixture(true, { image: false, files: true });
+      f.updateLive({ status: "running", sendEnabled: false });
+      const { id } = await f.upload();
+      const original = await f.add({ attachmentIds: [id] });
+      expect(original.status).toBe(200);
+      f.setReceipt({
+        operation: "queue-add",
+        status: "accepted",
+        ack: original.body,
+        turnId: state === "withdrawn" ? null : "actual-turn",
+        completionObserved: true,
+      });
+      const restarted = new WebAccessService(f.web.options);
+      let resolve!: () => void;
+      const settled = new Promise<void>((done) => {
+        resolve = done;
+      });
+      const store = restarted.attachmentStore;
+      const method = state === "withdrawn" ? "settleUndispatched" : "settle";
+      const finish = store[method].bind(store);
+      vi.spyOn(store, method).mockImplementation(async (...args) => {
+        await finish(...args);
+        resolve();
+      });
+      try {
+        await restarted.initialize();
+        await settled;
+        expect(await store.pendingRequests(f.body.sessionId)).toEqual([]);
+        expect(await store.list("desktop-local", f.body.sessionId)).toMatchObject([
+          { id, sent: state === "finished" },
+        ]);
+      } finally {
+        await restarted.dispose();
+      }
+    },
+  );
+
   it("settles a withdrawn item only after its own receipt confirms completion", async () => {
     const f = fixture(true, { image: false, files: true });
     f.updateLive({ status: "running", sendEnabled: false });
@@ -428,6 +515,7 @@ describe("serial send route", () => {
       operation: "queue-add",
       status: "accepted",
       ack: original.body,
+      turnId: null,
       completionObserved: true,
     });
     expect(

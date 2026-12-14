@@ -52,6 +52,7 @@
 | `profile` | `web/notification-desktop-permission-requested`   | `push/policy.ts`、`push/desktop-notification-startup.ts`   | 旧版忽略标记。沙盒禁止触发系统授权。                                                           |
 | `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。`credentials[].push.activityEnvelopeVersion` 可选，只取 2，且必须和 `activityDetails: 1` 一起出现。旧版忽略该字段。 |
 | `profile` | `web-lan/web-access.json`                         | `web/access-state.ts`、`web/lan-service.ts`                | 同配对规则，另验证局域网绑定。                                                                 |
+| `profile` | `web/attachments/store.lock`                      | `web/attachments.ts`                                       | 同库跨进程互斥。空文件不存会话数据，进程结束由系统释放锁。 |
 | `profile` | `web/attachments/index.json`                      | `web/attachments.ts`                                       | 版本严格，读取失败时附件索引不可用。                                                           |
 | `profile` | `web/attachments/requests.json`                   | `web/attachments.ts`                                       | 版本严格，读取失败时附件请求记录不可用。                                                       |
 | `profile` | `web/attachments/{attachment-id}`                 | `web/attachments.ts`                                       | 附件原始字节，按 ID 写入和读取。                                                               |
@@ -107,9 +108,11 @@ macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供
 
 `claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
 
-从 0.39.3 起，Devin 和 Antigravity 的 `serial-session-queue:` 作用域继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 是可选的单段文字和一至十个 `acpAttachment` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`，不复制文件内容或文件路径。沿用 `profile/web/attachments/` 下的原文件、`index.json` 和 `requests.json`。请求关联按原设备、会话与入队请求号保留，派发尝试号变更不替换关联。确认撤回待发项或派发结算后可解除占用。暂停、拒派、结果未知和重启均不解除占用。未知项不自动重发。
+从 0.39.3 起，Devin 和 Antigravity 的串行队列继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 只允许开头一段可选正文及一至十个有序且唯一的 `acpQueuedAttachmentV1` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`。引用不存文件内容或路径，直发组装器不接受这种类型。
 
-升级无需迁移。回滚前优先发完或撤回带附件的待发项，结果未知时先核对原会话。降至 0.39.2 时，未派发的项在重启后暂停。旧版能识别附件标记和撤回操作，但队列预览可能为空，手动恢复仍可把整份输入交给 ACP。旧版不负责结清这类附件占用。保留附件目录和队列库，回升后由原请求回执核对结算，不手工删除文件或重建消息。
+沿用 `profile/web/attachments/` 的原文件、`index.json` 和 `requests.json`。以原设备、会话、入队请求号及有序内容指纹固定，入队、派发、写出前复核关联及文件。只在原入队 `managed_commands.evidence` 中记录 `queuedSubmission` 的项 ID、实际尝试请求号、状态及开轮时的轮次 ID，原受理结果不变。确定撤回记 `cancelled`，写出前记 `dispatched`，匹配原生终帧才记 `completed`。启动及无订阅时按原请求复查。已发文件先标入历史再解占，撤回的未发孤件沿用 24 小时草稿清扫。暂停、断连、凭据不足、结果未知及缺失回执都保留固定，不自动重发。整会话清理复查仍未结清或已被其他请求复用的文件。
+
+升级无需迁移。回滚前停止新增受理与调度，先完成或撤回确定未发的项。未决项须隔离并整体保留队列库、请求关联、索引和原文件，不能保证保留时不得带未决项降级。0.39.2 重启后暂停，手动恢复也会因未知引用类型拒发并保留原项，预览可能为空。旧版没有这套解占保护，不能在旧版清理或改写未决项。回升后按原请求核对，不能据队列为空推断已撤回。
 
 P31 的人工停止沿用同一行的 `paused`、`reason: "cancelled"` 和可选的 `userScheduleStopped`。仍有更强的暂停原因时保留原因。旧宿主能读取暂停并用原有操作解除。新版读取到旧宿主已解除的记录时清掉遗留停止标记。
 

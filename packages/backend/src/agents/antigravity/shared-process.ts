@@ -442,7 +442,10 @@ export class AntigravitySharedProcess {
       get compatibility() {
         return connection.client.compatibility;
       },
-      prompt: (input: Parameters<AntigravityAcp["prompt"]>[1], verify?: () => void) =>
+      prompt: (
+        input: Parameters<AntigravityAcp["prompt"]>[1],
+        verify?: Parameters<AntigravityAcp["prompt"]>[2],
+      ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();

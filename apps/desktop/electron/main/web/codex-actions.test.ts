@@ -869,6 +869,11 @@ it.each(["receipt request", "background observation"])(
     const pinned = randomUUID();
     const otherPinned = randomUUID();
     await store.inputForAgent(deviceId, "session", [same.id], "", "codex", pinned);
+    await store.settle(deviceId, "session", pinned);
+    // A deletion receipt does not resolve a pending dispatch from another device.
+    const pending = await upload("shared-phone", "session");
+    const pendingId = randomUUID();
+    await store.inputForAgent("shared-phone", "session", [pending.id], "", "acp", pendingId);
     await store.inputForAgent(deviceId, "other-session", [other.id], "", "codex", otherPinned);
     const request = deletion("devin");
     const { requestId, sessionId } = request;
@@ -967,7 +972,11 @@ it.each(["receipt request", "background observation"])(
     expect(await http(`/requests/${requestId}`)).toMatchObject({ status: 200, data: receipt });
     expect(await store.list(deviceId, sessionId)).toMatchObject([{ id: newUpload.id }]);
     expect(await store.list("other-phone", sessionId)).toEqual([]);
-    expect(await store.pendingRequests(sessionId)).toEqual([{ deviceId, requestId: newRequestId }]);
+    expect(await store.pendingRequests(sessionId)).toEqual([
+      { deviceId: "shared-phone", requestId: pendingId },
+      { deviceId, requestId: newRequestId },
+    ]);
+    expect(await readFile(join(dir, "attachments", pending.id), "utf8")).toBe("test");
     await expect(readFile(join(dir, "attachments", newUpload.id), "utf8")).resolves.toBe("test");
     for (const id of [same.id, fromAnotherDevice.id])
       await expect(readFile(join(dir, "attachments", id))).rejects.toMatchObject({
@@ -1009,6 +1018,7 @@ it.each(["receipt request", "background observation"])(
       { id: restored.id },
     ]);
     expect(await restoredStore.pendingRequests(sessionId)).toEqual([
+      { deviceId: "shared-phone", requestId: pendingId },
       { deviceId, requestId: newRequestId },
       { deviceId, requestId: restoredRequest },
     ]);

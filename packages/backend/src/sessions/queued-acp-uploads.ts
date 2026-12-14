@@ -256,6 +256,10 @@ function queuedUploadCompletion(
   );
 }
 
+export function queuedAcpUploadsEnabled(environment: NodeJS.ProcessEnv): boolean {
+  return environment.AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS === "1";
+}
+
 export function verifyQueuedUploadAdmission(
   dataDir: string,
   environment: NodeJS.ProcessEnv,
@@ -264,6 +268,7 @@ export function verifyQueuedUploadAdmission(
   input: unknown,
 ) {
   if (!Array.isArray(input)) return;
+  if (!queuedAcpUploadsEnabled(environment)) throw new Error("attachments_unavailable");
   if (!request.deviceId) throw new Error("invalid_attachments");
   verifyQueuedUploads(
     dataDir,

@@ -1,4 +1,5 @@
 import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
+import { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -136,9 +137,23 @@ async function withLibrary<T>(directory: string, run: () => Promise<T>): Promise
   }
 }
 
+type UploadScope = Pick<Attachment, "deviceId" | "sessionId">;
+const scopeKey = ({ deviceId, sessionId }: UploadScope) => JSON.stringify([deviceId, sessionId]);
+const requestKey = (owner: UploadScope & { requestId: string }) =>
+  JSON.stringify([owner.deviceId, owner.sessionId, owner.requestId]);
+
 export class AttachmentStore {
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(private readonly directory: string) {}
+  constructor(
+    private readonly directory: string,
+    private readonly runtimeDataDir?: string,
+  ) {}
+  private unverifiedOwners(requests: AttachmentRequest[]) {
+    const pending = this.runtimeDataDir ? readQueuedUploadCustody(this.runtimeDataDir) : [];
+    if (pending === null) return null;
+    const pins = new Set(requests.filter(({ settled }) => !settled).map(requestKey));
+    return new Set(pending.filter((owner) => !pins.has(requestKey(owner))).map(scopeKey));
+  }
   private serialize<T>(run: () => Promise<T>): Promise<T> {
     const result = this.queue.then(() => withLibrary(this.directory, run));
     this.queue = result.catch(() => undefined);
@@ -173,16 +188,15 @@ export class AttachmentStore {
     // Only this serialized store writes UUID files. A file missing from the atomic
     // manifest is an interrupted upload, never a native message reference.
     const retained = new Set(items.map((item) => item.id));
-    if (
-      (await this.requests()).some(
-        (request) => !request.settled && request.ids.some((id) => !retained.has(id)),
-      )
-    )
+    const requests = await this.requests();
+    if (requests.some((request) => !request.settled && request.ids.some((id) => !retained.has(id))))
       throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentIndexMissingReferences);
-    for (const file of await readdir(this.directory)) {
-      if (/^[a-f0-9-]{36}$/.test(file) && !retained.has(file))
-        await rm(join(this.directory, file), { force: true });
-    }
+    const orphans = (await readdir(this.directory)).filter(
+      (file) => /^[a-f0-9-]{36}$/.test(file) && !retained.has(file),
+    );
+    // Unindexed files have no owner to compare against the missing pins.
+    if (orphans.length && this.unverifiedOwners(requests)?.size === 0)
+      for (const file of orphans) await rm(join(this.directory, file), { force: true });
     return items;
   }
 
@@ -246,14 +260,15 @@ export class AttachmentStore {
     }
   }
   private async prune(items: Attachment[]) {
+    const expired = items.filter((item) => !item.sent && Date.now() - item.createdAt >= 86_400_000);
+    if (!expired.length) return items;
+    const requests = await this.requests();
+    const unverified = this.unverifiedOwners(requests);
+    if (!unverified) return items;
     const pinned = new Set(
-      (await this.requests())
-        .filter((request) => !request.settled)
-        .flatMap((request) => request.ids),
+      requests.filter((request) => !request.settled).flatMap((request) => request.ids),
     );
-    const stale = items.filter(
-      (item) => !item.sent && !pinned.has(item.id) && Date.now() - item.createdAt >= 86_400_000,
-    );
+    const stale = expired.filter((item) => !pinned.has(item.id) && !unverified.has(scopeKey(item)));
     const next = items.filter((item) => !stale.includes(item));
     if (stale.length) {
       await this.save(next);
@@ -344,7 +359,13 @@ export class AttachmentStore {
           item.version === version,
       );
       if (!item) throw new AttachmentError(404, REMOTE_ERROR_CODES.attachmentNotFound);
-      if ((await this.requests()).some((request) => !request.settled && request.ids.includes(id)))
+      const requests = await this.requests();
+      const unverified = this.unverifiedOwners(requests);
+      if (
+        !unverified ||
+        unverified.has(scopeKey(item)) ||
+        requests.some((request) => !request.settled && request.ids.includes(id))
+      )
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
       await this.save(items.filter((candidate) => candidate !== item));
       await this.removeFiles(item);
@@ -360,25 +381,34 @@ export class AttachmentStore {
       const ids = new Set(
         (await this.load()).filter((item) => item.sessionId === sessionId).map((item) => item.id),
       );
-      const requestKey = ({ deviceId, requestId, fingerprint }: AttachmentRequest) =>
+      const capturedKey = ({ deviceId, requestId, fingerprint }: AttachmentRequest) =>
         JSON.stringify([deviceId, requestId, fingerprint]);
       const keys = new Set(
         (await this.requests())
           .filter((request) => request.sessionId === sessionId)
-          .map(requestKey),
+          .map(capturedKey),
       );
       return () =>
         this.serialize(async () => {
           const items = await this.load();
           const requests = await this.requests();
+          const unverified = this.unverifiedOwners(requests);
+          if (!unverified) return 0;
           const keptRequests = requests.filter(
             (request) =>
-              !request.settled || request.sessionId !== sessionId || !keys.has(requestKey(request)),
+              !request.settled ||
+              request.sessionId !== sessionId ||
+              !keys.has(capturedKey(request)) ||
+              unverified.has(scopeKey(request)),
           );
           const retained = new Set(keptRequests.flatMap((request) => request.ids));
           const removed = new Set(
             items.filter(
-              (item) => item.sessionId === sessionId && ids.has(item.id) && !retained.has(item.id),
+              (item) =>
+                item.sessionId === sessionId &&
+                ids.has(item.id) &&
+                !retained.has(item.id) &&
+                !unverified.has(scopeKey(item)),
             ),
           );
           // Save the request records first, so a retained request never loses its file.
@@ -581,6 +611,8 @@ export class AttachmentStore {
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachments);
       const items = await this.prune(await this.load());
       const requests = await this.requests();
+      if (this.unverifiedOwners(requests)?.has(scopeKey({ deviceId, sessionId })) !== false)
+        throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentRequestsInvalid);
       const fingerprint = createHash("sha256")
         .update(JSON.stringify({ ids, text, agent }))
         .digest("hex");

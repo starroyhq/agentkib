@@ -50,6 +50,7 @@ import {
 import type { QueuedAcpDispatch } from "../acp-prompt-attachments";
 import {
   projectQueuedUploadReceipt,
+  queuedAcpUploadsEnabled,
   queuedUploadBinding,
   queuedUploadDispatch,
   verifyQueuedUploadAdmission,
@@ -506,7 +507,11 @@ export class SerialSessionQueue {
     const readable = !!scope && live.status !== "unsupported";
     const writable = readable && experimentalEnabled;
     const kinds =
-      attachmentQueue && writable && scope && serialQueueMode(executionModes[scope.agent])
+      attachmentQueue &&
+      queuedAcpUploadsEnabled(this.environment) &&
+      writable &&
+      scope &&
+      serialQueueMode(executionModes[scope.agent])
         ? uploadSupport.safeParse(live.features).data?.attachments.attachmentKinds
         : undefined;
     const state = scope && this.#state(scope);

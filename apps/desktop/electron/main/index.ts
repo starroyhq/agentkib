@@ -478,6 +478,7 @@ async function startApplication(): Promise<void> {
     return computerNameRead.name;
   };
   const sharedWebOptions = {
+    runtimeDataDir: profile.dataDir,
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
     scopeShadow,
     scopeRuntime: () => runtimeHandshake,

@@ -9,6 +9,7 @@ import {
   notifyManagedCommandResolution,
   replayManagedCommand,
 } from "../../managed-ledger";
+import { hasUnfinishedQueuedUpload } from "../../sessions/queued-acp-uploads";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SessionReaders } from "../../session-readers";
@@ -277,7 +278,10 @@ export class DevinManagementControls {
   #assertIdle(id: string) {
     if (this.#sending.has(id) || this.runner(id)?.busy || this.host.queueHasWork(id))
       throw refusal("session-busy");
-    if (managedSessionHasUnknownCommands(this.host.dataDir, id))
+    if (
+      managedSessionHasUnknownCommands(this.host.dataDir, id) ||
+      hasUnfinishedQueuedUpload(this.host.dataDir, id, DEVIN_EXECUTION_MODE)
+    )
       throw refusal("control-outcome-unconfirmed");
   }
 

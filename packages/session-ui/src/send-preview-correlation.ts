@@ -1,5 +1,5 @@
 import type { ConversationEvent } from "@agentkib/web-client";
-import type { PendingSendPreview } from "./session-control";
+import type { PendingSendPreview } from "./send-previews";
 
 export type SendPreviewCorrelation = {
   nativeIds: ReadonlyMap<string, string>;

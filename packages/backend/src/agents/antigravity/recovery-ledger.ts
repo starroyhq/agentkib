@@ -433,12 +433,19 @@ export function recordAntigravityUpgradeHandoff(
 }
 
 export function readAntigravityUpgradeHandoff(dataDir: string, handoff: AntigravityUpgradeHandoff) {
-  const { key, identity } = handoffIdentity(handoff);
   return withManagedLedgerReader(
     dataDir,
-    (database) => handoffResult(database, key, identity),
+    (database) => readAntigravityHandoffInLedger(database, handoff),
     "no-wait",
   );
+}
+
+export function readAntigravityHandoffInLedger(
+  database: DatabaseSync,
+  handoff: AntigravityUpgradeHandoff,
+) {
+  const { key, identity } = handoffIdentity(handoff);
+  return handoffResult(database, key, identity);
 }
 
 export function removeAntigravityUpgradeHandoff(

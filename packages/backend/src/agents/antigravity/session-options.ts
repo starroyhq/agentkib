@@ -20,11 +20,27 @@ import {
 } from "./antigravity-managed-runner";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityAcpArgs } from "./antigravity-sessions";
+import type { AntigravityRunnerRecord } from "./session-target";
 
 const OPTION_CACHE_MS = 10 * 60_000;
 const MODEL_PROBE_BUDGET_MS = 5_000;
 const ATTACHMENT_PROBE_CACHE_MS = 60_000;
 const ATTACHMENT_PROBE_TIMEOUT_MS = 3_000;
+
+export function antigravitySettingsState(
+  record: AntigravityRunnerRecord,
+  sessionId: string,
+  runtimeBootId: string,
+): Record<string, unknown> {
+  return {
+    ...projectAntigravitySettings(record.runner),
+    sessionId,
+    workspaceId: record.workspaceId,
+    runtimeBootId,
+    settingsRevisionFloor: record.runner.settingsRevisionFloor,
+    settingsScope: record.settingsScope,
+  };
+}
 
 export function projectAntigravitySettings(
   runner: AntigravityManagedRunner,

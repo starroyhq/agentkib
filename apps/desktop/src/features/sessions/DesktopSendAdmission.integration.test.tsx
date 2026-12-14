@@ -442,10 +442,10 @@ it.each(["running", "idle", "refused"] as const)(
       expect(host.view.result.current.controlReady).toBe(false);
       // The managed runner opens the turn with the send request UUID.
       const turnId = host.writes[0]!.requestId;
-      act(() => host.publishLive(runningTurn(turnId)));
-      await waitFor(() =>
-        expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
-      );
+      await act(async () => {
+        host.publishLive(runningTurn(turnId));
+      });
+      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true);
       act(() => {
         host.view.result.current.setMessage(draft);
         host.publishItem({
@@ -545,7 +545,7 @@ it.each([
     });
     expect(host.calls).toContain("live");
     const turnId = scenario === "other turn" ? "unrelated" : host.writes[0]!.requestId;
-    act(() => {
+    await act(async () => {
       if (scenario === "control change") releaseControl = host.startControlRead();
       host.publishLive({
         ...runningTurn(turnId),
@@ -554,9 +554,7 @@ it.each([
       });
       host.view.result.current.setMessage(draft);
     });
-    await waitFor(() =>
-      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
-    );
+    expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true);
     expect(host.view.result.current.controlReady).toBe(false);
     await act(async () => {
       await host.steer(turnId);
@@ -611,9 +609,7 @@ it.each([
       host.view.result.current.setHistoryReferences([quote]);
       host.publishLive({ status: "running", turnId: "turn-shown", sendEnabled: false });
     });
-    await waitFor(() =>
-      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
-    );
+    expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true);
     const check = host.holdSteerCheck();
     let submission!: ReturnType<typeof host.steer>;
     await act(async () => {
@@ -677,15 +673,31 @@ it.each(["accepted", "refused"] as const)(
       host.publishItem(reply("earlier-reply", "Working on it"));
       host.publishLive({ status: "running", turnId: "turn-shown", sendEnabled: false });
     });
-    await waitFor(() =>
-      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
-    );
+    expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true);
+    const context = {
+      attachmentNames: ["old.txt"],
+      attachmentFiles: [new File(["abc"], "old.txt")],
+      resources: [],
+      restore: () => false,
+    };
+    const original = {
+      hasContext: true,
+      snapshot: vi.fn(() => context),
+      take: vi.fn(() => context),
+      restore: vi.fn(() => true),
+      focus: vi.fn(),
+    };
+    const unregister = host.view.result.current.registerSendDraft(original);
     const check = host.holdSteerCheck();
     let submission!: ReturnType<typeof host.steer>;
     await act(async () => {
       submission = host.steer();
       await check.entered;
     });
+    expect(original.snapshot).toHaveBeenCalledTimes(1);
+    unregister();
+    const replacement = { ...original, snapshot: vi.fn(), take: vi.fn() };
+    host.view.result.current.registerSendDraft(replacement);
     await act(async () => {
       host.publishItem(reply("final-reply", "The last turn is complete"));
       host.publishLive({ status: "idle", revision: revision + 1, sendEnabled: true });
@@ -694,6 +706,10 @@ it.each(["accepted", "refused"] as const)(
     await act(async () => check.release());
     expect(host.writes).toMatchObject([{ expectedRevision: revision }]);
     expect(host.steers).toHaveLength(0);
+    expect(original.take).not.toHaveBeenCalled();
+    expect(replacement.take).not.toHaveBeenCalled();
+    expect(replacement.snapshot).not.toHaveBeenCalled();
+    expect(host.view.result.current.detachedOutcomeDraft?.attachmentIds).toEqual([attachment]);
     expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
       { text: draft, afterEventId: "final-reply", sending: true },
     ]);
@@ -705,7 +721,12 @@ it.each(["accepted", "refused"] as const)(
     if (outcome === "refused") {
       expect(host.view.result.current.message).toBe("A separate draft");
       expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
-        { text: draft, afterEventId: "final-reply", recover: expect.any(Function) },
+        {
+          text: draft,
+          afterEventId: "final-reply",
+          recover: expect.any(Function),
+          attachmentNames: ["old.txt"],
+        },
       ]);
     }
   },

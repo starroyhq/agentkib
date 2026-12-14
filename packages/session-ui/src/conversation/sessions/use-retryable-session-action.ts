@@ -1,6 +1,6 @@
 import type { SessionAction, SessionActionBody } from "@agentkib/web-client";
 import { useCallback, useMemo, useRef, useState } from "react";
-import type { ComposerSendDraft } from "./outcome-drafts";
+import type { SendDraftContext } from "./outcome-drafts";
 import type { PendingControl } from "./pending-controls";
 import type { OutcomeDraftItems, ControlNotice, NotDispatchedReason } from "../../session-control";
 
@@ -15,8 +15,8 @@ export type RetryableSessionAction = {
   action: SessionAction;
   fields: RetryableSessionActionFields;
   draftItems?: OutcomeDraftItems;
-  // Keep the original upload and resource snapshot functions with the exact wire fields.
-  draft?: ComposerSendDraft;
+  // Capture the visit at submission. A later retry may already have a different editor.
+  draft?: SendDraftContext;
 };
 
 export function isDraftBoundControl(source?: string) {

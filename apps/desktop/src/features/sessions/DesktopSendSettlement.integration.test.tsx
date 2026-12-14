@@ -8,7 +8,9 @@ import {
   type ConversationClientBridge,
   type Live,
 } from "@agentkib/web-client";
+import * as conversationBridge from "@/core/conversation-bridge";
 import { deferred } from "@/test/deferred";
+import { DesktopConversationWindowProvider } from "./DesktopConversationWindow";
 import { EmbeddedConversation } from "./conversation/desktop-embedded-conversation";
 
 afterEach(() => {
@@ -23,7 +25,12 @@ async function open(
   agent: string,
   executionMode: Live["executionMode"],
   running = false,
-  options: { file?: "with-text" | "only" | "pair"; rejectSecond?: boolean; timed?: boolean } = {},
+  options: {
+    file?: "with-text" | "only" | "pair";
+    rejectSecond?: boolean;
+    timed?: boolean;
+    windowDrafts?: boolean;
+  } = {},
 ) {
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
   const ack = deferred<void>();
@@ -33,7 +40,17 @@ async function open(
   const sends = vi.fn();
   const mayAttach = vi.fn(() => true);
   const deleted = vi.fn();
-  let uploadCount = 0;
+  const uploads: File[] = [];
+  let catalogSeq = 0;
+  let row = {
+    id: "s",
+    workspace_id: "w",
+    agent,
+    availability: "readable",
+    sidechain: false,
+    archived: false,
+  };
+  let catalogEvent = (_payload: string) => {};
   const writeStarted = new Map<number, ReturnType<typeof deferred<void>>>();
   async function clickWrite(target: Element, count: number) {
     const entered = deferred<void>();
@@ -82,16 +99,7 @@ async function open(
         case "catalog":
           return respond({
             indexEnabled: true,
-            sessions: [
-              {
-                id: "s",
-                workspace_id: "w",
-                agent,
-                availability: "readable",
-                sidechain: false,
-                archived: false,
-              },
-            ],
+            sessions: [row],
           });
         case "live":
           return respond(live);
@@ -154,6 +162,7 @@ async function open(
     stream(id, handlers) {
       let closed = false;
       if (id) notify = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
+      else catalogEvent = (payload) => handlers.event("session-event", payload);
       queueMicrotask(() => {
         if (closed) return;
         handlers.open();
@@ -178,8 +187,9 @@ async function open(
       };
     },
     async uploadAttachment(_, file) {
+      uploads.push(file);
       return {
-        id: `file-${++uploadCount}`,
+        id: `file-${uploads.length}`,
         name: file.name,
         mime: "text/plain",
         size: 3,
@@ -197,7 +207,40 @@ async function open(
       onSessionChange={vi.fn()}
     />
   );
-  const { rerender } = await act(async () => render(pane(0)));
+  if (options.windowDrafts)
+    vi.spyOn(conversationBridge, "createDesktopConversationClient").mockReturnValue(client);
+  const { rerender } = await act(async () =>
+    render(
+      options.windowDrafts ? (
+        <DesktopConversationWindowProvider>{pane(0)}</DesktopConversationWindowProvider>
+      ) : (
+        pane(0)
+      ),
+    ),
+  );
+  async function availability(value: "readable" | "metadata-only") {
+    row = { ...row, availability: value };
+    await act(async () =>
+      catalogEvent(
+        JSON.stringify({
+          protocolVersion: 2,
+          sessionId: "",
+          subscriptionId: "catalog",
+          runtimeBootId: "runtime",
+          epoch: "epoch",
+          seq: ++catalogSeq,
+          cursor: `catalog-${catalogSeq}`,
+          type: "invalidate",
+          payload: {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [{ sessionId: "s", workspaceId: "w", auxiliary: false, row }],
+            },
+          },
+        }),
+      ),
+    );
+  }
   const input = screen.getByRole("textbox", { name: "Send a message" });
   const button = () => document.querySelector('[data-slot="composer-primary-action"]')!;
   async function attach(name: string) {
@@ -221,6 +264,8 @@ async function open(
   expect(sends).toHaveBeenCalledTimes(1);
   return {
     input,
+    uploads,
+    availability,
     button,
     ack,
     history,
@@ -514,9 +559,12 @@ it("cannot retry only the text after a file grant is withdrawn", async () => {
   expect(f.sends).toHaveBeenCalledTimes(1);
 });
 
-async function rejectedQueue(original: "single" | "pair" | "text" = "single") {
+async function rejectedQueue(
+  original: "single" | "pair" | "text" = "single",
+  windowDrafts = false,
+) {
   const file = original === "single" ? "with-text" : original === "pair" ? "pair" : undefined;
-  const f = await open("devin", "devin-print", true, { file });
+  const f = await open("devin", "devin-print", true, { file, windowDrafts });
   await act(async () => f.ack.reject(new ApiError(409, "startup_failed", "not-dispatched")));
   await act(async () => f.history.resolve());
   expect(f.input).toHaveValue(text);
@@ -528,11 +576,69 @@ const retryButton = () => screen.getByRole("button", { name: "Retry" });
 const removeFile = (name: string) =>
   screen.getByRole("button", { name: `Remove attachment: ${name}` });
 
+it.each(["never", "before retry", "after unknown"])(
+  "restores the original file on late queue refusal when the composer remounts %s",
+  async (when) => {
+    const f = await rejectedQueue("single", true);
+    const editor = { name: "Send a message" };
+    let input = f.input;
+    async function remount() {
+      await f.availability("metadata-only");
+      expect(screen.queryByRole("textbox", editor)).toBeNull();
+      await f.availability("readable");
+      input = screen.getByRole("textbox", editor);
+      expect(input).not.toBe(f.input);
+    }
+    if (when === "before retry") await remount();
+    expect(input).toHaveValue(text);
+    expect(removeFile("report.txt")).toBeVisible();
+    f.sends.mockRejectedValueOnce(new ApiError(504, "outcome_unknown", "unknown"));
+    await f.clickWrite(retryButton(), 2);
+    if (when === "after unknown") await remount();
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "Next draft" } });
+    f.receipt.mockReturnValue({
+      found: true,
+      requestId: f.sends.mock.calls[1][0].requestId,
+      sessionId: "s",
+      operation: "queue-add",
+      status: "not-dispatched",
+      completionObserved: false,
+    });
+    await act(async () => f.notify());
+    expect(input).toHaveValue("Next draft");
+    fireEvent.change(input, { target: { value: "" } });
+    await act(async () => fireEvent.click(retryButton()));
+    expect(input).toHaveValue(text);
+    expect(f.sends).toHaveBeenCalledTimes(2);
+    expect(removeFile("report.txt")).toBeVisible();
+    await f.clickWrite(f.button(), 3);
+    const last = when === "never" ? 1 : 2;
+    expect(f.sends.mock.calls.map(([body]) => body)).toEqual(
+      [1, 1, last].map((id) =>
+        expect.objectContaining({ operation: "queue-add", text, attachmentIds: [`file-${id}`] }),
+      ),
+    );
+    expect(f.uploads).toHaveLength(last);
+    const file = f.uploads[last - 1];
+    expect(file).toBe(f.uploads[0]);
+    expect(file.name).toBe("report.txt");
+    const bytes = await new Promise<string | ArrayBuffer | null>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(file);
+    });
+    expect(bytes).toBe("abc");
+  },
+);
+
 it.each([
   ["none", "none", "single"],
   ["after", "remove", "single"],
   ["before", "remove", "single"],
   ["before", "submit", "single"],
+  ["before second refusal", "submit", "single"],
   ["after", "submit", "single"],
   ["before", "submit", "pair"],
   ["before", "submit", "text"],
@@ -544,12 +650,17 @@ it.each([
       original === "single" ? ["file-1"] : original === "pair" ? ["file-1", "file-2"] : [];
     const nextId = `file-${ids.length + 1}`;
     const { input, button, sends, receipt, clickWrite, attach } = f;
-    if (when === "before") await attach("next.txt");
+    if (when === "before" || when === "before second refusal") await attach("next.txt");
+    const attempts = when === "before second refusal" ? 3 : 2;
+    if (attempts === 3) {
+      sends.mockRejectedValueOnce(new ApiError(409, "startup_failed", "not-dispatched"));
+      await clickWrite(retryButton(), 2);
+      expect(input).toHaveValue(text);
+    }
     sends.mockRejectedValueOnce(new ApiError(504, "outcome_unknown", "unknown"));
-    await clickWrite(retryButton(), 2);
+    await clickWrite(retryButton(), attempts);
     expect(input).toHaveValue("");
-    const [first, second] = sends.mock.calls;
-    for (const [body] of [first, second]) {
+    for (const [body] of sends.mock.calls) {
       expect(body).toMatchObject({ operation: "queue-add", text });
       expect(body.attachmentIds ?? []).toEqual(ids);
     }
@@ -557,7 +668,7 @@ it.each([
     if (when === "after") await attach("next.txt");
     receipt.mockImplementation(() => ({
       found: true,
-      requestId: second[0].requestId,
+      requestId: sends.mock.calls[attempts - 1][0].requestId,
       sessionId: "s",
       operation: "queue-add",
       status: "not-dispatched",
@@ -569,8 +680,8 @@ it.each([
       text,
     );
     if (next === "submit") {
-      await clickWrite(button(), 3);
-      expect(sends.mock.calls[2][0]).toMatchObject({
+      await clickWrite(button(), attempts + 1);
+      expect(sends.mock.calls[attempts][0]).toMatchObject({
         operation: "queue-add",
         text: "Next draft",
         attachmentIds: [nextId],
@@ -586,7 +697,7 @@ it.each([
     fireEvent.click(retryButton());
     expect(input).toHaveValue(text);
     if (ids.length) expect(removeFile("report.txt")).toBeVisible();
-    const prior = next === "submit" ? 3 : 2;
+    const prior = next === "submit" ? attempts + 1 : attempts;
     expect(sends).toHaveBeenCalledTimes(prior);
     await clickWrite(button(), prior + 1);
     const recovered = sends.mock.calls[prior][0];

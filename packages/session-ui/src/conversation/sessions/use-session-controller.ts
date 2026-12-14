@@ -2258,7 +2258,10 @@ export function useSessionController<Words extends ControllerWords>(
     let requestId = crypto.randomUUID();
     const id = selected;
     const g = generation.current;
-    const draft = isSessionInputControl(action) ? sendDraftVersion.current?.draft : undefined;
+    const draft =
+      !retry && isSessionInputControl(action)
+        ? sendDraftVersion.current?.draft?.snapshot()
+        : undefined;
     const retryEntry = retry ?? { sessionId: id, generation: g, action, fields, draftItems, draft };
     const accessBinding = capabilityAccessBinding(access);
     const runtimeBootId = live.runtimeBootId;

@@ -178,7 +178,7 @@ export function useOutcomeDrafts(
       fields: Record<string, unknown>,
       items: OutcomeDraftItems | undefined,
       recovery: {
-        draft?: ComposerSendDraft;
+        draft?: SendDraftContext;
         message: string;
         keep: ReturnType<typeof useRefusedSends>["keep"];
         afterEventId?: string;
@@ -189,10 +189,9 @@ export function useOutcomeDrafts(
       // same click, even if a capability read or a navigation intervened.
       const text = recovery.message.trim() === fields.text ? recovery.message : fields.text;
       const draft = outcomeDraftFromActionFields(scope, text, fields, items);
-      const context = recovery.draft?.snapshot();
       const preview = { text, requestId, afterEventId: recovery.afterEventId };
       draft.onRefused = () =>
-        recovery.keep(sessionId, preview, [...draft.historyReferences], context);
+        recovery.keep(sessionId, preview, [...draft.historyReferences], recovery.draft);
       latestInput.current.set(sessionId, requestId);
       drafts.current.set(requestId, draft);
     },

@@ -646,7 +646,7 @@ export async function sendAfterSteerTurn(
   fields: Partial<SessionActionBody>,
   draftItems: OutcomeDraftItems | undefined,
   message: string,
-  presentation: { draft?: ComposerSendDraft; afterEventId?: string },
+  presentation: { draft?: SendDraftContext; afterEventId?: string },
 ): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
   const sent = await control("send", undefined, undefined, undefined, undefined, {
     attachmentIds: fields.attachmentIds,
@@ -655,8 +655,7 @@ export async function sendAfterSteerTurn(
     draft: {
       message: message.trim() === fields.text ? message : (fields.text ?? ""),
       references: [...(draftItems?.historyReferences ?? [])],
-      take: presentation.draft?.take,
-      snapshot: presentation.draft?.snapshot,
+      captured: presentation.draft,
       previewAnchor: { afterEventId: presentation.afterEventId },
       preserveText: false,
     },
@@ -748,6 +747,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       draft?: {
         message: string;
         references: ResolvedHistoryReference[];
+        captured?: SendDraftContext;
         take?: ComposerSendDraft["take"];
         snapshot?: ComposerSendDraft["snapshot"];
         preserveText: boolean;
@@ -985,12 +985,18 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const refusedPreview = command === undefined ? (identifiedPreview ?? preview) : undefined;
     // A lost reply detaches even a non-optimistic send. Keep its files before that can happen.
     const draft = extra?.draft ?? sendDraftVersion.current?.draft;
-    const context = detachInput
-      ? draft?.take?.()
-      : refusedPreview
-        ? draft?.snapshot?.()
-        : undefined;
-    if (detachInput) removeSubmittedText();
+    const captured = extra?.draft?.captured;
+    const context =
+      captured ??
+      (detachInput ? draft?.take?.() : refusedPreview ? draft?.snapshot?.() : undefined);
+    if (detachInput) {
+      if (captured) {
+        // A steer handed off to send can outlive its editor. Only detach the submitted items.
+        detachOutcomeDraft(id, requestId, extra.attachmentIds ?? []);
+        settleResources(extra.resourceSelections);
+      }
+      removeSubmittedText();
+    }
     const handleRefusal = refusedPreview
       ? () =>
           keepRefusedSend(

@@ -84,6 +84,7 @@ function fixture(
   invalidWorkspace = false,
   resetOnResume = false,
   efforts?: Record<string, string[]>,
+  timeout = 500,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -349,7 +350,7 @@ function fixture(
               done();
             },
           });
-          const acp = new AntigravityAcp(input, sink, { sharedSessions: {}, timeout: 500 });
+          const acp = new AntigravityAcp(input, sink, { sharedSessions: {}, timeout });
           vi.spyOn(acp, "childPid", "get").mockReturnValue(100);
           input.once("close", () => summary.close());
           return acp;
@@ -1340,8 +1341,7 @@ it.each(["before subscription", "after subscription"] as const)(
   },
 );
 
-async function expiredColdHistory() {
-  const f = fixture();
+async function expiredColdHistory(f = fixture()) {
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
   const nativeId = f.nativeId(sessionId);
@@ -2421,8 +2421,10 @@ const competingLedgerWriter = `
 it.each(["cold", "resident"] as const)(
   "keeps the ledger writer locked through the %s close submission",
   async (kind) => {
-    const history = kind === "cold" ? await expiredColdHistory() : undefined;
-    const f = history?.f ?? fixture();
+    // Process startup is not the deadline under test. The history fixture
+    // still expires its original load with the controlled clock.
+    const f = fixture(false, false, undefined, 5_000);
+    const history = kind === "cold" ? await expiredColdHistory(f) : undefined;
     const sessionId = history?.sessionId ?? (await f.create()).sessionId;
     if (history) {
       history.late();
@@ -2485,8 +2487,10 @@ it.each(["cold", "resident"] as const)(
 it.each(["cold", "resident"] as const)(
   "refuses the %s close when another process replaces the database during the ticket lookup",
   async (kind) => {
-    const history = kind === "cold" ? await expiredColdHistory() : undefined;
-    const f = history?.f ?? fixture();
+    // Process startup is not the deadline under test. The history fixture
+    // still expires its original load with the controlled clock.
+    const f = fixture(false, false, undefined, 5_000);
+    const history = kind === "cold" ? await expiredColdHistory(f) : undefined;
     const sessionId = history?.sessionId ?? (await f.create()).sessionId;
     if (history) {
       history.late();

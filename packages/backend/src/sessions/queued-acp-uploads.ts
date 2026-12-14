@@ -304,3 +304,38 @@ export function projectQueuedUploadReceipt(dataDir: string, value: unknown) {
     return { ...value, completionObserved: true, turnId: null };
   return value;
 }
+
+/** Acknowledging the enqueue does not settle the original native turn. */
+export function hasUnfinishedQueuedUpload(
+  dataDir: string,
+  sessionId: string,
+  executionMode: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) => {
+          // Older ledgers could not store queued upload evidence.
+          if (
+            !db
+              .prepare("SELECT 1 FROM pragma_table_info('managed_commands') WHERE name='evidence'")
+              .get()
+          )
+            return false;
+          return !!db
+            .prepare(`
+            SELECT 1 FROM managed_commands WHERE session_id=? AND phase='resolved'
+              AND json_extract(evidence,'$.executionMode')=?
+              AND json_extract(evidence,'$.queuedSubmission.status')='dispatched'
+            LIMIT 1`)
+            .get(sessionId, executionMode);
+        },
+        "no-wait",
+      ) ?? false
+    );
+  } catch {
+    // An unreadable ledger cannot establish that the preceding turn ended.
+    return true;
+  }
+}

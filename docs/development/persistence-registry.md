@@ -110,7 +110,7 @@ macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供
 
 从 0.39.3 起，Devin 和 Antigravity 的串行队列继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 只允许开头一段可选正文及一至十个有序且唯一的 `acpQueuedAttachmentV1` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`。引用不存文件内容或路径，直发组装器不接受这种类型。
 
-沿用 `profile/web/attachments/` 的原文件、`index.json` 和 `requests.json`。以原设备、会话、入队请求号及有序内容指纹固定，入队、派发、写出前复核关联及文件。只在原入队 `managed_commands.evidence` 中记录 `queuedSubmission` 的项 ID、实际尝试请求号、状态及开轮时的轮次 ID，原受理结果不变。确定撤回记 `cancelled`，写出前记 `dispatched`，匹配原生终帧才记 `completed`。启动及无订阅时按原请求复查。已发文件先标入历史再解占，撤回的未发孤件沿用 24 小时草稿清扫。暂停、断连、凭据不足、结果未知及缺失回执都保留固定，不自动重发。整会话清理复查仍未结清或已被其他请求复用的文件。
+沿用 `profile/web/attachments/` 的原文件、`index.json` 和 `requests.json`。以原设备、会话、入队请求号及有序内容指纹固定，入队、派发、写出前复核关联及文件。只在原入队 `managed_commands.evidence` 中记录 `queuedSubmission` 的项 ID、实际尝试请求号、状态及开轮时的轮次 ID，原受理结果不变。确定撤回记 `cancelled`，写出前记 `dispatched`，匹配原生终帧才记 `completed`。启动及无订阅时按原请求复查。Devin 仍为 `dispatched` 的附件轮阻止同会话发送后项；宿主重启继续从原入队回执核对。已发文件先标入历史再解占，撤回的未发孤件沿用 24 小时草稿清扫。暂停、断连、凭据不足、结果未知及缺失回执都保留固定，不自动重发。整会话清理复查仍未结清或已被其他请求复用的文件。
 
 升级无需迁移。回滚前停止新增受理与调度，先完成或撤回确定未发的项。未决项须隔离并整体保留队列库、请求关联、索引和原文件，不能保证保留时不得带未决项降级。0.39.2 重启后暂停，手动恢复也会因未知引用类型拒发并保留原项，预览可能为空。旧版没有这套解占保护，不能在旧版清理或改写未决项。回升后按原请求核对，不能据队列为空推断已撤回。
 

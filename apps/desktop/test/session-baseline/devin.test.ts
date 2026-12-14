@@ -120,12 +120,23 @@ if (args.length === 1 && args[0] === "--version") {
         sessionId: params.sessionId,
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Received" } },
       } });
+      if (turn.prompt === "Later") send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Later received" } },
+      } });
       pending = id;
       // A held synthetic turn must not keep the CLI alive after stdin ends.
       clearInterval(holdTimer);
       holdTimer = setInterval(() => {
         if (existsSync(process.env.FIXTURE_HOLD + (queued ? ".next" : ""))) return;
         if (queued && existsSync(process.env.FIXTURE_HOLD + ".disconnect")) process.exit(0);
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".unrecognized")) return finish("future-stop");
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".missing-stop")) return finish(undefined);
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".cancel")) return finish("cancelled");
+        if (queued && existsSync(process.env.FIXTURE_HOLD + ".limit")) {
+          clearInterval(holdTimer);
+          return send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Usage limit reached" } });
+        }
         if (queued && existsSync(process.env.FIXTURE_HOLD + ".error")) {
           clearInterval(holdTimer);
           return send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Fixture failed" } });
@@ -239,8 +250,8 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
     }),
     ...(storeAfterTurn ? { FIXTURE_STORE_AFTER_TURN: "1" } : {}),
   };
-  const backend = await startBackend({ data, workspace, indexSessions: true, environment });
-  cleanups.push(backend.close);
+  let backend = await startBackend({ data, workspace, indexSessions: true, environment });
+  cleanups.push(() => backend.close());
   const store = new BackendStore(join(data, "agentkib.db"));
   let sessionIds: string[];
   let createdId: string;
@@ -256,13 +267,13 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
   } finally {
     store.close();
   }
-  const host = await startHost({
+  let host = await startHost({
     root,
     workspace,
     rpc: backend.rpc,
     enableClaudeScheduler: !!attachments,
   });
-  cleanups.push(host.dispose);
+  cleanups.push(() => host.dispose());
 
   const sessionId = sessionIds[0]!;
   return {
@@ -276,6 +287,19 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
     receipt: (id: string) => host.http(`/requests/${id}`),
     runtimeReceipt: (requestId: string) =>
       backend.rpc("control.receipt", { requestId, deviceId: host.deviceId }),
+    async restart() {
+      await host.dispose();
+      await backend.close();
+      backend = await startBackend({
+        data,
+        workspace,
+        indexSessions: true,
+        environment,
+        reuseData: true,
+      });
+      host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
+      return host;
+    },
     runtimeCalls: (): Array<Record<string, unknown>> =>
       existsSync(log)
         ? readFileSync(log, "utf8")
@@ -371,7 +395,12 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "changed-at-write"],
     ["queue-add", "link"],
     ["send", "link-error"],
-    ["queue-add", "link-disconnect"],
+    ["queue-add", "link-unrecognized"],
+    ["send", "link-unrecognized"],
+    ["queue-add", "link-missing-stop"],
+    ["send", "link-disconnect"],
+    ["send", "link-cancel"],
+    ["queue-add", "link-limit"],
   ])(
     "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
     async (action, state) => {
@@ -391,6 +420,9 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       const running = (await f.live()).body;
       expect(running.status).toBe("running");
       const link = state.startsWith("link");
+      const unconfirmed = ["link-disconnect", "link-unrecognized", "link-missing-stop"].includes(
+        state,
+      );
       const data = { note: link ? "n".repeat(600 * 1024) : "queued file" };
       const upload = await f.http(
         `/attachments?sessionId=${sessionId}&name=next.txt&mime=text%2Fplain`,
@@ -470,10 +502,10 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         cleanups.push(() => intercept.mockRestore());
       }
       writeFileSync(f.hold + ".next", "");
-      if (state === "link-error") writeFileSync(f.hold + ".error", "");
-      if (state === "link-disconnect") writeFileSync(f.hold + ".disconnect", "");
+      if (link && state !== "link") writeFileSync(f.hold + "." + state.slice("link-".length), "");
       const received = Promise.withResolvers<void>();
       const ended = Promise.withResolvers<void>();
+      const laterReceived = Promise.withResolvers<void>();
       const next = AntigravityAcp.prototype.nextEvent;
       const observe = vi
         .spyOn(AntigravityAcp.prototype, "nextEvent")
@@ -482,8 +514,11 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           if (
             event?.type === "session-update" &&
             event.update.sessionUpdate === "agent_message_chunk"
-          )
-            received.resolve();
+          ) {
+            if ((event.update.content as { text?: unknown })?.text === "Later received")
+              laterReceived.resolve();
+            else received.resolve();
+          }
           return event;
         });
       const settled = Promise.withResolvers<Record<string, unknown>>();
@@ -564,13 +599,28 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
             ],
           },
         ]);
+        const laterRequestId = randomUUID();
+        if (link) {
+          expect(
+            await f.http("/managed/action", {
+              operation: "queue-add",
+              agent: "devin",
+              sessionId,
+              bootId,
+              expectedRevision: second.revision,
+              requestId: laterRequestId,
+              text: "Later",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        }
         // Wait for the provider to consume the terminal frame (or observe EOF).
         const snapshot = DevinManagedRunner.prototype.snapshot;
         const terminal = vi
           .spyOn(DevinManagedRunner.prototype, "snapshot")
           .mockImplementation(function (this: DevinManagedRunner) {
             const live = snapshot.call(this);
-            if (live.completedTurnId === second.turnId) ended.resolve();
+            if (live.completedTurnId === second.turnId || live.status === "outcome-unknown")
+              ended.resolve();
             return live;
           });
         try {
@@ -579,7 +629,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         } finally {
           terminal.mockRestore();
         }
-        if (state === "link-disconnect") {
+        if (unconfirmed) {
           expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
             completionObserved: false,
           });
@@ -587,6 +637,32 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
             status: 409,
             body: { error: "attachment_in_use" },
           });
+          await f.tickClaudeQueue();
+          expect(prompts()).toHaveLength(2);
+          expect(await queue()).toMatchObject({
+            body: { data: [{ text: "Later", status: "pending" }] },
+          });
+          expect((await f.live()).body).toMatchObject({
+            status: "outcome-unknown",
+            sendEnabled: false,
+            reason: "control-outcome-unconfirmed",
+          });
+          expect((await f.live()).body.completedTurnId).not.toBe(second.turnId);
+          if (state === "link-disconnect") {
+            const afterRestart = await f.restart();
+            const live = await afterRestart.http(`/live?sessionId=${sessionId}`);
+            expect(live.body.runtimeBootId).not.toBe(second.runtimeBootId);
+            expect(live.body).toMatchObject({
+              status: "outcome-unknown",
+              sendEnabled: false,
+              reason: "control-outcome-unconfirmed",
+            });
+            await afterRestart.tickClaudeQueue();
+            expect(prompts()).toHaveLength(2);
+            expect(
+              await afterRestart.http(`/managed/queue?sessionId=${sessionId}&agent=devin`),
+            ).toMatchObject({ body: { data: [{ text: "Later", status: "pending" }] } });
+          }
           return;
         }
         expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
@@ -594,6 +670,24 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           turnId: second.turnId,
         });
         expect(await remove()).toMatchObject({ status: 200 });
+        if (link) {
+          await f.tickClaudeQueue();
+          if (state === "link-limit") {
+            expect((await f.live()).body.usageLimit).toMatchObject({
+              agent: "devin",
+              manual: "reset-unknown",
+            });
+            expect(await queue()).toMatchObject({
+              body: { data: [{ text: "Later", status: "pending" }] },
+            });
+            expect(prompts()).toHaveLength(2);
+          } else {
+            await laterReceived.promise;
+            await f.tickClaudeQueue();
+            expect(prompts().map((call) => call.prompt)).toHaveLength(3);
+            expect(prompts().at(-1)?.prompt).toBe("Later");
+          }
+        }
       } finally {
         observe.mockRestore();
         spy.mockRestore();

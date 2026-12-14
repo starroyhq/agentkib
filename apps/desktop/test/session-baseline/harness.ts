@@ -13,6 +13,7 @@ import { HistorySearch } from "../../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../../packages/backend/src/index";
 import { McpHub } from "../../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../../packages/backend/src/remote-agent";
+import { readQueuedUploadCustody } from "../../../../packages/backend/src/sessions/queued-upload-custody";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { RuntimeRequestError } from "../../electron/main/runtime-host";
 import {
@@ -198,7 +199,7 @@ export async function startHost({
   const shared = createWebControlState();
   const service = new WebAccessService({
     dataDir: join(root, "host"),
-    runtimeDataDir: join(root, "backend"),
+    readQueuedUploadCustody: () => readQueuedUploadCustody(join(root, "backend")),
     staticDir: root,
     scopeRuntime: () => handshake,
     desktopOrigin: "app://bundle",

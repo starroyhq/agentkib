@@ -367,7 +367,7 @@ export class WebAccessService {
       this.claudeSessionRequest = (params) => this.requestSession(params, "claude-code");
     this.attachmentStore = new AttachmentStore(
       join(options.dataDir, "attachments"),
-      options.runtimeDataDir,
+      options.readQueuedUploadCustody,
     );
     if (options.receiptRequest && options.sessionRequest)
       this.uploadRecovery = new UploadReceiptRecovery(

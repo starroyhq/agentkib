@@ -222,7 +222,8 @@ export function ArtifactBrowser({
     },
     [onOpenChange],
   );
-  const [roots, setRoots] = useState<Root[]>([]);
+  const [resolvedRoots, setRoots] = useState<Root[]>();
+  const roots = resolvedRoots ?? [];
   const [browsedWorkspaceId, setWorkspaceId] = useState("");
   const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
@@ -248,7 +249,8 @@ export function ArtifactBrowser({
   const [oid, setOid] = useState("");
   const [error, setError] = useState<{ text: string; retry?: () => void }>();
   const [rootsRevision, setRootsRevision] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loadingContent, setLoading] = useState(false);
+  const loading = loadingContent || (!previewOnly && !resolvedRoots && !error);
   const generation = useRef(0);
   const media = useRef<HTMLMediaElement | null>(null);
   const playback = useRef({ time: 0, playing: false });
@@ -675,6 +677,7 @@ export function ArtifactBrowser({
       {(access?.device?.files || alternate) && (
         <ArtifactPanel
           open={open || !!alternate}
+          releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
           alternate={alternate?.content}
           labelledBy={alternate?.labelledBy ?? titleId}
           onClose={alternate?.onClose ?? (() => setOpen(false))}
@@ -733,7 +736,7 @@ export function ArtifactBrowser({
                   </Select>
                 </label>
               </div>
-              {!roots.length && (
+              {!roots.length && !loading && !error && (
                 <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
               )}
               <TabsList

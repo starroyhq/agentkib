@@ -78,6 +78,7 @@ export function SidebarWorkerDrawer({
   selectedSessionId,
   workerCandidateSessions,
   dropState,
+  dropRefusal,
   operationBusy,
   transientOverTenNotice,
   statusRevision,
@@ -102,6 +103,7 @@ export function SidebarWorkerDrawer({
   selectedSessionId?: string;
   workerCandidateSessions: ConversationSessionSummary[];
   dropState: "idle" | "valid" | "invalid";
+  dropRefusal?: string;
   operationBusy: boolean;
   transientOverTenNotice: boolean;
   statusRevision: number;
@@ -335,6 +337,7 @@ export function SidebarWorkerDrawer({
   const assignDisabled = !model.canOpenAssign || operationBusy;
   const showOverTenBanner = transientOverTenNotice || (overTen && keyboardFocusHint);
   const dropBannerText = isCandidate ? copy.makeLeadAndAdd : copy.addAsWorker;
+  const DropIcon = dropRefusal ? AlertTriangle : ArrowDown;
   const locateLead =
     model.kind === "worker-team" && model.ownerLead.availability === "readable"
       ? copy.locateLeadLabel(displaySessionTitle(model.ownerLead.title, tr))
@@ -504,8 +507,10 @@ export function SidebarWorkerDrawer({
         {expanded && isEmpty && (
           <div className="flex min-h-0 flex-1 items-center justify-center p-2">
             <div className="worker-drawer-empty-zone flex h-full w-full items-center justify-center gap-1.5 rounded-lg text-xs font-medium">
-              <ArrowDown className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{dropState === "valid" ? dropBannerText : copy.dropPlaceholder}</span>
+              <DropIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span role="status">
+                {dropRefusal ?? (dropState === "valid" ? dropBannerText : copy.dropPlaceholder)}
+              </span>
             </div>
           </div>
         )}
@@ -551,12 +556,13 @@ export function SidebarWorkerDrawer({
           </div>
         )}
 
-        {dropState === "valid" && !(expanded && isEmpty) && (
+        {(dropState === "valid" || dropRefusal) && !(expanded && isEmpty) && (
           <div
             data-worker-drop-banner=""
+            role="status"
             className="worker-drawer-drop-banner shrink-0 px-2.5 py-1 text-center text-[11px] font-semibold"
           >
-            + {dropBannerText}
+            {dropRefusal ?? `+ ${dropBannerText}`}
           </div>
         )}
       </section>

@@ -680,9 +680,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     sessionId: string,
     supervision: boolean,
     attachments = false,
+    onTarget?: (target: AntigravityTarget) => void,
   ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
     try {
       return await this.#targets.read(sessionId, true, async (target) => {
+        onTarget?.(target);
         const executable = this.host.sessions.antigravityControlExecutable();
         const cached = target.residentRead ?? this.#runners.get(sessionId);
         const unknown =
@@ -848,13 +850,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
 
-  async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
+  workerAssignment(id: string) {
+    return this.#targets.workerAssignment(id, async (capture) =>
+      this.workerRefusal(id, await this.#live(id, false, false, capture)),
+    );
+  }
+
+  canStopUnboundTurn(id: string, live: Record<string, unknown>) {
+    if (live.runtimeBootId !== this.host.runtimeBootId || this.#deletion.active(id)) return false;
+    return this.#targets.canStopUnboundTurn(id, live);
+  }
+
+  async workerRefusal(id: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
-    const live = snapshot ?? (await this.live(sessionId));
-    const refusal = await this.#writerRefusal(false, this.#targets.isShared(sessionId));
-    if (refusal || !this.acpEnabled) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
-    if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
-    return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
+    const live = snapshot ?? (await this.live(id));
+    return this.#targets.workerRefusal(id, live, (shared) => this.#writerRefusal(false, shared));
   }
 
   /** Read visible replies not yet persisted by ACP without starting a second transport. */

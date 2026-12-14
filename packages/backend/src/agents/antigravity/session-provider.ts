@@ -820,10 +820,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (record?.binding?.storageScope !== "shared-slot" || !record.runner.connected)
       return reject("worker-restart-user-only");
     if (record.workspaceId !== workspaceId) return reject("workspace-not-allowed");
-    if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId))
+    if (
+      hasUnconfirmedAntigravityClose(record) ||
+      managedSessionHasUnknownCommands(this.host.dataDir, sessionId)
+    )
       return reject("control-outcome-unconfirmed");
     await this.#checkWritable(true, true);
     return restartSharedAntigravityWorker(this.host.dataDir, request, record, () => {
+      if (hasUnconfirmedAntigravityClose(record))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       if (
         !this.acpEnabled ||
         this.#deletion.active(sessionId) ||

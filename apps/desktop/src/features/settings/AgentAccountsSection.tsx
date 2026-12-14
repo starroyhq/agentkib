@@ -28,11 +28,10 @@ import {
   hasDesktopAgentAccount,
   resolveAccountActionState,
   useAgentAccountStatuses,
-  type AgentAccountBlockingReason,
   type AgentAccountStatusSnapshot,
 } from "./agent-account-query";
 import { settingsTargetId } from "./components/SettingsLayout";
-import { useAgentAccountLogin } from "./useAgentAccountLogin";
+import { blockingDescription, useAgentAccountLogin } from "./useAgentAccountLogin";
 
 const FOREGROUND_REFRESH_THROTTLE_MS = 2_000;
 
@@ -74,6 +73,7 @@ function DesktopAgentAccountsSection({
 
   const login = useAgentAccountLogin({
     sessions,
+    disabledProviders,
     onLaunched: () => {
       pendingForegroundRefresh.current = true;
     },
@@ -111,7 +111,7 @@ function DesktopAgentAccountsSection({
         <Button
           type="button"
           variant="outline"
-          disabled={isFetchingAny || login.launchingAgent !== null}
+          disabled={isFetchingAny || login.launching.length > 0}
           onClick={() => void refreshAll()}
         >
           <RefreshCw className={showRefreshing ? "animate-spin" : undefined} size={15} />
@@ -143,12 +143,9 @@ function DesktopAgentAccountsSection({
               loading={loading}
               failed={Boolean(entry?.isError && !status)}
               actionState={actionState}
-              launching={login.launchingAgent === agent}
+              launching={login.launching.includes(agent)}
               onSignIn={(trigger) =>
                 login.requestLogin(agent, {
-                  currentState: status?.state,
-                  blockingReason:
-                    actionState.kind === "blocked-running" ? actionState.reason : undefined,
                   trigger,
                 })
               }
@@ -182,6 +179,7 @@ function AgentAccountRow({
   const { tr } = useI18n();
   const profile = AGENT_ACCOUNT_PROFILES[agent];
   const isApp = profile.launcher === "application";
+  const showSpinner = useDelayedBusy(loading || launching);
   const badge = statusPresentation(agent, status, loading, failed, tr);
   const subtext = rowSubtext(agent, status, actionState, tr);
   const blocked = actionState.kind === "blocked-running";
@@ -218,7 +216,11 @@ function AgentAccountRow({
       </div>
 
       <Badge className={cn("gap-1 border px-2 py-0.5", badge.className)} variant="outline">
-        <badge.Icon size={12} className={badge.spin ? "animate-spin" : undefined} aria-hidden />
+        <badge.Icon
+          size={12}
+          className={badge.spin && showSpinner ? "animate-spin" : undefined}
+          aria-hidden
+        />
         {badge.label}
       </Badge>
 
@@ -235,7 +237,7 @@ function AgentAccountRow({
           })}
           onClick={(event) => onSignIn(event.currentTarget)}
         >
-          {launching ? (
+          {launching && showSpinner ? (
             <LoaderCircle size={13} className="animate-spin" aria-hidden />
           ) : blocked ? (
             <Lock size={13} aria-hidden />
@@ -329,20 +331,6 @@ function statusPresentation(
         className: "border-border bg-muted/50 text-muted-foreground",
       };
   }
-}
-
-function blockingDescription(
-  reason: AgentAccountBlockingReason,
-  count: number,
-  tr: ReturnType<typeof useI18n>["tr"],
-) {
-  if (reason === "active-lease") return tr("settings.accounts.blocked.activeLease");
-  if (reason === "intent-unsettled") return tr("settings.accounts.blocked.intentUnsettled");
-  if (reason === "codex-native-queue") return tr("settings.accounts.blocked.codexQueue");
-  if (reason === "login-in-progress") return tr("settings.accounts.blocked.loginInProgress");
-  return count > 0
-    ? tr("settings.accounts.blocked.runningCount", { count })
-    : tr("settings.accounts.blocked.running");
 }
 
 function rowSubtext(

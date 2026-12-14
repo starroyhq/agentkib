@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useMutationState } from "@tanstack/react-query";
+import { subscribeSessionForegroundRefresh } from "@agentkib/session-ui";
+import { Button } from "@agentkib/ui/button";
+import { useOptionalQueryClient } from "@/core/query-client";
 import { toast } from "sonner";
 import type {
   LocalAgentAccountLaunch,
@@ -20,6 +24,11 @@ import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import {
   AGENT_ACCOUNT_PROFILES,
+  AccountLoginScope,
+  agentAccountKeys,
+  invalidateAgentAccountStatuses,
+  resolveAccountActionState,
+  useAgentAccountStatuses,
   EMPTY_LOCAL_SESSIONS,
   hasDesktopAgentAccount,
   launchAgentAccountLogin,
@@ -39,17 +48,46 @@ interface PendingConfirmation {
   trigger?: HTMLElement;
 }
 
-/**
- * Shared desktop sign-in flow used by both Tools & updates and inline session refusal entries.
- * Enforces running-session hard blocking (both before opening confirmation and again on confirm)
- * and displays an explicit idle confirmation dialog before starting any official CLI/app flow.
- */
+export function blockingDescription(
+  reason: AgentAccountBlockingReason,
+  count: number,
+  tr: ReturnType<typeof useI18n>["tr"],
+) {
+  if (reason === "active-lease") return tr("settings.accounts.blocked.activeLease");
+  if (reason === "intent-unsettled") return tr("settings.accounts.blocked.intentUnsettled");
+  if (reason === "codex-native-queue") return tr("settings.accounts.blocked.codexQueue");
+  if (reason === "login-in-progress") return tr("settings.accounts.blocked.loginInProgress");
+  return count > 0
+    ? tr("settings.accounts.blocked.runningCount", { count })
+    : tr("settings.accounts.blocked.running");
+}
+
+const launchKey = ["agent-account-login"] as const;
+
+// The IPC bridge can wrap a host refusal. Never display an untrusted error message.
+function refusalReason(error: unknown): AgentAccountBlockingReason | undefined {
+  if (!(error instanceof Error)) return;
+  const code = error.message.split(": ").at(-1);
+  switch (code) {
+    case "active-lease":
+    case "intent-unsettled":
+    case "codex-native-queue":
+    case "running-turn":
+    case "login-in-progress":
+      return code;
+  }
+}
+
 export function useAgentAccountLogin({
   sessions: explicitSessions,
+  disabledProviders,
+  onLaunchRequested,
   onLaunched,
   onOutcome,
 }: {
   sessions?: readonly ConversationSessionSummary[];
+  disabledProviders?: ReadonlySet<string>;
+  onLaunchRequested?: () => void;
   onLaunched?: (
     agent: LocalAgentAccountProvider,
     launch: LocalAgentAccountLaunch,
@@ -57,100 +95,113 @@ export function useAgentAccountLogin({
   onOutcome?: (agent: LocalAgentAccountProvider, outcome: AgentAccountLoginOutcome) => void;
 } = {}) {
   const { tr } = useI18n();
-  const sessions = explicitSessions ?? EMPTY_LOCAL_SESSIONS;
+  const client = useOptionalQueryClient();
+  const scope = useContext(AccountLoginScope);
+  const sessions = scope?.sessions ?? explicitSessions ?? EMPTY_LOCAL_SESSIONS;
+  const disabled = disabledProviders ?? scope?.disabled;
   const runningByAgent = useMemo(() => runningWorkByAgent(sessions), [sessions]);
-  const runningRef = useRef(runningByAgent);
-  useLayoutEffect(() => {
-    runningRef.current = runningByAgent;
-  }, [runningByAgent]);
-
-  const mountedRef = useRef(true);
-  useEffect(
-    () => () => {
+  const runningCountFor = (agent: LocalAgentAccountProvider) => runningByAgent[agent]?.count ?? 0;
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const [pending, setPending] = useState<PendingConfirmation | null>(null);
-  const [launchingAgent, setLaunchingAgent] = useState<LocalAgentAccountProvider | null>(null);
-  const launchingRef = useRef<LocalAgentAccountProvider | null>(null);
-
-  const runningCountFor = useCallback(
-    (agent: LocalAgentAccountProvider) => runningByAgent[agent]?.count ?? 0,
-    [runningByAgent],
-  );
-
-  const requestLogin = useCallback(
-    (
-      agent: LocalAgentAccountProvider,
-      options?: {
-        currentState?: AgentAccountStatusSnapshot["state"];
-        blockingReason?: AgentAccountBlockingReason;
-        trigger?: HTMLElement;
-      },
-    ): boolean => {
-      if (!hasDesktopAgentAccount()) return false;
-      if (launchingRef.current === agent) return false;
-      const runningCount = runningRef.current[agent]?.count ?? 0;
-      if (runningCount > 0 || options?.blockingReason) {
-        toast.warning(
-          tr("settings.accounts.blockedRunningToast", {
-            agent: AGENT_LABELS[agent],
-          }),
-        );
-        onOutcome?.(agent, { status: "blocked-running", count: runningCount });
-        return false;
-      }
-      setPending({
-        agent,
-        currentState: options?.currentState,
-        trigger: options?.trigger,
-      });
-      return true;
+  const launch = useMutation(
+    {
+      mutationKey: launchKey,
+      mutationFn: launchAgentAccountLogin,
+      networkMode: "always",
+      retry: false,
     },
-    [onOutcome, tr],
+    client,
+  );
+  const launching = useMutationState(
+    {
+      filters: { mutationKey: launchKey, status: "pending" },
+      select: (mutation) => mutation.state.variables,
+    },
+    client,
   );
 
-  const confirmLogin = useCallback(async () => {
+  // Re-read the cache on both clicks. It may change before React delivers
+  // notifications to the row or while the confirmation dialog is open.
+  function canLaunch(agent: LocalAgentAccountProvider) {
+    if (
+      !hasDesktopAgentAccount() ||
+      client.isMutating({
+        mutationKey: launchKey,
+        predicate: (m) => m.state.variables === agent,
+      })
+    )
+      return false;
+    const status = client.getQueryData<AgentAccountStatusSnapshot>(
+      agentAccountKeys.provider(agent),
+    );
+    const action = resolveAccountActionState({
+      disabledByPolicy: !!disabled?.has(agent),
+      runningCount: runningCountFor(agent),
+      status,
+      loading: false,
+    });
+    if (action.kind === "ready") return true;
+    if (action.kind === "blocked-running") {
+      toast.warning(blockingDescription(action.reason, action.count, tr));
+      onOutcome?.(agent, { status: "blocked-running", count: action.count });
+    } else {
+      toast.warning(
+        tr(
+          action.kind === "disabled-policy"
+            ? "settings.accounts.hint.disabled"
+            : AGENT_ACCOUNT_PROFILES[agent].unavailableHintKey,
+        ),
+      );
+    }
+    return false;
+  }
+
+  function requestLogin(agent: LocalAgentAccountProvider, options?: { trigger?: HTMLElement }) {
+    if (!canLaunch(agent)) return;
+    const status = client.getQueryData<AgentAccountStatusSnapshot>(
+      agentAccountKeys.provider(agent),
+    );
+    setPending({ agent, currentState: status?.state, trigger: options?.trigger });
+  }
+
+  async function confirmLogin() {
     if (!pending) return;
     const { agent } = pending;
     setPending(null);
-
-    // Re-verify live running state at confirmation time in case a turn started while dialog was open.
-    const runningCount = runningRef.current[agent]?.count ?? 0;
-    if (runningCount > 0) {
-      toast.warning(
-        tr("settings.accounts.blockedRunningToast", {
-          agent: AGENT_LABELS[agent],
-        }),
+    if (!canLaunch(agent)) return;
+    // External login can take focus or unmount the composer before the launch settles.
+    onLaunchRequested?.();
+    let result: LocalAgentAccountLaunch;
+    try {
+      result = await launch.mutateAsync(agent);
+    } catch (error) {
+      const reason = refusalReason(error);
+      void invalidateAgentAccountStatuses(client, agent);
+      if (!mountedRef.current) return;
+      toast.error(
+        reason
+          ? blockingDescription(reason, 0, tr)
+          : tr("settings.accounts.launchFailed", { agent: AGENT_LABELS[agent] }),
       );
-      onOutcome?.(agent, { status: "blocked-running", count: runningCount });
+      onOutcome?.(agent, { status: "failed" });
       return;
     }
-
-    if (launchingRef.current === agent) return;
-    launchingRef.current = agent;
-    setLaunchingAgent(agent);
-    try {
-      const result = await launchAgentAccountLogin(agent);
-      if (!mountedRef.current) return;
-      toast.success(
-        result.started === "application"
-          ? tr("settings.accounts.launchedApplication", { agent: AGENT_LABELS[agent] })
-          : tr("settings.accounts.launchedTerminal", { agent: AGENT_LABELS[agent] }),
-      );
-      onOutcome?.(agent, { status: "launched", started: result.started });
-      await onLaunched?.(agent, result);
-    } catch {
-      if (!mountedRef.current) return;
-      toast.error(tr("settings.accounts.launchFailed", { agent: AGENT_LABELS[agent] }));
-      onOutcome?.(agent, { status: "failed" });
-    } finally {
-      launchingRef.current = null;
-      if (mountedRef.current) setLaunchingAgent(null);
-    }
-  }, [onLaunched, onOutcome, pending, tr]);
+    if (!mountedRef.current) return;
+    toast.success(
+      result.started === "application"
+        ? tr("settings.accounts.launchedApplication", { agent: AGENT_LABELS[agent] })
+        : tr("settings.accounts.launchedTerminal", { agent: AGENT_LABELS[agent] }),
+    );
+    onOutcome?.(agent, { status: "launched", started: result.started });
+    await onLaunched?.(agent, result);
+  }
 
   const dialog = pending ? (
     <AgentAccountConfirmDialog
@@ -165,13 +216,69 @@ export function useAgentAccountLogin({
 
   return {
     available: hasDesktopAgentAccount(),
-    runningByAgent,
+    disabled,
     runningCountFor,
-    launchingAgent,
-    pendingAgent: pending?.agent ?? null,
+    launching,
     requestLogin,
     dialog,
   };
+}
+
+export function InlineAccountLoginButton({
+  login,
+  agent,
+  busy = false,
+}: {
+  login: ReturnType<typeof useAgentAccountLogin>;
+  agent: LocalAgentAccountProvider;
+  busy?: boolean;
+}) {
+  const { tr } = useI18n();
+  const runningCount = login.runningCountFor(agent);
+  const disabledByPolicy = !!login.disabled?.has(agent);
+  const providers = useMemo(() => [agent], [agent]);
+  const enabled = !runningCount && !disabledByPolicy;
+  const { byAgent, refreshProvider } = useAgentAccountStatuses({ providers, enabled });
+  useEffect(
+    () => subscribeSessionForegroundRefresh(() => void refreshProvider(agent)),
+    [refreshProvider, agent],
+  );
+  const entry = byAgent[agent];
+  const action = resolveAccountActionState({
+    runningCount,
+    disabledByPolicy,
+    status: entry?.data,
+    loading: !!entry?.isPending,
+  });
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
+  const label =
+    profile.launcher === "application"
+      ? tr("settings.accounts.openApp")
+      : tr("settings.accounts.signIn");
+  const blocked = action.kind === "blocked-running";
+  const reason = blocked
+    ? blockingDescription(action.reason, action.count, tr)
+    : action.kind === "unavailable"
+      ? tr(profile.unavailableHintKey)
+      : action.kind === "disabled-policy"
+        ? tr("settings.accounts.hint.disabled")
+        : undefined;
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="shrink-0"
+      data-account-guard={blocked ? "running" : undefined}
+      disabled={busy || action.kind !== "ready" || login.launching.includes(agent)}
+      title={reason}
+      aria-description={reason}
+      aria-label={tr("settings.accounts.actionAria", { action: label, agent: AGENT_LABELS[agent] })}
+      onClick={(event) => login.requestLogin(agent, { trigger: event.currentTarget })}
+    >
+      {label}
+    </Button>
+  );
 }
 
 function AgentAccountConfirmDialog({

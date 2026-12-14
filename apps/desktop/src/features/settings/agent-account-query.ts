@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { createContext, useCallback, useMemo, useRef } from "react";
 import { useQueries, type QueryClient } from "@tanstack/react-query";
 import type {
   LocalAgentAccountLaunch,
@@ -29,7 +29,7 @@ export type AgentAccountBlockingReason =
 export type AgentAccountStatusSnapshot = LocalAgentAccountStatus & {
   authRoot?: {
     present: boolean;
-    source?: "default-gemini-dir" | "custom-gemini-dir";
+    source: "default-gemini-dir" | "custom-gemini-dir";
     leaseState?: "none" | "intent" | "active" | "retired";
   };
   blocking?: {
@@ -174,6 +174,15 @@ export function resolveAccountActionState({
   if (!status?.loginAvailable) return { kind: "unavailable" };
   return { kind: "ready" };
 }
+
+/** Workbench candidates and list filters must not restrict a machine-wide login check. */
+export const AccountLoginScope = createContext<
+  | {
+      sessions: readonly ConversationSessionSummary[];
+      disabled: ReadonlySet<string>;
+    }
+  | undefined
+>(undefined);
 
 export const EMPTY_LOCAL_SESSIONS: readonly ConversationSessionSummary[] = [];
 

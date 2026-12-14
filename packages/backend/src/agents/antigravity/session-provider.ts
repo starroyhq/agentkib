@@ -558,14 +558,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       finishManagedCommand(this.host.dataDir, request.requestId, outcome);
       return outcome;
     } catch (error) {
-      if (!dispatched) {
+      if (!dispatched || (created !== null && error instanceof AcpUndispatchedError)) {
         const reason =
           created && error instanceof AcpUndispatchedError && error.reason === "operation-busy"
             ? REMOTE_ERROR_CODES.sessionBusy
             : error instanceof Error
               ? error.message
               : "control-preflight-rejected";
-        const outcome = result("not-dispatched", { reason });
+        const outcome = result("not-dispatched", {
+          reason,
+          ...(created && { sessionId: created }),
+        });
         finishManagedCommand(this.host.dataDir, request.requestId, outcome);
         return outcome;
       }

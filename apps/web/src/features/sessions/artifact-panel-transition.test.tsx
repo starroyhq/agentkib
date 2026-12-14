@@ -102,9 +102,7 @@ function renderDock({ reduced = false, releaseOnClose = false, record = false } 
   const slides = mockDockMotion(reduced);
   const view = (open: boolean, content = "Loading", serial = 0) => (
     <SessionPlatformProvider platform={webSessionPlatform}>
-      <SessionPanelToolbarEnd>
-        <button>Toggle files</button>
-      </SessionPanelToolbarEnd>
+      <SessionPanelToolbarEnd>{!record && <button>Toggle files</button>}</SessionPanelToolbarEnd>
       <ArtifactWorkspace
         browser={
           <ArtifactPanel
@@ -198,16 +196,22 @@ function observeDockWidths() {
 }
 
 it.each([
+  { reserved: 12, target: 360, record: true },
+  { reserved: 150, target: 360, record: true },
   { reserved: 44, target: 360 },
   { reserved: 48, target: 320 },
   { reserved: 182, target: 360 },
   { reserved: 182, target: 320 },
 ])(
   "fades the divider over the visible travel of a $target px dock with $reserved px reserved",
-  ({ reserved, target }) => {
+  ({ reserved, target, record }) => {
     const resize = observeDockWidths();
-    const { update, shell, slides } = renderDock();
+    const { update, shell, slides } = renderDock({ record });
     update(true);
+    if (record) {
+      expect(screen.getByText("Activity history")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Toggle files" })).toBeNull();
+    }
     const panel = slides[0].element;
     const space = shell.querySelector("[data-session-panel-divider]")!.parentElement!;
     vi.spyOn(space, "getBoundingClientRect").mockReturnValue(
@@ -231,6 +235,13 @@ it.each([
     expect(opacity(target)).toBe(1);
     act(() => slides[0].onfinish?.());
     update(false);
+    if (record) {
+      // Back unmounts the record immediately when there is no file browser.
+      expect(shell).not.toHaveAttribute("data-right-panel-docked");
+      expect(shell.style.getPropertyValue("--right-panel-width")).toBe("");
+      expect(shell.style.getPropertyValue("--right-panel-divider-opacity")).toBe("");
+      return;
+    }
     expect(opacity(reserved + (target - reserved) * 0.3)).toBeCloseTo(0.5);
     expect(opacity(reserved - 1)).toBe(0);
   },

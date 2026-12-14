@@ -37,6 +37,18 @@
     min-width: calc(max(44px, var(--panel-room) + 4px + 1px) - 12px);
   }
 
+  /* Records can open without a file toggle. Cancel the row gap and let the
+     1px handle enter with the column, starting at zero behind the window controls. */
+  [data-right-panel-docked] .session-panel-toolbar-end:not(:has(button)) {
+    --travel: max(0px, var(--panel-room));
+    margin-left: -8px;
+    min-width: calc(var(--travel) + min(1px, var(--travel)));
+  }
+
+  .session-panel-toolbar-end:not(:has(button)) [data-session-panel-divider] {
+    margin-left: 12px;
+  }
+
   [data-right-panel-docked] .session-panel-toolbar-space {
     display: block;
     flex: 1 1 0;

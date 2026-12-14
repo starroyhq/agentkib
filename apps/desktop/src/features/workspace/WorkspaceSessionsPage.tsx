@@ -1,7 +1,7 @@
 import { WindowedSessionRows } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import {
-  captureHistoryScrollAnchor,
+  HistoryPrependAnchor,
   DelayedSpinner,
   EmbeddedSessionLoading,
   useDelayedBusy,
@@ -482,26 +482,14 @@ export function WorkspaceSessionsPage({
   };
 
   const historyViewport = useRef<HTMLDivElement>(null);
-  const historyAnchor = useRef<{ sessionId: string; restore: () => void } | undefined>(undefined);
-  useLayoutEffect(() => {
-    const anchor = historyAnchor.current;
-    if (!anchor || loadingEarlier) return;
-    historyAnchor.current = undefined;
-    if (anchor.sessionId === readableSessionId && !transcriptError) anchor.restore();
-  }, [loadingEarlier, readableSessionId, transcriptError, transcriptPages]);
+  const historyScope = JSON.stringify([workspace.id, readableSessionId, readRevision]);
   useTopHistoryPaging({
     viewportRef: historyViewport,
-    enabled: enabled && !onOpenSession,
-    sessionKey: JSON.stringify([workspace.id, readableSessionId, readRevision]),
+    enabled: enabled && !onOpenSession && !!readableSessionId,
+    sessionKey: historyScope,
     cursor: nextCursor,
     loading: reading || loadingEarlier,
     loadEarlier: async () => {
-      const viewport = historyViewport.current;
-      if (!viewport || !readableSessionId) return;
-      historyAnchor.current = {
-        sessionId: readableSessionId,
-        restore: captureHistoryScrollAnchor(viewport),
-      };
       await transcriptQuery.fetchNextPage();
     },
   });
@@ -1023,6 +1011,11 @@ export function WorkspaceSessionsPage({
               tabIndex={0}
               className="min-h-0 overflow-auto bg-muted/15 [overflow-anchor:none]"
             >
+              <HistoryPrependAnchor
+                viewportRef={historyViewport}
+                scope={historyScope}
+                pageCount={transcriptPages?.length ?? 0}
+              />
               {enabled && (
                 <NativeImportRecoveryPanel
                   workspaceId={workspace.id}

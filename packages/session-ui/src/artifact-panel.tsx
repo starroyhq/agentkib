@@ -45,6 +45,12 @@ export interface ArtifactPanelProps {
   onClose: () => void;
 }
 
+const ArtifactPanelOpenContext = createContext(true);
+
+export function useArtifactPanelOpen() {
+  return useContext(ArtifactPanelOpenContext);
+}
+
 type PreviewPlacement = "overlay" | "center" | "pinned";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
@@ -219,7 +225,7 @@ export function ArtifactPanel({
               return true;
             }}
           >
-            {alternate}
+            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
             <div className={alternate ? "hidden" : "contents"} inert={!open}>
               <FileContents open={open} releaseOnClose={releaseOnClose}>
                 {children}

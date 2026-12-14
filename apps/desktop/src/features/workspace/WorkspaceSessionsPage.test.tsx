@@ -17,6 +17,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { api } from "@/core/api";
 import { initializeI18n } from "@/core/i18n";
 import type {
+  ConversationEventPage,
   ConversationSessionSummary,
   CursorBridgeStatus,
   SessionHandoffDraft,
@@ -866,6 +867,74 @@ describe("WorkspaceSessionsPage", () => {
 
     expect((await screen.findAllByText("Untitled session")).length).toBeGreaterThan(0);
     expect(screen.queryByText(/SKILL\.md/)).toBeNull();
+  });
+
+  it("preserves the workspace reader's latest position across a pending prepend", async () => {
+    const started = deferred<void>();
+    const older = deferred<ConversationEventPage>();
+    const page = (first: number, count: number, next_cursor?: string): ConversationEventPage => ({
+      events: Array.from({ length: count }, (_, index) => ({
+        id: `workspace-row-${first + index}`,
+        kind: "agent-message",
+        content: `Workspace history ${first + index}`,
+        attachment_count: 0,
+        truncated: false,
+      })),
+      warnings: [],
+      next_cursor,
+    });
+    vi.mocked(api.sessionEvents)
+      .mockResolvedValueOnce(page(10, 6, "older"))
+      .mockImplementationOnce(async () => {
+        started.resolve();
+        return older.promise;
+      });
+    render(
+      <WorkspaceSessionsPage
+        workspace={workspace}
+        enabled
+        initialSessionId={cachedSession.id}
+        targetAgents={["claude-code"]}
+        onRuntimeChanged={vi.fn()}
+        onHandoffPlanned={vi.fn()}
+        onMcpConnectionPlanned={vi.fn()}
+      />,
+    );
+
+    const message = await screen.findByText("Workspace history 11");
+    const viewport = message.closest<HTMLElement>('[tabindex="0"]')!;
+    const anchor = message.closest<HTMLElement>("[data-event-id]")!;
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    const measure = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === viewport) return new DOMRect(0, 0, 700, 240);
+        const rows = [...viewport.querySelectorAll("[data-event-id]")];
+        const index = rows.indexOf(this);
+        return index >= 0
+          ? new DOMRect(0, 12 + index * 80 - viewport.scrollTop, 700, 80)
+          : originalRect.call(this);
+      });
+    try {
+      vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+      fireEvent.wheel(viewport, { deltaY: -60 });
+      await act(async () => vi.advanceTimersByTimeAsync(180));
+      await started.promise;
+      vi.useRealTimers();
+
+      fireEvent.wheel(viewport, { deltaY: 80 });
+      viewport.scrollTop = 80;
+      fireEvent.scroll(viewport);
+      const before = anchor.getBoundingClientRect().top;
+      await act(async () => older.resolve(page(8, 2)));
+      expect(await screen.findByText("Workspace history 8")).toBeVisible();
+      expect(viewport.scrollTop).toBe(240);
+      expect(anchor.getBoundingClientRect().top).toBe(before);
+      expect(api.sessionEvents).toHaveBeenCalledTimes(2);
+    } finally {
+      measure.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("continues through an empty scan window and reloads latest records after a stale cursor", async () => {

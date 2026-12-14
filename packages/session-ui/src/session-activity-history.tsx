@@ -7,11 +7,12 @@ import {
 } from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "./interaction-model";
 import { LoadingSkeleton } from "./loading-feedback";
 import { SessionTranscript } from "./session-transcript";
-import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
+import { HistoryPrependAnchor } from "./history-prepend-anchor";
+import { useArtifactPanelOpen } from "./artifact-panel";
 import { useTopHistoryPaging } from "./use-top-history-paging";
 
 const historyCopy = {
@@ -86,7 +87,12 @@ type ActivityPage = Omit<ConversationEventPage, "next_cursor"> & {
 };
 
 type HistoryScope = { client: WebClient; sessionId: string; childId: string };
-type HistoryView = HistoryScope & { page?: ActivityPage; loading?: boolean; error?: boolean };
+type HistoryView = HistoryScope & {
+  page?: ActivityPage;
+  pageCount?: number;
+  loading?: boolean;
+  error?: boolean;
+};
 
 export function SessionActivityHeading({
   id,
@@ -139,7 +145,7 @@ export function SessionActivityHistory({
   const loading = !current || current.loading === true;
 
   const read = useCallback(
-    async (previous?: ActivityPage) => {
+    async (previous?: ActivityPage, pageCount = 0) => {
       if (pending.current) return;
       const request = new AbortController();
       pending.current = request;
@@ -148,7 +154,7 @@ export function SessionActivityHistory({
       const cursor = previous?.next_cursor;
       if (cursor) query.set("cursor", cursor);
       requestClaudeUpdateSummaries(query);
-      setView({ ...scope, page: previous, loading: true });
+      setView({ ...scope, page: previous, pageCount, loading: true });
       try {
         const signal = AbortSignal.any([
           request.signal,
@@ -176,6 +182,7 @@ export function SessionActivityHistory({
         }
         setView({
           ...scope,
+          pageCount: pageCount + 1,
           page: {
             ...result,
             events: previous
@@ -191,7 +198,12 @@ export function SessionActivityHistory({
           error instanceof ApiError &&
           ([401, 403, 404].includes(error.status) ||
             ["invalid_cursor", "stale_cursor", "stale_boot"].includes(error.code));
-        setView({ ...scope, page: discard ? undefined : previous, error: true });
+        setView({
+          ...scope,
+          page: discard ? undefined : previous,
+          pageCount: discard ? 0 : pageCount,
+          error: true,
+        });
       } finally {
         if (pending.current === request) pending.current = undefined;
       }
@@ -208,24 +220,15 @@ export function SessionActivityHistory({
   }, [read]);
 
   const viewportRef = useRef<HTMLElement>(null);
-  const anchor = useRef<{ base: ActivityPage; restore: () => void } | undefined>(undefined);
-  useLayoutEffect(() => {
-    const pending = anchor.current;
-    if (!pending || loading) return;
-    anchor.current = undefined;
-    if (page && page !== pending.base) pending.restore();
-  }, [loading, page]);
+  const panelOpen = useArtifactPanelOpen();
+  const historyScope = JSON.stringify([sessionId, childId]);
   useTopHistoryPaging({
     viewportRef,
-    sessionKey: JSON.stringify([sessionId, childId]),
+    enabled: panelOpen,
+    sessionKey: historyScope,
     cursor: page?.next_cursor,
     loading,
-    loadEarlier: () => {
-      const viewport = viewportRef.current;
-      if (!page || !viewport) return;
-      anchor.current = { base: page, restore: captureHistoryScrollAnchor(viewport) };
-      return read(page);
-    },
+    loadEarlier: () => (page ? read(page, current?.pageCount) : undefined),
   });
 
   return (
@@ -235,6 +238,11 @@ export function SessionActivityHistory({
       tabIndex={0}
       className="min-h-0 min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]"
     >
+      <HistoryPrependAnchor
+        viewportRef={viewportRef}
+        scope={historyScope}
+        pageCount={current?.pageCount ?? 0}
+      />
       <div className="min-w-0 space-y-3 px-3 py-3">
         {loading && !page && <LoadingSkeleton label={copy.loading} />}
         {current?.error && (

@@ -304,6 +304,7 @@ export {
   type WarmSessionStreamPool,
 } from "./warm-session-stream";
 export { captureHistoryScrollAnchor } from "./history-scroll-anchor";
+export { HistoryPrependAnchor } from "./history-prepend-anchor";
 export { useTopHistoryPaging } from "./use-top-history-paging";
 export { MessageActions, messageActionGroups } from "./message-actions";
 export {

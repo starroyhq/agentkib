@@ -1,0 +1,342 @@
+import { act, cleanup, fireEvent, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useTopHistoryPaging } from "@agentkib/session-ui";
+
+const settle = 180;
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean) {
+  const shell = document.createElement("div");
+  const viewport = document.createElement("div");
+  shell.append(viewport);
+  document.body.append(shell);
+  const ref = { current: viewport };
+  const props = { sessionKey: "first", cursor: "c1", loading: false, enabled: true };
+  const { rerender } = renderHook(
+    (state: typeof props) =>
+      useTopHistoryPaging({ ...state, viewportRef: ref, loadEarlier, ignoreScroll }),
+    { initialProps: props },
+  );
+  return {
+    shell,
+    viewport,
+    loadEarlier,
+    update: (overrides: Partial<typeof props>) => {
+      Object.assign(props, overrides);
+      rerender({ ...props });
+    },
+    move: (top: number) => {
+      viewport.scrollTop = top;
+      fireEvent.scroll(viewport);
+    },
+    wheel: (deltaY: number) => fireEvent.wheel(viewport, { deltaY }),
+  };
+}
+
+async function tick(ms = settle) {
+  await act(async () => vi.advanceTimersByTimeAsync(ms));
+}
+
+function touch(target: HTMLElement, type: "start" | "move" | "end" | "cancel", clientY = 0) {
+  const touches = type === "end" || type === "cancel" ? [] : [{ clientY }];
+  if (type === "start") fireEvent.touchStart(target, { touches });
+  else if (type === "move") fireEvent.touchMove(target, { touches });
+  else if (type === "end") fireEvent.touchEnd(target, { touches });
+  else fireEvent.touchCancel(target, { touches });
+}
+
+describe("history paging owns a settled outer-reader gesture", () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] }));
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    document.body.replaceChildren();
+    vi.useRealTimers();
+  });
+
+  it.each([10, 24, 38])(
+    "recognizes a new wheel burst after a slow read even if its first stop is at %s px",
+    async (stop) => {
+      const response = deferred();
+      const loadEarlier = vi.fn(async () => {}).mockReturnValueOnce(response.promise);
+      const reader = setup(loadEarlier);
+      reader.wheel(-20);
+      await tick();
+      expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+      reader.update({ loading: true });
+      await tick(870);
+      reader.move(80);
+      await act(async () => response.resolve());
+      reader.update({ loading: false, cursor: "c2" });
+      await tick(200);
+      reader.wheel(stop - 80);
+      reader.move(stop);
+      await tick(50);
+      reader.wheel(-40);
+      reader.move(0);
+      await tick(settle - 1);
+      expect(loadEarlier).toHaveBeenCalledTimes(1);
+      await tick(1);
+      expect(loadEarlier).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("cancels the first quiet period when a second finger gesture starts, and waits for its release", async () => {
+    const { viewport, loadEarlier, update } = setup();
+    touch(viewport, "start", 60);
+    touch(viewport, "move", 110);
+    touch(viewport, "end");
+    await tick(40);
+    touch(viewport, "start", 60);
+    touch(viewport, "move", 110);
+    await tick(400);
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    touch(viewport, "end");
+    await tick(settle - 1);
+    expect(loadEarlier).not.toHaveBeenCalled();
+    await tick(1);
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    update({ cursor: "c2" });
+    touch(viewport, "start", 60);
+    touch(viewport, "move", 110);
+    touch(viewport, "end");
+    await tick();
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["wheel", "touch"] as const)(
+    "leaves %s in the nested scrolling region, including its contained top edge",
+    async (input) => {
+      const reader = setup();
+      const tool = document.createElement("div");
+      tool.style.overflowY = "auto";
+      tool.style.overscrollBehavior = "contain";
+      const getStyle = window.getComputedStyle.bind(window);
+      vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+        const style = getStyle(element, pseudo);
+        // JSDOM does not expose the shorthand's computed vertical longhand.
+        if (element === tool)
+          Object.defineProperty(style, "overscrollBehaviorY", { value: "contain" });
+        return style;
+      });
+      Object.defineProperties(tool, {
+        clientHeight: { value: 200 },
+        scrollHeight: { value: 900 },
+      });
+      reader.viewport.append(tool);
+
+      const scroll = (target: HTMLElement) => {
+        if (input === "wheel") fireEvent.wheel(target, { deltaY: -60 });
+        else {
+          touch(target, "start", 60);
+          touch(target, "move", 120);
+          touch(target, "end");
+        }
+      };
+      tool.scrollTop = 240;
+      scroll(tool);
+      tool.scrollTop = 180;
+      fireEvent.scroll(tool);
+      await tick();
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+      expect(reader.viewport.scrollTop).toBe(0);
+      expect(tool.scrollTop).toBe(180);
+
+      tool.scrollTop = 0;
+      scroll(tool);
+      await tick();
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      scroll(reader.viewport);
+      await tick();
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("allows an uncontained inner edge to chain to the reader", async () => {
+    const reader = setup();
+    const tool = document.createElement("div");
+    tool.style.overflowY = "auto";
+    Object.defineProperties(tool, {
+      clientHeight: { value: 200 },
+      scrollHeight: { value: 900 },
+    });
+    reader.viewport.append(tool);
+    fireEvent.wheel(tool, { deltaY: -60 });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("consumes a burst once and does not queue input during an in-flight read", async () => {
+    const response = deferred();
+    const loadEarlier = vi.fn(async () => {}).mockReturnValueOnce(response.promise);
+    const reader = setup(loadEarlier);
+    reader.wheel(-20);
+    await tick();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    await tick(300);
+    reader.wheel(-20);
+    await tick(50);
+    reader.update({ cursor: "c2" });
+    await act(async () => response.resolve());
+    reader.wheel(-20);
+    await tick();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    await tick(1);
+    reader.wheel(-20);
+    await tick();
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a pending gesture if the cursor or busy state changes even when the earlier cursor returns", async () => {
+    const reader = setup();
+    reader.wheel(-60);
+    await tick(50);
+    reader.update({ loading: true, cursor: "different" });
+    reader.update({ loading: false, cursor: "c1" });
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(reader.viewport, { key: "PageUp" });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("revokes the armed gesture when another navigation owns the scroll", async () => {
+    let navigating = false;
+    const reader = setup(
+      vi.fn(async () => {}),
+      () => navigating,
+    );
+    reader.wheel(-60);
+    await tick(50);
+    navigating = true;
+    reader.move(1);
+    navigating = false;
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(reader.viewport, { key: "PageUp" });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels on exit and allows a new focused gesture after reopening", async () => {
+    const reader = setup();
+    reader.wheel(-60);
+    await tick(65);
+    reader.update({ enabled: false });
+    reader.shell.inert = true;
+    await tick(260);
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    reader.shell.inert = false;
+    reader.update({ enabled: true });
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+    fireEvent.keyDown(reader.viewport, { key: "PageUp" });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors the 2px boundary, ignores layout motion and resets ownership on a new window", async () => {
+    const reader = setup();
+    reader.move(100);
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    reader.move(3);
+    reader.wheel(-20);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+    reader.move(2);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+
+    reader.update({ sessionKey: "second" });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(reader.viewport, { key: "Home" });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores horizontal and multi-touch gestures even at the top", async () => {
+    const { viewport, loadEarlier } = setup();
+    const first = { clientX: 30, clientY: 30 };
+    const second = { clientX: 100, clientY: 30 };
+    fireEvent.touchStart(viewport, { touches: [first] });
+    fireEvent.touchMove(viewport, { touches: [{ clientX: 90, clientY: 42 }] });
+    fireEvent.touchEnd(viewport, { touches: [] });
+    await tick();
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    fireEvent.touchStart(viewport, { touches: [first] });
+    fireEvent.touchStart(viewport, { touches: [first, second] });
+    fireEvent.touchEnd(viewport, { touches: [first] });
+    fireEvent.touchMove(viewport, { touches: [{ clientX: 30, clientY: 120 }] });
+    fireEvent.touchEnd(viewport, { touches: [] });
+    await tick();
+    expect(loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("allows the same cursor on a new gesture after a failed read", async () => {
+    const response = deferred();
+    const read = vi.fn(async () => {}).mockReturnValueOnce(response.promise);
+    const reader = setup(read);
+    reader.wheel(-30);
+    await tick();
+    await act(async () => response.reject(new Error("Fixture read failed")));
+    await tick(500);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    reader.wheel(-30);
+    await tick();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for release of the scroll thumb and discards a canceled drag", async () => {
+    const reader = setup();
+    vi.spyOn(reader.viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 400));
+    reader.move(50);
+    fireEvent.pointerDown(reader.viewport, {
+      button: 0,
+      clientX: 490,
+      pointerType: "mouse",
+      pointerId: 1,
+    });
+    reader.move(0);
+    await tick(400);
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+    fireEvent.pointerCancel(window, { pointerId: 1 });
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    reader.move(50);
+    fireEvent.pointerDown(reader.viewport, {
+      button: 0,
+      clientX: 490,
+      pointerType: "mouse",
+      pointerId: 1,
+    });
+    reader.move(0);
+    fireEvent.pointerUp(window, { pointerId: 1 });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+});

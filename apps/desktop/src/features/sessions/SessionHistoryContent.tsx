@@ -3,6 +3,7 @@ import { HistoryReadState } from "@/features/remote/remote-read-state";
 import { ArrowUpRight, ChevronRight, Clock, FileText, GitBranch } from "lucide-react";
 import {
   EmbeddedSessionLoading,
+  HistoryPrependAnchor,
   useDelayedBusy,
   useTopHistoryPaging,
   useUserTodoSourceJump,
@@ -37,7 +38,7 @@ export function SessionHistoryContent({
   selected: ConversationSessionSummary;
   history: ReturnType<typeof useSessionHistory>;
   sessionKey: string;
-  loadEarlier: (turnId?: string) => void;
+  loadEarlier: (turnId?: string) => void | Promise<void>;
   viewportRef: RefObject<HTMLElement | null>;
 }) {
   const { tr, formatDateTime } = useI18n();
@@ -57,7 +58,7 @@ export function SessionHistoryContent({
   const todos = useUserTodos();
   useTopHistoryPaging({
     viewportRef,
-    sessionKey,
+    sessionKey: history.paginationScope,
     cursor: history.nextCursor,
     loading: history.loading || history.loadingEarlier || !history.paginationReady,
     loadEarlier,
@@ -66,6 +67,11 @@ export function SessionHistoryContent({
   const selectedSources = sessionSourceDetails(selected, hub.sessions, tr, formatDateTime);
   return (
     <>
+      <HistoryPrependAnchor
+        viewportRef={viewportRef}
+        scope={history.paginationScope}
+        pageCount={history.pageCount}
+      />
       <div className="session-reading-context mx-auto flex max-w-[900px] flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
         <span>
           {selected.remote?.host_name ?? tr("sessions.local")} · {workspace?.name} ·{" "}

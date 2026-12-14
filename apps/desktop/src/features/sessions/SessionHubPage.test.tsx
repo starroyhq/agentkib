@@ -771,19 +771,17 @@ describe("SessionHubPage", () => {
     await screen.findByText("Recent anchor");
     const scroller = container.querySelector<HTMLDivElement>(".session-hub-body")!;
     scroller.scrollTop = 80;
-    let anchorTop = 100;
-    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() => ({ top: 50 }) as DOMRect);
-    const rectSpy = vi
-      .spyOn(HTMLElement.prototype, "getClientRects")
-      .mockImplementation(() => [{}] as unknown as DOMRectList);
+    const anchor = screen.getByText("Recent anchor").closest<HTMLElement>("[data-event-id]")!;
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
     const boundsSpy = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {
-        return {
-          top: this.dataset.eventId === "recent" ? anchorTop : 0,
-          bottom: this.dataset.eventId === "recent" ? anchorTop + 50 : 50,
-          height: 50,
-        } as DOMRect;
+        if (this === scroller) return new DOMRect(0, 50, 700, 240);
+        const rows = [...scroller.querySelectorAll("[data-event-id]")];
+        const index = rows.indexOf(this);
+        return index >= 0
+          ? new DOMRect(0, 100 + index * 160 - scroller.scrollTop, 700, 50)
+          : originalRect.call(this);
       });
     try {
       vi.useFakeTimers();
@@ -792,7 +790,11 @@ describe("SessionHubPage", () => {
       fireEvent.scroll(scroller);
       await act(async () => vi.advanceTimersByTimeAsync(180));
       expect(api.sessionEvents).toHaveBeenCalledTimes(2);
-      anchorTop = 260;
+      fireEvent.wheel(scroller, { deltaY: 40 });
+      scroller.scrollTop = 40;
+      fireEvent.scroll(scroller);
+      const before = anchor.getBoundingClientRect().top;
+      vi.useRealTimers();
       await act(async () =>
         finish({
           events: [
@@ -807,13 +809,15 @@ describe("SessionHubPage", () => {
           warnings: [],
         }),
       );
-      expect(scroller.scrollTop).toBe(160);
+      expect(await screen.findByText("Older record")).toBeVisible();
+      expect(anchor.getBoundingClientRect().top).toBe(before);
+      expect(scroller.scrollTop).toBe(200);
       hub = { ...hub, selected: archived };
       rerender(sessionSurface());
       expect(scroller.scrollTop).toBe(0);
     } finally {
-      rectSpy.mockRestore();
       boundsSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

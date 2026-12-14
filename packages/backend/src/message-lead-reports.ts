@@ -1114,7 +1114,10 @@ export class MessageLeadReports {
             throw new LeadReportOutcomeUnconfirmed();
         });
       }
-      if (!verifyAgy && (options?.independent || delivery.operation === "queue-update")) {
+      if (
+        !verifyAgy &&
+        (options?.independent || options?.standalone || delivery.operation === "queue-update")
+      ) {
         // If the queue update's response was lost, our in-memory text could predate it.
         this.#waiting.delete(sessionId);
       }

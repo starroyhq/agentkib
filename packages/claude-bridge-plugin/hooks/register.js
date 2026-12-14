@@ -33,6 +33,9 @@ import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   leadToolResult,
+  leadPauseNote,
+  holdsLeadReport,
+  applyLeadPause,
   LEAD_TOOLS,
   refusedLeadTool,
   validLeadTool,
@@ -628,26 +631,6 @@ async function applyLead($, state, lead, connection, previousPause) {
     if (!durable) state.takenReports.add(report.id);
     state.dirty = true;
   }
-}
-
-const LEAD_PAUSES = {
-  "auto-turn-limit":
-    "AgentKib paused this Project Agent's delegation: its automatic turns reached the limit. Type a message here to continue.",
-  "restart-confirmation-required":
-    "AgentKib paused this Project Agent's delegation after it restarted. Type a message here to continue.",
-  "report-undelivered":
-    "AgentKib paused this Project Agent's delegation: it could not confirm a report reached this session. Resume it in AgentKib.",
-  "authorization-changed":
-    "AgentKib paused this Project Agent's delegation: the device that set it up no longer has the access it needs. Resume it in AgentKib.",
-  "usage-limit":
-    "AgentKib is holding Project Agent reports while Claude Code waits after a rate limit.",
-};
-
-function leadPauseNote(reason) {
-  if (!reason) return "AgentKib resumed this Project Agent's delegation.";
-  return (
-    LEAD_PAUSES[reason] ?? "AgentKib paused this Project Agent's delegation. Resume it in AgentKib."
-  );
 }
 
 /**
@@ -1933,14 +1916,7 @@ function withdraw(state, command, result) {
 }
 
 function terminalReportHeld(state, report) {
-  const reason = state.leadPaused;
-  return (
-    leadReportsPaused(state) ||
-    reason === undefined ||
-    reason === "authorization-changed" ||
-    reason === "usage-limit" ||
-    (reason === "user-paused" && report.independent !== true)
-  );
+  return leadReportsPaused(state) || holdsLeadReport(state.leadPaused, report.independent);
 }
 
 function reportDispatchPaused(state, pending) {
@@ -2308,19 +2284,8 @@ async function pump($, state, nativeEvent = false) {
         await reloadPlugins($, state, response.reloadPlugins, connection);
       return;
     }
-    const previousPause = state.leadPaused;
-    if (lead) {
-      // The outbox has its own dispatch timer. Apply the host's decision before commands, tools or
-      // terminal notices await, so a busy terminal cannot flush a report under the earlier decision.
-      const projectedLead = response.lead;
-      state.leadPaused =
-        !projectedLead || typeof projectedLead !== "object"
-          ? undefined
-          : typeof projectedLead.paused === "string"
-            ? projectedLead.paused.slice(0, 64)
-            : null;
-      if (state.leadPaused !== previousPause) state.dirty = true;
-    }
+    // The outbox timer can run while commands, tools or terminal notices await.
+    const previousPause = lead ? applyLeadPause(state, response.lead) : state.leadPaused;
     // The Runtime has dropped them; a report still listed again is taken only once.
     for (const id of taken)
       if (!response.lead?.reports?.some?.((r) => r?.id === id)) state.takenReports.delete(id);

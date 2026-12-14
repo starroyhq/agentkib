@@ -300,6 +300,18 @@ export class AntigravityTargets {
     throw new AcpUndispatchedError("session-unavailable");
   }
 
+  rememberIdleVersion(record: AntigravityRunnerRecord) {
+    try {
+      const version = this.checks.checkTrajectory(record.nativeId, record.binding);
+      const attachedDatabase = record.idleCliVersion.cliDatabaseIdentity;
+      if (attachedDatabase !== null && attachedDatabase !== version.cliDatabaseIdentity)
+        record.reloadBeforeNextTurn = true;
+      else record.idleCliVersion = version;
+    } catch {
+      record.reloadBeforeNextTurn = true;
+    }
+  }
+
   canReuseForSend(sessionId: string, resident: AntigravityRunnerRecord): boolean {
     if (
       this.checks.runner(sessionId) !== resident ||

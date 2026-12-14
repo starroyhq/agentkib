@@ -12,6 +12,7 @@ import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { activationReportKeys, recordActivationReports } from "./sessions/provider-activation-work";
+import { WORKER_RESTART_WINDOW_MS, workerRestartBudget } from "./sessions/worker-restart-budget";
 import {
   REMOTE_ERROR_CODES,
   PROJECT_AGENT_MAX_WORKERS,
@@ -108,8 +109,6 @@ const departedReportFailure = {
   code: "report-authorization-changed",
 } as const satisfies ReportFailure;
 const MAX_PENDING_TASK_TITLES = 256;
-const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
-const MAX_WORKER_RESTARTS = 3;
 
 export type LeadScope = {
   /** Workspaces new lanes may be created in; the lead's own one by default. */
@@ -894,40 +893,12 @@ export class LeadRegistry {
     });
   }
 
-  #restartWindow(database: DatabaseSync, sessionId: string, now: number): WorkerRestartWindow {
-    const rows = database
-      .prepare(
-        "SELECT request_id,device_id,attempted_at,pending FROM orchestration_worker_restarts " +
-          "WHERE session_id=? AND (attempted_at>? OR pending=1) ORDER BY attempted_at",
-      )
-      .all(sessionId, now - WORKER_RESTART_WINDOW_MS) as Array<{
-      request_id: string;
-      device_id: string;
-      attempted_at: number;
-      pending: number;
-    }>;
-    const recent = rows.filter((row) => row.attempted_at > now - WORKER_RESTART_WINDOW_MS);
-    const pending = rows.find((row) => row.pending === 1);
-    return {
-      retryAt:
-        recent.length >= MAX_WORKER_RESTARTS
-          ? recent[recent.length - MAX_WORKER_RESTARTS]!.attempted_at + WORKER_RESTART_WINDOW_MS
-          : null,
-      pending: pending ? { requestId: pending.request_id, deviceId: pending.device_id } : null,
-    };
-  }
-
   workerRestartWindow(sessionId: string, now = Date.now()): WorkerRestartWindow {
     const database = openManagedLedger(this.dataDir);
     if (!database) return { retryAt: null, pending: null };
     try {
-      if (
-        !database
-          .prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_worker_restarts'")
-          .get()
-      )
-        return { retryAt: null, pending: null };
-      return this.#restartWindow(database, sessionId, now);
+      const { pending, retryAt } = workerRestartBudget(database, sessionId, now);
+      return { pending, retryAt };
     } finally {
       database.close();
     }
@@ -946,8 +917,15 @@ export class LeadRegistry {
         throw new Error(REMOTE_ERROR_CODES.workerUnavailable);
       if (lead.paused || lead.deviceId !== deviceId) throw new Error("delegation-paused");
       database.exec(RESTART_TABLE);
-      const window = this.#restartWindow(database, lane.sessionId, now);
-      if (window.pending || window.retryAt !== null) return { lead, value: window };
+      const { pending, retryAt, maintenancePending } = workerRestartBudget(
+        database,
+        lane.sessionId,
+        now,
+      );
+      if (!pending && maintenancePending)
+        throw new Error(REMOTE_ERROR_CODES.workerRestartInProgress);
+      const window = { pending, retryAt };
+      if (pending || retryAt !== null) return { lead, value: window };
       database
         .prepare("DELETE FROM orchestration_worker_restarts WHERE attempted_at<=? AND pending=0")
         .run(now - WORKER_RESTART_WINDOW_MS);

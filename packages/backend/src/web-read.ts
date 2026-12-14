@@ -417,6 +417,10 @@ export class WebReadRequests {
     return this.#codex.readFollowerSnapshot(sessionId);
   }
 
+  prepareAntigravityUpgrade(): void {
+    this.#antigravity.prepareUpgrade();
+  }
+
   closeAsync(): Promise<void> {
     if (this.#closing) return this.#closing;
     this.#shuttingDown = true;
@@ -600,13 +604,9 @@ export class WebReadRequests {
     return provider.create({ ...fields, operation: provider.createOperation });
   }
 
-  #sessionAgent(sessionId: string) {
-    // Newly created Codex sessions may only be present in the managed ledger until indexed.
-    return this.store.sessions.get(sessionId)?.agent ?? "codex";
-  }
-
   #sessionProviderForSession(sessionId: string) {
-    return this.sessionProviders.get(this.#sessionAgent(sessionId));
+    // A new Codex session may still exist only in the managed ledger.
+    return this.sessionProviders.get(this.store.sessions.get(sessionId)?.agent ?? "codex");
   }
 
   async workerSettingsObservation(sessionId: string, agent?: string, source?: "worker") {
@@ -1022,7 +1022,7 @@ export class WebReadRequests {
     if (request.operation === "context") return this.#codex.context(request.sessionId);
     if (request.operation === "resume-command")
       return this.sessionProviders.resumeCommand(
-        this.#sessionAgent(request.sessionId),
+        this.store.sessions.get(request.sessionId)?.agent ?? "codex",
         request.sessionId,
       );
     if (request.operation === "usage") {

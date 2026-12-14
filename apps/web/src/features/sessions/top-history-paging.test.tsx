@@ -17,6 +17,7 @@ function deferred() {
 function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean) {
   const shell = document.createElement("div");
   const viewport = document.createElement("div");
+  viewport.tabIndex = 0;
   let contentHeight = 575;
   Object.defineProperties(viewport, {
     clientHeight: { value: 460 },
@@ -302,6 +303,185 @@ describe("history paging owns a settled outer-reader gesture", () => {
     reader.wheel(-60);
     await tick(50);
     reader.shell.setAttribute("inert", "");
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { key: "ArrowUp", firstRepeat: 460, positions: [200, 160, 120, 80, 40, 0] },
+    { key: "ArrowUp", firstRepeat: 610, positions: [200, 160, 120, 80, 40, 0] },
+    { key: "PageUp", firstRepeat: 520, positions: [1000, 580, 160, 0] },
+  ])(
+    "keeps a held $key through the $firstRepeat ms first repeat gap",
+    async ({ key, firstRepeat, positions }) => {
+      const reader = setup();
+      reader.viewport.focus();
+      reader.move(positions[0]);
+      fireEvent.keyDown(reader.viewport, { key });
+      await tick(120);
+      reader.move(positions[1]);
+      await tick(firstRepeat - 120);
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      for (const [index, position] of positions.slice(2).entries()) {
+        if (index > 0) await tick(48);
+        fireEvent.keyDown(reader.viewport, { key, repeat: true });
+        reader.move(position);
+        expect(reader.loadEarlier).not.toHaveBeenCalled();
+      }
+      // Repeated key events at the upper bound do not postpone actual scroll settling.
+      for (let repeat = 0; repeat < 3; repeat++) {
+        await tick(48);
+        fireEvent.keyDown(reader.viewport, { key, repeat: true });
+      }
+      await tick(settle - 3 * 48 - 1);
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+      await tick(1);
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+      fireEvent.keyUp(reader.viewport, { key });
+    },
+  );
+
+  it("accepts the reader's keyboard input even when the shell stops bubbling", async () => {
+    const reader = setup();
+    reader.shell.addEventListener("keydown", (event) => event.stopPropagation());
+    reader.shell.addEventListener("keyup", (event) => event.stopPropagation());
+    reader.viewport.focus();
+    reader.move(80);
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+    reader.move(40);
+    await tick(460);
+
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    fireEvent.keyUp(reader.viewport, { key: "ArrowUp" });
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends an unspent hold on release even when the shell stops the keyup event", async () => {
+    const reader = setup();
+    reader.shell.addEventListener("keyup", (event) => event.stopPropagation());
+    reader.viewport.focus();
+    reader.move(80);
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+    reader.move(40);
+    await tick(460);
+    fireEvent.keyUp(reader.viewport, { key: "ArrowUp" });
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("does not spend keyboard input that the shell cancels after the reader handles it", async () => {
+    const reader = setup();
+    reader.shell.addEventListener("keydown", (event) => event.preventDefault(), { once: true });
+    reader.viewport.focus();
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+    await tick();
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("preserves the final motion after the key is released", async () => {
+    const reader = setup();
+    reader.viewport.focus();
+    reader.move(450);
+    fireEvent.keyDown(reader.viewport, { key: "PageUp" });
+    reader.move(30);
+    await tick(470);
+    fireEvent.keyDown(reader.viewport, { key: "PageUp", repeat: true });
+    fireEvent.keyUp(reader.viewport, { key: "PageUp" });
+    reader.move(0);
+    await tick(settle - 1);
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+    await tick(1);
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "does not give a held key another read after the first response (advanced cursor %s)",
+    async (advanceCursor) => {
+      const response = deferred();
+      const read = vi.fn(async () => {}).mockReturnValueOnce(response.promise);
+      const reader = setup(read);
+      reader.viewport.focus();
+      fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+      await tick();
+      expect(read).toHaveBeenCalledTimes(1);
+      if (advanceCursor) reader.update({ loading: true });
+      await act(async () => response.resolve());
+      if (advanceCursor) reader.update({ cursor: "c2", loading: false });
+
+      await tick(300);
+      for (let repeat = 0; repeat < 5; repeat++) {
+        fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+        await tick(48);
+      }
+      await tick();
+      expect(read).toHaveBeenCalledTimes(1);
+
+      fireEvent.keyUp(reader.viewport, { key: "ArrowUp" });
+      fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+      await tick();
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["another control", "window blur"] as const)(
+    "does not resume a held key after losing focus to %s",
+    async (reason) => {
+      const reader = setup();
+      const other = document.createElement("button");
+      reader.shell.append(other);
+      reader.viewport.focus();
+      reader.move(80);
+      fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+      reader.move(40);
+      await tick(470);
+      if (reason === "another control") {
+        other.focus();
+        reader.viewport.focus();
+      } else fireEvent.blur(window);
+      fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+      reader.move(0);
+      await tick();
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      fireEvent.keyUp(reader.viewport, { key: "ArrowUp" });
+      fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+      await tick();
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not give a repeat the viewport after layout changed while the key was held", async () => {
+    const reader = setup();
+    reader.viewport.focus();
+    reader.move(94);
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+    reader.move(44);
+    await tick(300);
+    reader.resizeContent(460);
+    reader.move(0);
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("does not adopt repeat input when the first press was during a read", async () => {
+    const reader = setup();
+    reader.viewport.focus();
+    reader.update({ loading: true });
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp" });
+    await tick(460);
+    reader.update({ loading: false, cursor: "c2" });
+    fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
     await tick();
     expect(reader.loadEarlier).not.toHaveBeenCalled();
   });

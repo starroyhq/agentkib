@@ -599,6 +599,7 @@ export class DevinManagedRunner {
   /** The usage limit the last turn met, until the next turn starts. */
   #usageLimit: UsageLimitView | null = null;
   #acp: AntigravityAcp | null = null;
+  #acpLaunchRevision?: number;
   #acpSession: string | null = null;
   #promptAttachments?: { support: AcpPromptAttachmentSupport | undefined; expiresAt: number };
   #promptProbe?: {
@@ -650,9 +651,16 @@ export class DevinManagedRunner {
     return this.#promptProbe?.result;
   }
 
-  /** Devin does not run an idle ACP process. Probe initialize without opening a native session. */
-  async promptAttachmentSupport(): Promise<AcpPromptAttachmentSupport | undefined> {
-    if (this.#closed) return undefined;
+  async promptAttachmentSupport(turnId: unknown): Promise<AcpPromptAttachmentSupport | undefined> {
+    if (this.#closed || turnId !== this.#turnId) return undefined;
+    // Drafts during a turn use only that turn's open connection, never a separate probe.
+    if (this.#acp)
+      return this.#status === "running" &&
+        this.#acp.transportOpen &&
+        this.#acpLaunchRevision === this.host.launchRevision?.()
+        ? this.#acp.promptAttachmentSupport
+        : undefined;
+    // Devin does not run an idle ACP process. Probe initialize without opening a native session.
     const previous = this.#promptAttachments;
     if (previous && Date.now() < previous.expiresAt) return previous.support;
     if (this.#promptProbe) return this.#promptProbe.result;
@@ -661,7 +669,7 @@ export class DevinManagedRunner {
       this.host.environment,
       this.host.launchRevision,
     );
-    if (ready.reason || this.#closed) return undefined;
+    if (ready.reason || this.#closed || turnId !== this.#turnId) return undefined;
     const pending = this.#currentPromptProbe();
     if (pending) return pending;
 
@@ -790,6 +798,7 @@ export class DevinManagedRunner {
     );
     if (ready.reason) throw new Error(ready.reason);
     const { binding, args } = ready.launch;
+    const launchRevision = this.host.launchRevision?.();
     const trustResult = await this.host.trust?.observe(
       this.workspace,
       binding.identity,
@@ -865,6 +874,7 @@ export class DevinManagedRunner {
       throw new Error(reason, { cause: error });
     }
     this.#acp = acp;
+    this.#acpLaunchRevision = launchRevision;
     this.#trustResult = trustResult;
     this.#acpSession = session;
     if (!this.#nativeId) {
@@ -1215,6 +1225,7 @@ export class DevinManagedRunner {
     else if (trustResult && !stopped && !refused && error === null) await trustResult(true);
     const failed = !stopped && !limit && (error !== null || refused);
     this.#acp = null;
+    this.#acpLaunchRevision = undefined;
     this.#acpSession = null;
     this.#approvals.clear();
     this.#runningSettings = undefined;

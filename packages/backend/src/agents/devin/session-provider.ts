@@ -965,18 +965,23 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           ? ((live.reason as string | null) ?? null)
           : "control-disabled";
     const unsupported = { available: false, reason: "unsupported-operation" };
-    const canSend =
-      experimental && live.sendEnabled === true && !this.management.isManaging(request.sessionId);
+    const canControl = experimental && !this.management.isManaging(request.sessionId);
+    const canSend = canControl && live.sendEnabled === true;
+    const canDraft =
+      canControl && (live.status === "running" || live.status === "waiting-approval");
     const features = {
       send: canSend ? { available: true } : { available: false, reason: reason ?? "session-busy" },
       ...(request.operation === "capabilities" &&
         (await this.management.features(request.sessionId, experimental))),
       ...(request.operation === "capabilities" && {
-        attachments: canSend
-          ? acpAttachmentFeature(
-              await this.#runners.get(request.sessionId)?.runner.promptAttachmentSupport(),
-            )
-          : { available: false, reason: reason ?? "session-busy" },
+        attachments:
+          canSend || canDraft
+            ? acpAttachmentFeature(
+                await this.#runners
+                  .get(request.sessionId)
+                  ?.runner.promptAttachmentSupport(live.turnId),
+              )
+            : { available: false, reason: reason ?? "session-busy" },
       }),
       stop:
         experimental && live.stopEnabled === true
@@ -1092,6 +1097,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     let dispatched = false;
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
+      if (
+        request.input?.length &&
+        (this.boundScope(request.sessionId)?.workspace_id !== record.workspaceId ||
+          this.host.store.sessions.get(request.sessionId)?.workspace_id !== record.workspaceId)
+      )
+        throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
       beforeNativeDispatch?.();
       dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;

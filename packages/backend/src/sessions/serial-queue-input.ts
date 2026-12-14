@@ -1,10 +1,12 @@
 import path from "node:path";
 import {
   DSH_IMAGE_TYPES,
+  SESSION_ATTACHMENT_RASTER_TYPES,
   type DshBridgePromptPart,
   sessionMessageFits,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import { checkedAcpPrompt, queuedAcpPrompt } from "../acp-prompt-attachments";
 
 const nativeAttachment = z
   .object({
@@ -56,6 +58,18 @@ export function serialQueueInput(input: unknown, text: string | undefined, struc
   return text;
 }
 
+export function acpQueueInput(input: unknown, text: string | undefined) {
+  if (input === undefined) return serialQueueInput(undefined, text, false);
+  if (text !== undefined) throw new Error("invalid-queue-input");
+  return checkedAcpPrompt(input, queuedAcpPrompt);
+}
+
+export function assertQueuedAcpAttachments(input: unknown, requiresAttachments: boolean) {
+  if (!requiresAttachments && typeof input === "string") return;
+  if (!requiresAttachments) throw new Error("invalid_attachments");
+  checkedAcpPrompt(input, queuedAcpPrompt);
+}
+
 export function replaceQueueText(input: unknown, text: string | undefined) {
   if (typeof text !== "string" || !sessionMessageFits(text)) throw new Error("invalid-queue-input");
   const parts = dshNativeQueueContent.safeParse(input).data ?? dshQueuedInputSchema.parse(input);
@@ -66,6 +80,22 @@ export function replaceQueueText(input: unknown, text: string | undefined) {
 export function serialQueuePreview(input: unknown) {
   if (typeof input === "string")
     return { text: input, input: [{ type: "text" as const, text: input }] };
+  const attachments = queuedAcpPrompt.safeParse(input).data;
+  if (attachments?.some((part) => part.type === "acpAttachment")) {
+    const parts = attachments;
+    return {
+      text: parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
+      input: parts.map((part) =>
+        part.type === "text"
+          ? part
+          : {
+              type: SESSION_ATTACHMENT_RASTER_TYPES.includes(part.mime)
+                ? ("image" as const)
+                : ("file" as const),
+            },
+      ),
+    };
+  }
   const parts =
     dshQueuedInputSchema.safeParse(input).data ?? dshNativeQueueContent.safeParse(input).data ?? [];
   const content = parts.map((part) => (part.type === "text" ? part : { type: part.type }));

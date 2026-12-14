@@ -45,9 +45,23 @@ const attachmentInput = z.object({
   size: z.number().int().positive().max(SESSION_ATTACHMENT_LIMITS.fileBytes),
   version: z.string().regex(/^[a-f0-9]{64}$/),
 });
+const textInput = z.object({ type: z.literal("text"), text: z.string() });
 const promptInput = z
-  .array(z.union([z.object({ type: z.literal("text"), text: z.string() }), attachmentInput]))
+  .array(z.union([textInput, attachmentInput]))
   .max(SESSION_ATTACHMENT_LIMITS.count + 1);
+
+// The queue stores only a bounded user message and host-projected upload references.
+export const queuedAcpPrompt = z
+  .array(
+    z.discriminatedUnion("type", [
+      textInput.strict().extend({
+        text: z.string().refine((value) => Buffer.byteLength(value, "utf8") <= 64 * 1024),
+      }),
+      attachmentInput.strict(),
+    ]),
+  )
+  .max(SESSION_ATTACHMENT_LIMITS.count + 1)
+  .refine((parts) => parts.filter((part) => part.type === "text").length <= 1);
 
 export function acpPromptAttachmentSupport(
   initialized: unknown,
@@ -113,17 +127,11 @@ function readHostAttachment(
   throw new Error("attachment_changed");
 }
 
-/** Only a host-projected upload ID can open a file. The host has already checked the owner. */
-export async function acpPromptInput(
-  dataDir: string,
-  text: string | undefined,
-  input: unknown[] | undefined,
-  support: AcpPromptAttachmentSupport | undefined,
-  environment: NodeJS.ProcessEnv = {},
-): Promise<AcpPromptBlock[]> {
-  if (!input?.length) return text?.trim() ? [{ type: "text", text }] : [];
-  if (!support) throw new Error("attachments-unsupported");
-  const checked = promptInput.safeParse(input);
+export function checkedAcpPrompt(
+  input: unknown,
+  schema: typeof promptInput | typeof queuedAcpPrompt = promptInput,
+) {
+  const checked = schema.safeParse(input);
   if (!checked.success) throw new Error("invalid_attachments");
   const files = checked.data.filter((entry) => entry.type === "acpAttachment");
   if (
@@ -134,11 +142,24 @@ export async function acpPromptInput(
     throw new Error("invalid_attachments");
   if (files.reduce((total, { size }) => total + size, 0) > SESSION_ATTACHMENT_LIMITS.messageBytes)
     throw new Error("attachments_too_large");
+  return checked.data;
+}
 
+/** Only a host-projected upload ID can open a file. The host has already checked the owner. */
+export async function acpPromptInput(
+  dataDir: string,
+  text: string | undefined,
+  input: unknown[] | undefined,
+  support: AcpPromptAttachmentSupport | undefined,
+  environment: NodeJS.ProcessEnv = {},
+): Promise<AcpPromptBlock[]> {
+  if (!input?.length) return text?.trim() ? [{ type: "text", text }] : [];
+  if (!support) throw new Error("attachments-unsupported");
+  const parts = checkedAcpPrompt(input);
   const roots = hostAttachmentRoots(dataDir, environment);
   const blocks: AcpPromptBlock[] = [];
   let inlineBytes = 0;
-  for (const entry of checked.data) {
+  for (const entry of parts) {
     if (entry.type === "text") {
       if (entry.text.trim()) blocks.push(entry);
       continue;

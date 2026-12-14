@@ -230,6 +230,7 @@ export {
   sessionManagementCapabilities,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
+  SESSION_ATTACHMENT_RASTER_TYPES,
   sessionDetailCapabilities,
   type LiveSessionAgent,
   type SessionProviderCapabilities,

@@ -4,9 +4,51 @@ import {
   type AcpPromptAttachmentSupport,
 } from "../../acp-prompt-attachments";
 import type { SessionQuery } from "../../session-provider";
+import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function antigravityLiveState(
+  current: AntigravityManagedRunner | undefined,
+  read: {
+    inactiveRevision(): number;
+    supervision: boolean;
+    unknown: boolean;
+    currentLaunch: boolean;
+  },
+) {
+  const snapshot = current?.snapshot() ?? {
+    executionMode: "acp-managed",
+    status: "idle",
+    revision: read.inactiveRevision(),
+    turnId: null,
+    sendEnabled: true,
+    stopEnabled: false,
+    approvals: [],
+    reason: null,
+  };
+  if (read.unknown)
+    return {
+      canAttach: false,
+      snapshot: {
+        ...snapshot,
+        status: "outcome-unknown",
+        sendEnabled: false,
+        stopEnabled: false,
+        reason: "control-outcome-unconfirmed",
+      },
+    };
+  const runningDraft =
+    (current?.running || snapshot.status === "waiting-approval") &&
+    read.currentLaunch &&
+    !snapshot.cancelling &&
+    snapshot.activity !== "compacting";
+  return {
+    canAttach: snapshot.sendEnabled === true || runningDraft,
+    snapshot: { ...snapshot, ...(read.supervision && current?.workerObservation()) },
+  };
 }
 
 export function projectAntigravityQuery(
@@ -62,6 +104,8 @@ export function projectAntigravityQuery(
   const approvals = Array.isArray(live.approvals) ? live.approvals : [];
   const reason = experimental ? live.reason : "control-disabled";
   const canSend = experimental && live.status === "idle" && live.sendEnabled === true;
+  const canDraft =
+    experimental && (live.status === "running" || live.status === "waiting-approval");
   const features = {
     ...(deleteFeature && { delete: deleteFeature }),
     send: canSend
@@ -80,9 +124,10 @@ export function projectAntigravityQuery(
         ? { available: true }
         : { available: false, reason: reason ?? "no-supported-approval" },
     answer: { available: false, reason: "unsupported-operation" },
-    attachments: canSend
-      ? acpAttachmentFeature(live.promptAttachments)
-      : { available: false, reason: reason ?? "session-busy" },
+    attachments:
+      canSend || (canDraft && live.promptAttachments)
+        ? acpAttachmentFeature(live.promptAttachments)
+        : { available: false, reason: reason ?? "session-busy" },
     "settings-state": { available: true },
     settings:
       experimental && live.status === "idle" && live.turnId === null

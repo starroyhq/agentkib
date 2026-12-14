@@ -373,6 +373,47 @@ describe("composer sending shortcuts", () => {
     expect(localStorage.getItem(followUpStorageKey)).toBe("queue");
   });
 
+  it.each(["devin", "antigravity"])(
+    "queues pasted and dropped files during a running %s turn without stopping",
+    async (agent) => {
+      runningFixture(agent);
+      const grant = { available: true, attachmentKinds: { image: true, files: true } };
+      Object.assign(doubles.session.capabilities!.features, {
+        attachments: grant,
+        "queue-add": grant,
+      });
+      doubles.upload.mockImplementation(async (_id: string, file: File) => ({
+        id: file.name,
+        name: file.name,
+        size: file.size,
+        mime: file.type,
+        version: "1",
+      }));
+      const { input, form, rerender } = renderComposer("");
+      const image = new File(["png"], "paste.png", { type: "image/png" });
+      const file = new File(["text"], "drop.txt", { type: "text/plain" });
+      fireEvent.paste(input, { clipboardData: { files: [image] } });
+      fireEvent.drop(form, { dataTransfer: { files: [file], types: ["Files"] } });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled(),
+      );
+      expect(doubles.upload.mock.calls.map(([, part]) => part)).toEqual([image, file]);
+      fireEvent.change(input, { target: { value: "next" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(input).toHaveValue(""));
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "next",
+        attachmentIds: ["paste.png", "drop.txt"],
+      });
+      doubles.session.canSend = true;
+      doubles.session.canStop = false;
+      Object.assign(doubles.session.live!, { status: "idle", sendEnabled: true, turnId: null });
+      rerender(<SessionComposer />);
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["devin", "antigravity"])("only queues while %s is running", async (agent) => {
     runningFixture(agent);
     const { input } = renderComposer("First follow-up");

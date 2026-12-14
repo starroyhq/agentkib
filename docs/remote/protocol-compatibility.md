@@ -65,6 +65,18 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 
 直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
+### Devin 和 Antigravity 的 ACP 待发附件
+
+从 0.39.3 起，已有会话在运行中可按当前 ACP 连接声明的能力上传下一轮附件。此时 `features.send.available` 仍可为 `false`。这项协商仅适用于 Devin 和 Antigravity 的宿主串行队列。Codex、Claude Code 和 DeepSeek Harness 沿用各自的队列规则。
+
+同一会话的 `features.attachments` 和 `features["queue-add"]` 分别声明可上传和可排队的类型。带附件排队要求两项都为 `available: true`，且草稿中的每个附件都符合两项的 `attachmentKinds`（`{ image: boolean, files: boolean }`）。
+
+- `image: true` 支持 PNG、JPEG、WebP 和 GIF。仅支持图片时，含其他文件的草稿不能排队。
+- `files: true` 支持文件，也允许把图片作为文件发送。
+- 缺少 `features["queue-add"].attachmentKinds` 时，ACP 队列仍只收文字。上传成功或已协商 `sendQueueVersion: 1` 都不能代替这项声明。旧客户端可以忽略新增声明，空闲直发沿用原规则。
+
+显式 `queue-add` 和已协商的 `send`（`allowQueue: true`）都沿用 `attachmentIds`，可只带附件。宿主核对设备权限和附件归属，派发时重新核对附件和原生能力。任一附件不可用时，整条消息不派发，不能只发正文。待发项沿用 `hasAttachments: true` 和 `actions`，未派发的附件项可用 `queue-delete` 撤回，不能用 `queue-update` 编辑。队列预览不返回附件 ID 或本机路径。见[共享样例](../../packages/runtime-protocol/test/fixtures/acp-queue-attachments.json)。
+
 ### 流重连和限流
 
 SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.retryAfterMs` 提供响应中的 `Retry-After`，支持秒数和 HTTP 日期。普通 API 的 429 也提供该字段，调用仍只发送一次。

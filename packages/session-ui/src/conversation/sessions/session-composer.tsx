@@ -1,5 +1,6 @@
 import { pendingScope } from "./pending-controls";
 import {
+  SESSION_ATTACHMENT_RASTER_TYPES,
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
@@ -721,11 +722,24 @@ export function SessionComposer({
   const serialQueue = queuePanel?.surface === "managed" && queuePanel.serial;
   const [heldQueueSession, setHeldQueueSession] = useState<string>();
   const queueHeld = serialQueue && heldQueueSession === selected;
-  const queueDraftAllowed =
-    !serialQueue ||
-    (!!draft.trim() && !historyReferences.length && !attachmentIds.length && !resourceIds.length);
   const queueCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
   const queueAdd = queueCapabilities?.features["queue-add"];
+  const queueKinds = queueAdd?.attachmentKinds;
+  // Compatibility: Older ACP hosts only queue text.
+  const queueDraftAllowed =
+    !serialQueue ||
+    (!historyReferences.length &&
+      !resourceIds.length &&
+      (uploads.length
+        ? uploadPermission &&
+          uploads.every(
+            ({ result }) =>
+              result &&
+              (queueKinds?.files === true ||
+                (queueKinds?.image === true &&
+                  SESSION_ATTACHMENT_RASTER_TYPES.includes(result.mime))),
+          )
+        : !!draft.trim()));
   const steer = queueCapabilities?.features.steer;
   const steerOffered = current?.id === selected && registeredRunningSteer(provider);
   const steerReady = steerOffered && queueAccessGranted(access) && steer?.available === true;
@@ -1170,7 +1184,11 @@ export function SessionComposer({
           label: copy.attachment,
           disabled: !uploadPermission || busy || submitted || sendOutcomePending,
           scope: addActionsScope,
-          onFiles: add,
+          onFiles: (files) => {
+            // Adding a file edits an offered first message even if the text stayed unchanged.
+            if (serialQueue && files.length) firstMessage.current = undefined;
+            return add(files);
+          },
         }}
         readClipboardFiles={desktop?.readClipboardFiles}
         beforeEditor={

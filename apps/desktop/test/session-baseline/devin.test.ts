@@ -19,6 +19,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_ACP_PROMPT_BYTES } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import { DevinSessionSettings } from "../../../../packages/backend/src/agents/devin/devin-session-settings";
@@ -83,8 +84,13 @@ if (args.length === 1 && args[0] === "--version") {
   };
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
     const { id, method, params = {} } = JSON.parse(line);
-    if (method === "initialize")
-      return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    if (method === "initialize") {
+      if (process.env.FIXTURE_ATTACHMENTS) log({ initialize: true });
+      const supportsFiles = process.env.FIXTURE_ATTACHMENTS && existsSync(process.env.FIXTURE_HOLD);
+      const agentCapabilities = { loadSession: true, ...(supportsFiles || process.env.FIXTURE_ATTACHMENTS === "keep"
+        ? { promptCapabilities: { image: true, embeddedContext: true } } : {}) };
+      return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities } });
+    }
     if (method === "session/new") {
       if (!process.env.FIXTURE_STORE_AFTER_TURN) storeNew();
       turn.acp = ["session/new"];
@@ -100,6 +106,7 @@ if (args.length === 1 && args[0] === "--version") {
     }
     if (method === "session/prompt") {
       turn.prompt = (params.prompt ?? []).map((block) => block.text ?? "").join("");
+      if (process.env.FIXTURE_ATTACHMENTS) turn.blocks = params.prompt;
       log(turn);
       pending = id;
       // A held synthetic turn must not keep the CLI alive after stdin ends.
@@ -145,7 +152,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture({ storeAfterTurn = false, sessionCount = 1 } = {}) {
+async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments = "" } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-baseline-devin-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -209,6 +216,10 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1 } = {}) {
     FIXTURE_LOG: log,
     FIXTURE_MODELS: modelFile,
     FIXTURE_HOLD: hold,
+    ...(attachments && {
+      FIXTURE_ATTACHMENTS: attachments,
+      AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
+    }),
     ...(storeAfterTurn ? { FIXTURE_STORE_AFTER_TURN: "1" } : {}),
   };
   const backend = await startBackend({ data, workspace, indexSessions: true, environment });
@@ -228,7 +239,12 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1 } = {}) {
   } finally {
     store.close();
   }
-  const host = await startHost({ root, workspace, rpc: backend.rpc });
+  const host = await startHost({
+    root,
+    workspace,
+    rpc: backend.rpc,
+    enableClaudeScheduler: !!attachments,
+  });
   cleanups.push(host.dispose);
 
   const sessionId = sessionIds[0]!;
@@ -322,6 +338,149 @@ function refusal(error: string, status = 409, reason?: string) {
 }
 
 describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () => {
+  it.each([
+    ["queue-add", "keep"],
+    ["send", "keep"],
+    ["queue-add", "lose"],
+    ["queue-add", "workspace-moved"],
+  ])(
+    "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
+    async (action, state) => {
+      const f = await fixture({ attachments: state === "lose" ? "lose" : "keep" });
+      const { sessionId, bootId } = f;
+      const queue = () => f.http(`/managed/queue?sessionId=${sessionId}&agent=devin`);
+      const prompts = () => f.runtimeCalls().filter((call) => call.blocks);
+      expect(
+        await f.http("/send", {
+          sessionId,
+          bootId,
+          expectedRevision: 0,
+          requestId: randomUUID(),
+          text: "Hold",
+        }),
+      ).toMatchObject({ status: 200 });
+      const running = (await f.live()).body;
+      expect(running.status).toBe("running");
+      const data = { note: "queued file" };
+      const upload = await f.http(
+        `/attachments?sessionId=${sessionId}&name=next.txt&mime=text%2Fplain`,
+        data,
+      );
+      expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
+      const message = {
+        sessionId,
+        bootId,
+        expectedRevision: running.revision,
+        requestId: randomUUID(),
+        text: "Next",
+        attachmentIds: [upload.body.id],
+      };
+      const submit = () =>
+        action === "send"
+          ? f.http("/send", { ...message, allowQueue: true })
+          : f.http("/managed/action", { ...message, operation: "queue-add", agent: "devin" });
+      const accepted = await submit();
+      expect(accepted).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(await submit()).toEqual(accepted);
+      expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+        found: true,
+        completionObserved: false,
+      });
+      const queued = await queue();
+      expect(queued.body.data).toMatchObject([
+        { text: "Next", status: "pending", hasAttachments: true },
+      ]);
+      const [{ id }] = queued.body.data as Array<{ id: string }>;
+      expect(await f.http(`/managed/capabilities?sessionId=${sessionId}`)).toMatchObject({
+        body: {
+          features: {
+            "queue-add": { available: true, attachmentKinds: { image: true, files: true } },
+            send: { available: false },
+          },
+        },
+      });
+      expect((await f.live()).body.turnId).toBe(running.turnId);
+      if (state === "workspace-moved") {
+        // Keep the catalog ID, but change the registered root under the resident runner.
+        const store = new BackendStore(join(f.data, "agentkib.db"));
+        try {
+          store.sql.run(
+            "UPDATE workspaces SET canonical_path = ? WHERE id = ?",
+            f.data,
+            workspaceId,
+          );
+        } finally {
+          store.close();
+        }
+      }
+      const settled = Promise.withResolvers<Record<string, unknown>>();
+      const schedule = SerialSessionQueue.prototype.schedule;
+      const spy = vi
+        .spyOn(SerialSessionQueue.prototype, "schedule")
+        .mockImplementation(async function (this: SerialSessionQueue, request) {
+          const result = await schedule.call(this, request);
+          if (
+            request &&
+            typeof request === "object" &&
+            "operation" in request &&
+            request.operation === "schedule-dispatch" &&
+            "itemId" in request &&
+            request.itemId === id
+          )
+            settled.resolve(result);
+          return result;
+        });
+      try {
+        f.release();
+        await f.tickClaudeQueue();
+        const dispatched = await settled.promise;
+        if (state !== "keep") {
+          expect(dispatched).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            scheduleNative: false,
+            schedulePaused: true,
+          });
+          await f.tickClaudeQueue();
+          expect((await queue()).body).toMatchObject({
+            paused: true,
+            data: [{ id, text: "Next", status: "pending", hasAttachments: true }],
+          });
+          expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+            completionObserved: false,
+          });
+          if (state === "lose")
+            expect(f.runtimeCalls().filter((call) => call.initialize)).toHaveLength(2);
+          expect(prompts().map((call) => call.prompt)).toEqual(["Hold"]);
+          return;
+        }
+        expect(dispatched).toMatchObject({ accepted: true, scheduleNative: true });
+        expect((await queue()).body.data).toEqual([]);
+        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+          completionObserved: true,
+        });
+        await expect.poll(prompts).toMatchObject([
+          { prompt: "Hold" },
+          {
+            blocks: [
+              { type: "text", text: "Next" },
+              {
+                type: "resource",
+                resource: {
+                  mimeType: "text/plain",
+                  blob: Buffer.from(JSON.stringify(data)).toString("base64"),
+                },
+              },
+              { type: "text", text: expect.stringContaining("[next.txt](") },
+            ],
+          },
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   it("starts a ninth resumed session while the earlier turns are still running", async () => {
     const f = await fixture({ sessionCount: 9 });
     for (const sessionId of f.sessionIds) {

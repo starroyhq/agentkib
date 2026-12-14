@@ -9,6 +9,8 @@ import {
 import { hasPushContext, requestedPushSubscription, type Credential } from "../access-state";
 import { isReadStateUpdateBody } from "../read-state-request";
 import { HttpError, WebAdmissionBusyError } from "../http-error";
+import { AttachmentError } from "../attachments";
+import { settleClaudeAttachments } from "../claude-attachment-receipts";
 import { tryPairingCode } from "../pairing-code";
 import * as sessionReads from "../session-read-routes";
 import { confirmedReadResultId, type ConversationResponse } from "../conversation-transport";
@@ -567,12 +569,31 @@ export function matchDevicePost(
     return async () => {
       if (lan) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsRequireSameOrigin);
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
-      await svc.attachmentStore.remove(
-        device.id,
-        svc.field(body.sessionId),
-        svc.field(body.attachmentId),
-        svc.field(body.version),
-      );
+      const sessionId = svc.field(body.sessionId);
+      const attachmentId = svc.field(body.attachmentId);
+      const version = svc.field(body.version);
+      const remove = () => svc.attachmentStore.remove(device.id, sessionId, attachmentId, version);
+      try {
+        await remove();
+      } catch (error) {
+        if (
+          !(error instanceof AttachmentError) ||
+          error.code !== REMOTE_ERROR_CODES.attachmentInUse ||
+          !svc.options.receiptRequest
+        )
+          throw error;
+        // Recover a settled pin even when no scheduler observed the last turn (e.g. restart).
+        const settled = await settleClaudeAttachments(
+          svc.attachmentStore,
+          svc.options.receiptRequest,
+          sessionId,
+          { target: { deviceId: device.id, attachmentId } },
+        ).catch(() => false);
+        if (!settled) throw error;
+        if (svc.grant(hash, REMOTE_CAPABILITIES.device.attachments).id !== device.id)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+        await remove();
+      }
       return svc.json(res, 200, { ok: true });
     };
   if (path === REMOTE_ROUTE.pair)

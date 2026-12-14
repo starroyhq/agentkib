@@ -164,6 +164,7 @@ export function requireConversationProtocol(req: ConversationRequest) {
 
 export type ActionAdmission = {
   hash: string;
+  grantStamp: string;
   operation: string;
   body: Record<string, unknown>;
   control: ActionOutcome;

@@ -771,6 +771,96 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control).not.toHaveBeenCalled();
   });
 
+  it("keeps a first message manual when the user adds a file during a serial turn", async () => {
+    doubles.session.current = { id: "session", agent: "devin" } as SessionController["current"];
+    doubles.session.canSend = false;
+    doubles.session.canStop = true;
+    Object.assign(doubles.session.live!, { status: "running", sendEnabled: false, turnId: "t" });
+    offerNewSessionDraft("session", { text: "Read this", files: [] });
+    const upload = deferred<UploadedAttachment>();
+    doubles.upload.mockReturnValue(upload.promise);
+    const { rerender } = render(<SessionComposer />);
+    const input = screen.getByRole("textbox", { name: "Message" });
+    expect(input).toHaveValue("Read this");
+    fireEvent.change(
+      screen.getByLabelText(sessionCopy["en-US"].attachment, { selector: "input" }),
+      {
+        target: { files: [new File(["abc"], "note.txt", { type: "text/plain" })] },
+      },
+    );
+    expect(doubles.upload).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(doubles.control).not.toHaveBeenCalled();
+
+    doubles.session.canSend = true;
+    doubles.session.canStop = false;
+    Object.assign(doubles.session.live!, { status: "idle", sendEnabled: true, turnId: null });
+    rerender(<SessionComposer />);
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await act(async () => upload.resolve(attachment));
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    expect(input).toHaveValue("Read this");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(doubles.control).toHaveBeenCalledOnce());
+    expect(doubles.control.mock.lastCall?.[0]).toBe("send");
+    expect(doubles.control.mock.lastCall?.[5]).toEqual({ attachmentIds: ["attachment"] });
+  });
+
+  it("queues a picked file behind paused work only when this queue accepts the uploaded type", async () => {
+    existingDevinQueue(true);
+    doubles.upload.mockResolvedValue(attachment);
+    const add = { available: true, attachmentKinds: { image: true, files: false } };
+    doubles.session.capabilities!.features["queue-add"] = add;
+    const { input, rerender } = renderComposer("");
+    await screen.findByText("Already waiting");
+    fireEvent.change(
+      screen.getByLabelText(sessionCopy["en-US"].attachment, { selector: "input" }),
+      {
+        target: { files: [new File(["abc"], "note.txt", { type: "text/plain" })] },
+      },
+    );
+    await expectUploadedFile("note.txt");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    add.attachmentKinds.files = true;
+    rerender(<SessionComposer />);
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "",
+        attachmentIds: ["attachment"],
+      }),
+    );
+    expect(doubles.control).not.toHaveBeenCalled();
+  });
+
+  it("never inserts an attachment draft ahead of a paused text queue on an older host", async () => {
+    existingDevinQueue(true);
+    doubles.upload.mockResolvedValue(attachment);
+    const { input, form } = renderComposer();
+    await screen.findByText("Already waiting");
+    fireEvent.drop(form, {
+      dataTransfer: { files: [new File(["abc"], "note.txt")], types: ["Files"] },
+    });
+    await expectUploadedFile("note.txt");
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    expect(input).toHaveValue("Draft message");
+    expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove attachment: note.txt" }));
+    await waitFor(() => expect(screen.queryByText("note.txt")).not.toBeInTheDocument());
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "Draft message",
+      }),
+    );
+  });
+
   it("keeps the running Devin turn visible while stop controls are refreshing", () => {
     doubles.session.current = { id: "session", agent: "devin" } as SessionController["current"];
     doubles.session.live = {

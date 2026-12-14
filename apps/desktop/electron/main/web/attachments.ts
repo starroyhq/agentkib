@@ -9,6 +9,7 @@ import {
   sessionMessageFits,
   type ClaudeTerminalAttachmentInput,
   type RemoteErrorCode,
+  type SessionAttachmentKinds,
 } from "@agentkib/runtime-protocol";
 import {
   mkdir,
@@ -360,10 +361,15 @@ export class AttachmentStore {
     agent: AttachmentFormat,
     requestId: string,
     limitBytes: number = SESSION_MESSAGE_LIMITS.bytes,
+    queueKinds?: SessionAttachmentKinds,
   ) {
     if (!requestId || requestId.length > 256)
       return Promise.reject(new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentRequest));
-    return this.prepareInput(deviceId, sessionId, ids, text, agent, { requestId, limitBytes });
+    return this.prepareInput(deviceId, sessionId, ids, text, agent, {
+      requestId,
+      limitBytes,
+      queueKinds,
+    });
   }
   /** The cwd comes from the Runtime's verified bridge binding, never from a client payload. */
   async inputForTerminal(
@@ -385,12 +391,30 @@ export class AttachmentStore {
     return { type: "claude-terminal-attachments", cwd, text: terminalMessage(input) };
   }
   /** Host-only recovery inventory; listing alone never releases references. */
-  pendingRequests(sessionId: string) {
+  pendingRequests(sessionId: string, target?: { deviceId: string; attachmentId: string }) {
     return this.serialize(async () =>
       (await this.requests())
-        .filter((request) => request.sessionId === sessionId && !request.settled)
+        .filter(
+          (request) =>
+            request.sessionId === sessionId &&
+            !request.settled &&
+            (!target ||
+              (request.deviceId === target.deviceId && request.ids.includes(target.attachmentId))),
+        )
         .map(({ deviceId, requestId }) => ({ deviceId, requestId })),
     );
+  }
+  /** A settled binding still prevents a retry from dropping the original attachments. */
+  requestState(deviceId: string, sessionId: string, requestId: string) {
+    return this.serialize(async () => {
+      const binding = (await this.requests()).find(
+        (request) =>
+          request.deviceId === deviceId &&
+          request.sessionId === sessionId &&
+          request.requestId === requestId,
+      );
+      if (binding) return binding.settled ? "settled" : "pending";
+    });
   }
   /** Validate a replay against the original input even after terminal attachment deletion. */
   verifyReplay(
@@ -452,7 +476,13 @@ export class AttachmentStore {
       requestId,
       terminalCwd,
       limitBytes,
-    }: { requestId?: string; terminalCwd?: string; limitBytes: number },
+      queueKinds,
+    }: {
+      requestId?: string;
+      terminalCwd?: string;
+      limitBytes: number;
+      queueKinds?: SessionAttachmentKinds;
+    },
   ) {
     return this.serialize(async () => {
       if (agent === "claude-terminal" && terminalCwd === undefined)
@@ -485,6 +515,7 @@ export class AttachmentStore {
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentRequestConflict);
       if (existing?.settled)
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentRequestSettled);
+      if (existing && queueKinds) throw new AttachmentError(409, REMOTE_ERROR_CODES.outcomeUnknown);
       const selected = ids.map((id) =>
         items.find(
           (item) => item.id === id && item.deviceId === deviceId && item.sessionId === sessionId,
@@ -559,6 +590,13 @@ export class AttachmentStore {
           }
           const image = agent === "codex" ? null : imageDimensions(bytes);
           if (agent === "acp") {
+            // File links can also carry images when native image input wasn't negotiated.
+            if (
+              queueKinds &&
+              !queueKinds.files &&
+              !(queueKinds.image && SESSION_ATTACHMENT_RASTER_TYPES.includes(item.mime))
+            )
+              throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentsUnavailable);
             if (SESSION_ATTACHMENT_RASTER_TYPES.includes(item.mime) && image?.mime !== item.mime)
               throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentImage);
             const { id, name, mime, size, version } = item;

@@ -12,7 +12,7 @@ export function useArtifactDockMotion(
   open: boolean,
   width: RefObject<number> | undefined,
   wasOpen: RefObject<boolean> | undefined,
-  setPresent: (present: boolean) => void,
+  release: () => void,
 ) {
   const panelApi = useRef<PanelImperativeHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -31,7 +31,7 @@ export function useArtifactDockMotion(
       !node?.animate ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
     ) {
-      if (!open) setPresent(false);
+      if (!open) release();
       return;
     }
 
@@ -121,7 +121,7 @@ export function useArtifactDockMotion(
       window.removeEventListener("pointerdown", grab, true);
       moving.current = null;
       if (open) animation.cancel();
-      else setPresent(false);
+      else release();
     };
     return () => {
       window.removeEventListener("pointerdown", grab, true);
@@ -133,7 +133,7 @@ export function useArtifactDockMotion(
       animation.onfinish = null;
       animation.cancel();
     };
-  }, [open, width, wasOpen, setPresent]);
+  }, [open, width, wasOpen, release]);
 
   useLayoutEffect(() => {
     const node = panel.current;

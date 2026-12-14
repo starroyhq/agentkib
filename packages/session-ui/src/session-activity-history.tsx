@@ -91,14 +91,18 @@ export function SessionActivityHeading({
   title,
   locale,
   onBack,
+  exiting = false,
 }: {
   id: string;
   title: string;
   locale: InteractionLocale;
   onBack: () => void;
+  exiting?: boolean;
 }) {
   const back = useRef<HTMLButtonElement>(null);
-  useEffect(() => back.current?.focus(), []);
+  useEffect(() => {
+    if (!exiting) back.current?.focus();
+  }, [exiting]);
   const copy = historyCopy[locale];
   return (
     <header className="sticky top-0 z-10 flex shrink-0 min-w-0 items-center gap-2 bg-background px-2 py-1">

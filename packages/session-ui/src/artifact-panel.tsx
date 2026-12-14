@@ -1,6 +1,7 @@
 import {
   memo,
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -40,6 +41,7 @@ export interface ArtifactPanelsUI {
 export interface ArtifactPanelProps {
   children: ReactNode;
   alternate?: ReactNode;
+  onAlternateExit?: () => void;
   labelledBy: string;
   open?: boolean;
   releaseOnClose?: boolean;
@@ -133,6 +135,7 @@ const FileContents = memo(
 export function ArtifactPanel({
   children,
   alternate,
+  onAlternateExit,
   labelledBy,
   open = true,
   releaseOnClose,
@@ -143,13 +146,18 @@ export function ArtifactPanel({
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [present, setPresent] = useState(false);
+  const [present, setPresent] = useState<"files" | "record">();
+  const release = useCallback(() => setPresent(undefined), []);
   const [wide, setWide] = useState(
     () => window.matchMedia?.("(min-width: 1280px)")?.matches === true,
   );
   const docked = placement ? placement !== "overlay" : wide;
   const isFilePanel = !alternate;
-  const dockWidth = wide && !placement && (open || present) ? width : undefined;
+  const dock = wide && !placement ? width : undefined;
+  const retained = isFilePanel
+    ? present === "files"
+    : present === "record" && !!dock && !!onAlternateExit;
+  const dockWidth = open || retained ? dock : undefined;
   // Changing defaultSize re-registers the panel and cancels an active grip.
   // Remember resizes for the next mount, even when a file arrives during this one.
   const initialWidth = useMemo(() => dockWidth?.current, [dockWidth]);
@@ -157,13 +165,16 @@ export function ArtifactPanel({
     open,
     dockWidth,
     geometry?.dockOpen,
-    setPresent,
+    release,
   );
   useLayoutEffect(() => {
-    // Activity selection has its own lifetime. Closing it must not flash the file tab.
-    // A sheet first mounted closed has no exit animation to release its width.
-    if (open && host) setPresent(isFilePanel);
-  }, [host, isFilePanel, open]);
+    // An alternate can only remain visible during exit if its owner still supplies it.
+    if (open && host) setPresent(isFilePanel ? "files" : "record");
+    else if (!open && !retained) release();
+  }, [host, isFilePanel, open, release, retained]);
+  useLayoutEffect(() => {
+    if (!retained) onAlternateExit?.();
+  }, [onAlternateExit, retained]);
   useEffect(() => {
     const query = window.matchMedia?.("(min-width: 1280px)");
     if (!query) return;
@@ -176,7 +187,7 @@ export function ArtifactPanel({
     const popup = host.querySelector<HTMLElement>('[data-slot="sheet-content"]');
     if (popup && !popup.contains(document.activeElement)) popup.focus();
   }, [docked, host, open]);
-  if (!open && !present) return null;
+  if (!open && !retained) return null;
   const reservesWidth = placement ? placement === "center" : wide;
   const content = (
     <>
@@ -191,9 +202,9 @@ export function ArtifactPanel({
       />
       {host && (
         <Sheet
-          open={open || (!!dockWidth && present)}
+          open={open || (!!dockWidth && retained)}
           onOpenChangeComplete={(shown) => {
-            if (!shown && !open) setPresent(false);
+            if (!shown && !open) release();
           }}
           modal={!docked}
           disablePointerDismissal={docked}
@@ -214,6 +225,8 @@ export function ArtifactPanel({
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
             aria-labelledby={labelledBy}
+            aria-hidden={alternate && !open ? true : undefined}
+            inert={!!alternate && !open}
             finalFocus={() => {
               const active = document.activeElement;
               if (active && active !== document.body && !host.contains(active)) return false;

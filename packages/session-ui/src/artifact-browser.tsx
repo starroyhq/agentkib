@@ -88,7 +88,7 @@ export interface ArtifactBrowserControls {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   showTrigger?: boolean;
-  alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
+  alternate?: { labelledBy: string; onClose: () => void; onExit?: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
   reference?: { serial: number; path: string; lines?: FileReferenceLines };
   linkRequest?: TranscriptPreviewRequest;
@@ -702,9 +702,10 @@ export function ArtifactBrowser({
           A permission change still discards any retained file view immediately. */}
       <ArtifactPanel
         key={filesAllowed ? "files" : "activity"}
-        open={open || !!alternate}
+        open={alternate ? !alternate.onExit : open}
         releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
         alternate={alternate?.content}
+        onAlternateExit={alternate?.onExit}
         labelledBy={alternate?.labelledBy ?? titleId}
         onClose={alternate?.onClose ?? (() => setOpen(false))}
       >

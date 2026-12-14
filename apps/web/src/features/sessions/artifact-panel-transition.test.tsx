@@ -4,6 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   ArtifactPanel,
   ArtifactWorkspace,
+  SessionActivitiesProvider,
+  SessionActivityButton,
+  SessionActivitySidebar,
   SessionArtifactBrowser,
   type SessionArtifactBrowserProps,
   SessionPanelToolbarEnd,
@@ -236,7 +239,7 @@ it.each([
     act(() => slides[0].onfinish?.());
     update(false);
     if (record) {
-      // Back unmounts the record immediately when there is no file browser.
+      // An invalidated record drops out immediately, without showing the file browser.
       expect(shell).not.toHaveAttribute("data-right-panel-docked");
       expect(shell.style.getPropertyValue("--right-panel-width")).toBe("");
       expect(shell.style.getPropertyValue("--right-panel-divider-opacity")).toBe("");
@@ -335,69 +338,145 @@ it("does not slide a docked activity record inside the moving column", () => {
   expect(slides[0].element).toBe(column());
 });
 
-it.each([false, true])(
-  "reopens the same record without file access after returning (reduced motion %s)",
-  (reduced) => {
-    const slides = mockDockMotion(reduced);
-    const session = {
-      client: { request: vi.fn() },
-      access: { device: { files: false } },
-      selected: "same",
-      locale: "en-US",
-    } as unknown as SessionArtifactBrowserProps["session"];
-    function Reader() {
-      const [record, select] = useState<string>();
-      return (
-        <ArtifactWorkspace
-          browser={
-            <SessionArtifactBrowser
-              session={session}
-              showTrigger={false}
-              alternate={
-                record
-                  ? {
-                      labelledBy: "title",
-                      content: (
-                        <>
-                          <h2 id="title">{record}</h2>
-                          <button onClick={() => select(undefined)}>Back</button>
-                          <button onClick={() => select("Other record")}>Next record</button>
-                        </>
-                      ),
-                      onClose: () => select(undefined),
-                    }
-                  : undefined
-              }
-            />
-          }
-        >
-          <button onClick={() => select("Activity history")}>Read record</button>
+function renderRecordDock(reduced = false) {
+  const resize = observeDockWidths();
+  const slides = mockDockMotion(reduced);
+  const session = {
+    client: { connection: { type: "lan-http" }, request: vi.fn(() => new Promise(() => {})) },
+    access: { status: "approved", device: { files: false } },
+    selected: "same",
+    current: {
+      id: "same",
+      agent: "claude-code",
+      workspace_id: "workspace",
+      availability: "readable",
+    },
+    locale: "en-US",
+    live: {
+      sessionId: "same",
+      activities: ["Activity history", "Other record"].map((title, i) => ({
+        id: "record-" + i,
+        childId: "child-" + i,
+        kind: "subagent",
+        status: "completed",
+        title,
+      })),
+    },
+  } as unknown as SessionArtifactBrowserProps["session"];
+  const view = (state = session) => (
+    <SessionPlatformProvider platform={webSessionPlatform}>
+      <SessionActivitiesProvider session={state}>
+        <SessionPanelToolbarEnd>
+          <SessionActivityButton
+            Button={webSessionPlatform.components.Button}
+            sessionId={state.selected}
+            locale={state.locale}
+            capabilities={{
+              kinds: ["subagent"],
+              canOpenSubagentHistory: true,
+              canStopIndividually: false,
+            }}
+            live={state.live}
+          />
+        </SessionPanelToolbarEnd>
+        <ArtifactWorkspace browser={<SessionActivitySidebar session={state} />}>
+          Conversation
         </ArtifactWorkspace>
-      );
-    }
-    const { container } = render(
-      <SessionPlatformProvider platform={webSessionPlatform}>
-        <Reader />
-      </SessionPlatformProvider>,
-    );
-    const column = () => container.querySelector("#conversation-files");
+      </SessionActivitiesProvider>
+    </SessionPlatformProvider>
+  );
+  const { container, rerender } = render(view());
+  container.setAttribute("data-session-panel-shell", "");
+  const open = (title: string) => {
+    fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
+    fireEvent.click(screen.getByRole("button", { name: "View history · " + title }));
+  };
+  const back = () => fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  return {
+    slides,
+    open,
+    back,
+    resize,
+    column: () => container.querySelector<HTMLElement>("#conversation-files"),
+    toolbarWidth: () => container.style.getPropertyValue("--right-panel-width"),
+    leave: (reason: "revoke access" | "switch session") =>
+      rerender(
+        view(
+          reason === "revoke access"
+            ? { ...session, access: null }
+            : { ...session, selected: "next" },
+        ),
+      ),
+  };
+}
+
+it.each([false, true])(
+  "returns from and reopens the same record without file access (reduced motion %s)",
+  (reduced) => {
+    const { slides, open, back, column, resize, toolbarWidth } = renderRecordDock(reduced);
     for (let visit = 0; visit < 2; visit++) {
-      fireEvent.click(screen.getByRole("button", { name: "Read record" }));
+      const index = visit * 2;
+      open("Activity history");
       expect(screen.getByRole("heading", { name: "Activity history" })).toBeVisible();
-      expect(slides).toHaveLength(reduced ? 0 : visit + 1);
+      expect(slides).toHaveLength(reduced ? 0 : index + 1);
       if (!reduced) {
-        expect(slides[visit].element).toBe(column());
-        expect(slides[visit].frames.maxWidth).toEqual(["0px", "360px"]);
-        act(() => slides[visit].onfinish?.());
+        expect(slides[index].element).toBe(column());
+        expect(slides[index].frames.maxWidth).toEqual(["0px", "360px"]);
+        act(() => slides[index].onfinish?.());
+        resize(360);
       }
-      fireEvent.click(screen.getByRole("button", { name: "Next record" }));
+
+      open("Other record");
       expect(screen.getByRole("heading", { name: "Other record" })).toBeVisible();
-      expect(slides).toHaveLength(reduced ? 0 : visit + 1);
-      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(slides).toHaveLength(reduced ? 0 : index + 1);
+
+      back();
+      if (!reduced) {
+        const exit = slides[index + 1];
+        expect(exit?.frames.maxWidth).toEqual(["360px", "0px"]);
+        expect(exit.element).toBe(column());
+        expect(exit.timing).toEqual(slides[index].timing);
+        expect(toolbarWidth()).toBe("360px");
+        resize(120);
+        expect(toolbarWidth()).toBe("120px");
+        expect(screen.getByText("Other record", { selector: "h3" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+        expect(screen.queryByRole("tab")).toBeNull();
+        act(() => exit.onfinish?.());
+      }
+      expect(toolbarWidth()).toBe("");
       expect(column()).toBeNull();
-      expect(screen.queryByRole("heading", { name: "Other record" })).toBeNull();
+      expect(screen.queryByText("Other record", { selector: "h3" })).toBeNull();
     }
-    expect(session.client.request).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["revoke access", "switch session"] as const)(
+  "reverses a record exit from its current width and clears it immediately on %s",
+  (reason) => {
+    const { slides, open, back, column, leave, resize, toolbarWidth } = renderRecordDock();
+    open("Activity history");
+    act(() => slides[0].onfinish?.());
+    back();
+    expect(slides).toHaveLength(2);
+    column()!.style.maxWidth = "120px";
+    open("Activity history");
+    expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+    expect(slides[1].cancel).toHaveBeenCalled();
+    expect(slides[1].onfinish).toBeNull();
+    expect(slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+    column()!.style.removeProperty("max-width");
+    act(() => slides[2].onfinish?.());
+    back();
+    resize(110);
+    expect(toolbarWidth()).toBe("110px");
+
+    leave(reason);
+    expect(column()).toBeNull();
+    expect(toolbarWidth()).toBe("");
+    expect(slides).toHaveLength(4);
+    expect(slides[3].cancel).toHaveBeenCalled();
+    expect(screen.queryByText("Activity history", { selector: "h3" })).toBeNull();
   },
 );
 

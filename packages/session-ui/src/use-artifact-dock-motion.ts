@@ -4,6 +4,7 @@ import type { PanelImperativeHandle } from "react-resizable-panels";
 export const fileDockMaxPercent = 55;
 // Keep the existing resizable-panel hit area, including the space outside the 1px line.
 export const dockResizeTarget = { coarse: 20, fine: 10 };
+export const fileDockMinWidth = 320;
 
 /** Sliding the reserved column also moves the separator and the conversation edge. */
 export function useArtifactDockMotion(
@@ -52,8 +53,16 @@ export function useArtifactDockMotion(
     // The resize library snapshots its drag origin on document capture. Hand it the
     // visible size first so grabbing the moving handle does not jump to the end.
     const separator = node.previousElementSibling;
+    let earlyDrag: AbortController | undefined;
     const grab = (event: PointerEvent) => {
-      if (event.button !== 0 || !separator || !(event.target instanceof Node)) return;
+      if (
+        earlyDrag ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        !separator ||
+        !(event.target instanceof Node)
+      )
+        return;
       if (!separator.contains(event.target)) {
         if (!node.parentElement?.contains(event.target)) return;
         const rect = separator.getBoundingClientRect();
@@ -62,8 +71,45 @@ export function useArtifactDockMotion(
           : dockResizeTarget.fine;
         if (!rect.width || Math.abs(event.clientX - (rect.x + rect.width / 2)) > size / 2) return;
       }
-      panelApi.current?.resize(node.getBoundingClientRect().width);
-      animation.finish();
+      const start = node.getBoundingClientRect().width;
+      if (start >= fileDockMinWidth) {
+        panelApi.current?.resize(start);
+        animation.finish();
+        return;
+      }
+
+      // resize() clamps to the minimum. Applying that on pointerdown would move
+      // the handle out from under the pointer before the library can hit-test it.
+      animation.pause();
+      earlyDrag = new AbortController();
+      const options = { capture: true, signal: earlyDrag.signal };
+      const end = (e: Event) => {
+        if ("pointerId" in e && e.pointerId !== event.pointerId) return;
+        earlyDrag?.abort();
+        earlyDrag = undefined;
+        if (moving.current === animation) animation.play();
+      };
+      const move = (e: PointerEvent) => {
+        if (e.pointerId !== event.pointerId) return;
+        if (!e.buttons) return end(e);
+        // The library owns the gesture, but its layout snapshot still contains
+        // the fully open size. Consume this move using the visible origin instead.
+        e.preventDefault();
+        const delta = event.clientX - e.clientX;
+        if (moving.current === animation) {
+          if (!delta) return;
+          moving.current = null;
+          window.removeEventListener("pointerdown", grab, true);
+          animation.cancel();
+        }
+        panelApi.current?.resize(Math.max(fileDockMinWidth, start + delta));
+      };
+      separator.setPointerCapture?.(event.pointerId);
+      window.addEventListener("pointermove", move, options);
+      window.addEventListener("pointerup", end, options);
+      window.addEventListener("pointercancel", end, options);
+      window.addEventListener("lostpointercapture", end, options);
+      window.addEventListener("blur", end, { signal: earlyDrag.signal });
     };
     if (open) window.addEventListener("pointerdown", grab, true);
     animation.onfinish = () => {
@@ -74,8 +120,10 @@ export function useArtifactDockMotion(
     };
     return () => {
       window.removeEventListener("pointerdown", grab, true);
+      earlyDrag?.abort();
       // A toggle during travel starts at the current position.
-      if (animation.playState === "running") offset.current = getComputedStyle(node).maxWidth;
+      if (animation.playState === "running" || animation.playState === "paused")
+        offset.current = getComputedStyle(node).maxWidth;
       moving.current = null;
       animation.onfinish = null;
       animation.cancel();

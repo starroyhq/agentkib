@@ -13,6 +13,7 @@ import { webSessionPlatform } from "@/features/conversation/session-platform";
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   if (originalAnimate) Object.defineProperty(HTMLElement.prototype, "animate", originalAnimate);
   else Reflect.deleteProperty(HTMLElement.prototype, "animate");
@@ -61,6 +62,7 @@ function mockDockMotion(reduced = false) {
     timing: KeyframeAnimationOptions;
     frames: PropertyIndexedKeyframes;
     onfinish: (() => void) | null;
+    playState: string;
     cancel: () => void;
     finish: () => void;
   }[] = [];
@@ -76,7 +78,16 @@ function mockDockMotion(reduced = false) {
         frames,
         timing,
         onfinish: null,
-        cancel: vi.fn(),
+        playState: "running",
+        pause: () => {
+          motion.playState = "paused";
+        },
+        play: () => {
+          motion.playState = "running";
+        },
+        cancel: vi.fn(() => {
+          motion.playState = "idle";
+        }),
         finish: vi.fn(),
       };
       slides.push(motion);
@@ -200,23 +211,28 @@ it("does not slide a docked activity record inside the moving column", () => {
   expect(slides[0].element).toBe(column());
 });
 
-it("lets the same preview slide out when closing clears its transcript reference", async () => {
+function renderLinkedDock() {
   const slides = mockDockMotion();
-  const request = vi
-    .fn()
-    .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })
-    .mockResolvedValueOnce({
-      artifact: {
-        id: "report",
-        name: "report.txt",
-        kind: "file",
-        mime: "text/plain",
-        size: 8,
-        previewKind: "text",
-        revision: "one",
-      },
-    })
-    .mockResolvedValueOnce({ text: "Contents" });
+  const request = vi.fn(async (path: string) => {
+    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
+    if (path.startsWith("artifacts?")) return { artifacts: [] };
+    const query = new URLSearchParams(path.split("?")[1]);
+    const name = query.get("reference");
+    if (name)
+      return {
+        artifact: {
+          id: name,
+          name,
+          kind: "file",
+          mime: "text/plain",
+          size: 8,
+          previewKind: "text",
+          revision: "one",
+        },
+      };
+    if (path.startsWith("files/text?")) return { text: "Contents of " + query.get("artifactId") };
+    throw new Error(path);
+  });
   const session = {
     client: { request },
     access: { device: { files: true } },
@@ -224,7 +240,7 @@ it("lets the same preview slide out when closing clears its transcript reference
     current: { workspace_id: "workspace" },
     locale: "en-US",
   } as unknown as SessionArtifactBrowserProps["session"];
-  const view = (open: boolean) => (
+  const view = (open: boolean, reference?: SessionArtifactBrowserProps["reference"]) => (
     <SessionPlatformProvider platform={webSessionPlatform}>
       <ArtifactWorkspace
         browser={
@@ -232,7 +248,7 @@ it("lets the same preview slide out when closing clears its transcript reference
             session={session}
             open={open}
             showTrigger={false}
-            reference={open ? { path: "report.txt", serial: 1 } : undefined}
+            reference={reference}
           />
         }
       >
@@ -240,16 +256,66 @@ it("lets the same preview slide out when closing clears its transcript reference
       </ArtifactWorkspace>
     </SessionPlatformProvider>
   );
-  const { rerender } = render(view(false));
-  rerender(view(true));
-  const preview = await screen.findByText("Contents");
+  const { container, rerender } = render(view(false));
+  return {
+    slides,
+    show: (open: boolean, reference?: SessionArtifactBrowserProps["reference"]) =>
+      rerender(view(open, reference)),
+    column: () => container.querySelector<HTMLElement>("#conversation-files")!,
+  };
+}
+
+const firstFile = { path: "report.txt", serial: 1 };
+const nextFile = { path: "next.txt", serial: 2 };
+
+it("lets the same preview slide out when closing clears its transcript reference", async () => {
+  const { slides, show } = renderLinkedDock();
+  show(true, firstFile);
+  const preview = await screen.findByText("Contents of report.txt");
   expect(slides).toHaveLength(1);
   act(() => slides[0].onfinish?.());
-  rerender(view(false));
+  show(false);
   expect(slides).toHaveLength(2);
   expect(preview).toBeVisible();
   act(() => slides[1].onfinish?.());
   expect(preview).not.toBeInTheDocument();
+});
+
+it.each([
+  ["toolbar", undefined],
+  ["link", nextFile],
+] as const)(
+  "reverses a closing transcript preview at its current width from the %s",
+  async (_, target) => {
+    const { slides, show, column } = renderLinkedDock();
+    show(true, firstFile);
+    const preview = await screen.findByText("Contents of report.txt");
+    act(() => slides[0].onfinish?.());
+    show(false);
+    expect(preview).toBeVisible();
+    const original = column();
+    original.style.maxWidth = "188.5px";
+    show(true, target);
+    expect(slides[2].frames.maxWidth).toEqual(["188.5px", "360px"]);
+    expect(column()).toBe(original);
+    expect(slides[1].onfinish).toBeNull();
+    expect(preview).not.toBeInTheDocument();
+    if (target) expect(await screen.findByText("Contents of next.txt")).toBeVisible();
+    else expect(await screen.findByText("No files in this view")).toBeVisible();
+  },
+);
+
+it("continues the same entrance when a second transcript file replaces the first", async () => {
+  const { slides, show, column } = renderLinkedDock();
+  show(true, firstFile);
+  const preview = await screen.findByText("Contents of report.txt");
+  const original = column();
+  show(true, nextFile);
+  expect(column()).toBe(original);
+  expect(slides).toHaveLength(1);
+  expect(slides[0].cancel).not.toHaveBeenCalled();
+  expect(preview).not.toBeInTheDocument();
+  expect(await screen.findByText("Contents of next.txt")).toBeVisible();
 });
 
 it("hands off a moving column to its own resize handle, never to a content click", () => {
@@ -259,9 +325,65 @@ it("hands off a moving column to its own resize handle, never to a content click
   expect(slides[0].finish).not.toHaveBeenCalled();
   const handle = screen.getByRole("separator", { hidden: true });
   expect(handle).toBe(column()?.previousElementSibling);
+  vi.spyOn(column()!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 335, 600));
   fireEvent.pointerDown(handle, { button: 0 });
   expect(slides[0].finish).toHaveBeenCalledOnce();
   act(() => slides[0].onfinish?.());
   fireEvent.pointerDown(handle, { button: 0 });
   expect(slides[0].finish).toHaveBeenCalledOnce();
+});
+
+function renderEarlyGrip(width: number) {
+  const { update, column, slides } = renderDock();
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.id === "conversation-files") return 360;
+      if (this.id === "conversation") return 640;
+      return 1;
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
+    function (this: HTMLElement) {
+      return this.id === "conversation-files" ? 641 : 0;
+    },
+  );
+  update(true);
+  const dock = column() as HTMLElement;
+  const handle = dock.previousElementSibling!;
+  vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(new DOMRect(1001 - width, 0, width, 600));
+  const x = 1000 - width;
+  const pointer = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
+  const move = (delta: number) => {
+    fireEvent.pointerMove(handle, { ...pointer, clientX: x - delta });
+    // The resize library expresses each panel as a percentage of the 1000px pair.
+    return Number(dock.style.flexGrow) * 10;
+  };
+  return {
+    motion: slides[0],
+    down: () => fireEvent.pointerDown(handle, pointer),
+    up: () => fireEvent.pointerUp(handle, { ...pointer, buttons: 0 }),
+    move,
+  };
+}
+
+it("continues the entrance after a press without dragging and accepts a new grab", () => {
+  const { motion, down, up, move } = renderEarlyGrip(264);
+  down();
+  expect(motion.playState).toBe("paused");
+  up();
+  expect(motion.playState).toBe("running");
+  down();
+  expect(move(100)).toBeCloseTo(364);
+  up();
+});
+
+it.each([264, 295])("starts dragging at %ipx before the column reaches its minimum", (width) => {
+  const { motion, down, up, move } = renderEarlyGrip(width);
+  down();
+  expect(motion.finish).not.toHaveBeenCalled();
+  expect(move(85)).toBeCloseTo(width + 85);
+  expect(move(180)).toBeCloseTo(width + 180);
+  expect(move(-70)).toBeCloseTo(320);
+  up();
+  expect(move(100)).toBeCloseTo(320);
 });

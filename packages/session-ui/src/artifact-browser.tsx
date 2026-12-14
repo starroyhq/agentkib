@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -114,14 +115,9 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
     access?.accountLogin?.bound,
     access?.accountLogin?.accountId,
   ]);
-  // Closing clears the link immediately. Keep only the key until the next open so the
-  // outgoing column can finish its exit. A scope change still unmounts it immediately.
-  const serial = controls.reference?.serial;
-  const [browserSerial, setBrowserSerial] = useState(serial);
-  if (controls.open !== false && serial !== browserSerial) setBrowserSerial(serial);
   return (
     <ArtifactBrowser
-      key={JSON.stringify([scope, browserSerial])}
+      key={scope}
       {...controls}
       session={session}
       surface={kind}
@@ -230,7 +226,16 @@ export function ArtifactBrowser({
   const [resolvedRoots, setRoots] = useState<Root[]>();
   const roots = resolvedRoots ?? [];
   const [browsedWorkspaceId, setWorkspaceId] = useState("");
-  const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
+  // Keep the column mounted across links, including a reversal during exit. A new
+  // reference must resolve its own directory before it can issue a file request.
+  const serial = reference?.serial;
+  const [browserSerial, setBrowserSerial] = useState(serial);
+  const changingFile = open && serial !== browserSerial;
+  const workspaceId = previewOnly
+    ? (current?.workspace_id ?? "")
+    : changingFile
+      ? ""
+      : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
   const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>(
@@ -288,6 +293,19 @@ export function ArtifactBrowser({
     setTextPreview(undefined);
     playback.current = { time: 0, playing: false };
   }, [stopMedia]);
+  useLayoutEffect(() => {
+    if (!changingFile) return;
+    setBrowserSerial(serial);
+    openedReference.current = false;
+    resetPreview();
+    setRoots(undefined);
+    setWorkspaceId("");
+    setTab(linkSequence !== undefined ? "preview" : "artifacts");
+    setKind("worktree");
+    setOid("");
+    setError(undefined);
+    setLoading(false);
+  }, [changingFile, serial, linkSequence, resetPreview]);
   useEffect(() => () => stopMedia(), [stopMedia]);
   useEffect(() => {
     if (!access?.device?.files) setOpen(false);
@@ -707,6 +725,7 @@ export function ArtifactBrowser({
             </SheetClose>
           </header>
           <Tabs
+            key={browserSerial}
             value={tab}
             onValueChange={(value) => setTab(value as typeof tab)}
             className="min-h-0 flex-1 gap-0"

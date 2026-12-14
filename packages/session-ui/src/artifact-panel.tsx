@@ -18,6 +18,7 @@ import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript
 import {
   dockResizeTarget,
   fileDockMaxPercent,
+  fileDockMinWidth,
   useArtifactDockMotion,
 } from "./use-artifact-dock-motion";
 
@@ -74,7 +75,7 @@ export function ArtifactWorkspace({
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   const width = useRef(360);
-  // The browser remounts for each file reference. Only a change to the column should slide.
+  // Only a change to the column should slide, never a change to its contents.
   const dockOpen = useRef(false);
   const stage = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
@@ -243,13 +244,13 @@ export function ArtifactPanel({
         elementRef={panel}
         panelRef={panelApi}
         defaultSize={reservesWidth ? (placement ? previewWidth : width.current) : 0}
-        minSize={reservesWidth ? (placement ? previewWidth : 320) : 0}
+        minSize={reservesWidth ? (placement ? previewWidth : fileDockMinWidth) : 0}
         maxSize={reservesWidth ? (placement ? previewWidth : `${fileDockMaxPercent}%`) : 0}
         groupResizeBehavior="preserve-pixel-size"
         style={{ overflow: reservesWidth && !placement ? "clip" : "visible" }}
         className="h-full min-h-0 min-w-0"
         onResize={(size) => {
-          if (!placement && wide && !moving.current && open && size.inPixels >= 320)
+          if (!placement && wide && !moving.current && open && size.inPixels >= fileDockMinWidth)
             width.current = panel.current?.getBoundingClientRect().width || size.inPixels;
         }}
       >

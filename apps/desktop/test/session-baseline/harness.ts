@@ -198,6 +198,7 @@ export async function startHost({
   const shared = createWebControlState();
   const service = new WebAccessService({
     dataDir: join(root, "host"),
+    runtimeDataDir: join(root, "backend"),
     staticDir: root,
     scopeRuntime: () => handshake,
     desktopOrigin: "app://bundle",

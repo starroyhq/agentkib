@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
+import { DatabaseSync } from "node:sqlite";
 import { AttachmentStore } from "./attachments";
 
 describe("private attachment input storage", () => {
@@ -48,6 +49,97 @@ describe("private attachment input storage", () => {
   afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   });
+  it.each([
+    ["queued", "missing"],
+    ["queued", "empty"],
+    ["dispatched", "missing"],
+    ["dispatched", "empty"],
+  ])("protects a %s upload when its request ledger is %s", async (phase, damage) => {
+    const runtime = join(dir, "backend");
+    const file = await store.upload(bytes(), owner, "pending.txt", "text/plain", () => {});
+    await store.inputForAgent("phone", "task", [file.id], "Pending", "acp", "pending-request");
+    const disposable = await store.upload(
+      bytes(),
+      { deviceId: "other", sessionId: "independent" },
+      "draft.txt",
+      "text/plain",
+      () => {},
+    );
+    const guarded = new AttachmentStore(dir, runtime);
+    const cleanup = await guarded.captureSessionRemoval("task");
+    const ledger = join(runtime, "codex-managed");
+    await mkdir(ledger, { recursive: true });
+    const database = new DatabaseSync(join(ledger, "executions.sqlite"));
+    try {
+      if (phase === "queued") {
+        database.exec(
+          "CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+        );
+        database.prepare("INSERT INTO claude_host_states VALUES (?,?)").run(
+          "serial-session-queue:task:proof",
+          JSON.stringify({
+            work: [
+              {
+                status: "pending",
+                originRequestId: "pending-request",
+                originDeviceId: "phone",
+                input: [{ type: "acpQueuedAttachmentV1", id: file.id }],
+              },
+            ],
+          }),
+        );
+      } else {
+        database.exec(`CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,
+          session_id TEXT, device_id TEXT, phase TEXT, evidence TEXT)`);
+        database
+          .prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)")
+          .run(
+            "pending-request",
+            "task",
+            "phone",
+            "resolved",
+            JSON.stringify({
+              executionMode: "devin-print",
+              queuedSubmission: { status: "dispatched" },
+            }),
+          );
+      }
+    } finally {
+      database.close();
+    }
+    if (damage === "missing") await unlink(join(dir, "requests.json"));
+    else
+      await writeFile(
+        join(dir, "requests.json"),
+        JSON.stringify({ schemaVersion: 1, requests: [] }),
+      );
+    await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+      "attachment_in_use",
+    );
+    const age = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
+    try {
+      expect(await guarded.list("other", "independent")).toEqual([]);
+      await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(join(dir, file.id), "utf8")).toBe("hello");
+      await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+        "attachment_in_use",
+      );
+      expect(await cleanup()).toBe(0);
+      await expect(
+        guarded.inputForAgent("phone", "task", [file.id], "New", "acp", "other-request"),
+      ).rejects.toThrow("attachment_requests_invalid");
+      expect(await readFile(join(dir, file.id), "utf8")).toBe("hello");
+      if (damage === "missing")
+        await expect(readFile(join(dir, "requests.json"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      else
+        expect(JSON.parse(await readFile(join(dir, "requests.json"), "utf8")).requests).toEqual([]);
+    } finally {
+      age.mockRestore();
+    }
+  });
+
   it("streams upload, binds ownership, retains sent references across restart, and explicitly deletes", async () => {
     const uploaded = await store.upload(bytes(), owner, "notes.txt", "text/plain", () => {});
     expect(uploaded).not.toHaveProperty("path");

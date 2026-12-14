@@ -365,7 +365,10 @@ export class WebAccessService {
       this.codexSessionRequest = (params) => this.requestSession(params, "codex");
     if (options.sessionRequest || options.claudeManagedRequest)
       this.claudeSessionRequest = (params) => this.requestSession(params, "claude-code");
-    this.attachmentStore = new AttachmentStore(join(options.dataDir, "attachments"));
+    this.attachmentStore = new AttachmentStore(
+      join(options.dataDir, "attachments"),
+      options.runtimeDataDir,
+    );
     if (options.receiptRequest && options.sessionRequest)
       this.uploadRecovery = new UploadReceiptRecovery(
         this.attachmentStore,

@@ -30,6 +30,7 @@ import { DevinSessionSettings } from "../../../../packages/backend/src/agents/de
 import { DevinSessions } from "../../../../packages/backend/src/agents/devin/devin-sessions";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
+import { AttachmentStore } from "../../electron/main/web/attachments";
 
 // Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
@@ -91,7 +92,9 @@ if (args.length === 1 && args[0] === "--version") {
     if (method === "initialize") {
       if (process.env.FIXTURE_ATTACHMENTS) log({ initialize: true });
       const supportsFiles = process.env.FIXTURE_ATTACHMENTS && existsSync(process.env.FIXTURE_HOLD);
-      const agentCapabilities = { loadSession: true, ...(supportsFiles || process.env.FIXTURE_ATTACHMENTS === "keep"
+      const agentCapabilities = { loadSession: true,
+        ...(process.env.FIXTURE_NATIVE_DELETE ? { sessionCapabilities: { delete: {} } } : {}),
+        ...(supportsFiles || process.env.FIXTURE_ATTACHMENTS === "keep"
         ? { promptCapabilities: { image: true, embeddedContext: true } } : {}) };
       return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities } });
     }
@@ -106,6 +109,13 @@ if (args.length === 1 && args[0] === "--version") {
       if (existsSync(edit))
         require("node:fs").writeFileSync(readFileSync(edit, "utf8"), JSON.stringify({ note: "edited file" }));
       return send({ jsonrpc: "2.0", id, result: { configOptions: options() } });
+    }
+    if (method === "session/delete" && process.env.FIXTURE_NATIVE_DELETE) {
+      log({ deleted: params.sessionId });
+      const db = new DatabaseSync(process.env.FIXTURE_DB);
+      db.prepare("DELETE FROM sessions WHERE id=?").run(params.sessionId);
+      db.close();
+      return send({ jsonrpc: "2.0", id, result: {} });
     }
     if (method === "session/set_config_option") {
       turn.config[params.configId] = params.value;
@@ -170,6 +180,14 @@ afterEach(async () => {
 });
 
 async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments = "" } = {}) {
+async function fixture({
+  storeAfterTurn = false,
+  existingHistory = false,
+  sessionCount = 1,
+  attachments = "",
+  nativeDelete = false,
+  queueUploads = true,
+} = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-baseline-devin-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -235,6 +253,8 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
     FIXTURE_HOLD: hold,
     ...(attachments && {
       FIXTURE_ATTACHMENTS: attachments,
+      ...(queueUploads && { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" }),
+      ...(nativeDelete && { FIXTURE_NATIVE_DELETE: "1" }),
       AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
     }),
     ...(storeAfterTurn ? { FIXTURE_STORE_AFTER_TURN: "1" } : {}),
@@ -357,6 +377,71 @@ function refusal(error: string, status = 409, reason?: string) {
 }
 
 describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () => {
+  it("keeps queued attachments disabled by default, even with a valid pinned input", async () => {
+    const f = await fixture({ attachments: "keep", queueUploads: false });
+    const { sessionId, bootId, deviceId } = f;
+    expect(
+      await f.http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: 0,
+        requestId: randomUUID(),
+        text: "Hold",
+      }),
+    ).toMatchObject({ status: 200 });
+    const running = (await f.live()).body;
+    const caps = await f.http(`/managed/capabilities?sessionId=${sessionId}`);
+    const features = caps.body.features as Record<string, unknown>;
+    expect(features.attachments).toMatchObject({ available: true });
+    expect(features["queue-add"]).toEqual({ available: true });
+    const upload = await f.http(
+      `/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`,
+      { draft: true },
+    );
+    expect(upload.status).toBe(201);
+    const store = new AttachmentStore(f.attachmentsDir, f.data);
+    for (const operation of ["queue-add", "send"] as const) {
+      const requestId = randomUUID();
+      const input = await store.inputForAgent(
+        deviceId,
+        sessionId,
+        [upload.body.id],
+        "Queued",
+        "acp",
+        requestId,
+      );
+      await expect(
+        f.rpc(RUNTIME_METHODS.sessionRequest, {
+          operation,
+          sessionId,
+          requestId,
+          deviceId,
+          runtimeBootId: running.runtimeBootId,
+          expectedRevision: running.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" && { allowQueue: true }),
+          input,
+        }),
+      ).rejects.toThrow("attachments_unavailable");
+    }
+    expect(
+      await f.http("/managed/action", {
+        operation: "queue-add",
+        sessionId,
+        bootId,
+        expectedRevision: running.revision,
+        requestId: randomUUID(),
+        text: "Text can queue",
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(
+      f
+        .runtimeCalls()
+        .filter((call) => call.blocks)
+        .map((call) => call.prompt),
+    ).toEqual(["Hold"]);
+  });
+
   it.each([
     ["queue-add", "keep"],
     ["send", "keep"],
@@ -376,6 +461,26 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
     async (action, state) => {
       const f = await fixture({ attachments: state === "lose" ? "lose" : "keep" });
+["queue-add", "link-unrecognized"],
+    ["send", "link-unrecognized"],
+    ["queue-add", "link-missing-stop"],
+    ["send", "link-disconnect"],
+    ["send", "link-disconnect-no-later"],
+    ["send", "link-delete-after-complete"],
+    ["send", "link-cancel"],
+    ["queue-add", "link-limit"],
+  ])(
+    "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
+    async (action, state) => {
+      const confirmedRestart = action === "send" && state === "keep";
+      const deletion =
+        state === "link-disconnect-no-later" || state === "link-delete-after-complete";
+      const disconnected = state.startsWith("link-disconnect");
+      const f = await fixture({
+        attachments: state === "lose" ? "lose" : "keep",
+        existingHistory: deletion || disconnected || confirmedRestart,
+        nativeDelete: deletion,
+      });
       const { sessionId, bootId } = f;
       const queue = () => f.http(`/managed/queue?sessionId=${sessionId}&agent=devin`);
       const prompts = () => f.runtimeCalls().filter((call) => call.blocks);
@@ -391,6 +496,9 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       const running = (await f.live()).body;
       expect(running.status).toBe("running");
       const link = state.startsWith("link");
+
+const unconfirmed =
+        disconnected || ["link-unrecognized", "link-missing-stop"].includes(state);
       const data = { note: link ? "n".repeat(600 * 1024) : "queued file" };
       const upload = await f.http(
         `/attachments?sessionId=${sessionId}&name=next.txt&mime=text%2Fplain`,
@@ -472,6 +580,11 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       writeFileSync(f.hold + ".next", "");
       if (state === "link-error") writeFileSync(f.hold + ".error", "");
       if (state === "link-disconnect") writeFileSync(f.hold + ".disconnect", "");
+if (link && state !== "link")
+        writeFileSync(
+          f.hold + "." + (disconnected ? "disconnect" : state.slice("link-".length)),
+          "",
+        );
       const received = Promise.withResolvers<void>();
       const ended = Promise.withResolvers<void>();
       const next = AntigravityAcp.prototype.nextEvent;
@@ -564,6 +677,21 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
             ],
           },
         ]);
+
+const laterRequestId = randomUUID();
+        if (link && !deletion) {
+          expect(
+            await f.http("/managed/action", {
+              operation: "queue-add",
+              agent: "devin",
+              sessionId,
+              bootId,
+              expectedRevision: second.revision,
+              requestId: laterRequestId,
+              text: "Later",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        }
         // Wait for the provider to consume the terminal frame (or observe EOF).
         const snapshot = DevinManagedRunner.prototype.snapshot;
         const terminal = vi
@@ -580,6 +708,52 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           terminal.mockRestore();
         }
         if (state === "link-disconnect") {
+if (deletion) {
+          if (unconfirmed) {
+            expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+              completionObserved: false,
+            });
+            expect((await queue()).body.data).toEqual([]);
+          }
+          const restarted = await expectRestartedSettingsPush(
+            f,
+            unconfirmed
+              ? {
+                  status: "outcome-unknown",
+                  sendEnabled: false,
+                  reason: "control-outcome-unconfirmed",
+                }
+              : { status: "idle", sendEnabled: true, reason: null },
+          );
+          const current = (await restarted.http(`/live?sessionId=${sessionId}`)).body;
+          const capability = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
+          const result = await restarted.http("/managed/action", {
+            operation: "delete",
+            sessionId,
+            bootId: restarted.bootId,
+            expectedRevision: current.revision,
+            requestId: randomUUID(),
+          });
+          expect({
+            capability,
+            result,
+            deletes: f.runtimeCalls().filter((call) => call.deleted),
+          }).toMatchObject(
+            unconfirmed
+              ? {
+                  capability: { body: { features: { delete: { available: false } } } },
+                  result: { status: 409, body: { controlOutcome: "not-dispatched" } },
+                  deletes: [],
+                }
+              : {
+                  capability: { body: { features: { delete: { available: true } } } },
+                  result: { status: 200, body: { accepted: true, deleted: true } },
+                  deletes: [{ deleted: existing }],
+                },
+          );
+          return;
+        }
+        if (unconfirmed) {
           expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
             completionObserved: false,
           });
@@ -701,7 +875,6 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
             operation,
             sessionId,
             experimentalEnabled: true,
-            ...(operation === "capabilities" && { queueAttachmentVersion: 1 }),
           },
         })),
       ]),

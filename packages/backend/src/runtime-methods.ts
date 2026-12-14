@@ -1,3 +1,4 @@
+import { queuedAcpUploadsEnabled } from "./sessions/queued-acp-uploads";
 import path from "node:path";
 import {
   ACP_QUEUE_ATTACHMENTS_CAPABILITY,
@@ -185,7 +186,7 @@ export function runtimeHandshake(
     capabilities: [
       ...REMOTE_CAPABILITIES.runtime,
       REMOTE_CAPABILITIES.access.sendQueueVersion,
-      ACP_QUEUE_ATTACHMENTS_CAPABILITY,
+      ...(queuedAcpUploadsEnabled(environment) ? [ACP_QUEUE_ATTACHMENTS_CAPABILITY] : []),
       ACP_SEND_QUEUE_CAPABILITY,
     ],
     boot,

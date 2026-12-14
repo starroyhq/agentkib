@@ -1,4 +1,5 @@
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
+import { isQueuedAcpAttachmentReference } from "../../acp-prompt-attachments";
 import type { DatabaseSync } from "node:sqlite";
 import { holdUsageLimit, type UsageLimitHit } from "../../usage-limit";
 import { claudeTurnTokens } from "./claude-context-usage";
@@ -124,7 +125,15 @@ export function completeClaudeHostWork(
         ? "succeeded"
         : "failed";
   item.usage = result.usage;
-  if (!result.unknown) item.input = "";
+  if (!result.unknown)
+    item.input =
+      requireQueueConfirmation &&
+      item.kind === "queue" &&
+      item.status === "succeeded" &&
+      item.requiresAttachments &&
+      Array.isArray(item.input)
+        ? item.input.filter(isQueuedAcpAttachmentReference)
+        : "";
   if (
     !result.unknown &&
     item.originRequestId &&

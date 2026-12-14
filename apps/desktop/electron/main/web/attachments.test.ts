@@ -20,6 +20,7 @@ import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock
 import { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { DatabaseSync } from "node:sqlite";
 import { AttachmentStore } from "./attachments";
+import { settleClaudeAttachments } from "./claude-attachment-receipts";
 
 describe("private attachment input storage", () => {
   let dir: string;
@@ -164,9 +165,178 @@ describe("private attachment input storage", () => {
     } finally {
       resumed.close();
     }
-    await guarded.remove("phone", "task", file.id, file.version);
-    await expect(readFile(join(dir, file.id))).rejects.toMatchObject({ code: "ENOENT" });
+    if (phase === "queued") {
+      await guarded.remove("phone", "task", file.id, file.version);
+      await expect(readFile(join(dir, file.id))).rejects.toMatchObject({ code: "ENOENT" });
+    } else {
+      // The old receipt can prove a terminal turn without preserving the original IDs.
+      expect(
+        await guarded.settleQueued(
+          owner.deviceId,
+          owner.sessionId,
+          "pending-request",
+          "native-turn",
+        ),
+      ).toBe(false);
+      await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+        "attachment_in_use",
+      );
+    }
   });
+
+  const settlementMatrix = (["completed", "in-flight", "unconfirmed"] as const).flatMap((phase) =>
+    (["intact", "empty", "wrong", "partial"] as const).flatMap((association) =>
+      (phase === "completed" ? ["settle-first", "sweep-first"] : ["sweep-first"]).map((order) => ({
+        phase,
+        association,
+        order,
+      })),
+    ),
+  );
+  it.each(settlementMatrix)(
+    "protects the originals for $phase / $association / $order",
+    async ({ phase, association, order }) => {
+      const file = await store.upload(bytes("original A"), owner, "a.txt", "text/plain", () => {});
+      const second = await store.upload(
+        bytes("original B"),
+        owner,
+        "b.txt",
+        "text/plain",
+        () => {},
+      );
+      const decoy = await store.upload(bytes("decoy"), owner, "draft.txt", "text/plain", () => {});
+      const disposable = await store.upload(
+        bytes(),
+        { deviceId: "other", sessionId: "other" },
+        "draft.txt",
+        "text/plain",
+        () => {},
+      );
+      const requestId = "original-request";
+      const ids = [file.id, second.id];
+      await store.inputForAgent(owner.deviceId, owner.sessionId, ids, "Next", "acp", requestId);
+      const runtime = join(dir, "backend");
+      await mkdir(join(runtime, "codex-managed"), { recursive: true });
+      const db = new DatabaseSync(join(runtime, "codex-managed", "executions.sqlite"));
+      try {
+        db.exec(`CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+        CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,session_id TEXT,device_id TEXT,phase TEXT,evidence TEXT)`);
+        db.prepare("INSERT INTO claude_host_states VALUES (?,?)").run(
+          "serial-session-queue:task:proof",
+          JSON.stringify({
+            work: [
+              {
+                id: "queue-id",
+                requestId: "attempt",
+                originRequestId: requestId,
+                originDeviceId: owner.deviceId,
+                status: phase === "in-flight" ? "dispatched" : "succeeded",
+                input: [file, second].map(({ id, name, mime, size, version }) => ({
+                  type: "acpQueuedAttachmentV1",
+                  id,
+                  name,
+                  mime,
+                  size,
+                  version,
+                })),
+              },
+            ],
+          }),
+        );
+        if (phase !== "unconfirmed")
+          db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)").run(
+            requestId,
+            owner.sessionId,
+            owner.deviceId,
+            "resolved",
+            JSON.stringify({
+              executionMode: "devin-print",
+              queuedSubmission: {
+                id: "queue-id",
+                requestId: "attempt",
+                turnId: "native-turn",
+                status: phase === "completed" ? "completed" : "dispatched",
+              },
+            }),
+          );
+      } finally {
+        db.close();
+      }
+      const requestsPath = join(dir, "requests.json");
+      const ledger = JSON.parse(await readFile(requestsPath, "utf8"));
+      ledger.requests[0].ids = {
+        intact: ids,
+        empty: [],
+        wrong: [file.id, decoy.id],
+        partial: [file.id],
+      }[association];
+      await writeFile(requestsPath, JSON.stringify(ledger));
+      const guarded = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
+      const cleanup = await guarded.captureSessionRemoval(owner.sessionId);
+      const settle = () =>
+        settleClaudeAttachments(
+          guarded,
+          async () => ({
+            found: true,
+            status: "accepted",
+            executionMode: "devin-print",
+            operation: "queue-add",
+            requestId,
+            sessionId: owner.sessionId,
+            runtimeBootId: "boot",
+            completionObserved: phase === "completed",
+            turnId: "native-turn",
+            ack: {
+              accepted: true,
+              requestId,
+              sessionId: owner.sessionId,
+              runtimeBootId: "boot",
+              queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
+            },
+          }),
+          owner.sessionId,
+        );
+      const publishes = phase === "completed" && association === "intact";
+      const expectOriginals = async () => {
+        expect(await readFile(join(dir, file.id), "utf8")).toBe("original A");
+        expect(await readFile(join(dir, second.id), "utf8")).toBe("original B");
+      };
+      const clock = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
+      try {
+        if (order === "sweep-first") {
+          expect(await guarded.list("other", "other")).toEqual([]);
+          await expectOriginals();
+        }
+        expect(await settle()).toBe(publishes);
+        expect(await guarded.list("other", "other")).toEqual([]);
+        await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
+        await expectOriginals();
+        const index = JSON.parse(await readFile(join(dir, "index.json"), "utf8")) as {
+          id: string;
+          sent: boolean;
+        }[];
+        expect(index.filter((item) => item.sent).map((item) => item.id)).toEqual(
+          publishes ? ids : [],
+        );
+        expect(index.some((item) => item.id === decoy.id)).toBe(!publishes);
+        expect(await guarded.requestState(owner.deviceId, owner.sessionId, requestId)).toBe(
+          publishes ? "settled" : "pending",
+        );
+        if (!publishes) {
+          await expect(
+            guarded.remove(owner.deviceId, owner.sessionId, second.id, second.version),
+          ).rejects.toThrow("attachment_in_use");
+          expect(await cleanup()).toBe(0);
+          await expectOriginals();
+        } else {
+          await guarded.remove(owner.deviceId, owner.sessionId, file.id, file.version);
+          await guarded.remove(owner.deviceId, owner.sessionId, second.id, second.version);
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("streams upload, binds ownership, retains sent references across restart, and explicitly deletes", async () => {
     const uploaded = await store.upload(bytes(), owner, "notes.txt", "text/plain", () => {});

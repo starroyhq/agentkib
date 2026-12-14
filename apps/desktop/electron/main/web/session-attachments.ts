@@ -227,9 +227,12 @@ export async function replayQueuedAttachments(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
-  if (outcome === "direct" || queuedAttachmentSettlement(prior)) {
-    if (outcome === "queued" && queuedAttachmentSettlement(prior) === "withdrawn")
+  const terminal = outcome === "queued" ? queuedAttachmentSettlement(prior) : undefined;
+  if (outcome === "direct" || terminal) {
+    if (terminal === "withdrawn")
       await svc.attachmentStore.settleUndispatched(deviceId, sessionId, requestId);
+    else if (terminal === "sent")
+      await svc.attachmentStore.settleQueued(deviceId, sessionId, requestId, String(prior.turnId));
     else await svc.attachmentStore.settle(deviceId, sessionId, requestId);
     assertQueueAttachmentGrant(svc, hash, deviceId, stamp);
   }

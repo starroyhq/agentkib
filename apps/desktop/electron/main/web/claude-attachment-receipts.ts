@@ -134,14 +134,20 @@ export async function settleClaudeAttachments(
           (result.status === "not-dispatched" ||
             (result.status === "accepted" && result.completionObserved === true)))
     ) {
-      if (
-        isSerialQueueMode(result.executionMode) &&
-        (result.status === "not-dispatched" ||
-          (snapshotField(result.ack, "queuedSubmission") !== undefined &&
-            queuedAttachmentSettlement(result) === "withdrawn"))
-      )
+      const serialMode = isSerialQueueMode(result.executionMode);
+      const queued = serialMode && snapshotField(result.ack, "queuedSubmission") !== undefined;
+      const terminal = queued ? queuedAttachmentSettlement(result) : undefined;
+      if (serialMode && (result.status === "not-dispatched" || terminal === "withdrawn"))
         await store.settleUndispatched(pending.deviceId, sessionId, pending.requestId);
-      else await store.settle(pending.deviceId, sessionId, pending.requestId);
+      else if (terminal === "sent") {
+        const published = await store.settleQueued(
+          pending.deviceId,
+          sessionId,
+          pending.requestId,
+          String(result.turnId),
+        );
+        if (!published) complete = false;
+      } else await store.settle(pending.deviceId, sessionId, pending.requestId);
     } else complete = false;
   }
   return complete;

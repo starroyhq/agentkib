@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import type { QueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -41,6 +42,7 @@ function fixture(
     sendEnabled: true,
   };
   let receipt: Record<string, unknown> | undefined;
+  let uploadCustody: QueuedUploadCustody[] = [];
   const itemId = randomUUID();
   const send = vi.fn((request: Record<string, unknown>): Record<string, unknown> => ({
     accepted: true,
@@ -59,6 +61,7 @@ function fixture(
   }));
   const web = new WebAccessService({
     dataDir: root,
+    readQueuedUploadCustody: () => uploadCustody,
     staticDir: root,
     verifiedExperimental: true,
     verifiedDevinManaged: true,
@@ -147,6 +150,18 @@ function fixture(
     add,
     upload,
     send,
+    proveCompletedUpload: (ids: string[]) => {
+      uploadCustody = [
+        {
+          deviceId: "desktop-local",
+          sessionId,
+          requestId: body.requestId,
+          status: "completed",
+          turnId: "actual-turn",
+          ids,
+        },
+      ];
+    },
     setReceipt: (value: Record<string, unknown>) => {
       receipt = {
         found: true,
@@ -325,6 +340,11 @@ describe("serial send route", () => {
       // A bare completion bit is not evidence of a native turn or a withdrawal.
       expect((await remove()).status).toBe(409);
       f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
+      expect((await remove()).status).toBe(409);
+      f.proveCompletedUpload([id]);
+      f.setReceipt({ ...receipt, turnId: "different-turn", completionObserved: true });
+      expect((await remove()).status).toBe(409);
+      f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
       expect(await remove()).toMatchObject({ status: 200 });
       f.updateLive({ revision: 2 });
       expect(await submit()).toEqual(original);
@@ -480,18 +500,27 @@ describe("serial send route", () => {
         turnId: state === "withdrawn" ? null : "actual-turn",
         completionObserved: true,
       });
+      if (state === "finished") f.proveCompletedUpload([id]);
       const restarted = new WebAccessService(f.web.options);
       let resolve!: () => void;
       const settled = new Promise<void>((done) => {
         resolve = done;
       });
       const store = restarted.attachmentStore;
-      const method = state === "withdrawn" ? "settleUndispatched" : "settle";
-      const finish = store[method].bind(store);
-      vi.spyOn(store, method).mockImplementation(async (...args) => {
-        await finish(...args);
-        resolve();
-      });
+      if (state === "withdrawn") {
+        const finish = store.settleUndispatched.bind(store);
+        vi.spyOn(store, "settleUndispatched").mockImplementation(async (...args) => {
+          await finish(...args);
+          resolve();
+        });
+      } else {
+        const finish = store.settleQueued.bind(store);
+        vi.spyOn(store, "settleQueued").mockImplementation(async (...args) => {
+          const published = await finish(...args);
+          resolve();
+          return published;
+        });
+      }
       try {
         await restarted.initialize();
         await settled;

@@ -107,6 +107,7 @@ function MainLayout() {
       <SessionHubProvider active={isWorkbench} sessionsRoute={isSessions}>
         <div
           style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
+          data-session-panel-shell=""
           className={shellClassName}
         >
           <WindowToolbar />

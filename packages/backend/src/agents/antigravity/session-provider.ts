@@ -69,7 +69,7 @@ import { antigravityLiveState, projectAntigravityQuery } from "./control-capabil
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
-import { AntigravityOptions } from "./session-options";
+import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { AntigravitySharedBindings } from "./shared-binding";
 import {
   AntigravityTargets,
@@ -337,7 +337,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
     }
     return {
-      ...this.#projectSettings(record.runner),
+      ...projectAntigravitySettings(record.runner),
       sessionId,
       workspaceId: record.workspaceId,
       runtimeBootId: this.host.runtimeBootId,
@@ -350,39 +350,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
     return this.#targets.read(sessionId, false, (target) => {
       const runner = readableRunner(target.residentRead ?? this.#runners.get(sessionId), target);
-      if (runner) return this.#projectSettings(runner);
+      if (runner) return projectAntigravitySettings(runner);
       const saved = this.#settings.saved(target.nativeId);
       return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
     });
-  }
-
-  #projectSettings(runner: AntigravityManagedRunner): Record<string, unknown> {
-    const live = runner.snapshot();
-    const choices = antigravityChoices(runner.configOptions);
-    const settings = {
-      model: runner.option("model") ?? null,
-      effort: runner.option("thought_level") ?? null,
-      permissionMode: runner.option("mode") ?? null,
-    };
-    const idle = live.sendEnabled === true;
-    return {
-      available: true,
-      executionMode: "acp-managed",
-      revision: live.revision,
-      current: settings,
-      selected: settings,
-      settings,
-      defaults: { model: null, effort: null, permissionMode: null },
-      applicationStatus: "confirmed",
-      ...choices,
-      writable: {
-        model: { available: idle && choices.models.length > 0 },
-        effort: { available: idle && choices.models.some((model) => model.efforts.length > 0) },
-        serviceTier: { available: false },
-        permissionMode: { available: idle && choices.permissionModes.length > 0 },
-        restoreDefaults: { available: false },
-      },
-    };
   }
 
   /**
@@ -1365,7 +1336,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           if (!this.acpEnabled) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
           validateAntigravitySettings(
             { ...request, expectedRevision: revision },
-            this.#projectSettings(record.runner),
+            projectAntigravitySettings(record.runner),
             () => {
               if (restrictNativePolicy)
                 throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);

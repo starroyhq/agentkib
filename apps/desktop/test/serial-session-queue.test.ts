@@ -2787,6 +2787,176 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  describe("manual Devin quota retry", () => {
+    async function limited() {
+      const f = await fixture();
+      const control = f.control();
+      await control("queue-add", { text: "Head" });
+      f.live({ executionMode: "devin-print", usageLimit: { manual: "reset-unknown" } });
+      const add = async (text: string) => {
+        expect(await control("queue-add", { text })).toMatchObject({ accepted: true });
+        return f.queue.list(f.sessionId).data.at(-1)!.id;
+      };
+      const withdraw = async (queuedSubmissionId: string) => {
+        expect(await control("queue-delete", { queuedSubmissionId })).toMatchObject({
+          accepted: true,
+        });
+      };
+      const next = async () => (await f.queue.scheduleList())[0]?.next;
+      expect(await next()).toBeNull();
+      return { ...f, add, withdraw, next };
+    }
+
+    it.each(["earlier", "later", "neither"])(
+      "combines personal sends into one FIFO attempt after withdrawing %s",
+      async (which) => {
+        const f = await limited();
+        const earlier = await f.add("Earlier");
+        const later = await f.add("Later");
+        if (which !== "neither") await f.withdraw(which === "earlier" ? earlier : later);
+        expect(await f.next()).toMatchObject({ itemId: f.queue.list(f.sessionId).data[0]!.id });
+        expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+        expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+        expect(await f.next()).toBeNull();
+        expect(f.queue.list(f.sessionId).data.map(({ id }) => id)).toEqual(
+          which === "neither" ? [earlier, later] : [which === "earlier" ? later : earlier],
+        );
+      },
+    );
+
+    it("cancels a coalesced retry only when all its senders withdraw", async () => {
+      const f = await limited();
+      const first = await f.add("First");
+      const second = await f.add("Second");
+      await f.withdraw(second);
+      expect(await f.next()).not.toBeNull();
+      await f.withdraw(first);
+      expect(await f.next()).toBeNull();
+      expect(f.requests).toEqual([]);
+    });
+
+    it("returns only the matching unissued claim and rejects stale permits after a new claim", async () => {
+      const f = await limited();
+      const origin = await f.add("Withdraw");
+      const first = await f.prepare();
+      await f.withdraw(origin);
+      for (const mismatch of [
+        { permitId: randomUUID() },
+        { itemId: randomUUID() },
+        { requestId: randomUUID() },
+        { deviceId: "device-b" },
+        { expectedRevision: first.expectedRevision + 1 },
+      ]) {
+        expect(await f.queue.schedule({ ...first, ...mismatch })).toMatchObject({
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.queue.list(f.sessionId).data[0]?.status).toBe("claimed");
+      }
+      expect(await f.queue.schedule(first)).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+      });
+      expect(f.queue.list(f.sessionId).data).toMatchObject([
+        { id: first.itemId, requestId: first.requestId, status: "pending" },
+      ]);
+      expect(await f.next()).toBeNull();
+      await f.add("Try again");
+      const second = await f.prepare();
+      expect(second.permitId).not.toBe(first.permitId);
+      await expect(f.queue.schedule(first)).rejects.toThrow("schedule-permit-unavailable");
+      expect(await f.queue.schedule(second)).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+    });
+
+    it("never releases a replacement claim on an expired permit's failed live check", async () => {
+      const f = await limited();
+      const trigger = await f.add("Trigger");
+      const expired = await f.prepare();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+      try {
+        const current = await f.prepare();
+        expect(current.permitId).not.toBe(expired.permitId);
+        await f.withdraw(trigger);
+        expect(await f.queue.schedule(expired)).toMatchObject({ reason: "session-busy" });
+        expect(f.queue.list(f.sessionId).data[0]?.status).toBe("claimed");
+        await f.add("New trigger");
+        expect(await f.queue.schedule(current)).toMatchObject({ accepted: true });
+        expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("keeps a preflight claim on duplicate dispatch and rechecks withdrawal before native input", async () => {
+      const f = await limited();
+      const origin = await f.add("Withdraw");
+      const attempt = await f.prepare();
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      f.send.mockImplementationOnce(async (request, write) => {
+        entered.resolve();
+        await resume.promise;
+        write();
+        f.requests.push(request);
+        return { accepted: true };
+      });
+      const dispatch = f.queue.schedule(attempt);
+      await entered.promise;
+      try {
+        await f.withdraw(origin);
+        expect(await f.queue.schedule(attempt)).toMatchObject({ reason: "session-busy" });
+        expect(f.queue.list(f.sessionId).data[0]?.status).toBe("claimed");
+      } finally {
+        resume.resolve();
+      }
+      expect(await dispatch).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+      });
+      expect(f.send).toHaveBeenCalledOnce();
+      expect(f.requests).toEqual([]);
+      expect(f.queue.list(f.sessionId).data[0]?.status).toBe("pending");
+      expect(await f.next()).toBeNull();
+    });
+
+    it("does not let a stale preflight use or discard a new revision's retry", async () => {
+      const f = await limited();
+      await f.add("First");
+      const attempt = await f.prepare();
+      f.send.mockImplementationOnce(async (request, write) => {
+        f.live({ revision: 5 });
+        await f.add("Second");
+        write();
+        f.requests.push(request);
+        return { accepted: true };
+      });
+      expect(await f.queue.schedule(attempt)).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+      });
+      expect(f.requests).toEqual([]);
+      expect(await f.next()).toMatchObject({ itemId: attempt.itemId });
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+      expect(await f.next()).toBeNull();
+    });
+
+    it.each(["revision", "pause"])("discards all origins after a %s change", async (change) => {
+      const f = await limited();
+      await f.add("First");
+      await f.add("Second");
+      if (change === "revision") f.live({ revision: 5 });
+      else {
+        await f.control()("queue-pause");
+        await f.control()("queue-resume");
+      }
+      expect(await f.next()).toBeNull();
+      const id = await f.add("Third");
+      await f.withdraw(id);
+      expect(await f.next()).toBeNull();
+    });
+  });
+
   it("reorders only pending rows and leaves a claimed head's one-time permit intact", async () => {
     const f = await fixture();
     const control = f.control();

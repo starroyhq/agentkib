@@ -166,12 +166,24 @@ export class AntigravityHistory {
         ))
     )
       return { sessions, incomplete: listing.incomplete, localOnly: true };
-    const localListing = (acpEnabled: boolean) => ({
-      sessions,
-      incomplete: listing.incomplete || acpEnabled,
-      ...(!acpEnabled && { retainUnlisted: true as const }),
-      ...(listing.issues.length ? { issues: listing.issues } : {}),
-    });
+    const localListing = () => {
+      // Recheck policy after the writer probe or list. Only enabled ACP owes coverage.
+      if (!this.canReadAcp)
+        return {
+          sessions,
+          incomplete: listing.incomplete,
+          retainUnlisted: true as const,
+          ...(listing.issues.length ? { issues: listing.issues } : {}),
+        };
+      return {
+        sessions,
+        incomplete: true,
+        issues: [
+          ...listing.issues,
+          { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" as const },
+        ],
+      };
+    };
     const started = performance.now();
     const localOnly = !this.canReadAcp
       ? "disabled"
@@ -180,7 +192,7 @@ export class AntigravityHistory {
         : null;
     if (localOnly) {
       traceAntigravityAdmission({ stage: "native-list", result: localOnly }, started);
-      return localListing(this.canReadAcp);
+      return localListing();
     }
     try {
       const acp = await this.#acp.list(workspace);
@@ -221,15 +233,7 @@ export class AntigravityHistory {
       };
     } catch {
       traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
-      if (!this.canReadAcp) return localListing(false);
-      return {
-        sessions,
-        incomplete: true,
-        issues: [
-          ...listing.issues,
-          { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" },
-        ],
-      };
+      return localListing();
     }
   }
   #localReference(

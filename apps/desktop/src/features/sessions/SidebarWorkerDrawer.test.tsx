@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROJECT_AGENT_MAX_WORKERS } from "@agentkib/runtime-protocol";
@@ -25,7 +25,20 @@ vi.mock("@/features/home/home-query", async (original) => ({
   useHomeInstallations: () => ({ data: [{ agent: "antigravity", installed: true }] }),
 }));
 vi.mock("./SessionHubContext", () => ({ useSessionHub: vi.fn() }));
-vi.mock("./SessionRowMenu", () => ({ SessionRowMenu: vi.fn(() => null) }));
+const { client, openStoragePath } = vi.hoisted(() => ({
+  client: {
+    sessionCapabilities: vi.fn(),
+    codexResumeCommand: vi.fn(),
+    access: vi.fn(),
+    live: vi.fn(),
+    sessionAction: vi.fn(),
+  },
+  openStoragePath: vi.fn(),
+}));
+vi.mock("@/core/conversation-bridge", async (original) => ({
+  ...(await original<typeof import("@/core/conversation-bridge")>()),
+  createDesktopConversationClient: () => client,
+}));
 vi.mock("@/features/agents/AgentIcon", () => ({
   AgentIcon: ({ agent }: { agent: string }) => <span aria-hidden="true">{agent} icon</span>,
 }));
@@ -79,6 +92,21 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     initializeI18n("zh-CN");
     vi.clearAllMocks();
     localStorage.clear();
+    client.sessionCapabilities.mockImplementation(async (sessionId: string) => ({
+      sessionId,
+      features: { rename: { available: true }, fork: { available: true } },
+    }));
+    client.codexResumeCommand.mockResolvedValue({
+      available: true,
+      command: "codex resume fixture",
+    });
+    client.access.mockResolvedValue({
+      status: "approved",
+      bootId: "boot",
+      readStateMarkVersion: 1,
+    });
+    client.live.mockImplementation(async (sessionId: string) => ({ sessionId, revision: 7 }));
+    client.sessionAction.mockResolvedValue({ accepted: true });
     claudeRequest = vi.fn(async (params: Record<string, unknown>) => {
       if (params.operation === "lead-status") {
         return { lead: null };
@@ -87,6 +115,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     });
     vi.mocked(desktopApi).mockReturnValue({
       claude: { request: claudeRequest },
+      home: { openStoragePath },
     } as unknown as ReturnType<typeof desktopApi>);
     vi.mocked(useDisabledLocalSessionProviders).mockReturnValue(new Set());
     vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
@@ -153,6 +182,124 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
   });
 
   afterEach(cleanup);
+
+  function renderWorkerMenu(overrides: Partial<ConversationSessionSummary> = {}) {
+    const lead = makeSession({
+      id: "lead",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "target",
+      workspace_id: "ws-b",
+      title: "测试任务",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+      pinningAvailable: true,
+      ...overrides,
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const { container } = renderDirectory();
+    return within(container.querySelector<HTMLElement>('[data-worker-row="target"]')!);
+  }
+
+  it("targets the Worker for both clipboard actions and opens its own workspace without selecting it", async () => {
+    const user = userEvent.setup();
+    const row = renderWorkerMenu();
+    expect(client.sessionCapabilities).not.toHaveBeenCalled();
+    expect(client.codexResumeCommand).not.toHaveBeenCalled();
+    await user.pointer({ target: row.getByText("测试任务"), keys: "[MouseRight]" });
+    const menu = screen.getByRole("menu");
+    expect(menu).toHaveAttribute("data-worker-drawer-menu");
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(7);
+    expect(within(menu).queryByRole("menuitem", { name: /置顶|归档|删除|指派|标为/ })).toBeNull();
+    expect(client.access).not.toHaveBeenCalled();
+    expect(client.codexResumeCommand).toHaveBeenCalledExactlyOnceWith(
+      "target",
+      expect.any(AbortSignal),
+    );
+    await user.click(within(menu).getByRole("menuitem", { name: "复制恢复命令" }));
+    expect(await navigator.clipboard.readText()).toBe("codex resume fixture");
+    const more = row.getByRole("button", { name: "测试任务 的更多操作" });
+    fireEvent.click(more);
+    await user.click(screen.getByRole("menuitem", { name: "复制 AgentKib 会话 ID" }));
+    expect(await navigator.clipboard.readText()).toBe("target");
+    fireEvent.click(more);
+    await user.click(screen.getByRole("menuitem", { name: /打开工作区/ }));
+    expect(openStoragePath).toHaveBeenCalledExactlyOnceWith("ws-b", "");
+    expect(hub.select).not.toHaveBeenCalled();
+  });
+
+  it("renames the Worker at its own revision and opens the existing actions panel for fork", async () => {
+    const user = userEvent.setup();
+    const row = renderWorkerMenu();
+    const entry = row.getByRole("button", { name: "测试任务" });
+    act(() => entry.focus());
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    await user.click(screen.getByRole("menuitem", { name: "重命名" }));
+    const dialog = within(screen.getByRole("dialog", { name: "重命名" }));
+    const name = dialog.getByRole("textbox");
+    expect(name).toHaveValue("测试任务");
+    await user.clear(name);
+    await user.type(name, "改名后");
+    await user.click(dialog.getByRole("button", { name: "重命名" }));
+    expect(client.sessionAction).toHaveBeenCalledExactlyOnceWith(
+      "rename",
+      expect.objectContaining({ sessionId: "target", expectedRevision: 7, name: "改名后" }),
+      "codex",
+    );
+    expect(hub.refresh).toHaveBeenCalledOnce();
+    expect(hub.select).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(row.getByRole("button", { name: "测试任务 的更多操作" }));
+    });
+    await user.click(screen.getByRole("menuitem", { name: "分支会话…" }));
+    expect(hub.select).toHaveBeenCalledExactlyOnceWith("target");
+    expect(useSessionViewStore.getState().requestedPanel).toEqual({
+      sessionId: "target",
+      panel: "actions",
+    });
+    expect(client.sessionAction).toHaveBeenCalledOnce();
+  });
+
+  it("uses the running Worker's host capabilities and does not fall back to the lead workspace", async () => {
+    const user = userEvent.setup();
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "target",
+      features: { rename: { available: true }, fork: { available: false } },
+    });
+    client.codexResumeCommand.mockResolvedValueOnce({ available: false });
+    const row = renderWorkerMenu({
+      workspace_id: "missing",
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    await user.pointer({ target: row.getByText("测试任务"), keys: "[MouseRight]" });
+    expect(client.sessionCapabilities).toHaveBeenCalledExactlyOnceWith(
+      "target",
+      "codex",
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByRole("menuitem", { name: "重命名" })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    for (const name of ["分支会话…", "复制恢复命令"]) {
+      expect(screen.getByRole("menuitem", { name })).toHaveAttribute("aria-disabled", "true");
+    }
+    expect(screen.getByRole("menuitem", { name: "停止" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /打开工作区/ })).toBeNull();
+  });
+
+  it("keeps Worker actions and ID copy without offering unregistered session actions", async () => {
+    const user = userEvent.setup();
+    const row = renderWorkerMenu({ agent: "antigravity" });
+    await user.pointer({ target: row.getByText("测试任务"), keys: "[MouseRight]" });
+    const menu = within(screen.getByRole("menu"));
+    expect(menu.getByRole("menuitem", { name: "设置职责…" })).toBeVisible();
+    expect(menu.getByRole("menuitem", { name: "移出" })).toBeVisible();
+    expect(menu.getByRole("menuitem", { name: "复制 AgentKib 会话 ID" })).toBeVisible();
+    expect(menu.queryByRole("menuitem", { name: /重命名|分支会话|复制恢复命令|置顶/ })).toBeNull();
+  });
 
   it("A1: removes upper worker tree, keeps lead count & activity dot, and renders bottom split-pane drawer", async () => {
     const lead = makeSession({

@@ -252,6 +252,7 @@ type PendingRequest = {
   generation: number;
   expiresAt: number;
   toolProgress?: Map<string, { rank: number; output: number }>;
+  coldHistoryScope?: string;
 };
 
 // Tool content replaces the previous snapshot. Keep only the high-water mark,
@@ -330,6 +331,8 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  // Only the original load response can establish that it will not race a close.
+  readonly #expiredHistory = new Map<string, { scope: string; id: AcpId; settled: boolean }>();
   #newUnconfirmed = false;
   readonly #localEvents: AcpEvent[] = [];
   readonly #commands = new AcpSessionCommandQueue((reason) => new AcpUndispatchedError(reason));
@@ -516,13 +519,16 @@ export class AntigravityAcp {
       );
     }, value);
   }
-  closeSession(value: string, beforeDispatch?: () => void): Promise<AcpId> {
+  closeSession(value: string, beforeDispatch?: () => void, expiredLoad?: AcpId): Promise<AcpId> {
     return this.#serialize(async () => {
       if (!this.#ready().closeSession) throw new AcpUndispatchedError("unsupported-operation");
       sessionId(value);
       const shared = this.#shared;
       const phase = shared?.phase(value);
       if ((!shared && !this.#sessions.has(value)) || phase === "detached" || phase === "attaching")
+        throw new AcpUndispatchedError("session-unavailable");
+      const history = this.#expiredHistory.get(value);
+      if (history?.id !== expiredLoad || (history && !history.settled))
         throw new AcpUndispatchedError("session-unavailable");
       if (this.#hasPending(value, "session/close"))
         throw new AcpUndispatchedError("operation-busy");
@@ -564,13 +570,33 @@ export class AntigravityAcp {
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, beforeDispatch);
     });
   }
+  expiredHistoryLoad(value: string, scope: string): AcpId | undefined {
+    const load = this.#expiredHistory.get(value);
+    if (!load) return;
+    if (
+      load.scope !== scope ||
+      !load.settled ||
+      this.#shared?.phase(value) !== "closing" ||
+      this.#hasPending(value, "session/close")
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+    return load.id;
+  }
+
+  finishHistoryCleanup(value: string, id: AcpId) {
+    if (this.#expiredHistory.get(value)?.id !== id || this.#shared?.phase(value) !== "closed")
+      throw new AcpUndispatchedError("session-unavailable");
+    this.#expiredHistory.delete(value);
+  }
+
   loadSession(
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    coldHistoryScope?: string,
   ): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch, coldHistoryScope);
   }
   resumeSession(
     value: string,
@@ -586,6 +612,7 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    coldHistoryScope?: string,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -594,7 +621,12 @@ export class AntigravityAcp {
       sessionId(value);
       if (this.#active.has(value)) throw new Error("ACP session has an active turn");
       const phase = this.#shared?.phase(value);
-      if (phase === "closing" || phase === "attaching" || phase === "attached")
+      if (
+        phase === "closing" ||
+        phase === "attaching" ||
+        phase === "attached" ||
+        this.#expiredHistory.has(value)
+      )
         throw new AcpUndispatchedError("session-unavailable");
       if (phase === "detached") this.#checkSharedCapacity(this.#sharedCreatePending() ? 2 : 1);
       return this.#request(
@@ -605,6 +637,7 @@ export class AntigravityAcp {
           beforeDispatch?.();
           this.#shared?.setPhase(value, "attaching");
         },
+        coldHistoryScope,
       );
     }, value);
   }
@@ -894,6 +927,11 @@ export class AntigravityAcp {
         this.#retiredPrompts.delete(responseId);
         this.#shared.settledPrompt(session, responseId);
       }
+      for (const load of this.#expiredHistory.values())
+        if (load.id === responseId) {
+          if (error || isRecord(value.result)) load.settled = true;
+          break;
+        }
       return;
     }
     this.#pending.delete(responseId);
@@ -905,6 +943,9 @@ export class AntigravityAcp {
         await this.#cancelPermissions(session);
         if (typeof responseId === "bigint") this.#shared?.settledPrompt(session, responseId);
       } else if (pending.method === "session/close") {
+        if (!error && this.#expiredHistory.has(session) && !isRecord(result)) {
+          error = { code: -32603n, message: "ACP history cleanup did not confirm close" };
+        }
         if (!error || error.code === -32002n) {
           error = undefined;
           result ??= {};
@@ -957,6 +998,7 @@ export class AntigravityAcp {
     this.#shared?.assertCapacity((session) => {
       if (
         this.#commands.count(session) ||
+        this.#expiredHistory.has(session) ||
         [...this.#pending.values()].some(({ sessionId }) => sessionId === session) ||
         [...this.#permissions.values()].some(({ sessionId }) => sessionId === session) ||
         [...this.#retiredPrompts.values()].includes(session)
@@ -1001,6 +1043,12 @@ export class AntigravityAcp {
       }
       this.#retire(id, pending, "timeout");
       if (session !== null) {
+        if (pending.coldHistoryScope !== undefined)
+          this.#expiredHistory.set(session, {
+            scope: pending.coldHistoryScope,
+            id,
+            settled: false,
+          });
         this.#shared?.close(session);
         this.#sessions.delete(session);
         await this.#cancelPermissions(session);
@@ -1078,12 +1126,14 @@ export class AntigravityAcp {
     params: unknown,
     session: string | null,
     beforeDispatch?: () => void,
+    coldHistoryScope?: string,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
     const pending = () => ({
       method,
+      coldHistoryScope,
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
@@ -1344,6 +1394,7 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+      this.#expiredHistory.clear();
     }
     this.#permissions.clear();
     this.#pending.clear();

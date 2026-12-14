@@ -63,7 +63,7 @@ import {
   antigravityWorkSlot,
   freezeAntigravityUpgrade,
 } from "./upgrade-handoff";
-import { hasPendingAntigravityRecovery } from "./recovery-progress";
+import { hasPendingAntigravityRecovery, recoverColdAntigravityHistory } from "./recovery-progress";
 import { antigravityPromptAdmission, hasUnconfirmedAntigravityClose } from "./recovery-attachment";
 import {
   AntigravityTargets,
@@ -174,6 +174,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       trajectoryVersion: (nativeId, creating, binding) =>
         this.#trajectoryVersion(nativeId, creating, binding),
     });
+    host.sessions.setAntigravityHistoryRecovery(
+      recoverColdAntigravityHistory(host, {
+        blocked: (id) =>
+          !this.#canOpenForWrite() ||
+          this.#deletion.active(id) ||
+          this.#attachments.attaching(id) ||
+          !!this.#attachments.get(id)?.runner.connected ||
+          host.queueHasWork(id),
+        writable: () => this.#checkWritable(true, true),
+      }),
+    );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
       host.sessions,

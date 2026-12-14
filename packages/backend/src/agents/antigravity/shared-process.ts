@@ -9,6 +9,8 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
   reusableSharedSlot,
+  sharedSlotLeaseMatches,
+  withSharedSlotReader,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
 import {
@@ -70,6 +72,15 @@ type Attach = {
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
+type HistoryRead = HistoryTarget & {
+  beforeDispatch(): void;
+  coldScope: string;
+  recover?(
+    lease: SharedSlotLeaseHandle,
+    expiredLoad: AcpId,
+    close: (verify: () => void) => Promise<void>,
+  ): Promise<void>;
+};
 
 function historyKey(target: HistoryTarget) {
   return JSON.stringify([target.slotId, target.nativeId, target.workspace]);
@@ -272,7 +283,7 @@ export class AntigravitySharedProcess {
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(target: HistoryTarget & { beforeDispatch: () => void }) {
+  history(target: HistoryRead) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     // A coalesced reader must verify its own binding even when replay is
@@ -293,7 +304,7 @@ export class AntigravitySharedProcess {
     return reading;
   }
 
-  async #readHistory(target: Parameters<AntigravitySharedProcess["history"]>[0]) {
+  async #readHistory(target: HistoryRead) {
     const connection = await this.#connection(target.slotId);
     if (target.slotId !== connection.lease.slotId) throw unavailable();
     return this.#operation(connection, async () => {
@@ -306,12 +317,43 @@ export class AntigravitySharedProcess {
       const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
       connection.refs.set(target.nativeId, reference);
       try {
-        return await this.#loadHistory(
-          connection,
-          target.nativeId,
-          reference,
-          target.beforeDispatch,
-        );
+        const { nativeId, coldScope, beforeDispatch } = target;
+        let verify = beforeDispatch;
+        const expired = connection.client.expiredHistoryLoad(nativeId, coldScope);
+        if (expired !== undefined) {
+          if (!target.recover) throw unavailable();
+          await target.recover(connection.lease, expired, async (reserve) => {
+            await this.#request(connection, () =>
+              connection.client.closeSession(
+                nativeId,
+                () => {
+                  beforeDispatch();
+                  if (
+                    this.#current !== connection ||
+                    connection.closing ||
+                    connection.refs.get(nativeId) !== reference ||
+                    connection.client.expiredHistoryLoad(nativeId, coldScope) !== expired
+                  )
+                    throw unavailable();
+                  reserve();
+                },
+                expired,
+              ),
+            );
+          });
+          verify = () => {
+            beforeDispatch();
+            if (
+              !withSharedSlotReader(this.options.dataDir, (db) =>
+                sharedSlotLeaseMatches(db, connection.lease),
+              )
+            )
+              throw unavailable();
+          };
+          // The close is settled and the same lease must still be active for the fresh read.
+          connection.client.finishHistoryCleanup(nativeId, expired);
+        }
+        return await this.#loadHistory(connection, nativeId, reference, verify, coldScope);
       } finally {
         this.#forget(connection, target.nativeId, reference);
       }
@@ -323,6 +365,7 @@ export class AntigravitySharedProcess {
     id: string,
     reference: Reference,
     verify?: () => void,
+    coldScope?: string,
   ) {
     const updates: Record<string, unknown>[] = [];
     let bytes = 0;
@@ -335,7 +378,7 @@ export class AntigravitySharedProcess {
     };
     try {
       await this.#request(connection, () =>
-        connection.client.loadSession(id, reference.workspace, [], verify),
+        connection.client.loadSession(id, reference.workspace, [], verify, coldScope),
       );
       await this.#request(connection, () => connection.client.closeSession(id, verify));
       if (rejected) throw unavailable();

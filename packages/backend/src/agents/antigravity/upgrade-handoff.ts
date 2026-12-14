@@ -27,7 +27,10 @@ export function antigravityWorkSlot(record: AntigravityRunnerRecord) {
 }
 
 /** Guard the original accepted task even when the old runtime published an unknown report. */
-export function hasUnaccountedAntigravityWork(host: Host, target: AntigravityTarget) {
+export function hasUnaccountedAntigravityWork(
+  host: Host,
+  target: Pick<AntigravityTarget, "binding">,
+) {
   const { binding } = target;
   if (binding?.storageScope !== "shared-slot") return false;
   try {

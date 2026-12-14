@@ -29,6 +29,7 @@ import {
 } from "../../../packages/backend/src/agents/antigravity/recovery-ledger";
 import {
   claimManagedCommand,
+  dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import {
@@ -64,6 +65,10 @@ import {
 import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import {
+  createDesktopConversationAdapter,
+  type DesktopConversationBridge,
+} from "../src/core/conversation-bridge";
 import { projectSettings } from "../electron/main/web/session-projection";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
@@ -124,7 +129,7 @@ function fixture(
   let nextClose: ((id: string) => boolean) | undefined;
   let skipResumeReply = false;
   let holdClose: ((release: () => void) => void) | undefined;
-  let holdLoad: ((release: () => void) => void) | undefined;
+  let holdLoad: ((reply: (result?: unknown) => void) => void) | undefined;
   const choices = [
     {
       id: "model",
@@ -257,12 +262,16 @@ function fixture(
                       sessionId: params.sessionId,
                       update: {
                         sessionUpdate: "agent_message_chunk",
-                        content: { type: "text", text: "Stored shared reply" },
+                        content: {
+                          type: "text",
+                          text: holdLoad ? "Unconfirmed replay" : "Stored shared reply",
+                        },
                       },
                     },
                   });
-                  const reply = () =>
-                    respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                  const reply = (
+                    result: unknown = { configOptions: optionsFor(params.sessionId) },
+                  ) => respond({ id, result });
                   if (holdLoad) holdLoad(reply);
                   else reply();
                   holdLoad = undefined;
@@ -453,7 +462,7 @@ function fixture(
       return started.promise;
     },
     holdNextLoad: () => {
-      const started = Promise.withResolvers<() => void>();
+      const started = Promise.withResolvers<(value?: unknown) => void>();
       holdLoad = started.resolve;
       return started.promise;
     },
@@ -1091,6 +1100,374 @@ it("never substitutes live controls for another turn, an idle session or an unve
       }),
     ).rejects.toBe(error);
   }
+});
+
+it.each(["before subscription", "after subscription"] as const)(
+  "recovers automatically from a 110-second history blackout %s while the Worker stays live",
+  async (when) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    const started = await f.live(sessionId);
+    expect(started).toMatchObject({ status: "running", turnId: expect.any(String) });
+    const originalBinding = f.binding(sessionId);
+    const originalLease = f.activeLease();
+    const writesBeforeRead = f.writes.map(({ method }) => method);
+    let blocked = when === "before subscription";
+    const nativeHistory = AntigravitySharedProcess.prototype.history;
+    const reads = vi
+      .spyOn(AntigravitySharedProcess.prototype, "history")
+      .mockImplementation(function (this: AntigravitySharedProcess, target) {
+        if (blocked && target.nativeId === nativeId)
+          return Promise.reject(new Error("session-unavailable"));
+        return nativeHistory.call(this, target);
+      });
+    const notify = vi.fn();
+    vi.useFakeTimers({
+      toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+    });
+    const hub = new SessionStreamHub(
+      started.runtimeBootId,
+      async () => {
+        const live = await f.live(sessionId);
+        const project = (page: unknown) => snapshotHistoryFromPage(page, f.web.dataDir, sessionId);
+        return {
+          live,
+          ...(await streamHistoryForLive(
+            live,
+            async () =>
+              project(
+                await f.web.request({
+                  operation: "events",
+                  sessionId,
+                  cursor: null,
+                  limit: 100,
+                  retainCursor: false,
+                }),
+              ),
+            project,
+          )),
+        };
+      },
+      notify,
+    );
+    onTestFinished(() => {
+      hub.close();
+      reads.mockRestore();
+      vi.useRealTimers();
+    });
+    const desktopReady = vi.fn();
+    const desktopError = vi.fn();
+    if (when === "before subscription") {
+      const bridge: DesktopConversationBridge = {
+        request: vi.fn(),
+        upload: vi.fn(),
+        subscribe: (id, cursor) =>
+          hub.subscribe(id, cursor) as ReturnType<DesktopConversationBridge["subscribe"]>,
+        unsubscribe: async (id) => {
+          hub.unsubscribe(id);
+        },
+        acknowledge: async () => {},
+        onEvent: (receive) => {
+          notify.mockImplementation(receive);
+          return () => notify.mockReset();
+        },
+        onUnavailable: () => () => {},
+        onControlChanged: () => () => {},
+      };
+      const stop = createDesktopConversationAdapter(() => bridge).stream(sessionId, {
+        open: desktopReady,
+        event: () => {},
+        error: desktopError,
+      });
+      // Keep the simulated Desktop's reconnect loop active even while first
+      // snapshot acquisition fails. Don't reopen the component to manufacture recovery.
+      onTestFinished(stop);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(desktopError).toHaveBeenCalledOnce();
+    } else {
+      await expect(hub.subscribe(sessionId)).resolves.toMatchObject({
+        events: [{ type: "snapshot", payload: { live: { status: "running" } } }],
+      });
+      blocked = true;
+    }
+    const failuresBefore = reads.mock.calls.length;
+    for (const elapsed of [20_000, 30_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      await expect(hub.subscribe(sessionId)).rejects.toThrow("session-unavailable");
+      expect(await f.live(sessionId)).toMatchObject({ status: "running", turnId: started.turnId });
+      expect(f.writes.map(({ method }) => method)).toEqual(writesBeforeRead);
+      expect(f.launches()).toBe(1);
+    }
+    expect(reads.mock.calls.length - failuresBefore).toBeGreaterThanOrEqual(3);
+    if (when === "before subscription") {
+      expect(desktopError.mock.calls.length).toBeGreaterThan(3);
+      expect(desktopReady).not.toHaveBeenCalled();
+      expect(hub.hasSubscribers(sessionId)).toBe(false);
+    } else
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "snapshot",
+          payload: expect.objectContaining({
+            live: expect.objectContaining({
+              status: "outcome-unknown",
+              reason: "session-unavailable",
+            }),
+          }),
+        }),
+      );
+    expect(f.binding(sessionId)).toEqual(originalBinding);
+    expect(f.activeLease()).toEqual(originalLease);
+
+    // The synthetic fault lifts on its own. The same mounted view must recover
+    // before any new subscribe, restart, close or prompt is attempted.
+    blocked = false;
+    notify.mockClear();
+    const readsBeforeRecovery = reads.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reads.mock.calls.length - readsBeforeRecovery).toBeGreaterThan(0);
+    if (when === "before subscription") expect(desktopReady).toHaveBeenCalledOnce();
+    else
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "snapshot",
+          payload: expect.objectContaining({
+            live: expect.objectContaining({ status: "running", turnId: started.turnId }),
+          }),
+        }),
+      );
+    expect(f.writes.map(({ method }) => method)).toEqual(writesBeforeRead);
+    const stable = f.binding(sessionId);
+    await f.finishTurn(sessionId);
+    notify.mockClear();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "snapshot",
+        payload: expect.objectContaining({
+          items: expect.arrayContaining([
+            expect.objectContaining({ content: "Stored shared reply" }),
+          ]),
+        }),
+      }),
+    );
+    expect(f.binding(sessionId)).toEqual(stable);
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    expect(f.launches()).toBe(1);
+  },
+);
+
+async function expiredColdHistory() {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  const binding = f.binding(sessionId);
+  expect(f.confirmExit()).toBe(true);
+  const neighbor = await f.create();
+  const neighborId = f.nativeId(neighbor.sessionId);
+  const neighborTurn = (await f.live(neighbor.sessionId)).turnId;
+  const lease = f.activeLease();
+  const targetWrites = () =>
+    f.writes.filter(({ params }) => params.sessionId === nativeId).map(({ method }) => method);
+  const started = targetWrites().length;
+  const protectedWrites = () =>
+    f.writes.filter(
+      ({ method, params }) =>
+        method === "session/prompt" ||
+        (method?.startsWith("session/") && params.sessionId === neighborId),
+    );
+  const before = { protectedWrites: protectedWrites(), launches: f.launches() };
+  const read = () => f.readers.events({ sessionId, limit: 10 });
+  const held = f.holdNextLoad();
+  const first = read().catch((error: unknown) => error);
+  const late = await held;
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 20_000);
+  try {
+    f.reply(neighborId, "Neighbor continued during history timeout");
+    expect(await first).toBeInstanceOf(Error);
+  } finally {
+    clock.mockRestore();
+  }
+  let pulse = 0;
+  const pollNeighbor = async () => {
+    const marker = `Neighbor continues ${++pulse}`;
+    const progressed = Promise.withResolvers<void>();
+    f.publish.mockImplementation((id, type, payload) => {
+      if (id === neighbor.sessionId && type === "text-delta" && payload.text === marker)
+        progressed.resolve();
+    });
+    f.reply(neighborId, marker);
+    await progressed.promise;
+  };
+  const verifyNeighbor = async () => {
+    expect(await f.live(neighbor.sessionId)).toMatchObject({
+      status: "running",
+      turnId: neighborTurn,
+    });
+    expect(f.binding(sessionId)).toEqual(binding);
+    expect(f.activeLease()).toEqual(lease);
+    expect(f.launches()).toBe(before.launches);
+    expect(protectedWrites()).toEqual(before.protectedWrites);
+  };
+  if (binding.status !== "active") throw new Error("fixture has no binding");
+  const attempts = () =>
+    new AntigravityRecoveryLedger(f.web.dataDir)
+      .list({ bindingHostId: binding.binding.hostId })
+      .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status));
+  return {
+    f,
+    sessionId,
+    nativeId,
+    read,
+    late,
+    pollNeighbor,
+    verifyNeighbor,
+    attempts,
+    writes: () => targetWrites().slice(started),
+  };
+}
+
+it("can read a cold target again after its first native history load times out on a healthy shared root", async () => {
+  const { f, sessionId, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
+    await expiredColdHistory();
+  for (let retry = 0; retry < 3; retry++)
+    await expect(read()).rejects.toThrow("session-unavailable");
+  expect(writes()).toEqual(["session/load"]);
+  expect(attempts()).toEqual([]);
+  late(null);
+  await pollNeighbor();
+  await expect(read()).rejects.toThrow("session-unavailable");
+  expect(writes()).toEqual(["session/load"]);
+  // Once the mounted subscriber has hit closing, wait for its own retry loop.
+  // The late success settles the old RPC but is never published as history.
+  vi.useFakeTimers({
+    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+  });
+  const jitter = vi.spyOn(Math, "random").mockReturnValue(0);
+  const notify = vi.fn();
+  const hub = new SessionStreamHub(
+    (await f.live(sessionId)).runtimeBootId,
+    async () => ({
+      live: await f.live(sessionId),
+      ...snapshotHistoryFromPage(await read(), f.web.dataDir, sessionId),
+    }),
+    notify,
+  );
+  const received = vi.fn();
+  const connected = vi.fn();
+  const disconnected = vi.fn();
+  const bridge: DesktopConversationBridge = {
+    request: vi.fn(),
+    upload: vi.fn(),
+    subscribe: (id, cursor) =>
+      hub.subscribe(id, cursor) as ReturnType<DesktopConversationBridge["subscribe"]>,
+    unsubscribe: async (id) => {
+      hub.unsubscribe(id);
+    },
+    acknowledge: async () => {},
+    onEvent: (receive) => {
+      notify.mockImplementation(receive);
+      return () => notify.mockReset();
+    },
+    onUnavailable: () => () => {},
+    onControlChanged: () => () => {},
+  };
+  const stop = createDesktopConversationAdapter(() => bridge).stream(sessionId, {
+    open: connected,
+    event: received,
+    error: disconnected,
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disconnected).toHaveBeenCalledOnce();
+    expect(connected).not.toHaveBeenCalled();
+    late();
+    await pollNeighbor();
+    f.onNextClose(() => {
+      expect(attempts()).toEqual(["reserved"]);
+      return true;
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(connected).toHaveBeenCalledOnce();
+    expect(received).toHaveBeenCalledWith(
+      "session-event",
+      expect.stringContaining("Stored shared reply"),
+      expect.any(String),
+    );
+    expect(JSON.stringify(received.mock.calls)).not.toContain("Unconfirmed replay");
+    expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
+    expect(attempts()).toEqual(["closed"]);
+  } finally {
+    stop();
+    hub.close();
+    jitter.mockRestore();
+    vi.useRealTimers();
+  }
+  await verifyNeighbor();
+});
+
+it.each([
+  "ledger unavailable",
+  "different database",
+  "writer present",
+  "target dispatched",
+  "close unconfirmed",
+] as const)("keeps a timed-out cold history load fenced when %s", async (scenario) => {
+  const { f, nativeId, sessionId, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
+    await expiredColdHistory();
+  late();
+  await pollNeighbor();
+  if (scenario === "ledger unavailable")
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(() => {
+      throw new Error("injected ledger error");
+    });
+  if (scenario === "different database") f.replaceTrajectory(nativeId);
+  if (scenario === "writer present")
+    vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+      "session-open-elsewhere",
+    );
+  if (scenario === "target dispatched") {
+    const request = randomUUID();
+    claimManagedCommand(f.web.dataDir, request, sessionId, "held cold target", deviceId, {
+      operation: "send",
+    });
+    dispatchManagedCommand(f.web.dataDir, request);
+  }
+  if (scenario === "close unconfirmed") {
+    const held = f.holdNextClose();
+    const reading = read().catch((error: unknown) => error);
+    const confirm = await Promise.race([
+      held,
+      reading.then((error) => {
+        throw new Error("Read completed before close was sent", { cause: error });
+      }),
+    ]);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 20_000);
+    try {
+      f.reply(nativeId, "Expired history frame");
+      expect(await reading).toBeInstanceOf(Error);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(attempts()).toEqual(["unknown"]);
+    confirm();
+    await pollNeighbor();
+    await expect(read()).rejects.toThrow("control-outcome-unconfirmed");
+    expect(writes()).toEqual(["session/load", "session/close"]);
+  } else {
+    await expect(read()).rejects.toThrow(
+      {
+        "ledger unavailable": "control-outcome-unconfirmed",
+        "different database": "session-unavailable",
+        "writer present": "session-open-elsewhere",
+        "target dispatched": "control-outcome-unconfirmed",
+      }[scenario],
+    );
+    expect(attempts()).toEqual([]);
+    expect(writes()).toEqual(["session/load"]);
+  }
+  await verifyNeighbor();
 });
 
 it("does not detach a resident idle Worker on every subscription poll and rechecks native evidence", async () => {

@@ -1,10 +1,11 @@
-import { waitForAntigravityAttachment } from "./attachment-gate";
 import path from "node:path";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { finishDocument } from "../../session-document-providers";
 import type { SessionHistoryContext } from "../../sessions/history-provider";
 import { managedBindingHostId } from "../../sessions/managed-bindings";
+import { digest } from "../../sessions/worker-restart-budget";
+import { waitForAntigravityAttachment } from "./attachment-gate";
 import type { AntigravityBindingCatalog } from "./binding-catalog";
 import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
@@ -43,14 +44,11 @@ export function sharedAntigravityHistory(
     await waitForAntigravityAttachment(dataDir, store.id("antigravity", nativeId));
     const initial = source(nativeId, workspace);
     const revision = launchRevision?.();
+    const scope = ({ binding, version }: ReturnType<typeof source>) =>
+      digest([binding, version.cliDatabaseIdentity, revision]);
+    const coldScope = scope(initial);
     const verify = () => {
-      const { binding, version } = source(nativeId, workspace);
-      if (
-        launchRevision?.() !== revision ||
-        binding.createdAt !== initial.binding.createdAt ||
-        binding.slotId !== initial.binding.slotId ||
-        version.cliDatabaseIdentity !== initial.version.cliDatabaseIdentity
-      )
+      if (launchRevision?.() !== revision || scope(source(nativeId, workspace)) !== coldScope)
         throw new Error("session-unavailable");
     };
     const executable = antigravity.controlExecutable();
@@ -62,11 +60,15 @@ export function sharedAntigravityHistory(
       environment: { ...process.env, ...environment },
       launchRevision,
     });
+    const recover = antigravity.recoverColdHistory;
     const updates = await owner.history({
       nativeId,
       workspace: initial.session.workspace,
       slotId: initial.binding.slotId!,
       beforeDispatch: verify,
+      coldScope,
+      recover:
+        recover && ((lease, expired, close) => recover(initial.binding, lease, expired, close)),
     });
     verify();
     return { session: initial.session, updates };

@@ -1,3 +1,4 @@
+import type { ColdHistoryRecovery } from "./recovery-progress";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { traceAntigravityAdmission } from "./admission-trace";
 import { AntigravityLocalHistoryRequired, AntigravitySessions } from "./antigravity-sessions";
@@ -24,6 +25,7 @@ import {
 export { antigravityLocalRef };
 
 export class AntigravityHistory {
+  recoverColdHistory?: ColdHistoryRecovery;
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;
   #acpEnabled: boolean;

@@ -9,6 +9,7 @@ import { sortSessions } from "./session-catalog";
 import {
   isStaleCatalogRead,
   mergeCatalogSessions,
+  withoutCatalogReadScope,
   queuedSessionRead,
   sessionListOptions,
   sessionStatusOptions,
@@ -72,6 +73,13 @@ export function useSessionCatalog(
   const controller = useRef<AbortController | undefined>(undefined);
   const operation = useRef<Promise<void> | undefined>(undefined);
   const [completed, setCompleted] = useState({ key: "", workspaces: new Set<string>() });
+  const [snapshot, setSnapshot] = useState(() => ({
+    host,
+    runtimeRevision,
+    indexEnabled,
+    sessions: records as ConversationSessionSummary[],
+    usable: records.length > 0,
+  }));
   useEffect(() => {
     if (!indexEnabled) {
       advanceSessionQueryGeneration(client);
@@ -106,17 +114,17 @@ export function useSessionCatalog(
         .getQueryCache()
         .findAll({ queryKey: homeKeys.continuationsRoot() })) {
         const data = query.state.data;
-        if (Array.isArray(data))
-          query.setData(
-            data.map((session: unknown) =>
-              session && typeof session === "object" && "readState" in session
-                ? { ...session, readState: undefined }
-                : session,
-            ),
-            { updatedAt: query.state.dataUpdatedAt, manual: true },
-          );
-        query.setState({ error: null, status: data === undefined ? "pending" : "success" });
+        // setData runs structural sharing against the old reader's values and
+        // restores its activity time. Reset only list data, not status queries.
+        const list = query.queryKey.length === homeKeys.continuationsRoot().length + 1;
+        query.setState({
+          ...(list && Array.isArray(data) ? { data: data.map(withoutCatalogReadScope) } : {}),
+          error: null,
+          status: data === undefined ? "pending" : "success",
+        });
       }
+      // Partial reads also retain a separate copy outside the query cache.
+      setSnapshot((old) => ({ ...old, sessions: old.sessions.map(withoutCatalogReadScope) }));
     };
     if (!old) scrub(false);
     else if (old.identityKey !== current.identityKey) scrub();
@@ -333,13 +341,6 @@ export function useSessionCatalog(
   const incompleteSources = indexStatuses
     .filter((status) => status.freshness !== "fresh")
     .map((status) => ({ workspaceId: status.workspace_id, agent: status.agent }));
-  const [snapshot, setSnapshot] = useState(() => ({
-    host,
-    runtimeRevision,
-    indexEnabled,
-    sessions: records as ConversationSessionSummary[],
-    usable: records.length > 0,
-  }));
   const sameSnapshot =
     snapshot.host === host &&
     snapshot.runtimeRevision === runtimeRevision &&

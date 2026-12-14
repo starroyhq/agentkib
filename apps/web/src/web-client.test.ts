@@ -211,6 +211,51 @@ describe("catalog activity ordering", () => {
     }
   });
 
+  it("replays removal and recreation like separate updates, including the workspace gate", () => {
+    const before = [{ ...row, ...running, activityVersion: 45, updated_at: late }];
+    const replacement = decodePatch({ row: { ...delayedRow, title: "Replacement" } })!;
+    const changes = [
+      raised,
+      decodePatch({ removed: true })!,
+      decodePatch({ updatedAt: late })!,
+      decodePatch({ row: delayedRow })!,
+      replacement,
+      decodePatch({ auxiliary: true, updatedAt: late, title: "Old auxiliary" })!,
+      decodePatch({ title: "After recreation" })!,
+    ];
+    const pending = new Map();
+    for (const change of changes) rememberConversationCatalogPatch(pending, change);
+    const replay = { updates: [...pending.values()] };
+    for (const allowed of [true, false]) {
+      const apply = (rows: ConversationSessionSummary[], change: typeof raised) =>
+        applyConversationCatalogPatch(rows, change, (next, previous) => {
+          // Only the second live upsert can see a previous row, never the folded replay.
+          if (change === replacement && allowed) expect(previous).toEqual(delayedRow);
+          else expect(previous).toBeUndefined();
+          return allowed ? next : undefined;
+        });
+      const sequential = changes.reduce<ConversationSessionSummary[]>(apply, before);
+      expect(sequential).toEqual(allowed ? [{ ...delayedRow, title: "After recreation" }] : []);
+      expect(apply(before, replay)).toEqual(sequential);
+    }
+  });
+
+  it("limits field patches to their row class and allows an authoritative class change", () => {
+    for (const auxiliary of [true, false]) {
+      const current = [
+        { ...delayedRow, origin: auxiliary ? ("auxiliary" as const) : ("interactive" as const) },
+      ];
+      const wrongFields = decodePatch({ auxiliary: !auxiliary, updatedAt: late, title: "Wrong" })!;
+      expect(applyConversationCatalogPatch(current, wrongFields)).toBe(current);
+      const replacement = {
+        ...row,
+        origin: auxiliary ? ("interactive" as const) : ("auxiliary" as const),
+      };
+      const change = decodePatch({ auxiliary: !auxiliary, row: replacement })!;
+      expect(applyConversationCatalogPatch(current, change, (next) => next)).toEqual([replacement]);
+    }
+  });
+
   it("does not promote a whole-row timestamp to an unscoped field on replay", () => {
     const pending = new Map();
     rememberConversationCatalogPatch(pending, decodePatch({ row: { ...row, updated_at: late } })!);

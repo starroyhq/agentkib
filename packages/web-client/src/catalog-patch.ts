@@ -4,7 +4,12 @@ type Continuation = NonNullable<ConversationSessionSummary["continuation"]>;
 type ExternalTurn = NonNullable<ConversationSessionSummary["externalTurn"]>;
 type CatalogPatchRow = Omit<ConversationSessionSummary, "readState" | "pendingInteraction">;
 
+// Local replay metadata only. Folding a remove followed by an upsert must not
+// turn it into an in-place replacement of the row from a slow snapshot.
+const afterRemoval = Symbol("afterRemoval");
+
 interface CatalogUpdate {
+  [afterRemoval]?: true;
   sessionId: string;
   workspaceId: string;
   activityVersion?: number;
@@ -327,8 +332,19 @@ function updateActivityVersion(update: CatalogUpdate): number | undefined {
   return hasActivity(update) ? update.activityVersion : update.row?.activityVersion;
 }
 
-function coalesceCatalogUpdate(previous: CatalogUpdate | undefined, update: CatalogUpdate) {
-  if (!previous || update.removed || previous.removed) return update;
+function matchesRowClass(row: CatalogRow, update: CatalogUpdate) {
+  return update.auxiliary === undefined || update.auxiliary === (row.origin === "auxiliary");
+}
+
+function coalesceCatalogUpdate(
+  previous: CatalogUpdate | undefined,
+  update: CatalogUpdate,
+): CatalogUpdate {
+  if (!previous || update.removed) return update;
+  if (update.row && (previous.removed || previous[afterRemoval]))
+    update = { ...update, [afterRemoval]: true };
+  if (previous.removed) return update;
+  if (previous.row && !update.row && !matchesRowClass(previous.row, update)) return previous;
   if (
     (previous.row && update.row && previous.row.agent !== update.row.agent) ||
     (previous.auxiliary !== undefined &&
@@ -462,16 +478,19 @@ export function applyConversationCatalogPatch<T extends CatalogRow>(
       next.push(session);
       continue;
     }
+    if (update[afterRemoval]) {
+      // Leave the upsert for the scoped insertion pass, with no previous row.
+      changed = true;
+      continue;
+    }
     updates.delete(id);
     if (update.removed) {
       changed = true;
       continue;
     }
     const replacement = update.row ? projectRow?.(update.row, session) : undefined;
-    const patched = applyFields(
-      replacement ? preserveNewerCatalogActivity(session, replacement) : session,
-      update,
-    );
+    const current = replacement ? preserveNewerCatalogActivity(session, replacement) : session;
+    const patched = matchesRowClass(current, update) ? applyFields(current, update) : current;
     changed ||= patched !== session;
     next.push(patched);
   }

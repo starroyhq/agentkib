@@ -300,9 +300,13 @@ async function fixture({
       backend.rpc("control.receipt", { requestId, deviceId: host.deviceId }),
 runtimeReceipt: (requestId: string, deviceId = host.deviceId) =>
       backend.rpc("control.receipt", { requestId, deviceId }),
-    async restart({ disableQueueUploads = false } = {}) {
+    async restart({
+      disableQueueUploads = false,
+      afterClose,
+    }: { disableQueueUploads?: boolean; afterClose?: () => void } = {}) {
       await host.dispose();
       await backend.close();
+      afterClose?.();
       if (disableQueueUploads) delete environment.AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS;
       backend = await startBackend({
         data,
@@ -494,6 +498,10 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["queue-add", "missing-request"],
     ["send", "missing-request"],
     ["queue-add", "empty-request-ids"],
+    ["queue-add", "damaged-withdrawal"],
+    ["queue-add", "missing-references-restart-sweep"],
+    ["queue-add", "missing-references-restart-manual"],
+    ["queue-add", "missing-references-restart-session"],
     ["queue-add", "changed-on-load"],
     ["send", "changed-on-load"],
     ["send", "changed-at-write"],
@@ -646,6 +654,87 @@ const unconfirmed =
       };
       if (state === "missing-request") rmSync(join(f.attachmentsDir, "requests.json"));
       if (state === "empty-request-ids") await damageRequest();
+      if (state === "damaged-withdrawal") {
+        const requestPath = join(f.attachmentsDir, "requests.json");
+        const intact = readFileSync(requestPath, "utf8");
+        await damageRequest();
+        const withdraw = async () =>
+          f.http("/managed/action", {
+            sessionId,
+            bootId,
+            expectedRevision: (await f.live()).body.revision,
+            requestId: randomUUID(),
+            operation: "queue-delete",
+            agent: "devin",
+            queuedSubmissionId: id,
+          });
+        expect(await withdraw()).toMatchObject({
+          status: 409,
+          body: { controlOutcome: "not-dispatched", error: "attachment-changed" },
+        });
+        expect((await queue()).body.data).toMatchObject([{ id, hasAttachments: true }]);
+        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
+          completionObserved: false,
+        });
+        writeFileSync(requestPath, intact);
+        expect(await withdraw()).toMatchObject({ status: 200 });
+        expect((await queue()).body.data).toEqual([]);
+        expect(prompts()).toHaveLength(1);
+        return;
+      }
+      if (state.startsWith("missing-references-restart-")) {
+        const restarted = await f.restart({
+          disableQueueUploads: true,
+          afterClose: () => {
+            const ledger = new DatabaseSync(join(f.data, "codex-managed", "executions.sqlite"));
+            try {
+              const row = ledger
+                .prepare(
+                  "SELECT session_id, record FROM claude_host_states WHERE session_id LIKE ?",
+                )
+                .get(`serial-session-queue:${sessionId}:%`)!;
+              const scope = JSON.parse(String(row.record));
+              const work = scope.work.find((item: { id: string }) => item.id === id);
+              expect(work).toMatchObject({ status: "pending", requiresAttachments: true });
+              work.input = [{ type: "text", text: "Next" }];
+              ledger
+                .prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?")
+                .run(JSON.stringify(scope), row.session_id);
+            } finally {
+              ledger.close();
+            }
+            rmSync(join(f.attachmentsDir, "requests.json"));
+          },
+        });
+        const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
+        expect(cap.status).toBe(200);
+        expect((cap.body.features as Record<string, unknown>)["queue-add"]).not.toHaveProperty(
+          "attachmentKinds",
+        );
+        const guarded = new AttachmentStore(f.attachmentsDir, () =>
+          readQueuedUploadCustody(f.data),
+        );
+        if (state.endsWith("-sweep")) {
+          const clock = vi
+            .spyOn(Date, "now")
+            .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
+          try {
+            await guarded.list("other-device", "other-session");
+          } finally {
+            clock.mockRestore();
+          }
+        } else if (state.endsWith("-manual")) {
+          await expect(
+            guarded.remove(f.deviceId, sessionId, upload.body.id, upload.body.version),
+          ).rejects.toThrow("attachment_in_use");
+        } else {
+          const cleanup = await guarded.captureSessionRemoval(sessionId);
+          expect(await cleanup()).toBe(0);
+        }
+        expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+        expect(prompts()).toHaveLength(1);
+        return;
+      }
       if (state === "changed-on-load") writeFileSync(f.hold + ".edit", file);
       if (state === "changed-at-write") {
         const prompt = AntigravityAcp.prototype.prompt;

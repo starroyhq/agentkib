@@ -170,6 +170,13 @@ export function checkedQueuedAcpPrompt(input: unknown) {
   );
 }
 
+/** This is the existing on-disk pin fingerprint for ACP queue input. */
+export function queuedAcpUploadFingerprint(ids: readonly string[], text: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ ids, text, agent: "acp" }))
+    .digest("hex");
+}
+
 export type QueuedAcpDispatch = {
   readonly root: string;
   verify(input: unknown[]): void;

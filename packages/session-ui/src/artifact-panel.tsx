@@ -115,7 +115,7 @@ export function ArtifactPanel({
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [present, setPresent] = useState(open);
+  const [present, setPresent] = useState(false);
   const [wide, setWide] = useState(
     () => window.matchMedia?.("(min-width: 1280px)")?.matches === true,
   );
@@ -123,8 +123,9 @@ export function ArtifactPanel({
   const isFilePanel = !alternate;
   useLayoutEffect(() => {
     // Activity selection has its own lifetime. Closing it must not flash the file tab.
-    if (open) setPresent(isFilePanel);
-  }, [isFilePanel, open]);
+    // A sheet first mounted closed has no exit animation to release its width.
+    if (open && host) setPresent(isFilePanel);
+  }, [host, isFilePanel, open]);
   useEffect(() => {
     const query = window.matchMedia?.("(min-width: 1280px)");
     if (!query) return;

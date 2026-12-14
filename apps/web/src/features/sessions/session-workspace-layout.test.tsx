@@ -1,5 +1,5 @@
 import type { SessionActivity } from "@agentkib/web-client";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import { SessionWorkspace } from "./session-workspace";
@@ -107,7 +107,7 @@ describe("workspace navigation", () => {
     expect(screen.getByRole("button", { name: dictionaries["zh-CN"].send })).toBeDisabled();
   });
 
-  it("clears the file panel on host-selected session changes", async () => {
+  it("keeps the panel for the next session only once its route matches the selection", () => {
     fixture.pathname = "/sessions/s";
     fixture.selected = "s";
     const view = render(<SessionWorkspace />);
@@ -115,7 +115,35 @@ describe("workspace navigation", () => {
     expect(screen.getByTestId("panels")).toHaveTextContent("files-open");
     fixture.selected = "other";
     view.rerender(<SessionWorkspace />);
-    await waitFor(() => expect(screen.getByTestId("panels")).toHaveTextContent("files-closed"));
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-closed");
+    fixture.pathname = "/sessions/other";
+    fixture.agent = "antigravity";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-open");
+    expect(screen.getByRole("button", { name: "文件与产物" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    fixture.pathname = "/sessions/s";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-closed");
+    fixture.selected = "s";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-open");
+  });
+  it.each(["new", "home", "revoked"])("does not reopen an old file panel after %s", (next) => {
+    fixture.pathname = "/sessions/s";
+    fixture.selected = "s";
+    const view = render(<SessionWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "文件与产物" }));
+    if (next === "revoked") fixture.files = false;
+    else fixture.pathname = next === "new" ? "/sessions/new" : "/sessions";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-closed");
+    fixture.files = true;
+    fixture.pathname = "/sessions/s";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.getByTestId("panels")).toHaveTextContent("files-closed");
   });
   it("does not expose file browsing without the existing permission", () => {
     fixture.pathname = "/sessions/s";

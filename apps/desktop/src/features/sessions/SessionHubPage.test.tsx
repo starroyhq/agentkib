@@ -260,8 +260,10 @@ describe("SessionHubPage", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
     hub = { ...hub, selected: readable, selectedWorkspace: workspace };
     render(sessionSurface());
+    expect(screen.getByTestId("desktop-conversation")).toBeVisible();
     fireEvent.keyDown(window, { key: "n", ctrlKey: true });
     expect(screen.getByTestId("new-session")).toBeVisible();
+    expect(screen.queryByTestId("desktop-conversation")).toBeNull();
     expect(useSessionViewStore.getState().creatingFrom).toEqual({
       workspaceId: workspace.id,
       agent: "codex",
@@ -525,6 +527,13 @@ describe("SessionHubPage", () => {
       online: false,
       last_synced_at: "2026-09-07T00:00:00Z",
     };
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub = { ...hub, selected: readable, selectedWorkspace: workspace };
+    const view = render(sessionSurface());
+    expect(screen.getByTestId("desktop-conversation")).toBeVisible();
+    expect(api.sessionSourceCapability).toHaveBeenCalledExactlyOnceWith(readable.id);
+    vi.mocked(api.sessionSourceCapability).mockClear();
+
     const selected = { ...readable, id: "remote-session", remote };
     hub = { ...hub, localEnabled: false, selected, selectedWorkspace: { ...workspace, remote } };
     vi.mocked(readRemoteHistory).mockResolvedValue({
@@ -539,8 +548,9 @@ describe("SessionHubPage", () => {
       ],
       warnings: [],
     });
-    render(sessionSurface());
+    view.rerender(sessionSurface());
     expect(await screen.findByText("Cached remote history")).toBeTruthy();
+    expect(screen.queryByTestId("desktop-conversation")).toBeNull();
     expect(readRemoteHistory).toHaveBeenCalledWith(selected);
     expect(api.sessionEvents).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: tr("handoff.create") })).toBeNull();

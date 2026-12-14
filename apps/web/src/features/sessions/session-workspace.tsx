@@ -83,7 +83,11 @@ function WorkspaceShell() {
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
   const inDetail = creating || reading;
   const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
-  const [filesOpen, setFilesOpen] = useState(false);
+  const [filesRequested, setFilesOpen] = useState(false);
+  const canShowFiles = reading && !!selected && !!access?.device?.files;
+  // Navigation and selection can arrive in either order.
+  const filesOpen =
+    filesRequested && canShowFiles && pathname === `/sessions/${encodeURIComponent(selected)}`;
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
   const [logoutOpen, setLogoutOpen] = useState(false);
@@ -155,7 +159,9 @@ function WorkspaceShell() {
     };
   }, []);
   useEffect(() => {
-    setFilesOpen(false);
+    if (!canShowFiles) setFilesOpen(false);
+  }, [canShowFiles]);
+  useEffect(() => {
     setActionsOpen(!!selected && requestedActions.current === selected);
     requestedActions.current = undefined;
   }, [selected]);

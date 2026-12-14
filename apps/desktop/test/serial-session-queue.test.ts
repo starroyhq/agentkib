@@ -110,6 +110,7 @@ async function fixture(
       undefined,
       codex,
       () => reportAuthority,
+      { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" },
     );
   const queue = open("boot");
   const control =

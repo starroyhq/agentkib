@@ -157,6 +157,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         CODEX_HOME: join(home, ".codex"),
         PATH: root,
         AGENTKIB_ENABLE_ANTIGRAVITY_ACP: enableAcp ? "1" : "0",
+        AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1",
         AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
       },
       indexSessions: true,

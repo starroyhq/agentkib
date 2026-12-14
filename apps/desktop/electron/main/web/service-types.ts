@@ -259,6 +259,7 @@ export interface WebAccessOptions {
   conversationHub?: ConversationHub;
   desktopOrigin?: string;
   dataDir: string;
+  runtimeDataDir?: string;
   staticDir: string;
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scopeShadow?: SessionScopeShadow;

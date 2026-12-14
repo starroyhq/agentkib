@@ -91,6 +91,10 @@ import {
   waitForSessionRead,
   watchForPendingApproval,
   type SessionRefresh,
+  type RefreshTrigger,
+  type RefreshFlight,
+  type DeferredRefresh,
+  observeAcceptedTurn,
 } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
@@ -352,6 +356,7 @@ export function useSessionController<Words extends ControllerWords>(
   const liveValue = useRef<Live | undefined>(undefined);
   const approvalRetry = useRef<ReturnType<typeof watchForPendingApproval>>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
+  const refreshFlight = useRef<RefreshFlight>(undefined);
   const committedModel = useRef<CommittedSettings>(undefined);
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
@@ -378,7 +383,10 @@ export function useSessionController<Words extends ControllerWords>(
       liveValue.current = next;
       publishLive(next);
       if (!next) approvalRetry.current = undefined;
-      else if (!observationOnly) approvalRetry.current?.(next);
+      else if (!observationOnly) {
+        approvalRetry.current?.(next);
+        refreshFlight.current?.observeTurn?.(next);
+      }
       retention?.publishLive(canRetainPage() ? (display ?? next) : undefined);
     },
     [client, canRetainPage, retention, sessionImages],
@@ -615,16 +623,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readinessEpoch = useRef(0);
   const refreshWake = useRef(0);
   const readContention = useRef({ version: 0, wake: 0 });
-  const refreshFlight = useRef<{ generation: number; readiness: number } | undefined>(undefined);
-  const deferredRefresh = useRef<
-    | {
-        generation: number;
-        readiness: number;
-        sessionId: string;
-        resume: () => void;
-      }
-    | undefined
-  >(undefined);
+  const deferredRefresh = useRef<DeferredRefresh>(undefined);
   const resumeDeferredRefresh = useCallback(() => {
     const pending = deferredRefresh.current;
     if (!pending) return;
@@ -1188,13 +1187,13 @@ export function useSessionController<Words extends ControllerWords>(
       preserveHistory = false,
       initial = false,
       signal?: AbortSignal,
-      approvalTrigger?: Live,
+      { followUp, approvalTrigger }: RefreshTrigger = {},
     ): Promise<void> {
       if (signal?.aborted) return;
       approvalRetry.current = undefined;
       const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
       const restart = (keepHistory: boolean) =>
-        refreshCurrent(manual, keepHistory, false, signal, approvalTrigger);
+        refreshCurrent(manual, keepHistory, false, signal, { approvalTrigger });
       if (!desktop) setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
       if (manual) {
         setPairingError(undefined);
@@ -1205,7 +1204,7 @@ export function useSessionController<Words extends ControllerWords>(
       const epoch = ++readinessEpoch.current;
       const wake = refreshWake.current;
       const contention = readContention.current.version;
-      const flight = { generation: g, readiness: epoch };
+      const flight: RefreshFlight = { generation: g, readiness: epoch };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
       // The full refresh owns the fence even when an access notification supersedes its read.
@@ -1310,6 +1309,22 @@ export function useSessionController<Words extends ControllerWords>(
             if (restoreAnchor) restoreAnchor();
             return historyRead;
           });
+          const ownsRefresh = () =>
+            g === generation.current &&
+            epoch === readinessEpoch.current &&
+            selection.current === id &&
+            contention === readContention.current.version &&
+            historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
+            refreshRequired.current;
+          if (followUp && ownsRefresh()) {
+            observeAcceptedTurn(flight, liveAtRead, followUp, () => {
+              if (!ownsRefresh() || !streamReady.current || controlReconciliationPending.current)
+                return false;
+              refreshRequired.current = false;
+              setControlReady(true);
+              return true;
+            });
+          }
           const readingLive = signal ? client.live(id, signal) : client.live(id);
           const [historyRead, state] = await wait(readHistoryAndLive(historyPromise, readingLive));
           if (g !== generation.current || selection.current !== id) return;
@@ -1332,15 +1347,8 @@ export function useSessionController<Words extends ControllerWords>(
             if (!approvalTrigger && epoch === readinessEpoch.current) {
               approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
                 approvalRetry.current = undefined;
-                if (
-                  g === generation.current &&
-                  epoch === readinessEpoch.current &&
-                  selection.current === id &&
-                  contention === readContention.current.version &&
-                  historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
-                  refreshRequired.current
-                )
-                  void refreshCurrent(false, true, false, signal, trigger);
+                if (ownsRefresh())
+                  void refreshCurrent(false, true, false, signal, { approvalTrigger: trigger });
               });
               // The stream may have overtaken either of the two reads.
               approvalRetry.current?.(controlProjection.current);
@@ -1359,7 +1367,7 @@ export function useSessionController<Words extends ControllerWords>(
             return;
           if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
-            setLive(state);
+            if (!flight.supersedes?.(state)) setLive(state);
           }
           if (manual && !streamReady.current && next.protocolVersion === 2) renewStream();
         }

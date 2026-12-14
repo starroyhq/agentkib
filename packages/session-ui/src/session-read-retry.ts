@@ -130,11 +130,68 @@ export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSig
   }
 }
 
+export async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(undefined);
+      abort.abort();
+    }, 4000);
+  });
+  try {
+    return await Promise.race([read(abort.signal), deadline]);
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 401 || error.status === 403 || error.code === "access_changed")
+    )
+      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type RefreshScope = { generation: number; readiness: number };
+export type DeferredRefresh = RefreshScope & { sessionId: string; resume: () => void };
+export type RefreshFlight = RefreshScope & {
+  observeTurn?: (state: Live) => void;
+  supersedes?: (state: Live) => boolean;
+};
+export type RefreshTrigger = {
+  followUp?: (state: Live) => boolean;
+  approvalTrigger?: Live;
+};
+
+// A stream state can precede both the ack and the start of its refresh.
+// Only a confirmed turn can supersede an older idle read of the same runtime.
+export function observeAcceptedTurn(
+  flight: RefreshFlight,
+  current: Live | undefined,
+  matches: (state: Live) => boolean,
+  release: () => boolean,
+) {
+  flight.observeTurn = (state) => {
+    if (!matches(state) || !release()) return;
+    flight.observeTurn = undefined;
+    flight.supersedes = (read) =>
+      read.runtimeBootId === state.runtimeBootId &&
+      read.executionMode === state.executionMode &&
+      read.status === "idle" &&
+      read.sendEnabled &&
+      !read.ownershipReason &&
+      read.revision < state.revision;
+  };
+  if (current) flight.observeTurn(current);
+}
+
 export type SessionRefresh = (
   manual?: boolean,
   preserveHistory?: boolean,
   initial?: boolean,
   signal?: AbortSignal,
+  trigger?: RefreshTrigger,
 ) => Promise<void>;
 
 export function refreshRefusedSend(refresh: SessionRefresh) {

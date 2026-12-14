@@ -59,7 +59,18 @@ const quote: ResolvedHistoryReference = {
 beforeEach(() => sessionStorage.clear());
 afterEach(cleanup);
 
-type Accepted = { status: "accepted" };
+type Accepted =
+  | { status: "accepted" }
+  | {
+      accepted: true;
+      controlOutcome: "accepted";
+      completed: false;
+      status?: "queued";
+      nativeMessageId?: string | null;
+      requestId: string;
+      sessionId: string;
+      runtimeBootId: string;
+    };
 
 async function open(
   scenario: Scenario,
@@ -294,12 +305,12 @@ async function open(
       };
       return { entered: entered.promise, release: leave.resolve };
     },
-    steer() {
+    steer(turnId = "turn-shown") {
       return view.result.current.runSessionAction(
         "steer",
         {
           text: draft,
-          turnId: "turn-shown",
+          turnId,
           attachmentIds: [attachment],
           historyReferences: [quote.reference],
           resourceIds: ["workspace-file"],
@@ -308,6 +319,11 @@ async function open(
       );
     },
     publishLive: (patch: Partial<Live>) => emitLive!(patch),
+    holdNextLiveRead() {
+      const gate = deferred<void>();
+      holdLive = gate.promise;
+      return gate.resolve;
+    },
     startControlRead() {
       const gate = deferred<void>();
       holdLive = gate.promise;
@@ -372,6 +388,188 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+function managedAck(requestId: string) {
+  return {
+    accepted: true,
+    completed: false,
+    controlOutcome: "accepted",
+    requestId,
+    sessionId: "session",
+    runtimeBootId: "runtime",
+  } as const;
+}
+
+function runningTurn(turnId: string): Partial<Live> {
+  return {
+    status: "running",
+    turnId,
+    revision: nextRevision.shown.revision + 1,
+    sendEnabled: false,
+    stopEnabled: true,
+  };
+}
+
+it.each(["running", "idle", "refused"] as const)(
+  "offers the current Claude follow-up after the first reply even when a live read stalls (%s)",
+  async (phase) => {
+    const nativeInputs: string[] = [];
+    const firstAck = deferred<Accepted>();
+    const host = await open(
+      nextRevision,
+      async (attempt) => {
+        if (attempt > 1 && phase === "refused")
+          throw new ApiError(409, "operation_busy", "not-dispatched");
+        nativeInputs.push(host.writes[attempt - 1]!.text);
+        return attempt === 1 ? firstAck.promise : { status: "accepted" };
+      },
+      undefined,
+      async () => {
+        nativeInputs.push(host.steers.at(-1)!.text);
+        return { status: "accepted" };
+      },
+    );
+    const releaseRead = host.holdNextLiveRead();
+    try {
+      act(() => host.view.result.current.setMessage("First turn"));
+      await act(async () => {
+        const first = host.send();
+        expect(host.writes).toHaveLength(1);
+        firstAck.resolve(managedAck(host.writes[0]!.requestId));
+        await first;
+      });
+      expect(host.calls).toContain("live");
+      expect(host.view.result.current.controlReady).toBe(false);
+      // The managed runner opens the turn with the send request UUID.
+      const turnId = host.writes[0]!.requestId;
+      act(() => host.publishLive(runningTurn(turnId)));
+      await waitFor(() =>
+        expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+      );
+      act(() => {
+        host.view.result.current.setMessage(draft);
+        host.publishItem({
+          id: "reply-visible",
+          kind: "agent-message",
+          content: "First reply",
+          turn_id: turnId,
+          attachment_count: 0,
+          truncated: false,
+        });
+        if (phase !== "running")
+          host.publishLive({
+            status: "idle",
+            revision: nextRevision.shown.revision + 2,
+            sendEnabled: true,
+            stopEnabled: false,
+          });
+      });
+      const snapshot = host.view.result.current;
+      expect(snapshot.page?.events.find(({ id }) => id === "reply-visible")?.content).toBe(
+        "First reply",
+      );
+      expect(snapshot.busy).toBe(false);
+      expect(snapshot.controlReady).toBe(true);
+      expect(snapshot.canSend).toBe(phase !== "running");
+      expect(nativeInputs).toEqual(["First turn"]);
+      await act(async () => {
+        if (phase === "running") await host.steer(turnId);
+        else await host.send();
+      });
+      expect(host.writes).toHaveLength(phase === "running" ? 1 : 2);
+      expect(host.steers).toHaveLength(phase === "running" ? 1 : 0);
+      expect(host.queueAppends).toHaveLength(0);
+      if (phase === "running")
+        expect(host.steers[0]).toMatchObject({ text: draft, turnId, attachmentIds: [attachment] });
+      else expect(host.writes[1]).toMatchObject({ text: draft, attachmentIds: [attachment] });
+      expect(nativeInputs).toEqual(phase === "refused" ? ["First turn"] : ["First turn", draft]);
+      expect(host.view.result.current.message).toBe(phase === "refused" ? draft : "");
+    } finally {
+      await act(async () => releaseRead());
+    }
+  },
+);
+
+it("keeps a verified Claude follow-up when the stream beats the ack and a late read lags", async () => {
+  const ack = deferred<Accepted>();
+  const host = await open(nextRevision, () => ack.promise);
+  const releaseRead = host.holdNextLiveRead();
+  try {
+    await act(async () => {
+      const first = host.send();
+      const { requestId } = host.writes[0]!;
+      host.publishLive({ ...runningTurn(requestId), revision: nextRevision.shown.revision + 2 });
+      ack.resolve(managedAck(requestId));
+      await first;
+    });
+    expect(host.calls).toContain("live");
+    expect(host.view.result.current.controlReady).toBe(true);
+    host.setHostLive({ status: "idle", sendEnabled: true, turnId: undefined });
+    await act(async () => releaseRead());
+    expect(host.view.result.current.live?.turnId).toBe(host.writes[0]!.requestId);
+    expect(host.view.result.current.canSend).toBe(false);
+  } finally {
+    await act(async () => releaseRead());
+  }
+});
+
+it.each([
+  "other turn",
+  "other owner",
+  "other session",
+  "same revision",
+  "null native ID",
+  "other native ID",
+  "other request",
+  "other boot",
+  "queued",
+  "control change",
+] as const)("does not clear an unverified Claude follow-up fence (%s)", async (scenario) => {
+  const ack = deferred<Accepted>();
+  const host = await open(nextRevision, () => ack.promise);
+  const releaseRead = host.holdNextLiveRead();
+  let releaseControl: (() => void) | undefined;
+  try {
+    await act(async () => {
+      const first = host.send();
+      const { requestId } = host.writes[0]!;
+      ack.resolve({
+        ...managedAck(scenario === "other request" ? "another" : requestId),
+        ...(scenario === "null native ID" && { nativeMessageId: null }),
+        ...(scenario === "other native ID" && { nativeMessageId: "another" }),
+        ...(scenario === "queued" && { status: "queued" as const }),
+        ...(scenario === "other session" && { sessionId: "another" }),
+        ...(scenario === "other boot" && { runtimeBootId: "another" }),
+      });
+      await first;
+    });
+    expect(host.calls).toContain("live");
+    const turnId = scenario === "other turn" ? "unrelated" : host.writes[0]!.requestId;
+    act(() => {
+      if (scenario === "control change") releaseControl = host.startControlRead();
+      host.publishLive({
+        ...runningTurn(turnId),
+        ...(scenario === "other owner" && { executionLocation: "external" as const }),
+        ...(scenario === "same revision" && { revision: nextRevision.shown.revision }),
+      });
+      host.view.result.current.setMessage(draft);
+    });
+    await waitFor(() =>
+      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+    );
+    expect(host.view.result.current.controlReady).toBe(false);
+    await act(async () => {
+      await host.steer(turnId);
+    });
+    expect(host.steers).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
+  } finally {
+    await act(async () => {
+      releaseControl?.();
+      releaseRead();
+    });
+  }
+});
 
 it.each([
   { state: "ended", supported: true, refusal: false, sends: 1, steers: 0 },

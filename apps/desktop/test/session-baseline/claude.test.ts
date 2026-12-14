@@ -632,9 +632,16 @@ describe.skipIf(process.platform === "win32")(
       const sessionId = await create();
       const sent = await control(sessionId, "/send", "send", { text: "Initial text" });
       const running = await live(sessionId);
+      expect(sent.response.body).toMatchObject({
+        controlOutcome: "accepted",
+        runtimeBootId: running.runtimeBootId,
+      });
       expect(running).toMatchObject({
         status: "running",
-        turnId: expect.any(String),
+        turnId: sent.requestId,
+        sendAdmissionVersion: 1,
+        execution: { owner: "agentkib" },
+        sendEnabled: false,
         stopEnabled: true,
       });
       await control(sessionId, "/managed/action", "steer", {

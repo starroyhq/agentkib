@@ -3,6 +3,7 @@ import {
   REMOTE_ERROR_CODES,
   type Access,
   type ApiError,
+  type ControlReceipt,
   type Live,
   type SessionAction,
   type SessionCapabilities,
@@ -145,6 +146,47 @@ export function hostAdmitsManagedSend(access: Access | undefined, live: Live | u
     live?.executionMode === "claude-managed" &&
     (live.sendAdmissionVersion ?? 0) >= 1
   );
+}
+
+// Managed Claude opens the native turn with the request UUID. A direct ack
+// can omit the native message ID, so require the matching live turn itself.
+export function admittedSendTurn(
+  ack: Extract<ControlReceipt, { found: true; sessionId: string }>["ack"],
+  sent: Live,
+  requestId: string,
+  stillCurrent: () => boolean,
+) {
+  if (
+    !sent.runtimeBootId ||
+    ack?.accepted !== true ||
+    ack.completed !== false ||
+    !("controlOutcome" in ack) ||
+    ack.controlOutcome !== "accepted" ||
+    ack.requestId !== requestId ||
+    ack.sessionId !== sent.sessionId ||
+    !("runtimeBootId" in ack) ||
+    ack.runtimeBootId !== sent.runtimeBootId ||
+    ack.queuedSubmission ||
+    ack.status === "queued" ||
+    (ack.nativeMessageId !== undefined && ack.nativeMessageId !== requestId)
+  )
+    return;
+  return (state: Live) =>
+    state.sessionId === sent.sessionId &&
+    state.runtimeBootId === sent.runtimeBootId &&
+    state.executionMode === sent.executionMode &&
+    state.turnId === requestId &&
+    (state.sendAdmissionVersion ?? 0) >= 1 &&
+    Number.isSafeInteger(state.revision) &&
+    state.revision > sent.revision &&
+    state.status === "running" &&
+    state.sendEnabled === false &&
+    !state.ownershipReason &&
+    (state.executionLocation == null || state.executionLocation === "agentkib") &&
+    !state.cancelling &&
+    !state.reconciliation &&
+    (state.execution == null || state.execution.owner === "agentkib") &&
+    stillCurrent();
 }
 
 export function steerTurnEnded(previous: Live, next: Live | undefined, turnId?: string) {

@@ -42,9 +42,15 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
+import {
+  readBeforeSend,
+  refreshRefusedSend,
+  retryBusyRead,
+  type SessionRefresh,
+} from "./session-read-retry";
 import {
   hostAdmitsManagedSend,
+  admittedSendTurn,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -616,29 +622,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     },
   ) => void;
   readPending: (scope: string) => Pending[];
-}
-
-async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
-  const abort = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => {
-      resolve(undefined);
-      abort.abort();
-    }, 4000);
-  });
-  try {
-    return await Promise.race([read(abort.signal), deadline]);
-  } catch (error) {
-    if (
-      error instanceof ApiError &&
-      (error.status === 401 || error.status === 403 || error.code === "access_changed")
-    )
-      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
-    return undefined;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
@@ -1390,8 +1373,27 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       setModal(undefined);
       if (kind === "send" && command === undefined) {
-        // Refresh still owns control readiness. A slow history read must not own the editor.
-        const reading = refresh().catch((error) => fail(error, g));
+        const followUp =
+          hostAdmission &&
+          prompt === undefined &&
+          canRetainPreview &&
+          !isQueuedSendAcknowledgement(result) &&
+          mutating.current === "send" &&
+          streamReady.current &&
+          controlReadyRef.current &&
+          !controlReconciliationPending.current &&
+          !refreshRequired.current &&
+          stillCurrent()
+            ? admittedSendTurn(
+                result,
+                live,
+                requestId,
+                () => stillCurrent() && hostAdmitsManagedSend(accessRef.current, liveValue.current),
+              )
+            : undefined;
+        const reading = refresh(false, false, false, undefined, { followUp }).catch((error) =>
+          fail(error, g),
+        );
         if (transient && !hostQueued && result?.nativeMessageId !== null) {
           const accepted = { ...transient, sessionId: id, sending: false };
           refreshingPreview = true;

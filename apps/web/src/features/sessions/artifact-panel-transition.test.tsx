@@ -87,6 +87,7 @@ function mockDockMotion(reduced = false) {
     playState: string;
     cancel: () => void;
     finish: () => void;
+    effect: { setKeyframes: (frames: PropertyIndexedKeyframes) => void };
   }[] = [];
   Object.defineProperty(HTMLElement.prototype, "animate", {
     configurable: true,
@@ -111,6 +112,11 @@ function mockDockMotion(reduced = false) {
           motion.playState = "idle";
         }),
         finish: vi.fn(),
+        effect: {
+          setKeyframes: vi.fn((frames: PropertyIndexedKeyframes) => {
+            motion.frames = frames;
+          }),
+        },
       };
       slides.push(motion);
       return motion;
@@ -189,16 +195,23 @@ it("moves the dock once, even if the file list arrives mid-slide, and keeps it u
 });
 
 function observeDockWidths() {
-  const listeners = new Map<ResizeObserver, (width: number) => void>();
+  const listeners = new Map<ResizeObserver, (targetId: string, width: number) => void>();
   vi.stubGlobal(
     "ResizeObserver",
     class extends ResizeObserver {
+      readonly targets = new Set<Element>();
+
       constructor(readonly notify: ResizeObserverCallback) {
         super(notify);
       }
+
       override observe(target: Element) {
-        if (target.id !== "conversation-files") return;
-        listeners.set(this, (width) => {
+        this.targets.add(target);
+        listeners.set(this, (targetId, width) => {
+          const target = [...this.targets].find((element) =>
+            targetId === "group" ? element.hasAttribute("data-group") : element.id === targetId,
+          );
+          if (!target) return;
           const size = [{ inlineSize: width, blockSize: 800 }];
           this.notify(
             [
@@ -214,12 +227,18 @@ function observeDockWidths() {
           );
         });
       }
+
       override disconnect() {
+        this.targets.clear();
         listeners.delete(this);
       }
     },
   );
-  return (width: number) => act(() => listeners.forEach((notify) => notify(width)));
+  const resize = (targetId: string, width: number) =>
+    act(() => listeners.forEach((notify) => notify(targetId, width)));
+  return Object.assign((width: number) => resize("conversation-files", width), {
+    stage: (width: number) => resize("group", width),
+  });
 }
 
 it.each([
@@ -312,9 +331,14 @@ it.each([
   { before: 999, after: 1447, step: 160 },
   { before: 1447, after: 999, step: 140 },
   { before: 1447, after: 999, step: 380 },
+  { before: 1447, after: 999, step: 380, resizeDuring: 1447 },
+  { before: 1447, after: 999, step: 380, reverseAfter: 1447 },
+  // Returning to the same stage can produce the library's last reported percentage.
+  { before: 999, after: 1447, step: 160, resizeDuring: 999 },
+  { before: 999, after: 1447, step: 160, resizeDuring: 899 },
 ])(
-  "fits a reopened dock to the same pixel width used by its animation ($before to $after)",
-  ({ before, after, step }) => {
+  "fits a reopened dock to the same width used by its animation ($before to $after, mid-travel $resizeDuring, reversal $reverseAfter)",
+  async ({ before, after, step, resizeDuring, reverseAfter }) => {
     let available = before;
     const resize = observeDockWidths();
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
@@ -360,20 +384,44 @@ it.each([
     expect(column()).toBeNull();
     available = after;
     update(true);
-    const target = Math.min(preferred, available * 0.6, available - 420);
+    let target = Math.min(preferred, available * 0.6, available - 420);
     const motion = slides[2];
-    const expanded = `${target}px`;
-    expect(motion.frames).toMatchObject({
-      maxWidth: ["0px", expanded],
-      "--artifact-slide-width": [expanded, expanded],
-    });
-    // The library rounds the stored percentage before converting it to pixels.
-    expect(Math.abs(layoutWidth() - target)).toBeLessThan(0.02);
+    const expectTravel = (frames: PropertyIndexedKeyframes, start: number) => {
+      const limits = (frames.maxWidth as string[]).map(parseFloat);
+      const inner = (frames["--artifact-slide-width"] as string[]).map(parseFloat);
+      expect(limits[0]).toBeCloseTo(start, 2);
+      for (const value of [limits[1], ...inner]) {
+        expect(Math.abs(value - target)).toBeLessThan(0.02);
+      }
+      expect(Math.abs(layoutWidth() - target)).toBeLessThan(0.02);
+    };
+    expectTravel(motion.frames, 0);
+    if (resizeDuring) {
+      available = resizeDuring;
+      await act(async () => resize.stage(available + 1));
+      target = Math.min(target, available * 0.6, available - 420);
+      expectTravel(motion.frames, 0);
+    }
     act(() => motion.onfinish?.());
     expect(Math.abs(layoutWidth() - target)).toBeLessThan(0.02);
 
+    if (reverseAfter) {
+      available = reverseAfter;
+      await act(async () => resize.stage(available + 1));
+    }
     update(false);
-    act(() => slides[3].onfinish?.());
+    if (reverseAfter) {
+      // The same column remains registered while its exit is reversed.
+      const exiting = slides.at(-1)!;
+      vi.spyOn(column()!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 210, 600));
+      update(true);
+      const reentry = slides.at(-1)!;
+      expect(exiting.cancel).toHaveBeenCalledOnce();
+      expectTravel(reentry.frames, 210);
+      act(() => reentry.onfinish?.());
+      update(false);
+    }
+    act(() => slides.at(-1)!.onfinish?.());
     available = before;
     update(true);
     expect(Math.abs(layoutWidth() - preferred)).toBeLessThan(0.02);
@@ -1074,8 +1122,7 @@ it("hands off a moving column to its own resize handle, never to a content click
   expect(slides[0].finish).toHaveBeenCalledOnce();
 });
 
-function renderEarlyGrip(width: number) {
-  const { update, column, slides } = renderDock();
+function mockDockSplitMetrics() {
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
     function (this: HTMLElement) {
       if (this.id === "conversation-files") return 360;
@@ -1089,8 +1136,9 @@ function renderEarlyGrip(width: number) {
       return this.id === "conversation-files" ? 641 : 0;
     },
   );
-  update(true);
-  const dock = column() as HTMLElement;
+}
+
+function mockDockGrip(dock: HTMLElement, width: number) {
   const handle = dock.previousElementSibling!;
   vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(new DOMRect(1001 - width, 0, width, 600));
   const x = 1000 - width;
@@ -1102,14 +1150,19 @@ function renderEarlyGrip(width: number) {
     return Number(dock.style.flexGrow) * 10;
   };
   return {
-    update,
     dock,
     handle,
-    motion: slides[0],
     down: () => fireEvent.pointerDown(handle, pointer),
     up: () => fireEvent.pointerUp(handle, { ...pointer, buttons: 0 }),
     move,
   };
+}
+
+function renderEarlyGrip(width: number) {
+  const { update, column, slides } = renderDock();
+  mockDockSplitMetrics();
+  update(true);
+  return { ...mockDockGrip(column()!, width), update, motion: slides[0] };
 }
 
 it("continues the entrance after a press without dragging and accepts a new grab", () => {
@@ -1170,5 +1223,59 @@ it("keeps the same grip when a file finishes loading after the first resize", ()
   expect(screen.getByText("File ready")).toBeVisible();
   expect(handle).toHaveAttribute("data-separator", "active");
   expect(move(180)).toBeCloseTo(444);
+  up();
+});
+
+it.each([
+  { phase: "entrance", movement: 100 },
+  { phase: "settled", movement: 100 },
+  { phase: "settled", movement: 0 },
+])("terminates a $phase grip on close after $movement px of movement", ({ phase, movement }) => {
+  const { dock, handle, motion, update, down, up, move } = renderEarlyGrip(
+    phase === "entrance" ? 264 : 360,
+  );
+  if (phase === "settled") act(() => motion.onfinish?.());
+  down();
+  if (movement) {
+    const start = phase === "entrance" ? 264 : 360;
+    expect(move(movement)).toBeCloseTo(start + movement);
+  }
+  expect(handle).toHaveAttribute("data-separator", "active");
+  const activeWidth = Number(dock.style.flexGrow) * 10;
+  update(false);
+  expect(handle).toHaveAttribute("aria-disabled", "true");
+  expect(move(230)).toBeCloseTo(activeWidth);
+  update(true);
+  expect(move(290)).toBeCloseTo(activeWidth);
+  up();
+  expect(move(320)).toBeCloseTo(activeWidth);
+  expect(handle).not.toHaveAttribute("data-separator", "active");
+  down();
+  expect(move(110)).not.toBeCloseTo(activeWidth);
+  up();
+});
+
+it("ends a record grip when returning in place to an already open file tab", async () => {
+  mockDockSplitMetrics();
+  const activity = renderActivityDock({ files: true, filesOpen: true });
+  const files = await screen.findByRole("tab", { name: "Project files" });
+  fireEvent.click(files);
+  act(() => activity.slides[0].onfinish?.());
+  const column = activity.column()!;
+  activity.open("Activity history");
+  const { handle, down, move, up } = mockDockGrip(column, 360);
+  down();
+  expect(move(100)).toBeCloseTo(460);
+  expect(handle).toHaveAttribute("data-separator", "active");
+
+  activity.back();
+  expect(screen.getByRole("tab", { name: "Project files", selected: true })).toBe(files);
+  expect(activity.column()).toBe(column);
+  expect(activity.slides).toHaveLength(1);
+  expect(move(220)).toBeCloseTo(460);
+  expect(handle).not.toHaveAttribute("data-separator", "active");
+  up();
+  down();
+  expect(move(50)).toBeCloseTo(510);
   up();
 });

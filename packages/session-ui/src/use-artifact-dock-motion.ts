@@ -20,10 +20,79 @@ export function resolveDockWidth(preferred: number, available: number) {
   );
 }
 
+export interface ArtifactDockWidth {
+  preferred: number;
+  readAllocation: (panel: HTMLElement) => number | undefined;
+  syncEntrance?: () => void;
+}
+
+function openingWidth(node: HTMLElement, { preferred, readAllocation }: ArtifactDockWidth) {
+  const available = dockAvailableWidth(node);
+  const percent = readAllocation(node);
+  // Reversing a slide retains the column and its allocation, even if the
+  // remembered preference would now fit in a larger viewport.
+  return percent !== undefined && available > 0
+    ? (percent * available) / 100
+    : resolveDockWidth(preferred, available);
+}
+
+function hitsDockGrip(event: PointerEvent, separator: Element) {
+  if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Node)) return false;
+  if (separator.contains(event.target)) return true;
+  if (!separator.parentElement?.contains(event.target)) return false;
+  const rect = separator.getBoundingClientRect();
+  const size = window.matchMedia?.("(pointer:coarse)").matches
+    ? dockResizeTarget.coarse
+    : dockResizeTarget.fine;
+  return (
+    rect.width > 0 &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom &&
+    Math.abs(event.clientX - (rect.x + rect.width / 2)) <= Math.max(size, rect.width) / 2
+  );
+}
+
+function trackDockGrip(separator: HTMLElement) {
+  let press: PointerEvent | undefined;
+  const listeners = new AbortController();
+  const options = { capture: true, signal: listeners.signal };
+  const remember = (event: PointerEvent) => {
+    if (event.button !== 0 || (press?.defaultPrevented && press.pointerId !== event.pointerId))
+      return;
+    press = hitsDockGrip(event, separator) ? event : undefined;
+  };
+  const forget = (event: PointerEvent) => {
+    if (press?.pointerId === event.pointerId) press = undefined;
+  };
+  window.addEventListener("pointerdown", remember, options);
+  window.addEventListener("pointerup", forget, options);
+  window.addEventListener("pointercancel", forget, options);
+  window.addEventListener(
+    "lostpointercapture",
+    (event) => {
+      if (event.target === separator) forget(event);
+    },
+    options,
+  );
+  window.addEventListener("blur", () => (press = undefined), { signal: listeners.signal });
+  return () => {
+    listeners.abort();
+    if (!press?.defaultPrevented) return;
+    const { pointerId, pointerType } = press;
+    if (separator.hasPointerCapture?.(pointerId)) separator.releasePointerCapture(pointerId);
+    // Disabling a separator only prevents new drags. Cancel the one the library
+    // claimed while this column was open, committing its last valid position.
+    separator.ownerDocument.dispatchEvent(
+      new PointerEvent("pointercancel", { pointerId, pointerType }),
+    );
+  };
+}
+
 /** Sliding the reserved column also moves the separator and the conversation edge. */
 export function useArtifactDockMotion(
   open: boolean,
-  preferredWidth: RefObject<number> | undefined,
+  view: "files" | "alternate",
+  width: RefObject<ArtifactDockWidth> | undefined,
   wasOpen: RefObject<boolean> | undefined,
   release: () => void,
 ) {
@@ -38,7 +107,7 @@ export function useArtifactDockMotion(
     const node = panel.current;
     const from = offset.current;
     offset.current = undefined;
-    if (!preferredWidth) return;
+    if (!width) return;
     if (
       !changed ||
       !node?.animate ||
@@ -50,7 +119,7 @@ export function useArtifactDockMotion(
 
     // Keep content at the open width while only the reserved column moves.
     let size = open
-      ? resolveDockWidth(preferredWidth.current, dockAvailableWidth(node))
+      ? openingWidth(node, width.current)
       : (from?.expanded ?? node.getBoundingClientRect().width);
     const start = from?.visible ?? (open ? 0 : size);
     const frames = () => {
@@ -67,39 +136,37 @@ export function useArtifactDockMotion(
     });
     moving.current = animation;
     const group = node.parentElement;
+    const syncEntrance = () => {
+      if (moving.current !== animation) return;
+      const next = openingWidth(node, width.current);
+      if (Math.abs(next - size) < 0.02) return;
+      // A new allocation can constrain the same column while it is moving.
+      // Continue on the same timeline, clipping the shell to that allocation.
+      size = next;
+      (animation.effect as KeyframeEffect | null)?.setKeyframes(frames());
+    };
     const stageResize =
       open && group && typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => {
-            if (moving.current !== animation) return;
-            const next = resolveDockWidth(preferredWidth.current, dockAvailableWidth(node));
-            if (next === size) return;
-            // Keep the timeline, but fit the shell and endpoint to the resized stage.
-            size = next;
-            (animation.effect as KeyframeEffect | null)?.setKeyframes(frames());
-          })
+        ? new ResizeObserver(syncEntrance)
         : undefined;
+    // The group can commit new flex percentages after our resize notification,
+    // and its layout callback may coalesce a resize back to a reported layout.
+    const allocationChange = open ? new MutationObserver(syncEntrance) : undefined;
+    allocationChange?.observe(node, { attributes: true, attributeFilter: ["style"] });
+    if (open) width.current.syncEntrance = syncEntrance;
     if (group) stageResize?.observe(group);
+    const stopTrackingWidth = () => {
+      stageResize?.disconnect();
+      allocationChange?.disconnect();
+      if (width.current.syncEntrance === syncEntrance) delete width.current.syncEntrance;
+    };
     // The resize library snapshots its drag origin on document capture. Hand it the
     // visible size first so grabbing the moving handle does not jump to the end.
     const separator = node.previousElementSibling;
     let earlyDrag: AbortController | undefined;
     const grab = (event: PointerEvent) => {
-      if (
-        earlyDrag ||
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        !separator ||
-        !(event.target instanceof Node)
-      )
+      if (earlyDrag || !(separator instanceof HTMLElement) || !hitsDockGrip(event, separator))
         return;
-      if (!separator.contains(event.target)) {
-        if (!node.parentElement?.contains(event.target)) return;
-        const rect = separator.getBoundingClientRect();
-        const size = window.matchMedia?.("(pointer:coarse)").matches
-          ? dockResizeTarget.coarse
-          : dockResizeTarget.fine;
-        if (!rect.width || Math.abs(event.clientX - (rect.x + rect.width / 2)) > size / 2) return;
-      }
       const start = node.getBoundingClientRect().width;
       if (start >= fileDockMinWidth) {
         panelApi.current?.resize(start);
@@ -129,12 +196,12 @@ export function useArtifactDockMotion(
           if (!delta) return;
           moving.current = null;
           window.removeEventListener("pointerdown", grab, true);
-          stageResize?.disconnect();
+          stopTrackingWidth();
           animation.cancel();
         }
         const requested = Math.max(fileDockMinWidth, start + delta);
-        preferredWidth.current = resolveDockWidth(requested, dockAvailableWidth(node));
-        panelApi.current?.resize(preferredWidth.current);
+        width.current.preferred = resolveDockWidth(requested, dockAvailableWidth(node));
+        panelApi.current?.resize(width.current.preferred);
       };
       separator.setPointerCapture?.(event.pointerId);
       window.addEventListener("pointermove", move, options);
@@ -146,14 +213,14 @@ export function useArtifactDockMotion(
     if (open) window.addEventListener("pointerdown", grab, true);
     animation.onfinish = () => {
       if (moving.current !== animation) return;
-      stageResize?.disconnect();
+      stopTrackingWidth();
       window.removeEventListener("pointerdown", grab, true);
       moving.current = null;
       if (open) animation.cancel();
       else release();
     };
     return () => {
-      stageResize?.disconnect();
+      stopTrackingWidth();
       window.removeEventListener("pointerdown", grab, true);
       earlyDrag?.abort();
       // A toggle during travel starts at the current position.
@@ -167,14 +234,19 @@ export function useArtifactDockMotion(
       animation.onfinish = null;
       animation.cancel();
     };
-  }, [open, preferredWidth, wasOpen, release]);
+  }, [open, width, wasOpen, release]);
+
+  useLayoutEffect(() => {
+    const separator = panel.current?.previousElementSibling;
+    if (open && width && separator instanceof HTMLElement) return trackDockGrip(separator);
+    // Returning to the underlying files can retire this grip without closing the column.
+  }, [open, view, width]);
 
   useLayoutEffect(() => {
     const node = panel.current;
     const separator = node?.previousElementSibling;
     const shell = node?.closest<HTMLElement>("[data-session-panel-shell]");
-    if (!preferredWidth || !shell || !separator || !node || typeof ResizeObserver === "undefined")
-      return;
+    if (!width || !shell || !separator || !node || typeof ResizeObserver === "undefined") return;
 
     // Mirror the actual layout before paint. The toolbar must not start a second transition.
     const observer = new ResizeObserver(([entry]) => {
@@ -208,6 +280,6 @@ export function useArtifactDockMotion(
       shell.style.removeProperty("--right-panel-width");
       shell.style.removeProperty("--right-panel-divider-opacity");
     };
-  }, [preferredWidth]);
+  }, [width]);
   return { panel, panelApi };
 }

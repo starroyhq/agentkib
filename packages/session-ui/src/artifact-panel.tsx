@@ -30,6 +30,7 @@ import {
   fileDockMinWidth,
   resolveDockWidth,
   useArtifactDockMotion,
+  type ArtifactDockWidth,
 } from "./use-artifact-dock-motion";
 
 export interface ArtifactPanelsUI {
@@ -66,7 +67,7 @@ type PanelLayout = PreviewPlacement | "dock" | "sheet";
 type PanelView = "files" | "alternate";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
-  preferredWidth: RefObject<number>;
+  width: RefObject<ArtifactDockWidth>;
   dockOpen: RefObject<boolean>;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
@@ -93,13 +94,19 @@ export function ArtifactWorkspace({
   webPreviewOpen?: boolean;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
-  const preferredWidth = useRef(360);
   // Only a change to the column should slide, never a change to its contents.
   const dockOpen = useRef(false);
   const stage = useRef<HTMLDivElement>(null);
   const group = useRef<HTMLDivElement>(null);
   const groupApi = useRef<GroupImperativeHandle>(null);
   const fittedDock = useRef<HTMLElement | null>(null);
+  const width = useRef<ArtifactDockWidth>({
+    preferred: 360,
+    readAllocation: (panel) =>
+      fittedDock.current === panel
+        ? groupApi.current?.getLayout()["conversation-files"]
+        : undefined,
+  });
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
     if (!webPreviewOpen || !stage.current) return;
@@ -122,18 +129,20 @@ export function ArtifactWorkspace({
     const available = dockAvailableWidth(panel);
     if (available <= 0) return;
     if (isUserInteraction) {
-      preferredWidth.current = (percent * available) / 100;
+      width.current.preferred = (percent * available) / 100;
       return;
     }
     if (fittedDock.current === panel) return;
     fittedDock.current = panel;
-    // The group can restore the previous panel percentage on mount. Fit that
-    // registration to the same current pixel target used by the entrance.
-    const fitted = (resolveDockWidth(preferredWidth.current, available) / available) * 100;
+    // A fresh registration may restore an old percentage. Start this column
+    // at the remembered pixel preference, fitted to the current stage.
+    const fitted = (resolveDockWidth(width.current.preferred, available) / available) * 100;
     groupApi.current?.setLayout({ conversation: 100 - fitted, "conversation-files": fitted });
+    // The first setLayout can run before the group subscribes to layout changes.
+    width.current.syncEntrance?.();
   };
   return (
-    <ArtifactWidthContext value={{ preferredWidth, dockOpen, previewPlacement }}>
+    <ArtifactWidthContext value={{ width, dockOpen, previewPlacement }}>
       <div
         ref={stage}
         className="relative flex min-h-0 min-w-0 flex-1 motion-reduce:[&>[data-group]>[data-panel]]:transition-none"
@@ -185,7 +194,7 @@ export function ArtifactPanel({
 }: ArtifactPanelProps) {
   const { ResizableHandle, ResizablePanel, Sheet, SheetContent } = useSessionPlatform().components;
   const geometry = useContext(ArtifactWidthContext);
-  const preferredWidth = geometry?.preferredWidth;
+  const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [present, setPresent] = useState<{ view: PanelView; layout: PanelLayout }>();
@@ -196,14 +205,20 @@ export function ArtifactPanel({
   const layout = placement ?? (wide ? "dock" : "sheet");
   const docked = layout !== "overlay" && layout !== "sheet";
   const view = alternate ? "alternate" : "files";
-  const dock = layout === "dock" ? preferredWidth : undefined;
+  const dock = layout === "dock" ? width : undefined;
   const samePresentation = present?.view === view && present.layout === layout;
   const retained = samePresentation && (view === "files" || (!!dock && !!onAlternateExit));
   const dockWidth = open || retained ? dock : undefined;
   // Changing defaultSize re-registers the panel and cancels an active grip.
   // Remember resizes for the next mount, even when a file arrives during this one.
-  const initialWidth = useMemo(() => dockWidth?.current, [dockWidth]);
-  const { panel, panelApi } = useArtifactDockMotion(open, dockWidth, geometry?.dockOpen, release);
+  const initialWidth = useMemo(() => dockWidth?.current.preferred, [dockWidth]);
+  const { panel, panelApi } = useArtifactDockMotion(
+    open,
+    view,
+    dockWidth,
+    geometry?.dockOpen,
+    release,
+  );
   useLayoutEffect(() => {
     // An exit can hold its existing placement, but must not create a new column.
     if (open && host && !samePresentation) setPresent({ view, layout });
@@ -281,7 +296,7 @@ export function ArtifactPanel({
       )}
     </>
   );
-  if (!preferredWidth) return content;
+  if (!width) return content;
   return (
     <>
       <ResizableHandle

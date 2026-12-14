@@ -91,18 +91,16 @@ describe("private attachment input storage", () => {
       } else {
         database.exec(`CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,
           session_id TEXT, device_id TEXT, phase TEXT, evidence TEXT)`);
-        database
-          .prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)")
-          .run(
-            "pending-request",
-            "task",
-            "phone",
-            "resolved",
-            JSON.stringify({
-              executionMode: "devin-print",
-              queuedSubmission: { status: "dispatched" },
-            }),
-          );
+        database.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)").run(
+          "pending-request",
+          "task",
+          "phone",
+          "resolved",
+          JSON.stringify({
+            executionMode: "devin-print",
+            queuedSubmission: { status: "dispatched" },
+          }),
+        );
       }
     } finally {
       database.close();

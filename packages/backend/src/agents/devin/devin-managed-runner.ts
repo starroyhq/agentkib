@@ -371,7 +371,10 @@ type DevinApproval = {
   supported: true;
 };
 
-type DevinAcpOutcome = { stopReason: string } | { error: string; code?: AcpId };
+type DevinAcpOutcome =
+  | { stopReason: string }
+  | { error: string; code?: AcpId }
+  | { unconfirmed: true };
 
 /** Reasons AgentKib names itself; anything else is what Devin said, mapped below. */
 const OWN_REASONS = new Set([
@@ -593,7 +596,7 @@ function devinToolCall(source: Record<string, unknown>, rule: string): Record<st
  */
 export class DevinManagedRunner {
   #nativeId: string | null;
-  #status: "idle" | "running" | "stopping" | "failed" = "idle";
+  #status: "idle" | "running" | "stopping" | "failed" | "outcome-unknown" = "idle";
   #trustResult?: (success: boolean) => Promise<void>;
   #readiness: DevinRoleLogin;
   #revision = 0;
@@ -748,7 +751,7 @@ export class DevinManagedRunner {
       turnId: this.#turnId,
       completedTurnId: this.#completedTurnId,
       planProgress: this.#planProgress,
-      sendEnabled: !running && !this.#closed,
+      sendEnabled: !running && this.#status !== "outcome-unknown" && !this.#closed,
       stopEnabled: this.#status === "running",
       cancelling: this.#status === "stopping",
       approvals: [...this.#approvals.values()].map(({ id: _id, ...approval }) => approval),
@@ -783,6 +786,7 @@ export class DevinManagedRunner {
   ): Promise<void> {
     if (this.#closed) throw new Error("session-runner-unavailable");
     if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
+    if (this.#status === "outcome-unknown") throw new Error("control-outcome-unconfirmed");
     if (this.#status === "running" || this.#status === "stopping") throw new Error("session-busy");
     if ((!text.trim() && !prepareInput) || Buffer.byteLength(text, "utf8") > DEVIN_MAX_PROMPT_BYTES)
       throw new Error("invalid-text");
@@ -1137,8 +1141,13 @@ export class DevinManagedRunner {
         }
         if (event.type === "response" && event.id === promptId) {
           const stopReason = event.error ? undefined : acpObject(event.result).stopReason;
+          const terminal = !!event.error || isAcpPromptStopReason(stopReason);
           // A transport failure or an unrecognised reply cannot release a live resource link.
-          if (event.error || isAcpPromptStopReason(stopReason)) promptEnded?.();
+          if (terminal) promptEnded?.();
+          if (promptEnded && !terminal) {
+            outcome = { unconfirmed: true };
+            break;
+          }
           if (!event.error) observeStart?.(undefined, stopReason);
           const messageId = reportPrompt?.matcher.match();
           if (messageId && reportPrompt?.anchor(messageId)) this.#published = "";
@@ -1150,7 +1159,7 @@ export class DevinManagedRunner {
       }
     } catch {
       // Devin's process ended without answering the prompt.
-      outcome = { error: "devin-run-stopped" };
+      outcome = promptEnded ? { unconfirmed: true } : { error: "devin-run-stopped" };
     }
     const endedAt = Date.now();
     await shutdownDevinAcp(acp);
@@ -1231,19 +1240,27 @@ export class DevinManagedRunner {
         ? null
         : (devinUsageLimitHit(error) ?? (code ? devinUsageLimitHit(`${code}${error}`) : null));
     const refused = "stopReason" in outcome && outcome.stopReason === "refusal";
+    const unconfirmed = "unconfirmed" in outcome;
     const trustResult = this.#trustResult;
     this.#trustResult = undefined;
     if (trustResult && error !== null && devinAcpFailure(error) === "devin-workspace-untrusted")
       await trustResult(false);
-    else if (trustResult && !stopped && !refused && error === null) await trustResult(true);
+    else if (trustResult && !unconfirmed && !stopped && !refused && error === null)
+      await trustResult(true);
     const failed = !stopped && !limit && (error !== null || refused);
     this.#acp = null;
     this.#acpLaunchRevision = undefined;
     this.#acpSession = null;
     this.#approvals.clear();
     this.#runningSettings = undefined;
-    this.#status = failed ? "failed" : "idle";
-    this.#reason = failed ? (error !== null ? devinAcpFailure(error) : "devin-run-failed") : null;
+    this.#status = unconfirmed ? "outcome-unknown" : failed ? "failed" : "idle";
+    this.#reason = unconfirmed
+      ? "control-outcome-unconfirmed"
+      : failed
+        ? error !== null
+          ? devinAcpFailure(error)
+          : "devin-run-failed"
+        : null;
     if (this.#reason === "session-open-elsewhere") reportSessionLockEvidence({ stage: "native" });
     // Devin says no reset time: the notice says so until the host learns more
     // (docs/agents/usage-limits.md).
@@ -1251,12 +1268,12 @@ export class DevinManagedRunner {
       ? { ...limit, agent: "devin", continueAt: null, manual: "reset-unknown", autoContinues: 0 }
       : null;
     const turnId = this.#turnId;
-    this.#completedTurnId = turnId;
+    if (!unconfirmed) this.#completedTurnId = turnId;
     this.#turnId = null;
     this.#revision++;
     const reportedOutcome = stopped ? "cancelled" : failed || limit ? "failed" : "completed";
     // Told before the idle state goes out, so that what follows it already knows the outcome.
-    if (this.#nativeId && turnId)
+    if (!unconfirmed && this.#nativeId && turnId)
       try {
         this.host.turnEnded?.({
           nativeId: this.#nativeId,

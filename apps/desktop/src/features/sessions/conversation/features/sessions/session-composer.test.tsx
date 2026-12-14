@@ -803,7 +803,7 @@ describe("composer sending shortcuts", () => {
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     expect(input).toHaveValue("Read this");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(doubles.control).toHaveBeenCalledOnce());
+    expect(doubles.control).toHaveBeenCalledOnce();
     expect(doubles.control.mock.lastCall?.[0]).toBe("send");
     expect(doubles.control.mock.lastCall?.[5]).toEqual({ attachmentIds: ["attachment"] });
   });
@@ -827,12 +827,10 @@ describe("composer sending shortcuts", () => {
     add.attachmentKinds.files = true;
     rerender(<SessionComposer />);
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
-    await waitFor(() =>
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
-        text: "",
-        attachmentIds: ["attachment"],
-      }),
-    );
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+      text: "",
+      attachmentIds: ["attachment"],
+    });
     expect(doubles.control).not.toHaveBeenCalled();
   });
 
@@ -858,15 +856,13 @@ describe("composer sending shortcuts", () => {
     expect(input).toHaveAccessibleDescription(reason);
     expect(button).toHaveAccessibleDescription(reason);
     fireEvent.click(screen.getByRole("button", { name: "Remove attachment: note.txt" }));
-    await waitFor(() => expect(screen.queryByText("note.txt")).not.toBeInTheDocument());
+    expect(screen.queryByText("note.txt")).not.toBeInTheDocument();
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
     expect(button).not.toHaveAttribute("aria-describedby");
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
-        text: "Draft message",
-      }),
-    );
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+      text: "Draft message",
+    });
   });
 
   it("keeps the running Devin turn visible while stop controls are refreshing", () => {

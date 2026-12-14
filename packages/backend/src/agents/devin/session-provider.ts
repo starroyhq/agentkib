@@ -24,6 +24,8 @@ import type { WorkerRestartLease } from "../../orchestration-worker-restart-reco
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
+import { hasUnfinishedQueuedUpload } from "../../sessions/queued-acp-uploads";
+import { readDevinLive } from "./devin-live";
 import {
   sessionResultProjectors,
   type SessionProviderRequest,
@@ -930,32 +932,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return record;
   }
 
-  async live(sessionId: string): Promise<Record<string, unknown>> {
-    try {
-      const record = await this.#runner(sessionId);
-      return {
-        ...record.runner.snapshot(),
-        sessionId,
-        runtimeBootId: this.host.runtimeBootId,
-        // Restricted devices may control sessions in their workspaces only.
-        workspaceId: record.workspaceId,
-      };
-    } catch (error) {
-      return {
-        sessionId,
-        executionMode: DEVIN_EXECUTION_MODE,
-        runtimeBootId: this.host.runtimeBootId,
-        workspaceId: this.host.store.sessions.get(sessionId)?.workspace_id ?? null,
-        status: "unsupported",
-        revision: 0,
-        turnId: null,
-        sendEnabled: false,
-        stopEnabled: false,
-        approvals: [],
-        questions: [],
-        reason: error instanceof Error ? error.message : "open-in-original-client",
-      };
-    }
+  live(sessionId: string) {
+    return readDevinLive(this.host, sessionId, () => this.#runner(sessionId));
   }
 
   async query(request: SessionQuery) {
@@ -1082,7 +1060,13 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     )
       throw new Error("attachments-unsupported");
     await this.management.reconcile(request.sessionId);
-    if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
+    const unfinishedUpload = () =>
+      request.operation === "send" &&
+      hasUnfinishedQueuedUpload(this.host.dataDir, request.sessionId, DEVIN_EXECUTION_MODE);
+    if (
+      managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId) ||
+      unfinishedUpload()
+    )
       throw new Error("control-outcome-unconfirmed");
     const record = await this.#runner(request.sessionId);
     if (request.expectedRevision !== record.runner.snapshot().revision)
@@ -1108,6 +1092,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     let dispatched = false;
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
+      if (unfinishedUpload()) throw new Error("control-outcome-unconfirmed");
       if (
         request.input?.length &&
         (this.boundScope(request.sessionId)?.workspace_id !== record.workspaceId ||

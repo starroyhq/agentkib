@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   checkedAcpPrompt,
+  checkedQueuedAcpPrompt,
   hostAttachmentRoots,
   queuedAcpPrompt,
   readHostAttachment,
@@ -13,8 +14,29 @@ import {
 import { readBytes } from "../files";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 
+import { serialQueueMode } from "./validate/serial-queue";
+
 type Owner = { sessionId: string; deviceId: string; requestId: string };
 type Binding = Owner & { workspaceId: string; itemId: string; attempt: string; mode: string };
+type QueueUploadScope = { sessionId: string; workspaceId: string };
+type QueueUploadItem = {
+  id: string;
+  requestId: string;
+  deviceId: string;
+  originRequestId?: string;
+  originDeviceId?: string;
+};
+
+const queuedReceipt = z.object({
+  found: z.literal(true),
+  requestId: z.uuid(),
+  sessionId: z.string().min(1).max(256),
+  status: z.literal("accepted"),
+  operation: z.enum(["queue-add", "send"]),
+  executionMode: z.string().refine(serialQueueMode),
+  workspaceId: z.string(),
+  ack: z.object({ queuedSubmission: z.object({ id: z.uuid() }) }),
+});
 const requestFile = z.object({
   schemaVersion: z.literal(1),
   requests: z.array(
@@ -45,7 +67,7 @@ function readIndex(root: string, name: string): unknown {
 }
 
 // An ID and matching bytes in a different upload directory are not proof of ownership.
-export function verifyQueuedUploads(
+function verifyQueuedUploads(
   dataDir: string,
   environment: NodeJS.ProcessEnv,
   owner: Owner,
@@ -207,7 +229,7 @@ export function queuedUploadDispatch(
   };
 }
 
-export function queuedUploadCompletion(
+function queuedUploadCompletion(
   dataDir: string,
   receipt: { requestId: string; sessionId: string; workspaceId: string; executionMode: string },
   itemId: string,
@@ -232,4 +254,88 @@ export function queuedUploadCompletion(
         itemId,
       ),
   );
+}
+
+export function verifyQueuedUploadAdmission(
+  dataDir: string,
+  environment: NodeJS.ProcessEnv,
+  sessionId: string,
+  request: { requestId: string; deviceId?: string },
+  input: unknown,
+) {
+  if (!Array.isArray(input)) return;
+  if (!request.deviceId) throw new Error("invalid_attachments");
+  verifyQueuedUploads(
+    dataDir,
+    environment,
+    { sessionId, deviceId: request.deviceId, requestId: request.requestId },
+    checkedQueuedAcpPrompt(input),
+  );
+}
+
+export function queuedUploadBinding(
+  scope: QueueUploadScope,
+  mode: string,
+  item: QueueUploadItem,
+): Binding {
+  if (!item.originRequestId || item.originDeviceId !== item.deviceId)
+    throw new Error("invalid_attachments");
+  return {
+    workspaceId: scope.workspaceId,
+    mode,
+    sessionId: scope.sessionId,
+    deviceId: item.originDeviceId,
+    requestId: item.originRequestId,
+    itemId: item.id,
+    attempt: item.requestId,
+  };
+}
+
+/** Attachment pins belong to the original enqueue, never to a replaceable dispatch attempt. */
+export function projectQueuedUploadReceipt(dataDir: string, value: unknown) {
+  if (!value || typeof value !== "object") return value;
+  const receipt = queuedReceipt.safeParse(value).data;
+  if (!receipt) return value;
+  // Read by the authenticated receipt, even after the catalog row has gone away.
+  const proof = queuedUploadCompletion(dataDir, receipt, receipt.ack.queuedSubmission.id);
+  if (proof?.status === "completed" && typeof proof.turnId === "string" && proof.turnId)
+    return { ...value, turnId: proof.turnId, completionObserved: true };
+  if (proof?.status === "cancelled" && proof.turnId === null)
+    return { ...value, completionObserved: true, turnId: null };
+  return value;
+}
+
+/** Acknowledging the enqueue does not settle the original native turn. */
+export function hasUnfinishedQueuedUpload(
+  dataDir: string,
+  sessionId: string,
+  executionMode: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) => {
+          // Older ledgers could not store queued upload evidence.
+          if (
+            !db
+              .prepare("SELECT 1 FROM pragma_table_info('managed_commands') WHERE name='evidence'")
+              .get()
+          )
+            return false;
+          return !!db
+            .prepare(`
+            SELECT 1 FROM managed_commands WHERE session_id=? AND phase='resolved'
+              AND json_extract(evidence,'$.executionMode')=?
+              AND json_extract(evidence,'$.queuedSubmission.status')='dispatched'
+            LIMIT 1`)
+            .get(sessionId, executionMode);
+        },
+        "no-wait",
+      ) ?? false
+    );
+  } catch {
+    // An unreadable ledger cannot establish that the preceding turn ended.
+    return true;
+  }
 }

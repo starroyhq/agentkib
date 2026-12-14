@@ -79,6 +79,23 @@ describe("private attachment input storage", () => {
     await mkdir(ledger, { recursive: true });
     const database = new DatabaseSync(join(ledger, "executions.sqlite"));
     try {
+      database.exec(`CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,
+        session_id TEXT, device_id TEXT, phase TEXT, evidence TEXT, result TEXT)`);
+      database.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
+        "pending-request",
+        "task",
+        "phone",
+        "resolved",
+        JSON.stringify({
+          executionMode: "devin-print",
+          operation: "queue-add",
+          ...(phase === "dispatched" && { queuedSubmission: { status: "dispatched" } }),
+        }),
+        JSON.stringify({
+          accepted: true,
+          queuedSubmission: { id: "pending-item", clientUserMessageId: "pending-request" },
+        }),
+      );
       if (phase === "queued") {
         database.exec(
           "CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
@@ -88,8 +105,10 @@ describe("private attachment input storage", () => {
           JSON.stringify({
             work: [
               {
+                id: "pending-item",
                 status: "pending",
                 originRequestId: "pending-request",
+                deviceId: "phone",
                 originDeviceId: "phone",
                 input: [
                   { type: "text", text: "Pending" },
@@ -104,19 +123,6 @@ describe("private attachment input storage", () => {
                 ],
               },
             ],
-          }),
-        );
-      } else {
-        database.exec(`CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,
-          session_id TEXT, device_id TEXT, phase TEXT, evidence TEXT)`);
-        database.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)").run(
-          "pending-request",
-          "task",
-          "phone",
-          "resolved",
-          JSON.stringify({
-            executionMode: "devin-print",
-            queuedSubmission: { status: "dispatched" },
           }),
         );
       }
@@ -270,6 +276,7 @@ describe("private attachment input storage", () => {
                 id: "queue-id",
                 requestId: "attempt",
                 originRequestId: requestId,
+                deviceId: owner.deviceId,
                 originDeviceId: owner.deviceId,
                 status: phase === "in-flight" ? "dispatched" : "succeeded",
                 input:
@@ -290,15 +297,15 @@ describe("private attachment input storage", () => {
             ],
           }),
         );
-        if (phase !== "unconfirmed")
-          db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
-            requestId,
-            owner.sessionId,
-            owner.deviceId,
-            "resolved",
-            JSON.stringify({
-              executionMode: "devin-print",
-              operation: "queue-add",
+        db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
+          requestId,
+          owner.sessionId,
+          owner.deviceId,
+          "resolved",
+          JSON.stringify({
+            executionMode: "devin-print",
+            operation: "queue-add",
+            ...(phase !== "unconfirmed" && {
               queuedSubmission: {
                 id: "queue-id",
                 requestId: "attempt",
@@ -306,11 +313,12 @@ describe("private attachment input storage", () => {
                 status: phase === "completed" ? "completed" : "dispatched",
               },
             }),
-            JSON.stringify({
-              accepted: true,
-              queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
-            }),
-          );
+          }),
+          JSON.stringify({
+            accepted: true,
+            queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
+          }),
+        );
       } finally {
         db.close();
       }
@@ -449,7 +457,7 @@ describe("private attachment input storage", () => {
   );
 
   async function queueDeletionFixture(
-    phase: "pending" | "unknown" | "succeeded",
+    phase: "pending" | "unknown" | "succeeded" | "cancelled",
     agent: "devin-print" | "antigravity-acp-managed",
   ) {
     const files = await Promise.all(
@@ -515,7 +523,11 @@ describe("private attachment input storage", () => {
     );
     db.close();
     const text = { type: "text", text: "Next" };
-    function writeQueue(input: unknown, requiresAttachments: unknown = true) {
+    function writeQueue(
+      input: unknown,
+      requiresAttachments: unknown = true,
+      devices: { deviceId?: string; originDeviceId?: string } = {},
+    ) {
       const ledger = new DatabaseSync(ledgerPath);
       try {
         ledger.prepare("INSERT OR REPLACE INTO claude_host_states VALUES (?,?)").run(
@@ -528,7 +540,8 @@ describe("private attachment input storage", () => {
                 kind: "queue",
                 status: phase,
                 originRequestId: requestId,
-                originDeviceId: owner.deviceId,
+                deviceId: devices.deviceId ?? owner.deviceId,
+                originDeviceId: devices.originDeviceId ?? owner.deviceId,
                 requiresAttachments,
                 input,
               },
@@ -631,6 +644,102 @@ describe("private attachment input storage", () => {
         await writeFile(f.requestPath, f.originalRequest);
         await f.guarded.list("other-device", "other-session");
         await expect(readFile(join(dir, f.unrelated.id))).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  const conflictingUploadOwners = (["devin-print", "antigravity-acp-managed"] as const).flatMap(
+    (agent) =>
+      (["sweep", "manual", "session"] as const).flatMap((operation) =>
+        (
+          [
+            "changed-origin",
+            "both-work-devices",
+            "missing-pin",
+            "moved-pin",
+            "missing-receipt",
+            "wrong-receipt-item",
+            "wrong-receipt-session",
+            "index-moved",
+            "retired-input-no-release",
+          ] as const
+        ).map((conflict) => ({ agent, operation, conflict })),
+      ),
+  );
+
+  it.each(conflictingUploadOwners)(
+    "protects truncated originals when $conflict changes the observed owner ($agent / $operation)",
+    async ({ agent, operation, conflict }) => {
+      const retired = conflict === "retired-input-no-release";
+      const f = await queueDeletionFixture(retired ? "cancelled" : "pending", agent);
+      const [a, b] = f.files;
+      const request = JSON.parse(f.originalRequest);
+      request.requests[0].ids = [b.id];
+      const devices =
+        conflict === "changed-origin" ||
+        conflict === "missing-pin" ||
+        conflict === "both-work-devices"
+          ? { originDeviceId: "other-device" }
+          : {};
+      if (conflict === "both-work-devices") Object.assign(devices, { deviceId: "other-device" });
+      if (conflict === "moved-pin") request.requests[0].deviceId = "other-device";
+      if (
+        conflict === "missing-receipt" ||
+        conflict === "wrong-receipt-item" ||
+        conflict === "wrong-receipt-session"
+      ) {
+        const db = new DatabaseSync(f.ledgerPath);
+        try {
+          if (conflict === "missing-receipt") db.exec("DELETE FROM managed_commands");
+          else if (conflict === "wrong-receipt-item")
+            db.exec(
+              "UPDATE managed_commands SET result=json_set(result, '$.queuedSubmission.id', 'wrong-item')",
+            );
+          else db.exec("UPDATE managed_commands SET session_id='other-session'");
+        } finally {
+          db.close();
+        }
+      }
+      f.writeQueue(retired ? "" : [f.text, f.refs[1]], true, devices);
+      const noPin =
+        conflict === "missing-pin" ||
+        conflict === "missing-receipt" ||
+        conflict === "wrong-receipt-item" ||
+        conflict === "wrong-receipt-session";
+      if (noPin) await unlink(f.requestPath);
+      else await writeFile(f.requestPath, JSON.stringify(request));
+      const indexPath = join(dir, "index.json");
+      const originalIndex = await readFile(indexPath, "utf8");
+      const moveIndex = noPin || conflict === "moved-pin" || conflict === "index-moved";
+      const indexedOwner = moveIndex
+        ? { deviceId: "third-device", sessionId: owner.sessionId }
+        : owner;
+      if (moveIndex) {
+        const index = JSON.parse(originalIndex);
+        Object.assign(
+          index.find(({ id }: { id: string }) => id === a.id),
+          indexedOwner,
+        );
+        await writeFile(indexPath, JSON.stringify(index));
+      }
+      const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+      try {
+        if (operation === "sweep") await f.guarded.list("other-device", "other-session");
+        else if (operation === "manual")
+          await expect(
+            f.guarded.remove(indexedOwner.deviceId, indexedOwner.sessionId, a.id, a.version),
+          ).rejects.toThrow("attachment_in_use");
+        else expect(await (await f.guarded.captureSessionRemoval(owner.sessionId))()).toBe(0);
+        expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+        if (conflict === "changed-origin" && operation === "sweep") {
+          f.writeQueue([f.text, ...f.refs]);
+          await writeFile(f.requestPath, f.originalRequest);
+          expect(await f.guarded.list("other-device", "other-session")).toEqual([]);
+          expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        }
       } finally {
         clock.mockRestore();
       }

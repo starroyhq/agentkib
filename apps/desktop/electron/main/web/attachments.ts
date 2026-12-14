@@ -171,8 +171,14 @@ export class AttachmentStore {
     const restored = new Set<string>();
     const malformedPins = new Set<string>();
     const pins = new Map<string, AttachmentRequest | null>();
+    const pinOwners = new Map<string, string | null>();
     for (const request of requests) {
       const key = requestKey(request);
+      const existingOwner = pinOwners.get(request.requestId);
+      pinOwners.set(
+        request.requestId,
+        existingOwner === undefined || existingOwner === key ? key : null,
+      );
       if (pins.has(key) || !request.ids.length || new Set(request.ids).size !== request.ids.length)
         malformedPins.add(key);
       pins.set(key, pins.has(key) ? null : request);
@@ -188,8 +194,16 @@ export class AttachmentStore {
     const unresolved = new Set<string>();
     for (const owner of pending ?? []) {
       const key = requestKey(owner);
-      const pin = pins.get(key);
       const scope = scopeKey(owner);
+      const pinOwner = pinOwners.get(owner.requestId);
+      if (pinOwner !== undefined && pinOwner !== key) {
+        // This is a competing claim on the original request, even if the exact
+        // owner-key lookup would find no pin at all.
+        retainAll = true;
+        unverified.add(scope);
+        continue;
+      }
+      const pin = pins.get(key);
       const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
       const files = owner.files;
       const fingerprintMatches = !owner.fingerprint || owner.fingerprint === pin?.fingerprint;

@@ -114,9 +114,9 @@ export function classifyInteractionRefusal(error: unknown): InteractionRefusalCa
 }
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
+type ModelRefusal = "unsupported-model" | "unsupported-effort";
 type CodexSettingsRecoveryReason =
-  | "unsupported-model"
-  | "unsupported-effort"
+  | ModelRefusal
   | "native-model-unconfirmed"
   | "native-effort-unconfirmed"
   | "codex-desktop-ipc-unavailable";
@@ -156,6 +156,15 @@ type DevinRefusal =
   | "devin-session-not-found"
   | "session-open-elsewhere"
   | "attachments-unsupported";
+
+// The service returns snake_case for settings validation, the backend uses kebab-case.
+function modelRefusal(reasons: (string | undefined)[]): ModelRefusal | undefined {
+  if (reasons.includes("unsupported-model") || reasons.includes("unsupported_model"))
+    return "unsupported-model";
+  if (reasons.includes("unsupported-effort") || reasons.includes("unsupported_effort"))
+    return "unsupported-effort";
+}
+
 export function sessionControlRefusalReason(
   agent: string | undefined,
   ...reasons: (string | undefined)[]
@@ -168,14 +177,9 @@ export function sessionControlRefusalReason(
     // A slash command Claude Code was not sent; the host names which rule refused it.
     const refusal = reasons.find(isClaudeCommandRefusal);
     if (refusal) return refusal;
-    // The Service checks a settings request first and answers `unsupported_model`; the backend
-    // checks again and names the same rejection `unsupported-model`.
-    if (reasons.some((reason) => reason === "unsupported-model" || reason === "unsupported_model"))
-      return "claude-model-unsupported";
-    if (
-      reasons.some((reason) => reason === "unsupported-effort" || reason === "unsupported_effort")
-    )
-      return "claude-effort-unsupported";
+    const model = modelRefusal(reasons);
+    if (model === "unsupported-model") return "claude-model-unsupported";
+    if (model === "unsupported-effort") return "claude-effort-unsupported";
     return;
   }
   if (agent === "deepseek-harness")
@@ -184,8 +188,11 @@ export function sessionControlRefusalReason(
         isDshCommandRefusal(reason) || reason === "dsh-command-unavailable",
     );
   if (agent === "devin")
-    return reasons.find(
-      (reason): reason is DevinRefusal => !!reason && DEVIN_TURN_REASONS.includes(reason),
+    return (
+      modelRefusal(reasons) ??
+      reasons.find(
+        (reason): reason is DevinRefusal => !!reason && DEVIN_TURN_REASONS.includes(reason),
+      )
     );
   if (agent !== "codex") return;
   return reasons.find(

@@ -40,6 +40,7 @@ import {
   snapshotHistoryFromPage,
 } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
@@ -107,6 +108,8 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let nextClose: ((id: string) => boolean) | undefined;
+  let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
     {
@@ -251,9 +254,19 @@ function fixture(
                   holdLoad = undefined;
                   break;
                 }
-                case "session/close":
-                  respond({ id, result: { configOptions: choices } });
+                case "session/close": {
+                  const close = nextClose;
+                  nextClose = undefined;
+                  if (close?.(params.sessionId) !== false) {
+                    const confirm = () => respond({ id, result: { configOptions: choices } });
+                    if (holdClose) {
+                      const hold = holdClose;
+                      holdClose = undefined;
+                      hold(confirm);
+                    } else confirm();
+                  }
                   break;
+                }
                 case "session/resume":
                   respond({
                     id,
@@ -416,10 +429,18 @@ function fixture(
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    holdNextClose: () => {
+      const started = Promise.withResolvers<() => void>();
+      holdClose = started.resolve;
+      return started.promise;
+    },
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
       return started.promise;
+    },
+    onNextClose: (close: typeof nextClose) => {
+      nextClose = close;
     },
     appendTrajectory(id: string) {
       const db = new DatabaseSync(path.join(slotDir, "conversations", id + ".db"));
@@ -1273,6 +1294,201 @@ it("dispatches the first task to B after its history refresh restores the same c
       .map(({ params }) => params.sessionId),
   ).toEqual([f.nativeId(a.sessionId), bId, bId]);
   expect(f.launches()).toBe(1);
+});
+
+function sendDuringSharedReload(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  live: { runtimeBootId: string; revision: number },
+  beforeWorkerDispatch = () => {},
+) {
+  return f.web.managedControl(
+    {
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "New authorized task after the old turn",
+    },
+    false,
+    { delegated: true, beforeWorkerDispatch },
+  );
+}
+
+it("reloads the same shared database after the old reference flushes on close", async () => {
+  const f = fixture();
+  const neighbor = await f.create();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  const originalBinding = f.binding(sessionId);
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(nativeId);
+  const live = await f.web.projectAgentWorkerSendLive(sessionId);
+  f.onNextClose((id) => {
+    expect(id).toBe(nativeId);
+    f.appendTrajectory(id);
+    return true;
+  });
+  const start = f.writes.length;
+  const result = await sendDuringSharedReload(f, sessionId, {
+    runtimeBootId: String(live.runtimeBootId),
+    revision: Number(live.revision),
+  });
+  expect(result, JSON.stringify(result)).toMatchObject({ accepted: true, completed: false });
+  expect(
+    f.writes
+      .slice(start)
+      .filter(({ method }) => method !== "session/set_config_option")
+      .map(({ method, params }) => [method, params.sessionId]),
+  ).toEqual([
+    ["session/close", nativeId],
+    ["session/resume", nativeId],
+    ["session/prompt", nativeId],
+  ]);
+  expect(f.binding(sessionId)).toEqual(originalBinding);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  expect(f.launches()).toBe(1);
+  await f.finishTurn(sessionId);
+  await f.finishTurn(neighbor.sessionId);
+});
+
+it.each([
+  "physical replacement",
+  "writer arrives",
+  "authorization revoked",
+  "close unconfirmed",
+] as const)("does not attach or write after %s during shared reload", async (failure) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(nativeId);
+  const live = await f.live(sessionId);
+  let authorized = true;
+  f.onNextClose((id) => {
+    if (failure === "physical replacement") f.replaceTrajectory(id);
+    if (failure === "writer arrives")
+      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+        "session-open-elsewhere",
+      );
+    if (failure === "authorization revoked") authorized = false;
+    return failure !== "close unconfirmed";
+  });
+  const start = f.writes.length;
+  await expect(
+    sendDuringSharedReload(f, sessionId, live, () => {
+      if (!authorized) throw new Error("authorization-changed");
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  expect(f.launches()).toBe(1);
+  if (failure === "close unconfirmed") {
+    const blocked = await f.live(sessionId);
+    expect(blocked).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+    await expect(sendDuringSharedReload(f, sessionId, blocked)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  }
+});
+
+it("refuses second database drift at resume and cold-attaches the original ID on a new request", async () => {
+  const f = fixture();
+  const neighbor = await f.create();
+  const { sessionId } = await f.create();
+  const id = f.nativeId(sessionId);
+  const binding = f.binding(sessionId);
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(id);
+  const before = await f.live(sessionId);
+  f.onNextClose((closed) => {
+    expect(closed).toBe(id);
+    f.appendTrajectory(id);
+    return true;
+  });
+  const resume = AntigravityAcp.prototype.resumeSession;
+  vi.spyOn(AntigravityAcp.prototype, "resumeSession").mockImplementationOnce(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    expect(args[0]).toBe(id);
+    f.appendTrajectory(id);
+    return resume.apply(this, args);
+  });
+  const start = f.writes.length;
+  await expect(sendDuringSharedReload(f, sessionId, before)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  const after = await f.live(sessionId);
+  await expect(sendDuringSharedReload(f, sessionId, after)).resolves.toMatchObject({
+    accepted: true,
+  });
+  expect(
+    f.writes
+      .slice(start)
+      .filter(({ method }) => method !== "session/set_config_option")
+      .map(({ method, params }) => [method, params.sessionId]),
+  ).toEqual([
+    ["session/close", id],
+    ["session/resume", id],
+    ["session/prompt", id],
+  ]);
+  expect(f.binding(sessionId)).toEqual(binding);
+  expect(f.launches()).toBe(1);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  await f.finishTurn(sessionId);
+  await f.finishTurn(neighbor.sessionId);
+});
+
+it("classifies history during a paused reattach as busy and reads it normally afterwards", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const native = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(native);
+  const live = await f.live(sessionId);
+  const started = f.holdNextClose();
+  const sending = sendDuringSharedReload(f, sessionId, live);
+  const release = await started;
+  const read = () => readSessionHistory(() => f.readers.events({ sessionId, limit: 10 }));
+  try {
+    await expect(read()).rejects.toThrow("operation_busy");
+    expect(f.writes.filter(({ method }) => method === "session/load")).toEqual([]);
+  } finally {
+    release();
+    expect(await sending).toMatchObject({ accepted: true });
+  }
+  await f.finishTurn(sessionId);
+  await expect(read()).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(f.launches()).toBe(1);
+});
+
+it("checks the original database identity before closing an idle shared reference", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  f.replaceTrajectory(f.nativeId(sessionId));
+  const start = f.writes.length;
+  await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(f.writes.slice(start)).toEqual([]);
 });
 
 it("permits the App and positively identified orphan only for shared-storage writers", () => {

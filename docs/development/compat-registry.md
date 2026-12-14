@@ -252,6 +252,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/src/core/theme.ts` | `LEGACY_ACCENT_THEMES` | 桌面 D22 主题统一保留旧缓存键（`black`/`sky`/`violet`/`emerald` 等，其中旧 `violet` 恢复为樱粉 `sakura`）到新主题的映射，按自身键校验并避免老用户升级丢偏好。 | 桌面旧本地缓存升级至 0.38.0（含）。 | 0.38.0 之后，确认受支持的升级起点均已由宿主写入现行主题 ID 且不再存在旧缓存键，核对升级往返后移除旧别名映射。 |
 | `apps/desktop/src/core/theme.ts` | `Distinguish explicit D22 Iris (marked in RENDERER_ACCENT_STORAGE_KEY) from legacy Desktop violet -> sakura.` | 用 `agentkib.accent-theme.local` 显式标记区分新选靛紫（`violet`）与旧桌面 `violet`（恢复为樱粉 `sakura`），避免老用户樱粉被覆盖或回退成石墨。 | 桌面旧本地缓存升级至 0.38.0（含）。 | 0.38.0 之后，确认受支持的升级起点均已不再存在无本地标记的旧 `violet` 缓存且新靛紫已由宿主直接持久化后移除分支。 |
 | `packages/session-ui/src/conversation/preferences/web-accent.ts` | `Compatibility: Map retired Web and Desktop accent IDs to the unified D22 six-theme set.` | 配对 Web 浏览器 `localStorage` 里可能留有旧主题键（如 `green` -> `teal`、`minimal-neutral`/`vtron`/`ocean-breeze`/`rose` 等），按自身键映射并兜底回默认石墨中性，避免老用户升级被强切。 | 已配对外部浏览器升级前的本地主题缓存。 | 确认受支持的 Web 缓存均已迁至现行六套主题 ID 后，按需评估移除旧别名映射，保留自身键校验与默认兜底。 |
+| `packages/backend/src/agents/antigravity/unbound-history.ts` | `Compatibility for default-library runners, whose cold start reconstructs history locally.` | 将既有默认库冷接回的本机历史读取独立成函数。共享槽接回继续使用原槽的 `session/resume`。 | 旧默认库且没有共享槽绑定的 AGY 会话。 | 受支持升级、降级的默认库会话均已走已登记身份接回，且回归验过历史后移除此路径。 |
 
 ## 已停发的错误码
 

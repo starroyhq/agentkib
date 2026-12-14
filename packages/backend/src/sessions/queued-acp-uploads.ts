@@ -316,7 +316,7 @@ export function hasUnfinishedQueuedUpload(
       withManagedLedgerReader(
         dataDir,
         (db) => {
-          // Older ledgers could not store queued upload evidence.
+          // Compatibility: Managed ledgers without evidence cannot contain queued upload receipts.
           if (
             !db
               .prepare("SELECT 1 FROM pragma_table_info('managed_commands') WHERE name='evidence'")

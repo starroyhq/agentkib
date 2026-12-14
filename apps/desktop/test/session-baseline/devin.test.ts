@@ -15,7 +15,10 @@ import { DatabaseSync } from "node:sqlite";
 import {
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
+  SESSION_EVENT_NOTIFICATION,
   sessionRouteMessageLimit,
+  type SessionStreamEvent,
+  type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -180,7 +183,12 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments = "" } = {}) {
+async function fixture({
+  storeAfterTurn = false,
+  existingHistory = false,
+  sessionCount = 1,
+  attachments = "",
+} = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-baseline-devin-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -224,10 +232,22 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
         1_794_400_000,
         1_794_400_000,
       );
-    if (storeAfterTurn)
+    if (storeAfterTurn || existingHistory)
       native.exec(`ALTER TABLE sessions ADD COLUMN main_chain_id INTEGER;
         CREATE TABLE message_nodes (session_id TEXT, node_id INTEGER, parent_node_id INTEGER,
           chat_message TEXT, metadata TEXT, created_at INTEGER);`);
+    if (existingHistory) {
+      native.prepare("INSERT INTO message_nodes VALUES (?, 1, NULL, ?, NULL, ?)").run(
+        existing,
+        JSON.stringify({
+          role: "user",
+          content: "Existing user input",
+          metadata: { is_user_input: true },
+        }),
+        1_794_400_000,
+      );
+      native.prepare("UPDATE sessions SET main_chain_id=1 WHERE id=?").run(existing);
+    }
   } finally {
     native.close();
   }
@@ -250,7 +270,11 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
     }),
     ...(storeAfterTurn ? { FIXTURE_STORE_AFTER_TURN: "1" } : {}),
   };
-  let backend = await startBackend({ data, workspace, indexSessions: true, environment });
+  let onSessionEvent: ((event: SessionStreamEvent) => void) | undefined;
+  const notify = (method: string, params: unknown) => {
+    if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
+  };
+  let backend = await startBackend({ data, workspace, indexSessions: true, environment, notify });
   cleanups.push(() => backend.close());
   const store = new BackendStore(join(data, "agentkib.db"));
   let sessionIds: string[];
@@ -296,9 +320,33 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
         indexSessions: true,
         environment,
         reuseData: true,
+        notify,
       });
       host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
       return host;
+    },
+    async watchNextState(revision: number) {
+      const { rpc } = backend;
+      const { subscriptionId } = (await rpc(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      })) as SessionSubscription;
+      const state = Promise.withResolvers<SessionStreamEvent["payload"]>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscriptionId &&
+          event.sessionId === sessionId &&
+          event.type === "state" &&
+          event.payload.revision === revision
+        )
+          state.resolve(event.payload);
+      };
+      return {
+        state: state.promise,
+        async close() {
+          onSessionEvent = undefined;
+          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
+        },
+      };
     },
     runtimeCalls: (): Array<Record<string, unknown>> =>
       existsSync(log)
@@ -315,6 +363,42 @@ async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments =
     hold,
     attachmentsDir: join(root, "host", "attachments"),
   };
+}
+
+async function expectRestartedSettingsPush(
+  f: Awaited<ReturnType<typeof fixture>>,
+  expected: { status: string; sendEnabled: boolean; reason: string | null },
+) {
+  const { sessionId } = f;
+  const restarted = await f.restart();
+  const read = () => restarted.http(`/live?sessionId=${sessionId}`);
+  const initial = (await read()).body;
+  expect(initial).toMatchObject({ revision: 0, ...expected });
+  const notification = await f.watchNextState(1);
+  try {
+    expect(
+      await restarted.http("/managed/action", {
+        operation: "settings",
+        sessionId,
+        bootId: restarted.bootId,
+        expectedRevision: initial.revision,
+        requestId: randomUUID(),
+        model: alternateModel,
+        permissionMode: "auto",
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    const afterSettings = {
+      sessionId,
+      runtimeBootId: initial.runtimeBootId,
+      revision: 1,
+      ...expected,
+    };
+    expect(await notification.state).toMatchObject(afterSettings);
+    expect(await read()).toMatchObject({ status: 200, body: afterSettings });
+  } finally {
+    await notification.close();
+  }
+  return restarted;
 }
 
 function liveBody(
@@ -404,7 +488,11 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
   ])(
     "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
     async (action, state) => {
-      const f = await fixture({ attachments: state === "lose" ? "lose" : "keep" });
+      const confirmedRestart = action === "send" && state === "keep";
+      const f = await fixture({
+        attachments: state === "lose" ? "lose" : "keep",
+        existingHistory: state === "link-disconnect" || confirmedRestart,
+      });
       const { sessionId, bootId } = f;
       const queue = () => f.http(`/managed/queue?sessionId=${sessionId}&agent=devin`);
       const prompts = () => f.runtimeCalls().filter((call) => call.blocks);
@@ -649,14 +737,22 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           });
           expect((await f.live()).body.completedTurnId).not.toBe(second.turnId);
           if (state === "link-disconnect") {
-            const afterRestart = await f.restart();
-            const live = await afterRestart.http(`/live?sessionId=${sessionId}`);
-            expect(live.body.runtimeBootId).not.toBe(second.runtimeBootId);
-            expect(live.body).toMatchObject({
+            const afterRestart = await expectRestartedSettingsPush(f, {
               status: "outcome-unknown",
               sendEnabled: false,
               reason: "control-outcome-unconfirmed",
             });
+            const live = (await afterRestart.http(`/live?sessionId=${sessionId}`)).body;
+            expect(live.runtimeBootId).not.toBe(second.runtimeBootId);
+            expect(
+              await afterRestart.http("/send", {
+                sessionId,
+                bootId: afterRestart.bootId,
+                expectedRevision: live.revision,
+                requestId: randomUUID(),
+                text: "Must wait",
+              }),
+            ).toMatchObject(refusal("control_unavailable"));
             await afterRestart.tickClaudeQueue();
             expect(prompts()).toHaveLength(2);
             expect(
@@ -670,6 +766,22 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           turnId: second.turnId,
         });
         expect(await remove()).toMatchObject({ status: 200 });
+        if (confirmedRestart) {
+          const afterRestart = await expectRestartedSettingsPush(f, {
+            status: "idle",
+            sendEnabled: true,
+            reason: null,
+          });
+          expect(
+            await afterRestart.http("/send", {
+              sessionId,
+              bootId: afterRestart.bootId,
+              expectedRevision: 1,
+              requestId: randomUUID(),
+              text: "After confirmed completion",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        }
         if (link) {
           await f.tickClaudeQueue();
           if (state === "link-limit") {

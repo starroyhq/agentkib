@@ -66,6 +66,7 @@ export async function startBackend({
   indexSessions = false,
   reuseData = false,
   projectAgentPlatform,
+  notify,
 }: {
   data: string;
   workspace: string;
@@ -73,6 +74,7 @@ export async function startBackend({
   indexSessions?: boolean;
   reuseData?: boolean;
   projectAgentPlatform?: NodeJS.Platform;
+  notify?: TypeScriptBackend["notify"];
 }) {
   if (!reuseData) {
     await mkdir(data, { recursive: true });
@@ -118,7 +120,7 @@ export async function startBackend({
       XDG_DATA_HOME: join(home, ".local", "share"),
       ...environment,
     },
-    undefined,
+    notify,
     undefined,
     undefined,
     undefined,

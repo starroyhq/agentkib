@@ -44,6 +44,18 @@ export function hasPendingAntigravityRecovery(host: RecoveryHost, target: Antigr
   }
 }
 
+export function antigravitySettingsAttachGuard(
+  host: RecoveryHost,
+  target: AntigravityTarget,
+  authorize?: () => void,
+) {
+  return () => {
+    if (hasPendingAntigravityRecovery(host, target))
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    authorize?.();
+  };
+}
+
 export async function withRecordedAntigravityRecovery<T>(
   host: RecoveryHost,
   target: ReattachmentTarget,

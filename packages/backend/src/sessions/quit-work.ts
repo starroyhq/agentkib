@@ -97,6 +97,14 @@ interface QuitWorkDependencies {
 }
 
 export class QuitWork {
+  static freezeProviders<T extends { prepareAntigravityUpgrade(): void }>(
+    provider: T | undefined,
+    upgrade: boolean,
+  ) {
+    if (upgrade) provider?.prepareAntigravityUpgrade();
+    return provider;
+  }
+
   readonly #file: string;
   #entries: Checkpoint[] = [];
   readonly #tickets = new Map<

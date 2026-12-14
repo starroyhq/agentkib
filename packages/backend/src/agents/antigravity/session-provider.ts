@@ -65,7 +65,11 @@ import { projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
-import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
+import {
+  AntigravityOptions,
+  antigravitySettingsState,
+  projectAntigravitySettings,
+} from "./session-options";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { duringAntigravityAttachment } from "./attachment-gate";
 import { recoverUnboundAntigravityHistory } from "./unbound-history";
@@ -75,6 +79,7 @@ import {
   freezeAntigravityUpgrade,
 } from "./upgrade-handoff";
 import {
+  antigravitySettingsAttachGuard,
   hasPendingAntigravityRecovery,
   withRecordedAntigravityRecovery,
 } from "./recovery-progress";
@@ -358,14 +363,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         reason,
       };
     }
-    return {
-      ...projectAntigravitySettings(record.runner),
-      sessionId,
-      workspaceId: record.workspaceId,
-      runtimeBootId: this.host.runtimeBootId,
-      settingsRevisionFloor: record.runner.settingsRevisionFloor,
-      settingsScope: record.settingsScope,
-    };
+    return antigravitySettingsState(record, sessionId, this.host.runtimeBootId);
   }
 
   /** Project Agent summaries may observe a connection, but should never open one. */
@@ -939,6 +937,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
+    const authorize =
+      operation === "settings"
+        ? antigravitySettingsAttachGuard(this.host, target, attachment?.authorize)
+        : attachment?.authorize;
+    if (operation === "settings") authorize?.();
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
     const initialRevision = this.#inactiveRevision(sessionId, cached);
@@ -960,7 +963,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               this.host.launchRevision?.() !== launchRevision
             )
               throw new AcpUndispatchedError("stale-or-disabled-control");
-            attachment?.authorize?.();
+            authorize?.();
             assertReattachmentLease(this.host.dataDir, lease);
             return this.#trajectoryVersion(nativeId, false, target.binding);
           },
@@ -972,14 +975,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#runners.delete(sessionId);
         }
         return withRecordedAntigravityRecovery(this.host, next, (mark) =>
-          this.#connectRunner(
-            sessionId,
-            next,
-            initialRevision,
-            leadTools,
-            attachment?.authorize,
-            mark,
-          ),
+          this.#connectRunner(sessionId, next, initialRevision, leadTools, authorize, mark),
         );
       },
     );

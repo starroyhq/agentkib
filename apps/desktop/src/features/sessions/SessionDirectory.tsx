@@ -142,6 +142,7 @@ export function SessionDirectory({
       expandedProjects: state.expandedProjects,
       host: state.host,
       sessionOrder: state.sessionOrder,
+      setSessionOrder: state.setSessionOrder,
       scrolled: state.scrollTop > 0,
       workerDrawerOpen: state.workerDrawerOpen,
       activeSessionProjectAgent: state.activeSessionProjectAgent,
@@ -441,6 +442,9 @@ export function SessionDirectory({
           )) && <SessionDirectoryNotices />}
         {agentMotion.displayed.map((group, index) => {
           const { workspace, sessions: workspaceSessions, label } = group;
+          const localProject = !workspace.remote && !sessionCollection(workspace.id);
+          const canResetOrder = !!view.sessionOrder[group.id]?.length;
+          const showGroupMenu = localProject || canResetOrder;
           const project = visibleProjects.get(group.id);
           const overflowSlot = overflowKey(group.id);
           const overflowStart = agentMotion.startSize(overflowSlot);
@@ -534,7 +538,7 @@ export function SessionDirectory({
                       openWorkspaceMenuId === group.id && "bg-sidebar-accent/70",
                     )}
                     onContextMenu={
-                      !workspace.remote && !sessionCollection(workspace.id)
+                      showGroupMenu
                         ? (event) => {
                             event.preventDefault();
                             setOpenWorkspaceMenuId(group.id);
@@ -607,9 +611,13 @@ export function SessionDirectory({
                         )}
                       </CollapsibleTrigger>
                     </SessionDirectoryHoverCard>
-                    {!workspace.remote && !sessionCollection(workspace.id) && (
+                    {showGroupMenu && (
                       <SessionWorkspaceMenu
                         workspace={workspace}
+                        localProject={localProject}
+                        onResetOrder={
+                          canResetOrder ? () => view.setSessionOrder(group.id, []) : undefined
+                        }
                         open={openWorkspaceMenuId === group.id}
                         onOpenChange={(open) =>
                           setOpenWorkspaceMenuId((current) =>

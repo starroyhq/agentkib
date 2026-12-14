@@ -150,6 +150,18 @@ describe("session view source visibility", () => {
     });
   });
 
+  it("keeps only other groups' manual order across a restart after a reset", async () => {
+    const view = useSessionViewStore.getState();
+    view.setWorkspaceOrder(["b", "a"]);
+    view.setSessionOrder("a", ["2", "1"]);
+    view.setSessionOrder("b", ["4", "3"]);
+    view.setSessionOrder("a", []);
+    vi.resetModules();
+    const { useSessionViewStore: restarted } = await import("./session-view-store");
+    expect(restarted.getState().workspaceOrder).toEqual(["b", "a"]);
+    expect(restarted.getState().sessionOrder).toEqual({ b: ["4", "3"] });
+  });
+
   it("restores saved order and removes stale or duplicate IDs on its next write", async () => {
     localStorage.setItem(
       "agentkib.session-directory-order",

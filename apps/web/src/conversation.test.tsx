@@ -14,6 +14,7 @@ import {
   ApiError,
   WebClient,
   type Approval,
+  type ConversationCatalog,
   type ConversationClientBridge,
   type ConversationEvent,
   type ConversationEventPage,
@@ -1706,6 +1707,29 @@ describe("stale queue append", () => {
 });
 
 describe("ordinary conversation directory", () => {
+  it("uses the shared desktop directory's new scope without restoring the previous activity time", async () => {
+    const { client, sessions } = fixture();
+    const { promise, resolve } = deferred<(catalog: ConversationCatalog) => void>();
+    const observeCatalog = (receive: (catalog: ConversationCatalog) => void) => {
+      resolve(receive);
+      return () => {};
+    };
+    const view = renderHook(() => useSessionController({ client, embedded: true, observeCatalog }));
+    const receive = await promise;
+    const publish = (title: string, updated_at?: string) =>
+      act(() => {
+        receive({ indexEnabled: true, sessions: [{ ...sessions[0]!, title, updated_at }] });
+      });
+    publish("Previous", "2026-12-14T09:00:00Z");
+    expect(view.result.current.sessions[0]?.updated_at).toBe("2026-12-14T09:00:00Z");
+    publish("Local");
+    publish("Current", "2026-12-14T01:00:00Z");
+    expect(view.result.current.sessions[0]).toMatchObject({
+      title: "Current",
+      updated_at: "2026-12-14T01:00:00Z",
+    });
+  });
+
   it("drops disabled records from the catalog while retaining read-only sources", async () => {
     const { client, sessions } = fixture();
     sessions[0]!.agent = "antigravity";

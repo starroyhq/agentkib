@@ -47,6 +47,7 @@ import {
   groupWorkersUnderLeads,
   isSessionListed,
   partitionProjectSessions,
+  sortSessions,
 } from "@agentkib/session-catalog";
 import {
   hasOnlyCatalogScanProgress,
@@ -651,7 +652,7 @@ export function SessionCatalog({
                                 className="ml-4 h-[var(--collapsible-panel-height)] space-y-1 overflow-hidden border-l border-border/70 pl-2 opacity-100 transition-[height,opacity] duration-[180ms] ease-out motion-reduce:transition-none data-[starting-style]:h-0 data-[starting-style]:opacity-0 data-[ending-style]:h-0 data-[ending-style]:opacity-0"
                               >
                                 <WindowedSessionRows
-                                  items={workers}
+                                  items={sortSessions(workers)}
                                   rowKey={(worker) => worker.id}
                                   estimate={48}
                                   viewport={viewport}

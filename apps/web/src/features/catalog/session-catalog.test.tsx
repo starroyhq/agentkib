@@ -564,6 +564,37 @@ describe("git worktrees and program-started sessions", () => {
     );
   });
 
+  it("orders nested Workers by activity without the top-level pin partition", () => {
+    const lead = row("lead", "main", {
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 2, paused: false },
+    });
+    const worker = (id: string, updated_at: string, pinned: boolean) =>
+      row(id, "main", {
+        title: id,
+        updated_at,
+        pinned,
+        orchestration: { role: "worker", leadId: lead.id, name: id },
+      });
+    const old = worker("pinned", "2026-12-10", true);
+    const recent = worker("recent", "2026-12-12", false);
+    const { container } = render(
+      <SessionCatalog
+        sessions={[old, lead, recent]}
+        workspaces={[repository[0]]}
+        selected=""
+        onSelect={vi.fn()}
+      />,
+    );
+    const nested = container.querySelector<HTMLElement>('[data-lead-workers-group="lead"]')!;
+    expect(
+      Array.from(
+        nested.querySelectorAll<HTMLElement>("[data-session-menu-row]"),
+        (el) => el.dataset.directoryAnchor,
+      ),
+    ).toEqual(["session:recent", "session:pinned"]);
+  });
+
   it("groups Workers under their Project Agent and persists collapse state across remounts", () => {
     const lead = row("lead-1", "main", {
       agent: "claude-code",

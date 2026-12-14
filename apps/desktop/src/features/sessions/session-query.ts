@@ -30,6 +30,13 @@ export function advanceSessionQueryGeneration(client: QueryClient) {
   readGenerations.set(client, sessionQueryGeneration(client) + 1);
 }
 
+/** A local row can stay visible while its new reader establishes an independent baseline. */
+export function withoutCatalogReadScope(session: ConversationSessionSummary) {
+  return session.readState || session.updated_at !== undefined
+    ? { ...session, readState: undefined, updated_at: undefined }
+    : session;
+}
+
 /** Reordered records keep their identity; only unfinished sources retain missing rows. */
 export function mergeCatalogSessions(
   previous: ConversationSessionSummary[],

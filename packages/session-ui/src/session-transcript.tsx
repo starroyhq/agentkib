@@ -17,6 +17,7 @@ import {
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
+import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
 import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
@@ -466,18 +467,46 @@ function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefine
   );
 }
 
-function MessageRows({
+type MessageRowsProps = Omit<ComponentProps<typeof EventRow>, "event"> & {
+  events: ConversationEvent[];
+  beforeActions?: ReactNode;
+  receiptPhase?: MessageReceiptPhase;
+  pending?: PendingSend;
+};
+
+function PlainTextMessageRows({ events, locale }: Pick<MessageRowsProps, "events" | "locale">) {
+  const text = events
+    .filter(
+      (event) =>
+        (event.kind === "user-message" || event.kind === "agent-message") &&
+        typeof event.content === "string" &&
+        !event.questionnaire &&
+        !event.worker_reports &&
+        !event.worker_dispatch,
+    )
+    .map(messageBody)
+    .filter((body) => body.trim())
+    .join("\n\n");
+  return <PlainTextMessage text={text} locale={locale} eventId={events[0]?.id} />;
+}
+
+function MessageRows(props: MessageRowsProps) {
+  return (
+    <MessageRenderBoundary
+      errorContent={<PlainTextMessageRows events={props.events} locale={props.locale} />}
+    >
+      <MessageRowsContent {...props} />
+    </MessageRenderBoundary>
+  );
+}
+
+function MessageRowsContent({
   events,
   beforeActions,
   receiptPhase,
   pending,
   ...rowProps
-}: Omit<ComponentProps<typeof EventRow>, "event"> & {
-  events: ConversationEvent[];
-  beforeActions?: ReactNode;
-  receiptPhase?: MessageReceiptPhase;
-  pending?: PendingSend;
-}) {
+}: MessageRowsProps) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
   const text = events
@@ -566,14 +595,20 @@ function MessageBlock({
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
-            <WorkerReportGroup
-              entries={entries}
-              omittedDetails={omittedDetails}
-              locale={locale}
-              agentMark={agentMark}
-              onOpenSession={onOpenSession}
-              teamPeers={reportPeers}
-            />
+            <MessageRenderBoundary
+              errorContent={
+                <PlainTextMessage text="" locale={locale} eventId={message.events[0]?.id} />
+              }
+            >
+              <WorkerReportGroup
+                entries={entries}
+                omittedDetails={omittedDetails}
+                locale={locale}
+                agentMark={agentMark}
+                onOpenSession={onOpenSession}
+                teamPeers={reportPeers}
+              />
+            </MessageRenderBoundary>
           </div>
         </article>
       );

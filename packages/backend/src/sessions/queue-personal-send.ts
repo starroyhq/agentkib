@@ -97,6 +97,30 @@ export function appendSessionQueueInput(
   };
 }
 
+/** All personal sends before a FIFO attempt share one retry on the same revision. */
+export class PersonalQueueRetry {
+  readonly #origins = new Set<string>();
+
+  constructor(readonly revision: number) {}
+
+  add(state: ClaudeHostState, origin: string): void {
+    // Bound membership to the queue even if sends and withdrawals outpace scheduling.
+    const current = new Set(state.work.filter(active).map((item) => item.originRequestId));
+    for (const id of this.#origins) if (!current.has(id)) this.#origins.delete(id);
+    this.#origins.add(origin);
+  }
+
+  active(state: ClaudeHostState | null): boolean {
+    return (
+      !!state &&
+      !state.paused &&
+      state.work.some(
+        (item) => item.originRequestId && this.#origins.has(item.originRequestId) && active(item),
+      )
+    );
+  }
+}
+
 export function hasEligibleQueueWork(
   database: DatabaseSync,
   sessionId: string,

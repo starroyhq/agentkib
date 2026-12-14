@@ -986,6 +986,13 @@ it.runIf(process.platform !== "win32")(
   },
 );
 
+async function runTurn(f: ReturnType<typeof fixture>, send: () => Promise<unknown>) {
+  const ended = Promise.withResolvers<void>();
+  f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+  expect(await send()).toMatchObject({ accepted: true });
+  await ended.promise;
+}
+
 function offerSwe21(f: ReturnType<typeof fixture>, extra = "swe-2-1-priority") {
   f.models([
     {
@@ -1934,15 +1941,14 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
         accepted: true,
       });
-      const result = await f.send("Resume after model switch");
+      const send = () => f.send("Resume after model switch");
       if (accepted) {
-        expect(result).toMatchObject({ accepted: true });
-        await f.ended();
+        await runTurn(f, send);
         expect(f.log("models.log")).toBe("swe-2-1-medium\n");
         expect(f.log("efforts.log")).toBe("max\n");
         expect(f.log("prompts.log")).toBe("Resume after model switch\n");
       } else {
-        expect(result).toMatchObject({
+        expect(await send()).toMatchObject({
           accepted: false,
           reason: "unsupported-model",
           controlOutcome: "not-dispatched",
@@ -2532,7 +2538,30 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    async function dispatchNext(f: ReturnType<typeof fixture>) {
+    async function reachDailyLimit(f: ReturnType<typeof fixture>) {
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await runTurn(f, () => f.send("Initial"));
+      const live = await f.live();
+      expect(live.usageLimit).toMatchObject({ manual: "reset-unknown" });
+      return live;
+    }
+
+    async function limitedQueue() {
+      const f = fixture();
+      offerSwe21(f);
+      await reachDailyLimit(f);
+      const next = async () => (await f.web.serialScheduleList())[0]?.next;
+      await f.control("queue-pause");
+      await f.control("queue-add", { text: "Earlier" });
+      expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
+        accepted: true,
+      });
+      await f.control("queue-resume");
+      expect(await next()).toBeNull();
+      return { f, next };
+    }
+
+    async function prepareNext(f: ReturnType<typeof fixture>) {
       const [session] = await f.web.serialScheduleList();
       const head = session!.next!;
       const attempt = {
@@ -2544,11 +2573,12 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         requestId: head.requestId,
       };
       const permit = await f.web.serialSchedule({ ...attempt, operation: "schedule-prepare" });
-      return f.web.serialSchedule({
-        ...attempt,
-        operation: "schedule-dispatch",
-        permitId: permit.permitId,
-      });
+      expect(permit).toMatchObject({ accepted: true });
+      return { ...attempt, operation: "schedule-dispatch", permitId: permit.permitId };
+    }
+
+    async function dispatchNext(f: ReturnType<typeof fixture>) {
+      return f.web.serialSchedule(await prepareNext(f));
     }
 
     it.each([
@@ -2558,19 +2588,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     ] as const)(
       "retries only the FIFO head once after a personal %s while Devin is limited (limited again: %s)",
       async (operation, limitedAgain) => {
-        const f = fixture();
-        offerSwe21(f);
-        f.turn({ stderr: DAILY_QUOTA, code: 1 });
-        await f.send("Initial");
-        expect((await f.ended()).usageLimit).toMatchObject({ manual: "reset-unknown" });
-        const next = async () => (await f.web.serialScheduleList())[0]?.next;
-        await f.control("queue-pause");
-        await f.control("queue-add", { text: "Earlier" });
-        expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
-          accepted: true,
-        });
-        await f.control("queue-resume");
-        expect(await next()).toBeNull();
+        const { f, next } = await limitedQueue();
 
         const fields = {
           requestId: randomUUID(),
@@ -2586,8 +2604,8 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         expect(await next()).toEqual(head);
         expect(readManagedUsageLimit(f.root, f.id)).not.toBeNull();
         if (!limitedAgain) f.turn();
-        expect(await dispatchNext(f)).toMatchObject({ accepted: true });
-        const end = await f.ended();
+        await runTurn(f, () => dispatchNext(f));
+        const end = await f.live();
         expect(await f.control(operation, fields)).toEqual(ack);
         if (limitedAgain) {
           expect(end.usageLimit).toMatchObject({ manual: "reset-unknown" });
@@ -2606,6 +2624,41 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("releases a prepared FIFO head immediately when its retry is withdrawn before dispatch", async () => {
+      const { f, next } = await limitedQueue();
+      const requestId = randomUUID();
+      expect(
+        await f.control("send", { allowQueue: true, text: "Withdraw", requestId }),
+      ).toMatchObject({
+        accepted: true,
+        queuedSubmission: { id: requestId },
+      });
+      const prepared = await prepareNext(f);
+      expect(await f.control("queue-delete", { queuedSubmissionId: requestId })).toMatchObject({
+        accepted: true,
+      });
+      expect(await f.web.serialSchedule(prepared)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+      });
+      expect(f.log("prompts.log")).toBe("Initial\n");
+
+      expect(await f.control("send", { allowQueue: true, text: "Retry" })).toMatchObject({
+        accepted: true,
+        queuedSubmission: { status: "pending" },
+      });
+      expect(await next()).toMatchObject({ itemId: prepared.itemId });
+      f.turn();
+      await runTurn(f, () => dispatchNext(f));
+      expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+      ).toMatchObject({
+        data: [{ text: "Retry", status: "pending" }],
+      });
+    });
+
     it("never wakes a limited Devin queue on reports, paused sends or a withdrawn retry", async () => {
       const returned = vi.fn();
       const f = fixture(undefined, {
@@ -2621,9 +2674,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         reason: null,
         scope: defaultLeadScope(["workspace"]),
       });
-      f.turn({ stderr: DAILY_QUOTA, code: 1 });
-      await f.send("Initial");
-      const live = await f.ended();
+      const live = await reachDailyLimit(f);
       const next = async () => (await f.web.serialScheduleList())[0]?.next;
       expect(
         await f.web.managedControl(

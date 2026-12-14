@@ -137,6 +137,8 @@ describe("Devin composer notices", () => {
   it.each([
     ["unsupported-model", "full"],
     ["unsupported-effort", "full"],
+    ["unsupported_model", "full"],
+    ["unsupported_effort", "full"],
     ["session-open-elsewhere", "full"],
     ["unsupported-model", undefined],
   ] as const)(
@@ -160,7 +162,8 @@ describe("Devin composer notices", () => {
       state.session.noticeSource = "send";
       state.session.noticeReason = sessionControlRefusalReason("devin", reason);
       rerender(<SessionReader />);
-      expect(screen.getAllByText(sessionReason("en-US", reason).text)).toHaveLength(1);
+      const expected = reason.replace("_", "-");
+      expect(screen.getAllByText(sessionReason("en-US", expected).text)).toHaveLength(1);
       expect(input).toHaveValue("Keep this draft");
       expect(state.session.control).not.toHaveBeenCalled();
     },

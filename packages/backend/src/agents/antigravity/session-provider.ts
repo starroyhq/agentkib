@@ -253,7 +253,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
     restrictNativePolicy = false,
+    // Only scheduler calls may translate host capacity into queue backoff.
     authorize?: () => void,
+    authorizeDirect?: () => void,
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
@@ -263,6 +265,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeNativeDispatch,
           restrictNativePolicy,
           authorize,
+          authorizeDirect,
         ),
       );
     const { requestId } = value;
@@ -939,6 +942,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     beforeNativeDispatch: (() => void) | undefined,
     restrictNativePolicy: boolean,
     authorize?: () => void,
+    authorizeDirect?: () => void,
   ) {
     const hold: { reservation?: AntigravityReservedSend } = {};
     try {
@@ -949,6 +953,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         restrictNativePolicy,
         hold,
         authorize,
+        authorizeDirect,
       );
     } finally {
       hold.reservation?.release();
@@ -962,15 +967,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     restrictNativePolicy: boolean,
     hold: { reservation?: AntigravityReservedSend },
     authorize?: () => void,
+    authorizeDirect?: () => void,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     let prepared;
     try {
+      // The final dispatch hook can consume a scheduler permit.
+      const revalidate = authorize ?? authorizeDirect;
       prepared = await this.#prepareControl(
         request,
         hold,
-        authorize,
-        authorize ?? beforeNativeDispatch,
+        revalidate,
+        revalidate ?? beforeNativeDispatch,
       );
     } catch (error) {
       const reason =

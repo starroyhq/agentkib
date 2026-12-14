@@ -362,8 +362,18 @@ export class AntigravitySharedProcess {
       try {
         const { nativeId, coldScope, recovery } = target;
         const expired = connection.client.expiredHistoryLoad(nativeId, coldScope);
+        const verifyIdleReplay = () => {
+          verifyReplay();
+          this.#assertHistoryIdle(connection, nativeId);
+        };
         if (!expired)
-          return await this.#loadHistory(connection, nativeId, reference, verifyReplay, coldScope);
+          return await this.#loadHistory(
+            connection,
+            nativeId,
+            reference,
+            verifyIdleReplay,
+            coldScope,
+          );
         if (!recovery) throw unavailable();
         const verify = (reservation?: RecoveryAttempt) => {
           target.beforeDispatch();
@@ -377,6 +387,7 @@ export class AntigravitySharedProcess {
           )
             throw unavailable();
           recovery.check(reservation);
+          this.#assertHistoryIdle(connection, nativeId);
         };
         const recheck = async () => {
           verify();
@@ -428,6 +439,11 @@ export class AntigravitySharedProcess {
         this.#forget(connection, target.nativeId, reference);
       }
     });
+  }
+
+  #assertHistoryIdle(connection: Connection, nativeId: string) {
+    if (connection.client.sharedPromptWorkPending(nativeId))
+      throw new AcpUndispatchedError("operation-busy");
   }
 
   async #loadHistory(
@@ -553,21 +569,25 @@ export class AntigravitySharedProcess {
             reference.turnItems,
           );
         }
-        await this.#request(connection, () => connection.client.closeSession(id, verify));
+        const verifyIdle = () => {
+          verify();
+          this.#assertHistoryIdle(connection, id);
+        };
+        await this.#request(connection, () => connection.client.closeSession(id, verifyIdle));
         try {
-          const updates = await this.#loadHistory(connection, id, reference, verify);
-          const configuration = await this.#resume(connection, id, reference, verify);
+          const updates = await this.#loadHistory(connection, id, reference, verifyIdle);
+          const configuration = await this.#resume(connection, id, reference, verifyIdle);
           await reference.restored?.(configuration, (key, value) =>
             this.#request(connection, () =>
-              connection.client.setConfigOption(id, key, value, verify),
+              connection.client.setConfigOption(id, key, value, verifyIdle),
             ),
           );
           return updates;
         } catch (error) {
           // If the session resumed but readback failed, close the unverified attachment.
-          await this.#request(connection, () => connection.client.closeSession(id, verify)).catch(
-            () => undefined,
-          );
+          await this.#request(connection, () =>
+            connection.client.closeSession(id, verifyIdle),
+          ).catch(() => undefined);
           this.#forget(connection, id, reference);
           throw error;
         }

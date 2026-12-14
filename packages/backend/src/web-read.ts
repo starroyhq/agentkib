@@ -879,13 +879,14 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) =>
-            delegated && acp === this.#antigravity && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(
-                  (check) => acp.control(direct, check, restrictNativePolicy),
-                  guard,
-                )
-              : acp.control(direct, guard, restrictNativePolicy),
+          (direct, guard) => {
+            if (acp === this.#devin) return acp.control(direct, guard);
+            const dispatch = (check?: () => void) =>
+              this.#antigravity.control(direct, check, restrictNativePolicy, undefined, guard);
+            return delegated && beforeWorkerDispatch && guard
+              ? antigravityWorkerDispatch(dispatch, guard)
+              : dispatch(guard);
+          },
         );
       }
       if (provider === this.#antigravity)

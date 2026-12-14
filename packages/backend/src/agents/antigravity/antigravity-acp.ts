@@ -363,6 +363,10 @@ export class AntigravityAcp {
     return this.#shared?.unconfirmedCloses.has(sessionId) === true;
   }
 
+  sharedPromptWorkPending(sessionId: string): boolean {
+    return this.#shared?.hasPromptWork(sessionId) === true;
+  }
+
   activePromptId(sessionId: string) {
     return this.#active.get(sessionId);
   }

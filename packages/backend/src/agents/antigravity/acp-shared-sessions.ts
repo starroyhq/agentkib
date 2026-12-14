@@ -120,6 +120,16 @@ export class AcpSharedSessions {
     if (session && session.tools.size < MAX_TOOL_IDS) session.tools.add(tool);
   }
 
+  hasPromptWork(id: string) {
+    if (this.#prompts.has(id) || this.creation.hasNative(id)) return true;
+    const now = performance.now();
+    const generation = this.generation(id);
+    for (const waiter of this.#waiting)
+      if (waiter.sessionId === id && waiter.deadline > now && waiter.generation === generation)
+        return true;
+    return false;
+  }
+
   queuedPrompts(id: string) {
     let count = 0;
     for (const waiter of this.#waiting) if (waiter.sessionId === id) count++;

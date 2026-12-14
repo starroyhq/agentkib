@@ -754,7 +754,7 @@ it("registers both Workers before their first prompt and closes or restarts only
       { delegated: true, beforeWorkerDispatch: beforeDispatch },
     ),
   ).toMatchObject({ accepted: true });
-  expect(beforeDispatch).toHaveBeenCalledTimes(1);
+  expect(beforeDispatch).toHaveBeenCalledTimes(3);
   const running = await f.live(b.sessionId);
   expect(
     await f.web.managedControl(
@@ -1850,7 +1850,7 @@ it.each([false, true])(
         ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
         : { accepted: true },
     );
-    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
+    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 3);
     expect(
       f.writes.filter(
         (frame) =>
@@ -1953,7 +1953,7 @@ it("dispatches the first task to B after its history refresh restores the same c
   expect(revalidate).not.toHaveBeenCalled();
   const receipt = await f.web.managedControl(request, false, delegated);
   expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
-  expect(revalidate).toHaveBeenCalledOnce();
+  expect(revalidate).toHaveBeenCalledTimes(3);
   expect(
     f.writes
       .filter(({ method }) => method === "session/prompt")
@@ -1983,6 +1983,82 @@ function sendDuringSharedReload(
     { delegated: true, beforeWorkerDispatch },
   );
 }
+
+it.each(["history", "web events"] as const)(
+  "does not let %s detach a session with a reserved send",
+  async (source) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const live = await f.live(sessionId);
+    const granted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const reserve = AntigravitySharedProcess.prototype.reserveSend;
+    vi.spyOn(AntigravitySharedProcess.prototype, "reserveSend").mockImplementationOnce(
+      async function (this: AntigravitySharedProcess, ...args: Parameters<typeof reserve>) {
+        const seat = await reserve.apply(this, args);
+        granted.resolve();
+        await release.promise;
+        return seat;
+      },
+    );
+    const start = f.writes.length;
+    const sending = sendDuringSharedReload(f, sessionId, live);
+    await granted.promise;
+    const read = () =>
+      source === "history"
+        ? f.readers.events({ sessionId, limit: 10 })
+        : f.web.request({ operation: "events", sessionId, cursor: null, limit: 10 });
+    try {
+      await expect(read()).rejects.toThrow("operation-busy");
+      expect(f.writes.slice(start)).toEqual([]);
+    } finally {
+      release.resolve();
+      await sending;
+    }
+    await expect(sending).resolves.toMatchObject({ accepted: true });
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/prompt"]);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it.each(["paused", "authorization"] as const)(
+  "checks %s before recording a full shared owner refusal",
+  async (blocked) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const a = await f.create();
+    const b = await f.create();
+    const state = await f.live(sessionId);
+    if (blocked === "paused") {
+      await expect(
+        f.web.managedControl({
+          operation: "queue-pause",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          experimentalEnabled: true,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    }
+    const live = await f.live(sessionId);
+    const reject = vi.fn(() => {
+      if (blocked === "authorization") throw new Error("access_changed");
+    });
+    const start = f.writes.length;
+    await expect(sendDuringSharedReload(f, sessionId, live, reject)).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: blocked === "paused" ? "session-busy" : "access_changed",
+    });
+    expect(reject).toHaveBeenCalled();
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
+    expect(await f.live(b.sessionId)).toMatchObject({ status: "running" });
+  },
+);
 
 it.each(["running", "mixed", "approval"] as const)(
   "rejects a full owner before detaching the idle Worker or spending its recovery budget (%s)",
@@ -2179,7 +2255,7 @@ it.each([
   }
 });
 
-it.each(["database", "lease", "dispatched", "authorization"] as const)(
+it.each(["database", "lease", "dispatched", "authorization", "send ticket expires"] as const)(
   "does not write a resident repair close when %s changes after reserving it",
   async (changed) => {
     const f = fixture();
@@ -2193,6 +2269,18 @@ it.each(["database", "lease", "dispatched", "authorization"] as const)(
     const live = await f.live(sessionId);
     const start = f.writes.length;
     let authorized = true;
+    const now = performance.now();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(now);
+    const reserveSend = AntigravitySharedProcess.prototype.reserveSend;
+    let ticketDeadline = Infinity;
+    vi.spyOn(AntigravitySharedProcess.prototype, "reserveSend").mockImplementationOnce(
+      async function (this: AntigravitySharedProcess, ...args: Parameters<typeof reserveSend>) {
+        const held = await reserveSend.apply(this, args);
+        ticketDeadline = held.ticket.deadline;
+        if (changed === "send ticket expires") clock.mockReturnValue(ticketDeadline - 1);
+        return held;
+      },
+    );
     const reserve = AntigravityRecoveryLedger.prototype.reserve;
     vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
       this: AntigravityRecoveryLedger,
@@ -2213,13 +2301,18 @@ it.each(["database", "lease", "dispatched", "authorization"] as const)(
         dispatchManagedCommand(f.web.dataDir, request);
       }
       if (changed === "authorization") authorized = false;
+      if (changed === "send ticket expires") clock.mockReturnValue(ticketDeadline);
       return held;
     });
-    await expect(
-      sendDuringSharedReload(f, sessionId, live, () => {
-        if (!authorized) throw new Error("authorization-changed");
-      }),
-    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    try {
+      await expect(
+        sendDuringSharedReload(f, sessionId, live, () => {
+          if (!authorized) throw new Error("authorization-changed");
+        }),
+      ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    } finally {
+      clock.mockRestore();
+    }
     expect(f.writes.slice(start)).toEqual([]);
     expect(
       new AntigravityRecoveryLedger(f.web.dataDir)

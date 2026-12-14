@@ -2,9 +2,12 @@
 import { ChildProcess, execFile } from "node:child_process";
 import spawn from "cross-spawn";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -12,10 +15,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { Commands } from "../../../packages/backend/src/commands";
 import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
 import { prepareAntigravityAccountLogin } from "../../../packages/backend/src/agents/antigravity/account-login";
+import { acquireAntigravityAuthOwnershipLease } from "../../../packages/backend/src/agents/antigravity/shared-process-ownership";
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
 import {
   activateSharedSlotLease,
@@ -48,7 +52,7 @@ afterEach(() => {
   Object.defineProperty(process, "platform", platform);
   vi.mocked(execFile).mockReset();
   vi.restoreAllMocks();
-  vi.mocked(spawn).mockClear();
+  vi.mocked(spawn).mockReset();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -230,8 +234,8 @@ function accountFixture() {
   const policy = { dataDir: root, isEnabled: () => true, launchRevision: () => 1 };
   const authBase = path.join(realpathSync.native(root), ".gemini");
   mkdirSync(authBase);
-  function reserve() {
-    const result = beginSharedSlotLease(root, {
+  function reserve(dataDir = root) {
+    const result = beginSharedSlotLease(dataDir, {
       authBase,
       slotId: "private-slot",
       bindingHostId: "private-owner",
@@ -248,7 +252,7 @@ function accountFixture() {
           requestProviderAccount(input, { environment, commands, policy, launchClaude: vi.fn() }),
       },
     );
-  return { request, reserve, terminal, authBase, environment };
+  return { request, reserve, terminal, authBase, environment, policy };
 }
 
 it.each([
@@ -360,3 +364,134 @@ it.each(["status", "login"] as const)(
     expect(spawn).not.toHaveBeenCalled();
   },
 );
+
+describe.skipIf(process.platform !== "darwin")("Antigravity login ownership and handoff", () => {
+  it.each([
+    "foreign intent",
+    "foreign active",
+    "foreign owner with a local retired lease",
+    "missing ledger",
+    "pending takeover",
+    "nonempty marker",
+  ] as const)("never infers idle from a %s and leaves ownership unchanged", async (condition) => {
+    const { request, reserve, terminal, authBase, policy } = accountFixture();
+    const original = realpathSync.native(root);
+    acquireAntigravityAuthOwnershipLease(authBase, original).unlock();
+    const directory = path.join(authBase, ".agentkib");
+    if (condition === "pending takeover" || condition === "nonempty marker") {
+      expect(retireSharedSlotLease(root, { ...reserve(), state: "intent" })).toBe(true);
+      if (condition === "pending takeover") {
+        mkdirSync(path.join(directory, "ledger-takeover-pending-fixture"), { mode: 0o700 });
+      } else {
+        const marker = readdirSync(directory).find((entry) => entry.startsWith("ledger-"))!;
+        writeFileSync(path.join(directory, marker, "unexpected"), "fixture");
+      }
+    } else if (condition !== "missing ledger") {
+      const lease = reserve();
+      if (condition === "foreign active")
+        expect(
+          activateSharedSlotLease(root, lease, { pid: 40000, pgid: 40000, startTime: "fixture" }),
+        ).toBe(true);
+      policy.dataDir = path.join(original, "another-host");
+      mkdirSync(policy.dataDir);
+      if (condition === "foreign owner with a local retired lease")
+        expect(
+          retireSharedSlotLease(policy.dataDir, { ...reserve(policy.dataDir), state: "intent" }),
+        ).toBe(true);
+    }
+    const localBefore = readdirSync(policy.dataDir);
+    const before = readdirSync(directory);
+    const lease = readSharedSlotLease(root, authBase);
+    verifySignature();
+    await expect(request("status")).resolves.toMatchObject({
+      result: { state: "unsupported", loginAvailable: false },
+    });
+    await expect(request("login")).resolves.toMatchObject({
+      error: { message: "account_unavailable" },
+    });
+    expect(terminal).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(readdirSync(directory)).toEqual(before);
+    expect(readSharedSlotLease(root, authBase)).toEqual(lease);
+    expect(readdirSync(policy.dataDir)).toEqual(localBefore);
+  });
+
+  it.each(["status", "login"] as const)(
+    "rechecks the owner after signing for %s",
+    async (action) => {
+      const { request, authBase, environment } = accountFixture();
+      const other = realpathSync.native(mkdtempSync(path.join(root, "other-")));
+      verifySignature(() => acquireAntigravityAuthOwnershipLease(authBase, other).unlock());
+      const reply = await request(action);
+      expect(execFile).toHaveBeenCalledOnce();
+      expect(reply).toMatchObject(
+        action === "status"
+          ? { result: { loginAvailable: false } }
+          : { error: { message: "account_unavailable" } },
+      );
+      expect(spawn).not.toHaveBeenCalled();
+      expect(antigravityLoginGate(environment).busy()).toBe(false);
+    },
+  );
+
+  it("does not label an untrusted lock directory as a running login", async () => {
+    const { request } = accountFixture();
+    const parent = path.join(root, ".agentkib");
+    mkdirSync(parent);
+    chmodSync(parent, 0o770);
+    await expect(request("status")).resolves.toMatchObject({ result: { loginAvailable: false } });
+    await expect(request("login")).resolves.toMatchObject({
+      error: { message: "account_unavailable" },
+    });
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["first", "idle", "retired", "failed"] as const)(
+    "passes the real launcher to the terminal exactly once for %s handoff",
+    async (condition) => {
+      const { request, environment, authBase, reserve } = accountFixture();
+      if (condition === "first") rmSync(authBase, { recursive: true });
+      if (condition === "retired") {
+        acquireAntigravityAuthOwnershipLease(authBase, realpathSync.native(root)).unlock();
+        expect(retireSharedSlotLease(root, { ...reserve(), state: "intent" })).toBe(true);
+      }
+      const { gate, file, busy } = antigravityLoginGate(environment);
+      const launch = gate.launch.bind(gate);
+      let pending = "";
+      vi.spyOn(gate, "launch").mockImplementation((lease, start) =>
+        launch(lease, async (reservation) => {
+          pending = reservation;
+          onTestFinished(() => rmSync(path.dirname(reservation), { recursive: true, force: true }));
+          return start(reservation);
+        }),
+      );
+      let script = "";
+      vi.mocked(spawn).mockImplementationOnce((_command, args) => {
+        const child = new ChildProcess();
+        const filename = args!.at(-1)!;
+        onTestFinished(() => rmSync(path.dirname(filename), { recursive: true, force: true }));
+        script = readFileSync(filename, "utf8");
+        queueMicrotask(() => child.emit("exit", condition === "failed" ? 1 : 0));
+        return child;
+      });
+      verifySignature();
+      const result = await request("login");
+      expect(spawn).toHaveBeenCalledExactlyOnceWith(
+        "/usr/bin/open",
+        ["-a", "Terminal.app", expect.any(String)],
+        expect.any(Object),
+      );
+      expect(script).toContain(file);
+      expect(script).toContain(pending);
+      expect(script).toContain("/usr/bin/codesign");
+      expect(result).toMatchObject(
+        condition === "failed"
+          ? { error: { message: "account_unavailable" } }
+          : { result: { started: "terminal" } },
+      );
+      expect(existsSync(pending)).toBe(condition !== "failed");
+      expect(busy()).toBe(false);
+      expect(existsSync(authBase)).toBe(condition !== "first");
+    },
+  );
+});

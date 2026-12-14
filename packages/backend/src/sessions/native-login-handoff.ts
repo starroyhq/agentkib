@@ -43,7 +43,11 @@ export class AntigravityLoginHandoff {
   }
 
   available(lease: Omit<LoginLease, "reserve">) {
-    return this.blockingReason(lease) === undefined;
+    try {
+      return this.blockingReason(lease) === undefined;
+    } catch {
+      return false;
+    }
   }
 
   blockingReason(
@@ -57,7 +61,7 @@ export class AntigravityLoginHandoff {
       )
         return "active-lease";
     } catch {
-      return "active-lease";
+      throw new Error("account_unavailable");
     }
   }
 
@@ -159,7 +163,7 @@ export function antigravityLoginGate(environment: NodeJS.ProcessEnv) {
       return existingFileLeaseBusy(file, shared);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      return true;
+      throw new Error("session-unavailable");
     }
   };
   return {

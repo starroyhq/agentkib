@@ -7,9 +7,9 @@ import { canonicalize } from "../../paths";
 import { AccountLoginBlocked } from "../../sessions/account-blocking";
 import { launchAccountTerminal, resolveTerminal } from "../../sessions/interactive-terminal";
 import { antigravityLoginGate } from "../../sessions/native-login-handoff";
-import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
 import { AntigravitySessions } from "./antigravity-sessions";
+import { readAntigravityLoginLease } from "./shared-process-ownership";
 
 // K5 passes this canonical default root to --gemini-dir. A first login may
 // create it, but a missing directory does not prove the absence of a lease.
@@ -18,7 +18,7 @@ function inspectRoot(environment: NodeJS.ProcessEnv, dataDir: string) {
   const present = !!lstatSync(directory, { throwIfNoEntry: false });
   const authBase = present ? canonicalize(directory) : directory;
   if (present && !statSync(authBase).isDirectory()) throw new Error("account_unavailable");
-  const leaseState = readSharedSlotLease(dataDir, authBase)?.state ?? "none";
+  const leaseState = readAntigravityLoginLease(dataDir, authBase)?.state ?? "none";
   return { present, source: "default-gemini-dir", leaseState } as const;
 }
 

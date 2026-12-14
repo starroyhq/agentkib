@@ -1,10 +1,19 @@
 // @vitest-environment node
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { openTerminal } from "../../../packages/backend/src/sessions/interactive-terminal";
 import {
   AntigravityLoginHandoff,
   antigravityLoginGate,
@@ -113,5 +122,44 @@ it.skipIf(process.platform !== "darwin")(
     terminal.stdin.end("\n");
     expect(await exited).toEqual([0, null]);
     expect(login.busy()).toBe(false);
+  },
+);
+
+it.skipIf(process.platform !== "darwin")(
+  "runs the one-use handoff under lock with literal arguments and a terminal-side check",
+  async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "ak-login-script-"));
+    onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+    const { reserve, file } = antigravityLoginGate({ HOME: home });
+    reserve()();
+    const pending = path.join(home, "pending ' login");
+    mkdirSync(pending);
+    const executable = path.join(home, "terminal");
+    const record = path.join(home, "commands");
+    // Replace only Terminal.app; the generated script and macOS lockf run unmodified.
+    writeFileSync(executable, '#!/bin/sh\nexec /bin/sh "$3"\n', { mode: 0o700 });
+    const log = path.join(home, "record");
+    writeFileSync(log, '#!/bin/sh\nprintf "%s\\n" "$1" >> commands\n', { mode: 0o700 });
+    const command = {
+      executable: log,
+      arguments: ["login's $HOME"],
+      cwd: home,
+      check: { executable: log, arguments: ["check's $HOME"] },
+      lease: { file, pending },
+    };
+    const run = () =>
+      openTerminal({ kind: "macos", executable }, command, { HOME: home, PATH: "/bin:/usr/bin" });
+    command.arguments = ["invalid\nargument"];
+    await expect(run()).rejects.toThrow("unsafe control character");
+    expect(existsSync(pending)).toBe(true);
+    command.arguments = ["login's $HOME"];
+    await run();
+    expect(existsSync(pending)).toBe(false);
+    await expect(run()).rejects.toThrow("account_unavailable");
+    mkdirSync(pending);
+    command.check = { executable: "/usr/bin/false", arguments: [] };
+    await expect(run()).rejects.toThrow("account_unavailable");
+    expect(existsSync(pending)).toBe(false);
+    expect(readFileSync(record, "utf8")).toEqual("check's $HOME\nlogin's $HOME\n");
   },
 );

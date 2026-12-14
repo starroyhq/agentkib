@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   sharedSlotLeaseMatches,
   withSharedSlotReader,
@@ -8,7 +9,10 @@ import { AcpSharedOutcomeUnknown } from "./shared-process";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import { sameTarget, type AntigravityRunnerRecord, type LookupTarget } from "./session-target";
 
-export type ReattachmentTarget = LookupTarget & { closedLease?: SharedSlotLeaseHandle };
+export type ReattachmentTarget = LookupTarget & {
+  closedLease?: SharedSlotLeaseHandle;
+  faultId?: string;
+};
 
 const uncertainClosures = new WeakSet<AntigravityRunnerRecord>();
 
@@ -88,7 +92,14 @@ export async function prepareAntigravityReattachment(
   const proof = checks.prove();
   requireSameDatabase(proof, original);
   if (proof.cli !== sampled.cli) throw new AcpUndispatchedError("session-open-elsewhere");
-  return { ...target, attachmentVersion: proof, closedLease: lease };
+  const previous = target.attachmentVersion ?? original;
+  const faultId =
+    previous.cli === proof.cli
+      ? undefined
+      : createHash("sha256")
+          .update(JSON.stringify([previous.cli, proof.cli]))
+          .digest("hex");
+  return { ...target, attachmentVersion: proof, closedLease: lease, faultId };
 }
 
 export function assertAttachmentVersion(
@@ -101,4 +112,36 @@ export function assertAttachmentVersion(
     (current.cliDatabaseIdentity !== expected.cliDatabaseIdentity || current.cli !== expected.cli)
   )
     throw new AcpUndispatchedError("session-open-elsewhere");
+}
+
+export function residentAntigravitySendVersion(
+  resident: AntigravityRunnerRecord,
+  readVersion: () => AntigravityTrajectoryVersion,
+) {
+  const baseline = resident.idleCliVersion;
+  if (!resident.runner.snapshot().sendEnabled) return baseline;
+  try {
+    const version = readVersion();
+    if (
+      version.cliDatabaseIdentity === baseline.cliDatabaseIdentity &&
+      version.cli === baseline.cli
+    )
+      return version;
+  } catch {
+    // Without the resident's file evidence, resolve the target through the native list again.
+  }
+}
+
+export async function antigravityPromptAdmission(
+  checkWritable: () => Promise<void>,
+  current: () => AntigravityTrajectoryVersion,
+) {
+  await checkWritable();
+  const version = current();
+  return {
+    version,
+    verify: () => {
+      if (current().cli !== version.cli) throw new AcpUndispatchedError("session-open-elsewhere");
+    },
+  };
 }

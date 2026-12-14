@@ -23,6 +23,19 @@ import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/a
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
 import {
+  AntigravityRecoveryLedger,
+  readAntigravityUpgradeHandoff,
+  recordAntigravityUpgradeHandoff,
+} from "../../../packages/backend/src/agents/antigravity/recovery-ledger";
+import {
+  claimManagedCommand,
+  finishManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
+import {
   activateSharedSlotLease,
   beginSharedSlotLease,
   readSharedSlotLease,
@@ -495,6 +508,7 @@ function fixture(
     reuseNextNativeId: (id: string) => {
       nextNativeId = id;
     },
+    activeLease: () => readSharedSlotLease(data, path.join(home, ".gemini")),
     receipt: (requestId: string) => readControlReceipt(data, { requestId, deviceId }),
     done,
     live,
@@ -1398,6 +1412,211 @@ it.each([
     });
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
   }
+});
+
+it.each([false, true])(
+  "reserves the same-library repair before resume and honors ledger failures (%s)",
+  async (error) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const id = f.nativeId(sessionId);
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(id);
+    const live = await f.live(sessionId);
+    f.onNextClose(() => {
+      f.appendTrajectory(id);
+      return true;
+    });
+    const observe = vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve");
+    if (error)
+      observe.mockImplementationOnce(() => {
+        throw new Error("injected ledger error");
+      });
+    const start = f.writes.length;
+    const result = await sendDuringSharedReload(f, sessionId, live);
+    expect(result).toMatchObject(
+      error
+        ? {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "control-outcome-unconfirmed",
+          }
+        : { accepted: true },
+    );
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(f.writes.slice(start).filter(({ method }) => method === "session/resume")).toHaveLength(
+      error ? 0 : 1,
+    );
+    if (error) return;
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture has no binding");
+    const ledger = new AntigravityRecoveryLedger(f.web.dataDir);
+    expect(ledger.list({ bindingHostId: binding.binding.hostId }).entries).toMatchObject([
+      { fault: { target: { sessionId, nativeId: id } }, attempts: [{ status: "confirmed" }] },
+    ]);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it("keeps an accepted prior-host Worker task fenced even with an unknown report and an idle native session", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const lease = f.activeLease();
+  const binding = f.binding(sessionId);
+  if (binding.status !== "active" || lease?.state !== "active") throw new Error("unbound fixture");
+  const oldBoot = randomUUID();
+  const registry = new LeadRegistry(f.web.dataDir, oldBoot);
+  const leadId = "old-lead";
+  registry.create({
+    sessionId: leadId,
+    createdAt: "2026-12-14T00:00:00Z",
+    deviceId,
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope([workspaceId]),
+  });
+  const lane = {
+    id: "old-lane",
+    name: "worker-5",
+    sessionId,
+    agent: "antigravity" as const,
+    workspaceId,
+    createdAt: "2026-12-14T00:00:00Z",
+    policyId: null,
+    title: null,
+    reportedTurns: [],
+    lastReport: null,
+  };
+  registry.registerWorkers(leadId, () => [lane], null);
+  const requestId = randomUUID();
+  registry.rememberWorkerTask(leadId, lane.id, requestId, undefined, "worker-send");
+  claimManagedCommand(f.web.dataDir, requestId, sessionId, "prior-turn", deviceId, {
+    operation: "send",
+    agySlot: {
+      hostInstanceId: lease.hostInstanceId,
+      leaseEpoch: lease.leaseEpoch,
+      bindingCreatedAt: binding.binding.createdAt,
+      bindingHostId: binding.binding.hostId,
+      slotId: binding.binding.slotId,
+    },
+    runtimeBootId: oldBoot,
+    executionMode: "antigravity-acp-managed",
+    workspaceId,
+  });
+  finishManagedCommand(f.web.dataDir, requestId, {
+    accepted: true,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId: oldBoot,
+  });
+  registry.updateReports(leadId, (lead, keys) =>
+    keys.rememberDurable(lead.lanes[0]!, "task-unknown:" + requestId),
+  );
+  const live = await f.live(sessionId);
+  expect(live).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+  const start = f.writes.length;
+  await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.slice(start)).toEqual([]);
+  const handoff = {
+    upgradeId: oldBoot,
+    runtimeBootId: oldBoot,
+    sessionId,
+    workspaceId,
+    deviceId,
+    turnId: null,
+    requestId,
+    nativeId: binding.binding.nativeId,
+    bindingCreatedAt: binding.binding.createdAt,
+    slotId: lease.slotId,
+    leaseEpoch: lease.leaseEpoch,
+    hostInstanceId: lease.hostInstanceId,
+    bindingHostId: lease.bindingHostId,
+    leadId,
+    leadCreatedAt: lane.createdAt,
+    laneId: lane.id,
+  };
+  const proved = {
+    kind: "drained" as const,
+    admissionFrozen: true,
+    originalWorkVerified: true,
+    terminalConfirmed: true,
+    descendantsVerified: true,
+  };
+  // The qualified evidence source must attest the previous lease and original work together.
+  expect(
+    recordAntigravityUpgradeHandoff(
+      f.web.dataDir,
+      { ...handoff, leaseEpoch: lease.leaseEpoch + 1 },
+      proved,
+    ),
+  ).toBe(true);
+  expect(await f.live(sessionId)).toMatchObject({ sendEnabled: false });
+  expect(recordAntigravityUpgradeHandoff(f.web.dataDir, handoff, proved)).toBe(true);
+  expect(await f.live(sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
+  expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("freezes new AGY writes and records only the exact positively drained work for upgrade", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const binding = f.binding(sessionId);
+  const lease = f.activeLease();
+  if (binding.status !== "active" || lease?.state !== "active") throw new Error("unbound fixture");
+  const known = randomUUID();
+  const missing = randomUUID();
+  for (const requestId of [known, missing]) {
+    claimManagedCommand(f.web.dataDir, requestId, sessionId, "upgrade", deviceId, {
+      operation: "send",
+      runtimeBootId,
+      executionMode: "antigravity-acp-managed",
+      workspaceId,
+    });
+  }
+  finishManagedCommand(f.web.dataDir, known, {
+    requestId: known,
+    sessionId,
+    runtimeBootId,
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  });
+  f.web.prepareAntigravityUpgrade();
+  const identity = {
+    upgradeId: runtimeBootId,
+    runtimeBootId,
+    sessionId,
+    workspaceId,
+    deviceId,
+    turnId: null,
+    requestId: known,
+    nativeId: binding.binding.nativeId,
+    bindingCreatedAt: binding.binding.createdAt,
+    slotId: lease.slotId,
+    leaseEpoch: lease.leaseEpoch,
+    hostInstanceId: lease.hostInstanceId,
+    bindingHostId: lease.bindingHostId,
+  };
+  expect(readAntigravityUpgradeHandoff(f.web.dataDir, identity)).toBe("drained");
+  expect(
+    readAntigravityUpgradeHandoff(f.web.dataDir, { ...identity, requestId: missing }),
+  ).toBeNull();
+  const start = f.writes.length;
+  await expect(
+    sendDuringSharedReload(f, sessionId, { runtimeBootId, revision }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(await f.create()).toMatchObject({ accepted: false });
+  expect(f.writes.slice(start)).toEqual([]);
 });
 
 it("refuses second database drift at resume and cold-attaches the original ID on a new request", async () => {

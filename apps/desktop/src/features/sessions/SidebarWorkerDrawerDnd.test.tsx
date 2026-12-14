@@ -326,7 +326,7 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     });
     const sessionA = makeSession({ id: "s-a", title: "普通 A" });
     const sessionB = makeSession({ id: "s-b", title: "普通 B" });
-    hub.sessions = [lead, existingWorker, sessionA, sessionB];
+    hub.sessions = [lead, existingWorker, sessionB, sessionA];
     hub.selected = lead;
 
     const { container } = renderDirectory();
@@ -355,7 +355,12 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     expect(claudeRequest).not.toHaveBeenCalledWith(
       expect.objectContaining({ operation: "lead-assign-workers" }),
     );
-    expect(useSessionViewStore.getState().sessionOrder["ws-a"]).toBeDefined();
+    expect(useSessionViewStore.getState().sessionOrder["ws-a"]).toEqual([
+      lead.id,
+      existingWorker.id,
+      sessionA.id,
+      sessionB.id,
+    ]);
 
     // Dragging into drawer assigns directly without confirmation dialog.
     const dtAssign = createDataTransfer();

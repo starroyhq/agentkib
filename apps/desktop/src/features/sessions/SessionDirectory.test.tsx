@@ -1,7 +1,16 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
@@ -104,9 +113,9 @@ function dragEntry(source: Element, target: Element, after = false) {
   Object.defineProperty(target, "getBoundingClientRect", {
     configurable: true,
     value: () => ({
-      top: after ? 0 : 100,
-      height: after ? 0 : 100,
-      bottom: after ? 0 : 200,
+      top: 100,
+      height: 100,
+      bottom: 200,
       left: 0,
       right: 20,
       width: 20,
@@ -115,7 +124,10 @@ function dragEntry(source: Element, target: Element, after = false) {
     }),
   });
   fireEvent.dragStart(source, { dataTransfer });
-  fireEvent.dragOver(target, { dataTransfer, clientY: after ? 19 : 1 });
+  // jsdom falls back to Event for dragover, dropping clientY from the initializer.
+  const over = createEvent.dragOver(target, { dataTransfer });
+  Object.defineProperty(over, "clientY", { value: after ? 175 : 125 });
+  fireEvent(target, over);
   fireEvent.drop(target, { dataTransfer });
 }
 
@@ -1822,7 +1834,7 @@ describe("SessionDirectory", () => {
     ).find(({ dataset }) => dataset.directoryAnchor === `workspace:${repositoryId}`)!;
     fireEvent.keyDown(repositoryHeading, { altKey: true, key: "ArrowUp" });
     const leadButton = screen.getByRole("button", { name: /Peer lead/ });
-    dragEntry(leadButton, screen.getByRole("button", { name: /Peer chat/ }));
+    dragEntry(leadButton, screen.getByRole("button", { name: /Peer chat/ }), true);
     expect(container.querySelector("[data-lead-workers-toggle]")).toBeNull();
     fireEvent.click(leadButton);
     expect(hub.select).toHaveBeenCalledWith(lead.id);
@@ -1839,6 +1851,54 @@ describe("SessionDirectory", () => {
       sessionOrder: { [workspaces[0].id]: [first.id] },
     });
     expect(JSON.stringify(Object.entries(localStorage))).not.toContain(host);
+  });
+
+  it("keeps activity ordering after drops that leave the visible order unchanged", () => {
+    const middle = { ...first, id: "middle", title: "Middle session" };
+    const last = { ...first, id: "last", title: "Last session" };
+    hub.sessions = [first, middle, last];
+    const { rerender } = render(<SessionDirectory />);
+    const a = screen.getByRole("button", { name: first.title });
+    const b = screen.getByRole("button", { name: middle.title });
+    const c = screen.getByRole("button", { name: last.title });
+
+    dragEntry(a, b);
+    dragEntry(b, a, true);
+    dragEntry(b, b);
+    fireEvent.keyDown(a, { altKey: true, key: "ArrowUp" });
+    fireEvent.keyDown(c, { altKey: true, key: "ArrowDown" });
+    expect(useSessionViewStore.getState().sessionOrder).toEqual({});
+    expect(localStorage.getItem("agentkib.session-directory-order")).toBeNull();
+
+    hub.sessions = [first, middle, { ...last, updated_at: "2026-12-14T00:00:00Z" }];
+    rerender(<SessionDirectory />);
+    expect(
+      screen.getAllByRole("button", {
+        name: /Check sidebar selection|Middle session|Last session/,
+      }),
+    ).toEqual([c, a, b]);
+  });
+
+  it("checks visible neighbors before saving the full group under an Agent filter", () => {
+    const hidden = { ...second, workspace_id: first.workspace_id };
+    const last = { ...first, id: "last", title: "Last session" };
+    hub.sessions = [first, hidden, last];
+    useSessionViewStore.setState({ agent: "codex" });
+    render(<SessionDirectory />);
+    const a = screen.getByRole("button", { name: first.title });
+    const b = screen.getByRole("button", { name: last.title });
+    expect(screen.queryByRole("button", { name: hidden.title })).toBeNull();
+    dragEntry(a, b);
+    dragEntry(b, a, true);
+    expect(useSessionViewStore.getState().sessionOrder).toEqual({});
+    expect(localStorage.getItem("agentkib.session-directory-order")).toBeNull();
+
+    fireEvent.keyDown(a, { altKey: true, key: "ArrowDown" });
+    expect(useSessionViewStore.getState().sessionOrder[first.workspace_id]).toEqual([
+      hidden.id,
+      last.id,
+      first.id,
+    ]);
   });
 
   it("keeps newly discovered sessions ahead of manually ordered sessions", () => {
@@ -1871,6 +1931,7 @@ describe("SessionDirectory", () => {
     dragEntry(buttons[0]!, buttons[1]!, true);
     fireEvent.keyDown(buttons[0]!, { altKey: true, key: "ArrowDown" });
     expect(useSessionViewStore.getState().sessionOrder["workspace-a"]).toEqual(prior);
+    expect(localStorage.getItem("agentkib.session-directory-order")).toBeNull();
   });
 
   it("normalizes saved workspace and session IDs before persisting a drag order", () => {
@@ -1883,10 +1944,10 @@ describe("SessionDirectory", () => {
     useSessionViewStore.setState({
       filter: "all",
       workspaceOrder: ["deleted", "workspace-a", "workspace-a"],
-      sessionOrder: { "workspace-a": ["deleted", first.id, first.id] },
+      sessionOrder: { "workspace-a": ["deleted", archived.id, archived.id] },
     });
     const { getByRole } = render(<SessionDirectory />);
-    dragEntry(workspaceHeading(workspaces[1]), workspaceHeading(workspaces[0]), true);
+    dragEntry(workspaceHeading(workspaces[1]), workspaceHeading(workspaces[0]));
     dragEntry(
       getByRole("button", { name: /Previous icon review/ }),
       getByRole("button", { name: /Check sidebar selection/ }),

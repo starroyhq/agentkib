@@ -2659,6 +2659,108 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       });
     });
 
+    it.each(["send", "queue-add"] as const)(
+      "keeps an edited personal %s eligible after withdrawing the other retry source",
+      async (operation) => {
+        const { f, next } = await limitedQueue();
+        const submit = async (text: string) => {
+          const result = await f.control(operation, {
+            text,
+            ...(operation === "send" && { allowQueue: true }),
+          });
+          expect(result).toMatchObject({ accepted: true });
+          return (result.queuedSubmission as { id: string }).id;
+        };
+        const edited = await submit("B");
+        const head = await next();
+        const withdrawn = await submit("C");
+        expect(
+          await f.control("queue-update", { queuedSubmissionId: edited, text: "B edited" }),
+        ).toMatchObject({ accepted: true, queuedSubmission: { id: edited } });
+        expect(await f.control("queue-delete", { queuedSubmissionId: withdrawn })).toMatchObject({
+          accepted: true,
+        });
+        expect(await next()).toMatchObject({ itemId: head!.itemId });
+        await runTurn(f, () => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(await next()).toBeNull();
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({ data: [{ id: edited, text: "B edited", status: "pending" }] });
+      },
+    );
+
+    it("does not make an ineligible edited item a retry source", async () => {
+      const { f, next } = await limitedQueue();
+      const queue = await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+      const earlier = (queue.data as { id: string }[])[0]!.id;
+      const later = await f.control("send", { allowQueue: true, text: "Retry" });
+      expect(await next()).toBeTruthy();
+      expect(
+        await f.control("queue-update", { queuedSubmissionId: earlier, text: "Edited head" }),
+      ).toMatchObject({ accepted: true });
+      expect(
+        await f.control("queue-delete", {
+          queuedSubmissionId: (later.queuedSubmission as { id: string }).id,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await next()).toBeNull();
+      expect(f.log("prompts.log")).toBe("Initial\n");
+    });
+
+    it.each([false, true])(
+      "retires Devin quota retry on committed disable, without a scheduler read (claimed: %s)",
+      async (claim) => {
+        const { f, next } = await limitedQueue();
+        const live = await f.live();
+        await f.control("send", { text: "Old retry", allowQueue: true });
+        const head = await next();
+        expect(head).toBeTruthy();
+        const permit = claim ? await prepareNext(f) : undefined;
+        const policy = f.web.providerSettings;
+        const off = {
+          action: "change",
+          agent: "devin",
+          enabled: false,
+          expectedRevision: 0,
+        } as const;
+        const confirmation = policy.request(off);
+        const disabled =
+          confirmation.status === "confirmation-required"
+            ? policy.request({ ...off, confirmationToken: confirmation.impact.confirmationToken })
+            : confirmation;
+        expect(disabled).toMatchObject({ status: "ok" });
+        expect(policy.request({ ...off, enabled: true, expectedRevision: 1 })).toMatchObject({
+          status: "ok",
+        });
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          paused: true,
+          data: [
+            { text: "Earlier", status: "pending" },
+            { text: "Old retry", status: "pending" },
+          ],
+        });
+        expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+        expect(await f.live()).toMatchObject({
+          revision: live.revision,
+          usageLimit: { manual: "reset-unknown" },
+        });
+        expect(await next()).toBeNull();
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        expect(await f.control("send", { text: "Fresh retry", allowQueue: true })).toMatchObject({
+          accepted: true,
+        });
+        expect(await next()).toMatchObject({ itemId: head!.itemId });
+        if (permit)
+          await expect(f.web.serialSchedule(permit)).rejects.toThrow("schedule-permit-unavailable");
+        await runTurn(f, () => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(await next()).toBeNull();
+      },
+    );
+
     it("never wakes a limited Devin queue on reports, paused sends or a withdrawn retry", async () => {
       const returned = vi.fn();
       const f = fixture(undefined, {

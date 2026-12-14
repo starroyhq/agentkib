@@ -326,7 +326,7 @@ export class SerialSessionQueue {
     );
   }
 
-  #retryQuota(scope: QueueScope, live: State, origin: string) {
+  #retryQuota(scope: QueueScope, live: State, itemId: string) {
     if (live.executionMode !== executionModes.devin || !live.usageLimit || !ready(live, true))
       return;
     const state = this.#state(scope);
@@ -336,7 +336,7 @@ export class SerialSessionQueue {
       retry = new PersonalQueueRetry(live.revision);
       this.#quotaRetries.set(scope.key, retry);
     }
-    retry.add(state, origin);
+    retry.add(state, itemId);
   }
 
   #dispatchReady(scope: QueueScope, live: State, expected?: PersonalQueueRetry): boolean {
@@ -459,7 +459,9 @@ export class SerialSessionQueue {
   }
 
   withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
-    // The policy transaction has already returned each unissued claim to pending.
+    // The policy transaction already parked the items. Retry eligibility must end
+    // here too, even when there was no checked-out permit or intervening schedule read.
+    if (executionModes[agent] === executionModes.devin) this.#quotaRetries.clear();
     for (const [id, permit] of this.#permits)
       if (permit.scope.agent === agent) this.#permits.delete(id);
   }
@@ -622,7 +624,7 @@ export class SerialSessionQueue {
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
     );
-    if (queued?.appended) this.#retryQuota(scope, live, request.requestId);
+    if (queued?.appended) this.#retryQuota(scope, live, queued.itemId);
     return queued?.ack;
   }
 
@@ -671,6 +673,7 @@ export class SerialSessionQueue {
       runtimeBootId: request.runtimeBootId,
     };
     let mutated = false;
+    let addedItemId: string | undefined;
     const result = this.#store.command(
       scope.key,
       { ...request, serialQueueTarget: scope.key },
@@ -743,6 +746,7 @@ export class SerialSessionQueue {
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
           state.work.push(item);
+          addedItemId = item.id;
           if (delegated)
             bindWorkerDispatchQueueItem(
               database,
@@ -885,8 +889,7 @@ export class SerialSessionQueue {
     );
     if (mutated && result.accepted === true) {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
-      if (request.operation === "queue-add" && !delegated && !report)
-        this.#retryQuota(scope, live, request.requestId);
+      if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
     return result;
   }

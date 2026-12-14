@@ -97,26 +97,24 @@ export function appendSessionQueueInput(
   };
 }
 
-/** All personal sends before a FIFO attempt share one retry on the same revision. */
+/** All eligible personal submissions before a FIFO attempt share one retry on the same revision. */
 export class PersonalQueueRetry {
-  readonly #origins = new Set<string>();
+  readonly #items = new Set<string>();
 
   constructor(readonly revision: number) {}
 
-  add(state: ClaudeHostState, origin: string): void {
-    // Bound membership to the queue even if sends and withdrawals outpace scheduling.
-    const current = new Set(state.work.filter(active).map((item) => item.originRequestId));
-    for (const id of this.#origins) if (!current.has(id)) this.#origins.delete(id);
-    this.#origins.add(origin);
+  add(state: ClaudeHostState, itemId: string): void {
+    // Editing can replace the origin request receipt while the queue item remains.
+    const current = new Set(state.work.filter(active).map((item) => item.id));
+    for (const id of this.#items) if (!current.has(id)) this.#items.delete(id);
+    if (current.has(itemId)) this.#items.add(itemId);
   }
 
   active(state: ClaudeHostState | null): boolean {
     return (
       !!state &&
       !state.paused &&
-      state.work.some(
-        (item) => item.originRequestId && this.#origins.has(item.originRequestId) && active(item),
-      )
+      state.work.some((item) => this.#items.has(item.id) && active(item))
     );
   }
 }
@@ -136,7 +134,10 @@ export function enqueuePersonalSend(
   admission: PersonalSendAdmission,
   readInput: () => { input: unknown; requiresAttachments: boolean },
   policy: PersonalSendQueuePolicy,
-): { ack: Record<string, unknown>; appended: boolean } | undefined {
+):
+  | { ack: Record<string, unknown>; appended: false }
+  | { ack: Record<string, unknown>; appended: true; itemId: string }
+  | undefined {
   const {
     sessionId,
     requestId,
@@ -207,7 +208,7 @@ export function enqueuePersonalSend(
     },
     result: ack,
   });
-  return { ack, appended: true };
+  return { ack, appended: true, itemId: queuedSubmission.id };
 }
 
 export const pendingQueueReport = (state: ClaudeHostState) =>

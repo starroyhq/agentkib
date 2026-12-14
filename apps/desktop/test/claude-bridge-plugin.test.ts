@@ -619,6 +619,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       feature?: boolean;
       register?: boolean;
       rateLimitFeature?: boolean;
+      durableReports?: boolean;
       workerSettingsFeature?: boolean;
       reviewFeatures?: boolean;
       hostResourcesFeature?: boolean;
@@ -659,7 +660,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
           if ((url.endsWith("/pair") || url.endsWith("/reconnect")) && options.feature !== false) {
             const reply = (await options.resume?.reconnect?.(value)) ?? value;
             const features = ["lead-tools"];
-            if (options.resume) features.push("lead-report-acks");
+            if (options.resume || options.durableReports) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
             if (options.reviewFeatures)
@@ -1209,6 +1210,119 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     await l.f.tick();
     expect(l.polls().at(-1)).not.toHaveProperty("takenReports");
   });
+
+  it.each([false, true])(
+    "holds a fetched interruption summary through user pause and resumes it once (durable: %s)",
+    async (durableReports) => {
+      const l = await leading({ durableReports, rateLimitFeature: true });
+      const report = {
+        id: randomUUID(),
+        text: "[AgentKib report] Two Workers resumed after upgrade: api, docs",
+      };
+      const submitted = watchReportSubmissions(l.f);
+      const previousTurn = randomUUID();
+      await l.f.run("turn.start", { turnId: previousTurn, text: "Still working" });
+      l.setLead({ tools: [tool], reports: [report], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.flush();
+      expect(l.f.snapshots().at(-1).outbox).toMatchObject([{ id: report.id, status: "pending" }]);
+      expect(submitted).toEqual([]);
+      if (!durableReports)
+        expect(l.polls().some(({ takenReports }) => takenReports?.includes(report.id))).toBe(true);
+
+      l.setLead({ tools: [tool], reports: [], paused: "user-paused" });
+      await l.f.tick();
+      await l.f.run("turn.complete", { turnId: previousTurn, isAborted: false });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.flush();
+      expect(submitted).toEqual([]);
+      expect(l.f.dispatches).toBe(0);
+      expect(l.polls().at(-1)).toMatchObject({ leadReportsPaused: false });
+      expect(l.f.snapshots().at(-1)).toMatchObject({
+        outbox: [{ id: report.id, status: "pending" }],
+        capabilities: { send: true },
+      });
+
+      l.setLead({ tools: [tool], reports: [], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.flush();
+      expect(submitted).toEqual([
+        durableReports ? `${report.text}\n\n[AgentKib report ID: ${report.id}]` : report.text,
+      ]);
+      expect(l.f.snapshots().at(-1).outbox).toEqual([]);
+      if (durableReports)
+        expect(l.polls().flatMap(({ reportAckIds }) => reportAckIds ?? [])).toEqual([report.id]);
+    },
+  );
+
+  it("puts a durable report back when user pause arrives during receipt preparation", async () => {
+    const l = await leading({ durableReports: true });
+    const report = { id: randomUUID(), text: "[AgentKib report] Interrupted Workers resumed" };
+    const submitted = watchReportSubmissions(l.f);
+    const key = `lead-report:1:${l.f.nativeId}:${report.id}`;
+    const preparing = deferred<void>();
+    const release = deferred<void>();
+    const save = l.f.api.store.set;
+    l.f.api.store.set = async (name: string, value: string) => {
+      if (name === key && value === "submitting") {
+        preparing.resolve();
+        await release.promise;
+      }
+      return save(name, value);
+    };
+    l.setLead({ tools: [tool], reports: [report], paused: null });
+    const attempt = l.f.tick();
+    try {
+      await preparing.promise;
+      l.setLead({ tools: [tool], reports: [], paused: "user-paused" });
+      await l.f.tick();
+    } finally {
+      release.resolve();
+    }
+    await attempt;
+    expect(submitted).toEqual([]);
+    expect(l.f.dispatches).toBe(0);
+    expect(l.f.stored.get(key)).toBe("ready");
+
+    l.setLead({ tools: [tool], reports: [report], paused: null });
+    await l.f.tick();
+    await l.f.tick();
+    expect(submitted).toEqual([`${report.text}\n\n[AgentKib report ID: ${report.id}]`]);
+    expect(l.f.stored.get(key)).toBe("delivered");
+  });
+
+  it.each([false, true])(
+    "lets a proven briefing bypass user pause without releasing an earlier report (durable: %s)",
+    async (durableReports) => {
+      const l = await leading({ durableReports });
+      const earlier = { id: randomUUID(), text: "An earlier Worker report" };
+      const briefing = { id: randomUUID(), text: "A handover briefing", independent: true };
+      const submitted = watchReportSubmissions(l.f);
+      const previousTurn = randomUUID();
+      await l.f.run("turn.start", { turnId: previousTurn, text: "Still working" });
+      l.setLead({ tools: [tool], reports: [earlier, briefing], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      l.setLead({ tools: [tool], reports: [], paused: "user-paused" });
+      await l.f.tick();
+      await l.f.run("turn.complete", { turnId: previousTurn, isAborted: false });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.flush();
+      const nativeText = ({ text, id }: typeof earlier) =>
+        durableReports ? `${text}\n\n[AgentKib report ID: ${id}]` : text;
+      expect(submitted).toEqual([nativeText(briefing)]);
+      expect(l.f.snapshots().at(-1).outbox).toMatchObject([{ id: earlier.id, status: "pending" }]);
+
+      l.setLead({ tools: [tool], reports: [], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      expect(submitted).toEqual([nativeText(briefing), nativeText(earlier)]);
+    },
+  );
 
   it("sends a report once after a lost acknowledgment and repeated offer", async () => {
     const l = await leading();

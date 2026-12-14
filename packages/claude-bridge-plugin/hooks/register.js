@@ -500,11 +500,10 @@ function mainClassicEvent(state, event) {
  * when they change (the engine cannot withdraw one, so a session that stops leading keeps the
  * names and AgentKib refuses their calls), and reports, each queued as a message of its own.
  */
-async function applyLead($, state, lead, connection) {
+async function applyLead($, state, lead, connection, previousPause) {
   if (!lead || typeof lead !== "object") {
     connection.leadToolsRegistration = null;
     state.leadActive = false;
-    state.leadPaused = undefined;
     state.leadBindingId = null;
     resumeLeadReports(state);
     return;
@@ -548,11 +547,10 @@ async function applyLead($, state, lead, connection) {
   state.leadBindingId = state.leadActive ? connection.bindingId : null;
   if (!state.leadActive) resumeLeadReports(state);
   // The person in the terminal hears when delegation pauses and how it goes on, once a change.
-  const paused = typeof lead.paused === "string" ? lead.paused.slice(0, 64) : null;
-  if (paused !== (state.leadPaused ?? null) && (paused || state.leadPaused !== undefined))
+  const paused = state.leadPaused;
+  if (paused !== (previousPause ?? null) && (paused || previousPause !== undefined))
     await note($, leadPauseNote(paused));
   if (state.connection !== connection) return;
-  state.leadPaused = paused;
   const durable = leadReportAcks(state);
   for (const report of Array.isArray(lead.reports) ? lead.reports : []) {
     if (typeof report?.id !== "string" || state.takenReports.has(report.id)) continue;
@@ -581,6 +579,8 @@ async function applyLead($, state, lead, connection) {
     const item = {
       ...outboxItem({ commandId: report.id, text: report.text }, "queue", null),
       leadReport: true,
+      // Compatibility: Older hosts omit the briefing marker on report offers.
+      independent: report.independent === true,
     };
     if (durable) {
       const nativeId = state.identity?.nativeId;
@@ -610,10 +610,11 @@ async function applyLead($, state, lead, connection) {
       }
     }
     if (state.connection !== connection) return;
-    if (!writable(state) || leadReportsPaused(state)) {
+    if (!writable(state)) {
       if (!durable) break;
       continue;
     }
+    if (terminalReportHeld(state, item)) continue;
     if (state.outbox.length >= MAX_OUTBOX) {
       // Keep an old uncertain report visible until its space is needed by a new report.
       const old = state.outbox.find(
@@ -1574,10 +1575,11 @@ function writable(state) {
 }
 
 function hasQueuedInput(state) {
-  const reportsPaused = leadReportsPaused(state);
   return (
     state.unconfirmedReport !== null ||
-    state.outbox.some((item) => !item.leadReport || (!reportsPaused && item.status !== "unknown"))
+    state.outbox.some(
+      (item) => !item.leadReport || (item.status !== "unknown" && !terminalReportHeld(state, item)),
+    )
   );
 }
 
@@ -1930,8 +1932,19 @@ function withdraw(state, command, result) {
   }
 }
 
+function terminalReportHeld(state, report) {
+  const reason = state.leadPaused;
+  return (
+    leadReportsPaused(state) ||
+    reason === undefined ||
+    reason === "authorization-changed" ||
+    reason === "usage-limit" ||
+    (reason === "user-paused" && report.independent !== true)
+  );
+}
+
 function reportDispatchPaused(state, pending) {
-  if (!pending?.report || !leadReportsPaused(state)) return false;
+  if (!pending?.report || !terminalReportHeld(state, pending.report)) return false;
   pending.reportHeld = true;
   return true;
 }
@@ -1951,11 +1964,10 @@ async function dispatchOutbox($, state) {
     state.nativeWorking !== false
   )
     return;
-  const reportsPaused = leadReportsPaused(state);
   const ready = (item) =>
     item.status === "pending" &&
     item.retryRevision !== state.revision &&
-    (!item.leadReport || !reportsPaused) &&
+    (!item.leadReport || !terminalReportHeld(state, item)) &&
     (!item.reportReceiptKey || (!waitingState(state) && (item.retryReportAt ?? 0) <= Date.now()));
   const item =
     state.outbox.find((entry) => entry.kind === "steer" && entry.turnId === null && ready(entry)) ??
@@ -1979,8 +1991,7 @@ async function dispatchOutbox($, state) {
     !state.activityVerified ||
     state.nativeWorking !== false ||
     !state.outbox.includes(item) ||
-    !ready(item) ||
-    (item.leadReport && leadReportsPaused(state))
+    !ready(item)
   )
     return;
   const pending = {
@@ -2022,7 +2033,7 @@ async function dispatchOutbox($, state) {
         pending.competing ||
         !writable(state) ||
         waitingState(state) ||
-        leadReportsPaused(state)
+        terminalReportHeld(state, item)
       ) {
         await $.store.set(item.reportReceiptKey, "ready");
         item.status = "pending";
@@ -2297,13 +2308,26 @@ async function pump($, state, nativeEvent = false) {
         await reloadPlugins($, state, response.reloadPlugins, connection);
       return;
     }
+    const previousPause = state.leadPaused;
+    if (lead) {
+      // The outbox has its own dispatch timer. Apply the host's decision before commands, tools or
+      // terminal notices await, so a busy terminal cannot flush a report under the earlier decision.
+      const projectedLead = response.lead;
+      state.leadPaused =
+        !projectedLead || typeof projectedLead !== "object"
+          ? undefined
+          : typeof projectedLead.paused === "string"
+            ? projectedLead.paused.slice(0, 64)
+            : null;
+      if (state.leadPaused !== previousPause) state.dirty = true;
+    }
     // The Runtime has dropped them; a report still listed again is taken only once.
     for (const id of taken)
       if (!response.lead?.reports?.some?.((r) => r?.id === id)) state.takenReports.delete(id);
     for (const id of reportAckIds) state.reportAcks.delete(id);
     for (const command of response.commands) await execute($, state, command);
     if (lead && state.connection === connection && !state.handoverExit)
-      await applyLead($, state, response.lead, connection);
+      await applyLead($, state, response.lead, connection, previousPause);
   } catch {
     state.dirty = true;
   } finally {
@@ -2489,6 +2513,7 @@ async function reconnect($, state) {
   state.needsReconnect = true;
   // Once a lease needs recovery, no event may reuse it while probes/backoff run.
   state.connection = null;
+  state.leadPaused = undefined;
   state.terminalSubagents = null;
   try {
     await reconnectOnce($, state);

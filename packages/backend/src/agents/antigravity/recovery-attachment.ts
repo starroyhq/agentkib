@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   sharedSlotLeaseMatches,
   withSharedSlotReader,
@@ -11,7 +10,6 @@ import { sameTarget, type AntigravityRunnerRecord, type LookupTarget } from "./s
 
 export type ReattachmentTarget = LookupTarget & {
   closedLease?: SharedSlotLeaseHandle;
-  faultId?: string;
 };
 
 const uncertainClosures = new WeakSet<AntigravityRunnerRecord>();
@@ -45,6 +43,8 @@ export async function prepareAntigravityReattachment(
     writable(): Promise<void>;
     verify(lease?: SharedSlotLeaseHandle): AntigravityTrajectoryVersion;
     prove(): AntigravityTrajectoryVersion;
+    reserveClose(lease: SharedSlotLeaseHandle): void;
+    confirmClose(): void;
   },
 ): Promise<ReattachmentTarget> {
   if (cached?.binding?.storageScope !== "shared-slot") {
@@ -79,8 +79,16 @@ export async function prepareAntigravityReattachment(
   };
   await checks.writable();
   verifyClose();
+  let reserved = false;
   try {
-    await cached.runner.closeShared(verifyClose);
+    await cached.runner.closeShared(() => {
+      verifyClose();
+      checks.reserveClose(lease);
+      reserved = true;
+    });
+    // A disconnected runner can drop a reference without writing to ACP.
+    if (!reserved) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    checks.confirmClose();
   } catch (error) {
     if (error instanceof AcpSharedOutcomeUnknown || !(error instanceof AcpUndispatchedError))
       uncertainClosures.add(cached);
@@ -92,14 +100,7 @@ export async function prepareAntigravityReattachment(
   const proof = checks.prove();
   requireSameDatabase(proof, original);
   if (proof.cli !== sampled.cli) throw new AcpUndispatchedError("session-open-elsewhere");
-  const previous = target.attachmentVersion ?? original;
-  const faultId =
-    previous.cli === proof.cli
-      ? undefined
-      : createHash("sha256")
-          .update(JSON.stringify([previous.cli, proof.cli]))
-          .digest("hex");
-  return { ...target, attachmentVersion: proof, closedLease: lease, faultId };
+  return { ...target, attachmentVersion: proof, closedLease: lease };
 }
 
 export function assertAttachmentVersion(

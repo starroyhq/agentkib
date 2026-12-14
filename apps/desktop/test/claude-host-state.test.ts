@@ -1473,18 +1473,36 @@ describe("Claude host orchestration persistence", () => {
   });
 
   it("sends a lead's reports after the person's queued messages and before the goal, as one message while they wait", async () => {
-    const { store, sessionId } = await fixture();
+    const { store, sessionId, directory } = await fixture();
     const message = queued();
     store.update(sessionId, (state) => {
       state.goal = goal();
       state.work.push(message);
     });
-    expect(store.addReport(sessionId, "device-a", '[AgentKib report] Lane "a" · turn ended')).toBe(
-      false,
-    );
-    expect(store.addReport(sessionId, "device-a", '[AgentKib report] Lane "b" · turn ended')).toBe(
-      true,
-    );
+    const add = (name: string) => {
+      const reportId = randomUUID();
+      const text = `[AgentKib report] Lane "${name}" · turn ended`;
+      rememberWorkerReport(directory, sessionId, {
+        reportId,
+        text,
+        parts: [
+          {
+            text,
+            meta: {
+              workerSessionId: name,
+              workerName: name,
+              kind: "turn-ended",
+              occurredAt: new Date().toISOString(),
+              agent: "codex",
+              requiresUser: false,
+            },
+          },
+        ],
+      });
+      return store.addReport(sessionId, "device-a", text, reportId);
+    };
+    expect(add("a")).toBe(false);
+    expect(add("b")).toBe(true);
     expect(store.next(sessionId)?.id).toBe(message.id);
     const report = store.read(sessionId).work.find((work) => work.kind === "report")!;
     expect(() => store.claim(sessionId, report.id, "device-a")).toThrow("stale-queue-order");

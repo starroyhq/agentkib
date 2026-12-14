@@ -449,8 +449,7 @@ export class OrchestrationService {
     this.#catchUp.unref?.();
     try {
       for (const lead of this.registry.list()) {
-        if (!lead.paused)
-          this.#reportWake.schedule(lead.sessionId, openReportBatch(lead)?.notBefore);
+        if (!lead.paused) this.#reportWake.schedule(lead.sessionId, nextReportWindow(lead));
       }
     } catch {
       // Periodic catch-up retries after a startup ledger read failure.

@@ -45,14 +45,15 @@ export function leadReportDispatchOptions(
   lead: { sessionId: string; createdAt: string; transferredAt?: string },
   report: ReportDelivery,
 ): [] | [LeadReportOptions] {
-  const independent =
-    report.kind === "lead-briefing" || quitReportBatchText(report.parts) === report.text;
-  if (!lead.transferredAt && !independent) return [];
+  const independent = report.kind === "lead-briefing";
+  const standalone = quitReportBatchText(report.parts) === report.text;
+  if (!lead.transferredAt && !independent && !standalone) return [];
   const requestId = leadReportRequestId(report.reportId, lead);
   return [
     {
       requestId,
       ...(independent && { independent: true }),
+      ...(standalone && { standalone: true }),
       reportIds: reportViewIds(dataDir, lead.sessionId, requestId, report),
     },
   ];

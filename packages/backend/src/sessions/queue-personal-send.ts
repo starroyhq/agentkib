@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { bindWorkerReportMessageInTransaction } from "../worker-report-ledger";
+import {
+  bindWorkerReportMessageInTransaction,
+  workerReportAllowsMergeInTransaction,
+} from "../worker-report-ledger";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import { active, claudeScheduleBlocksWork } from "../agents/claude/claude-schedule-recovery";
 import {
@@ -235,6 +238,7 @@ export function enqueueLeadReport(
   reportIds: readonly string[],
   sourceId?: string,
   independent?: true,
+  standalone?: true,
 ) {
   // Appending to an earlier batch would let this report overtake the tail.
   const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
@@ -242,10 +246,18 @@ export function enqueueLeadReport(
     waiting?.status === "pending" &&
     !waiting.independentReport &&
     !independent &&
+    !standalone &&
     waiting.deviceId === deviceId &&
     Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
     typeof waiting.input === "string" &&
     waiting.input.length + 2 + text.length < 32_000 &&
+    workerReportAllowsMergeInTransaction(database, sessionId, reportIds, text) &&
+    workerReportAllowsMergeInTransaction(
+      database,
+      sessionId,
+      waiting.workerReportIds ?? [],
+      waiting.input,
+    ) &&
     !hasPersonalQueuedSend(database, sessionId, state.work.slice(state.work.indexOf(waiting) + 1))
   ) {
     const input = `${waiting.input}\n\n${text}`;

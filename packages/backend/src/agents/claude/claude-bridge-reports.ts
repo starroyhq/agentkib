@@ -22,7 +22,7 @@ import {
 } from "./claude-terminal-turn-evidence";
 import path from "node:path";
 import { z } from "zod";
-import { bindWorkerReportMessage } from "../../worker-report-ledger";
+import { bindWorkerReportMessage, workerReportAllowsMerge } from "../../worker-report-ledger";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import {
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
@@ -156,7 +156,10 @@ export class ClaudeBridgeReportStore {
   #queues = new Map<string, QueuedReport[]>();
   #receipts = new Map<string, Map<string, boolean>>();
 
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    private readonly dataDir?: string,
+  ) {}
 
   #queueFile(bindingId: string): string {
     return path.join(this.root, "lead-reports", `${bindingId}.json`);
@@ -268,7 +271,7 @@ export class ClaudeBridgeReportStore {
     reportId?: string,
     owned?: () => ReadonlySet<string>,
     timing?: ReportDeliveryTiming,
-    options?: LeadReportOptions,
+    options?: LeadReportOptions & { sessionId?: string },
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -288,13 +291,19 @@ export class ClaudeBridgeReportStore {
       }
       const last = queued.at(-1);
       const combined = last ? `${last.text}\n\n${text}` : "";
+      const sessionId = options?.sessionId;
+      const allowsMerge = (body: string, ids: readonly string[]) =>
+        !this.dataDir || !sessionId || workerReportAllowsMerge(this.dataDir, sessionId, ids, body);
       merged =
         !!last &&
         !last.offered &&
         !last.independent &&
         !options?.independent &&
+        !options?.standalone &&
         (!reportId || (last.mergedIds?.length ?? 0) < MAX_MERGED_REPORT_IDS) &&
-        fitsTerminalReport(combined);
+        fitsTerminalReport(combined) &&
+        allowsMerge(text, options?.reportIds ?? (reportId ? [reportId] : [])) &&
+        allowsMerge(last.text, [last.id, ...(last.mergedIds ?? [])]);
       const aliases = [...new Set(options?.reportIds ?? [])].filter((id) => id !== reportId);
       if (
         aliases.length > MAX_MERGED_REPORT_IDS ||

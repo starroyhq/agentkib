@@ -68,6 +68,63 @@ export function rememberWorkerReport(
   });
 }
 
+/** Reuse the recorded report kinds when the transport considers appending to a pending row. */
+export function workerReportAllowsMergeInTransaction(
+  database: DatabaseSync,
+  sessionId: string,
+  ids: readonly string[],
+  text: string,
+): boolean {
+  if (!text.startsWith("[AgentKib report] ")) return true;
+  if (!ids.length) return false;
+  try {
+    const read = database.prepare(
+      "SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
+    );
+    return ids.every((id) => {
+      const row = read.get(sessionId, id);
+      if (typeof row?.view !== "string") return false;
+      const view: unknown = JSON.parse(row.view);
+      return (
+        item(view) &&
+        view.reportId === id &&
+        Array.isArray(view.parts) &&
+        view.parts.length > 0 &&
+        view.parts.every(
+          (part: unknown) =>
+            item(part) &&
+            typeof part.kind === "string" &&
+            part.kind !== "interrupted-by-quit" &&
+            part.kind !== "usage-limit",
+        )
+      );
+    });
+  } catch {
+    // A missing or unreadable projection cannot prove that the report may be combined.
+    return false;
+  }
+}
+
+export function workerReportAllowsMerge(
+  dataDir: string,
+  sessionId: string,
+  ids: readonly string[],
+  text: string,
+): boolean {
+  if (!text.startsWith("[AgentKib report] ")) return true;
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (database) => workerReportAllowsMergeInTransaction(database, sessionId, ids, text),
+        "no-wait",
+      ) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function bindWorkerReportMessageInTransaction(
   database: DatabaseSync,
   sessionId: string,

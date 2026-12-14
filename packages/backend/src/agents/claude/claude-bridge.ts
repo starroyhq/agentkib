@@ -279,7 +279,7 @@ export class ClaudeBridge {
 
   constructor(readonly options: BridgeOptions) {
     this.root = path.join(options.dataDir, "claude-bridge");
-    this.#reportStore = new ClaudeBridgeReportStore(this.root);
+    this.#reportStore = new ClaudeBridgeReportStore(this.root, options.dataDir);
     const registry = path.join(this.root, "bindings-v1.json");
     try {
       privatePath(registry);
@@ -2135,7 +2135,8 @@ export class ClaudeBridge {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
     const owned = () => this.#ownedReports(sessionId);
-    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, options);
+    const delivery = { ...options, sessionId };
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, delivery);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;

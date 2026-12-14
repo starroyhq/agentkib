@@ -110,7 +110,10 @@ export type QueuedReportRouting = Pick<
 export type LeadReportCanSend = (() => boolean) & { queueRouting?: QueuedReportRouting };
 
 export type LeadReportOptions = {
+  /** A handover briefing keeps its own entry and can be delivered while delegation is paused. */
   independent?: true;
+  /** Keep a single report entry while applying the normal pause rules. */
+  standalone?: true;
   requestId?: string;
   reportIds?: readonly string[];
 };

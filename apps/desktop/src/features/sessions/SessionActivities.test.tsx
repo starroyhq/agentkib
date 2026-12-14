@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import activitySamples from "../../../../../packages/runtime-protocol/test/fixtures/session-activities.json";
 import {
+  ArtifactWorkspace,
   SessionActivitiesProvider,
   SessionActivityButton,
   SessionActivitySidebar,
@@ -9,6 +10,7 @@ import {
 import { render } from "./conversation/desktop-reader-test-utils";
 import {
   type ArtifactEntry,
+  type Live,
   type SessionActivity,
   type SessionActivityCapabilities,
   WebClient,
@@ -21,6 +23,7 @@ import { deferred } from "@/test/deferred";
 
 const parentId = "parent";
 const childId = "a".repeat(64);
+const dockPreference = "agentkib.session-activity-dock.preferred";
 const panelOpenKey = "agentkib.session-activities.open";
 const label = "Session activities";
 const defaultClient = new WebClient();
@@ -52,17 +55,20 @@ function activities({
   live,
   client = defaultClient,
   onStop,
+  approved = true,
   files = false,
   filesOpen = false,
   modal = false,
-}: Partial<Omit<React.ComponentProps<typeof SessionActivityButton>, "capabilities" | "Button">> & {
+}: Partial<Pick<React.ComponentProps<typeof SessionActivityButton>, "sessionId" | "locale">> & {
+  live?: Pick<Live, "sessionId" | "activities" | "subagents">;
+  onStop?: (activityId: string) => void;
   client?: WebClient;
+  approved?: boolean;
   files?: boolean;
   filesOpen?: boolean;
   modal?: boolean;
   capabilities?: SessionActivityCapabilities | null;
 } = {}) {
-  const source = { sessionId, locale, capabilities: declared ?? undefined, live };
   const session = {
     client,
     locale,
@@ -76,14 +82,16 @@ function activities({
     online: true,
     modal,
     selected: sessionId,
-    access: {
-      status: "approved" as const,
-      protocolVersion: 2,
-      bootId: "boot",
-      csrfToken: "fixture",
-      experimentalEnabled: true,
-      device: { id: "owner", name: "Desktop", send: true, approve: true, files },
-    },
+    access: approved
+      ? {
+          status: "approved" as const,
+          protocolVersion: 2,
+          bootId: "boot",
+          csrfToken: "fixture",
+          experimentalEnabled: true,
+          device: { id: "owner", name: "Desktop", send: true, approve: true, files },
+        }
+      : null,
     current: {
       id: sessionId,
       agent: "claude-code",
@@ -94,14 +102,50 @@ function activities({
     } as const,
   };
   return (
-    <SessionActivitiesProvider session={session}>
-      <SessionActivityButton {...source} Button={Button} onStop={onStop} />
-      <SessionActivitySidebar session={session} open={filesOpen} />
-      <div aria-label="Transcript" tabIndex={0}>
-        <textarea aria-label="Composer" />
-      </div>
+    <SessionActivitiesProvider session={session} capabilities={declared} onStop={onStop}>
+      <SessionActivityButton sessionId={sessionId} locale={locale} Button={Button} />
+      <ArtifactWorkspace browser={<SessionActivitySidebar session={session} open={filesOpen} />}>
+        <div aria-label="Transcript" tabIndex={0}>
+          <textarea aria-label="Composer" />
+        </div>
+      </ArtifactWorkspace>
     </SessionActivitiesProvider>
   );
+}
+
+function measureConversation() {
+  type Notify = (
+    entries: Pick<ResizeObserverEntry, "target" | "contentRect" | "borderBoxSize">[],
+  ) => void;
+  const observers = new Set<Notify>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly notify: Notify) {}
+      observe(element: Element) {
+        if (element.id === "conversation") observers.add(this.notify);
+      }
+      unobserve() {}
+      disconnect() {
+        observers.delete(this.notify);
+      }
+    },
+  );
+  return (width: number) => {
+    const target = document.getElementById("conversation")!;
+    Object.defineProperty(target, "clientWidth", { configurable: true, value: width });
+    act(() => {
+      for (const notify of [...observers])
+        notify([
+          {
+            target,
+            contentRect: new DOMRect(0, 0, width, 700),
+            borderBoxSize: [{ inlineSize: width, blockSize: 700 }],
+          },
+        ]);
+    });
+    return target;
+  };
 }
 
 function childPage(content: string, sessionId = parentId) {
@@ -121,10 +165,186 @@ function childPage(content: string, sessionId = parentId) {
 afterEach(() => {
   cleanup();
   localStorage.removeItem(panelOpenKey);
+  localStorage.removeItem(dockPreference);
   vi.unstubAllGlobals();
 });
 
 describe("session activities", () => {
+  it("docks by default at 840px, stays through 816px, and never opens a float on shrink", async () => {
+    const resize = measureConversation();
+    const user = userEvent.setup();
+    render(activities({ live: { sessionId: parentId, activities: [child] } }));
+    const composer = screen.getByRole("textbox", { name: "Composer" });
+    const toggle = screen.getByRole("button", { name: label });
+    await user.click(composer);
+    const conversation = resize(839);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    resize(840);
+    const dock = screen.getByRole("complementary", { name: label });
+    expect(conversation).toContainElement(dock);
+    expect(toggle).toHaveAttribute("aria-controls", dock.id);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(composer).toHaveFocus();
+    resize(816);
+    await user.click(composer);
+    await user.keyboard("{Escape}abc");
+    expect(dock).toBeVisible();
+    resize(815);
+    expect(dock).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    resize(839);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    resize(840);
+    expect(screen.getByRole("complementary", { name: label })).toBeVisible();
+    expect(composer).toHaveFocus();
+    expect(composer).toHaveValue("abc");
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  });
+
+  it("promotes an open float inside the conversation without remounting its focused row", async () => {
+    const resize = measureConversation();
+    const user = userEvent.setup();
+    localStorage.setItem(dockPreference, "false");
+    render(activities({ live: { sessionId: parentId, activities: [child] } }));
+    const conversation = resize(760);
+    await user.click(screen.getByRole("button", { name: label }));
+    const popup = screen.getByRole("dialog", { name: label });
+    expect(conversation).toContainElement(popup);
+    expect(popup).toHaveAttribute("aria-modal", "false");
+    const row = within(popup).getByRole("button", { name: "View history · Check references" });
+    const list = popup.querySelector("section")!.parentElement!;
+    list.scrollTop = 72;
+    act(() => row.focus());
+    resize(840);
+    const dock = screen.getByRole("complementary", { name: label });
+    expect(dock).toContainElement(row);
+    expect(dock).toContainElement(list);
+    expect(list.scrollTop).toBe(72);
+    expect(row).toHaveFocus();
+    expect(localStorage.getItem(dockPreference)).toBe("true");
+  });
+
+  it("shares explicit wide toggles across sessions and remounts but ignores temporary floating opens", async () => {
+    const resize = measureConversation();
+    const user = userEvent.setup();
+    const first = activities({ live: { sessionId: parentId, activities: [child] } });
+    const second = activities({
+      sessionId: "second",
+      live: { sessionId: "second", activities: [task] },
+    });
+    const view = render(first);
+    resize(900);
+    const toggle = () => screen.getByRole("button", { name: label });
+    toggle().focus();
+    await user.keyboard("{Enter}");
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(localStorage.getItem(dockPreference)).toBe("false");
+    view.rerender(second);
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    view.unmount();
+    render(first);
+    resize(900);
+    expect(screen.queryByRole("complementary", { name: label })).toBeNull();
+    resize(700);
+    await user.click(toggle());
+    expect(screen.getByRole("dialog", { name: label })).toBeVisible();
+    await user.keyboard("{Escape}");
+    resize(900);
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(localStorage.getItem(dockPreference)).toBe("false");
+    await user.keyboard(" ");
+    expect(screen.getByRole("complementary", { name: label })).toBeVisible();
+    expect(localStorage.getItem(dockPreference)).toBe("true");
+  });
+
+  it("applies layout changes from another window without moving focus or reviving an empty dock", () => {
+    const resize = measureConversation();
+    const live = { sessionId: parentId, activities: [child] };
+    const { rerender } = render(activities({ live }));
+    resize(940);
+    const composer = screen.getByRole("textbox", { name: "Composer" });
+    act(() => composer.focus());
+    const change = (value: string) => {
+      localStorage.setItem(dockPreference, value);
+      fireEvent(window, new StorageEvent("storage", { key: dockPreference, newValue: value }));
+    };
+    change("false");
+    expect(screen.queryByRole("complementary", { name: label })).toBeNull();
+    rerender(activities());
+    change("true");
+    expect(screen.queryByRole("complementary", { name: label })).toBeNull();
+    rerender(activities({ live }));
+    expect(screen.getByRole("complementary", { name: label })).toBeVisible();
+    expect(composer).toHaveFocus();
+  });
+
+  it("drops the entire dock on a stale live snapshot, empty content, or lost access", () => {
+    const resize = measureConversation();
+    const live = { sessionId: parentId, activities: [child] };
+    const { rerender } = render(activities());
+    resize(900);
+    const composer = screen.getByRole("textbox", { name: "Composer" });
+    act(() => composer.focus());
+    for (const inactive of [
+      activities({ sessionId: "second", live }),
+      activities({ live: { ...live, activities: [] } }),
+      activities({ approved: false, live }),
+    ]) {
+      rerender(activities({ live }));
+      const dock = screen.getByRole("complementary", { name: label });
+      expect(composer).toHaveFocus();
+      rerender(inactive);
+      expect(dock).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: label })).toBeNull();
+      expect(screen.queryByText(child.title)).toBeNull();
+    }
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  });
+
+  it("discards the floating view when a modal opens without changing the wide preference", () => {
+    const resize = measureConversation();
+    const live = { sessionId: parentId, activities: [child] };
+    const { rerender } = render(activities({ live }));
+    resize(680);
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(screen.getByRole("dialog", { name: label })).toBeInTheDocument();
+    rerender(activities({ live, modal: true }));
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    rerender(activities({ live }));
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    resize(900);
+    expect(screen.getByRole("complementary", { name: label })).toBeVisible();
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  });
+
+  it("marks the selected row while detail fits, then restores the dock after a narrow detail closes", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 1280px)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const resize = measureConversation();
+    const client = new WebClient(
+      vi.fn<typeof fetch>().mockResolvedValue(childPage("References checked")),
+    );
+    render(activities({ client, live: { sessionId: parentId, activities: [child] } }));
+    resize(1300);
+    const row = () => screen.getByRole("button", { name: "View history · Check references" });
+    fireEvent.click(row());
+    const detail = await screen.findByText("References checked");
+    resize(940);
+    expect(screen.getByRole("complementary", { name: label })).toContainElement(row());
+    expect(row()).toHaveAttribute("aria-current", "true");
+    resize(815);
+    expect(screen.queryByRole("complementary", { name: label })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    expect(detail).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    resize(1300);
+    expect(row()).not.toHaveAttribute("aria-current", "true");
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  });
+
   it("toggles the list with titles, statuses and observed durations", async () => {
     const entry = { ...task, actions: { stop: { available: true } } };
     render(activities({ live: { sessionId: parentId, activities: [entry, child] } }));

@@ -1,13 +1,15 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState, type ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   ArtifactPanel,
   ArtifactWorkspace,
   SessionArtifactBrowser,
+  SessionActivitiesProvider,
   type SessionArtifactBrowserProps,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
+import { WebClient } from "@agentkib/web-client";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
 
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
@@ -85,6 +87,74 @@ function mockDockMotion(reduced = false) {
   });
   return slides;
 }
+
+it.each([
+  [1114, false],
+  [1176, true],
+] as const)(
+  "reserves room for the opening 360px file panel before the first resize at %ipx",
+  (width, stays) => {
+    const slides = mockDockMotion();
+    const widths = vi
+      .spyOn(Element.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: Element) {
+        return this.id === "conversation" || this.hasAttribute("data-group") ? width : 0;
+      });
+    const session = {
+      client: new WebClient(),
+      locale: "en-US",
+      selected: "parent",
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        bootId: "test",
+        csrfToken: "fixture",
+        experimentalEnabled: true,
+      },
+      current: {
+        id: "parent",
+        workspace_id: "workspace",
+        availability: "readable",
+        agent: "codex",
+        sidechain: false,
+        archived: false,
+      },
+      live: {
+        sessionId: "parent",
+        revision: 1,
+        status: "idle",
+        sendEnabled: true,
+        approvals: [],
+        activities: [{ id: "task", title: "Research", kind: "subagent", status: "running" }],
+      },
+    } satisfies ComponentProps<typeof SessionActivitiesProvider>["session"];
+    const view = (open: boolean) => (
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <SessionActivitiesProvider session={session}>
+          <ArtifactWorkspace
+            browser={
+              <ArtifactPanel open={open} labelledBy="files-heading" onClose={() => {}}>
+                <h2 id="files-heading">Files</h2>
+              </ArtifactPanel>
+            }
+          >
+            Conversation
+          </ArtifactWorkspace>
+        </SessionActivitiesProvider>
+      </SessionPlatformProvider>
+    );
+    try {
+      const { rerender } = render(view(false));
+      const list = screen.getByRole("complementary", { name: "Session activities" });
+      rerender(view(true));
+      expect(slides).toHaveLength(1);
+      expect(list.isConnected).toBe(stays);
+      expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+    } finally {
+      widths.mockRestore();
+    }
+  },
+);
 
 function renderDock({ reduced = false, releaseOnClose = false, record = false } = {}) {
   const slides = mockDockMotion(reduced);

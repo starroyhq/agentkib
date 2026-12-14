@@ -1,0 +1,99 @@
+.session-activity-surface {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  overflow: hidden;
+  background: #fff;
+  background: light-dark(#fff, #15171b);
+  color: var(--foreground);
+  color: light-dark(#111318, #f3f4f6);
+  --muted-foreground: light-dark(#59606e, #9ca3af);
+  --activity-border: 1px solid var(--border);
+  outline: none;
+}
+.session-activity-surface [aria-current="true"] {
+  background: var(--muted);
+  background: light-dark(#e9ecf1, #22252c);
+}
+.session-activity-surface .animate-spin {
+  color: light-dark(#2563eb, #60a5fa);
+}
+.session-activity-stop {
+  color: light-dark(#b91c1c, #fca5a5);
+  background: light-dark(#fef2f2, #2b1418);
+}
+.session-activity-surface[data-mode="docked"] {
+  width: 280px;
+  border-left: var(--activity-border);
+  transition:
+    width 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease-out;
+}
+.session-activity-surface[data-mode="docked"] > div {
+  width: 279px;
+  flex: 1;
+}
+.session-activity-surface[data-mode="floating"] {
+  position: absolute;
+  z-index: 30;
+  top: calc(8px + var(--activity-inset, 0px));
+  right: 12px;
+  width: min(300px, 100% - 24px);
+  max-height: min(19rem, 100% - 16px - var(--activity-inset, 0px));
+  border: var(--activity-border);
+  border-radius: 12px;
+  background: var(--popover);
+  background: light-dark(#fff, #1d2026);
+  box-shadow: var(--shadow-lg);
+  transition:
+    translate 180ms ease-out,
+    opacity 180ms ease-out;
+}
+.session-activity-surface[data-mode="floating"][inert] {
+  translate: 16px;
+  opacity: 0;
+  transition-duration: 140ms;
+}
+.session-activity-surface[data-mode="docked"][inert] {
+  width: 0;
+}
+.session-activity-surface[data-compressed][inert] {
+  opacity: 0;
+  transition-duration: 140ms;
+}
+@starting-style {
+  .session-activity-surface[data-mode="docked"] {
+    width: 0;
+  }
+  .session-activity-surface[data-mode="floating"] {
+    translate: 16px;
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-activity-surface[data-mode="docked"] {
+    transition: none;
+  }
+  .session-activity-surface[data-mode="floating"] {
+    transition-property: opacity;
+    translate: none !important;
+  }
+}
+@media (prefers-contrast: more) {
+  .session-activity-surface[data-mode] {
+    --activity-border: 1.5px solid light-dark(#475569, #94a3b8);
+    --muted-foreground: light-dark(#1e293b, #e5e7eb);
+    background: light-dark(white, #111215);
+    color: light-dark(black, white);
+  }
+  .session-activity-surface [aria-current="true"] {
+    outline: var(--activity-border);
+    outline-offset: -1.5px;
+  }
+  .session-activity-surface .animate-spin {
+    color: light-dark(#1e3a8a, #bfdbfe);
+  }
+  .session-activity-stop {
+    border: 1.5px solid light-dark(#7f1d1d, #fecaca);
+  }
+}

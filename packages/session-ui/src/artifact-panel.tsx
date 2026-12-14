@@ -13,6 +13,7 @@ import {
 } from "react";
 import type { Dialog } from "@base-ui/react/dialog";
 import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
+import { SessionActivitySurface, useConversationColumn } from "./session-activity-dock";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
@@ -77,6 +78,7 @@ export function ArtifactWorkspace({
   const width = useRef(360);
   // The browser remounts for each file reference. Only a change to the column should slide.
   const dockOpen = useRef(false);
+  const conversation = useConversationColumn();
   const stage = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
@@ -103,12 +105,18 @@ export function ArtifactWorkspace({
         >
           <ResizablePanel
             id="conversation"
+            elementRef={conversation}
             minSize={conversationMinWidth}
-            className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
+            className="relative flex min-h-0 min-w-0 overflow-hidden!"
           >
-            <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
-              {children}
-            </TranscriptFileLinks>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
+                {children}
+              </TranscriptFileLinks>
+            </div>
+            <SessionActivitySurface
+              previewInset={previewPlacement === "pinned" ? previewWidth + 40 : undefined}
+            />
           </ResizablePanel>
           {browser}
         </ResizablePanelGroup>

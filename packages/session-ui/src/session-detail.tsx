@@ -11,6 +11,7 @@ import {
 } from "react";
 import type { ConversationEventPage, Live } from "@agentkib/web-client";
 import { readResultAnchor, readStateCopy, type useVisibleReadState } from "./read-state";
+import { measureActivityInset } from "./session-activity-dock";
 import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
@@ -345,7 +346,11 @@ export function SessionDetail({
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
-      {statusBar && <div className="shrink-0 px-4 pt-3 md:px-8">{statusBar}</div>}
+      {statusBar && (
+        <div ref={measureActivityInset} className="shrink-0 px-4 pt-3 md:px-8">
+          {statusBar}
+        </div>
+      )}
       <section
         className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
         tabIndex={0}

@@ -203,19 +203,21 @@ it("updates activities for the displayed session without showing another session
     title: "Review changes",
     status: "running",
   } as const;
+  state = {
+    ...state,
+    access: { ...state.access!, status: "approved" },
+    current: { ...state.current!, availability: "readable", workspace_id: "workspace" },
+  };
   const content = () => (
-    <SessionActivitiesProvider session={state}>
-      <SessionActivityButton
-        Button={Button}
-        sessionId={state.selected}
-        locale={state.locale}
-        capabilities={{
-          kinds: ["subagent"],
-          canOpenSubagentHistory: false,
-          canStopIndividually: false,
-        }}
-        live={state.live}
-      />
+    <SessionActivitiesProvider
+      session={state}
+      capabilities={{
+        kinds: ["subagent"],
+        canOpenSubagentHistory: false,
+        canStopIndividually: false,
+      }}
+    >
+      <SessionActivityButton Button={Button} sessionId={state.selected} locale={state.locale} />
       <SessionReader />
     </SessionActivitiesProvider>
   );
@@ -229,6 +231,7 @@ it("updates activities for the displayed session without showing another session
   expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
   fireEvent.click(activityButton);
   const panel = screen.getByRole("dialog", { name: "Session activities" });
+  expect(view.container.querySelector("#conversation")).toContainElement(panel);
   expect(view.container.querySelector("section.reader-scroll")).not.toContainElement(panel);
   expect(screen.getByText(activity.title)).toBeInTheDocument();
   expect(screen.getByLabelText("Running")).toBeInTheDocument();

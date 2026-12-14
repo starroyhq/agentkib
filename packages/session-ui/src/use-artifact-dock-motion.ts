@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useContext, useLayoutEffect, useRef, type RefObject } from "react";
+import { ActivityDockContext } from "./session-activity-dock";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 
 export const conversationMinWidth = 420;
@@ -13,6 +14,7 @@ export function useArtifactDockMotion(
   wasOpen: RefObject<boolean> | undefined,
   setPresent: (present: boolean) => void,
 ) {
+  const reserve = useContext(ActivityDockContext)?.reserve;
   const panelApi = useRef<PanelImperativeHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
   const moving = useRef<Animation | null>(null);
@@ -54,6 +56,7 @@ export function useArtifactDockMotion(
       { duration: 260, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
     );
     moving.current = animation;
+    if (open && available > 0) reserve?.(available, size, animation);
     // The resize library snapshots its drag origin on document capture. Hand it the
     // visible size first so grabbing the moving handle does not jump to the end.
     const separator = node.previousElementSibling;
@@ -85,7 +88,7 @@ export function useArtifactDockMotion(
       animation.onfinish = null;
       animation.cancel();
     };
-  }, [open, width, wasOpen, setPresent]);
+  }, [open, width, wasOpen, setPresent, reserve]);
 
   useLayoutEffect(() => {
     const node = panel.current;

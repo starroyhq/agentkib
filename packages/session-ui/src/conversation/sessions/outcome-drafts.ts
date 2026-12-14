@@ -1,11 +1,38 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
-import type { ResolvedHistoryReference } from "@agentkib/web-client";
+import type { ResolvedHistoryReference, SessionResource } from "@agentkib/web-client";
 import type {
   OutcomeDraftItems,
   OutcomeDraftPayload,
   PendingSendPreview,
+  useRefusedSends,
 } from "../../session-control";
 import { newestPendingInputIds, type PendingControl } from "./pending-controls";
+
+export type SendDraftContext = {
+  attachmentNames: string[];
+  attachmentFiles: File[];
+  resources: SessionResource[];
+  restore: () => boolean;
+};
+export type ComposerSendDraft = {
+  hasContext: boolean;
+  snapshot: () => SendDraftContext;
+  take: () => SendDraftContext;
+  restore: (context: SendDraftContext) => boolean;
+  focus: () => void;
+};
+
+export function useSendDraftRegistration() {
+  const sendDraftVersion = useRef<{ draft?: ComposerSendDraft }>(undefined);
+  const registerSendDraft = useCallback((draft?: ComposerSendDraft) => {
+    const version = { draft };
+    sendDraftVersion.current = version;
+    return () => {
+      if (sendDraftVersion.current === version) sendDraftVersion.current = undefined;
+    };
+  }, []);
+  return { sendDraftVersion, registerSendDraft };
+}
 
 export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   scope: string;
@@ -140,16 +167,27 @@ export function useOutcomeDrafts(
       requestId: string,
       scope: string,
       fields: Record<string, unknown>,
-      items?: OutcomeDraftItems,
+      items: OutcomeDraftItems | undefined,
+      recovery: {
+        draft?: ComposerSendDraft;
+        message: string;
+        keep: ReturnType<typeof useRefusedSends>["keep"];
+        afterEventId?: string;
+      },
     ) => {
       if (typeof fields.text !== "string") return;
+      // An append can be retried with a new request ID. Both attempts belong to the
+      // same click, even if a capability read or a navigation intervened.
+      const text = recovery.message.trim() === fields.text ? recovery.message : fields.text;
+      const draft = outcomeDraftFromActionFields(scope, text, fields, items);
+      const context = recovery.draft?.snapshot();
+      const preview = { text, requestId, afterEventId: recovery.afterEventId };
+      draft.onRefused = () =>
+        recovery.keep(sessionId, preview, [...draft.historyReferences], context);
       latestInput.current.set(sessionId, requestId);
-      drafts.current.set(
-        requestId,
-        outcomeDraftFromActionFields(scope, messageValue.current || fields.text, fields, items),
-      );
+      drafts.current.set(requestId, draft);
     },
-    [messageValue],
+    [],
   );
 
   const prune = useCallback(

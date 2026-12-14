@@ -72,7 +72,6 @@ import type {
   createSessionControl,
   OutcomeDraftItems,
   PendingSend,
-  useSendDraftRegistration,
   useRefusedSends,
 } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
@@ -81,7 +80,7 @@ import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
-import type { DetachedOutcomeDraft } from "./outcome-drafts";
+import type { DetachedOutcomeDraft, useSendDraftRegistration } from "./outcome-drafts";
 import {
   emptyResourceDraft,
   resourceSelection,
@@ -689,16 +688,31 @@ export function SessionComposer({
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
         take: takeSendDraft,
+        snapshot: snapshotSendDraft,
         restore: (context) => {
-          if (!context.restore() && context.attachmentFiles.length) {
+          if (context.attachmentNames.length && (!uploadPermission || !context.restore())) {
+            if (context.attachmentFiles.length !== context.attachmentNames.length) {
+              setError(copy.error);
+              return false;
+            }
             if (canUploadDraft) add(context.attachmentFiles);
             else keepUnavailable(context.attachmentFiles);
           }
           setResources(context.resources);
+          return true;
         },
         focus: () => composerRoot.current?.querySelector("textarea")?.focus(),
       }),
-    [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal, canUploadDraft],
+    [
+      registerSendDraft,
+      selected,
+      draftAuthority,
+      uploads,
+      resources,
+      startupGoal,
+      canUploadDraft,
+      uploadPermission,
+    ],
   );
   const latestMessage = useRef(message);
   latestMessage.current = message;
@@ -903,6 +917,7 @@ export function SessionComposer({
               message,
               references: historyReferences,
               take: takeSendDraft,
+              snapshot: snapshotSendDraft,
               preserveText,
               ...(settingsRefused && { settingsRefused: true }),
             },

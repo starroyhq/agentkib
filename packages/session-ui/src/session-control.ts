@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -23,7 +23,6 @@ import {
   type SessionCapabilities,
   type SessionActionBody,
   type SessionActionResult,
-  type SessionResource,
   type UserQuestionRequest,
   type WebClient,
 } from "@agentkib/web-client";
@@ -56,6 +55,11 @@ import {
   settingsRevisionForSend,
   type CommittedSettings,
 } from "./composer-model-draft";
+import type {
+  ComposerSendDraft,
+  SendDraftContext,
+  useSendDraftRegistration,
+} from "./conversation/sessions/outcome-drafts";
 import { correlateSendPreviews } from "./send-preview-correlation";
 
 export interface OutcomeDraftItems {
@@ -427,31 +431,6 @@ export function useSendPreviews(
   };
 }
 
-type SendDraftContext = {
-  attachmentNames: string[];
-  attachmentFiles: File[];
-  resources: SessionResource[];
-  restore: () => boolean;
-};
-type ComposerSendDraft = {
-  hasContext: boolean;
-  take: () => SendDraftContext;
-  restore: (context: SendDraftContext) => void;
-  focus: () => void;
-};
-
-export function useSendDraftRegistration() {
-  const sendDraftVersion = useRef<{ draft?: ComposerSendDraft }>(undefined);
-  const registerSendDraft = useCallback((draft?: ComposerSendDraft) => {
-    const version = { draft };
-    sendDraftVersion.current = version;
-    return () => {
-      if (sendDraftVersion.current === version) sendDraftVersion.current = undefined;
-    };
-  }, []);
-  return { sendDraftVersion, registerSendDraft };
-}
-
 export function useRefusedSends(
   client: WebClient,
   selected: string,
@@ -508,7 +487,7 @@ export function useRefusedSends(
         if (focus) composer?.focus();
         return false;
       }
-      if (context) composer?.restore(context);
+      if (context && !composer?.restore(context)) return false;
       setHistoryReferences(references);
       messageValue.current = preview.text;
       setMessage(preview.text);
@@ -611,7 +590,12 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   ) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
   setBusy: (busy: SessionMutation) => void;
-  setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
+  setNotice: (
+    notice?: ControlNotice,
+    reason?: NotDispatchedReason,
+    source?: ControlKind,
+    requestId?: string,
+  ) => void;
   setControlReady: (ready: boolean) => void;
   setPendingSend: ReturnType<typeof useSendPreviews>["setPendingSend"];
   setMessage: (message: string) => void;
@@ -679,7 +663,7 @@ export async function sendAfterSteerTurn(
   fields: Partial<SessionActionBody>,
   draftItems: OutcomeDraftItems | undefined,
   message: string,
-  presentation: { take?: ComposerSendDraft["take"]; afterEventId?: string },
+  presentation: { draft?: ComposerSendDraft; afterEventId?: string },
 ): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
   const sent = await control("send", undefined, undefined, undefined, undefined, {
     attachmentIds: fields.attachmentIds,
@@ -688,7 +672,8 @@ export async function sendAfterSteerTurn(
     draft: {
       message: message.trim() === fields.text ? message : (fields.text ?? ""),
       references: [...(draftItems?.historyReferences ?? [])],
-      take: presentation.take,
+      take: presentation.draft?.take,
+      snapshot: presentation.draft?.snapshot,
       previewAnchor: { afterEventId: presentation.afterEventId },
       preserveText: false,
     },
@@ -780,7 +765,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       draft?: {
         message: string;
         references: ResolvedHistoryReference[];
-        take?: () => SendDraftContext;
+        take?: ComposerSendDraft["take"];
+        snapshot?: ComposerSendDraft["snapshot"];
         preserveText: boolean;
         previewAnchor?: { afterEventId?: string };
         settingsRefused?: boolean;
@@ -1013,10 +999,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
           : [],
       );
     };
-    const takeContext = extra?.draft?.take ?? sendDraftVersion.current?.draft?.take;
-    const context = detachInput ? takeContext?.() : undefined;
-    if (detachInput) removeSubmittedText();
     const refusedPreview = command === undefined ? (identifiedPreview ?? preview) : undefined;
+    // A lost reply detaches even a non-optimistic send. Keep its files before that can happen.
+    const draft = extra?.draft ?? sendDraftVersion.current?.draft;
+    const context = detachInput
+      ? draft?.take?.()
+      : refusedPreview
+        ? draft?.snapshot?.()
+        : undefined;
+    if (detachInput) removeSubmittedText();
     const handleRefusal = refusedPreview
       ? () =>
           keepRefusedSend(
@@ -1044,7 +1035,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
     // Providers without a native ID guarantee use a display key only, never a receipt binding.
     const transient =
       preview && !sendingPreview && command === undefined
-        ? { ...preview, presentationId, sending: true }
+        ? {
+            ...preview,
+            presentationId,
+            sending: true,
+            attachmentNames: context?.attachmentNames,
+            attachmentFiles: context?.attachmentFiles,
+          }
         : undefined;
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? transient ?? preview) });
     let refreshingPreview = false;
@@ -1465,6 +1462,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 e instanceof ApiError ? e.code : undefined,
               ),
               kind,
+              requestId,
             );
             // A local refusal has already settled. A recovery read may itself be blocked.
             const recover = kind === "send" ? () => refreshRefusedSend(refresh) : refresh;

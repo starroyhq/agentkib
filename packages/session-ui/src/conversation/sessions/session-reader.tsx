@@ -112,6 +112,7 @@ type ReaderSession = ReadState["session"] &
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
     pendingMessagePreviews?: History["pendingMessagePreviews"];
+    noticeRequestId?: string;
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
     readingPosition?: SessionDetailProps["readingPosition"];
@@ -431,8 +432,13 @@ export function SessionReader({
     noticeReason,
     hasSeparateBanner: !!banner,
   });
+  const noticeOnBubble =
+    !!session.noticeRequestId &&
+    session.pendingMessagePreviews?.some(
+      (preview) => preview.requestId === session.noticeRequestId && !!preview.recover,
+    );
   const slotNotDispatched =
-    !pendingMessage?.recover &&
+    !noticeOnBubble &&
     !turnStartError &&
     !codexFollowUnavailable &&
     notice === "notDispatched" &&
@@ -660,10 +666,7 @@ export function SessionReader({
                         ? undefined
                         : slotNotDispatched ||
                             notice === "uncertain" ||
-                            (notice === "notDispatched" &&
-                              session.noticeSource === "send" &&
-                              pendingMessage?.recover &&
-                              !noticeReason)
+                            (notice === "notDispatched" && noticeOnBubble && !noticeReason)
                           ? undefined
                           : notice
                 }

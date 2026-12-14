@@ -12,7 +12,6 @@ import {
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
-  useSendDraftRegistration,
   useSendPreviews,
   useRefusedSends,
   type OutcomeDraftItems,
@@ -20,9 +19,7 @@ import {
   sessionControlRefusalReason,
   sendAfterSteerTurn,
   type ControlKind,
-  type ControlNotice,
   type SessionMutation,
-  type NotDispatchedReason,
 } from "../../session-control";
 import { warmSessionAuthority } from "../../warm-session-stream";
 import { keepVisibleHistoryEvent } from "../../history-scroll-anchor";
@@ -64,7 +61,11 @@ import {
   type MoveForkAttachments,
 } from "./continuation-draft";
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
-import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
+import {
+  isDraftBoundControl,
+  useRetryableSessionAction,
+  useControlNotice,
+} from "./use-retryable-session-action";
 import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
   abandonPending,
@@ -96,7 +97,7 @@ import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { useWebPreferences } from "../preferences/web-accent";
-import { useOutcomeDrafts } from "./outcome-drafts";
+import { useOutcomeDrafts, useSendDraftRegistration } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
@@ -298,12 +299,6 @@ export function useSessionController<Words extends ControllerWords>(
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
     [incompatible, setIncompatible] = useState(false),
-    [connectionNotice, setConnectionNotice] = useState<{
-      online: boolean;
-      notice?: ControlNotice;
-      reason?: NotDispatchedReason;
-      source?: PendingControl["kind"];
-    }>({ online: false }),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
@@ -312,6 +307,7 @@ export function useSessionController<Words extends ControllerWords>(
     c = catalogCopy[locale];
   const controlReadyRef = useRef(false);
   const [canRetryNotDispatchedAction, retryAction] = useRetryableSessionAction();
+  const { connectionNotice, setConnectionNotice, setNotice } = useControlNotice(retryAction);
   const setMessage = useCallback(
     (text: string) => {
       const id = selection.current;
@@ -324,7 +320,7 @@ export function useSessionController<Words extends ControllerWords>(
         return { online: prev.online };
       });
     },
-    [canRetainPage, retention, retryAction],
+    [canRetainPage, retention, retryAction, setConnectionNotice],
   );
   const setControlReady = useCallback((next: SetStateAction<boolean>) => {
     controlReadyRef.current = typeof next === "function" ? next(controlReadyRef.current) : next;
@@ -388,18 +384,6 @@ export function useSessionController<Words extends ControllerWords>(
     [client, canRetainPage, retention, sessionImages],
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const setNotice = useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
-      if (notice !== "notDispatched") retryAction.clear();
-      setConnectionNotice((value) => ({
-        ...value,
-        notice,
-        reason: notice === "notDispatched" ? reason : undefined,
-        source: notice ? source : undefined,
-      }));
-    },
-    [retryAction],
-  );
   const setOnline = useCallback(
     (next: SetStateAction<boolean>) => {
       if (next === false) retention?.publishLive(undefined);
@@ -408,7 +392,7 @@ export function useSessionController<Words extends ControllerWords>(
         return { ...value, online, reason: online ? value.reason : undefined };
       });
     },
-    [retention],
+    [retention, setConnectionNotice],
   );
   const generation = useRef(0);
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
@@ -1098,6 +1082,7 @@ export function useSessionController<Words extends ControllerWords>(
                 orphaned ? undefined : result.status === "accepted" ? "accepted" : "notDispatched",
                 reason,
                 source,
+                entry.requestId,
               );
               if (
                 result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
@@ -1447,6 +1432,7 @@ export function useSessionController<Words extends ControllerWords>(
       setLive,
       setPage,
       setOnline,
+      setConnectionNotice,
       applyCatalogRead,
       beginCatalogRead,
       renewStream,
@@ -2337,7 +2323,7 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       try {
         return await sendAfterSteerTurn(control, fields, draftItems, message, {
-          take: draftAtClick?.take,
+          draft: draftAtClick,
           afterEventId: pageValue.current?.events.at(-1)?.id,
         });
       } finally {
@@ -2513,7 +2499,12 @@ export function useSessionController<Words extends ControllerWords>(
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
         rememberPending(scope, { requestId, sessionId: id, kind: action });
         if (isSessionInputControl(action))
-          keepActionOutcomeDraft(id, requestId, scope, fields, draftItems);
+          keepActionOutcomeDraft(id, requestId, scope, fields, draftItems, {
+            draft: draftAtClick,
+            message,
+            keep: refusedSends.keep,
+            afterEventId: page?.events.at(-1)?.id,
+          });
         durablePending.current = readPending(scope);
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
@@ -2566,7 +2557,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
         retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields, draftItems });
-        setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
+        setNotice(refusal ? "notDispatched" : "uncertain", reason, action, requestId);
         setControlReady(false);
         refreshRequired.current = true;
         if (
@@ -2920,6 +2911,7 @@ export function useSessionController<Words extends ControllerWords>(
     notice,
     noticeReason,
     noticeSource,
+    noticeRequestId: connectionNotice.requestId,
     code,
     setCode,
     name,

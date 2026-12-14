@@ -1,6 +1,7 @@
 import type { SessionAction, SessionActionBody } from "@agentkib/web-client";
-import { useMemo, useRef, useState } from "react";
-import type { OutcomeDraftItems } from "../../session-control";
+import { useCallback, useMemo, useRef, useState } from "react";
+import type { PendingControl } from "./pending-controls";
+import type { OutcomeDraftItems, ControlNotice, NotDispatchedReason } from "../../session-control";
 
 export type RetryableSessionActionFields = Omit<
   Partial<SessionActionBody>,
@@ -54,4 +55,33 @@ export function useRetryableSessionAction() {
     [],
   );
   return [canRetry, actions] as const;
+}
+
+export function useControlNotice(retryAction: ReturnType<typeof useRetryableSessionAction>[1]) {
+  const [connectionNotice, setConnectionNotice] = useState<{
+    online: boolean;
+    notice?: ControlNotice;
+    reason?: NotDispatchedReason;
+    source?: PendingControl["kind"];
+    requestId?: string;
+  }>({ online: false });
+  const setNotice = useCallback(
+    (
+      notice?: ControlNotice,
+      reason?: NotDispatchedReason,
+      source?: PendingControl["kind"],
+      requestId?: string,
+    ) => {
+      if (notice !== "notDispatched") retryAction.clear();
+      setConnectionNotice((value) => ({
+        ...value,
+        notice,
+        reason: notice === "notDispatched" ? reason : undefined,
+        source: notice ? source : undefined,
+        requestId: notice === "notDispatched" ? requestId : undefined,
+      }));
+    },
+    [retryAction],
+  );
+  return { connectionNotice, setConnectionNotice, setNotice };
 }

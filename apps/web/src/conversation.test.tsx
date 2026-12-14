@@ -1173,7 +1173,7 @@ describe("direct send draft", () => {
       const { client, send, writes, perform, view } = await openIdleSession();
       const response = deferred<{ accepted: boolean }>();
       const restore = vi.fn(() => false);
-      const reattach = vi.fn();
+      const reattach = vi.fn(() => true);
       const focus = vi.fn();
       const files = [new File(["fixture"], "capture.png", { type: "image/png" })];
       const reference = {
@@ -1204,6 +1204,7 @@ describe("direct send draft", () => {
       act(() => {
         view.result.current.registerSendDraft({
           hasContext: true,
+          snapshot: () => draft,
           take: () => draft,
           restore: reattach,
           focus,
@@ -1248,6 +1249,7 @@ describe("direct send draft", () => {
       act(() => {
         view.result.current.registerSendDraft({
           hasContext: false,
+          snapshot: () => draft,
           take: () => draft,
           restore: reattach,
           focus,

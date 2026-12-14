@@ -1418,6 +1418,28 @@ it.each([
       controlOutcome: "not-dispatched",
       reason: "control-outcome-unconfirmed",
     });
+    const beforeRestart = vi.fn();
+    await expect(
+      f.web.sessionProviders.restartWorker(
+        "antigravity",
+        {
+          sessionId,
+          workspaceId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: blocked.runtimeBootId,
+          expectedRevision: blocked.revision,
+          turnId: blocked.turnId,
+          experimentalEnabled: true,
+        },
+        beforeRestart,
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(beforeRestart).not.toHaveBeenCalled();
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
   }
 });
@@ -1494,7 +1516,18 @@ it.each([
   },
 );
 
-it.each(["accepted", "missing command", "queued", "queued then started"] as const)(
+it.each([
+  "accepted",
+  "missing command",
+  "queued",
+  "queued then started",
+  "released",
+  "direct",
+  "legacy direct",
+  "queued attempt",
+  "not dispatched",
+  "terminal report only",
+] as const)(
   "rechecks prior-host Worker work with %s evidence and an idle native session",
   async (evidence) => {
     const f = fixture();
@@ -1507,14 +1540,16 @@ it.each(["accepted", "missing command", "queued", "queued then started"] as cons
     const oldBoot = randomUUID();
     const registry = new LeadRegistry(f.web.dataDir, oldBoot);
     const leadId = "old-lead";
-    registry.create({
-      sessionId: leadId,
-      createdAt: "2026-12-14T00:00:00Z",
-      deviceId,
-      paused: false,
-      reason: null,
-      scope: defaultLeadScope([workspaceId]),
-    });
+    const assigned = evidence !== "direct" && evidence !== "legacy direct";
+    if (assigned)
+      registry.create({
+        sessionId: leadId,
+        createdAt: "2026-12-14T00:00:00Z",
+        deviceId,
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope([workspaceId]),
+      });
     const lane = {
       id: "old-lane",
       name: "worker-5",
@@ -1527,29 +1562,31 @@ it.each(["accepted", "missing command", "queued", "queued then started"] as cons
       reportedTurns: [],
       lastReport: null,
     };
-    registry.registerWorkers(leadId, () => [lane], null);
+    if (assigned) registry.registerWorkers(leadId, () => [lane], null);
     const requestId = randomUUID();
-    registry.rememberWorkerTask(leadId, lane.id, requestId, undefined, "worker-send");
+    if (assigned) registry.rememberWorkerTask(leadId, lane.id, requestId, undefined, "worker-send");
+    const slot = {
+      hostInstanceId: lease.hostInstanceId,
+      leaseEpoch: lease.leaseEpoch,
+      bindingCreatedAt: binding.binding.createdAt,
+      bindingHostId: lease.bindingHostId,
+      slotId: lease.slotId,
+    };
     if (evidence !== "missing command") {
       claimManagedCommand(f.web.dataDir, requestId, sessionId, "prior-turn", deviceId, {
         operation: "send",
-        agySlot: {
-          hostInstanceId: lease.hostInstanceId,
-          leaseEpoch: lease.leaseEpoch,
-          bindingCreatedAt: binding.binding.createdAt,
-          bindingHostId: binding.binding.hostId,
-          slotId: binding.binding.slotId,
-        },
+        ...(evidence !== "legacy direct" && { agySlot: slot }),
         runtimeBootId: oldBoot,
         executionMode: "antigravity-acp-managed",
         workspaceId,
       });
       finishManagedCommand(f.web.dataDir, requestId, {
-        accepted: true,
+        accepted: evidence !== "not dispatched",
         completed: false,
         requestId,
         sessionId,
         runtimeBootId: oldBoot,
+        ...(evidence === "not dispatched" && { controlOutcome: "not-dispatched" }),
         ...(evidence.startsWith("queued")
           ? {
               queuedSubmission: {
@@ -1562,14 +1599,38 @@ it.each(["accepted", "missing command", "queued", "queued then started"] as cons
           : {}),
       });
     }
+    if (evidence === "queued attempt") {
+      claimManagedCommand(f.web.dataDir, "prior-queue-execution", sessionId, "attempt", deviceId, {
+        operation: "send",
+        agySlot: slot,
+        runtimeBootId: oldBoot,
+        executionMode: "antigravity-acp-managed",
+        workspaceId,
+      });
+      finishManagedCommand(f.web.dataDir, "prior-queue-execution", {
+        accepted: true,
+        completed: false,
+        requestId: "prior-queue-execution",
+        sessionId,
+        runtimeBootId: oldBoot,
+      });
+    }
     if (evidence === "queued then started")
       expect(registry.taskStarted(sessionId, requestId, "prior-native-turn")).toBe(true);
     if (evidence === "missing command" || evidence === "accepted")
       registry.updateReports(leadId, (lead, keys) =>
         keys.rememberDurable(lead.lanes[0]!, "task-unknown:" + requestId),
       );
+    if (evidence === "terminal report only")
+      registry.updateReports(leadId, (lead, keys) =>
+        keys.rememberDurable(lead.lanes[0]!, "task-terminal:" + requestId),
+      );
+    if (evidence === "released")
+      registry.update(leadId, (lead) => {
+        lead.lanes = [];
+      });
     const live = await f.live(sessionId);
-    if (evidence === "queued") {
+    if (evidence === "queued" || evidence === "not dispatched") {
       expect(live).toMatchObject({ status: "idle", sendEnabled: true });
       return;
     }
@@ -1581,6 +1642,18 @@ it.each(["accepted", "missing command", "queued", "queued then started"] as cons
       reason: "control-outcome-unconfirmed",
     });
     expect(f.writes.slice(start)).toEqual([]);
+    if (evidence === "direct") {
+      expect((await f.settings(sessionId)).available).toBe(true);
+      expect(f.writes.slice(start)).toEqual([]);
+      expect(f.confirmExit()).toBe(true);
+      const launches = f.launches();
+      await expect(f.settings(sessionId)).resolves.toMatchObject({
+        available: false,
+        reason: "control-outcome-unconfirmed",
+      });
+      expect(f.writes.slice(start)).toEqual([]);
+      expect(f.launches()).toBe(launches);
+    }
     if (evidence !== "accepted") return;
     const handoff = {
       upgradeId: oldBoot,

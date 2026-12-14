@@ -8,6 +8,7 @@ import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
+  openManagedLedger,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import {
@@ -31,6 +32,7 @@ import { recordReports, sealReportBatch } from "../../../packages/backend/src/re
 import {
   bindWorkerReportMessage,
   projectWorkerReports,
+  hasWorkerReportRequest,
   readWorkerReportMessageIds,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
@@ -139,15 +141,15 @@ describe("Worker report projection after Lead transfer", () => {
     return new LeadReportTransfers(current, adapter, vi.fn());
   }
 
-  async function transfer() {
-    const lead = registry.get(source)!;
+  async function transfer(from = source, to = target) {
+    const lead = registry.get(from)!;
     const transfers = transfersFor(registry);
     const plan = await transfers.plan(lead, vi.fn());
     registry.transfer(
       {
         operation: "lead-transfer",
-        sessionId: source,
-        targetSessionId: target,
+        sessionId: from,
+        targetSessionId: to,
         requestId: randomUUID(),
         expectedRevision: lead.revision,
         expectedLeadCreatedAt: lead.createdAt,
@@ -160,7 +162,7 @@ describe("Worker report projection after Lead transfer", () => {
       },
       (previous, next, db) => transfers.prepare(plan, previous, next, db),
     );
-    return leadReportRequestId(reportId, registry.get(target)!);
+    return leadReportRequestId(reportId, registry.get(to)!);
   }
 
   function project(id: string, requestId: string, content: string) {
@@ -172,7 +174,10 @@ describe("Worker report projection after Lead transfer", () => {
     });
   }
 
-  async function dispatch(queued?: { id: string; part: (typeof parts)[number] }) {
+  async function dispatch(
+    queued?: { id: string; part: (typeof parts)[number] },
+    destination = target,
+  ) {
     const calls: Record<string, unknown>[] = [];
     const queue: Record<string, unknown>[] = [];
     const reports = new MessageLeadReports({
@@ -213,10 +218,10 @@ describe("Worker report projection after Lead transfer", () => {
       .spyOn(LeadReportPumps.prototype, "finish")
       .mockImplementation(function (this: LeadReportPumps, id) {
         finish.call(this, id);
-        if (id === target) settled.resolve();
+        if (id === destination) settled.resolve();
       });
     try {
-      service.terminalLeadAttached(target);
+      service.terminalLeadAttached(destination);
       await settled.promise;
       return calls;
     } finally {
@@ -251,11 +256,8 @@ describe("Worker report projection after Lead transfer", () => {
       const calls = await dispatch();
       expect(calls).toMatchObject([{ operation: "send", requestId, text: remainingText }]);
       expect(registry.get(target)?.reportDeliveries).toEqual([]);
-      if (oldIds) {
-        expect(readWorkerReportMessageIds(root, target, requestId, transferredText)).toEqual(
-          oldIds,
-        );
-      }
+      expect(oldIds).toEqual([reportId]);
+      expect(readWorkerReportMessageIds(root, target, requestId, transferredText)).toEqual(oldIds);
       expect(readControlReceipt(root, { requestId: reportId, deviceId })).toEqual(receipt);
       if (attempted) {
         expect(receipt).toMatchObject({ found: true, status: "not-dispatched", sessionId: source });
@@ -271,6 +273,96 @@ describe("Worker report projection after Lead transfer", () => {
       });
     },
   );
+
+  function fault(sql: string) {
+    const db = openManagedLedger(root, true)!;
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  }
+
+  it.each(["missing", "wrong", "joined", "update", "table", "insert"])(
+    "delivers the surviving body once without a stale card when transfer proof fails (%s)",
+    async (mode) => {
+      if (mode === "insert") {
+        attempt();
+        refuse();
+        fault(
+          "CREATE TRIGGER reject_proof BEFORE INSERT ON worker_report_messages BEGIN SELECT RAISE(ABORT, 'proof'); END",
+        );
+      }
+      const requestId = await transfer();
+      if (mode === "insert") fault("DROP TRIGGER reject_proof");
+      if (mode === "missing" || mode === "joined") fault("DELETE FROM worker_report_messages");
+      if (mode === "wrong") fault(`UPDATE worker_report_messages SET report_ids='["other"]'`);
+      if (mode === "update")
+        fault(
+          "CREATE TRIGGER reject_view BEFORE UPDATE ON worker_report_deliveries BEGIN SELECT RAISE(ABORT, 'view'); END",
+        );
+      if (mode === "table") fault("DROP TABLE worker_report_deliveries");
+      removeC(target);
+      const queued =
+        mode === "joined" ? { id: randomUUID(), part: completion(lanes[0]!, -1) } : undefined;
+      const text = queued ? queued.part.text + "\n\n" + remainingText : remainingText;
+      const calls = await dispatch(queued);
+      expect(calls).toHaveLength(queued ? 2 : 1);
+      expect(calls.at(-1)).toMatchObject({
+        requestId,
+        text,
+        operation: queued ? "queue-update" : "send",
+      });
+      expect(registry.get(target)?.reportDeliveries).toEqual([]);
+      const db = openManagedLedger(root, true)!;
+      try {
+        expect(hasWorkerReportRequest(db, target, queued?.id ?? requestId)).toBe(true);
+      } finally {
+        db.close();
+      }
+      const projected = project(target, queued?.id ?? requestId, text);
+      if (mode === "table") {
+        // A newly built view may be available, but no stale segment can survive.
+        if ("worker_reports" in projected)
+          expect(projected).toMatchObject({
+            worker_reports: { parts: remaining.map((p) => p.meta) },
+          });
+      } else expect(projected).not.toHaveProperty("worker_reports");
+      if (queued)
+        expect(project(target, queued.id, queued.part.text)).toMatchObject({
+          worker_reports: { parts: [queued.part.meta] },
+        });
+    },
+  );
+
+  it("never sends when a rollback also loses the mandatory attempt", async () => {
+    await transfer();
+    removeC(target);
+    fault(
+      "CREATE TRIGGER abort_attempt BEFORE UPDATE ON worker_report_deliveries BEGIN SELECT RAISE(ROLLBACK, 'attempt'); END",
+    );
+    expect(await dispatch()).toEqual([]);
+    expect(registry.get(target)?.reportDeliveries).toHaveLength(1);
+  });
+
+  it("does not overwrite the original lead's card when a batch returns in a later generation", async () => {
+    attempt();
+    refuse();
+    const oldReceipt = readControlReceipt(root, { requestId: reportId, deviceId });
+    const first = await transfer();
+    const back = await transfer(target, source);
+    expect(new Set([reportId, first, back]).size).toBe(3);
+    removeC(source);
+    expect(await dispatch(undefined, source)).toMatchObject([
+      { operation: "send", text: remainingText, requestId: back },
+    ]);
+    expect(readControlReceipt(root, { requestId: reportId, deviceId })).toEqual(oldReceipt);
+    expect(readWorkerReportMessageIds(root, source, reportId, originalText)).toEqual([reportId]);
+    expect(project(source, reportId, originalText)).toMatchObject({
+      worker_reports: { reportId, parts: parts.map((p) => p.meta) },
+    });
+    expect(project(source, back, remainingText)).not.toHaveProperty("worker_reports");
+  });
 
   it("keeps an unconfirmed attempt isolated after restart until its source confirms refusal", async () => {
     attempt();

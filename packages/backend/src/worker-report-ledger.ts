@@ -73,7 +73,9 @@ export function bindWorkerReportMessageInTransaction(
   reportIds: readonly string[],
   text: string,
 ): boolean {
-  if (!reportIds.length) return false;
+  // Empty means a report with no reliable card. Its request still needs
+  // queue authorization, but must never resolve to another delivery's view.
+  if (!reportIds.length && proof.type !== "request") return false;
   try {
     const count = database.prepare(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
@@ -146,7 +148,8 @@ export function appendWorkerReportMessage(
       database,
       sessionId,
       { type: "request", id: requestId },
-      [...ids, ...reportIds],
+      // A partial card would hide the unverified portion of the message.
+      ids.length && reportIds.length ? [...ids, ...reportIds] : [],
       text,
     );
   });
@@ -270,6 +273,57 @@ export function transferWorkerReportViews(
   );
 }
 
+/** A transfer may already own this (session, batch) key. When the body changes,
+ * only reuse the view if the current parts match it exactly. An explicit empty
+ * list suppresses projection, without changing the attempt or batch identity. */
+export function reportViewIds(
+  dataDir: string,
+  sessionId: string,
+  requestId: string,
+  report: ReportDelivery,
+) {
+  const ids = readWorkerReportMessageIds(dataDir, sessionId, requestId, report.text);
+  const parts = report.parts;
+  if (!parts?.length) return ids;
+  if (ids && (ids.length !== 1 || ids[0] !== report.reportId)) return [];
+  try {
+    return (
+      withManagedLedgerReader(dataDir, (database) => {
+        const row = database
+          .prepare("SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+          .get(sessionId, report.reportId);
+        if (typeof row?.view !== "string") return [];
+        const view: unknown = JSON.parse(row.view);
+        if (!item(view) || view.reportId !== report.reportId || !Array.isArray(view.parts))
+          return [];
+        const bound = ids ?? [report.reportId];
+        if (
+          !view.parts.length ||
+          isDeepStrictEqual(
+            view.parts,
+            parts.map(({ meta }) => meta),
+          )
+        )
+          return bound;
+        // A verified first attempt may have ordered the body without moving
+        // scheduler segments. Require both exact metadata and that same body.
+        const pending = new Map(parts.map((part) => [part.meta?.eventId, part]));
+        const texts: string[] = [];
+        if (pending.size !== parts.length) return [];
+        for (const meta of view.parts as WorkerReportPart[]) {
+          const part = meta?.eventId && pending.get(meta.eventId);
+          if (!part || !isDeepStrictEqual(part.meta, meta)) return [];
+          pending.delete(meta.eventId);
+          texts.push(part.text);
+        }
+        return !pending.size && texts.join("\n\n") === report.text ? bound : [];
+      }) ?? []
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** Transfer can stage a view before the target has attempted delivery. A source
  * removed in that interval must not survive in the target's first projection. */
 export function reconcileTransferredView(
@@ -278,9 +332,26 @@ export function reconcileTransferredView(
   report: ReportDelivery,
   requestId: string,
 ): void {
-  if (!report.parts?.length || report.attempted || report.verifyTarget) return;
-  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'").get())
-    return;
+  if (report.attempted || report.verifyTarget) return;
+  database.exec("SAVEPOINT transferred_view");
+  try {
+    reconcileStagedView(database, lead, report, requestId);
+    database.exec("RELEASE transferred_view");
+  } catch (error) {
+    // Optional projection failure cannot abort the attempt. A transaction-wide
+    // rollback, however, also lost the mandatory registration.
+    if (!database.isTransaction) throw error;
+    database.exec("ROLLBACK TO transferred_view; RELEASE transferred_view");
+  }
+}
+
+function reconcileStagedView(
+  database: DatabaseSync,
+  lead: Lead,
+  report: ReportDelivery,
+  requestId: string,
+) {
+  if (!report.parts?.length) return;
   const key = [lead.sessionId, report.reportId] as const;
   const staged = database
     .prepare(
@@ -300,6 +371,21 @@ export function reconcileTransferredView(
   }
   const remaining = report.parts.flatMap(({ meta }) => meta ?? []);
   if (remaining.length === report.parts.length && isDeepStrictEqual(remaining, original)) return;
+  // The same lead can regain the same batch in another generation. Any
+  // other request or native binding makes this view historical and immutable.
+  const referenced = database
+    .prepare(
+      `SELECT 1 FROM worker_report_messages AS m, json_each(m.report_ids) AS id
+     WHERE m.session_id=? AND id.value=? AND (m.proof_type!='request' OR m.proof_id!=?) LIMIT 1`,
+    )
+    .get(...key, requestId);
+  if (
+    referenced ||
+    database
+      .prepare("SELECT 1 FROM managed_commands WHERE session_id=? AND request_id=?")
+      .get(...key)
+  )
+    return;
   const events = new Map<string, WorkerReportPart | null>();
   for (const part of original) {
     if (part?.eventId) events.set(part.eventId, events.has(part.eventId) ? null : part);

@@ -118,6 +118,7 @@ export function useArtifactDockMotion(
     };
     if (open) window.addEventListener("pointerdown", grab, true);
     animation.onfinish = () => {
+      if (moving.current !== animation) return;
       window.removeEventListener("pointerdown", grab, true);
       moving.current = null;
       if (open) animation.cancel();

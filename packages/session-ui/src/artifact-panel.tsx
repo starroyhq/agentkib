@@ -48,6 +48,12 @@ export interface ArtifactPanelProps {
   onClose: () => void;
 }
 
+const ArtifactPanelOpenContext = createContext(true);
+
+export function useArtifactPanelOpen() {
+  return useContext(ArtifactPanelOpenContext);
+}
+
 type PreviewPlacement = "overlay" | "center" | "pinned";
 type PanelLayout = PreviewPlacement | "dock" | "sheet";
 type PanelView = "files" | "alternate";
@@ -210,7 +216,7 @@ export function ArtifactPanel({
           }}
           modal={!docked}
           disablePointerDismissal={docked}
-          onOpenChange={(open) => !open && onClose()}
+          onOpenChange={(shown) => open && !shown && onClose()}
         >
           <SheetContent
             container={host}
@@ -227,15 +233,15 @@ export function ArtifactPanel({
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
             aria-labelledby={labelledBy}
-            aria-hidden={alternate && !open ? true : undefined}
-            inert={!!alternate && !open}
+            aria-hidden={!open || undefined}
+            inert={!open}
             finalFocus={() => {
               const active = document.activeElement;
               if (active && active !== document.body && !host.contains(active)) return false;
               return true;
             }}
           >
-            {alternate}
+            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
             <div className={alternate ? "hidden" : "contents"} inert={!open}>
               <FileContents open={open} releaseOnClose={releaseOnClose}>
                 {children}
@@ -251,6 +257,8 @@ export function ArtifactPanel({
     <>
       <ResizableHandle
         aria-labelledby={labelledBy}
+        disabled={!open}
+        aria-disabled={!open || undefined}
         className={
           placement === "center"
             ? "w-6 pointer-events-none"

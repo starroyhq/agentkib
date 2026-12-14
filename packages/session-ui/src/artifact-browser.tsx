@@ -39,7 +39,7 @@ import type { Select as SelectPrimitive } from "@base-ui/react/select";
 import type { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import { artifactCopy } from "./artifact-copy";
 import { LoadingSkeleton } from "./loading-feedback";
-import { ArtifactPanel, type ArtifactPanelProps } from "./artifact-panel";
+import { ArtifactPanel, useArtifactPanelOpen, type ArtifactPanelProps } from "./artifact-panel";
 import type { TranscriptPreviewRequest } from "./transcript-file-links";
 import type { InteractionLocale } from "./interaction-model";
 import { useSessionPlatform } from "./session-platform";
@@ -90,7 +90,6 @@ export interface ArtifactBrowserControls {
   showTrigger?: boolean;
   alternate?: { labelledBy: string; onClose: () => void; onExit?: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
-  previewExiting?: boolean;
   reference?: { serial: number; path: string; lines?: FileReferenceLines };
   linkRequest?: TranscriptPreviewRequest;
 }
@@ -173,7 +172,6 @@ export function ArtifactBrowser({
   showTrigger = true,
   alternate,
   previewOnly,
-  previewExiting = false,
   reference,
   linkRequest,
   session,
@@ -216,6 +214,8 @@ export function ArtifactBrowser({
   } = components;
   const copy = artifactCopy(locale, surface);
   const titleId = useId();
+  const panelOpen = useArtifactPanelOpen();
+  const previewExiting = !!previewOnly && !panelOpen;
   const [localOpen, setLocalOpen] = useState(false);
   const filesAllowed = Boolean(access?.device?.files);
   const open = (controlledOpen ?? localOpen) && filesAllowed;
@@ -490,6 +490,7 @@ export function ArtifactBrowser({
   }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly, reference]);
   const preview = useCallback(
     async (item: ArtifactEntry) => {
+      if (!open || previewExiting) return;
       if (item.kind === "directory") return load(item.id);
       requests.current?.abort();
       const abort = new AbortController();
@@ -507,7 +508,7 @@ export function ArtifactBrowser({
         if (g === generation.current) setLoading(false);
       }
     },
-    [load, resetPreview, readPreview, message],
+    [load, resetPreview, readPreview, message, open, previewExiting],
   );
   useLayoutEffect(() => {
     if (!previewExiting) return;
@@ -575,7 +576,7 @@ export function ArtifactBrowser({
     };
   }, [open, previewExiting, ticket, entry, workspaceId, client, copy, message]);
   async function downloadFile() {
-    if (!entry) return;
+    if (!open || previewExiting || !entry) return;
     const g = generation.current;
     try {
       const result = await client.request<ArtifactTicket>(

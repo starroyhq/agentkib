@@ -394,6 +394,7 @@ function renderActivityDock({
   filesOpen = false,
   artifact = report,
   readText = async (_signal: AbortSignal) => ({ text: "Loaded output body" }),
+  readHistory = async (_path: string, _signal: AbortSignal) => new Promise(() => {}),
   readTicket = async (): Promise<ArtifactTicket> => {
     throw new Error("Unexpected output ticket request");
   },
@@ -406,6 +407,7 @@ function renderActivityDock({
     if (path.startsWith("files/list?")) return { directoryId: "workspace", entries: [] };
     if (path.startsWith("files/text?")) return readText(signal!);
     if (path === "artifact-tickets") return readTicket();
+    if (path.startsWith("subagent/events?")) return readHistory(path, signal!);
     return new Promise(() => {});
   });
   const session = {
@@ -430,7 +432,10 @@ function renderActivityDock({
       })),
     },
   } as unknown as SessionArtifactBrowserProps["session"];
-  const view = (state = session, fileBrowserOpen = filesOpen) => (
+  const view = (
+    state: SessionArtifactBrowserProps["session"] & { modal?: "preferences" } = session,
+    fileBrowserOpen = filesOpen,
+  ) => (
     <div data-session-panel-shell="">
       <SessionPlatformProvider platform={webSessionPlatform}>
         <SessionActivitiesProvider session={state}>
@@ -473,6 +478,8 @@ function renderActivityDock({
       fireEvent.click(await screen.findByRole("button", { name: artifact.name }));
     },
     openFileBrowser: () => rerender(view(session, true)),
+    settings: (shown: boolean) =>
+      rerender(view({ ...session, modal: shown ? "preferences" : undefined })),
     request,
     back,
     resize,
@@ -677,6 +684,146 @@ it("releases an activity HTML document immediately while the column slides out",
   expect(dock.request.mock.calls.filter(([path]) => path === "artifact-tickets")).toHaveLength(1);
   act(() => dock.slides[1].onfinish?.());
   expect(dock.column()).toBeNull();
+});
+
+it.each([
+  ["record without files", false, "subagent/events?"],
+  ["text output", true, "files/text?"],
+] as const)(
+  "keeps a returned %s closed after settings interrupt the exit",
+  async (_, files, path) => {
+    const dock = renderActivityDock({ files });
+    if (files) await dock.openOutput();
+    else dock.open("Activity history");
+    const reads = () => dock.request.mock.calls.filter(([route]) => route.startsWith(path));
+    expect(reads()).toHaveLength(1);
+    act(() => dock.slides[0].onfinish?.());
+    dock.resize(360);
+
+    dock.back();
+    const exit = dock.slides[1];
+    expect(exit.frames.maxWidth).toEqual(["360px", "0px"]);
+    dock.settings(true);
+    expect(dock.column()).toBeNull();
+    expect(exit.cancel).toHaveBeenCalledOnce();
+    expect(exit.onfinish).toBeNull();
+    dock.settings(false);
+    expect(dock.column()).toBeNull();
+    expect(dock.toolbarWidth()).toBe("");
+    expect(reads()).toHaveLength(1);
+  },
+);
+
+it("keeps the same read alive when the active record is picked again", async () => {
+  const pending = deferred<unknown>();
+  const readHistory = vi.fn(() => pending.promise);
+  const dock = renderActivityDock({ readHistory });
+  dock.open("Activity history");
+  act(() => dock.slides[0].onfinish?.());
+  dock.open("Activity history");
+  expect(readHistory).toHaveBeenCalledOnce();
+  const signal = dock.request.mock.calls.find(([path]) => path.startsWith("subagent/events?"))![2];
+  expect(signal?.aborted).toBe(false);
+});
+
+it("restores an active record after settings temporarily hide it", () => {
+  const dock = renderActivityDock();
+  dock.open("Activity history");
+  act(() => dock.slides[0].onfinish?.());
+  dock.settings(true);
+  expect(dock.column()).toBeNull();
+  dock.settings(false);
+  expect(screen.getByRole("heading", { name: "Activity history" })).toBeVisible();
+  expect(
+    dock.request.mock.calls.filter(([route]) => route.startsWith("subagent/events?")),
+  ).toHaveLength(2);
+});
+
+it("takes a retiring history off the input path and aborts its pending read", async () => {
+  const started = deferred<AbortSignal>();
+  const pending = deferred<unknown>();
+  const dock = renderActivityDock({
+    readHistory: (_path, signal) => {
+      started.resolve(signal);
+      return pending.promise;
+    },
+  });
+  dock.open("Activity history");
+  const signal = await started.promise;
+  act(() => dock.slides[0].onfinish?.());
+  dock.back();
+  expect(dock.column()!.querySelector('[data-slot="sheet-content"]')).toHaveAttribute("inert");
+  expect(dock.column()!.previousElementSibling).toHaveAttribute("aria-disabled", "true");
+  expect(signal.aborted).toBe(true);
+  await act(async () =>
+    pending.resolve({
+      version: 1,
+      sessionId: "same",
+      subagentId: "child-0",
+      epoch: "history-epoch",
+      events: [{ id: "late", kind: "agent-message", content: "Late retired history" }],
+    }),
+  );
+  expect(screen.queryByText("Late retired history")).toBeNull();
+});
+
+it("only mounts HTML for the current opening when the same output is selected during exit", async () => {
+  const artifact = {
+    ...report,
+    name: "report.html",
+    mime: "text/html",
+    previewKind: "html",
+  } as const;
+  const first = deferred<ArtifactTicket>();
+  const second = deferred<ArtifactTicket>();
+  const freshTicket = (version: string): ArtifactTicket => ({
+    url: `https://preview.example.test/${version}`,
+    expiresAt: Date.now() + 600_000,
+    revision: artifact.revision,
+    kind: "html",
+  });
+  const readTicket = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const dock = renderActivityDock({ files: true, artifact, readTicket });
+  const mounted: string[] = [];
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (!(node instanceof Element)) continue;
+        const frames = node instanceof HTMLIFrameElement ? [node] : node.querySelectorAll("iframe");
+        for (const frame of frames) mounted.push(frame.src);
+      }
+    }
+  });
+  observer.observe(document.body, { subtree: true, childList: true });
+  try {
+    await dock.openOutput();
+    await act(async () => first.resolve(freshTicket("first")));
+    expect(dock.column()!.querySelector("iframe")).toHaveAttribute("src", freshTicket("first").url);
+    act(() => dock.slides[0].onfinish?.());
+    dock.back();
+    expect(dock.column()!.querySelector("iframe")).toBeNull();
+
+    const exit = dock.slides[1];
+    const finish = exit.onfinish;
+    dock.column()!.style.maxWidth = "120px";
+    await dock.openOutput();
+    expect(readTicket).toHaveBeenCalledTimes(2);
+    expect(exit.cancel).toHaveBeenCalledOnce();
+    expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+    expect(exit.onfinish).toBeNull();
+    act(() => finish?.());
+    expect(mounted).toEqual([freshTicket("first").url]);
+    expect(dock.column()!.querySelector("iframe")).toBeNull();
+
+    await act(async () => second.resolve(freshTicket("second")));
+    expect(dock.column()!.querySelector("iframe")).toHaveAttribute(
+      "src",
+      freshTicket("second").url,
+    );
+    expect(mounted).toEqual([freshTicket("first").url, freshTicket("second").url]);
+  } finally {
+    observer.disconnect();
+  }
 });
 
 it("returns to the same underlying file tab without animating the column", async () => {

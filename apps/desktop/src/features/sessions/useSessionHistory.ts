@@ -94,6 +94,7 @@ export function useSessionHistory(
     historyDetailTurnId,
     rawError: rawError ?? "",
     error: rawError ? localizeMessage(rawError) : "",
+    isEarlierError: Boolean(rawError && query.isFetchNextPageError),
     loadEarlier: async (turnId?: string) => {
       const entry = client.getQueryCache().find({ queryKey, exact: true });
       if (

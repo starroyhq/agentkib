@@ -46,28 +46,3 @@ export function OrchestrationIcon({
     />
   );
 }
-
-/** The session page's line on delegation; both roles are managed under "More actions". */
-export function OrchestrationNote({
-  orchestration,
-  leadTitle,
-  locale,
-}: {
-  orchestration: SessionOrchestration;
-  leadTitle: string | null;
-  locale: Locale;
-}) {
-  const leadPaused =
-    orchestration.role === "lead" && orchestration.paused && !orchestration.recovering;
-  return (
-    <p
-      className="mx-auto mb-4 flex w-full max-w-3xl items-center gap-1.5 text-xs text-muted-foreground"
-      data-orchestration={orchestration.role}
-    >
-      <OrchestrationIcon role={orchestration.role} paused={leadPaused} />
-      <span className="min-w-0 truncate">
-        {orchestrationText(orchestration, leadTitle, locale)}
-      </span>
-    </p>
-  );
-}

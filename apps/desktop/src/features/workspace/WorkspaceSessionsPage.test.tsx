@@ -1176,4 +1176,64 @@ describe("WorkspaceSessionsPage", () => {
     expect(vi.mocked(api.planSessionHandoff).mock.calls[0]?.[0]).toBe(cachedSession.id);
     expect(screen.queryByRole("dialog", { name: "Continue this work" })).toBeNull();
   });
+
+  it("auto-loads earlier transcript records on scroll-to-top and retries failed earlier loads inline", async () => {
+    vi.mocked(api.sessionEvents)
+      .mockResolvedValueOnce({
+        events: [
+          {
+            id: "recent",
+            kind: "agent-message",
+            content: "Recent workspace message",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: "older",
+      })
+      .mockRejectedValueOnce(new Error("history-read-failed"))
+      .mockResolvedValueOnce({
+        events: [
+          {
+            id: "older",
+            kind: "user-message",
+            content: "Earlier workspace message",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+      });
+    const { container } = render(
+      <WorkspaceSessionsPage
+        workspace={workspace}
+        enabled
+        initialSessionId={cachedSession.id}
+        targetAgents={["claude-code"]}
+        onRuntimeChanged={vi.fn()}
+        onHandoffPlanned={vi.fn()}
+        onMcpConnectionPlanned={vi.fn()}
+      />,
+    );
+    await screen.findByText("Recent workspace message");
+    expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load earlier records" })).toBeNull();
+
+    const viewport = screen.getByText("Recent workspace message").closest(".overflow-auto")!;
+    fireEvent.wheel(viewport, { deltaY: -120 });
+
+    await waitFor(() =>
+      expect(container.querySelector('[data-earlier-status="error"]')).toHaveTextContent(
+        "History temporarily unavailable",
+      ),
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("Recent workspace message")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Earlier workspace message")).toBeVisible();
+    expect(container.querySelector('[data-earlier-status="error"]')).toBeNull();
+    expect(api.sessionEvents).toHaveBeenLastCalledWith(cachedSession.id, "older");
+  });
 });

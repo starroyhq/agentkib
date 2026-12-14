@@ -515,4 +515,76 @@ describe("session activities", () => {
     await act(async () => finish(childPage("Previous child's output")));
     expect(screen.queryByText("Previous child's output")).toBeNull();
   });
+
+  it("auto-loads earlier child history on upward wheel and retries failed earlier reads inline", async () => {
+    const fetchHistory = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 1,
+          sessionId: parentId,
+          subagentId: childId,
+          epoch: "fixture-epoch",
+          events: [
+            {
+              id: "latest-child",
+              kind: "agent-message",
+              content: "Latest child output",
+              attachment_count: 0,
+              truncated: false,
+            },
+          ],
+          next_cursor: "older-child",
+          warnings: [],
+        }),
+      )
+      .mockResolvedValueOnce(new Response("error", { status: 500 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          version: 1,
+          sessionId: parentId,
+          subagentId: childId,
+          epoch: "fixture-epoch",
+          events: [
+            {
+              id: "older-child",
+              kind: "user-message",
+              content: "Earlier child prompt",
+              attachment_count: 0,
+              truncated: false,
+            },
+          ],
+          next_cursor: null,
+          warnings: [],
+        }),
+      );
+    const client = new WebClient(fetchHistory);
+    const { container } = render(
+      activities({ client, live: { sessionId: parentId, activities: [child] } }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
+    expect(await screen.findByText("Latest child output")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load earlier records" })).toBeNull();
+
+    const section = screen.getByRole("region", { name: "Check references" });
+    fireEvent.wheel(section, { deltaY: -120 });
+
+    await waitFor(() =>
+      expect(container.querySelector('[data-earlier-status="error"]')).toHaveTextContent(
+        "Earlier records could not be loaded",
+      ),
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("Latest child output")).toBeVisible();
+
+    fireEvent.wheel(section, { deltaY: -120 });
+    expect(fetchHistory).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Earlier child prompt")).toBeInTheDocument();
+    expect(container.querySelector('[data-earlier-status="error"]')).toBeNull();
+    expect(fetchHistory).toHaveBeenCalledTimes(3);
+  });
 });

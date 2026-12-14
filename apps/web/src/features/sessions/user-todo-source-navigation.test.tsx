@@ -178,14 +178,16 @@ it("bounds automatic paging for a missing source turn and leaves manual paging a
       </>
     );
   }
-  render(
+  const { container } = render(
     <UserTodoProvider client={client} access={access}>
       <Harness />
     </UserTodoProvider>,
   );
   fireEvent.click(await screen.findByRole("button", { name: "View thread" }));
   expect(reads.mock.calls).toEqual([[0], [1], [2]]);
-  fireEvent.click(screen.getByRole("button", { name: dictionaries["en-US"].earlier }));
+  expect(screen.queryByRole("button", { name: dictionaries["en-US"].earlier })).toBeNull();
+  const viewport = container.querySelector<HTMLElement>("section.reader-scroll")!;
+  fireEvent.wheel(viewport, { deltaY: -120 });
   expect(reads.mock.calls).toEqual([[0], [1], [2], [3]]);
   expect(screen.getByText("latest-turn")).toBeVisible();
 });

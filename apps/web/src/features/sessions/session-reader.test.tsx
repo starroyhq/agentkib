@@ -1262,8 +1262,8 @@ describe("conversation reading position", () => {
 
   it("preserves the reading position and keeps the return-to-bottom control after prepending history", () => {
     const view = render(<SessionReader />);
+    expect(screen.queryByRole("button", { name: dictionaries["zh-CN"].earlier })).toBeNull();
     const node = moveTo(100);
-    fireEvent.click(screen.getByRole("button", { name: dictionaries["zh-CN"].earlier }));
     expect(state.earlier).toHaveBeenCalledOnce();
     state = {
       ...state,
@@ -1275,6 +1275,72 @@ describe("conversation reading position", () => {
     view.rerender(<SessionReader />);
     expect(node.scrollTop).toBe(100);
     expect(screen.getByRole("button", { name: latest })).toBeVisible();
+  });
+
+  it("auto-loads earlier history on Web with loading and failure-retry states and omits decorative top role lines", async () => {
+    const loadEarlier = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("earlier failed"))
+      .mockResolvedValueOnce(undefined);
+    state = {
+      ...state,
+      current: {
+        ...state.current!,
+        orchestration: {
+          role: "worker",
+          leadId: "lead-1",
+          name: "Worker A",
+        },
+      },
+      sourceTitle: () => "Lead Session",
+      earlier: loadEarlier,
+    };
+    const view = render(<SessionReader />);
+    expect(view.container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText(/委派自/)).toBeNull();
+    expect(screen.queryByText("项目 Agent")).toBeNull();
+
+    state = {
+      ...state,
+      current: {
+        ...state.current!,
+        orchestration: {
+          role: "lead",
+          workers: 2,
+          paused: false,
+        },
+      },
+    };
+    view.rerender(<SessionReader />);
+    expect(view.container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText("项目 Agent")).toBeNull();
+
+    await act(async () => {
+      moveTo(100);
+    });
+    expect(loadEarlier).toHaveBeenCalledOnce();
+    expect(view.container.querySelector('[data-earlier-status="error"]')).toHaveTextContent(
+      "无法加载更早记录",
+    );
+
+    // Scrolling near top again while failed must not auto-retry.
+    const node = state.scroll.current!;
+    fireEvent.wheel(node, { deltaY: -120 });
+    expect(loadEarlier).toHaveBeenCalledOnce();
+
+    state = { ...state, loadingEarlier: true };
+    view.rerender(<SessionReader />);
+    expect(view.container.querySelector('[data-earlier-status="loading"]')).toHaveTextContent(
+      "正在加载更早记录…",
+    );
+
+    state = { ...state, loadingEarlier: false };
+    view.rerender(<SessionReader />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    });
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+    expect(view.container.querySelector('[data-earlier-status="error"]')).toBeNull();
   });
 
   it("notifies once for incremental text and clears the notice near the bottom", async () => {

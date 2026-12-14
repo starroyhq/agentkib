@@ -14,7 +14,7 @@ import { readResultAnchor, readStateCopy, type useVisibleReadState } from "./rea
 import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
-import { presentHistoryPageWarnings } from "./reason-code-presentation";
+import { presentHistoryPageWarnings, type ReasonCodeActionKind } from "./reason-code-presentation";
 import { CLAUDE_MISSING_HISTORY_WARNING } from "@agentkib/conversation-state";
 import { dshNativeStatusDisplay, sessionContinuationCopy } from "./session-continuation";
 import {
@@ -24,6 +24,8 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+import { transcriptProcessCopy } from "./transcript-process-copy";
+import { useAutoLoadEarlier } from "./use-auto-load-earlier";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import type { SessionIndexEntry } from "./session-index-source";
@@ -69,6 +71,9 @@ export interface SessionDetailProps {
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
+    earlierError?: string;
+    earlierErrorAction?: ReasonCodeActionKind;
+    earlierErrorActionLabel?: string;
     paginationReady?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
     onRetryHistory?: () => void;
@@ -238,63 +243,47 @@ export function SessionDetail({
     pauseFollow: jumpFromIndex,
   });
 
-  // Auto-load one earlier history batch when the reader scrolls near the top (<= 160px).
-  const autoLoadedCursor = useRef<string | undefined>(undefined);
-  const autoLoadState = useRef({
-    cursor: page?.next_cursor ?? null,
+  const autoEarlier = useAutoLoadEarlier({
+    viewportRef,
+    scopeKey: sessionId,
+    cursor: page?.next_cursor,
     loading: !!history.loadingEarlier,
-    loadEarlier,
-    sessionId,
+    ready: Boolean(page && page.events.length > 0),
+    failed: Boolean(history.earlierError),
+    suppressed: () => {
+      if (sourceJumpActive || history.paginationReady === false) return true;
+      const jump = indexJump.current;
+      return Boolean(jump?.sessionId === sessionId && performance.now() < jump.until);
+    },
+    loadEarlier: loadEarlier ? () => loadEarlier() : undefined,
+    onBeforeAutoLoad: pause,
   });
-  useLayoutEffect(() => {
-    autoLoadState.current = {
-      cursor: page?.next_cursor ?? null,
-      loading: !!history.loadingEarlier,
-      loadEarlier,
-      sessionId,
-    };
-  }, [page?.next_cursor, history.loadingEarlier, loadEarlier, sessionId]);
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-    let previousScrollTop = viewport.scrollTop;
-    const onScroll = () => {
-      const top = viewport.scrollTop;
-      const movedUp = top < previousScrollTop - 0.5;
-      previousScrollTop = top;
-      const {
-        cursor,
-        loading,
-        loadEarlier: load,
-        sessionId: currentSessionId,
-      } = autoLoadState.current;
-      const jump = indexJump.current;
-      if (
-        !cursor ||
-        loading ||
-        !load ||
-        !movedUp ||
-        (jump?.sessionId === currentSessionId && performance.now() < jump.until)
-      )
-        return;
-      if (viewport.scrollHeight <= viewport.clientHeight) return;
-      if (top > 160) return;
-      const key = `${currentSessionId}:${cursor}`;
-      if (autoLoadedCursor.current === key) return;
-      autoLoadedCursor.current = key;
-      pause();
-      void load();
-    };
     const finishJump = () => {
       indexJump.current = undefined;
     };
-    viewport.addEventListener("scroll", onScroll, { passive: true });
     viewport.addEventListener("scrollend", finishJump);
     return () => {
-      viewport.removeEventListener("scroll", onScroll);
       viewport.removeEventListener("scrollend", finishJump);
     };
-  }, [pause, sessionId, viewportRef]);
+  }, [sessionId, viewportRef]);
+  const transcriptEarlierError = autoEarlier.localFailed
+    ? transcriptProcessCopy(locale).earlierFailed
+    : autoEarlier.attemptedForCursor
+      ? history.earlierError
+      : undefined;
+  const transcriptEarlierRetry = autoEarlier.localFailed
+    ? autoEarlier.retry
+    : history.earlierErrorAction === "none"
+      ? undefined
+      : history.earlierErrorAction === "refresh"
+        ? history.onRetryHistory
+        : autoEarlier.retry;
+  const transcriptEarlierRetryLabel = autoEarlier.localFailed
+    ? undefined
+    : history.earlierErrorActionLabel;
 
   const composerArea = (
     <div
@@ -427,12 +416,15 @@ export function SessionDetail({
               }
               hasEarlier={!!page.next_cursor && !!loadEarlier}
               loadingEarlier={history.loadingEarlier}
+              earlierError={transcriptEarlierError}
+              earlierRetryLabel={transcriptEarlierRetryLabel}
               historyDetailTurnId={history.detailTurnId}
               onIndexEntries={onIndexEntries}
               earlierLabel={labels.earlier}
               agentMark={agentMark}
               onOpenSession={onOpenSession}
               onLoadEarlier={readEarlier}
+              onRetryEarlier={transcriptEarlierRetry}
             />
             {currentReadState &&
               !result &&

@@ -3,6 +3,7 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   sessionProviderCapabilities,
+  type ConversationHistoryFailure,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
   type SessionAction,
@@ -25,6 +26,7 @@ import { loadInlineFileImage } from "../../inline-file-image";
 import { useSessionActivitySelection } from "../../session-activities";
 import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
+import { presentHistoryFailure } from "../../reason-code-presentation";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
 import { refreshRefusedSend, type SessionRefresh } from "../../session-read-retry";
@@ -95,6 +97,7 @@ type ReaderSession = ReadState["session"] &
     displaySessionTitle?: (title: string | null | undefined, untitled: string) => string;
     sourceTitle: (id: string) => string | undefined;
     earlier?: History["loadEarlier"];
+    historyFailure?: ConversationHistoryFailure;
     historyDetailTurnId?: string;
     loadingEarlier?: boolean;
     historyPaginationReady?: boolean;
@@ -517,6 +520,9 @@ export function SessionReader({
       runSessionAction={session.runSessionAction}
     />
   );
+  const historyFailurePresentation = session.historyFailure
+    ? presentHistoryFailure(session.historyFailure, locale)
+    : undefined;
   return (
     <WorkerDisplayNameProvider
       sessions={displaySessions ?? session.sessions ?? []}
@@ -571,6 +577,9 @@ export function SessionReader({
             messageReceiptPhases,
             detailTurnId: historyDetailTurnId,
             loadingEarlier: busy || loadingEarlier,
+            earlierError: historyFailurePresentation?.phrase,
+            earlierErrorAction: historyFailurePresentation?.action,
+            earlierErrorActionLabel: historyFailurePresentation?.actionLabel,
             paginationReady: session.historyPaginationReady,
             loadEarlier: earlier,
             onRetryHistory: () => void session.refresh(true, true),
@@ -618,11 +627,9 @@ export function SessionReader({
                     ? t.untitled
                     : undefined
               }
-              sourceTitle={session.sourceTitle}
               banner={inlineBanner}
               executionMode={selectedLive?.executionMode}
               workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
-              delegationInStatusBar
             />
           }
           composer={

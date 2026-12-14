@@ -781,7 +781,14 @@ describe("SessionHubPage", () => {
         } as DOMRect;
       });
     try {
-      fireEvent.click(screen.getByRole("button", { name: "Load earlier records" }));
+      expect(screen.queryByRole("button", { name: "Load earlier records" })).toBeNull();
+      fireEvent.wheel(scroller, { deltaY: -120 });
+      await waitFor(() =>
+        expect(container.querySelector('[data-earlier-status="loading"]')).toHaveTextContent(
+          "Loading earlier records…",
+        ),
+      );
+      expect(api.sessionEvents).toHaveBeenCalledTimes(2);
       anchorTop = 260;
       await act(async () =>
         finish({
@@ -798,6 +805,7 @@ describe("SessionHubPage", () => {
         }),
       );
       expect(scroller.scrollTop).toBe(240);
+      expect(container.querySelector('[data-earlier-status="loading"]')).toBeNull();
       hub = { ...hub, selected: archived };
       rerender(sessionSurface());
       expect(scroller.scrollTop).toBe(0);
@@ -805,5 +813,58 @@ describe("SessionHubPage", () => {
       rectSpy.mockRestore();
       boundsSpy.mockRestore();
     }
+  });
+
+  it("shows an inline earlier-history failure with manual retry and preserves loaded records", async () => {
+    hub = { ...hub, selected: readable, selectedWorkspace: workspace };
+    vi.mocked(api.sessionEvents)
+      .mockResolvedValueOnce({
+        events: [
+          {
+            id: "recent",
+            kind: "user-message",
+            content: "Recent message",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: "older",
+      })
+      .mockRejectedValueOnce(new Error("history-read-failed"))
+      .mockResolvedValueOnce({
+        events: [
+          {
+            id: "older",
+            kind: "user-message",
+            content: "Recovered older message",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+      });
+    const { container } = render(sessionSurface());
+    await screen.findByText("Recent message");
+    const scroller = container.querySelector<HTMLDivElement>(".session-hub-body")!;
+    scroller.scrollTop = 0;
+
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    await waitFor(() =>
+      expect(container.querySelector('[data-earlier-status="error"]')).toHaveTextContent(
+        "History temporarily unavailable",
+      ),
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("Recent message")).toBeVisible();
+
+    // Further upward wheel must not auto-retry while failed.
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    expect(api.sessionEvents).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Recovered older message")).toBeVisible();
+    expect(container.querySelector('[data-earlier-status="error"]')).toBeNull();
+    expect(api.sessionEvents).toHaveBeenLastCalledWith(readable.id, "older");
   });
 });

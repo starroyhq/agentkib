@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import { CodexFollowerStream } from "../../../../../../../../packages/backend/src/agents/codex/codex-follower-stream";
-import { SessionTranscript } from "@agentkib/session-ui";
+import { SessionTranscript, transcriptProcessCopy } from "@agentkib/session-ui";
 
 const props = {
   labels: {
@@ -734,5 +734,70 @@ describe("production transcript identity", () => {
     fireEvent.click(activeToolToggle);
     expect(screen.getByRole("button", { name: /src\/active\.ts/ })).toBeVisible();
     expect(view.container.querySelectorAll("[data-turn-file-changes]")).toHaveLength(1);
+  });
+
+  it("replaces the permanent top earlier button with loading, error-retry, and empty-window states", () => {
+    const onLoadEarlier = vi.fn();
+    const onRetryEarlier = vi.fn();
+    const message = [event("latest", "user-message")];
+    const view = render(
+      <SessionTranscript {...props} events={message} hasEarlier onLoadEarlier={onLoadEarlier} />,
+    );
+    expect(screen.queryByRole("button", { name: "Earlier" })).toBeNull();
+    expect(view.container.querySelector("[data-earlier-status]")).toBeNull();
+
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        events={message}
+        hasEarlier
+        loadingEarlier
+        onLoadEarlier={onLoadEarlier}
+      />,
+    );
+    expect(view.container.querySelector('[data-earlier-status="loading"]')).toHaveTextContent(
+      "Loading earlier records…",
+    );
+
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        events={message}
+        hasEarlier
+        earlierError="Earlier records could not be loaded"
+        onLoadEarlier={onLoadEarlier}
+        onRetryEarlier={onRetryEarlier}
+      />,
+    );
+    expect(view.container.querySelector('[data-earlier-status="error"]')).toHaveTextContent(
+      "Earlier records could not be loaded",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetryEarlier).toHaveBeenCalledOnce();
+
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        events={message}
+        hasEarlier
+        earlierError="Action not completed"
+        onLoadEarlier={onLoadEarlier}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    // Empty scan windows retain an explicit continue button because there is nothing to scroll.
+    view.rerender(
+      <SessionTranscript {...props} events={[]} hasEarlier onLoadEarlier={onLoadEarlier} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+    expect(onLoadEarlier).toHaveBeenCalledOnce();
+
+    for (const locale of ["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const) {
+      const copy = transcriptProcessCopy(locale);
+      for (const value of [copy.loadingEarlier, copy.earlierFailed, copy.retryEarlier]) {
+        expect(value).not.toMatch(/[.。]$/);
+      }
+    }
   });
 });

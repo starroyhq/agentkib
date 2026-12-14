@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { OrchestrationNote, orchestrationText } from "@agentkib/session-ui";
+import { OrchestrationIcon, orchestrationText } from "@agentkib/session-ui";
 
 afterEach(cleanup);
 
-describe("delegation line", () => {
+describe("catalog orchestration marks and labels", () => {
   it.each([
     ["zh-CN", "项目 Agent · 已暂停", "Worker · 委派自 发布计划"],
     ["zh-Hant", "專案 Agent · 已暫停", "Worker · 委派自 发布计划"],
@@ -31,31 +31,25 @@ describe("delegation line", () => {
   it.each(["usage-limit", "report-undelivered"])(
     "shows only the Project Agent role during automatic %s recovery",
     (reason) => {
-      render(
-        <OrchestrationNote
-          orchestration={{ role: "lead", workers: 2, paused: true, recovering: true, reason }}
-          leadTitle={null}
-          locale="zh-CN"
-        />,
-      );
-      expect(screen.getByText("项目 Agent")).toBeVisible();
-      expect(screen.queryByText(/正在恢复委派/)).not.toBeInTheDocument();
-      expect(screen.queryByText(/已暂停/)).not.toBeInTheDocument();
+      expect(
+        orchestrationText(
+          { role: "lead", workers: 2, paused: true, recovering: true, reason },
+          null,
+          "zh-CN",
+        ),
+      ).toBe("项目 Agent");
     },
   );
 
-  it("says only Project Agent while delegation runs, and omits slot name when a Worker's lead is not listed", () => {
+  it("says only Project Agent while delegation runs, omits slot name when lead is unlisted, and marks paused Lead icon", () => {
     expect(orchestrationText({ role: "lead", workers: 0, paused: false }, null, "zh-CN")).toBe(
       "项目 Agent",
     );
-    render(
-      <OrchestrationNote
-        orchestration={{ role: "worker", leadId: "gone", name: "worker-3" }}
-        leadTitle={null}
-        locale="zh-CN"
-      />,
-    );
-    expect(screen.getByText("Worker · 委派自 项目 Agent")).toBeVisible();
-    expect(screen.queryByText(/worker-3/)).not.toBeInTheDocument();
+    expect(
+      orchestrationText({ role: "worker", leadId: "gone", name: "worker-3" }, null, "zh-CN"),
+    ).toBe("Worker · 委派自 项目 Agent");
+
+    const { container } = render(<OrchestrationIcon role="lead" paused />);
+    expect(container.querySelector('[data-paused="true"]')).not.toBeNull();
   });
 });

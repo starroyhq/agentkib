@@ -1,8 +1,11 @@
 import { WindowedSessionRows } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import {
+  captureHistoryScrollAnchor,
   DelayedSpinner,
   EmbeddedSessionLoading,
+  transcriptProcessCopy,
+  useAutoLoadEarlier,
   useDelayedBusy,
   useSessionForegroundRefresh,
 } from "@agentkib/session-ui";
@@ -12,7 +15,11 @@ import { Badge } from "@agentkib/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogTitle } from "@agentkib/ui/dialog";
 import { ConversationTranscript } from "@/features/sessions/ConversationTranscript";
-import { HistoryError, HistoryWarning } from "@/features/sessions/HistoryFeedback";
+import {
+  HistoryError,
+  HistoryWarning,
+  presentHistoryError,
+} from "@/features/sessions/HistoryFeedback";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,7 +28,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@agentkib/ui/dropdown-menu";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -169,7 +176,7 @@ export function WorkspaceSessionsPage({
   onContinueSession?: (sessionId: string) => void;
   openHandoffOnInitialSession?: boolean;
 }) {
-  const { formatDateTime, formatRelativeTime, localizeMessage, tr } = useI18n();
+  const { formatDateTime, formatRelativeTime, locale, localizeMessage, tr } = useI18n();
   const [enabling, setEnabling] = useState(false);
   const [enableError, setEnableError] = useState("");
   const enableLock = useRef(false);
@@ -473,16 +480,62 @@ export function WorkspaceSessionsPage({
   const showScanning = useDelayedBusy(scanning);
   const slowLoading = useDelayedBusy(scanning, 3000);
   const checkingSource = useDelayedBusy(!!selected && !sourceCapability);
+  const transcriptViewportRef = useRef<HTMLDivElement>(null);
+  const transcriptScrollAnchorRef = useRef<{ scope: string; restore: () => void } | null>(null);
+  const transcriptScopeKey = JSON.stringify([workspace.id, readableSessionId ?? "", readRevision]);
+  useLayoutEffect(() => {
+    const anchor = transcriptScrollAnchorRef.current;
+    if (!anchor || anchor.scope !== transcriptScopeKey) return;
+    anchor.restore();
+    transcriptScrollAnchorRef.current = null;
+  }, [nextCursor, loadingEarlier, transcriptScopeKey]);
   // 旧游标失效时从最新窗口重新读取，丢弃已加载的更早页面。
   const reloadTranscript = () => {
+    transcriptScrollAnchorRef.current = null;
     setReadRevision((value) => value + 1);
     void queryClient.resetQueries({ queryKey: transcriptKey });
   };
 
   const loadEarlier = async () => {
     if (!nextCursor || reading || loadingEarlier) return;
+    if (transcriptViewportRef.current) {
+      transcriptScrollAnchorRef.current = {
+        scope: transcriptScopeKey,
+        restore: captureHistoryScrollAnchor(transcriptViewportRef.current),
+      };
+    }
     await transcriptQuery.fetchNextPage();
   };
+  const autoEarlier = useAutoLoadEarlier({
+    viewportRef: transcriptViewportRef,
+    scopeKey: transcriptScopeKey,
+    cursor: nextCursor,
+    loading: loadingEarlier,
+    ready: !reading && !historyError && events.length > 0,
+    failed: Boolean(historyError && transcriptQuery.isFetchNextPageError),
+    suppressed: () => transcriptQuery.fetchStatus !== "idle",
+    loadEarlier: nextCursor ? loadEarlier : undefined,
+  });
+  const inlineEarlierError =
+    events.length > 0 &&
+    Boolean(nextCursor) &&
+    ((historyError && transcriptQuery.isFetchNextPageError) || autoEarlier.localFailed);
+  const presentedEarlierError =
+    inlineEarlierError && historyError && transcriptQuery.isFetchNextPageError
+      ? presentHistoryError(rawError, locale)
+      : undefined;
+  const transcriptEarlierError = inlineEarlierError
+    ? (presentedEarlierError?.phrase ?? transcriptProcessCopy(locale).earlierFailed)
+    : undefined;
+  const transcriptEarlierRetry = inlineEarlierError
+    ? presentedEarlierError
+      ? presentedEarlierError.action === "refresh"
+        ? reloadTranscript
+        : presentedEarlierError.action === "retry"
+          ? autoEarlier.retry
+          : undefined
+      : autoEarlier.retry
+    : undefined;
   const reviewRecovery = (operation: NativeImportOperation) => {
     const source = visibleSessions.find(
       (session) =>
@@ -996,7 +1049,10 @@ export function WorkspaceSessionsPage({
                 </div>
               )}
             </header>
-            <div className="min-h-0 overflow-auto bg-muted/15">
+            <div
+              ref={transcriptViewportRef}
+              className="min-h-0 overflow-auto bg-muted/15 [overflow-anchor:none]"
+            >
               {enabled && (
                 <NativeImportRecoveryPanel
                   workspaceId={workspace.id}
@@ -1008,7 +1064,7 @@ export function WorkspaceSessionsPage({
                   onReview={reviewRecovery}
                 />
               )}
-              {error && (
+              {error && !inlineEarlierError && (
                 <div className="mx-5 mt-5">
                   {historyError ? (
                     <HistoryError error={rawError} onRetry={reloadTranscript} />
@@ -1057,7 +1113,7 @@ export function WorkspaceSessionsPage({
                   <Badge variant="outline" className="self-start">
                     {tr("sessions.historyReadonly")}
                   </Badge>
-                  {nextCursor && (
+                  {nextCursor && !events.length && !reading && !error && (
                     <Button
                       variant="outline"
                       className="self-center"
@@ -1095,6 +1151,12 @@ export function WorkspaceSessionsPage({
                             : visibleSessions
                       }
                       incomplete={warnings.length > 0}
+                      hasEarlier={!!nextCursor}
+                      loadingEarlier={loadingEarlier}
+                      earlierError={transcriptEarlierError}
+                      earlierRetryLabel={presentedEarlierError?.actionLabel}
+                      loadEarlier={loadEarlier}
+                      onRetryEarlier={transcriptEarlierRetry}
                     />
                   )}
                 </div>

@@ -642,25 +642,30 @@ describe("reader follows user intent across transcript and viewport layout", () 
   });
 
   it("keeps the earlier-history anchor after prepend and later layout changes", async () => {
-    state = { ...state, page: { ...state.page!, next_cursor: "older" } };
-    const view = reader();
-    fireEvent.wheel(view.viewport, { deltaY: -600 });
-    view.viewport.scrollTop = 0;
-    fireEvent.scroll(view.viewport);
+    let view!: ReturnType<typeof reader>;
     const loadEarlier = vi.fn(async () => {
       contentHeight += 300;
       state = {
         ...state,
-        page: { ...state.page!, events: [item("older", "Older page"), ...state.page!.events] },
+        page: {
+          ...state.page!,
+          events: [item("older", "Older page"), ...state.page!.events],
+          next_cursor: undefined,
+        },
       } as Session;
       view.update();
       // The controller restores the prepended page's existing message anchor.
       view.viewport.scrollTop = 300;
       fireEvent.scroll(view.viewport);
     });
-    state = { ...state, earlier: loadEarlier };
-    view.update();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: state.t.earlier })));
+    state = { ...state, page: { ...state.page!, next_cursor: "older" }, earlier: loadEarlier };
+    view = reader();
+    expect(screen.queryByRole("button", { name: state.t.earlier })).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.wheel(view.viewport, { deltaY: -600 });
+      view.viewport.scrollTop = 0;
+      fireEvent.scroll(view.viewport);
+    });
     resize();
     expect(loadEarlier).toHaveBeenCalledOnce();
     expect(screen.getByText("Older page")).toBeInTheDocument();
@@ -681,6 +686,7 @@ describe("reader follows user intent across transcript and viewport layout", () 
     const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
     // Synchronously anchored to bottom before any animation frame fires (no top flash).
     expect(viewport.scrollTop).toBe(600);
+    expect(screen.queryByRole("button", { name: state.t.earlier })).not.toBeInTheDocument();
 
     fireEvent.wheel(viewport, { deltaY: -500 });
     viewport.scrollTop = 120;
@@ -691,6 +697,151 @@ describe("reader follows user intent across transcript and viewport layout", () 
     viewport.scrollTop = 40;
     fireEvent.scroll(viewport);
     expect(loadEarlier).toHaveBeenCalledOnce();
+  });
+
+  it("shows loading state, prevents concurrent duplicate triggers, and loads next cursor on upward scroll", async () => {
+    let finishFirst!: () => void;
+    let calls = 0;
+    const loadEarlier = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<void>((resolve) => {
+          finishFirst = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+    state = {
+      ...state,
+      page: { ...state.page!, next_cursor: "cursor-1" },
+      earlier: loadEarlier,
+    };
+    const view = reader();
+
+    fireEvent.wheel(view.viewport, { deltaY: -500 });
+    view.viewport.scrollTop = 80;
+    fireEvent.scroll(view.viewport);
+    // Rapid wheel and scroll while the first promise is still in flight must not double-dispatch.
+    fireEvent.wheel(view.viewport, { deltaY: -200 });
+    view.viewport.scrollTop = 10;
+    fireEvent.scroll(view.viewport);
+    expect(loadEarlier).toHaveBeenCalledOnce();
+
+    state = { ...state, loadingEarlier: true };
+    view.update();
+    expect(view.container.querySelector('[data-earlier-status="loading"]')).toHaveTextContent(
+      "Loading earlier records…",
+    );
+
+    await act(async () => finishFirst());
+    state = {
+      ...state,
+      loadingEarlier: false,
+      page: {
+        ...state.page!,
+        events: [item("older-1", "First older page"), ...state.page!.events],
+        next_cursor: "cursor-2",
+      },
+    };
+    view.update();
+    expect(view.container.querySelector('[data-earlier-status="loading"]')).toBeNull();
+
+    // Advancing to a new cursor allows the next upward scroll near top to auto-load page 2.
+    view.viewport.scrollTop = 240;
+    fireEvent.scroll(view.viewport);
+    view.viewport.scrollTop = 60;
+    fireEvent.scroll(view.viewport);
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows inline failure with manual retry, blocks auto-retry loops, and deduplicates retry clicks", async () => {
+    let resolveRetry!: () => void;
+    const loadEarlier = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("network"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
+    state = {
+      ...state,
+      page: { ...state.page!, next_cursor: "cursor-fail" },
+      earlier: loadEarlier,
+    };
+    const view = reader();
+
+    await act(async () => {
+      view.viewport.scrollTop = 80;
+      fireEvent.scroll(view.viewport);
+    });
+    expect(loadEarlier).toHaveBeenCalledOnce();
+    const alert = view.container.querySelector('[data-earlier-status="error"]');
+    expect(alert).toHaveTextContent("Earlier records could not be loaded");
+
+    // Additional upward scroll or wheel at top must not enter an automatic retry loop.
+    fireEvent.wheel(view.viewport, { deltaY: -120 });
+    view.viewport.scrollTop = 0;
+    fireEvent.scroll(view.viewport);
+    expect(loadEarlier).toHaveBeenCalledOnce();
+
+    // Rapid double-click on Retry dispatches only one retry request.
+    const retry = screen.getByRole("button", { name: "Retry" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+
+    await act(async () => resolveRetry());
+    state = {
+      ...state,
+      page: {
+        ...state.page!,
+        events: [item("recovered", "Recovered earlier"), ...state.page!.events],
+        next_cursor: undefined,
+      },
+    };
+    view.update();
+    expect(view.container.querySelector('[data-earlier-status="error"]')).toBeNull();
+    expect(screen.getByText("Recovered earlier")).toBeVisible();
+  });
+
+  it("auto-loads on first upward scroll after an async initial page arrives and on upward wheel at scrollTop 0", async () => {
+    const loadEarlier = vi.fn(async () => {});
+    state = { ...state, page: undefined, earlier: loadEarlier };
+    const view = reader();
+
+    state = {
+      ...state,
+      page: {
+        events: [item("initial", "Initial")],
+        warnings: [],
+        next_cursor: "cursor-async-1",
+      },
+    };
+    view.update();
+    expect(view.viewport.scrollTop).toBe(600);
+
+    // First upward scroll after async page load must not be missed.
+    await act(async () => {
+      view.viewport.scrollTop = 100;
+      fireEvent.scroll(view.viewport);
+    });
+    expect(loadEarlier).toHaveBeenCalledOnce();
+
+    // When already at scrollTop 0 with a new cursor, upward wheel still triggers loading.
+    state = {
+      ...state,
+      page: {
+        ...state.page!,
+        events: [item("older-async", "Older async"), ...state.page!.events],
+        next_cursor: "cursor-async-2",
+      },
+    };
+    view.update();
+    view.viewport.scrollTop = 0;
+    fireEvent.wheel(view.viewport, { deltaY: -120 });
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
   });
 });
 

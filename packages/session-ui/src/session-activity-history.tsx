@@ -7,10 +7,12 @@ import {
 } from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
 import type { InteractionLocale } from "./interaction-model";
 import { LoadingSkeleton } from "./loading-feedback";
 import { SessionTranscript } from "./session-transcript";
+import { useAutoLoadEarlier } from "./use-auto-load-earlier";
 
 const historyCopy = {
   "zh-CN": {
@@ -127,8 +129,11 @@ export function SessionActivityHistory({
   locale,
 }: HistoryScope & { title: string; locale: InteractionLocale }) {
   const copy = historyCopy[locale];
+  const viewportRef = useRef<HTMLElement>(null);
+  const scrollAnchorRef = useRef<{ scope: string; restore: () => void } | null>(null);
   const pending = useRef<AbortController | undefined>(undefined);
   const [view, setView] = useState<HistoryView>();
+  const scopeKey = JSON.stringify([sessionId, childId]);
   const current =
     view?.client === client && view.sessionId === sessionId && view.childId === childId
       ? view
@@ -172,6 +177,12 @@ export function SessionActivityHistory({
           setView({ ...scope, error: true });
           return;
         }
+        if (previous && viewportRef.current) {
+          scrollAnchorRef.current = {
+            scope: scopeKey,
+            restore: captureHistoryScrollAnchor(viewportRef.current),
+          };
+        }
         setView({
           ...scope,
           page: {
@@ -194,10 +205,33 @@ export function SessionActivityHistory({
         if (pending.current === request) pending.current = undefined;
       }
     },
-    [client, childId, sessionId],
+    [client, childId, scopeKey, sessionId],
   );
 
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor || anchor.scope !== scopeKey) return;
+    anchor.restore();
+    scrollAnchorRef.current = null;
+  }, [page?.events, scopeKey]);
+
+  const loadEarlierPage = useCallback(() => {
+    if (!page?.next_cursor) return;
+    return read(page);
+  }, [page, read]);
+
+  const autoEarlier = useAutoLoadEarlier({
+    viewportRef,
+    scopeKey,
+    cursor: page?.next_cursor,
+    loading,
+    ready: Boolean(page && page.events.length > 0),
+    failed: Boolean(current?.error && page),
+    loadEarlier: page?.next_cursor ? loadEarlierPage : undefined,
+  });
+
   useEffect(() => {
+    scrollAnchorRef.current = null;
     void read();
     return () => {
       pending.current?.abort();
@@ -206,23 +240,25 @@ export function SessionActivityHistory({
   }, [read]);
 
   return (
-    <section aria-label={title} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+    <section
+      ref={viewportRef}
+      aria-label={title}
+      className="min-h-0 min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]"
+    >
       <div className="min-w-0 space-y-3 px-3 py-3">
         {loading && !page && <LoadingSkeleton label={copy.loading} />}
-        {current?.error && (
+        {current?.error && !page && (
           <div className="flex flex-wrap items-center gap-2">
             <p role="alert" className="text-xs text-destructive-text">
-              {page ? copy.earlierError : copy.unavailable}
+              {copy.unavailable}
             </p>
-            {!page && (
-              <Button
-                type="button"
-                className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => void read()}
-              >
-                {copy.retry}
-              </Button>
-            )}
+            <Button
+              type="button"
+              className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => void read()}
+            >
+              {copy.retry}
+            </Button>
           </div>
         )}
         {page && (
@@ -233,8 +269,11 @@ export function SessionActivityHistory({
             incomplete={!!page.next_cursor || page.warnings?.includes("SUBAGENT_LIVE_WINDOW")}
             hasEarlier={!!page.next_cursor}
             loadingEarlier={loading}
+            earlierError={current?.error || autoEarlier.localFailed ? copy.earlierError : undefined}
+            earlierRetryLabel={copy.retry}
             earlierLabel={copy.earlier}
-            onLoadEarlier={() => read(page)}
+            onLoadEarlier={loadEarlierPage}
+            onRetryEarlier={autoEarlier.retry}
           />
         )}
         {page && !page.events.length && !page.next_cursor && (

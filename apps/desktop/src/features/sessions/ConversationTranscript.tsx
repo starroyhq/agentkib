@@ -18,7 +18,10 @@ export interface ConversationTranscriptProps {
   hasEarlier?: boolean;
   historyDetailTurnId?: string;
   loadingEarlier?: boolean;
-  loadEarlier?: (turnId?: string) => void;
+  earlierError?: string;
+  earlierRetryLabel?: string;
+  loadEarlier?: (turnId?: string) => void | Promise<void>;
+  onRetryEarlier?: () => void | Promise<void>;
 }
 
 export function scopeTranscriptWorkerDisplay(
@@ -59,7 +62,10 @@ export function ConversationTranscript({
   hasEarlier,
   historyDetailTurnId,
   loadingEarlier,
+  earlierError,
+  earlierRetryLabel,
   loadEarlier,
+  onRetryEarlier,
 }: ConversationTranscriptProps) {
   const { tr, locale } = useI18n();
   const displayScope = useMemo(
@@ -75,8 +81,11 @@ export function ConversationTranscript({
       hasEarlier={hasEarlier}
       historyDetailTurnId={historyDetailTurnId}
       loadingEarlier={loadingEarlier}
+      earlierError={earlierError}
+      earlierRetryLabel={earlierRetryLabel}
       earlierLabel={tr("sessions.loadEarlier")}
       onLoadEarlier={loadEarlier}
+      onRetryEarlier={onRetryEarlier}
       labels={{
         process: tr("sessions.process"),
         tools: tr("conversation.tools"),

@@ -79,7 +79,7 @@ export function SessionHubPage() {
     hub.selected?.workspace_id,
     hub.selected?.id,
   ]);
-  const { historyRef, loadEarlier } = useSessionHistoryScroll(
+  const { historyRef, loadEarlier, earlierFailed, retryEarlier } = useSessionHistoryScroll(
     sessionKey,
     history,
     hub.selected?.remote ? undefined : hub.selected?.id,
@@ -155,6 +155,8 @@ export function SessionHubPage() {
             history={history}
             sessionKey={sessionKey}
             loadEarlier={loadEarlier}
+            earlierFailed={earlierFailed}
+            retryEarlier={retryEarlier}
             viewportRef={historyRef}
           />
         </div>

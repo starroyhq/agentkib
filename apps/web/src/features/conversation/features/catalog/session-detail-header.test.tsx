@@ -62,19 +62,36 @@ describe("paused delegation on the session page", () => {
     expect(screen.getByText("操作未完成")).toBeVisible();
   });
 
-  it("shows a Worker relationship only when its source can be resolved", () => {
-    const worker = session({ role: "worker", leadId: "private-parent", name: "worker-fixture" });
-    const header = (sourceTitle: () => string | undefined) => (
-      <SessionDetailHeader session={worker} locale="en-US" sourceTitle={sourceTitle} />
-    );
-    const { container, rerender } = render(header(() => undefined));
-    expect(container.querySelector('[data-orchestration="worker"]')).toBeNull();
-    expect(screen.queryByText(/private-parent/)).not.toBeInTheDocument();
-    rerender(header(() => "Visible Lead"));
-    expect(screen.getByText("Worker · Delegated by Visible Lead")).toBeVisible();
+  it("omits decorative Project Agent and Worker delegation lines from the session page header", () => {
+    const worker = session({ role: "worker", leadId: "lead", name: "worker-fixture" });
+    const activeLead = session({ role: "lead", workers: 2, paused: false });
+    const recoveringLead = session({
+      role: "lead",
+      workers: 2,
+      paused: true,
+      recovering: true,
+      reason: "usage-limit",
+    });
+    const pausedLead = session({ role: "lead", workers: 2, paused: true });
+
+    const { container, rerender } = render(<SessionDetailHeader session={worker} locale="en-US" />);
+    expect(container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText(/Delegated by|委派自/)).not.toBeInTheDocument();
+
+    rerender(<SessionDetailHeader session={activeLead} locale="zh-CN" />);
+    expect(container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText(/项目 Agent/)).not.toBeInTheDocument();
+
+    rerender(<SessionDetailHeader session={recoveringLead} locale="zh-CN" />);
+    expect(container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText(/项目 Agent/)).not.toBeInTheDocument();
+
+    rerender(<SessionDetailHeader session={pausedLead} locale="zh-CN" forkTitle="" />);
+    expect(container.querySelector("[data-orchestration]")).toBeNull();
+    expect(screen.queryByText(/项目 Agent/)).not.toBeInTheDocument();
   });
 
-  it("is paused only while not recovering by itself, and the header then drops its line", () => {
+  it("is paused only while not recovering by itself", () => {
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: true }))).toBe(true);
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: false }))).toBe(false);
     expect(
@@ -88,15 +105,5 @@ describe("paused delegation on the session page", () => {
         }),
       ),
     ).toBe(false);
-    render(
-      <SessionDetailHeader
-        session={session({ role: "lead", workers: 2, paused: true })}
-        locale="zh-CN"
-        forkTitle=""
-        sourceTitle={(id) => id}
-        delegationInStatusBar
-      />,
-    );
-    expect(screen.queryByText("项目 Agent · 已暂停")).not.toBeInTheDocument();
   });
 });

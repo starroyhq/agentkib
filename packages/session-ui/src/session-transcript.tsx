@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from "react";
 import { Button } from "@base-ui/react/button";
+import { DelayedSpinner } from "./loading-feedback";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
 import type { PendingSend, PendingSendPreview } from "./session-control";
@@ -794,7 +795,10 @@ export interface SessionTranscriptProps {
   hasEarlier?: boolean;
   loadingEarlier?: boolean;
   earlierLabel: string;
+  earlierError?: string;
+  earlierRetryLabel?: string;
   onLoadEarlier?: (turnId?: string) => void | Promise<void>;
+  onRetryEarlier?: () => void | Promise<void>;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   historyDetailTurnId?: string;
@@ -821,7 +825,10 @@ export function SessionTranscript({
   hasEarlier = false,
   loadingEarlier = false,
   earlierLabel,
+  earlierError,
+  earlierRetryLabel,
   onLoadEarlier,
+  onRetryEarlier,
   agentMark,
   onOpenSession,
   historyDetailTurnId,
@@ -1049,22 +1056,47 @@ export function SessionTranscript({
     firstMessage.turnId === historyDetailTurnId
       ? firstMessage.segments.find((segment) => segment.kind === "process" && segment.outcome)?.key
       : undefined;
+  const processCopy = transcriptProcessCopy(locale);
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      {hasEarlier && (
-        <Button
-          type="button"
-          className="mx-auto mb-1 inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-3 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-          disabled={loadingEarlier}
-          aria-busy={loadingEarlier}
-          onClick={() => void onLoadEarlier?.()}
+      {hasEarlier && loadingEarlier ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-earlier-status="loading"
+          className="mx-auto mb-1 inline-flex min-h-7 items-center gap-2 text-xs text-muted-foreground"
         >
           <span className="grid size-3.5 place-items-center" aria-hidden>
-            <DelayedSpinner active={loadingEarlier} />
+            <DelayedSpinner active />
           </span>
+          <span>{processCopy.loadingEarlier}</span>
+        </div>
+      ) : hasEarlier && earlierError ? (
+        <div
+          role="alert"
+          data-earlier-status="error"
+          className="mx-auto mb-1 inline-flex flex-wrap items-center justify-center gap-2 text-xs text-destructive-text"
+        >
+          <span>{earlierError}</span>
+          {onRetryEarlier && (
+            <Button
+              type="button"
+              className="inline-flex min-h-7 items-center rounded-md border border-border/70 bg-background px-2.5 text-xs text-foreground shadow-xs transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => void onRetryEarlier()}
+            >
+              {earlierRetryLabel ?? processCopy.retryEarlier}
+            </Button>
+          )}
+        </div>
+      ) : hasEarlier && current.messages.length === 0 && onLoadEarlier ? (
+        <Button
+          type="button"
+          className="mx-auto mb-1 inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-3 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => void onLoadEarlier()}
+        >
           {earlierLabel}
         </Button>
-      )}
+      ) : null}
       {current.messages.map((message) => (
         <Fragment key={message.id}>
           <MessageBlock
@@ -1098,4 +1130,3 @@ export function SessionTranscript({
     </div>
   );
 }
-import { DelayedSpinner } from "./loading-feedback";

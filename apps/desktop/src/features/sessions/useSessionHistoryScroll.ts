@@ -3,6 +3,7 @@ import {
   applyTranscriptPosition,
   captureHistoryScrollAnchor,
   captureTranscriptPosition,
+  useAutoLoadEarlier,
   useUserTodos,
 } from "@agentkib/session-ui";
 import { useDesktopConversationWindow } from "./DesktopConversationWindow";
@@ -80,8 +81,23 @@ export function useSessionHistoryScroll(
         key: sessionKey,
         restore: captureHistoryScrollAnchor(container),
       };
-    void history.loadEarlier(turnId);
+    return history.loadEarlier(turnId);
   };
+  const autoEarlier = useAutoLoadEarlier({
+    viewportRef: historyRef,
+    scopeKey: sessionKey,
+    cursor: history.nextCursor,
+    loading: history.loadingEarlier,
+    ready: historyReady,
+    failed: history.isEarlierError,
+    suppressed: () => sourceJumpActive || !history.paginationReady,
+    loadEarlier: history.nextCursor ? () => loadEarlier() : undefined,
+  });
 
-  return { historyRef, loadEarlier };
+  return {
+    historyRef,
+    loadEarlier,
+    earlierFailed: autoEarlier.localFailed,
+    retryEarlier: autoEarlier.retry,
+  };
 }

@@ -22,10 +22,16 @@ function extractHistoryErrorCode(error: unknown): string | undefined {
   return detail.trim().match(/(?:^|:\s*)([a-z][a-z0-9_.-]*)$/i)?.[1];
 }
 
+export function presentHistoryError(
+  error: unknown,
+  locale: Parameters<typeof presentReasonCode>[1],
+) {
+  return presentReasonCode(extractHistoryErrorCode(error), locale);
+}
+
 export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const { locale } = useI18n();
-  const code = extractHistoryErrorCode(error);
-  const presented = presentReasonCode(code, locale);
+  const presented = presentHistoryError(error, locale);
   const showAction = !!onRetry && presented.action !== "none" && !!presented.actionLabel;
   return (
     <div

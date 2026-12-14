@@ -3,6 +3,7 @@ import { HistoryReadState } from "@/features/remote/remote-read-state";
 import { ArrowUpRight, ChevronRight, Clock, FileText, GitBranch } from "lucide-react";
 import {
   EmbeddedSessionLoading,
+  transcriptProcessCopy,
   useDelayedBusy,
   useUserTodoSourceJump,
 } from "@agentkib/session-ui";
@@ -21,7 +22,7 @@ import {
 } from "./session-labels";
 import { WorktreeMark } from "./WorktreeMark";
 import { ConversationTranscript } from "./ConversationTranscript";
-import { HistoryError, HistoryWarning } from "./HistoryFeedback";
+import { HistoryError, HistoryWarning, presentHistoryError } from "./HistoryFeedback";
 import type { useSessionHistory } from "./useSessionHistory";
 import { useHistoryContinuation } from "./useHistoryContinuation";
 
@@ -30,15 +31,19 @@ export function SessionHistoryContent({
   history,
   sessionKey,
   loadEarlier,
+  earlierFailed,
+  retryEarlier,
   viewportRef,
 }: {
   selected: ConversationSessionSummary;
   history: ReturnType<typeof useSessionHistory>;
   sessionKey: string;
-  loadEarlier: (turnId?: string) => void;
+  loadEarlier: (turnId?: string) => void | Promise<void>;
+  earlierFailed?: boolean;
+  retryEarlier?: () => void;
   viewportRef: RefObject<HTMLElement | null>;
 }) {
-  const { tr, formatDateTime } = useI18n();
+  const { locale, tr, formatDateTime } = useI18n();
   const hub = useSessionHub();
   const workspace = hub.selectedWorkspace;
   const continuation = useHistoryContinuation(selected, workspace, hub.historyRevision);
@@ -53,6 +58,26 @@ export function SessionHistoryContent({
     loadEarlier,
   });
   const selectedSources = sessionSourceDetails(selected, hub.sessions, tr, formatDateTime);
+  const inlineEarlierError =
+    history.events.length > 0 &&
+    Boolean(history.nextCursor) &&
+    (history.isEarlierError || Boolean(earlierFailed));
+  const presentedEarlierError =
+    inlineEarlierError && history.isEarlierError
+      ? presentHistoryError(history.rawError, locale)
+      : undefined;
+  const transcriptEarlierError = inlineEarlierError
+    ? (presentedEarlierError?.phrase ?? transcriptProcessCopy(locale).earlierFailed)
+    : undefined;
+  const transcriptEarlierRetry = inlineEarlierError
+    ? presentedEarlierError
+      ? presentedEarlierError.action === "refresh"
+        ? () => void history.retry()
+        : presentedEarlierError.action === "retry"
+          ? retryEarlier
+          : undefined
+      : retryEarlier
+    : undefined;
   return (
     <>
       <div className="session-reading-context mx-auto flex max-w-[900px] flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -163,7 +188,7 @@ export function SessionHistoryContent({
           {tr("remote.catalogSynced")} {formatDateTime(selected.remote.last_synced_at)}
         </p>
       )}
-      {history.error && (
+      {history.error && !inlineEarlierError && (
         <HistoryError error={history.rawError} onRetry={() => void history.retry()} />
       )}
       {history.warnings.map((warning) => (
@@ -195,7 +220,10 @@ export function SessionHistoryContent({
             hasEarlier={!!history.nextCursor}
             historyDetailTurnId={history.historyDetailTurnId}
             loadingEarlier={history.loadingEarlier}
+            earlierError={transcriptEarlierError}
+            earlierRetryLabel={presentedEarlierError?.actionLabel}
             loadEarlier={loadEarlier}
+            onRetryEarlier={transcriptEarlierRetry}
           />
           <HistoryReadState
             session={selected}

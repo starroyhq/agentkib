@@ -161,20 +161,32 @@ export class ManagedCodexEventBridge {
     const status = codexTurnMeta(turn)?.outcome;
     if (!status) return;
     const outcome = status === "aborted" ? "cancelled" : status;
-    const clock = verified
-      ? verified.clock
-      : Number.isSafeInteger(turn.completedAt)
-        ? nativeEndClock(turn.id, outcome, turn.completedAt, turn.startedAt, "seconds")
-        : undefined;
+    // Only a live transition with an assignment captured at start can supply
+    // an observation. A history read without a clock has lost its evidence.
+    let clock: TerminalClock | undefined;
+    if (verified) clock = verified.clock;
+    else if (Number.isSafeInteger(turn.completedAt))
+      clock = nativeEndClock(turn.id, outcome, turn.completedAt, turn.startedAt, "seconds");
+    else if (turn.completedAt == null && typeof source.owner === "string") {
+      const atMs = Date.now();
+      if (
+        turn.startedAt == null ||
+        (typeof turn.startedAt === "number" && turn.startedAt >= 0 && turn.startedAt <= atMs / 1000)
+      )
+        clock = { turnId: turn.id, outcome, source: "observed", atMs, precisionMs: 1 };
+    }
     if (source.outcome && source.outcome !== outcome) source.conflict = true;
     source.outcome = outcome;
-    if (!clock || clock.turnId !== source.id || clock.outcome !== outcome) return;
-    if (source.clock) {
+    if (!clock || clock.turnId !== source.id || clock.outcome !== outcome) {
+      source.conflict = true;
+      return;
+    }
+    if (source.clock?.source === "native" && clock.source === "native") {
       const precision = Math.max(source.clock.precisionMs, clock.precisionMs);
       if (Math.floor(source.clock.atMs / precision) !== Math.floor(clock.atMs / precision))
         source.conflict = true;
     }
-    source.clock = clock;
+    if (!source.clock || clock.source === "native") source.clock = clock;
     return (activeTurn: string | null) =>
       activeTurn === source.id &&
       !source.conflict &&
@@ -189,8 +201,9 @@ export class ManagedCodexEventBridge {
       (source.startedAt == null ||
         (typeof source.startedAt === "number" &&
           source.startedAt >= 0 &&
-          Math.floor(source.startedAt) <= Math.floor(clock.atMs / 1000)))
-        ? clock
+          source.clock &&
+          Math.floor(source.startedAt) <= Math.floor(source.clock.atMs / 1000)))
+        ? source.clock
         : undefined;
   }
 

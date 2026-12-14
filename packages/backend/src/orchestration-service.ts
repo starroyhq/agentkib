@@ -1,4 +1,4 @@
-import { displayTerminalTime, observedEnd } from "./orchestration/report-order";
+import { displayTerminalTime, verifiedEnd } from "./orchestration/report-order";
 import type { LaneObserver } from "./sessions/lane-observer";
 import { terminalOwnerKey, type TerminalClock } from "./sessions/event-clock";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
@@ -1122,7 +1122,7 @@ export class OrchestrationService {
       );
       return;
     }
-    const eventClock = observedEnd(turnId, outcome, now, occurredAt, clock);
+    const eventClock = verifiedEnd(turnId, outcome, now, clock);
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
         ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)

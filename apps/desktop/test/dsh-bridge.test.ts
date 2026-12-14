@@ -6490,6 +6490,20 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     await expect(f.bridge.endedTurns("ak-nope")).rejects.toThrow("session-unavailable");
   });
 
+  it("keeps both terminal witnesses when a DSH conflict crosses the latest 20 ends", async () => {
+    const f = await fixture();
+    expect(await f.control("send", { text: "brief" })).toMatchObject({ accepted: true });
+    f.dsh.finishTurn("session-a", "done");
+    for (let turn = 2; turn <= 21; turn++)
+      f.dsh.append("session-a", "turn/end", { turn, reason: { kind: "error", error: {} } });
+    f.dsh.append("session-a", "turn/end", { turn: 1, reason: { kind: "error", error: {} } });
+    const turns = await f.bridge.endedTurns("ak-session-a");
+    expect(
+      turns.filter((turn) => turn.turnId === "dsh-turn-1").map((turn) => turn.outcome),
+    ).toEqual(["completed", "failed"]);
+    expect(turns.some((turn) => turn.turnId === "dsh-turn-2")).toBe(false);
+  });
+
   it("shows a used-up provider quota as a usage limit and clears it with the next turn", async () => {
     const f = await fixture();
     expect(f.bridge.live("ak-session-a", true).usageLimit).toBeNull();

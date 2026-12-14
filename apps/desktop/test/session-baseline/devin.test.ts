@@ -32,6 +32,7 @@ import { DevinSessions } from "../../../../packages/backend/src/agents/devin/dev
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
 import { AttachmentStore } from "../../electron/main/web/attachments";
+import { settleClaudeAttachments } from "../../electron/main/web/claude-attachment-receipts";
 
 // Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
@@ -297,6 +298,46 @@ async function fixture({
     receipt: (id: string) => host.http(`/requests/${id}`),
     runtimeReceipt: (requestId: string) =>
       backend.rpc("control.receipt", { requestId, deviceId: host.deviceId }),
+runtimeReceipt: (requestId: string, deviceId = host.deviceId) =>
+      backend.rpc("control.receipt", { requestId, deviceId }),
+    async restart({ disableQueueUploads = false } = {}) {
+      await host.dispose();
+      await backend.close();
+      if (disableQueueUploads) delete environment.AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS;
+      backend = await startBackend({
+        data,
+        workspace,
+        indexSessions: true,
+        environment,
+        reuseData: true,
+        notify,
+      });
+      host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
+      return host;
+    },
+    async watchNextState(revision: number) {
+      const { rpc } = backend;
+      const { subscriptionId } = (await rpc(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      })) as SessionSubscription;
+      const state = Promise.withResolvers<SessionStreamEvent["payload"]>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscriptionId &&
+          event.sessionId === sessionId &&
+          event.type === "state" &&
+          event.payload.revision === revision
+        )
+          state.resolve(event.payload);
+      };
+      return {
+        state: state.promise,
+        async close() {
+          onSessionEvent = undefined;
+          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
+        },
+      };
+    },
     runtimeCalls: (): Array<Record<string, unknown>> =>
       existsSync(log)
         ? readFileSync(log, "utf8")
@@ -469,6 +510,8 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "link-disconnect"],
     ["send", "link-disconnect-no-later"],
     ["send", "link-disconnect-empty-request-ids"],
+    ["send", "link-completed-restart"],
+    ["send", "link-completed-restart-wrong-id"],
     ["send", "link-delete-after-complete"],
     ["send", "link-cancel"],
     ["queue-add", "link-limit"],
@@ -476,6 +519,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
     async (action, state) => {
       const confirmedRestart = action === "send" && state === "keep";
+      const completedRestart = state.startsWith("link-completed-restart");
       const deletion =
         state === "link-disconnect-no-later" ||
         state === "link-disconnect-empty-request-ids" ||
@@ -483,7 +527,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       const disconnected = state.startsWith("link-disconnect");
       const f = await fixture({
         attachments: state === "lose" ? "lose" : "keep",
-        existingHistory: deletion || disconnected || confirmedRestart,
+        existingHistory: deletion || disconnected || confirmedRestart || completedRestart,
         nativeDelete: deletion,
       });
       const { sessionId, bootId } = f;
@@ -510,6 +554,13 @@ const unconfirmed =
         data,
       );
       expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
+      const decoy = completedRestart
+        ? (
+            await f.http(`/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`, {
+              note: "draft",
+            })
+          ).body
+        : undefined;
       if (state === "unpinned-host") {
         await expectUnpinnedQueueUploadRejected(
           f.rpc,
@@ -607,6 +658,7 @@ const unconfirmed =
       if (state === "link-error") writeFileSync(f.hold + ".error", "");
       if (state === "link-disconnect") writeFileSync(f.hold + ".disconnect", "");
 if (link && state !== "link")
+if (link && state !== "link" && !completedRestart)
         writeFileSync(
           f.hold + "." + (disconnected ? "disconnect" : state.slice("link-".length)),
           "",
@@ -710,6 +762,8 @@ if (link && state !== "link")
 
 const laterRequestId = randomUUID();
         if (link && !deletion) {
+const laterRequestId = randomUUID();
+        if (link && !deletion && !completedRestart) {
           expect(
             await f.http("/managed/action", {
               operation: "queue-add",
@@ -798,6 +852,60 @@ if (deletion) {
           completionObserved: true,
           turnId: second.turnId,
         });
+        if (completedRestart) {
+          const wrong = state === "link-completed-restart-wrong-id";
+          const requestsPath = join(f.attachmentsDir, "requests.json");
+          const document = JSON.parse(readFileSync(requestsPath, "utf8"));
+          const pin = document.requests.find(
+            ({ requestId }: { requestId: string }) => requestId === message.requestId,
+          );
+          expect(pin).toMatchObject({ settled: false, ids: [upload.body.id] });
+          if (wrong) {
+            pin.ids = [decoy!.id];
+            writeFileSync(requestsPath, JSON.stringify(document));
+          }
+          const restarted = await f.restart({ disableQueueUploads: true });
+          const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
+          expect(cap.status).toBe(200);
+          expect((cap.body.features as Record<string, unknown>)["queue-add"]).not.toHaveProperty(
+            "attachmentKinds",
+          );
+          const store = new AttachmentStore(f.attachmentsDir, () =>
+            readQueuedUploadCustody(f.data),
+          );
+          const clock = vi
+            .spyOn(Date, "now")
+            .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
+          try {
+            await store.list("other-device", "other-session");
+            expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+            expect(
+              await settleClaudeAttachments(
+                store,
+                ({ requestId, deviceId }) => f.runtimeReceipt(requestId, deviceId),
+                sessionId,
+              ),
+            ).toBe(!wrong);
+            await store.list("other-device", "other-session");
+            expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+            const entries = await store.list(f.deviceId, sessionId);
+            expect(entries.map(({ id, sent }) => ({ id, sent }))).toEqual(
+              wrong
+                ? [
+                    { id: upload.body.id, sent: false },
+                    { id: decoy!.id, sent: false },
+                  ]
+                : [{ id: upload.body.id, sent: true }],
+            );
+            expect(await store.requestState(f.deviceId, sessionId, message.requestId)).toBe(
+              wrong ? "pending" : "settled",
+            );
+            expect(prompts()).toHaveLength(2);
+          } finally {
+            clock.mockRestore();
+          }
+          return;
+        }
         expect(await remove()).toMatchObject({ status: 200 });
       } finally {
         observe.mockRestore();

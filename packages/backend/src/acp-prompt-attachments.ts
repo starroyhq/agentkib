@@ -145,6 +145,17 @@ export function checkedAcpPrompt(
   return checked.data;
 }
 
+export function isQueuedAcpAttachmentReference(
+  value: unknown,
+): value is { type: "acpQueuedAttachmentV1"; id?: unknown } {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "type" in value &&
+    value.type === "acpQueuedAttachmentV1"
+  );
+}
+
 export function checkedQueuedAcpPrompt(input: unknown) {
   if (!Array.isArray(input)) throw new Error("invalid_attachments");
   return checkedAcpPrompt(

@@ -149,34 +149,54 @@ export class AttachmentStore {
     private readonly directory: string,
     private readonly readQueuedUploadCustody?: QueuedUploadCustodyReader,
   ) {}
-  private unverifiedOwners(requests: AttachmentRequest[], items: Attachment[]) {
+  private uploadCustody(requests: AttachmentRequest[], items: Attachment[]) {
     const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
     if (pending === null) return null;
-    if (!pending.length) return new Set<string>();
+    const unverified = new Set<string>();
+    const orphanedOriginals = new Set<string>();
+    const completed = new Map<string, string>();
+    if (!pending.length) return { unverified, orphanedOriginals, completed };
     const pins = new Map<string, AttachmentRequest | null>();
     for (const request of requests) {
       const key = requestKey(request);
       pins.set(key, pins.has(key) ? null : request);
     }
-    const itemScopes = new Map<string, string | null>();
-    for (const item of items)
-      itemScopes.set(item.id, itemScopes.has(item.id) ? null : scopeKey(item));
-    const unverified = new Set<string>();
+    const indexed = new Map<string, Attachment | null>();
+    for (const item of items) indexed.set(item.id, indexed.has(item.id) ? null : item);
+    const unresolved = new Set<string>();
     for (const owner of pending) {
-      const pin = pins.get(requestKey(owner));
+      const key = requestKey(owner);
+      const pin = pins.get(key);
       const scope = scopeKey(owner);
-      // A dispatched receipt keeps the owner but may outlive the original queue item.
-      // Preserve the whole scope until the native turn has a confirmed outcome.
-      if (
-        !owner.ids ||
-        !pin ||
-        pin.settled ||
-        pin.ids.length !== owner.ids.length ||
-        !owner.ids.every((id, index) => pin.ids[index] === id && itemScopes.get(id) === scope)
-      )
-        unverified.add(scope);
+      const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
+      const ids = owner.ids;
+      if (completedTurn && ids?.length) {
+        // A missing index row cannot distinguish a deliberately removed file from lost metadata.
+        // Keep surviving original bytes, without holding drafts in a restored session.
+        for (const id of ids) if (!indexed.has(id)) orphanedOriginals.add(id);
+        if (pin === undefined && ids.every((id) => !indexed.has(id))) continue;
+      }
+      const matches =
+        ids?.length &&
+        pin &&
+        pin.ids.length === ids.length &&
+        ids.every((id, position) => {
+          if (id !== pin.ids[position]) return false;
+          const item = indexed.get(id);
+          return completedTurn && pin.settled && item === undefined
+            ? true
+            : !!item && scopeKey(item) === scope && (!pin.settled || item.sent);
+        });
+      if (completedTurn && matches) completed.set(key, completedTurn);
+      else {
+        unresolved.add(key);
+        // A matched queue pin is enough to retain its files while work is waiting.
+        // A turn with no verified original set holds the whole scope.
+        if (owner.status !== "queued" || !matches || pin?.settled) unverified.add(scope);
+      }
     }
-    return unverified;
+    for (const key of unresolved) completed.delete(key);
+    return { unverified, orphanedOriginals, completed };
   }
   private serialize<T>(run: () => Promise<T>): Promise<T> {
     const result = this.queue.then(() => withLibrary(this.directory, run));
@@ -219,8 +239,11 @@ export class AttachmentStore {
       (file) => /^[a-f0-9-]{36}$/.test(file) && !retained.has(file),
     );
     // Unindexed files have no owner to compare against the missing pins.
-    if (orphans.length && this.unverifiedOwners(requests, items)?.size === 0)
-      for (const file of orphans) await rm(join(this.directory, file), { force: true });
+    const custody = orphans.length ? this.uploadCustody(requests, items) : undefined;
+    if (custody?.unverified.size === 0)
+      for (const file of orphans)
+        if (!custody.orphanedOriginals.has(file))
+          await rm(join(this.directory, file), { force: true });
     return items;
   }
 
@@ -287,12 +310,14 @@ export class AttachmentStore {
     const expired = items.filter((item) => !item.sent && Date.now() - item.createdAt >= 86_400_000);
     if (!expired.length) return items;
     const requests = await this.requests();
-    const unverified = this.unverifiedOwners(requests, items);
-    if (!unverified) return items;
+    const custody = this.uploadCustody(requests, items);
+    if (!custody) return items;
     const pinned = new Set(
       requests.filter((request) => !request.settled).flatMap((request) => request.ids),
     );
-    const stale = expired.filter((item) => !pinned.has(item.id) && !unverified.has(scopeKey(item)));
+    const stale = expired.filter(
+      (item) => !pinned.has(item.id) && !custody.unverified.has(scopeKey(item)),
+    );
     const next = items.filter((item) => !stale.includes(item));
     if (stale.length) {
       await this.save(next);
@@ -384,10 +409,10 @@ export class AttachmentStore {
       );
       if (!item) throw new AttachmentError(404, REMOTE_ERROR_CODES.attachmentNotFound);
       const requests = await this.requests();
-      const unverified = this.unverifiedOwners(requests, items);
+      const custody = this.uploadCustody(requests, items);
       if (
-        !unverified ||
-        unverified.has(scopeKey(item)) ||
+        !custody ||
+        custody.unverified.has(scopeKey(item)) ||
         requests.some((request) => !request.settled && request.ids.includes(id))
       )
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
@@ -416,14 +441,14 @@ export class AttachmentStore {
         this.serialize(async () => {
           const items = await this.load();
           const requests = await this.requests();
-          const unverified = this.unverifiedOwners(requests, items);
-          if (!unverified) return 0;
+          const custody = this.uploadCustody(requests, items);
+          if (!custody) return 0;
           const keptRequests = requests.filter(
             (request) =>
               !request.settled ||
               request.sessionId !== sessionId ||
               !keys.has(capturedKey(request)) ||
-              unverified.has(scopeKey(request)),
+              custody.unverified.has(scopeKey(request)),
           );
           const retained = new Set(keptRequests.flatMap((request) => request.ids));
           const removed = new Set(
@@ -432,7 +457,7 @@ export class AttachmentStore {
                 item.sessionId === sessionId &&
                 ids.has(item.id) &&
                 !retained.has(item.id) &&
-                !unverified.has(scopeKey(item)),
+                !custody.unverified.has(scopeKey(item)),
             ),
           );
           // Save the request records first, so a retained request never loses its file.
@@ -563,18 +588,22 @@ export class AttachmentStore {
     });
   }
   /** A completed dispatch can now depend on the on-disk history instead of a live pin. */
-  settle(deviceId: string, sessionId: string, requestId: string) {
-    return this.finishRequest(deviceId, sessionId, requestId, true);
+  async settle(deviceId: string, sessionId: string, requestId: string) {
+    await this.finishRequest(deviceId, sessionId, requestId, true);
+  }
+  settleQueued(deviceId: string, sessionId: string, requestId: string, turnId: string) {
+    return this.finishRequest(deviceId, sessionId, requestId, true, turnId);
   }
   /** Only for a proven withdrawal or final refusal. Retain drafts and any earlier history. */
-  settleUndispatched(deviceId: string, sessionId: string, requestId: string) {
-    return this.finishRequest(deviceId, sessionId, requestId, false);
+  async settleUndispatched(deviceId: string, sessionId: string, requestId: string) {
+    await this.finishRequest(deviceId, sessionId, requestId, false);
   }
   private finishRequest(
     deviceId: string,
     sessionId: string,
     requestId: string,
     dispatched: boolean,
+    queuedTurnId?: string,
   ) {
     return this.serialize(async () => {
       const requests = await this.requests();
@@ -584,11 +613,16 @@ export class AttachmentStore {
           request.sessionId === sessionId &&
           request.requestId === requestId,
       );
-      if (!pin || pin.settled) return;
+      if (!pin || pin.settled) return !!pin;
       if (dispatched) {
         // Publish history first. A crash between files leaves a recoverable pin,
         // never a settled request whose history is eligible for draft pruning.
         const items = await this.load();
+        if (
+          queuedTurnId !== undefined &&
+          this.uploadCustody(requests, items)?.completed.get(requestKey(pin)) !== queuedTurnId
+        )
+          return false;
         const ids = new Set(pin.ids);
         const matches = items.filter(
           (item) => ids.has(item.id) && item.deviceId === deviceId && item.sessionId === sessionId,
@@ -602,6 +636,7 @@ export class AttachmentStore {
       }
       pin.settled = true;
       await this.saveRequests(requests);
+      return true;
     });
   }
   private prepareInput(
@@ -635,7 +670,10 @@ export class AttachmentStore {
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachments);
       const items = await this.prune(await this.load());
       const requests = await this.requests();
-      if (this.unverifiedOwners(requests, items)?.has(scopeKey({ deviceId, sessionId })) !== false)
+      if (
+        this.uploadCustody(requests, items)?.unverified.has(scopeKey({ deviceId, sessionId })) !==
+        false
+      )
         throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentRequestsInvalid);
       const fingerprint = createHash("sha256")
         .update(JSON.stringify({ ids, text, agent }))

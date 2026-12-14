@@ -13,7 +13,10 @@ import {
   residentAntigravitySendVersion,
   type ReattachmentTarget,
 } from "./recovery-attachment";
-import { withRecordedAntigravityRecovery } from "./recovery-progress";
+import {
+  antigravitySettingsAttachGuard,
+  withRecordedAntigravityRecovery,
+} from "./recovery-progress";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
 import { closeBoundAntigravityRunners, connectAntigravityWithLease } from "./session-lease";
 import type { AntigravitySessionSettings } from "./session-settings-store";
@@ -176,6 +179,11 @@ export class AntigravityAttachmentLifecycle {
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     if (this.state.deleting(sessionId)) throw new AcpUndispatchedError("session-busy");
+    const authorize =
+      operation === "settings"
+        ? antigravitySettingsAttachGuard(this.host, target, attachment?.authorize)
+        : attachment?.authorize;
+    if (operation === "settings") authorize?.();
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
     const initialRevision = this.inactiveRevision(sessionId, cached);
@@ -198,7 +206,7 @@ export class AntigravityAttachmentLifecycle {
                 this.host.launchRevision?.() !== launchRevision
               )
                 throw new AcpUndispatchedError("stale-or-disabled-control");
-              attachment?.authorize?.();
+              authorize?.();
               assertReattachmentLease(this.host.dataDir, lease);
               return this.state.trajectoryVersion(nativeId, false, target.binding);
             },
@@ -218,7 +226,7 @@ export class AntigravityAttachmentLifecycle {
             next,
             initialRevision,
             leadTools,
-            attachment?.authorize,
+            authorize,
             writes.markResume,
           );
         }),

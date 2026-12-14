@@ -5,7 +5,6 @@ import { api } from "@/core/api";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { homeKeys, useOptionalQueryClient } from "@/features/home/home-query";
 import { catalogReadError } from "./catalog-read-error";
-import { sortSessions } from "./session-catalog";
 import {
   isStaleCatalogRead,
   mergeCatalogSessions,
@@ -17,17 +16,13 @@ import {
   advanceSessionQueryGeneration,
   sessionQueryGeneration,
 } from "./session-query";
-import {
-  desktopReadScope,
-  subscribeDesktopReadScope,
-  useDesktopReadScope,
-} from "./read-state-scope";
+import { subscribeDesktopReadScope } from "./read-state-scope";
+import { useWorkspaceSessionLists } from "./useWorkspaceSessionLists";
 
 const indexContexts = new WeakMap<
   object,
   {
     host: unknown;
-    scopeKey: string;
     scanned: Map<string, number>;
   }
 >();
@@ -50,24 +45,14 @@ export function useSessionCatalog(
   const { tr } = useI18n();
   const client = useOptionalQueryClient();
   const [runtimeRevision, setRuntimeRevision] = useState(0);
-  const scope = useDesktopReadScope();
-  const host = globalThis.window?.desktopConversation ?? globalThis.window?.agentkibDesktop;
   const workspaceKey = JSON.stringify([...new Set(workspaces.map(({ id }) => id))].sort());
-  const key = JSON.stringify([workspaceKey, scope.key, runtimeRevision]);
   const ids = useMemo(() => JSON.parse(workspaceKey) as string[], [workspaceKey]);
-  // Each observer must acknowledge the cache handoff before using its rows.
-  const [context, setContext] = useState(() => indexContexts.get(client));
-  const sameHost = !context || context.host === host;
-  const sameIdentity = context?.scopeKey === scope.key;
-  const observedIds = enabled && indexEnabled && sameHost ? ids : [];
-  const lists = useQueries(
-    {
-      queries: observedIds.map((id) => sessionListOptions(client, id)),
-    },
+  const { scope, host, sameHost, sameScope, lists, records } = useWorkspaceSessionLists(
     client,
+    enabled && indexEnabled ? ids : [],
   );
-  const cached = lists.flatMap((query) => query.data ?? []);
-  const records = sortSessions(sameIdentity ? cached : cached.map(withoutCatalogReadScope));
+  const key = JSON.stringify([workspaceKey, scope.key, runtimeRevision]);
+  const observedIds = enabled && indexEnabled && sameHost ? ids : [];
   const statuses = useQueries(
     { queries: observedIds.map((id) => sessionStatusOptions(client, id)) },
     client,
@@ -92,46 +77,13 @@ export function useSessionCatalog(
       indexContexts.delete(client);
       return;
     }
-    const observeScope = () => {
-      // Scans belong to each observer, even when a sibling reset the cache.
+    const old = indexContexts.get(client);
+    if (!old || old.host !== host) indexContexts.set(client, { host, scanned: new Map() });
+    const stopScope = subscribeDesktopReadScope(() => {
+      // Scans are owned by each observer and may outlive a cancelled list read.
       controller.current?.abort();
       operation.current = undefined;
-      const scopeKey = desktopReadScope().key;
-      const old = indexContexts.get(client);
-      // Only the first subscriber invalidates shared queries. A sibling may
-      // already have started reads for the new account.
-      if (old && old.host === host && old.scopeKey === scopeKey) {
-        setContext(old);
-        return;
-      }
-      const current = {
-        host,
-        scopeKey,
-        scanned: old && old.host === host ? old.scanned : new Map<string, number>(),
-      };
-      indexContexts.set(client, current);
-      if (old) {
-        advanceSessionQueryGeneration(client);
-        void client.cancelQueries({ queryKey: homeKeys.continuationsRoot() });
-        if (old.host !== host) client.removeQueries({ queryKey: homeKeys.continuationsRoot() });
-      }
-      for (const query of client
-        .getQueryCache()
-        .findAll({ queryKey: homeKeys.continuationsRoot() })) {
-        const data = query.state.data;
-        // setData runs structural sharing against the old reader's values and
-        // restores its activity time. Reset only list data, not status queries.
-        const list = query.queryKey.length === homeKeys.continuationsRoot().length + 1;
-        query.setState({
-          ...(list && Array.isArray(data) ? { data: data.map(withoutCatalogReadScope) } : {}),
-          error: null,
-          status: data === undefined ? "pending" : "success",
-        });
-      }
-      setContext(current);
-    };
-    observeScope();
-    const stopScope = subscribeDesktopReadScope(observeScope);
+    });
     const resetRuntime = () => {
       advanceSessionQueryGeneration(client);
       controller.current?.abort();
@@ -287,7 +239,7 @@ export function useSessionCatalog(
         error: sync.variables?.key === key && !sync.isPending ? sync.data?.[id] : undefined,
         at: sync.submittedAt,
       },
-      ...(sameIdentity
+      ...(sameScope
         ? [statuses[index], lists[index]].map((query) => ({
             error: query?.error,
             at: query?.errorUpdatedAt ?? 0,
@@ -373,14 +325,7 @@ export function useSessionCatalog(
       : indexEnabled && sameHost
         ? mergeCatalogSessions(retained, records, [...incompleteSources, ...pendingSources])
         : emptySessions;
-  const safeSessions = mergeCatalogSessions(
-    baseline,
-    projected.map((session) =>
-      (scope.ready && sameIdentity) || !session.readState
-        ? session
-        : { ...session, readState: undefined },
-    ),
-  );
+  const safeSessions = mergeCatalogSessions(baseline, projected);
   const trustedUsable =
     indexEnabled &&
     sameHost &&

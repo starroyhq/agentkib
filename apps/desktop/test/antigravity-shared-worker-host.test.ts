@@ -422,6 +422,7 @@ function fixture(
       const file = path.join(slotDir, "conversations", id + ".db");
       renameSync(file, file + ".previous");
       copyFileSync(file + ".previous", file);
+      return () => renameSync(file + ".previous", file);
     },
     permission: (sessionId: string, id = 900n) => {
       const toolCall = {
@@ -1397,6 +1398,7 @@ async function expiredColdHistory() {
     late,
     pollNeighbor,
     verifyNeighbor,
+    lease,
     attempts,
     writes: () => targetWrites().slice(started),
   };
@@ -1555,6 +1557,130 @@ it.each([
     expect(attempts()).toEqual([]);
     expect(writes()).toEqual(["session/load"]);
   }
+  await verifyNeighbor();
+});
+
+it.each(["database", "lease", "writer", "dispatched"] as const)(
+  "keeps cold history fenced after the repair close confirms with a changed %s",
+  async (changed) => {
+    const {
+      f,
+      sessionId,
+      nativeId,
+      lease,
+      read,
+      late,
+      pollNeighbor,
+      verifyNeighbor,
+      attempts,
+      writes,
+    } = await expiredColdHistory();
+    late();
+    await pollNeighbor();
+    const held = f.holdNextClose();
+    const reading = read().catch((error: unknown) => error);
+    const confirm = await held;
+    let restore: (() => unknown) | undefined;
+    if (changed === "database") restore = f.replaceTrajectory(nativeId);
+    if (changed === "lease") {
+      if (lease?.state !== "active") throw new Error("fixture lease is not active");
+      expect(retireSharedSlotLease(f.web.dataDir, lease)).toBe(true);
+    }
+    if (changed === "writer") {
+      const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+      writer.mockResolvedValue("session-open-elsewhere");
+      restore = () => writer.mockResolvedValue(null);
+    }
+    if (changed === "dispatched") {
+      const request = randomUUID();
+      claimManagedCommand(f.web.dataDir, request, sessionId, "held after close", deviceId, {
+        operation: "send",
+      });
+      dispatchManagedCommand(f.web.dataDir, request);
+      restore = () =>
+        finishManagedCommand(f.web.dataDir, request, {
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+        });
+    }
+    confirm();
+    const first = await reading;
+    expect(first).toBeInstanceOf(Error);
+    for (let retry = 0; retry < 3; retry++) await expect(read()).rejects.toThrow();
+    expect(writes()).toEqual(["session/load", "session/close"]);
+    expect(attempts()).toEqual(["closed"]);
+    if (restore) {
+      restore();
+      await expect(read()).resolves.toMatchObject({
+        events: [{ kind: "agent-message", content: "Stored shared reply" }],
+      });
+      expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
+      expect(attempts()).toEqual(["closed"]);
+      await verifyNeighbor();
+    }
+  },
+);
+
+it("keeps the original source when a completed recovery load cannot write its cleanup close", async () => {
+  const { f, nativeId, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
+    await expiredColdHistory();
+  late();
+  await pollNeighbor();
+  const started = f.holdNextLoad();
+  const reading = read().catch((error: unknown) => error);
+  const loaded = await started;
+  const restore = f.replaceTrajectory(nativeId);
+  loaded();
+  expect(await reading).toBeInstanceOf(Error);
+  for (let retry = 0; retry < 3; retry++) await expect(read()).rejects.toThrow();
+  expect(writes()).toEqual(["session/load", "session/close", "session/load"]);
+  restore();
+  await expect(read()).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(writes()).toEqual([
+    "session/load",
+    "session/close",
+    "session/load",
+    "session/close",
+    "session/load",
+    "session/close",
+  ]);
+  expect(attempts()).toEqual(["closed"]);
+  await verifyNeighbor();
+});
+
+it("can retry an expired cold repair whose close never reached the wire", async () => {
+  const { f, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
+    await expiredColdHistory();
+  late();
+  await pollNeighbor();
+  const clock = vi.spyOn(performance, "now");
+  const reserve = AntigravityRecoveryLedger.prototype.reserve;
+  vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
+    this: AntigravityRecoveryLedger,
+    ...args: Parameters<typeof reserve>
+  ) {
+    const held = reserve.apply(this, args);
+    expect(held.status).toBe("reserved");
+    clock.mockReturnValue(performance.now() + 20_000);
+    return held;
+  });
+  let failure;
+  try {
+    failure = await read().catch((error: unknown) => error);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(writes()).toEqual(["session/load"]);
+  expect(failure).toMatchObject({ message: "operation-busy" });
+  expect(attempts()).toEqual(["not-started"]);
+  await expect(read()).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
+  expect(attempts()).toEqual(["closed"]);
   await verifyNeighbor();
 });
 

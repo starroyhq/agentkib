@@ -528,17 +528,18 @@ export class AntigravityAcp {
       Math.min(this.#deadline(), reservation?.deadline ?? Infinity),
     );
   }
-  expiredHistoryLoad(value: string, scope: string): AcpId | undefined {
+  expiredHistoryLoad(value: string, scope: string) {
     const load = this.#expiredHistory.get(value);
     if (!load) return;
+    const phase = this.#shared?.phase(value);
     if (
       load.scope !== scope ||
       !load.settled ||
-      this.#shared?.phase(value) !== "closing" ||
+      (phase !== "closing" && phase !== "closed" && phase !== "attached") ||
       this.#hasPending(value, "session/close")
     )
       throw new AcpUndispatchedError("session-unavailable");
-    return load.id;
+    return { id: load.id, phase };
   }
 
   finishHistoryCleanup(value: string, id: AcpId) {
@@ -553,8 +554,17 @@ export class AntigravityAcp {
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    recoveredLoad?: AcpId,
   ): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch, coldHistoryScope);
+    return this.#attach(
+      "session/load",
+      value,
+      cwd,
+      mcpServers,
+      beforeDispatch,
+      coldHistoryScope,
+      recoveredLoad,
+    );
   }
   resumeSession(
     value: string,
@@ -571,6 +581,7 @@ export class AntigravityAcp {
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    recoveredLoad?: AcpId,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -583,7 +594,7 @@ export class AntigravityAcp {
         phase === "closing" ||
         phase === "attaching" ||
         phase === "attached" ||
-        this.#expiredHistory.has(value)
+        this.#expiredHistory.get(value)?.id !== recoveredLoad
       )
         throw new AcpUndispatchedError("session-unavailable");
       if (phase === "detached") this.#checkSharedCapacity(this.#sharedCreatePending() ? 2 : 1);

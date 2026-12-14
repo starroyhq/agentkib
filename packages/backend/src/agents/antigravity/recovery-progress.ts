@@ -173,12 +173,16 @@ export async function withRecordedAntigravityRecovery<T>(
   throw unknown();
 }
 
-export type ColdHistoryRecovery = (
-  binding: ManagedBinding,
-  lease: SharedSlotLeaseHandle,
-  expiredLoad: AcpId,
-  close: (reserve: () => void, confirmedLate: () => void) => Promise<void>,
-) => Promise<void>;
+export type ColdHistoryRecovery = {
+  check(binding: ManagedBinding): void;
+  writable(): Promise<void>;
+  close(
+    binding: ManagedBinding,
+    lease: SharedSlotLeaseHandle,
+    expiredLoad: AcpId,
+    close: (reserve: () => void, confirmedLate: () => void) => Promise<void>,
+  ): Promise<void>;
+};
 
 export function recoverColdAntigravityHistory(
   host: RecoveryHost,
@@ -187,27 +191,26 @@ export function recoverColdAntigravityHistory(
     writable(): Promise<void>;
   },
 ): ColdHistoryRecovery {
-  return async (binding, lease, expiredLoad, close) => {
-    const check = () => {
-      if (guard.blocked(binding.sessionId)) throw new AcpUndispatchedError("session-busy");
-      if (
-        managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
-        hasPendingAntigravityRecovery(host, { binding })
-      )
-        throw new AcpUndispatchedError("control-outcome-unconfirmed");
-    };
-    check();
-    await guard.writable();
-    const settingsScope = `history-load:${lease.hostInstanceId}:${expiredLoad}`;
-    await withRecordedAntigravityRecovery(host, { binding, settingsScope }, async (writes) => {
-      await close(
-        () => {
-          check();
-          writes.reserveClose(lease);
-        },
-        () => writes.confirmLateClose(lease),
-      );
-      writes.confirmClose();
-    });
+  const check = (binding: ManagedBinding) => {
+    if (guard.blocked(binding.sessionId)) throw new AcpUndispatchedError("session-busy");
+    if (
+      managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
+      hasPendingAntigravityRecovery(host, { binding })
+    )
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  };
+  return {
+    check,
+    writable: guard.writable,
+    async close(binding, lease, expiredLoad, close) {
+      const settingsScope = `history-load:${lease.hostInstanceId}:${expiredLoad}`;
+      await withRecordedAntigravityRecovery(host, { binding, settingsScope }, async (writes) => {
+        await close(
+          () => writes.reserveClose(lease),
+          () => writes.confirmLateClose(lease),
+        );
+        writes.confirmClose();
+      });
+    },
   };
 }

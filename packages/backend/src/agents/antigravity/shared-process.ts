@@ -83,11 +83,15 @@ type HistoryRead = HistoryTarget & {
   beforeDispatch(): void;
   checkReplay?(): void;
   coldScope: string;
-  recover?(
-    lease: SharedSlotLeaseHandle,
-    expiredLoad: AcpId,
-    close: (verify: () => void, confirmedLate: () => void) => Promise<void>,
-  ): Promise<void>;
+  recovery?: {
+    check(): void;
+    writable(): Promise<void>;
+    close(
+      lease: SharedSlotLeaseHandle,
+      expiredLoad: AcpId,
+      close: (reserve: () => void, confirmedLate: () => void) => Promise<void>,
+    ): Promise<void>;
+  };
 };
 
 function historyKey(target: HistoryTarget) {
@@ -354,34 +358,49 @@ export class AntigravitySharedProcess {
       const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
       connection.refs.set(target.nativeId, reference);
       try {
-        const { nativeId, coldScope, beforeDispatch } = target;
-        let verify = verifyReplay;
+        const { nativeId, coldScope, recovery } = target;
         const expired = connection.client.expiredHistoryLoad(nativeId, coldScope);
-        if (expired !== undefined) {
-          if (!target.recover) throw unavailable();
-          await target.recover(connection.lease, expired, async (reserve, confirmedLate) => {
+        if (!expired)
+          return await this.#loadHistory(connection, nativeId, reference, verifyReplay, coldScope);
+        if (!recovery) throw unavailable();
+        const verify = () => {
+          verifyReplay();
+          if (
+            this.#current !== connection ||
+            connection.closing ||
+            connection.refs.get(nativeId) !== reference ||
+            !withSharedSlotReader(this.options.dataDir, (db) =>
+              sharedSlotLeaseMatches(db, connection.lease),
+            )
+          )
+            throw unavailable();
+          recovery.check();
+        };
+        const recheck = async () => {
+          verify();
+          await recovery.writable();
+          verify();
+        };
+        if (expired.phase === "closing") {
+          await recheck();
+          await recovery.close(connection.lease, expired.id, async (reserve, confirmedLate) => {
             connection.lateCloseChecks.set(nativeId, () => {
               if (connection !== this.#current || connection.closing) throw unavailable();
-              beforeDispatch();
               confirmedLate();
-              connection.client.finishHistoryCleanup(nativeId, expired);
             });
             try {
               await this.#request(connection, () =>
                 connection.client.closeSession(
                   nativeId,
                   () => {
-                    beforeDispatch();
+                    verify();
                     if (
-                      this.#current !== connection ||
-                      connection.closing ||
-                      connection.refs.get(nativeId) !== reference ||
-                      connection.client.expiredHistoryLoad(nativeId, coldScope) !== expired
+                      connection.client.expiredHistoryLoad(nativeId, coldScope)?.id !== expired.id
                     )
                       throw unavailable();
                     reserve();
                   },
-                  expired,
+                  expired.id,
                 ),
               );
               connection.lateCloseChecks.delete(nativeId);
@@ -391,19 +410,17 @@ export class AntigravitySharedProcess {
               throw error;
             }
           });
-          verify = () => {
-            verifyReplay();
-            if (
-              !withSharedSlotReader(this.options.dataDir, (db) =>
-                sharedSlotLeaseMatches(db, connection.lease),
-              )
-            )
-              throw unavailable();
-          };
-          // The close is settled and the same lease must still be active for the fresh read.
-          connection.client.finishHistoryCleanup(nativeId, expired);
+        } else if (expired.phase === "attached") {
+          // The earlier new load finished, but its cleanup could not write.
+          await recheck();
+          await this.#request(connection, () =>
+            connection.client.closeSession(nativeId, verify, expired.id),
+          );
         }
-        return await this.#loadHistory(connection, nativeId, reference, verify, coldScope);
+        return await this.#loadHistory(connection, nativeId, reference, verify, coldScope, {
+          id: expired.id,
+          recheck,
+        });
       } finally {
         this.#forget(connection, target.nativeId, reference);
       }
@@ -416,6 +433,7 @@ export class AntigravitySharedProcess {
     reference: Reference,
     verify?: () => void,
     coldScope?: string,
+    recovery?: { id: AcpId; recheck(): Promise<void> },
   ) {
     const updates: Record<string, unknown>[] = [];
     let bytes = 0;
@@ -427,10 +445,19 @@ export class AntigravitySharedProcess {
       else updates.push(event.update);
     };
     try {
+      if (recovery) await recovery.recheck();
       await this.#request(connection, () =>
-        connection.client.loadSession(id, reference.workspace, [], verify, coldScope),
+        connection.client.loadSession(id, reference.workspace, [], verify, coldScope, recovery?.id),
       );
-      await this.#request(connection, () => connection.client.closeSession(id, verify));
+      if (recovery) await recovery.recheck();
+      await this.#request(connection, () =>
+        connection.client.closeSession(id, verify, recovery?.id),
+      );
+      if (recovery) {
+        await recovery.recheck();
+        // Preserve the original scope across every retry until the whole read is verified.
+        connection.client.finishHistoryCleanup(id, recovery.id);
+      }
       if (rejected) throw unavailable();
       return updates;
     } finally {

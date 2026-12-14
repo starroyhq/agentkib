@@ -16,6 +16,7 @@ export type SendDraftContext = {
 };
 export type ComposerSendDraft = {
   hasContext: boolean;
+  canRetryAttachments?: (ids: readonly string[]) => boolean;
   snapshot: () => SendDraftContext;
   take: () => SendDraftContext;
   restore: (context: SendDraftContext) => boolean;
@@ -118,19 +119,16 @@ export function useOutcomeDrafts(
     });
   }, []);
 
-  const detach = useCallback(
-    (sessionId: string, requestId: string, acceptedAttachments?: readonly string[]) => {
-      // A reply from another visit can clean up its own attachments only.
-      if (acceptedAttachments) return recordDetached(sessionId, requestId, acceptedAttachments);
-      const draft = drafts.current.get(requestId);
-      if (!draft || !draft.text || messageValue.current === draft.text) setMessage("");
+  const settleDraft = useCallback(
+    (sessionId: string, requestId: string, draft: OutcomeDraftRecord) => {
+      if (messageValue.current === draft.text) setMessage("");
       const remaining = removeSettledHistoryReferences(
         historyReferencesValue.current,
-        draft?.historyReferences,
+        draft.historyReferences,
       );
       if (remaining) setHistoryReferences(remaining);
-      settleResources(draft?.resourceSelections);
-      recordDetached(sessionId, requestId, draft?.attachmentIds);
+      settleResources(draft.resourceSelections);
+      recordDetached(sessionId, requestId, draft.attachmentIds);
     },
     [
       messageValue,
@@ -140,6 +138,17 @@ export function useOutcomeDrafts(
       settleResources,
       recordDetached,
     ],
+  );
+
+  const detach = useCallback(
+    (sessionId: string, requestId: string, acceptedAttachments?: readonly string[]) => {
+      // A reply from another visit can clean up its own attachments only.
+      if (acceptedAttachments) return recordDetached(sessionId, requestId, acceptedAttachments);
+      const draft = drafts.current.get(requestId);
+      if (draft) settleDraft(sessionId, requestId, draft);
+      else setMessage("");
+    },
+    [recordDetached, settleDraft, setMessage],
   );
 
   const keep = useCallback(
@@ -223,6 +232,7 @@ export function useOutcomeDrafts(
     drafts,
     latestInput,
     detach,
+    settleDraft,
     keep,
     keepAction,
     prune,

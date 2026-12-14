@@ -687,6 +687,8 @@ export function SessionComposer({
     () =>
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
+        canRetryAttachments: (ids) =>
+          uploadPermission && ids.every((id) => uploads.some((item) => item.result?.id === id)),
         take: takeSendDraft,
         snapshot: snapshotSendDraft,
         restore: (context) => {

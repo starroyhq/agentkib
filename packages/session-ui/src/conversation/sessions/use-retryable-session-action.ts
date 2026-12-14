@@ -1,5 +1,6 @@
 import type { SessionAction, SessionActionBody } from "@agentkib/web-client";
 import { useCallback, useMemo, useRef, useState } from "react";
+import type { ComposerSendDraft } from "./outcome-drafts";
 import type { PendingControl } from "./pending-controls";
 import type { OutcomeDraftItems, ControlNotice, NotDispatchedReason } from "../../session-control";
 
@@ -14,6 +15,8 @@ export type RetryableSessionAction = {
   action: SessionAction;
   fields: RetryableSessionActionFields;
   draftItems?: OutcomeDraftItems;
+  // Keep the original upload and resource snapshot functions with the exact wire fields.
+  draft?: ComposerSendDraft;
 };
 
 export function isDraftBoundControl(source?: string) {
@@ -40,16 +43,12 @@ export function useRetryableSessionAction() {
       async runCurrent<T>(
         sessionId: string,
         generation: number,
-        run: (
-          action: SessionAction,
-          fields: RetryableSessionActionFields,
-          draftItems?: OutcomeDraftItems,
-        ) => Promise<T>,
+        run: (entry: RetryableSessionAction) => Promise<T>,
       ) {
         const entry = pendingRef.current;
         if (!entry || entry.sessionId !== sessionId || entry.generation !== generation)
           return undefined;
-        return run(entry.action, entry.fields, entry.draftItems);
+        return run(entry);
       },
     }),
     [],

@@ -63,6 +63,8 @@ import {
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
 import {
   isDraftBoundControl,
+  type RetryableSessionAction,
+  type RetryableSessionActionFields,
   useRetryableSessionAction,
   useControlNotice,
 } from "./use-retryable-session-action";
@@ -541,6 +543,7 @@ export function useSessionController<Words extends ControllerWords>(
     drafts: outcomeDrafts,
     latestInput,
     detach: detachOutcomeDraft,
+    settleDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
     prune: pruneOutcomeDrafts,
@@ -2218,14 +2221,11 @@ export function useSessionController<Words extends ControllerWords>(
   }
   async function runSessionAction(
     action: SessionAction,
-    fields: Omit<
-      Partial<SessionActionBody>,
-      "requestId" | "bootId" | "sessionId" | "expectedRevision"
-    > = {},
+    fields: RetryableSessionActionFields = {},
     draftItems?: OutcomeDraftItems,
     modelDraftMode?: DraftWrite,
+    retry?: RetryableSessionAction,
   ) {
-    const draftAtClick = sendDraftVersion.current?.draft;
     const modelDraftWrite = !!modelDraftMode;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
@@ -2258,6 +2258,8 @@ export function useSessionController<Words extends ControllerWords>(
     let requestId = crypto.randomUUID();
     const id = selected;
     const g = generation.current;
+    const draft = isSessionInputControl(action) ? sendDraftVersion.current?.draft : undefined;
+    const retryEntry = retry ?? { sessionId: id, generation: g, action, fields, draftItems, draft };
     const accessBinding = capabilityAccessBinding(access);
     const runtimeBootId = live.runtimeBootId;
     const sameVisit = () => generation.current === g && selection.current === id;
@@ -2331,7 +2333,7 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       try {
         return await sendAfterSteerTurn(control, fields, draftItems, message, {
-          draft: draftAtClick,
+          draft: retryEntry.draft,
           afterEventId: pageValue.current?.events.at(-1)?.id,
         });
       } finally {
@@ -2368,13 +2370,7 @@ export function useSessionController<Words extends ControllerWords>(
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
-          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
-            sessionId: id,
-            generation: g,
-            action,
-            fields,
-            draftItems,
-          });
+          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, retryEntry);
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
       }
@@ -2508,7 +2504,7 @@ export function useSessionController<Words extends ControllerWords>(
         rememberPending(scope, { requestId, sessionId: id, kind: action });
         if (isSessionInputControl(action))
           keepActionOutcomeDraft(id, requestId, scope, fields, draftItems, {
-            draft: draftAtClick,
+            draft: retryEntry.draft,
             message,
             keep: refusedSends.keep,
             afterEventId: page?.events.at(-1)?.id,
@@ -2542,17 +2538,14 @@ export function useSessionController<Words extends ControllerWords>(
         },
         currentQueueScope,
       );
+      // Removing the pending receipt also prunes its draft synchronously.
+      const acceptedDraft = outcomeDrafts.current.get(requestId);
       finishPending();
       if (queueAppend ? !stillCurrent() : generation.current !== g) return;
       if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       retryAction.clear();
       setNotice("accepted", undefined, action);
-      if (["steer", "queue-add"].includes(action)) {
-        settleResources(draftItems?.resourceSelections);
-        setHistoryReferences([]);
-        if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
-          setMessage("");
-      }
+      if (acceptedDraft) settleDraft(id, requestId, acceptedDraft);
       if (action === "delete") dropDeletedSession(id);
       else if (action === "fork" || isSessionInputControl(action)) void refresh(true);
       else await refresh(true);
@@ -2564,7 +2557,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields, draftItems });
+        retryAction.sync(!!refusal, retryEntry);
         setNotice(refusal ? "notDispatched" : "uncertain", reason, action, requestId);
         setControlReady(false);
         refreshRequired.current = true;
@@ -2874,7 +2867,16 @@ export function useSessionController<Words extends ControllerWords>(
           }),
     canRetryNotDispatchedAction,
     retryNotDispatchedAction: () =>
-      retryAction.runCurrent(selection.current, generation.current, runSessionAction),
+      retryAction.runCurrent(selection.current, generation.current, async (entry) => {
+        const { action, fields, draftItems } = entry;
+        const ids = fields.attachmentIds;
+        if (ids?.length && !sendDraftVersion.current?.draft?.canRetryAttachments?.(ids)) {
+          retryAction.clear();
+          setNotice("notDispatched", "attachment-unavailable", action);
+          return;
+        }
+        return runSessionAction(action, fields, draftItems, undefined, entry);
+      }),
     dropDeletedSession,
     eventAddress: (id: string) => nativeCoverage.current.addresses?.address(id) ?? id,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>

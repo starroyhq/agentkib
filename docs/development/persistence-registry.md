@@ -108,6 +108,10 @@ macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供
 
 `claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
 
+从 0.39.3 起，Devin 和 Antigravity 的 `serial-session-queue:` 作用域继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 是可选的单段文字和一至十个 `acpAttachment` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`，不复制文件内容或文件路径。沿用 `profile/web/attachments/` 下的原文件、`index.json` 和 `requests.json`。请求关联按原设备、会话与入队请求号保留，派发尝试号变更不替换关联。确认撤回待发项或派发结算后可解除占用。暂停、拒派、结果未知和重启均不解除占用。未知项不自动重发。
+
+升级无需迁移。回滚前优先发完或撤回带附件的待发项，结果未知时先核对原会话。降至 0.39.2 时，未派发的项在重启后暂停。旧版能识别附件标记和撤回操作，但队列预览可能为空，手动恢复仍可把整份输入交给 ACP。旧版不负责结清这类附件占用。保留附件目录和队列库，回升后由原请求回执核对结算，不手工删除文件或重建消息。
+
 P31 的人工停止沿用同一行的 `paused`、`reason: "cancelled"` 和可选的 `userScheduleStopped`。仍有更强的暂停原因时保留原因。旧宿主能读取暂停并用原有操作解除。新版读取到旧宿主已解除的记录时清掉遗留停止标记。
 
 托管 Codex 沿用 `serial-session-queue:` 作用域和现有 v1 工作项。原始请求号用于核对入队受理，独立派发号绑定原生用户项；原生写入前将工作项置为已派发，结果未知时保留原尝试号。旧宿主忽略 Codex 的串行队列作用域。回升后先核对原生状态，再按已有恢复规则处理保留的工作项。

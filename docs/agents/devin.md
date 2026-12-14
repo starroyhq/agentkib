@@ -41,7 +41,7 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 - **模型**：桌面首页和已有会话使用 `devin models list --format json` 提供的家族、名称和规格。每轮以 ACP `configOptions` 核对实际模型和档位。切换模型家族时优先使用 ACP 声明的默认选项。如果同时提供标准和优先选项但未指定默认值，AgentKib 会在能唯一识别标准入口时选用它，再设置推理强度。例如 SWE-2.1 Max 使用 `swe-2-1-medium` 和独立的 `thought_level=max`。无法确定时保留输入并提示重新选择。旧保存项里的组合值按目录识别并拆成 ACP 实际提供的模型和档位。已有会话的改动从下一轮生效。没有登录时列表为空，沿用 Devin 的默认配置。列表缓存 10 分钟。
 - **环境**：Devin 给 ACP 宿主（例如 Devin Desktop）下的进程设置 `ACP_BACKEND`，继承了它的 CLI 会不用自己的登录。AgentKib 启动 `devin` 时去掉这个变量。
 - **上下文用量**：已有会话复用上下文圆环。详情中的模型上限取自目录的 `max_context_tokens`。如果当前会话主链保存了同一模型变体的最近一次请求用量，可以显示该次请求的输入 token 和比例，并标明是历史记录。未找到匹配记录时，详情只显示已知的模型上限。日／周账户额度独立计算。
-- **附件限制**：空闲 ACP 会话按原生协商支持图片和文件。普通文件使用 Markdown 链接，并按协商提供资源内容或链接。内嵌内容合计上限 600 KiB；新建会话首条消息和待发队列仍用文字。
+- **附件与排队**。已有会话可按当前 ACP 连接支持的类型上传图片和文件。桌面和配对 Web 在本轮运行时发送，附件随消息一起排队。待发时可以撤回，修改需撤回后重新添加。派发前会再次核对授权、文件和连接能力。校验失败会保留消息，不会只发文字。普通文件使用 Markdown 链接，并按协商提供资源内容或链接。内嵌内容合计上限 600 KiB。新建会话的首条消息仍只接收文字。
 - **回执**：新建、发送和停止都写入受控命令台账，结果不明时不会重复执行。新建要等 Devin 把会话写入会话库才返回会话 ID（最多 2 分钟）；超时视为结果不明，由回执核对。
 - **运行中的一轮**：会话目录里标为“在 AgentKib 中运行”，首页的“进行中”、菜单栏的计数和手机的实时活动都算它。退出 AgentKib 会结束这一轮的 `devin acp`，所以退出确认里会列出它。AgentKib 新建的会话第一轮就算在内。
 - **一轮的结果**：Devin 的会话库不记一轮在哪里结束，所以 AgentKib 在它运行的每一轮结束时，自己记下结果（完成、失败或被停止）作为已读状态，指向这一轮的提问和 Devin 的回答。之后和 Codex、Claude Code 会话一样：首页的“待查看”里有它，手机收到一轮结束的提醒，在桌面、Web 或手机上读到这条回答就标为已读。在 Devin Desktop 或终端里运行的轮次没有结果；AgentKib 没运行过任何一轮的会话没有待查看的内容。
@@ -86,7 +86,7 @@ AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 Age
 
 ## 源码与验证
 
-[Devin 会话 Provider](../../packages/backend/src/agents/devin/session-provider.ts)对接新建、发送、停止、设置和实时状态。[历史读取](../../packages/backend/src/agents/devin/history-reader.ts)、[已读状态](../../packages/backend/src/agents/devin/read-state-provider.ts)和[交接来源](../../packages/backend/src/agents/devin/handoff-provider.ts)与执行入口分开。待发文字由 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)交给下一轮 ACP 会话。执行期间、两轮之间仍有待发项时，新输入的文字排到队尾。项目 Agent 收到的 Worker 汇报也遵循这个顺序，只有队尾仍是原汇报时才能合并。队列暂停期间，输入的文字会保留到恢复后发送。
+[Devin 会话 Provider](../../packages/backend/src/agents/devin/session-provider.ts)对接新建、发送、停止、设置和实时状态。[历史读取](../../packages/backend/src/agents/devin/history-reader.ts)、[已读状态](../../packages/backend/src/agents/devin/read-state-provider.ts)和[交接来源](../../packages/backend/src/agents/devin/handoff-provider.ts)与执行入口分开。待发文字由 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)交给下一轮 ACP 会话。执行期间、两轮之间仍有待发项时，新输入的文字排到队尾。项目 Agent 收到的 Worker 汇报也遵循这个顺序，只有队尾仍是原汇报时才能合并。队列暂停期间，已入队的消息会保留到恢复后发送。
 
 桌面和 Web 的输入框显示当前轮次的操作。执行中留空可以停止，输入文字可以加入待发队列。轮次结束且队列清空后恢复普通发送。
 

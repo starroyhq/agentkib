@@ -58,7 +58,7 @@ import {
   closeBoundAntigravityRunners,
   connectAntigravityWithLease,
 } from "./session-lease";
-import { projectAntigravityQuery } from "./control-capabilities";
+import { antigravityLiveState, projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
@@ -645,34 +645,25 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           cached?.runner.snapshot().status === "outcome-unknown" ||
           managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
         const current = readableRunner(cached, target);
-        const snapshot = current?.snapshot() ?? {
-          executionMode: "acp-managed",
-          status: "idle",
-          revision: this.#inactiveRevision(sessionId, cached),
-          turnId: null,
-          sendEnabled: true,
-          stopEnabled: false,
-          approvals: [],
-          reason: null,
-        };
-        const promptAttachments =
-          attachments && !unknown && snapshot.status === "idle" && snapshot.sendEnabled === true
-            ? current
-              ? current.client.compatibility?.promptAttachments
-              : await this.#options.probeAttachments(executable, Boolean(target.binding?.slotId))
-            : undefined;
+        const { snapshot, canAttach } = antigravityLiveState(current, {
+          inactiveRevision: () => this.#inactiveRevision(sessionId, cached),
+          supervision,
+          unknown,
+          currentLaunch: cached?.launchRevision === this.host.launchRevision?.(),
+        });
+        let promptAttachments: AcpPromptAttachmentSupport | undefined;
+        if (attachments && canAttach) {
+          if (current) promptAttachments = current.client.compatibility?.promptAttachments;
+          // Losing the active transport must not turn a running draft into an idle probe.
+          else if (!cached?.runner.policyActiveTurn)
+            promptAttachments = await this.#options.probeAttachments(
+              executable,
+              Boolean(target.binding?.slotId),
+            );
+        }
         return {
           ...snapshot,
           ...(promptAttachments && { promptAttachments }),
-          ...(supervision && !unknown ? current?.workerObservation() : undefined),
-          ...(unknown
-            ? {
-                status: "outcome-unknown",
-                sendEnabled: false,
-                stopEnabled: false,
-                reason: "control-outcome-unconfirmed",
-              }
-            : {}),
           sessionId,
           runtimeBootId: this.host.runtimeBootId,
           // Restricted devices may control sessions in their workspaces only.

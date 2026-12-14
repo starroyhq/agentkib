@@ -1558,7 +1558,7 @@ export class TypeScriptBackend {
           ? await this.#claudeManaged.receipt(nativeReceipt, deviceId)
           : nativeReceipt;
         this.#settleApprovalAuditReceipt(result, deviceId);
-        return result;
+        return this.#webRead?.serialQueueReceipt(result) ?? result;
       })();
     }
     if (isSessionMethod(method)) return this.#routeSession(method, params);

@@ -797,34 +797,34 @@ export class WebReadRequests {
     });
   }
 
-  managedQuery(value: unknown) {
-    return this.#runOperation(() => this.#managedQuery(value));
+  serialQueueReceipt(value: unknown) {
+    return this.#serialQueue.receipt(value);
   }
 
-  async #managedQuery(value: unknown) {
-    const request = managedQuerySchema.parse(value);
-    const provider = this.#sessionProviderForSession(request.sessionId);
-    if (!provider) throw new Error("unsupported-session-provider");
-    const result = await provider.query(request);
-    if (
-      request.operation !== "capabilities" ||
-      !isObject(result) ||
-      result.status === "unsupported" ||
-      !this.#serialQueueTarget(request.sessionId)
-    )
-      return result;
-    return {
-      ...result,
-      features: {
-        ...(isObject(result.features) ? result.features : {}),
-        ...(await this.#serialQueue.features(
-          request.sessionId,
-          result,
-          request.experimentalEnabled === true,
-          provider !== this.dshProvider,
-        )),
-      },
-    };
+  managedQuery(value: unknown) {
+    return this.#runOperation(async () => {
+      const request = managedQuerySchema.parse(value);
+      const provider = this.#sessionProviderForSession(request.sessionId);
+      if (!provider) throw new Error("unsupported-session-provider");
+      const result = await provider.query(request);
+      if (
+        request.operation !== "capabilities" ||
+        !isObject(result) ||
+        result.status === "unsupported" ||
+        !this.#serialQueueTarget(request.sessionId)
+      )
+        return result;
+      const queue = this.#serialQueue.features(
+        request.sessionId,
+        result,
+        request.experimentalEnabled === true,
+        provider !== this.dshProvider,
+      );
+      return {
+        ...result,
+        features: { ...(isObject(result.features) ? result.features : {}), ...queue },
+      };
+    });
   }
 
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */

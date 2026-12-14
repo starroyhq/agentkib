@@ -313,6 +313,162 @@ function codexReports(
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  it.each(["devin", "antigravity"] as const)(
+    "keeps %s upload references over pause and restart without exposing them or accepting edits",
+    async (agent) => {
+      const f = await fixture(agent);
+      const kinds = { image: true, files: false };
+      const live = { features: { attachments: { available: true, attachmentKinds: kinds } } };
+      expect(f.queue.features(f.sessionId, live, true)["queue-add"]).toMatchObject({
+        attachmentKinds: kinds,
+      });
+      expect(f.queue.features(f.sessionId, live, false)["queue-add"]).not.toHaveProperty(
+        "attachmentKinds",
+      );
+      expect(f.queue.features(f.sessionId, {}, true)["queue-add"]).not.toHaveProperty(
+        "attachmentKinds",
+      );
+      const file = {
+        type: "acpAttachment",
+        id: randomUUID(),
+        name: "example.png",
+        mime: "image/png",
+        size: 12,
+        version: "a".repeat(64),
+      };
+      const input = [{ type: "text", text: "draft" }, file];
+      for (const invalid of [
+        [{ ...file, path: "/private/unsafe" }],
+        [file, file],
+        [{ ...file, version: "" }],
+      ]) {
+        await expect(f.control()("queue-add", { input: invalid })).rejects.toThrow();
+      }
+      await f.control()("queue-add", { input });
+      const key = f.queue.scope(f.sessionId)!.key;
+      expect(f.queue.stateStore.peek(key)?.work.map((row) => row.input)).toEqual([input]);
+      const item = f.queue.list(f.sessionId).data[0]!;
+      expect(item).toMatchObject({
+        hasAttachments: true,
+        text: "draft",
+        input: [input[0], { type: "image" }],
+        actions: { update: { available: false }, delete: { available: true } },
+      });
+      expect(JSON.stringify(item)).not.toContain(file.id);
+      expect(
+        await f.control()("queue-update", { queuedSubmissionId: item.id, text: "edited" }),
+      ).toMatchObject({ accepted: false });
+      expect(f.queue.stateStore.peek(key)?.settledRequests).toEqual([]);
+      await f.control()("queue-pause");
+      const reopened = f.open("new-boot");
+      expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+      await f.control(reopened)("queue-resume");
+      f.send.mockImplementationOnce(async (request, dispatch) => {
+        dispatch();
+        f.requests.push(request);
+        return { accepted: false, controlOutcome: "unknown" };
+      });
+      await reopened.schedule(await f.prepare(reopened));
+      expect(f.requests).toMatchObject([{ input }]);
+      const next = f.open("next-boot");
+      expect(next.list(f.sessionId)).toMatchObject({
+        paused: true,
+        data: [{ id: item.id, status: "unknown", hasAttachments: true }],
+      });
+      expect(await next.scheduleList()).toMatchObject([{ next: null }]);
+      expect(f.send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["queue-add", "send"] as const)(
+    "ties %s attachment settlement to its original device and request, across dispatch attempts",
+    async (operation) => {
+      const f = await fixture();
+      const deviceId = "device-a";
+      const input = [
+        {
+          type: "acpAttachment",
+          id: randomUUID(),
+          name: "note.txt",
+          mime: "text/plain",
+          size: 3,
+          version: "c".repeat(64),
+        },
+      ];
+      const read = (requestId: string, device = deviceId) =>
+        f.queue.receipt(readControlReceipt(f.directory, { requestId, deviceId: device }));
+      async function enqueue() {
+        const requestId = randomUUID();
+        if (operation === "send") {
+          f.live({ status: "running", sendEnabled: false });
+          await f.queue.tryQueueAcpSend(
+            {
+              operation,
+              requestId,
+              deviceId,
+              input,
+              sessionId: f.sessionId,
+              runtimeBootId: "boot",
+              expectedRevision: 4,
+              experimentalEnabled: true,
+            },
+            requestId,
+          );
+          f.live({ status: "idle", sendEnabled: true });
+        } else await f.control()("queue-add", { input, requestId });
+        expect(read(requestId)).toMatchObject({ found: true, completionObserved: false });
+        return requestId;
+      }
+      const cancelled = await enqueue();
+      const pending = await enqueue();
+      const [first] = f.queue.list(f.sessionId).data;
+      await f.control()("queue-delete", { queuedSubmissionId: first!.id });
+      expect(read(cancelled)).toMatchObject({ completionObserved: true });
+      expect(read(pending)).toMatchObject({ completionObserved: false });
+      const prepared = await f.prepare();
+      expect(prepared.requestId).not.toBe(pending);
+      await f.queue.schedule(prepared);
+      expect(read(pending, "device-b")).toMatchObject({ found: false });
+      expect(read(pending)).toMatchObject({ completionObserved: true });
+      expect(f.requests).toMatchObject([{ input }]);
+    },
+  );
+
+  it.each(["missing", "malformed", "lost-flag"])(
+    "retains a queued attachment with %s evidence instead of silently sending text",
+    async (fault) => {
+      const f = await fixture();
+      const file = {
+        type: "acpAttachment",
+        id: randomUUID(),
+        name: "original.txt",
+        mime: "text/plain",
+        size: 3,
+        version: "c".repeat(64),
+      };
+      const text = { type: "text", text: "must not be sent alone" };
+      await f.control()("queue-add", { input: [text, file] });
+      const key = f.queue.scope(f.sessionId)!.key;
+      f.queue.stateStore.update(key, (state) => {
+        const work = state.work[0]!;
+        if (fault === "lost-flag") work.requiresAttachments = false;
+        else work.input = fault === "missing" ? text.text : [text, { ...file, version: "" }];
+      });
+      const prepared = await f.prepare();
+      expect(await f.queue.schedule(prepared)).toMatchObject({
+        controlOutcome: "not-dispatched",
+        reason: "invalid_attachments",
+      });
+      expect(f.requests).toEqual([]);
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: true,
+        data: [
+          { id: prepared.itemId, status: "pending", actions: { delete: { available: true } } },
+        ],
+      });
+    },
+  );
+
   const unknownCodexAttempt = { reconcile: async () => ({ outcome: "unknown" as const }) };
 
   it.each([

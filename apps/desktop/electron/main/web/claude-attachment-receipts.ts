@@ -1,4 +1,7 @@
 import type { AttachmentStore } from "./attachments";
+import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
+import { snapshotField } from "./catalog-stream";
+import { correlatedControlOutcome } from "./conversation-transport";
 
 /** Validate the original semantic input without re-opening files already eligible for deletion. */
 export async function replayClaudeAttachments(
@@ -44,22 +47,85 @@ export async function replayClaudeAttachments(
   };
 }
 
+/** A direct ACP send consumes its input at admission. A queue ack only reserves a later turn. */
+export function serialAttachmentResult(
+  operation: unknown,
+  ack: unknown,
+  requestId: string,
+  sessionId: string,
+  runtimeBootId: unknown,
+) {
+  if (operation !== "send" && operation !== "queue-add") return;
+  const outcome = correlatedControlOutcome(ack, requestId, sessionId, runtimeBootId);
+  const completed = snapshotField(ack, "completed");
+  const submission = snapshotField(ack, "queuedSubmission");
+  const status = snapshotField(ack, "status");
+  if (
+    outcome === "not-dispatched" &&
+    completed === false &&
+    submission === undefined &&
+    status === undefined
+  )
+    return outcome;
+  if (outcome !== "accepted") return;
+  if (
+    operation === "send" &&
+    submission === undefined &&
+    status === undefined &&
+    completed === false &&
+    snapshotField(ack, "controlOutcome") === undefined
+  )
+    return "direct";
+  const id = snapshotField(submission, "id");
+  const origin = snapshotField(submission, "clientUserMessageId");
+  if (typeof id !== "string" || !id || (origin !== undefined && origin !== requestId)) return;
+  if (
+    operation === "send"
+      ? id === requestId && status === "queued"
+      : status === undefined || status === "queued"
+  )
+    return "queued";
+}
+
+function serialAttachmentSettled(
+  result: Record<string, unknown>,
+  requestId: string,
+  sessionId: string,
+) {
+  const outcome = serialAttachmentResult(
+    result.operation,
+    result.ack,
+    requestId,
+    sessionId,
+    result.runtimeBootId,
+  );
+  if (result.status === "not-dispatched") return outcome === "not-dispatched";
+  return (
+    result.status === "accepted" &&
+    (outcome === "direct" || (outcome === "queued" && result.completionObserved === true))
+  );
+}
+
 /** A generic idle snapshot is not evidence that a particular input finished. */
 export async function settleClaudeAttachments(
   store: AttachmentStore,
   receipt: (params: { requestId: string; deviceId: string }) => Promise<unknown>,
   sessionId: string,
+  serial?: { target?: { deviceId: string; attachmentId: string } },
 ): Promise<boolean> {
   let complete = true;
-  for (const pending of await store.pendingRequests(sessionId)) {
+  for (const pending of await store.pendingRequests(sessionId, serial?.target)) {
     const value = await receipt(pending);
     const result = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
     if (
       result?.found === true &&
       result.sessionId === sessionId &&
       result.requestId === pending.requestId &&
-      (result.status === "not-dispatched" ||
-        (result.status === "accepted" && result.completionObserved === true))
+      (isSerialQueueMode(result.executionMode)
+        ? serialAttachmentSettled(result, pending.requestId, sessionId)
+        : !serial &&
+          (result.status === "not-dispatched" ||
+            (result.status === "accepted" && result.completionObserved === true)))
     ) {
       await store.settle(pending.deviceId, sessionId, pending.requestId);
     } else complete = false;

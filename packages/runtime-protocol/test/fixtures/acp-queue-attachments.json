@@ -1,0 +1,67 @@
+{
+  "filesOnly": {
+    "capabilities": {
+      "sessionId": "fixture-devin",
+      "executionMode": "devin-print",
+      "status": "running",
+      "features": {
+        "send": { "available": false, "reason": "session-busy" },
+        "attachments": { "available": true, "attachmentKinds": { "image": false, "files": true } },
+        "queue-add": { "available": true, "attachmentKinds": { "image": false, "files": true } }
+      }
+    },
+    "uploads": [
+      { "id": "00000000-0000-4000-8000-000000000001", "mime": "image/png" },
+      { "id": "00000000-0000-4000-8000-000000000002", "mime": "text/plain" }
+    ],
+    "queueAdd": {
+      "operation": "queue-add",
+      "bootId": "fixture-boot",
+      "sessionId": "fixture-devin",
+      "requestId": "00000000-0000-4000-8000-000000000003",
+      "expectedRevision": 3,
+      "text": "Compare the screenshot with the notes.",
+      "attachmentIds": [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002"
+      ]
+    },
+    "queue": {
+      "sessionId": "fixture-devin",
+      "paused": false,
+      "requiresResume": false,
+      "data": [
+        {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "status": "pending",
+          "text": "Compare the screenshot with the notes.",
+          "hasAttachments": true,
+          "actions": {
+            "update": { "available": false, "reason": "queue-item-unavailable" },
+            "delete": { "available": true }
+          }
+        }
+      ]
+    }
+  },
+  "imageOnly": {
+    "sessionId": "fixture-antigravity",
+    "executionMode": "acp-managed",
+    "status": "running",
+    "features": {
+      "send": { "available": false, "reason": "session-busy" },
+      "attachments": { "available": true, "attachmentKinds": { "image": true, "files": false } },
+      "queue-add": { "available": true, "attachmentKinds": { "image": true, "files": false } }
+    }
+  },
+  "olderHost": {
+    "sessionId": "fixture-devin",
+    "executionMode": "devin-print",
+    "status": "idle",
+    "features": {
+      "send": { "available": true },
+      "attachments": { "available": true, "attachmentKinds": { "image": true, "files": true } },
+      "queue-add": { "available": true }
+    }
+  }
+}

@@ -14,7 +14,6 @@ import {
   sessionProviderDeclaration,
   sessionMessageFits,
   type RemoteErrorCode,
-  type SessionAttachmentKinds,
 } from "@agentkib/runtime-protocol";
 import {
   isSerialQueueMode,
@@ -24,9 +23,7 @@ import {
   type HostControlValidationResult,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
-import type { AttachmentFormat } from "./attachments";
+import { serialAttachmentResult, settleClaudeAttachments } from "./claude-attachment-receipts";
 import {
   dispatchClaude,
   settingsWriteStateRequest,
@@ -48,6 +45,7 @@ import { continuationPreflightReason } from "./continuation-reason";
 import {
   canDeleteOwnerWait,
   codexPermission,
+  serialQueueAttachmentKinds,
   isCodexMode,
   sessionDeleteRequiresManage,
   type QueueEntry,
@@ -84,36 +82,16 @@ import {
   releaseDispatch,
   trackOutcome,
 } from "./local-desktop";
-import { registeredWorkspaces } from "./server-lifecycle";
+import {
+  attachmentInputFormat,
+  prepareControlAttachments,
+  assertQueueAttachmentGrant,
+  assertNoPriorAttachment,
+  replayQueuedAttachments,
+  type AttachmentAvailability,
+} from "./session-attachments";
 import { projectSettings, resolveContextResources } from "./session-projection";
 import type { WebAccessService } from "./service";
-
-/**
- * The form each executor takes attachments in, by execution mode. Whether a session takes them
- * now is its `attachments` capability; a mode missing here takes none.
- */
-export const ATTACHMENT_FORMATS: Readonly<Record<string, AttachmentFormat>> = {
-  "codex-managed": "codex",
-  "codex-follower": "codex",
-  "claude-managed": "claude",
-  "claude-follower": "claude-terminal",
-  "dsh-follower": "dsh",
-  "devin-print": "acp",
-  "acp-managed": "acp",
-};
-
-export type AttachmentAvailability = {
-  available: boolean;
-  reason?: string;
-  attachmentKinds?: SessionAttachmentKinds;
-};
-
-export function attachmentInputFormat(
-  format: AttachmentFormat | undefined,
-  feature: AttachmentAvailability | undefined,
-): AttachmentFormat | undefined {
-  return format === "dsh" && feature?.attachmentKinds?.image === false ? "link" : format;
-}
 
 function settingsNeedFullAccess(body: Record<string, unknown>, acpManaged: boolean): boolean {
   return (
@@ -184,6 +162,7 @@ export async function admitSessionAction(
   }
   const permission = lanQueueDelete ? "send" : codexPermission(operation);
   const device = svc.grant(hash, permission);
+  const grantStamp = svc.grantStamp(hash);
   if (operation.startsWith("goal-")) svc.fullAccess(hash);
   if (operation === "fork") svc.grant(hash, REMOTE_CAPABILITIES.device.organize);
   const sessionId = svc.field(body.sessionId);
@@ -202,6 +181,8 @@ export async function admitSessionAction(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historyReferencesNotSupported);
   const replay = await readSessionActionReceipt(svc, {
     hash,
+    device,
+    grantStamp,
     operation,
     body,
     control,
@@ -270,6 +251,7 @@ export async function admitSessionAction(
     throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
   const admission: ActionAdmission = {
     hash,
+    grantStamp,
     operation,
     body,
     control,
@@ -345,6 +327,8 @@ async function readSessionActionReceipt(
   input: Pick<
     ActionAdmission,
     | "hash"
+    | "device"
+    | "grantStamp"
     | "operation"
     | "body"
     | "control"
@@ -359,6 +343,28 @@ async function readSessionActionReceipt(
   const prior = await svc.controlReceipt(requestId, svc.grant(hash, permission).id, control);
   svc.grant(hash, permission);
   const publicInputHash = generic ? managedActionInputHash(operation, body) : undefined;
+  if (
+    generic &&
+    operation === "queue-add" &&
+    prior?.found === true &&
+    isSerialQueueMode(prior.executionMode)
+  ) {
+    const ack = await replayQueuedAttachments(svc, prior, {
+      hash,
+      stamp: input.grantStamp,
+      deviceId: input.device.id,
+      sessionId,
+      requestId,
+      operation,
+      body,
+      control,
+      publicInputHash,
+    });
+    if (ack) {
+      settleOutcome(svc, sessionId, requestId);
+      return { ack };
+    }
+  }
   if (generic && prior?.found === true && typeof prior.publicInputHash === "string") {
     await codexScope(svc, sessionId, hash, false);
     if (body.attachmentIds !== undefined) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
@@ -447,63 +453,6 @@ async function validateSessionAction(
   return result.result;
 }
 
-export async function terminalAttachmentInput(
-  svc: WebAccessService,
-  hash: string,
-  workspaceId: string,
-  input: {
-    deviceId: string;
-    sessionId: string;
-    ids: unknown;
-    text: string;
-    requestId: string;
-    limitBytes: number;
-  },
-) {
-  // Resolve the bound session's own root, which can be below the registered workspace.
-  const context = (await svc.runtime({
-    operation: "context",
-    sessionId: input.sessionId,
-    experimentalEnabled: true,
-  })) as { available?: boolean; cwd?: string; executionMode?: string };
-  if (
-    context?.available !== true ||
-    context.executionMode !== "claude-follower" ||
-    typeof context.cwd !== "string" ||
-    !isAbsolute(context.cwd)
-  )
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
-  const workspace = (await registeredWorkspaces(svc)).find(({ id }) => id === workspaceId);
-  if (!workspace) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const [root, cwd] = await Promise.all([
-    realpath(workspace.path).catch(() => undefined),
-    realpath(context.cwd).catch(() => undefined),
-  ]);
-  if (!root || !cwd || cwd !== context.cwd)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
-  const within = relative(root, cwd);
-  if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
-  if (
-    device.id !== input.deviceId ||
-    !(await svc.workspaceAllowed(workspaceId, device)) ||
-    device !== svc.grant(hash, REMOTE_CAPABILITIES.device.attachments)
-  )
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  return [
-    await svc.attachmentStore.inputForTerminal(
-      input.deviceId,
-      input.sessionId,
-      input.ids,
-      input.text,
-      cwd,
-      input.requestId,
-      input.limitBytes,
-    ),
-  ];
-}
-
 async function prepareSessionAction(
   svc: WebAccessService,
   admission: ActionAdmission,
@@ -549,7 +498,27 @@ async function prepareSessionAction(
     ? { available: true }
     : await validateSessionAction(svc, admission, capabilities.executionMode);
   if (policy.requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
+  const serialAdd = operation === "queue-add" && isSerialQueueMode(capabilities.executionMode);
+  const queueKinds =
+    serialAdd && body.attachmentIds !== undefined
+      ? serialQueueAttachmentKinds(capabilities.features)
+      : undefined;
+  if (serialAdd) {
+    await assertNoPriorAttachment(svc, device.id, sessionId, requestId, admission.control);
+    if (
+      body.resourceIds !== undefined ||
+      body.historyReferences !== undefined ||
+      (body.attachmentIds !== undefined && !queueKinds)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable);
+    if (queueKinds) {
+      assertQueueAttachmentGrant(svc, hash, device.id, admission.grantStamp);
+      if (!Array.isArray(body.attachmentIds) || !body.attachmentIds.length)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAttachments);
+    }
+  }
   if (
+    !serialAdd &&
     policy.textOnlyQueue &&
     (body.attachmentIds !== undefined || body.historyReferences !== undefined)
   )
@@ -661,46 +630,31 @@ async function prepareSessionAction(
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
     if (hasAttachments) {
       svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
-      const format = attachmentInputFormat(policy.inputFormat, capabilities.features?.attachments);
+      if (queueKinds && snapshot.executionMode !== capabilities.executionMode)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+      if (queueKinds && snapshot.workspaceId !== admission.workspaceId)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      const format = queueKinds
+        ? "acp"
+        : attachmentInputFormat(policy.inputFormat, capabilities.features?.attachments);
       if (capabilities.features?.attachments?.available !== true || !format)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
-      if (format === "claude-terminal") {
-        if (snapshot.executionMode !== "claude-follower")
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-        const alreadyPinned = (await svc.attachmentStore.pendingRequests(sessionId)).some(
-          (item) => item.deviceId === device.id && item.requestId === requestId,
-        );
-        params.input = await terminalAttachmentInput(svc, hash, admission.workspaceId, {
-          deviceId: device.id,
-          sessionId,
-          ids: body.attachmentIds,
-          text,
-          requestId,
-          limitBytes,
-        });
-        dispatch.terminalAttachments = true;
-        if (!alreadyPinned) dispatch.newlyPinnedDevice = device.id;
-      } else if (format === "claude") {
-        params.input = await svc.attachmentStore.inputForAgent(
-          device.id,
-          sessionId,
-          body.attachmentIds,
-          text,
-          format,
-          requestId,
-          limitBytes,
-        );
-        if (prior?.found !== true) dispatch.newlyPinnedDevice = device.id;
-      } else {
-        params.input = await svc.attachmentStore.input(
-          device.id,
-          sessionId,
-          body.attachmentIds,
-          text,
-          format,
-          limitBytes,
-        );
-      }
+      if (format === "claude-terminal" && snapshot.executionMode !== "claude-follower")
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+      const prepared = await prepareControlAttachments(svc, hash, admission.workspaceId, {
+        deviceId: device.id,
+        sessionId,
+        ids: body.attachmentIds,
+        text,
+        requestId,
+        limitBytes,
+        format,
+        queueKinds,
+        priorClaudeRequest: format === "claude" ? prior?.found === true : undefined,
+      });
+      params.input = prepared.input;
+      if (format === "claude-terminal") dispatch.terminalAttachments = true;
+      dispatch.newlyPinnedDevice = prepared.newlyPinnedDevice;
       delete params.text;
     }
   }
@@ -867,7 +821,13 @@ async function dispatchSessionAction(
   const restrictCodexNativePolicy = !svc.isFullAccess(dispatchGrant);
   const standaloneDelete = checkDeleteRole && !dispatchGrant.manage;
   if (requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
+  const queuedAttachments =
+    operation === "queue-add" &&
+    isSerialQueueMode(dispatch.executionMode) &&
+    params.input !== undefined;
   if (dispatch.terminalAttachments) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
+  if (queuedAttachments)
+    assertQueueAttachmentGrant(svc, hash, admission.device.id, admission.grantStamp);
   if (svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
@@ -933,6 +893,11 @@ async function dispatchSessionAction(
   svc.grant(hash, permission);
   if (requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
   if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+  if (
+    queuedAttachments &&
+    !serialAttachmentResult(operation, result, requestId, sessionId, params.runtimeBootId)
+  )
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   if (result.accepted !== true) {
     const reason = result.reason ?? result.error;
     const queueRefusal = queueActionRefusal(operation, dispatch.executionMode, reason);
@@ -963,6 +928,21 @@ async function dispatchSessionAction(
       REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
       REMOTE_ERROR_CODES.outcomeUnknown,
     );
+  }
+  if (queuedAttachments)
+    assertQueueAttachmentGrant(svc, hash, admission.device.id, admission.grantStamp);
+  if (
+    operation === "queue-delete" &&
+    isSerialQueueMode(dispatch.executionMode) &&
+    svc.options.receiptRequest
+  ) {
+    // A cancellation ack alone cannot prove that an unknown dispatch never ran.
+    await settleClaudeAttachments(
+      svc.attachmentStore,
+      svc.options.receiptRequest,
+      sessionId,
+      {},
+    ).catch(() => false);
   }
   if (removeDeletedUploads) await removeDeletedUploads();
   if (opensPicker && !settingsConfirmed)

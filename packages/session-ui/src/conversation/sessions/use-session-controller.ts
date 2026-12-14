@@ -783,6 +783,7 @@ export function useSessionController<Words extends ControllerWords>(
       records: ConversationSessionSummary[],
       snapshot?: Pick<ConversationCatalog, "complete" | "incompleteSources">,
       patch?: ConversationCatalogPatch,
+      observed = false,
     ) => {
       const previous = catalogRecords.current;
       const prior =
@@ -791,8 +792,9 @@ export function useSessionController<Words extends ControllerWords>(
           : previous;
       if (patch) records = applyScopedCatalogPatch(records, patch, catalogWorkspaceIds.current);
       const readableEvidence = readableCatalogEvidence(records, !!snapshot, patch);
+      // The desktop observer already reconciled the snapshot in its current read scope.
       records = mergeCatalogSessions(
-        prior ?? [],
+        observed ? [] : (prior ?? []),
         records,
         snapshot?.incompleteSources,
         snapshot?.complete === false && !snapshot.incompleteSources?.length,
@@ -837,7 +839,7 @@ export function useSessionController<Words extends ControllerWords>(
     ],
   );
   const applyCatalogRead = useCallback(
-    (catalog: ConversationCatalog) => {
+    (catalog: ConversationCatalog, observed = false) => {
       const updates = [...(catalogReadUpdates.current?.values() ?? [])];
       catalogReadUpdates.current = undefined;
       if (!catalog.indexEnabled) {
@@ -849,7 +851,7 @@ export function useSessionController<Words extends ControllerWords>(
       sessionImages.setSessionImageIndexEnabled(client, true);
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
-      acceptCatalog(catalog.sessions, catalog, { updates });
+      acceptCatalog(catalog.sessions, catalog, { updates }, observed);
       const { complete, incompleteSources, sourceIssues } = catalog;
       setCatalogMeta({ complete, incompleteSources, sourceIssues });
       setWorkspaces(catalog.workspaces);
@@ -860,7 +862,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (access?.status === "approved" && access.protocolVersion === 2)
       return observeCatalog?.((catalog) => {
         beginCatalogRead();
-        applyCatalogRead(catalog);
+        applyCatalogRead(catalog, true);
       });
   }, [
     observeCatalog,

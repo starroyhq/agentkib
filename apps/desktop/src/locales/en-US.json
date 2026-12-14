@@ -261,6 +261,7 @@
   "sessions.localHistory": "Local history",
   "sessions.directory": "Session directory",
   "sessions.filters": "Filters",
+  "sessions.resetActivityOrder": "Reset to activity order",
   "sessions.reorderHint": "To reorder an item, focus it and press Alt plus Up Arrow or Down Arrow.",
   "sessions.search": "Search sessions or workspaces",
   "sessions.allAgents": "All agents",

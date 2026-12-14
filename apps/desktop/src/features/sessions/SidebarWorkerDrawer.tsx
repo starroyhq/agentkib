@@ -522,6 +522,7 @@ export function SidebarWorkerDrawer({
           <div
             ref={listViewportRef}
             data-worker-drawer-list=""
+            data-windowed-session-viewport=""
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1"
           >
             <WindowedSessionRows

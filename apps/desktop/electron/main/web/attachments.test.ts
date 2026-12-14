@@ -145,7 +145,7 @@ describe("private attachment input storage", () => {
     const age = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
     try {
       if (phase === "dispatched") {
-        // The legacy receipt locates the session but cannot establish the original ID set.
+        // A receipt without original IDs cannot rule out a file indexed under another scope.
         expect(await guarded.list("other", "independent")).toMatchObject([{ id: disposable.id }]);
       } else {
         expect(await guarded.list("other", "independent")).toEqual([]);

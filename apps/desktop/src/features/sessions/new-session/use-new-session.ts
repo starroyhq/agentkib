@@ -21,6 +21,7 @@ import {
   isNewSessionPermissionFailure,
   newSessionCopy,
   requiredNewSessionPolicyProof,
+  sessionCreationDescription,
   type NewSessionCreateFields,
   forgetPending,
   pendingCreateMatches,
@@ -206,7 +207,9 @@ export function useNewSession({
               visit,
               value:
                 reason &&
-                (reason === "dsh-create-model-not-applied" || isNewSessionPermissionFailure(reason))
+                (reason === "dsh-create-model-not-applied" ||
+                  isNewSessionPermissionFailure(reason) ||
+                  (reason === "session-busy" && sessionCreationDescription(visit.agent)?.busy))
                   ? failureOf(new ApiError(409, reason, "not-dispatched"), locale)
                   : { reason: managedErrorCopy[locale].failed },
             });

@@ -20,6 +20,7 @@ import {
   isNewSessionPermissionFailure,
   newSessionCopy,
   requiredNewSessionPolicyProof,
+  sessionCreationDescription,
   type NewSessionCreateFields,
   forgetPending,
   pendingCreateMatches,
@@ -205,7 +206,9 @@ export function useNewSession({
             setFailure({
               visit,
               value:
-                reason && isNewSessionPermissionFailure(reason)
+                reason &&
+                (isNewSessionPermissionFailure(reason) ||
+                  (reason === "session-busy" && sessionCreationDescription(visit.agent)?.busy))
                   ? failureOf(new ApiError(409, reason, "not-dispatched"), locale)
                   : { reason: managedErrorCopyForSurface(locale, "web").failed },
             });

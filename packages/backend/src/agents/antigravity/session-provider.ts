@@ -459,6 +459,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     try {
       this.#settings.read();
+      const shared = useShared ? this.#shared.connection(executable) : undefined;
       runner = await AntigravityManagedRunner.connect(
         executable,
         workspace,
@@ -480,7 +481,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         undefined,
         {
           create: true,
-          shared: useShared ? this.#shared.connection(executable) : undefined,
+          shared,
           config,
           confirmSettings: true,
           canRetireForLogin: (current) =>
@@ -496,13 +497,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           launchRevision: this.host.launchRevision,
           beforeAttach: () => this.#checkWritable(true, useShared),
           verifyManagedWrite: useShared
-            ? () => {
+            ? (operation) => {
                 if (
                   !this.acpEnabled ||
                   this.host.launchRevision?.() !== launchRevision ||
                   canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
                 )
                   throw new AcpUndispatchedError("stale-or-disabled-control");
+                // Creation holds the same host admission needed to answer approvals.
+                if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
+                  throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
               }
             : undefined,
           beforeConfigure: async (id) => {
@@ -584,8 +588,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       finishManagedCommand(this.host.dataDir, request.requestId, outcome);
       return outcome;
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "control-preflight-rejected";
       if (!dispatched) {
+        const reason =
+          created && error instanceof AcpUndispatchedError && error.reason === "operation-busy"
+            ? REMOTE_ERROR_CODES.sessionBusy
+            : error instanceof Error
+              ? error.message
+              : "control-preflight-rejected";
         const outcome = result("not-dispatched", { reason });
         finishManagedCommand(this.host.dataDir, request.requestId, outcome);
         return outcome;

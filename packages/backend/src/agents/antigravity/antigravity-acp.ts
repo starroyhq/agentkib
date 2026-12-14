@@ -461,6 +461,13 @@ export class AntigravityAcp {
       !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
     );
   }
+  get allSlotsAwaitingApproval(): boolean {
+    return (
+      this.#shared?.allSlotsHeldBy((id) =>
+        [...this.#permissions.values()].some((p) => p.sessionId === id),
+      ) ?? false
+    );
+  }
   /** An unidentified native session is never adopted by retrying its create. */
   get unconfirmedCreate(): boolean {
     return this.#newUnconfirmed;

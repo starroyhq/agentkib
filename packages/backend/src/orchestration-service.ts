@@ -105,9 +105,11 @@ import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import {
   leadStatusReportTexts,
   leadReportPauseAllows,
+  nextReportWindow,
   openReportBatch,
   selectLeadReportForDispatch,
   queueHeldReports,
+  recordQuitReport,
   recordReports,
   ReportWakeTimers,
   reportFailure,
@@ -1198,14 +1200,8 @@ export class OrchestrationService {
         meta: quitWorkReportMetadata(outcome, upgrade, reason),
       });
       lane.lastReport = { at: meta.occurredAt, preview: text.slice(0, 200) };
-      const reportId = randomUUID();
+      const reportId = recordQuitReport(lead, lane.id, { text, occurredAt, meta });
       addLeadRecord(lead, "report", lane.id, reportId, key);
-      enqueueLeadReportDraft(lead, {
-        reportId,
-        text,
-        quitLaneId: lane.id,
-        parts: [{ text, occurredAt, sourceLaneIds: [lane.id], meta }],
-      });
     });
     this.#kickReports(assignment.leadId);
   }
@@ -1781,8 +1777,8 @@ export class OrchestrationService {
         const lead = this.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed") return;
         const nowAt = Math.max(now, Date.now());
-        const open = openReportBatch(lead);
-        if (open?.notBefore !== undefined && open.notBefore <= nowAt) {
+        const window = nextReportWindow(lead);
+        if (window !== undefined && window <= nowAt) {
           this.registry.updateReports(leadId, (current, keys) => {
             const batch = openReportBatch(current);
             if (batch?.notBefore !== undefined && batch.notBefore <= nowAt)
@@ -1792,7 +1788,7 @@ export class OrchestrationService {
           });
           continue;
         }
-        this.#reportWake.schedule(leadId, open?.notBefore);
+        this.#reportWake.schedule(leadId, window);
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),

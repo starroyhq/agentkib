@@ -11,6 +11,24 @@
 }
 
 @media (min-width: 1280px) {
+  /* Web's rem-based breakpoints and spacing vary with the browser font.
+     Match the dock's CSS pixels, including when only the toggle is visible. */
+  .session-panel-actions {
+    gap: 8px;
+    padding-right: 12px;
+    margin-top: 1px; /* Center across the header's bottom border. */
+  }
+
+  .session-panel-actions .session-panel-action {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+
+  .session-panel-actions .session-panel-action::after {
+    display: none;
+  }
+
   [data-right-panel-docked] .session-panel-toolbar-end {
     /* The row already supplies 12px at the window edge. Complete its 8px gap
        to 12px before the 1px resize handle, which is outside the measured panel. */

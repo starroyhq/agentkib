@@ -145,7 +145,15 @@ export function useArtifactDockMotion(
     const observer = new ResizeObserver(([entry]) => {
       const pixels = entry.contentRect.width;
       const target = parseFloat(getComputedStyle(node).getPropertyValue("--artifact-slide-width"));
-      const opacity = target ? Math.min(1, pixels / (target * 0.6)) : 1;
+      // Only the visible travel counts. The right edge of the drag region stays
+      // fixed before the toggle and native window controls, even while clipped.
+      const space = target && shell.querySelector(".session-panel-toolbar-space");
+      const reserved = space
+        ? node.getBoundingClientRect().right - space.getBoundingClientRect().right
+        : 0;
+      const opacity = target
+        ? Math.min(1, Math.max(0, pixels - reserved) / Math.max(1, (target - reserved) * 0.6))
+        : 1;
       shell.style.setProperty("--right-panel-width", `${pixels}px`);
       shell.style.setProperty("--right-panel-divider-opacity", String(opacity));
     });

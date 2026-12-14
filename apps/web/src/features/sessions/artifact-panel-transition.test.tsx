@@ -6,6 +6,7 @@ import {
   ArtifactWorkspace,
   SessionArtifactBrowser,
   type SessionArtifactBrowserProps,
+  SessionPanelToolbarEnd,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
@@ -101,6 +102,9 @@ function renderDock({ reduced = false, releaseOnClose = false, record = false } 
   const slides = mockDockMotion(reduced);
   const view = (open: boolean, content = "Loading", serial = 0) => (
     <SessionPlatformProvider platform={webSessionPlatform}>
+      <SessionPanelToolbarEnd>
+        <button>Toggle files</button>
+      </SessionPanelToolbarEnd>
       <ArtifactWorkspace
         browser={
           <ArtifactPanel
@@ -159,7 +163,7 @@ it("moves the dock once, even if the file list arrives mid-slide, and keeps it u
   expect(column()).toBeNull();
 });
 
-it("tracks the measured column on the toolbar until the closing frame and clears it on exit", () => {
+function observeDockWidths() {
   const listeners = new Map<ResizeObserver, (width: number) => void>();
   vi.stubGlobal(
     "ResizeObserver",
@@ -190,7 +194,50 @@ it("tracks the measured column on the toolbar until the closing frame and clears
       }
     },
   );
-  const resize = (width: number) => act(() => listeners.forEach((notify) => notify(width)));
+  return (width: number) => act(() => listeners.forEach((notify) => notify(width)));
+}
+
+it.each([
+  { reserved: 44, target: 360 },
+  { reserved: 48, target: 320 },
+  { reserved: 182, target: 360 },
+  { reserved: 182, target: 320 },
+])(
+  "fades the divider over the visible travel of a $target px dock with $reserved px reserved",
+  ({ reserved, target }) => {
+    const resize = observeDockWidths();
+    const { update, shell, slides } = renderDock();
+    update(true);
+    const panel = slides[0].element;
+    const space = shell.querySelector("[data-session-panel-divider]")!.parentElement!;
+    vi.spyOn(space, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 1440 - reserved, 24),
+    );
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(1440 - target, 0, target, 800),
+    );
+    panel.style.setProperty("--artifact-slide-width", target + "px");
+    const opacity = (width: number) => {
+      resize(width);
+      return parseFloat(shell.style.getPropertyValue("--right-panel-divider-opacity"));
+    };
+    expect(opacity(reserved - 1)).toBe(0);
+    expect(opacity(reserved)).toBe(0);
+    const firstVisible = opacity(reserved + 2);
+    expect(firstVisible).toBeGreaterThan(0);
+    expect(firstVisible).toBeLessThan(0.03);
+    expect(opacity(reserved + (target - reserved) * 0.3)).toBeCloseTo(0.5);
+    expect(opacity(reserved + (target - reserved) * 0.6)).toBeCloseTo(1);
+    expect(opacity(target)).toBe(1);
+    act(() => slides[0].onfinish?.());
+    update(false);
+    expect(opacity(reserved + (target - reserved) * 0.3)).toBeCloseTo(0.5);
+    expect(opacity(reserved - 1)).toBe(0);
+  },
+);
+
+it("tracks the measured column on the toolbar until the closing frame and clears it on exit", () => {
+  const resize = observeDockWidths();
   const { slides, update, shell } = renderDock();
   expect(shell).not.toHaveAttribute("data-right-panel-docked");
   update(true);

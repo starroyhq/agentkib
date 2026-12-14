@@ -48,7 +48,7 @@ import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
-  "relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute xl:w-9 xl:p-0 xl:after:hidden";
+  "session-panel-action relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute";
 
 export function SessionWorkspace() {
   return (
@@ -300,8 +300,7 @@ function WorkspaceShell() {
           <div
             className={cn(
               "flex shrink-0 items-center gap-0.5 pr-2 md:gap-2 md:pr-5",
-              // Balance the 1px bottom border to center the divider in the full 64px header.
-              reading ? "xl:mt-px xl:pr-3" : "md:ml-auto",
+              reading ? "session-panel-actions" : "md:ml-auto",
             )}
           >
             <PendingCenter
@@ -345,7 +344,7 @@ function WorkspaceShell() {
                   live={session.live}
                   Button={Button}
                   variant="ghost"
-                  className="size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
+                  className="session-panel-action size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
                 />
                 <SessionPanelToolbarEnd>
                   {access?.device?.files && (

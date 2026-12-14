@@ -17,6 +17,11 @@ function deferred() {
 function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean) {
   const shell = document.createElement("div");
   const viewport = document.createElement("div");
+  let contentHeight = 575;
+  Object.defineProperties(viewport, {
+    clientHeight: { value: 460 },
+    scrollHeight: { get: () => contentHeight },
+  });
   shell.append(viewport);
   document.body.append(shell);
   const ref = { current: viewport };
@@ -37,6 +42,9 @@ function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean
     move: (top: number) => {
       viewport.scrollTop = top;
       fireEvent.scroll(viewport);
+    },
+    resizeContent: (height: number) => {
+      contentHeight = height;
     },
     wheel: (deltaY: number) => fireEvent.wheel(viewport, { deltaY }),
   };
@@ -179,6 +187,125 @@ describe("history paging owns a settled outer-reader gesture", () => {
     expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { deltas: [-32, 32, -200], positions: [68, 100, 0] },
+    { deltas: [-100, 28, -40], positions: [0, 28, 0] },
+  ])(
+    "reads on the final ascent after a quick reversal ($deltas)",
+    async ({ deltas, positions }) => {
+      const reader = setup();
+      reader.move(100);
+      for (const [i, delta] of deltas.entries()) {
+        reader.wheel(delta);
+        reader.move(positions[i]);
+        if (i < deltas.length - 1) await tick(50);
+      }
+      await tick(settle - 1);
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+      await tick(1);
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("waits for the final position even when residual motion briefly continues the old direction", async () => {
+    const reader = setup();
+    reader.move(100);
+    reader.wheel(-100);
+    reader.move(0);
+    await tick(50);
+    reader.wheel(28);
+    await tick(50);
+    reader.wheel(-40);
+    reader.move(28);
+    await tick(40);
+    reader.move(0);
+    await tick(settle - 1);
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+    await tick(1);
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([50, 300, 600])(
+    "does not read when a layout change clamps a partially scrolled viewport after %s ms",
+    async (delay) => {
+      const reader = setup();
+      reader.move(94);
+      reader.wheel(-50);
+      reader.move(44);
+      await tick(delay);
+      reader.resizeContent(460);
+      reader.move(0);
+      await tick();
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      reader.wheel(-60);
+      await tick();
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("drops an off-top intent after settling even when a later move leaves the dimensions unchanged", async () => {
+    const reader = setup();
+    reader.move(94);
+    reader.wheel(-50);
+    reader.move(44);
+    await tick(300);
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("drops pending ownership when another control takes a pointer interaction", async () => {
+    const reader = setup();
+    const control = document.createElement("button");
+    reader.viewport.append(control);
+    reader.move(94);
+    reader.wheel(-50);
+    reader.move(44);
+    await tick(50);
+    fireEvent.pointerDown(control, { button: 0, pointerType: "mouse" });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("follows a sustained ascent until it settles at the top", async () => {
+    const reader = setup();
+    reader.move(90);
+    reader.wheel(-30);
+    reader.move(80);
+    for (const position of [70, 60, 50, 40, 30, 20, 14, 8, 4, 3, 2, 1, 0]) {
+      await tick(110);
+      reader.move(position);
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+    }
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not spend the same continuous wheel input twice after a read finishes at the boundary", async () => {
+    const reader = setup();
+    reader.wheel(-80);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    reader.wheel(20);
+    reader.move(20);
+    await tick(50);
+    reader.wheel(-80);
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the actual viewport interactivity before spending a settled intent", async () => {
+    const reader = setup();
+    reader.wheel(-60);
+    await tick(50);
+    reader.shell.setAttribute("inert", "");
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
   it("consumes a burst once and does not queue input during an in-flight read", async () => {
     const response = deferred();
     const loadEarlier = vi.fn(async () => {}).mockReturnValueOnce(response.promise);
@@ -261,7 +388,7 @@ describe("history paging owns a settled outer-reader gesture", () => {
 
     reader.move(3);
     reader.wheel(-20);
-    await tick();
+    await tick(settle - 1);
     expect(reader.loadEarlier).not.toHaveBeenCalled();
     reader.move(2);
     await tick();

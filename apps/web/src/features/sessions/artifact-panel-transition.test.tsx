@@ -16,12 +16,19 @@ import { webSessionPlatform } from "@/features/conversation/session-platform";
 import type { ArtifactEntry, ArtifactTicket } from "@agentkib/web-client";
 
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
+const originalMeasure = Object.getOwnPropertyDescriptor(
+  HTMLElement.prototype,
+  "getBoundingClientRect",
+);
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   if (originalAnimate) Object.defineProperty(HTMLElement.prototype, "animate", originalAnimate);
   else Reflect.deleteProperty(HTMLElement.prototype, "animate");
+  if (originalMeasure)
+    Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", originalMeasure);
+  else Reflect.deleteProperty(HTMLElement.prototype, "getBoundingClientRect");
 });
 
 it("does not reserve a resizable column when the file sheet closes before its first mount", () => {
@@ -56,6 +63,16 @@ it("does not reserve a resizable column when the file sheet closes before its fi
 });
 
 function mockDockMotion(reduced = false) {
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    writable: true,
+    value: function (this: HTMLElement) {
+      if (this.id !== "conversation-files") return measure.call(this);
+      const maxWidth = this.style.maxWidth;
+      return new DOMRect(0, 0, maxWidth.endsWith("px") ? parseFloat(maxWidth) : 360, 800);
+    },
+  });
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches:
       query === "(min-width: 1280px)" || (reduced && query === "(prefers-reduced-motion: reduce)"),
@@ -139,7 +156,7 @@ function renderDock({
     slides,
     update: (open: boolean, content?: string, serial?: number) =>
       rerender(view(open, content, serial)),
-    column: () => container.querySelector("#conversation-files"),
+    column: () => container.querySelector<HTMLElement>("#conversation-files"),
   };
 }
 
@@ -290,6 +307,78 @@ it("leaves 420px for conversation even during a constrained dock slide", () => {
     width.mockRestore();
   }
 });
+
+it.each([
+  { before: 999, after: 1447, step: 160 },
+  { before: 1447, after: 999, step: 140 },
+  { before: 1447, after: 999, step: 380 },
+])(
+  "fits a reopened dock to the same pixel width used by its animation ($before to $after)",
+  ({ before, after, step }) => {
+    let available = before;
+    const resize = observeDockWidths();
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+      if (this.hasAttribute("data-group")) return available + 1;
+      return this.hasAttribute("data-separator") ? 1 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.id === "conversation") return available - 360;
+        if (this.id === "conversation-files") return 360;
+        return 1;
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.id === "conversation-files") return available - 359;
+        return this.hasAttribute("data-separator") ? available - 360 : 0;
+      },
+    );
+
+    const { slides, update, column } = renderDock();
+    update(true);
+    act(() => slides[0].onfinish?.());
+    const dock = column()!;
+    const handle = dock.previousElementSibling!;
+    const x = available - 360;
+    const pointer = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
+    vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(x, 0, 1, 600));
+    const layoutWidth = () => (Number(column()!.style.flexGrow) * available) / 100;
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const width = (Number(dock.style.flexGrow) * available) / 100;
+      return new DOMRect(available + 1 - width, 0, width, 600);
+    });
+    fireEvent.pointerDown(handle, pointer);
+    fireEvent.pointerMove(handle, { ...pointer, clientX: x - step });
+    fireEvent.pointerUp(handle, { ...pointer, clientX: x - step, buttons: 0 });
+    const preferred = layoutWidth();
+    expect(preferred).toBeCloseTo(360 + step);
+    resize(preferred);
+
+    update(false);
+    act(() => slides[1].onfinish?.());
+    expect(column()).toBeNull();
+    available = after;
+    update(true);
+    const target = Math.min(preferred, available * 0.6, available - 420);
+    const motion = slides[2];
+    const expanded = `${target}px`;
+    expect(motion.frames).toMatchObject({
+      maxWidth: ["0px", expanded],
+      "--artifact-slide-width": [expanded, expanded],
+    });
+    // The library rounds the stored percentage before converting it to pixels.
+    expect(Math.abs(layoutWidth() - target)).toBeLessThan(0.02);
+    act(() => motion.onfinish?.());
+    expect(Math.abs(layoutWidth() - target)).toBeLessThan(0.02);
+
+    update(false);
+    act(() => slides[3].onfinish?.());
+    available = before;
+    update(true);
+    expect(Math.abs(layoutWidth() - preferred)).toBeLessThan(0.02);
+  },
+);
 
 it("releases the dock immediately without motion when reduced motion is enabled", () => {
   const { slides, update, column } = renderDock({ reduced: true });

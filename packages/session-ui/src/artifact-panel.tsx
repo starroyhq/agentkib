@@ -14,14 +14,21 @@ import {
   type RefObject,
 } from "react";
 import type { Dialog } from "@base-ui/react/dialog";
-import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
+import type {
+  GroupImperativeHandle,
+  GroupProps,
+  PanelProps,
+  SeparatorProps,
+} from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
   conversationMinWidth,
+  dockAvailableWidth,
   dockResizeTarget,
   fileDockMaxPercent,
   fileDockMinWidth,
+  resolveDockWidth,
   useArtifactDockMotion,
 } from "./use-artifact-dock-motion";
 
@@ -59,7 +66,7 @@ type PanelLayout = PreviewPlacement | "dock" | "sheet";
 type PanelView = "files" | "alternate";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
-  width: RefObject<number>;
+  preferredWidth: RefObject<number>;
   dockOpen: RefObject<boolean>;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
@@ -86,10 +93,13 @@ export function ArtifactWorkspace({
   webPreviewOpen?: boolean;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
-  const width = useRef(360);
+  const preferredWidth = useRef(360);
   // Only a change to the column should slide, never a change to its contents.
   const dockOpen = useRef(false);
   const stage = useRef<HTMLDivElement>(null);
+  const group = useRef<HTMLDivElement>(null);
+  const groupApi = useRef<GroupImperativeHandle>(null);
+  const fittedDock = useRef<HTMLElement | null>(null);
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
     if (!webPreviewOpen || !stage.current) return;
@@ -101,14 +111,38 @@ export function ArtifactWorkspace({
     return () => observer.disconnect();
   }, [webPreviewOpen]);
   const previewPlacement = webPreviewOpen ? placement : undefined;
+  const onLayoutChanged: GroupProps["onLayoutChanged"] = (layout, { isUserInteraction }) => {
+    const panel = group.current?.querySelector<HTMLElement>("#conversation-files");
+    const percent = layout["conversation-files"];
+    if (!panel || percent === undefined || previewPlacement) {
+      fittedDock.current = null;
+      return;
+    }
+    if (!dockOpen.current) return;
+    const available = dockAvailableWidth(panel);
+    if (available <= 0) return;
+    if (isUserInteraction) {
+      preferredWidth.current = (percent * available) / 100;
+      return;
+    }
+    if (fittedDock.current === panel) return;
+    fittedDock.current = panel;
+    // The group can restore the previous panel percentage on mount. Fit that
+    // registration to the same current pixel target used by the entrance.
+    const fitted = (resolveDockWidth(preferredWidth.current, available) / available) * 100;
+    groupApi.current?.setLayout({ conversation: 100 - fitted, "conversation-files": fitted });
+  };
   return (
-    <ArtifactWidthContext value={{ width, dockOpen, previewPlacement }}>
+    <ArtifactWidthContext value={{ preferredWidth, dockOpen, previewPlacement }}>
       <div
         ref={stage}
         className="relative flex min-h-0 min-w-0 flex-1 motion-reduce:[&>[data-group]>[data-panel]]:transition-none"
       >
         <ResizablePanelGroup
           orientation="horizontal"
+          elementRef={group}
+          groupRef={groupApi}
+          onLayoutChanged={onLayoutChanged}
           resizeTargetMinimumSize={dockResizeTarget}
           className="mx-auto min-h-0 min-w-0 flex-1 overflow-clip!"
           style={previewPlacement === "center" ? { maxWidth: 768 + previewWidth + 24 } : undefined}
@@ -151,7 +185,7 @@ export function ArtifactPanel({
 }: ArtifactPanelProps) {
   const { ResizableHandle, ResizablePanel, Sheet, SheetContent } = useSessionPlatform().components;
   const geometry = useContext(ArtifactWidthContext);
-  const width = geometry?.width;
+  const preferredWidth = geometry?.preferredWidth;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [present, setPresent] = useState<{ view: PanelView; layout: PanelLayout }>();
@@ -162,19 +196,14 @@ export function ArtifactPanel({
   const layout = placement ?? (wide ? "dock" : "sheet");
   const docked = layout !== "overlay" && layout !== "sheet";
   const view = alternate ? "alternate" : "files";
-  const dock = layout === "dock" ? width : undefined;
+  const dock = layout === "dock" ? preferredWidth : undefined;
   const samePresentation = present?.view === view && present.layout === layout;
   const retained = samePresentation && (view === "files" || (!!dock && !!onAlternateExit));
   const dockWidth = open || retained ? dock : undefined;
   // Changing defaultSize re-registers the panel and cancels an active grip.
   // Remember resizes for the next mount, even when a file arrives during this one.
   const initialWidth = useMemo(() => dockWidth?.current, [dockWidth]);
-  const { panel, panelApi, moving } = useArtifactDockMotion(
-    open,
-    dockWidth,
-    geometry?.dockOpen,
-    release,
-  );
+  const { panel, panelApi } = useArtifactDockMotion(open, dockWidth, geometry?.dockOpen, release);
   useLayoutEffect(() => {
     // An exit can hold its existing placement, but must not create a new column.
     if (open && host && !samePresentation) setPresent({ view, layout });
@@ -252,7 +281,7 @@ export function ArtifactPanel({
       )}
     </>
   );
-  if (!width) return content;
+  if (!preferredWidth) return content;
   return (
     <>
       <ResizableHandle
@@ -277,10 +306,6 @@ export function ArtifactPanel({
         groupResizeBehavior="preserve-pixel-size"
         style={{ overflow: reservesWidth && !placement ? "clip" : "visible" }}
         className="h-full min-h-0 min-w-0"
-        onResize={(size) => {
-          if (!placement && wide && !moving.current && open && size.inPixels >= fileDockMinWidth)
-            width.current = panel.current?.getBoundingClientRect().width || size.inPixels;
-        }}
       >
         {content}
       </ResizablePanel>

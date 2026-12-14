@@ -7,17 +7,30 @@ export const fileDockMaxPercent = 60;
 export const dockResizeTarget = { coarse: 20, fine: 10 };
 export const fileDockMinWidth = 320;
 
+export function dockAvailableWidth(panel: HTMLElement) {
+  return (panel.parentElement?.clientWidth ?? 0) - (panel.previousElementSibling?.clientWidth ?? 0);
+}
+
+export function resolveDockWidth(preferred: number, available: number) {
+  if (available <= 0) return preferred;
+  return Math.min(
+    preferred,
+    (available * fileDockMaxPercent) / 100,
+    Math.max(0, available - conversationMinWidth),
+  );
+}
+
 /** Sliding the reserved column also moves the separator and the conversation edge. */
 export function useArtifactDockMotion(
   open: boolean,
-  width: RefObject<number> | undefined,
+  preferredWidth: RefObject<number> | undefined,
   wasOpen: RefObject<boolean> | undefined,
   release: () => void,
 ) {
   const panelApi = useRef<PanelImperativeHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
   const moving = useRef<Animation | null>(null);
-  const offset = useRef<string | undefined>(undefined);
+  const offset = useRef<{ visible: number; expanded: number } | undefined>(undefined);
   useLayoutEffect(() => {
     if (!wasOpen) return;
     const changed = open !== wasOpen.current;
@@ -25,7 +38,7 @@ export function useArtifactDockMotion(
     const node = panel.current;
     const from = offset.current;
     offset.current = undefined;
-    if (!width) return;
+    if (!preferredWidth) return;
     if (
       !changed ||
       !node?.animate ||
@@ -35,26 +48,37 @@ export function useArtifactDockMotion(
       return;
     }
 
-    // Keep the sheet at its normal width while its share of the row grows or shrinks.
-    const available =
-      (node.parentElement?.clientWidth ?? 0) - (node.previousElementSibling?.clientWidth ?? 0);
-    const size =
-      available > 0
-        ? Math.min(
-            width.current,
-            (available * fileDockMaxPercent) / 100,
-            Math.max(0, available - conversationMinWidth),
-          )
-        : width.current;
-    const expanded = `${size}px`;
-    const animation = node.animate(
-      {
+    // Keep content at the open width while only the reserved column moves.
+    let size = open
+      ? resolveDockWidth(preferredWidth.current, dockAvailableWidth(node))
+      : (from?.expanded ?? node.getBoundingClientRect().width);
+    const start = from?.visible ?? (open ? 0 : size);
+    const frames = () => {
+      const expanded = `${size}px`;
+      return {
         "--artifact-slide-width": [expanded, expanded],
-        maxWidth: [from ?? (open ? "0px" : expanded), open ? expanded : "0px"],
-      },
-      { duration: 260, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
-    );
+        maxWidth: [`${start}px`, open ? expanded : "0px"],
+      };
+    };
+    const animation = node.animate(frames(), {
+      duration: 260,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "both",
+    });
     moving.current = animation;
+    const group = node.parentElement;
+    const stageResize =
+      open && group && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (moving.current !== animation) return;
+            const next = resolveDockWidth(preferredWidth.current, dockAvailableWidth(node));
+            if (next === size) return;
+            // Keep the timeline, but fit the shell and endpoint to the resized stage.
+            size = next;
+            (animation.effect as KeyframeEffect | null)?.setKeyframes(frames());
+          })
+        : undefined;
+    if (group) stageResize?.observe(group);
     // The resize library snapshots its drag origin on document capture. Hand it the
     // visible size first so grabbing the moving handle does not jump to the end.
     const separator = node.previousElementSibling;
@@ -105,9 +129,12 @@ export function useArtifactDockMotion(
           if (!delta) return;
           moving.current = null;
           window.removeEventListener("pointerdown", grab, true);
+          stageResize?.disconnect();
           animation.cancel();
         }
-        panelApi.current?.resize(Math.max(fileDockMinWidth, start + delta));
+        const requested = Math.max(fileDockMinWidth, start + delta);
+        preferredWidth.current = resolveDockWidth(requested, dockAvailableWidth(node));
+        panelApi.current?.resize(preferredWidth.current);
       };
       separator.setPointerCapture?.(event.pointerId);
       window.addEventListener("pointermove", move, options);
@@ -119,28 +146,35 @@ export function useArtifactDockMotion(
     if (open) window.addEventListener("pointerdown", grab, true);
     animation.onfinish = () => {
       if (moving.current !== animation) return;
+      stageResize?.disconnect();
       window.removeEventListener("pointerdown", grab, true);
       moving.current = null;
       if (open) animation.cancel();
       else release();
     };
     return () => {
+      stageResize?.disconnect();
       window.removeEventListener("pointerdown", grab, true);
       earlyDrag?.abort();
       // A toggle during travel starts at the current position.
-      if (animation.playState === "running" || animation.playState === "paused")
-        offset.current = getComputedStyle(node).maxWidth;
+      if (
+        moving.current === animation &&
+        node.isConnected &&
+        (animation.playState === "running" || animation.playState === "paused")
+      )
+        offset.current = { visible: node.getBoundingClientRect().width, expanded: size };
       moving.current = null;
       animation.onfinish = null;
       animation.cancel();
     };
-  }, [open, width, wasOpen, release]);
+  }, [open, preferredWidth, wasOpen, release]);
 
   useLayoutEffect(() => {
     const node = panel.current;
     const separator = node?.previousElementSibling;
     const shell = node?.closest<HTMLElement>("[data-session-panel-shell]");
-    if (!width || !shell || !separator || !node || typeof ResizeObserver === "undefined") return;
+    if (!preferredWidth || !shell || !separator || !node || typeof ResizeObserver === "undefined")
+      return;
 
     // Mirror the actual layout before paint. The toolbar must not start a second transition.
     const observer = new ResizeObserver(([entry]) => {
@@ -174,6 +208,6 @@ export function useArtifactDockMotion(
       shell.style.removeProperty("--right-panel-width");
       shell.style.removeProperty("--right-panel-divider-opacity");
     };
-  }, [width]);
-  return { panel, panelApi, moving };
+  }, [preferredWidth]);
+  return { panel, panelApi };
 }

@@ -149,7 +149,9 @@ async function withLibrary<T>(directory: string, run: (library: string) => Promi
 }
 
 type UploadScope = Pick<Attachment, "deviceId" | "sessionId">;
-export type QueuedUploadCustodyReader = () => ReturnType<typeof readQueuedUploadCustody>;
+export type QueuedUploadCustodyReader = (
+  pins: Parameters<typeof readQueuedUploadCustody>[1],
+) => ReturnType<typeof readQueuedUploadCustody>;
 const scopeKey = ({ deviceId, sessionId }: UploadScope) => JSON.stringify([deviceId, sessionId]);
 const requestKey = (owner: UploadScope & { requestId: string }) =>
   JSON.stringify([owner.deviceId, owner.sessionId, owner.requestId]);
@@ -161,7 +163,7 @@ export class AttachmentStore {
     private readonly readQueuedUploadCustody?: QueuedUploadCustodyReader,
   ) {}
   private async uploadCustody(requests: AttachmentRequest[], items: Attachment[], library: string) {
-    const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
+    const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody(requests) : [];
     if (pending === null) return null;
     const unverified = new Set<string>();
     const protectedIds = new Set<string>();
@@ -204,11 +206,29 @@ export class AttachmentStore {
         continue;
       }
       const pin = pins.get(key);
+      if (owner.status === "non-upload") {
+        if (pins.has(key)) {
+          // This request was not proved outside the upload flow if it also has a file pin.
+          retainAll = true;
+          unverified.add(scope);
+        }
+        continue;
+      }
       const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
       const files = owner.files;
-      const fingerprintMatches = !owner.fingerprint || owner.fingerprint === pin?.fingerprint;
+      // Only corroborated membership can narrow protection even when an index label has moved.
+      const idsMatch =
+        !!files?.length &&
+        !!pin &&
+        pin.ids.length === files.length &&
+        files.every(({ id }, position) => id === pin.ids[position]);
+      const completeGroup =
+        !!files?.length &&
+        !!pin &&
+        (owner.fingerprint ? owner.fingerprint === pin.fingerprint : idsMatch);
+      if (!completeGroup) retainAll = true;
       const absent = new Set<string>();
-      if (completedTurn && files && (pin?.settled || pin === undefined)) {
+      if (completedTurn && files && pin?.settled) {
         for (const { id } of files) {
           if (indexed.has(id)) continue;
           try {
@@ -218,23 +238,11 @@ export class AttachmentStore {
           }
         }
       }
-      if (
-        completedTurn &&
-        files?.length &&
-        pin === undefined &&
-        !owner.fingerprint &&
-        files.every(({ id }) => absent.has(id))
-      ) {
-        // A completed, deleted conversation may be restored with the same session ID.
-        continue;
-      }
       const matches =
-        files?.length &&
+        completeGroup &&
+        idsMatch &&
         pin &&
-        fingerprintMatches &&
-        pin.ids.length === files.length &&
-        files.every(({ id, size, version, name, mime }, position) => {
-          if (id !== pin.ids[position]) return false;
+        files?.every(({ id, size, version, name, mime }) => {
           const item = indexed.get(id);
           return (
             absent.has(id) ||
@@ -248,9 +256,7 @@ export class AttachmentStore {
           );
         });
       if (!completedTurn || !matches || !pin?.settled) {
-        // A recomputable mismatch means the apparent reference list may be incomplete.
-        if (!files?.length || (pin && owner.fingerprint && !fingerprintMatches)) retainAll = true;
-        else {
+        if (completeGroup && files) {
           // Keep original IDs even if the index moved them. A single malformed pin does not
           // have to hold every draft when the original set can still be located independently.
           for (const { id } of files) protectedIds.add(id);
@@ -613,10 +619,14 @@ export class AttachmentStore {
             captured,
           );
           if (!removed.size) return 0;
-          // Keep the original request proof unless this cleanup removed its entire group.
+          // Drop withdrawn pins after the whole group has been removed.
           const removedIds = new Set([...removed].map(({ id }) => id));
           const remaining = requests.filter(
-            (request) => keptRequests.has(request) || request.ids.some((id) => !removedIds.has(id)),
+            // The runtime can still retain the completed reference list after local removal.
+            (request) =>
+              custody.completed.has(requestKey(request)) ||
+              keptRequests.has(request) ||
+              request.ids.some((id) => !removedIds.has(id)),
           );
           if (remaining.length !== requests.length) await this.saveRequests(remaining);
           return removed.size;

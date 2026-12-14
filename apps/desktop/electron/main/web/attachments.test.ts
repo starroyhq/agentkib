@@ -154,8 +154,8 @@ describe("private attachment input storage", () => {
     );
     const age = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
     try {
-      if (phase === "dispatched") {
-        // A receipt without original IDs cannot rule out a file indexed under another scope.
+      if (phase === "dispatched" || damage === "missing" || damage === "empty") {
+        // An incomplete proof cannot rule out a file indexed under another scope.
         expect(await guarded.list("other", "independent")).toMatchObject([{ id: disposable.id }]);
       } else {
         expect(await guarded.list("other", "independent")).toEqual([]);
@@ -409,8 +409,12 @@ describe("private attachment input storage", () => {
           await expectOriginals();
         }
         expect(await settle()).toBe(publishes);
-        if (association === "unlocated") {
-          // A conservation boundary with no independent IDs cannot name a safe outside scope.
+        if (
+          association === "unlocated" ||
+          association === "missing" ||
+          (phase !== "in-flight" && association !== "intact")
+        ) {
+          // Without independent proof of the complete group, any file might be held.
           const restarted = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
           clock.mockReturnValue(file.createdAt + 367 * 86_400_000);
           expect(await restarted.list("other", "other")).toMatchObject([{ id: disposable.id }]);
@@ -555,7 +559,8 @@ describe("private attachment input storage", () => {
     writeQueue([text, ...refs]);
     const requestPath = join(dir, "requests.json");
     const originalRequest = await readFile(requestPath, "utf8");
-    const openStore = () => new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
+    const openStore = () =>
+      new AttachmentStore(dir, (pins) => readQueuedUploadCustody(runtime, pins));
     return {
       guarded: openStore(),
       openStore,
@@ -663,6 +668,13 @@ describe("private attachment input storage", () => {
             "wrong-receipt-item",
             "wrong-receipt-session",
             "index-moved",
+            "missing-pin-moved-device",
+            "missing-pin-moved-session",
+            "codex-mode-empty",
+            "dsh-mode-empty",
+            "codex-mode-text",
+            "dsh-mode-text",
+            "working-device-only",
             "retired-input-no-release",
           ] as const
         ).map((conflict) => ({ agent, operation, conflict })),
@@ -684,11 +696,18 @@ describe("private attachment input storage", () => {
           ? { originDeviceId: "other-device" }
           : {};
       if (conflict === "both-work-devices") Object.assign(devices, { deviceId: "other-device" });
+      if (conflict === "working-device-only") Object.assign(devices, { deviceId: "other-device" });
       if (conflict === "moved-pin") request.requests[0].deviceId = "other-device";
+      const wrongMode = conflict.startsWith("codex-")
+        ? "codex-managed"
+        : conflict.startsWith("dsh-")
+          ? "dsh-follower"
+          : undefined;
       if (
         conflict === "missing-receipt" ||
         conflict === "wrong-receipt-item" ||
-        conflict === "wrong-receipt-session"
+        conflict === "wrong-receipt-session" ||
+        wrongMode
       ) {
         const db = new DatabaseSync(f.ledgerPath);
         try {
@@ -697,25 +716,44 @@ describe("private attachment input storage", () => {
             db.exec(
               "UPDATE managed_commands SET result=json_set(result, '$.queuedSubmission.id', 'wrong-item')",
             );
-          else db.exec("UPDATE managed_commands SET session_id='other-session'");
+          else if (conflict === "wrong-receipt-session")
+            db.exec("UPDATE managed_commands SET session_id='other-session'");
+          else
+            db.prepare(
+              "UPDATE managed_commands SET evidence=json_set(evidence, '$.executionMode', ?)",
+            ).run(wrongMode!);
         } finally {
           db.close();
         }
       }
-      f.writeQueue(retired ? "" : [f.text, f.refs[1]], true, devices);
+      const input =
+        retired || conflict.endsWith("-empty")
+          ? ""
+          : conflict.endsWith("-text")
+            ? [f.text]
+            : [f.text, f.refs[1]];
+      f.writeQueue(input, true, devices);
       const noPin =
-        conflict === "missing-pin" ||
+        conflict.startsWith("missing-pin") ||
         conflict === "missing-receipt" ||
         conflict === "wrong-receipt-item" ||
-        conflict === "wrong-receipt-session";
+        conflict === "wrong-receipt-session" ||
+        conflict === "working-device-only" ||
+        wrongMode !== undefined;
       if (noPin) await unlink(f.requestPath);
       else await writeFile(f.requestPath, JSON.stringify(request));
       const indexPath = join(dir, "index.json");
       const originalIndex = await readFile(indexPath, "utf8");
-      const moveIndex = noPin || conflict === "moved-pin" || conflict === "index-moved";
-      const indexedOwner = moveIndex
-        ? { deviceId: "third-device", sessionId: owner.sessionId }
-        : owner;
+      const moveIndex =
+        (noPin && wrongMode === undefined) ||
+        conflict === "moved-pin" ||
+        conflict === "index-moved";
+      const indexedOwner =
+        conflict === "missing-pin-moved-session"
+          ? { deviceId: owner.deviceId, sessionId: "third-session" }
+          : moveIndex
+            ? { deviceId: "third-device", sessionId: owner.sessionId }
+            : owner;
       if (moveIndex) {
         const index = JSON.parse(originalIndex);
         Object.assign(
@@ -731,12 +769,29 @@ describe("private attachment input storage", () => {
           await expect(
             f.guarded.remove(indexedOwner.deviceId, indexedOwner.sessionId, a.id, a.version),
           ).rejects.toThrow("attachment_in_use");
-        else expect(await (await f.guarded.captureSessionRemoval(owner.sessionId))()).toBe(0);
+        else
+          expect(await (await f.guarded.captureSessionRemoval(indexedOwner.sessionId))()).toBe(0);
         expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
         expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
-        if (conflict === "changed-origin" && operation === "sweep") {
+        if (
+          (conflict === "changed-origin" ||
+            conflict.startsWith("missing-pin-moved") ||
+            wrongMode) &&
+          operation === "sweep"
+        ) {
+          if (wrongMode) {
+            const db = new DatabaseSync(f.ledgerPath);
+            try {
+              db.prepare(
+                "UPDATE managed_commands SET evidence=json_set(evidence, '$.executionMode', ?)",
+              ).run(agent);
+            } finally {
+              db.close();
+            }
+          }
           f.writeQueue([f.text, ...f.refs]);
           await writeFile(f.requestPath, f.originalRequest);
+          if (moveIndex) await writeFile(indexPath, originalIndex);
           expect(await f.guarded.list("other-device", "other-session")).toEqual([]);
           expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
         }
@@ -745,6 +800,160 @@ describe("private attachment input storage", () => {
       }
     },
   );
+
+  it.each(
+    (["codex-managed", "dsh-follower"] as const).flatMap((mode) =>
+      (["active input", "retired with receipt", "retired without receipt"] as const).map(
+        (evidence) => ({ mode, evidence }),
+      ),
+    ),
+  )(
+    "requires independent evidence for native queue input ($mode / $evidence)",
+    async ({ mode, evidence }) => {
+      const active = evidence === "active input";
+      const verified = evidence !== "retired without receipt";
+      const f = await queueDeletionFixture(active ? "pending" : "succeeded", "devin-print");
+      const file = join(dir, "local.png");
+      const native =
+        mode === "codex-managed"
+          ? { type: "localImage", path: file }
+          : {
+              type: "image",
+              path: file,
+              sha256: "a".repeat(64),
+              size: 1,
+              name: "local.png",
+              mediaType: "image/png",
+            };
+      f.writeQueue(active ? [f.text, native] : "");
+      await unlink(f.requestPath);
+      const db = new DatabaseSync(f.ledgerPath);
+      try {
+        db.prepare(
+          "UPDATE managed_commands SET evidence=json_remove(json_set(evidence, '$.executionMode', ?), '$.queuedSubmission')",
+        ).run(mode);
+        if (evidence === "retired with receipt")
+          db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
+            "attempt",
+            owner.sessionId,
+            owner.deviceId,
+            "resolved",
+            JSON.stringify({ accepted: true }),
+            JSON.stringify({ operation: "send", executionMode: mode, workspaceId: "workspace" }),
+          );
+      } finally {
+        db.close();
+      }
+      const clock = vi.spyOn(Date, "now").mockReturnValue(f.unrelated.createdAt + 72 * 3_600_000);
+      try {
+        if (verified) {
+          expect(await f.guarded.list("other-device", "other-session")).toEqual([]);
+          await expect(readFile(join(dir, f.unrelated.id))).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+        } else {
+          expect(await f.guarded.list("other-device", "other-session")).toMatchObject([
+            { id: f.unrelated.id },
+          ]);
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(["sweep", "manual", "session", "withdrawn"] as const)(
+    "checks the receipt before releasing a pinned upload whose queue row disappeared (%s)",
+    async (operation) => {
+      const f = await queueDeletionFixture("pending", "devin-print");
+      const [a, b] = f.files;
+      const db = new DatabaseSync(f.ledgerPath);
+      try {
+        db.exec("DELETE FROM claude_host_states");
+        if (operation === "withdrawn")
+          db.prepare(
+            "UPDATE managed_commands SET evidence=json_set(evidence, '$.queuedSubmission', json(?))",
+          ).run(JSON.stringify({ status: "cancelled", id: "queue-id", requestId: "attempt" }));
+      } finally {
+        db.close();
+      }
+      // A settled pin on its own does not explain the disappearance of an accepted item.
+      const request = JSON.parse(f.originalRequest);
+      request.requests[0].settled = true;
+      await writeFile(f.requestPath, JSON.stringify(request));
+      const restarted = f.openStore();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+      try {
+        if (operation === "sweep") await restarted.list("other-device", "other-session");
+        else if (operation === "manual")
+          await expect(
+            restarted.remove(owner.deviceId, owner.sessionId, a.id, a.version),
+          ).rejects.toThrow("attachment_in_use");
+        else if (operation === "session")
+          expect(await (await restarted.captureSessionRemoval(owner.sessionId))()).toBe(0);
+        else {
+          await restarted.list("other-device", "other-session");
+          await expect(readFile(join(dir, a.id))).rejects.toMatchObject({ code: "ENOENT" });
+          return;
+        }
+        expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("keeps completed queue evidence after removing its proven files", async () => {
+    const f = await queueDeletionFixture("succeeded", "devin-print");
+    f.writeQueue(f.refs);
+    expect(
+      await f.guarded.settleQueued(owner.deviceId, owner.sessionId, "original-request", "turn"),
+    ).toBe(true);
+    const cleanup = await f.guarded.captureSessionRemoval(owner.sessionId);
+    expect(await cleanup()).toBe(3);
+    const restarted = f.openStore();
+    expect(await restarted.requestState(owner.deviceId, owner.sessionId, "original-request")).toBe(
+      "settled",
+    );
+    const clock = vi.spyOn(Date, "now").mockReturnValue(f.unrelated.createdAt + 72 * 3_600_000);
+    try {
+      expect(await restarted.list("other-device", "other-session")).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("holds the library when terminal references are truncated and the local proof is missing", async () => {
+    const f = await queueDeletionFixture("succeeded", "devin-print");
+    const [a, b] = f.files;
+    f.writeQueue([f.refs[1]]);
+    await unlink(f.requestPath);
+    await unlink(join(dir, b.id));
+    const indexPath = join(dir, "index.json");
+    const index = JSON.parse(await readFile(indexPath, "utf8")) as typeof f.files;
+    await writeFile(
+      indexPath,
+      JSON.stringify(
+        index
+          .filter(({ id }) => id !== b.id)
+          .map((item) =>
+            item.id === a.id
+              ? { ...item, deviceId: "other-device", sessionId: "other-session" }
+              : item,
+          ),
+      ),
+    );
+    const clock = vi.spyOn(Date, "now").mockReturnValue(f.unrelated.createdAt + 72 * 3_600_000);
+    try {
+      expect(await f.openStore().list("other-device", "other-session")).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: a.id })]),
+      );
+      expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it.each([
     ["invalid input", { text: "Next" }, false],

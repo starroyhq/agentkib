@@ -35,7 +35,10 @@ import { DevinSessions } from "../../../../packages/backend/src/agents/devin/dev
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
 import { AttachmentStore } from "../../electron/main/web/attachments";
-import { settleClaudeAttachments } from "../../electron/main/web/claude-attachment-receipts";
+import {
+  settleClaudeAttachments,
+  UploadReceiptRecovery,
+} from "../../electron/main/web/claude-attachment-receipts";
 
 // Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
@@ -330,7 +333,12 @@ async function fixture({
     async restart({
       disableQueueUploads = false,
       afterClose,
-    }: { disableQueueUploads?: boolean; afterClose?: () => void } = {}) {
+      afterReceipt,
+    }: {
+      disableQueueUploads?: boolean;
+      afterClose?: () => void;
+      afterReceipt?: (params: unknown) => Promise<void> | void;
+    } = {}) {
       await host.dispose();
       await backend.close();
       afterClose?.();
@@ -343,7 +351,16 @@ async function fixture({
         reuseData: true,
         notify,
       });
-      host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
+      host = await startHost({
+        root,
+        workspace,
+        async rpc(method, params) {
+          const response = await backend.rpc(method, params);
+          if (method === "control.receipt") await afterReceipt?.(params);
+          return response;
+        },
+        enableClaudeScheduler: true,
+      });
       return host;
     },
     async watchNextState(revision: number) {
@@ -573,6 +590,14 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         ]),
       ),
     ),
+    ...["queue-add", "send"].flatMap((action) =>
+      ["missing-pin", "codex-mode", "dsh-mode"].flatMap((proof) =>
+        ["sweep", "manual", "session"].map((operation) => [
+          action,
+          `custody-proof-restart-${proof}-${operation}`,
+        ]),
+      ),
+    ),
     ["queue-add", "changed-on-load"],
     ["send", "changed-on-load"],
     ["send", "changed-at-write"],
@@ -631,11 +656,13 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       );
       expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
       const conflictingOwner = state.startsWith("conflicting-owner-restart-");
-      const secondUpload = conflictingOwner
-        ? await f.http(`/attachments?sessionId=${sessionId}&name=second.txt&mime=text%2Fplain`, {
-            note: "another queued file",
-          })
-        : undefined;
+      const incompleteProof = state.startsWith("custody-proof-restart-");
+      const secondUpload =
+        conflictingOwner || incompleteProof
+          ? await f.http(`/attachments?sessionId=${sessionId}&name=second.txt&mime=text%2Fplain`, {
+              note: "another queued file",
+            })
+          : undefined;
       if (secondUpload)
         expect(secondUpload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
       const decoy = completedRestart
@@ -755,9 +782,50 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         expect(prompts()).toHaveLength(1);
         return;
       }
-      if (state.startsWith("missing-references-restart-") || conflictingOwner) {
+      if (state.startsWith("missing-references-restart-") || conflictingOwner || incompleteProof) {
+        const indexMoved = incompleteProof && state.includes("-missing-pin-");
+        const wrongMode =
+          incompleteProof && state.includes("-codex-mode-")
+            ? "codex-managed"
+            : incompleteProof && state.includes("-dsh-mode-")
+              ? "dsh-follower"
+              : undefined;
+        const indexedDevice = indexMoved ? randomUUID() : f.deviceId;
+        const waitsForRecovery = conflictingOwner && state.includes("-partial-");
+        const expectedPasses =
+          waitsForRecovery && action === "queue-add" && state.endsWith("-sweep") ? 2 : 1;
+        const retryArrived = Promise.withResolvers<void>();
+        const releaseRetry = Promise.withResolvers<void>();
+        const reconciled = Promise.withResolvers<void>();
+        let processed = 0;
+        let returned = 0;
+        const schedule = UploadReceiptRecovery.prototype.schedule;
+        if (waitsForRecovery) {
+          const spy = vi.spyOn(UploadReceiptRecovery.prototype, "schedule");
+          spy.mockImplementation(function (this: UploadReceiptRecovery, delay) {
+            schedule.call(this, delay);
+            // For this fixture a new 30 s retry is scheduled only on completion of the
+            // reconciliation pass. The transport callback alone cannot release this barrier.
+            if (delay === 30_000 && returned > processed) {
+              processed = returned;
+              if (processed === expectedPasses) reconciled.resolve();
+            }
+          });
+          cleanups.push(() => spy.mockRestore());
+          cleanups.push(() => releaseRetry.resolve());
+        }
         const restarted = await f.restart({
           disableQueueUploads: true,
+          afterReceipt: waitsForRecovery
+            ? async (params) => {
+                if ((params as { requestId?: string }).requestId !== message.requestId) return;
+                if (expectedPasses === 2 && returned === 1) {
+                  retryArrived.resolve();
+                  await releaseRetry.promise;
+                }
+                returned++;
+              }
+            : undefined,
           afterClose: () => {
             const ledger = new DatabaseSync(join(f.data, "codex-managed", "executions.sqlite"));
             try {
@@ -774,10 +842,17 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
                 deviceId: f.deviceId,
                 originDeviceId: f.deviceId,
               });
-              if (conflictingOwner) {
+              if (conflictingOwner || indexMoved) {
                 expect(work.input).toHaveLength(3);
                 work.input.splice(1, 1);
-                work.originDeviceId = randomUUID();
+                if (conflictingOwner) work.originDeviceId = randomUUID();
+              } else if (wrongMode) {
+                work.input = "";
+                ledger
+                  .prepare(
+                    "UPDATE managed_commands SET evidence=json_set(evidence, '$.executionMode', ?) WHERE request_id=?",
+                  )
+                  .run(wrongMode, message.requestId);
               } else work.input = [{ type: "text", text: "Next" }];
               ledger
                 .prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?")
@@ -795,6 +870,13 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
               original.ids.shift();
               writeFileSync(requestsPath, JSON.stringify(document));
             } else rmSync(requestsPath);
+            if (indexMoved) {
+              const indexPath = join(f.attachmentsDir, "index.json");
+              const index = JSON.parse(readFileSync(indexPath, "utf8"));
+              index.find(({ id }: { id: string }) => id === upload.body.id).deviceId =
+                indexedDevice;
+              writeFileSync(indexPath, JSON.stringify(index));
+            }
           },
         });
         const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
@@ -802,24 +884,19 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         expect((cap.body.features as Record<string, unknown>)["queue-add"]).not.toHaveProperty(
           "attachmentKinds",
         );
-        const guarded = new AttachmentStore(f.attachmentsDir, () =>
-          readQueuedUploadCustody(f.data),
+        const guarded = new AttachmentStore(f.attachmentsDir, (pins) =>
+          readQueuedUploadCustody(f.data, pins),
         );
-        if (conflictingOwner && state.includes("-partial-")) {
-          // The initial scan and the 30 s retry run from the boot timer with no session subscription.
-          // One long case checks the real retry. The remaining cases check initial reconciliation.
-          const expectedPolls = action === "queue-add" && state.endsWith("-sweep") ? 2 : 1;
-          await vi.waitFor(
-            () =>
-              expect(
-                restarted.calls.filter(
-                  ({ method, params }) =>
-                    method === "control.receipt" &&
-                    (params as { requestId?: string }).requestId === message.requestId,
-                ).length,
-              ).toBeGreaterThanOrEqual(expectedPolls),
-            { timeout: expectedPolls === 2 ? 35_000 : 5_000 },
-          );
+        if (waitsForRecovery) {
+          if (expectedPasses === 2) {
+            await retryArrived.promise;
+            try {
+              expect(processed).toBe(1);
+            } finally {
+              releaseRetry.resolve();
+            }
+          }
+          await reconciled.promise;
           expect(await guarded.requestState(f.deviceId, sessionId, message.requestId)).toBe(
             "pending",
           );
@@ -835,7 +912,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
           }
         } else if (state.endsWith("-manual")) {
           await expect(
-            guarded.remove(f.deviceId, sessionId, upload.body.id, upload.body.version),
+            guarded.remove(indexedDevice, sessionId, upload.body.id, upload.body.version),
           ).rejects.toThrow("attachment_in_use");
         } else {
           const cleanup = await guarded.captureSessionRemoval(sessionId);

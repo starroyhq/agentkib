@@ -91,7 +91,14 @@ describe("private attachment input storage", () => {
                 status: "pending",
                 originRequestId: "pending-request",
                 originDeviceId: "phone",
-                input: ids.map((id) => ({ type: "acpQueuedAttachmentV1", id })),
+                input: [file, second].map(({ id, name, mime, size, version }) => ({
+                  type: "acpQueuedAttachmentV1",
+                  id,
+                  name,
+                  mime,
+                  size,
+                  version,
+                })),
               },
             ],
           }),
@@ -185,17 +192,26 @@ describe("private attachment input storage", () => {
   });
 
   const settlementMatrix = (["completed", "in-flight", "unconfirmed"] as const).flatMap((phase) =>
-    (["intact", "empty", "wrong", "partial"] as const).flatMap((association) =>
-      (phase === "completed" ? ["settle-first", "sweep-first"] : ["sweep-first"]).map((order) => ({
-        phase,
+    [
+      ...(["intact", "empty", "wrong", "partial", "reversed"] as const).map((association) => ({
         association,
+        original: "intact" as const,
+      })),
+      ...(["missing", "replaced", "rewritten", "index-only"] as const).map((original) => ({
+        association: "intact" as const,
+        original,
+      })),
+    ].flatMap((entry) =>
+      (phase === "completed" ? ["settle-first", "sweep-first"] : ["sweep-first"]).map((order) => ({
+        ...entry,
+        phase,
         order,
       })),
     ),
   );
   it.each(settlementMatrix)(
-    "protects the originals for $phase / $association / $order",
-    async ({ phase, association, order }) => {
+    "protects the originals for $phase / $association / $original / $order",
+    async ({ phase, association, original, order }) => {
       const file = await store.upload(bytes("original A"), owner, "a.txt", "text/plain", () => {});
       const second = await store.upload(
         bytes("original B"),
@@ -269,8 +285,22 @@ describe("private attachment input storage", () => {
         empty: [],
         wrong: [file.id, decoy.id],
         partial: [file.id],
+        reversed: [second.id, file.id],
       }[association];
       await writeFile(requestsPath, JSON.stringify(ledger));
+      const originalPath = join(dir, file.id);
+      const indexPath = join(dir, "index.json");
+      const currentBytes = original === "rewritten" ? "decoy" : "replaced A";
+      if (original === "missing") await rename(originalPath, join(dir, "moved-out"));
+      if (original === "replaced" || original === "rewritten")
+        await writeFile(originalPath, currentBytes);
+      if (original === "rewritten" || original === "index-only") {
+        const items = JSON.parse(await readFile(indexPath, "utf8"));
+        const entry = items.find((item: { id: string }) => item.id === file.id);
+        entry.version = decoy.version;
+        if (original === "rewritten") entry.size = decoy.size;
+        await writeFile(indexPath, JSON.stringify(items));
+      }
       const guarded = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
       const cleanup = await guarded.captureSessionRemoval(owner.sessionId);
       const settle = () =>
@@ -296,9 +326,15 @@ describe("private attachment input storage", () => {
           }),
           owner.sessionId,
         );
-      const publishes = phase === "completed" && association === "intact";
+      const publishes = phase === "completed" && association === "intact" && original === "intact";
       const expectOriginals = async () => {
-        expect(await readFile(join(dir, file.id), "utf8")).toBe("original A");
+        if (original === "missing") {
+          await expect(readFile(originalPath)).rejects.toMatchObject({ code: "ENOENT" });
+          expect(await readFile(join(dir, "moved-out"), "utf8")).toBe("original A");
+        } else
+          expect(await readFile(originalPath, "utf8")).toBe(
+            original === "replaced" || original === "rewritten" ? currentBytes : "original A",
+          );
         expect(await readFile(join(dir, second.id), "utf8")).toBe("original B");
       };
       const clock = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
@@ -318,7 +354,8 @@ describe("private attachment input storage", () => {
         expect(index.filter((item) => item.sent).map((item) => item.id)).toEqual(
           publishes ? ids : [],
         );
-        expect(index.some((item) => item.id === decoy.id)).toBe(!publishes);
+        if (original === "intact")
+          expect(index.some((item) => item.id === decoy.id)).toBe(!publishes);
         expect(await guarded.requestState(owner.deviceId, owner.sessionId, requestId)).toBe(
           publishes ? "settled" : "pending",
         );

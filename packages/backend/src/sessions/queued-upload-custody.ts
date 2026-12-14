@@ -1,4 +1,4 @@
-import { isQueuedAcpAttachmentReference } from "../acp-prompt-attachments";
+import { checkedQueuedAcpPrompt, isQueuedAcpAttachmentReference } from "../acp-prompt-attachments";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { serialQueueMode } from "./validate/serial-queue";
 import { serialQueuePrefix } from "./worker-queue-withdrawal";
@@ -9,8 +9,8 @@ export type QueuedUploadCustody = {
   requestId: string;
   status: "queued" | "dispatched" | "completed";
   turnId?: string;
-  /** Original IDs from the queue item, including its retained references after dispatch. */
-  ids?: string[];
+  /** Original references from the queue item, retained after dispatch. */
+  files?: { id: string; size: number; version: string }[];
 };
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -31,7 +31,7 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
             deviceId: unknown,
             sessionId: string,
             requestId: unknown,
-            state: Pick<QueuedUploadCustody, "status" | "ids" | "turnId">,
+            state: Pick<QueuedUploadCustody, "status" | "files" | "turnId">,
           ) => {
             if (
               typeof deviceId !== "string" ||
@@ -67,19 +67,19 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                     !Array.isArray(work.input)
                   )
                     continue;
-                  const ids: string[] = [];
-                  for (const part of (work.input as unknown[]).filter(
-                    isQueuedAcpAttachmentReference,
-                  )) {
-                    if (typeof part.id !== "string" || !/^[a-f0-9-]{36}$/.test(part.id))
-                      throw new Error("invalid-queued-upload-id");
-                    ids.push(part.id);
+                  if (!work.input.some(isQueuedAcpAttachmentReference)) continue;
+                  let files: QueuedUploadCustody["files"];
+                  try {
+                    files = checkedQueuedAcpPrompt(work.input)
+                      .filter((part) => part.type === "acpAttachment")
+                      .map(({ id, size, version }) => ({ id, size, version }));
+                  } catch {
+                    // Invalid stored references can identify the scope, but cannot prove its files.
                   }
-                  if (!ids.length) continue;
                   if (work.status === "succeeded") {
                     const owner = add(work.originDeviceId, sessionId, work.originRequestId, {
                       status: "dispatched",
-                      ids,
+                      files,
                     });
                     const key = attemptKey(
                       sessionId,
@@ -88,14 +88,11 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                       work.id,
                       work.requestId,
                     );
-                    dispatchedRefs.set(
-                      key,
-                      dispatchedRefs.has(key) || new Set(ids).size !== ids.length ? null : owner,
-                    );
+                    dispatchedRefs.set(key, dispatchedRefs.has(key) || !files ? null : owner);
                   } else
                     add(work.originDeviceId, sessionId, work.originRequestId, {
                       status: "queued",
-                      ids,
+                      files,
                     });
                 }
               }

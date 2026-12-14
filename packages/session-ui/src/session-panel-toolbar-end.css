@@ -1,0 +1,40 @@
+.session-panel-toolbar-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.session-panel-toolbar-space,
+.session-panel-toolbar-end:not(:has(button)) {
+  display: none;
+}
+
+@media (min-width: 1280px) {
+  [data-right-panel-docked] .session-panel-toolbar-end {
+    /* The row already supplies 12px at the window edge. Complete its 8px gap
+       to 12px before the 1px resize handle, which is outside the measured panel. */
+    --panel-room: calc(var(--right-panel-width, 0px) - var(--window-controls-right));
+    display: flex;
+    min-width: calc(max(44px, var(--panel-room) + 4px + 1px) - 12px);
+  }
+
+  [data-right-panel-docked] .session-panel-toolbar-space {
+    display: block;
+    flex: 1 1 0;
+    width: 0;
+    height: 24px;
+    overflow: clip;
+    -webkit-app-region: drag;
+  }
+
+  [data-session-panel-divider] {
+    display: block;
+    width: 1px;
+    height: 24px;
+    margin-left: 4px;
+    background: var(--border-subtle);
+    opacity: var(--right-panel-divider-opacity, 0);
+    pointer-events: none;
+  }
+}

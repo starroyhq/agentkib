@@ -104,6 +104,7 @@ type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
     configure: (key: string, value: string) => Promise<unknown>,
   ) => Promise<void>;
   readHistory?: (verify: () => void) => Promise<Record<string, unknown>[]>;
+  onLateClose?: () => void;
 };
 type Connection = {
   lease: SharedSlotLeaseHandle;
@@ -305,6 +306,8 @@ export class AntigravitySharedProcess {
     const connection = await this.#connection(target.slotId);
     if (target.slotId !== connection.lease.slotId) throw unavailable();
     return this.#operation(connection, async () => {
+      if (connection.client.sharedCloseUnconfirmed(target.nativeId))
+        throw new AcpUndispatchedError("session-unavailable");
       const resident = connection.refs.get(target.nativeId);
       if (resident) {
         if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
@@ -501,6 +504,9 @@ export class AntigravitySharedProcess {
           connection.refs.get(id) === reference
         );
       },
+      onLateClose: (closed: () => void) => {
+        reference.onLateClose = closed;
+      },
       onTurnItems: (read: NonNullable<Reference["turnItems"]>) => {
         reference.turnItems = read;
       },
@@ -622,6 +628,19 @@ export class AntigravitySharedProcess {
       for (;;) {
         const event = await connection.client.nextEvent(READ_WINDOW_MS);
         if (!event) continue;
+        if (event.type === "response" && event.late) {
+          // The expired caller has already completed. Never retain this in earlyReplies.
+          const ref = event.sessionId && connection.refs.get(event.sessionId);
+          if (event.sessionId && ref) {
+            this.#forget(connection, event.sessionId, ref);
+            try {
+              ref.onLateClose?.();
+            } catch {
+              // A detached reference cannot affect the peer sessions.
+            }
+          }
+          continue;
+        }
         if (event.type === "request-unknown" || event.type === "response") {
           const waiting = connection.waiting.get(event.id);
           if (waiting) {

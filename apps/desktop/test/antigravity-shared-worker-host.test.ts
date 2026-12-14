@@ -1788,6 +1788,43 @@ function sendDuringSharedReload(
   );
 }
 
+it("refuses a full owner before detaching the idle Worker that needs reload", async () => {
+  const f = fixture();
+  const target = await f.create();
+  await f.finishTurn(target.sessionId);
+  const a = await f.create();
+  const b = await f.create();
+  f.appendTrajectory(f.nativeId(target.sessionId));
+  const live = await f.live(target.sessionId);
+  const before = f.writes.length;
+  const entered = Promise.withResolvers<void>();
+  const prompt = AntigravityAcp.prototype.prompt;
+  const observe = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    const pending = prompt.apply(this, args);
+    entered.resolve();
+    return pending;
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const send = sendDuringSharedReload(f, target.sessionId, live);
+    if (await Promise.race([entered.promise.then(() => true), send.then(() => false)]))
+      await vi.advanceTimersByTimeAsync(20_001);
+    await expect(send).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
+    expect(await f.live(b.sessionId)).toMatchObject({ status: "running" });
+    expect(f.writes.slice(before).map(({ method }) => method)).toEqual([]);
+  } finally {
+    observe.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("reloads the same shared database after the old reference flushes on close", async () => {
   const f = fixture();
   const neighbor = await f.create();
@@ -1888,7 +1925,11 @@ it.each([
       reason: "control-outcome-unconfirmed",
     });
     expect(beforeRestart).not.toHaveBeenCalled();
+    const history = await readSessionHistory(() =>
+      f.readers.events({ sessionId, limit: 10 }),
+    ).catch((error: unknown) => error);
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+    expect(history).toBeInstanceOf(Error);
   }
 });
 

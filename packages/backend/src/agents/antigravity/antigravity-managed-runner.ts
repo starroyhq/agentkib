@@ -13,7 +13,7 @@ import { safeWebField, projectPermissionToolCall, visible } from "./runner-permi
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
-import { isRecord, textUpdate } from "./antigravity-frame-value";
+import { isAntigravityPromptEnd, isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -48,13 +48,6 @@ const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
 const MAX_UPDATES = 4096;
 const DISPATCHING_TURN_ID = "agentkib-prompt-dispatch-in-progress";
-const PROMPT_STOP_REASONS = new Set([
-  "end_turn",
-  "max_tokens",
-  "max_turn_requests",
-  "refusal",
-  "cancelled",
-]);
 
 type JsonRecord = Record<string, unknown>;
 type PermissionState = AcpPermission & {
@@ -339,6 +332,12 @@ export class AntigravityManagedRunner {
     attached.onRestored(async (value, configure) => {
       if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
       await runner.#restoreSharedSettings(value, configure);
+    });
+    attached.onLateClose(() => {
+      if (!runner) return;
+      runner.#closed = true;
+      runner.#releaseSharedLease?.();
+      runner.#fail(new Error("control-outcome-unconfirmed"));
     });
     attached.onTransportClosed(() => {
       if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
@@ -1001,10 +1000,7 @@ export class AntigravityManagedRunner {
         throw new Error("unexpected Antigravity prompt response");
       // A turn Antigravity could not run ends as failed; the session stays usable.
       const result = isRecord(event.result) ? event.result : {};
-      if (
-        !event.error &&
-        (typeof result.stopReason !== "string" || !PROMPT_STOP_REASONS.has(result.stopReason))
-      )
+      if (!event.error && !isAntigravityPromptEnd(result))
         throw new Error("Antigravity prompt response has no valid stop reason");
       if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
       if (event.error) {

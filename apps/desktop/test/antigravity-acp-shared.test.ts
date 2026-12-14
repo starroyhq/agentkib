@@ -90,6 +90,28 @@ it("expires a queued prompt before it can write, while the two original turns se
   expect(f.client.transportOpen).toBe(true);
 });
 
+it.each([false, true])("keeps the seat after an empty prompt response (late: %s)", async (late) => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  onTestFinished(() => clock.mockRestore());
+  const f = peer({ timeout: 100, promptTimeout: 200 });
+  await f.start("A", "B");
+  await f.client.prompt("A", "Existing A");
+  const b = await f.client.prompt("B", "Existing B");
+  if (late) {
+    clock.mockReturnValue(1_190);
+    f.update("A", "agent_message_chunk", { content: { type: "text", text: "Still working" } });
+    await f.client.nextEvent();
+    clock.mockReturnValue(1_201);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id: b });
+  }
+  f.reply(b, {});
+  f.update("A", "agent_message_chunk", { content: { type: "text", text: "Another update" } });
+  const handled = await f.client.nextEvent();
+  if (handled?.type === "response") await f.client.nextEvent();
+  expect(() => f.client.reserveCreation("new turn", 2_000)).toThrow("antigravity-capacity-busy");
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
 it("keeps the connection and the peer turn after a request times out and its response arrives late", async () => {
   const f = peer({ timeout: 50 });
   await f.start("A", "B");
@@ -609,6 +631,48 @@ it("keeps a timed-out native prompt counted after cancellation until its origina
   }
   f.reply(await c, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", sessionId: "C" });
+});
+
+it("will not close or attach again until the original shared close is confirmed", async () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  onTestFinished(() => clock.mockRestore());
+  const f = peer({ timeout: 100 });
+  await f.start("A", "B");
+  const neighbor = await f.client.prompt("B", "Neighbor");
+  const close = await f.client.closeSession("A");
+  clock.mockReturnValue(1_101);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "request-unknown",
+    id: close,
+    reason: "timeout",
+  });
+  const writes = f.frames.length;
+  const forbid = async () => {
+    await expect(f.client.closeSession("A")).rejects.toThrow();
+    await expect(f.client.loadSession("A", cwd)).rejects.toThrow();
+    await expect(f.client.resumeSession("A", cwd)).rejects.toThrow();
+    expect(f.frames).toHaveLength(writes);
+  };
+  await forbid();
+  f.reply(neighbor, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: neighbor });
+  await forbid();
+  f.reply(close, null);
+  const stillLive = await f.client.setConfigOption("B", "mode", "fixture");
+  f.reply(stillLive);
+  expect(await f.client.nextEvent()).toMatchObject({ id: stillLive });
+  await expect(f.client.resumeSession("A", cwd)).rejects.toThrow();
+  f.refuse(close, -32002n);
+  expect(await f.client.nextEvent()).toMatchObject({
+    type: "response",
+    method: "session/close",
+    sessionId: "A",
+    id: close,
+  });
+  const load = await f.client.loadSession("A", cwd);
+  f.reply(load);
+  expect(await f.client.nextEvent()).toMatchObject({ id: load, method: "session/load" });
+  expect(f.frames.filter(({ method }) => method === "session/close")).toHaveLength(1);
 });
 
 it("refuses settings and attach writes in the close window, keeping the peer usable", async () => {

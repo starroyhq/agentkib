@@ -14,7 +14,7 @@ import {
   type AcpPromptBlock,
 } from "../../acp-prompt-attachments";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
-import { isRecord } from "./antigravity-frame-value";
+import { isAntigravityPromptEnd, isRecord } from "./antigravity-frame-value";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
 import { versionAtLeast } from "../../native-version";
@@ -58,6 +58,7 @@ export type AcpEvent =
       type: "response";
       id: AcpId;
       method: string;
+      late?: true;
       sessionId?: string;
       generation?: number;
       result?: unknown;
@@ -69,7 +70,7 @@ export type AcpEvent =
       sessionId: string | null;
       method: string;
       generation: number;
-      reason: "timeout" | "closed" | "connection";
+      reason: "timeout" | "closed" | "connection" | "unconfirmed-response";
     }
   | {
       type: "session-update";
@@ -135,107 +136,8 @@ export function verifyAcpControlIdentity(value: unknown): void {
   throw new Error("Unverified Antigravity ACP server identity or version");
 }
 
-type CompactionRecord = {
-  compactionId: string;
-  position: number;
-  status: string;
-  terminal: boolean;
-  summary?: Record<string, unknown>[] | null;
-  chunks: Record<string, unknown>[];
-  error?: string | null;
-  _meta?: Record<string, unknown> | null;
-};
-const compactionTerminal = new Set(["completed", "failed", "cancelled"]);
+export { AcpCompactionState } from "./acp-compaction-state";
 
-/** Preview v1 extension: omitted fields are patches; first receipt fixes timeline position. */
-export class AcpCompactionState {
-  #records = new Map<string, CompactionRecord>();
-  #nextPosition = 0;
-  get active(): boolean {
-    return [...this.#records.values()].some((record) => !record.terminal);
-  }
-  snapshot(): CompactionRecord[] {
-    return structuredClone([...this.#records.values()]);
-  }
-  isTerminal(id: string): boolean {
-    return this.#records.get(id)?.terminal === true;
-  }
-  apply(update: Record<string, unknown>): boolean {
-    const position = this.#nextPosition++;
-    const kind = update.sessionUpdate;
-    if (kind !== "compaction_update" && kind !== "compaction_summary_chunk") return false;
-    const id = update.compactionId;
-    if (typeof id !== "string" || !id.trim() || Buffer.byteLength(id) > 256)
-      throw new Error("Invalid ACP compaction ID");
-    const previous = this.#records.get(id);
-    if (kind === "compaction_summary_chunk") {
-      if (!previous || previous.terminal || previous.status !== "in_progress")
-        throw new Error("ACP compaction summary chunk outside active compaction");
-      const chunk = {
-        content: this.#content(update.content),
-        ...(Object.hasOwn(update, "_meta") ? { _meta: this.#meta(update._meta) } : {}),
-      };
-      const next = { ...previous, chunks: [...previous.chunks, chunk] };
-      this.#save(id, next);
-      return true;
-    }
-    if (typeof update.status !== "string" || !update.status || update.status.length > 128)
-      throw new Error("Invalid ACP compaction status");
-    if (previous?.terminal && update.status === "in_progress")
-      throw new Error("ACP compaction ID reused after completion");
-    const next: CompactionRecord = previous
-      ? structuredClone(previous)
-      : { compactionId: id, position, status: update.status, terminal: false, chunks: [] };
-    next.status = update.status;
-    // Unknown future statuses cannot terminate an active compaction.
-    next.terminal = next.terminal || compactionTerminal.has(update.status);
-    if (Object.hasOwn(update, "summary")) {
-      if (update.summary !== null && !Array.isArray(update.summary))
-        throw new Error("Invalid ACP compaction summary");
-      if (Array.isArray(update.summary) && update.summary.length && update.status !== "completed")
-        throw new Error("ACP compaction summary is only valid on completion");
-      next.summary =
-        update.summary === null ? null : update.summary.map((block) => this.#content(block));
-      next.chunks = [];
-    }
-    if (Object.hasOwn(update, "error")) {
-      if (update.error !== null && typeof update.error !== "string")
-        throw new Error("Invalid ACP compaction error");
-      if (typeof update.error === "string" && update.status !== "failed")
-        throw new Error("ACP compaction error is only valid on failure");
-      next.error = update.error;
-    }
-    if (Object.hasOwn(update, "_meta")) {
-      next._meta = this.#meta(update._meta);
-    }
-    this.#save(id, next);
-    return true;
-  }
-  #meta(value: unknown): Record<string, unknown> | null {
-    if (value !== null && (typeof value !== "object" || Array.isArray(value)))
-      throw new Error("Invalid ACP compaction metadata");
-    return value === null ? null : (structuredClone(value) as Record<string, unknown>);
-  }
-  #content(value: unknown): Record<string, unknown> {
-    const block = acpObject(value);
-    if (
-      typeof block.type !== "string" ||
-      !block.type ||
-      (block.type === "text" && typeof block.text !== "string")
-    )
-      throw new Error("Invalid ACP compaction content block");
-    return structuredClone(block);
-  }
-  #save(id: string, record: CompactionRecord): void {
-    if (!this.#records.has(id) && this.#records.size >= 1024)
-      throw new Error("ACP compaction history limit exceeded");
-    const records = [...this.#records.values()].filter((entry) => entry.compactionId !== id);
-    records.push(record);
-    if (record.chunks.length > 4096 || Buffer.byteLength(stringifyAcpJson(records)) > 1024 * 1024)
-      throw new Error("ACP compaction content limit exceeded");
-    this.#records.set(id, record);
-  }
-}
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -457,6 +359,10 @@ export class AntigravityAcp {
     return this.compatibility?.promptAttachments;
   }
 
+  sharedCloseUnconfirmed(sessionId: string): boolean {
+    return this.#shared?.unconfirmedCloses.has(sessionId) === true;
+  }
+
   activePromptId(sessionId: string) {
     return this.#active.get(sessionId);
   }
@@ -503,7 +409,10 @@ export class AntigravityAcp {
     return this.#serialize(() => {
       if (!this.#ready().deleteSession) throw new AcpUndispatchedError("unsupported-operation");
       sessionId(value);
-      if (this.#shared && this.#shared.phase(value) !== "closed")
+      if (
+        this.#shared &&
+        (this.#shared.phase(value) !== "closed" || this.#expiredHistory.has(value))
+      )
         throw new AcpUndispatchedError("session-unavailable");
       return this.#request(
         "session/delete",
@@ -521,6 +430,8 @@ export class AntigravityAcp {
       const phase = shared?.phase(value);
       if ((!shared && !this.#sessions.has(value)) || phase === "detached" || phase === "attaching")
         throw new AcpUndispatchedError("session-unavailable");
+      if (shared?.unconfirmedCloses.has(value))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       const history = this.#expiredHistory.get(value);
       if (history?.id !== expiredLoad || (history && !history.settled))
         throw new AcpUndispatchedError("session-unavailable");
@@ -529,6 +440,7 @@ export class AntigravityAcp {
       const closing = await this.#request("session/close", { sessionId: value }, value, () => {
         beforeDispatch?.();
         if (!shared) return;
+        shared.unconfirmedCloses.set(value, this.#nextId);
         shared.close(value);
         this.#sessions.delete(value);
         this.#active.delete(value);
@@ -594,6 +506,8 @@ export class AntigravityAcp {
   expiredHistoryLoad(value: string, scope: string): AcpId | undefined {
     const load = this.#expiredHistory.get(value);
     if (!load) return;
+    if (load.scope === scope && this.#shared?.phase(value) === "closed")
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (
       load.scope !== scope ||
       !load.settled ||
@@ -955,9 +869,27 @@ export class AntigravityAcp {
       )
         throw new Error("ACP protocol error: response id is not pending");
       const session = this.#retiredPrompts.get(responseId);
-      if (session !== undefined) {
+      if (session !== undefined && (error || isAntigravityPromptEnd(value.result))) {
         this.#retiredPrompts.delete(responseId);
         this.#shared.settledPrompt(session, responseId);
+      }
+      for (const [sessionId, closing] of this.#shared.unconfirmedCloses) {
+        if (
+          closing !== responseId ||
+          (error?.code !== -32002n && (error || !isRecord(value.result)))
+        )
+          continue;
+        this.#confirmSharedClose(sessionId);
+        // The original management caller already got an unknown result.
+        return {
+          type: "response",
+          id: responseId,
+          method: "session/close",
+          sessionId,
+          generation: this.#shared.generation(sessionId),
+          result: {},
+          late: true,
+        };
       }
       for (const load of this.#expiredHistory.values())
         if (load.id === responseId) {
@@ -971,12 +903,19 @@ export class AntigravityAcp {
     let result = value.result;
     if (session !== null) {
       if (pending.method === "session/prompt") {
+        if (this.#shared && !error && !isAntigravityPromptEnd(result)) {
+          this.#retire(responseId, pending, "unconfirmed-response");
+          this.#shared.close(session);
+          this.#sessions.delete(session);
+          await this.#cancelPermissions(session);
+          return;
+        }
         this.#active.delete(session);
         await this.#cancelPermissions(session);
         if (typeof responseId === "bigint") this.#shared?.settledPrompt(session, responseId);
       } else if (pending.method === "session/close") {
-        if (!error && this.#expiredHistory.has(session) && !isRecord(result)) {
-          error = { code: -32603n, message: "ACP history cleanup did not confirm close" };
+        if (!error && this.#shared && !isRecord(result)) {
+          error = { code: -32603n, message: "ACP response did not confirm close" };
         }
         if (!error || error.code === -32002n) {
           error = undefined;
@@ -984,9 +923,7 @@ export class AntigravityAcp {
           this.#sessions.delete(session);
           this.#active.delete(session);
           await this.#cancelPermissions(session);
-          this.#shared?.confirmedClose(session);
-          for (const [id, retired] of this.#retiredPrompts)
-            if (retired === session) this.#retiredPrompts.delete(id);
+          this.#confirmSharedClose(session);
         }
       } else if (pending.method === "session/load" || pending.method === "session/resume") {
         this.#shared?.setPhase(session, error ? "closed" : "attached");
@@ -1017,6 +954,11 @@ export class AntigravityAcp {
         session !== null && { sessionId: session, generation: pending.generation }),
       ...(error ? { error } : { result }),
     };
+  }
+  #confirmSharedClose(session: string) {
+    this.#shared?.confirmedClose(session);
+    for (const [id, retired] of this.#retiredPrompts)
+      if (retired === session) this.#retiredPrompts.delete(id);
   }
   #hasPending(sessionId: string, method: string) {
     return [...this.#pending.values()].some(
@@ -1054,7 +996,11 @@ export class AntigravityAcp {
       return typeof toolCallId === "string" && shared.isCurrentTool(session, toolCallId);
     return true;
   }
-  #retire(id: AcpId, pending: PendingRequest, reason: "timeout" | "closed" | "connection") {
+  #retire(
+    id: AcpId,
+    pending: PendingRequest,
+    reason: Extract<AcpEvent, { type: "request-unknown" }>["reason"],
+  ) {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
     if (sessionId === null && method !== "session/new") return;

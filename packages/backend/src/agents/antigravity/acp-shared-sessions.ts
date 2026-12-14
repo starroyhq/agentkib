@@ -24,6 +24,7 @@ export class AcpSharedSessions {
   readonly #waiting = new Set<PromptWaiter>();
   #nextGeneration = 1;
   #needsIdleRecycle = false;
+  readonly unconfirmedCloses = new Map<string, bigint | string>();
 
   readonly creation = new AntigravityCreationCapacity({
     activeCount: () => this.#prompts.size,
@@ -36,7 +37,12 @@ export class AcpSharedSessions {
   constructor(private readonly refused: (reason: string) => Error) {}
 
   get busy() {
-    return this.#prompts.size > 0 || this.#waiting.size > 0 || this.creation.size > 0;
+    return (
+      this.#prompts.size > 0 ||
+      this.#waiting.size > 0 ||
+      this.creation.size > 0 ||
+      this.unconfirmedCloses.size > 0
+    );
   }
 
   get needsIdleRecycle() {
@@ -172,6 +178,7 @@ export class AcpSharedSessions {
   }
 
   confirmedClose(id: string) {
+    this.unconfirmedCloses.delete(id);
     this.setPhase(id, "closed");
     this.#prompts.delete(id);
     this.drain();
@@ -187,6 +194,7 @@ export class AcpSharedSessions {
 
   shutdown() {
     for (const waiter of this.#waiting) waiter.reject(this.refused("session-unavailable"));
+    this.unconfirmedCloses.clear();
     this.creation.close();
     this.#prompts.clear();
   }

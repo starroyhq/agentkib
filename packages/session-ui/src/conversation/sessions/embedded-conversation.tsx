@@ -123,7 +123,7 @@ export function useEmbeddedSessionShell<Session>({
     onCatalogChange?.();
   }, [sessions, onCatalogChange]);
   useLayoutEffect(() => {
-    setFilesOpen(false);
+    if (!selected) setFilesOpen(false);
     setActionsOpen(false);
     setTerminalOpen?.(false);
   }, [selected, setTerminalOpen]);

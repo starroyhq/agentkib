@@ -287,6 +287,27 @@ describe("ArtifactBrowser", () => {
     expect(session.client.request).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the same panel while directories load without flashing empty or unauthorized states", async () => {
+    vi.useFakeTimers();
+    let finish!: (value: { workspaces: { id: string; name: string }[] }) => void;
+    session.client.request.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<ArtifactBrowser />);
+    fireEvent.click(screen.getByRole("button", { name: "Files & artifacts" }));
+    const sheet = screen.getByRole("dialog");
+    expect(screen.queryByText("No files in this view")).toBeNull();
+    expect(screen.queryByText(/Authorize directories/)).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+    expect(screen.getByRole("status", { name: "Loading…" })).toBeVisible();
+    await act(async () => finish({ workspaces: [{ id: "workspace", name: "Project" }] }));
+    expect(screen.getByRole("button", { name: "report.txt" })).toBeVisible();
+    expect(screen.getByRole("dialog")).toBe(sheet);
+    expect(screen.queryByRole("status", { name: "Loading…" })).toBeNull();
+  });
+
   it("retries the failed artifact listing and removes the retry when it succeeds", async () => {
     session.client.request
       .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })

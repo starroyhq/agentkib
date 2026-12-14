@@ -532,15 +532,21 @@ export class AntigravityAcp {
         throw new AcpUndispatchedError("session-unavailable");
       if (this.#hasPending(value, "session/close"))
         throw new AcpUndispatchedError("operation-busy");
-      const closing = await this.#request("session/close", { sessionId: value }, value, () => {
-        beforeDispatch?.();
-        if (!shared) return;
-        shared.close(value);
-        this.#sessions.delete(value);
-        this.#active.delete(value);
-        for (const [id, pending] of this.#pending)
-          if (pending.sessionId === value) this.#retire(id, pending, "closed");
-      });
+      const closing = await this.#request(
+        "session/close",
+        { sessionId: value },
+        value,
+        beforeDispatch,
+        undefined,
+        shared &&
+          (() => {
+            shared.close(value);
+            this.#sessions.delete(value);
+            this.#active.delete(value);
+            for (const [id, pending] of this.#pending)
+              if (pending.sessionId === value) this.#retire(id, pending, "closed");
+          }),
+      );
       if (shared) {
         // The close is already on the wire. Completing its old approvals is
         // part of transport cleanup, even if the caller's deadline has passed.
@@ -570,17 +576,18 @@ export class AntigravityAcp {
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, beforeDispatch);
     });
   }
-  expiredHistoryLoad(value: string, scope: string): AcpId | undefined {
+  expiredHistoryLoad(value: string, scope: string) {
     const load = this.#expiredHistory.get(value);
     if (!load) return;
+    const phase = this.#shared?.phase(value);
     if (
       load.scope !== scope ||
       !load.settled ||
-      this.#shared?.phase(value) !== "closing" ||
+      (phase !== "closing" && phase !== "closed" && phase !== "attached") ||
       this.#hasPending(value, "session/close")
     )
       throw new AcpUndispatchedError("session-unavailable");
-    return load.id;
+    return { id: load.id, phase };
   }
 
   finishHistoryCleanup(value: string, id: AcpId) {
@@ -595,8 +602,17 @@ export class AntigravityAcp {
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    recoveredLoad?: AcpId,
   ): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch, coldHistoryScope);
+    return this.#attach(
+      "session/load",
+      value,
+      cwd,
+      mcpServers,
+      beforeDispatch,
+      coldHistoryScope,
+      recoveredLoad,
+    );
   }
   resumeSession(
     value: string,
@@ -613,6 +629,7 @@ export class AntigravityAcp {
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    recoveredLoad?: AcpId,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -625,7 +642,7 @@ export class AntigravityAcp {
         phase === "closing" ||
         phase === "attaching" ||
         phase === "attached" ||
-        this.#expiredHistory.has(value)
+        this.#expiredHistory.get(value)?.id !== recoveredLoad
       )
         throw new AcpUndispatchedError("session-unavailable");
       if (phase === "detached") this.#checkSharedCapacity(this.#sharedCreatePending() ? 2 : 1);
@@ -633,11 +650,9 @@ export class AntigravityAcp {
         method,
         { sessionId: value, cwd: absolute(cwd), mcpServers },
         value,
-        () => {
-          beforeDispatch?.();
-          this.#shared?.setPhase(value, "attaching");
-        },
+        beforeDispatch,
         coldHistoryScope,
+        () => this.#shared?.setPhase(value, "attaching"),
       );
     }, value);
   }
@@ -1127,6 +1142,7 @@ export class AntigravityAcp {
     session: string | null,
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    commit?: () => void,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1138,8 +1154,8 @@ export class AntigravityAcp {
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
-      beforeDispatch?.();
+    await this.#write({ jsonrpc: "2.0", id: request, method, params }, beforeDispatch, () => {
+      commit?.();
       this.#nextId++;
       this.#pending.set(request, pending());
       this.#wakeRead?.();
@@ -1217,25 +1233,30 @@ export class AntigravityAcp {
       },
     );
   }
-  async #write(value: unknown, beforeDispatch?: () => void): Promise<void> {
+  async #write(value: unknown, beforeDispatch?: () => void, commit?: () => void): Promise<void> {
     this.#check();
     const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
     if (bytes.length > MAX_ACP_FRAME_BYTES) {
-      if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
+      if (beforeDispatch || commit) throw new AcpUndispatchedError("attachments_too_large");
       throw new Error("Outgoing ACP frame exceeds limit");
     }
-    const remaining = Math.min(
-      this.options.timeout ?? 10_000,
-      (this.options.deadline ?? Infinity) - performance.now(),
-      this.#operationDeadline - performance.now(),
+    const started = performance.now();
+    const deadline = Math.min(
+      started + (this.options.timeout ?? 10_000),
+      this.options.deadline ?? Infinity,
+      this.#operationDeadline,
     );
-    if (remaining <= 0) {
+    if (started >= deadline) {
       if (this.#shared) throw new AcpUndispatchedError("operation-busy");
       const error = timeoutError();
       this.#poison(error);
       throw error;
     }
     beforeDispatch?.();
+    // Authorization and ledger writes may consume the remaining budget.
+    const remaining = deadline - (this.#shared ? performance.now() : started);
+    if (remaining <= 0) throw new AcpUndispatchedError("operation-busy");
+    commit?.();
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(

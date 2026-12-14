@@ -67,8 +67,11 @@ export function sharedAntigravityHistory(
       slotId: initial.binding.slotId!,
       beforeDispatch: verify,
       coldScope,
-      recover:
-        recover && ((lease, expired, close) => recover(initial.binding, lease, expired, close)),
+      recovery: recover && {
+        check: () => recover.check(initial.binding),
+        writable: recover.writable,
+        close: (lease, expired, close) => recover.close(initial.binding, lease, expired, close),
+      },
     });
     verify();
     return { session: initial.session, updates };

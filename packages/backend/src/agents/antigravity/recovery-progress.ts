@@ -102,6 +102,7 @@ export async function withRecordedAntigravityRecovery<T>(
             },
             Date.now(),
             (db) => sharedSlotLeaseMatches(db, lease),
+            { retryUnwrittenClose: true },
           );
         } catch {
           throw unknown();
@@ -127,7 +128,13 @@ export async function withRecordedAntigravityRecovery<T>(
     try {
       // An acknowledged close consumes budget even when resume is refused
       // before writing. Leave that session available for a new cold request.
-      if (!ledger.settle(attempt, closed && !resuming ? "closed" : "unknown")) throw unknown();
+      const outcome =
+        closed && !resuming
+          ? "closed"
+          : !closed && error instanceof AcpUndispatchedError
+            ? "not-started"
+            : "unknown";
+      if (!ledger.settle(attempt, outcome)) throw unknown();
     } catch {
       throw unknown();
     }
@@ -145,12 +152,16 @@ export async function withRecordedAntigravityRecovery<T>(
   throw unknown();
 }
 
-export type ColdHistoryRecovery = (
-  binding: ManagedBinding,
-  lease: SharedSlotLeaseHandle,
-  expiredLoad: AcpId,
-  close: (reserve: () => void) => Promise<void>,
-) => Promise<void>;
+export type ColdHistoryRecovery = {
+  check(binding: ManagedBinding): void;
+  writable(): Promise<void>;
+  close(
+    binding: ManagedBinding,
+    lease: SharedSlotLeaseHandle,
+    expiredLoad: AcpId,
+    close: (reserve: () => void) => Promise<void>,
+  ): Promise<void>;
+};
 
 export function recoverColdAntigravityHistory(
   host: RecoveryHost,
@@ -159,24 +170,23 @@ export function recoverColdAntigravityHistory(
     writable(): Promise<void>;
   },
 ): ColdHistoryRecovery {
-  return async (binding, lease, expiredLoad, close) => {
-    const check = () => {
-      if (guard.blocked(binding.sessionId)) throw new AcpUndispatchedError("session-busy");
-      if (
-        managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
-        hasPendingAntigravityRecovery(host, { binding })
-      )
-        throw new AcpUndispatchedError("control-outcome-unconfirmed");
-    };
-    check();
-    await guard.writable();
-    const settingsScope = `history-load:${lease.hostInstanceId}:${expiredLoad}`;
-    await withRecordedAntigravityRecovery(host, { binding, settingsScope }, async (writes) => {
-      await close(() => {
-        check();
-        writes.reserveClose(lease);
+  const check = (binding: ManagedBinding) => {
+    if (guard.blocked(binding.sessionId)) throw new AcpUndispatchedError("session-busy");
+    if (
+      managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
+      hasPendingAntigravityRecovery(host, { binding })
+    )
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  };
+  return {
+    check,
+    writable: guard.writable,
+    async close(binding, lease, expiredLoad, close) {
+      const settingsScope = `history-load:${lease.hostInstanceId}:${expiredLoad}`;
+      await withRecordedAntigravityRecovery(host, { binding, settingsScope }, async (writes) => {
+        await close(() => writes.reserveClose(lease));
+        writes.confirmClose();
       });
-      writes.confirmClose();
-    });
+    },
   };
 }

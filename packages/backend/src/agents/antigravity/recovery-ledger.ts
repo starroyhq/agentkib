@@ -195,6 +195,7 @@ export class AntigravityRecoveryLedger {
     owner: AntigravityRecoveryOwner,
     now = Date.now(),
     verify?: (database: DatabaseSync) => boolean,
+    options?: { retryUnwrittenClose: true },
   ): RecoveryReservation {
     const parsed = faultSchema.parse(fault);
     const actor = ownerSchema.parse(owner);
@@ -223,7 +224,18 @@ export class AntigravityRecoveryLedger {
       const session = parsed.target && workerRestartBudget(database, parsed.target.sessionId, now);
       if (roots.pending || session?.pending || session?.maintenancePending)
         return { status: "pending" };
-      if (existing?.attempts.some((item) => item.step === action))
+      const previous = existing?.attempts.find((item) => item.step === action);
+      if (
+        previous &&
+        !(
+          options?.retryUnwrittenClose &&
+          verify &&
+          action === "same-attachment" &&
+          previous.status === "not-started" &&
+          previous.runtimeBootId === actor.runtimeBootId &&
+          previous.hostInstanceId === actor.hostInstanceId
+        )
+      )
         return { status: "already-attempted" };
       if (
         action === "same-attachment" &&
@@ -248,6 +260,8 @@ export class AntigravityRecoveryLedger {
         nextCheckAt: null,
         notices: {},
       };
+      // Replace only this owner's proven zero-write ticket; keep the fault and its budget.
+      if (previous) entry.attempts = entry.attempts.filter((item) => item !== previous);
       entry.attempts.push({ ...attempt, status: "reserved" });
       entry.nextCheckAt = null;
       if (existing) saveRecord(database, key, entry);

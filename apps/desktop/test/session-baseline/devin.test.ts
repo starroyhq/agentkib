@@ -502,6 +502,14 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["queue-add", "missing-references-restart-sweep"],
     ["queue-add", "missing-references-restart-manual"],
     ["queue-add", "missing-references-restart-session"],
+    ...["queue-add", "send"].flatMap((action) =>
+      ["partial", "missing"].flatMap((pin) =>
+        ["sweep", "manual", "session"].map((operation) => [
+          action,
+          `conflicting-owner-restart-${pin}-${operation}`,
+        ]),
+      ),
+    ),
     ["queue-add", "changed-on-load"],
     ["send", "changed-on-load"],
     ["send", "changed-at-write"],
@@ -565,6 +573,14 @@ const unconfirmed =
         data,
       );
       expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
+      const conflictingOwner = state.startsWith("conflicting-owner-restart-");
+      const secondUpload = conflictingOwner
+        ? await f.http(`/attachments?sessionId=${sessionId}&name=second.txt&mime=text%2Fplain`, {
+            note: "another queued file",
+          })
+        : undefined;
+      if (secondUpload)
+        expect(secondUpload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
       const decoy = completedRestart
         ? (
             await f.http(`/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`, {
@@ -591,7 +607,7 @@ const unconfirmed =
         expectedRevision: running.revision,
         requestId: randomUUID(),
         text: "Next",
-        attachmentIds: [upload.body.id],
+        attachmentIds: [upload.body.id, ...(secondUpload ? [secondUpload.body.id] : [])],
       };
       const submit = () =>
         action === "send"
@@ -682,7 +698,7 @@ const unconfirmed =
         expect(prompts()).toHaveLength(1);
         return;
       }
-      if (state.startsWith("missing-references-restart-")) {
+      if (state.startsWith("missing-references-restart-") || conflictingOwner) {
         const restarted = await f.restart({
           disableQueueUploads: true,
           afterClose: () => {
@@ -695,15 +711,33 @@ const unconfirmed =
                 .get(`serial-session-queue:${sessionId}:%`)!;
               const scope = JSON.parse(String(row.record));
               const work = scope.work.find((item: { id: string }) => item.id === id);
-              expect(work).toMatchObject({ status: "pending", requiresAttachments: true });
-              work.input = [{ type: "text", text: "Next" }];
+              expect(work).toMatchObject({
+                status: "pending",
+                requiresAttachments: true,
+                deviceId: f.deviceId,
+                originDeviceId: f.deviceId,
+              });
+              if (conflictingOwner) {
+                expect(work.input).toHaveLength(3);
+                work.input.splice(1, 1);
+                work.originDeviceId = randomUUID();
+              } else work.input = [{ type: "text", text: "Next" }];
               ledger
                 .prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?")
                 .run(JSON.stringify(scope), row.session_id);
             } finally {
               ledger.close();
             }
-            rmSync(join(f.attachmentsDir, "requests.json"));
+            const requestsPath = join(f.attachmentsDir, "requests.json");
+            if (conflictingOwner && state.includes("-partial-")) {
+              const document = JSON.parse(readFileSync(requestsPath, "utf8"));
+              const original = document.requests.find(
+                ({ requestId }: { requestId: string }) => requestId === message.requestId,
+              );
+              expect(original.ids).toEqual(message.attachmentIds);
+              original.ids.shift();
+              writeFileSync(requestsPath, JSON.stringify(document));
+            } else rmSync(requestsPath);
           },
         });
         const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
@@ -714,6 +748,25 @@ const unconfirmed =
         const guarded = new AttachmentStore(f.attachmentsDir, () =>
           readQueuedUploadCustody(f.data),
         );
+        if (conflictingOwner && state.includes("-partial-")) {
+          // The initial scan and the 30 s retry run from the boot timer with no session subscription.
+          // One long case checks the real retry. The remaining cases check initial reconciliation.
+          const expectedPolls = action === "queue-add" && state.endsWith("-sweep") ? 2 : 1;
+          await vi.waitFor(
+            () =>
+              expect(
+                restarted.calls.filter(
+                  ({ method, params }) =>
+                    method === "control.receipt" &&
+                    (params as { requestId?: string }).requestId === message.requestId,
+                ).length,
+              ).toBeGreaterThanOrEqual(expectedPolls),
+            { timeout: expectedPolls === 2 ? 35_000 : 5_000 },
+          );
+          expect(await guarded.requestState(f.deviceId, sessionId, message.requestId)).toBe(
+            "pending",
+          );
+        }
         if (state.endsWith("-sweep")) {
           const clock = vi
             .spyOn(Date, "now")
@@ -732,6 +785,10 @@ const unconfirmed =
           expect(await cleanup()).toBe(0);
         }
         expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+        if (secondUpload)
+          expect(readFileSync(join(f.attachmentsDir, String(secondUpload.body.id)), "utf8")).toBe(
+            JSON.stringify({ note: "another queued file" }),
+          );
         expect(prompts()).toHaveLength(1);
         return;
       }
@@ -1028,6 +1085,7 @@ if (deletion) {
         spy.mockRestore();
       }
     },
+    45_000,
   );
 
   it("starts a ninth resumed session while the earlier turns are still running", async () => {

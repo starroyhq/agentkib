@@ -26,6 +26,37 @@ const MODEL_PROBE_BUDGET_MS = 5_000;
 const ATTACHMENT_PROBE_CACHE_MS = 60_000;
 const ATTACHMENT_PROBE_TIMEOUT_MS = 3_000;
 
+export function projectAntigravitySettings(
+  runner: AntigravityManagedRunner,
+): Record<string, unknown> {
+  const live = runner.snapshot();
+  const choices = antigravityChoices(runner.configOptions);
+  const settings = {
+    model: runner.option("model") ?? null,
+    effort: runner.option("thought_level") ?? null,
+    permissionMode: runner.option("mode") ?? null,
+  };
+  const idle = live.sendEnabled === true;
+  return {
+    available: true,
+    executionMode: "acp-managed",
+    revision: live.revision,
+    current: settings,
+    selected: settings,
+    settings,
+    defaults: { model: null, effort: null, permissionMode: null },
+    applicationStatus: "confirmed",
+    ...choices,
+    writable: {
+      model: { available: idle && choices.models.length > 0 },
+      effort: { available: idle && choices.models.some((model) => model.efforts.length > 0) },
+      serviceTier: { available: false },
+      permissionMode: { available: idle && choices.permissionModes.length > 0 },
+      restoreDefaults: { available: false },
+    },
+  };
+}
+
 export class AntigravityOptions {
   #options:
     | {

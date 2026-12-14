@@ -66,6 +66,7 @@ export function sharedAntigravityHistory(
       workspace: initial.session.workspace,
       slotId: initial.binding.slotId!,
       beforeDispatch: verify,
+      checkReplay: () => antigravity.checkHistoryReplay?.(initial.binding),
       coldScope,
       recover:
         recover && ((lease, expired, close) => recover(initial.binding, lease, expired, close)),

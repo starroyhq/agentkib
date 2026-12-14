@@ -437,16 +437,22 @@ export class AntigravityAcp {
         throw new AcpUndispatchedError("session-unavailable");
       if (this.#hasPending(value, "session/close"))
         throw new AcpUndispatchedError("operation-busy");
-      const closing = await this.#request("session/close", { sessionId: value }, value, () => {
-        beforeDispatch?.();
-        if (!shared) return;
-        shared.unconfirmedCloses.set(value, this.#nextId);
-        shared.close(value);
-        this.#sessions.delete(value);
-        this.#active.delete(value);
-        for (const [id, pending] of this.#pending)
-          if (pending.sessionId === value) this.#retire(id, pending, "closed");
-      });
+      const closing = await this.#request(
+        "session/close",
+        { sessionId: value },
+        value,
+        beforeDispatch,
+        undefined,
+        shared &&
+          (() => {
+            shared.unconfirmedCloses.set(value, this.#nextId);
+            shared.close(value);
+            this.#sessions.delete(value);
+            this.#active.delete(value);
+            for (const [id, pending] of this.#pending)
+              if (pending.sessionId === value) this.#retire(id, pending, "closed");
+          }),
+      );
       if (shared) {
         // The close is already on the wire. Completing its old approvals is
         // part of transport cleanup, even if the caller's deadline has passed.
@@ -464,11 +470,26 @@ export class AntigravityAcp {
     });
   }
   reserveCreation(requestId: string, deadline: number) {
-    const held = this.#shared?.creation.tryReserve(requestId, deadline);
+    return this.#reserveTurn(requestId, deadline);
+  }
+
+  reserveSend(requestId: string, nativeId: string) {
+    if (this.sharedCloseUnconfirmed(nativeId))
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    return this.#reserveTurn(requestId, Infinity, nativeId);
+  }
+
+  #reserveTurn(requestId: string, deadline: number, nativeId?: string) {
+    const held = this.#shared?.creation.tryReserve(requestId, deadline, nativeId);
     if (held?.status === "reserved") return held.reservation;
     throw new AcpUndispatchedError(
       held?.status === "full" ? REMOTE_ERROR_CODES.antigravityCapacityBusy : "operation-busy",
     );
+  }
+
+  assertReservedSend(ticket: AntigravityCreationReservation, nativeId: string) {
+    if (!this.transportOpen || !this.#shared) throw new AcpUndispatchedError("session-unavailable");
+    this.#shared.creation.assertSend(ticket, nativeId);
   }
 
   bindCreation(ticket: AntigravityCreationReservation, nativeId: string) {
@@ -510,8 +531,6 @@ export class AntigravityAcp {
   expiredHistoryLoad(value: string, scope: string): AcpId | undefined {
     const load = this.#expiredHistory.get(value);
     if (!load) return;
-    if (load.scope === scope && this.#shared?.phase(value) === "closed")
-      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (
       load.scope !== scope ||
       !load.settled ||
@@ -572,11 +591,9 @@ export class AntigravityAcp {
         method,
         { sessionId: value, cwd: absolute(cwd), mcpServers },
         value,
-        () => {
-          beforeDispatch?.();
-          this.#shared?.setPhase(value, "attaching");
-        },
+        beforeDispatch,
         coldHistoryScope,
+        () => this.#shared?.setPhase(value, "attaching"),
       );
     }, value);
   }
@@ -1027,6 +1044,8 @@ export class AntigravityAcp {
       }
       this.#retire(id, pending, "timeout");
       if (session !== null) {
+        // close advanced the generation and fenced the session when it was written.
+        if (pending.method === "session/close") continue;
         if (pending.coldHistoryScope !== undefined)
           this.#expiredHistory.set(session, {
             scope: pending.coldHistoryScope,

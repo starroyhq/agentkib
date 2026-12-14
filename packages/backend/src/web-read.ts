@@ -394,8 +394,8 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
+      (value, beforeDispatch, restrictNativePolicy, item, authorize) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item, authorize),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -672,19 +672,19 @@ export class WebReadRequests {
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
     item: ClaudeHostWork,
+    authorize?: () => void,
   ) {
     return this.#runOperation(() => {
       const target =
         typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity")
-        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
       if (target.agent === this.dshProvider.agent && this.#dshQueue)
         return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch);
+      return target.agent === "antigravity"
+        ? this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, authorize)
+        : this.#devin.control(value, beforeDispatch);
     });
   }
-
   dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
     return this.#runOperation(() => {
       if (!this.#dshQueue) throw new Error("session-unavailable");

@@ -41,10 +41,11 @@ export async function prepareAntigravityReattachment(
   target: LookupTarget,
   checks: {
     writable(): Promise<void>;
-    verify(lease?: SharedSlotLeaseHandle): AntigravityTrajectoryVersion;
+    verify(lease?: SharedSlotLeaseHandle, observeOnly?: boolean): AntigravityTrajectoryVersion;
     prove(): AntigravityTrajectoryVersion;
     reserveClose(lease: SharedSlotLeaseHandle): void;
     confirmClose(): void;
+    confirmLateClose(lease: SharedSlotLeaseHandle): void;
   },
 ): Promise<ReattachmentTarget> {
   if (cached?.binding?.storageScope !== "shared-slot") {
@@ -81,11 +82,17 @@ export async function prepareAntigravityReattachment(
   verifyClose();
   let reserved = false;
   try {
-    await cached.runner.closeShared(() => {
-      verifyClose();
-      checks.reserveClose(lease);
-      reserved = true;
-    });
+    await cached.runner.closeShared(
+      () => {
+        verifyClose();
+        checks.reserveClose(lease);
+        reserved = true;
+      },
+      () => {
+        requireSameDatabase(checks.verify(lease, true), original);
+        checks.confirmLateClose(lease);
+      },
+    );
     // A disconnected runner can drop a reference without writing to ACP.
     if (!reserved) throw new AcpUndispatchedError("control-outcome-unconfirmed");
     checks.confirmClose();

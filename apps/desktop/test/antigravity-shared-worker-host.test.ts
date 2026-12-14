@@ -1484,7 +1484,8 @@ it.each([
   "writer present",
   "target dispatched",
   "close unconfirmed",
-] as const)("keeps a timed-out cold history load fenced when %s", async (scenario) => {
+  "late close, ledger unavailable",
+] as const)("rechecks a timed-out cold history load when %s", async (scenario) => {
   const { f, nativeId, sessionId, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
     await expiredColdHistory();
   late();
@@ -1505,7 +1506,7 @@ it.each([
     });
     dispatchManagedCommand(f.web.dataDir, request);
   }
-  if (scenario === "close unconfirmed") {
+  if (scenario === "close unconfirmed" || scenario === "late close, ledger unavailable") {
     const held = f.holdNextClose();
     const reading = read().catch((error: unknown) => error);
     const confirm = await Promise.race([
@@ -1522,10 +1523,23 @@ it.each([
       clock.mockRestore();
     }
     expect(attempts()).toEqual(["unknown"]);
-    confirm();
-    await pollNeighbor();
     await expect(read()).rejects.toThrow("control-outcome-unconfirmed");
     expect(writes()).toEqual(["session/load", "session/close"]);
+    if (scenario === "late close, ledger unavailable")
+      vi.spyOn(AntigravityRecoveryLedger.prototype, "settle").mockImplementationOnce(() => false);
+    confirm();
+    await pollNeighbor();
+    if (scenario === "late close, ledger unavailable") {
+      await expect(read()).rejects.toThrow("control-outcome-unconfirmed");
+      expect(attempts()).toEqual(["unknown"]);
+      expect(writes()).toEqual(["session/load", "session/close"]);
+    } else {
+      expect(attempts()).toEqual(["closed"]);
+      await expect(read()).resolves.toMatchObject({
+        events: [{ kind: "agent-message", content: "Stored shared reply" }],
+      });
+      expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
+    }
   } else {
     await expect(read()).rejects.toThrow(
       {
@@ -1797,6 +1811,16 @@ it("refuses a full owner before detaching the idle Worker that needs reload", as
   f.appendTrajectory(f.nativeId(target.sessionId));
   const live = await f.live(target.sessionId);
   const before = f.writes.length;
+  const request = {
+    operation: "send",
+    sessionId: target.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Do not reload while both neighbors run",
+  };
   const entered = Promise.withResolvers<void>();
   const prompt = AntigravityAcp.prototype.prompt;
   const observe = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
@@ -1809,16 +1833,30 @@ it("refuses a full owner before detaching the idle Worker that needs reload", as
   });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    const send = sendDuringSharedReload(f, target.sessionId, live);
+    const send = f.web.managedControl(request);
     if (await Promise.race([entered.promise.then(() => true), send.then(() => false)]))
       await vi.advanceTimersByTimeAsync(20_001);
-    await expect(send).resolves.toMatchObject({
+    const refusal = await send;
+    expect(refusal).toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
+      reason: "antigravity-capacity-busy",
     });
     expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
     expect(await f.live(b.sessionId)).toMatchObject({ status: "running" });
-    expect(f.writes.slice(before).map(({ method }) => method)).toEqual([]);
+    expect(f.writes.slice(before)).toEqual([]);
+    await f.finishTurn(b.sessionId);
+    await expect(f.web.managedControl(request)).resolves.toEqual(refusal);
+    expect(f.writes.slice(before)).toEqual([]);
+    await expect(
+      f.web.managedControl({ ...request, requestId: randomUUID() }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(
+      f.writes
+        .slice(before)
+        .filter(({ method }) => method !== "session/set_config_option")
+        .map(({ method }) => method),
+    ).toEqual(["session/close", "session/resume", "session/prompt"]);
   } finally {
     observe.mockRestore();
     vi.useRealTimers();
@@ -1931,6 +1969,53 @@ it.each([
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
     expect(history).toBeInstanceOf(Error);
   }
+});
+
+it("reconciles the resident after the original late close without retrying the failed send", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  const neighbor = await f.create();
+  f.appendTrajectory(nativeId);
+  const live = await f.live(sessionId);
+  const start = f.writes.length;
+  const held = f.holdNextClose();
+  const sending = sendDuringSharedReload(f, sessionId, live);
+  const confirm = await Promise.race([
+    held,
+    sending.then(() => {
+      throw new Error("The close never reached ACP");
+    }),
+  ]);
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 20_000);
+  try {
+    f.reply(f.nativeId(neighbor.sessionId), "wake the response reader");
+    await expect(sending).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+  } finally {
+    clock.mockRestore();
+  }
+  expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  confirm();
+  // This peer update is later on the same stream as the acknowledgement for the close.
+  f.reply(f.nativeId(neighbor.sessionId), "after the close");
+  await f.finishTurn(neighbor.sessionId);
+  const recovered = await f.live(sessionId);
+  expect(recovered).toMatchObject({ status: "idle", sendEnabled: true });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  await expect(sendDuringSharedReload(f, sessionId, recovered)).resolves.toMatchObject({
+    accepted: true,
+  });
+  expect(
+    f.writes
+      .slice(start)
+      .filter(({ method }) => method !== "session/set_config_option")
+      .map(({ method }) => method),
+  ).toEqual(["session/close", "session/resume", "session/prompt"]);
 });
 
 it.each([

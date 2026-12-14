@@ -422,8 +422,12 @@ export class SessionReaders {
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
   }
-  setAntigravityHistoryRecovery(recover: AntigravityHistory["recoverColdHistory"]) {
+  setAntigravityHistoryRecovery(
+    recover: AntigravityHistory["recoverColdHistory"],
+    checkReplay: AntigravityHistory["checkHistoryReplay"],
+  ) {
     this.#antigravity.recoverColdHistory = recover;
+    this.#antigravity.checkHistoryReplay = checkReplay;
   }
 
   get antigravityWriter() {

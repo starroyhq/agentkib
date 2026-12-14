@@ -73,13 +73,20 @@ type Attach = {
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
+
+export type AntigravityReservedSend = {
+  ticket: AntigravityCreationReservation;
+  assertHeld(): void;
+  release(): void;
+};
 type HistoryRead = HistoryTarget & {
   beforeDispatch(): void;
+  checkReplay?(): void;
   coldScope: string;
   recover?(
     lease: SharedSlotLeaseHandle,
     expiredLoad: AcpId,
-    close: (verify: () => void) => Promise<void>,
+    close: (verify: () => void, confirmedLate: () => void) => Promise<void>,
   ): Promise<void>;
 };
 
@@ -111,6 +118,7 @@ type Connection = {
   client: AntigravityAcp;
   refs: Map<string, Reference>;
   waiting: Map<AcpId, (event: AcpEvent | null) => void>;
+  lateCloseChecks: Map<string, () => void>;
   earlyReplies: Map<AcpId, AcpEvent>;
   operations: number;
   onClosed: Set<() => void>;
@@ -248,6 +256,26 @@ export class AntigravitySharedProcess {
     }
   }
 
+  async reserveSend(
+    nativeId: string,
+    slotId: string | undefined,
+    requestId: string,
+    verify: () => void,
+  ): Promise<AntigravityReservedSend> {
+    verify();
+    const connection = await this.#connection(slotId);
+    return this.#operation(connection, async () => {
+      if (slotId !== connection.lease.slotId) throw unavailable();
+      verify();
+      const ticket = connection.client.reserveSend(requestId, nativeId);
+      return {
+        ticket,
+        assertHeld: () => connection.client.assertReservedSend(ticket, nativeId),
+        release: () => connection.client.releaseCreation(ticket),
+      };
+    });
+  }
+
   async connect(target: Attach) {
     const connection = await this.#connection(target.slotId);
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
@@ -290,10 +318,14 @@ export class AntigravitySharedProcess {
       return pending.then(
         (updates) => {
           target.beforeDispatch();
+          target.checkReplay?.();
           return updates;
         },
         (error: unknown) => {
-          if (error instanceof ActiveTurnHistoryBusy) target.beforeDispatch();
+          if (error instanceof ActiveTurnHistoryBusy) {
+            target.beforeDispatch();
+            target.checkReplay?.();
+          }
           throw error;
         },
       );
@@ -303,6 +335,11 @@ export class AntigravitySharedProcess {
   }
 
   async #readHistory(target: HistoryRead) {
+    const verifyReplay = () => {
+      target.beforeDispatch();
+      target.checkReplay?.();
+    };
+    target.checkReplay?.();
     const connection = await this.#connection(target.slotId);
     if (target.slotId !== connection.lease.slotId) throw unavailable();
     return this.#operation(connection, async () => {
@@ -312,37 +349,50 @@ export class AntigravitySharedProcess {
       if (resident) {
         if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
           throw new AcpUndispatchedError("session-busy");
-        return resident.readHistory(target.beforeDispatch);
+        return resident.readHistory(verifyReplay);
       }
       const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
       connection.refs.set(target.nativeId, reference);
       try {
         const { nativeId, coldScope, beforeDispatch } = target;
-        let verify = beforeDispatch;
+        let verify = verifyReplay;
         const expired = connection.client.expiredHistoryLoad(nativeId, coldScope);
         if (expired !== undefined) {
           if (!target.recover) throw unavailable();
-          await target.recover(connection.lease, expired, async (reserve) => {
-            await this.#request(connection, () =>
-              connection.client.closeSession(
-                nativeId,
-                () => {
-                  beforeDispatch();
-                  if (
-                    this.#current !== connection ||
-                    connection.closing ||
-                    connection.refs.get(nativeId) !== reference ||
-                    connection.client.expiredHistoryLoad(nativeId, coldScope) !== expired
-                  )
-                    throw unavailable();
-                  reserve();
-                },
-                expired,
-              ),
-            );
+          await target.recover(connection.lease, expired, async (reserve, confirmedLate) => {
+            connection.lateCloseChecks.set(nativeId, () => {
+              if (connection !== this.#current || connection.closing) throw unavailable();
+              beforeDispatch();
+              confirmedLate();
+              connection.client.finishHistoryCleanup(nativeId, expired);
+            });
+            try {
+              await this.#request(connection, () =>
+                connection.client.closeSession(
+                  nativeId,
+                  () => {
+                    beforeDispatch();
+                    if (
+                      this.#current !== connection ||
+                      connection.closing ||
+                      connection.refs.get(nativeId) !== reference ||
+                      connection.client.expiredHistoryLoad(nativeId, coldScope) !== expired
+                    )
+                      throw unavailable();
+                    reserve();
+                  },
+                  expired,
+                ),
+              );
+              connection.lateCloseChecks.delete(nativeId);
+            } catch (error) {
+              if (!connection.client.sharedCloseUnconfirmed(nativeId))
+                connection.lateCloseChecks.delete(nativeId);
+              throw error;
+            }
           });
           verify = () => {
-            beforeDispatch();
+            verifyReplay();
             if (
               !withSharedSlotReader(this.options.dataDir, (db) =>
                 sharedSlotLeaseMatches(db, connection.lease),
@@ -525,12 +575,19 @@ export class AntigravitySharedProcess {
         input: Parameters<AntigravityAcp["prompt"]>[1],
         verify?: () => void,
         requestId?: string,
+        send?: AntigravityReservedSend,
       ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
+          if (send) {
+            if (send.ticket.requestId !== requestId) throw unavailable();
+            connection.client.assertReservedSend(send.ticket, id);
+            connection.client.bindCreation(send.ticket, id);
+          }
           const reservation =
-            requestId && firstPrompt?.requestId === requestId ? firstPrompt : undefined;
+            send?.ticket ??
+            (requestId && firstPrompt?.requestId === requestId ? firstPrompt : undefined);
           return connection.client.prompt(id, input, verify, reservation);
         }),
       cancel: (verify?: () => void) =>
@@ -551,12 +608,19 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.respondPermission(request, option, verify, id);
         }),
-      close: (verify?: () => void) =>
+      close: (verify?: () => void, confirmLate?: () => void) =>
         change(async () => {
           try {
-            await this.#request(connection, () => connection.client.closeSession(id, verify));
+            await this.#request(connection, () =>
+              connection.client.closeSession(id, () => {
+                verify?.();
+                if (confirmLate) connection.lateCloseChecks.set(id, confirmLate);
+              }),
+            );
             this.#forget(connection, id, reference);
           } finally {
+            if (!connection.client.sharedCloseUnconfirmed(id))
+              connection.lateCloseChecks.delete(id);
             if (firstPrompt) connection.client.releaseCreation(firstPrompt);
           }
         }),
@@ -630,7 +694,17 @@ export class AntigravitySharedProcess {
         if (!event) continue;
         if (event.type === "response" && event.late) {
           // The expired caller has already completed. Never retain this in earlyReplies.
-          const ref = event.sessionId && connection.refs.get(event.sessionId);
+          const nativeId = event.sessionId;
+          if (nativeId) {
+            const confirm = connection.lateCloseChecks.get(nativeId);
+            connection.lateCloseChecks.delete(nativeId);
+            try {
+              confirm?.();
+            } catch {
+              // A failed scope check or ledger commit leaves this target fenced.
+            }
+          }
+          const ref = nativeId && connection.refs.get(nativeId);
           if (event.sessionId && ref) {
             this.#forget(connection, event.sessionId, ref);
             try {
@@ -678,6 +752,7 @@ export class AntigravitySharedProcess {
     connection.closing = true;
     for (const settle of connection.waiting.values()) settle(null);
     connection.waiting.clear();
+    connection.lateCloseChecks.clear();
     connection.earlyReplies.clear();
     for (const notify of connection.onClosed) {
       try {
@@ -807,6 +882,7 @@ export class AntigravitySharedProcess {
         client,
         refs: new Map(),
         waiting: new Map(),
+        lateCloseChecks: new Map(),
         earlyReplies: new Map(),
         operations: 0,
         onClosed: new Set(),

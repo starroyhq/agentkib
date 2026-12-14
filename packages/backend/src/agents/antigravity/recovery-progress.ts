@@ -70,12 +70,14 @@ export async function withRecordedAntigravityRecovery<T>(
   attach: (writes: {
     reserveClose(lease: SharedSlotLeaseHandle): void;
     confirmClose(): void;
+    confirmLateClose(lease: SharedSlotLeaseHandle): void;
     markResume(): void;
   }) => Promise<T>,
 ): Promise<T> {
   let attempt: RecoveryAttempt | undefined;
   let closed = false;
   let resuming = false;
+  let settledLate = false;
   const unknown = () => new AcpUndispatchedError("control-outcome-unconfirmed");
   const ledger = new AntigravityRecoveryLedger(host.dataDir);
   const writes = {
@@ -115,6 +117,16 @@ export async function withRecordedAntigravityRecovery<T>(
     confirmClose() {
       closed = true;
     },
+    confirmLateClose(lease: SharedSlotLeaseHandle) {
+      if (
+        !attempt ||
+        resuming ||
+        !ledger.settle(attempt, "closed", null, (db) => sharedSlotLeaseMatches(db, lease))
+      )
+        throw unknown();
+      closed = true;
+      settledLate = true;
+    },
     markResume() {
       resuming = true;
     },
@@ -123,11 +135,17 @@ export async function withRecordedAntigravityRecovery<T>(
   try {
     attached = await attach(writes);
   } catch (error) {
-    if (!attempt) throw error;
+    if (!attempt || settledLate) throw error;
     try {
       // An acknowledged close consumes budget even when resume is refused
       // before writing. Leave that session available for a new cold request.
-      if (!ledger.settle(attempt, closed && !resuming ? "closed" : "unknown")) throw unknown();
+      const outcome =
+        closed && !resuming
+          ? "closed"
+          : !closed && error instanceof AcpUndispatchedError
+            ? "not-started"
+            : "unknown";
+      if (!ledger.settle(attempt, outcome)) throw unknown();
     } catch {
       throw unknown();
     }
@@ -149,7 +167,7 @@ export type ColdHistoryRecovery = (
   binding: ManagedBinding,
   lease: SharedSlotLeaseHandle,
   expiredLoad: AcpId,
-  close: (reserve: () => void) => Promise<void>,
+  close: (reserve: () => void, confirmedLate: () => void) => Promise<void>,
 ) => Promise<void>;
 
 export function recoverColdAntigravityHistory(
@@ -172,10 +190,13 @@ export function recoverColdAntigravityHistory(
     await guard.writable();
     const settingsScope = `history-load:${lease.hostInstanceId}:${expiredLoad}`;
     await withRecordedAntigravityRecovery(host, { binding, settingsScope }, async (writes) => {
-      await close(() => {
-        check();
-        writes.reserveClose(lease);
-      });
+      await close(
+        () => {
+          check();
+          writes.reserveClose(lease);
+        },
+        () => writes.confirmLateClose(lease),
+      );
       writes.confirmClose();
     });
   };

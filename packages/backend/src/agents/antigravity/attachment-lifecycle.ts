@@ -29,6 +29,7 @@ import {
   type AntigravityTargets,
   type LookupTarget,
 } from "./session-target";
+import type { AntigravityReservedSend } from "./shared-process";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import { recoverUnboundAntigravityHistory } from "./unbound-history";
 
@@ -37,6 +38,7 @@ export type ControlAttachment = {
   expectedRevision: number;
   scopedSettings: boolean;
   authorize?: () => void;
+  reservation?: AntigravityReservedSend;
   opened?: AntigravityRunnerRecord;
 };
 
@@ -182,7 +184,11 @@ export class AntigravityAttachmentLifecycle {
     const authorize =
       operation === "settings"
         ? antigravitySettingsAttachGuard(this.host, target, attachment?.authorize)
-        : attachment?.authorize;
+        : attachment &&
+          (() => {
+            attachment.reservation?.assertHeld();
+            attachment.authorize?.();
+          });
     if (operation === "settings") authorize?.();
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
@@ -197,7 +203,7 @@ export class AntigravityAttachmentLifecycle {
           const shared = target.binding?.storageScope === "shared-slot";
           const next = await prepareAntigravityReattachment(cached, target, {
             writable: () => this.state.checkWritable(true, shared),
-            verify: (lease) => {
+            verify: (lease, observeOnly) => {
               this.state.targets.verifyBinding(sessionId, target);
               if (
                 !this.state.canOpenForWrite() ||
@@ -206,7 +212,7 @@ export class AntigravityAttachmentLifecycle {
                 this.host.launchRevision?.() !== launchRevision
               )
                 throw new AcpUndispatchedError("stale-or-disabled-control");
-              authorize?.();
+              if (!observeOnly) authorize?.();
               assertReattachmentLease(this.host.dataDir, lease);
               return this.state.trajectoryVersion(nativeId, false, target.binding);
             },
@@ -216,6 +222,7 @@ export class AntigravityAttachmentLifecycle {
                 .proveSharedWorkspace(nativeId, target.workspace),
             reserveClose: writes.reserveClose,
             confirmClose: writes.confirmClose,
+            confirmLateClose: writes.confirmLateClose,
           });
           if (cached) {
             this.#retiredRevisions.set(sessionId, initialRevision - 1);

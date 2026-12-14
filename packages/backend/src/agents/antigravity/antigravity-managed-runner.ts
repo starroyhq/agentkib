@@ -11,7 +11,7 @@ import {
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
-import type { AntigravitySharedProcess } from "./shared-process";
+import type { AntigravityReservedSend, AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isAntigravityPromptEnd, isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
@@ -61,6 +61,7 @@ type PermissionState = AcpPermission & {
 };
 type ReportableSend = {
   requestId: string;
+  reservation?: AntigravityReservedSend;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
 };
@@ -506,14 +507,14 @@ export class AntigravityManagedRunner {
     if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
-  async closeShared(verify?: () => void) {
+  async closeShared(verify?: () => void, confirmLate?: () => void) {
     if (!this.#shared) return;
     if (!this.#shared.transportOpen) {
       this.#closed = true;
       this.#releaseSharedLease?.();
       return;
     }
-    this.#sharedClose ??= this.#shared.close(verify);
+    this.#sharedClose ??= this.#shared.close(verify, confirmLate);
     try {
       await this.#sharedClose;
       this.#closed = true;
@@ -765,7 +766,7 @@ export class AntigravityManagedRunner {
         this.#reportableTurn = reportableTurn;
       };
       const id = await (this.#shared
-        ? this.#shared.prompt(input, verify, reporting?.requestId)
+        ? this.#shared.prompt(input, verify, reporting?.requestId, reporting?.reservation)
         : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
       this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);

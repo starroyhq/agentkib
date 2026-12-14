@@ -12,6 +12,7 @@ import {
 import { closeAntigravitySharedProcesses } from "./shared-process-host";
 import { reconcileExitedAntigravityAuthLease } from "./shared-process-ownership";
 import { AntigravityHistoryWorker } from "./antigravity-history-worker";
+import type { ManagedBinding } from "../../sessions/managed-bindings";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
 import type { ProviderPolicy } from "../../sessions/provider-policy";
@@ -26,6 +27,7 @@ export { antigravityLocalRef };
 
 export class AntigravityHistory {
   recoverColdHistory?: ColdHistoryRecovery;
+  checkHistoryReplay?: (binding: ManagedBinding) => void;
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;
   #acpEnabled: boolean;

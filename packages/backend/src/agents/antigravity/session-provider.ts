@@ -54,6 +54,7 @@ import {
   antigravitySettingsState,
   projectAntigravitySettings,
 } from "./session-options";
+import type { AntigravityReservedSend } from "./shared-process";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { AntigravityAttachmentLifecycle, type ControlAttachment } from "./attachment-lifecycle";
 import { isRecord } from "./antigravity-frame-value";
@@ -188,6 +189,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           host.queueHasWork(id),
         writable: () => this.#checkWritable(true, true),
       }),
+      (binding) => {
+        if (hasPendingAntigravityRecovery(host, { binding }))
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      },
     );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -248,10 +253,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
     restrictNativePolicy = false,
+    authorize?: () => void,
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
-        this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
+        this.#executeControl(
+          request,
+          fingerprint,
+          beforeNativeDispatch,
+          restrictNativePolicy,
+          authorize,
+        ),
       );
     const { requestId } = value;
     if (typeof requestId !== "string") return admit();
@@ -818,7 +830,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
   }
 
-  async #prepareControl(request: AntigravityControl, authorize?: () => void) {
+  async #prepareControl(
+    request: AntigravityControl,
+    hold: { reservation?: AntigravityReservedSend },
+    authorize?: () => void,
+    authorizeAttachment = authorize,
+  ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (request.effort === null || request.serviceTier === null)
       throw new Error("unsupported-setting-clear");
@@ -835,7 +852,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       request.operation === "send"
         ? await this.#targets.lookup(request.sessionId, false, "send")
         : await this.#targets.lookup(request.sessionId, true);
-    this.host.sessions.antigravityControlExecutable();
+    const executable = this.host.sessions.antigravityControlExecutable();
     if (
       (request.operation === "send" || request.operation === "settings") &&
       (antigravityUpgradeFrozen(this.host) || hasPendingAntigravityRecovery(this.host, target))
@@ -865,11 +882,32 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       )
         throw new Error("missing-text");
     }
+    if (request.operation === "send" && target.binding?.storageScope === "shared-slot") {
+      const shared = this.#shared.connection(executable, target.binding);
+      if (!shared) throw new AcpUndispatchedError("session-unavailable");
+      await this.#checkWritable(true, true);
+      const verify = () => {
+        authorize?.();
+        this.#targets.verifyBinding(request.sessionId, target);
+        if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
+        if (this.#deletion.active(request.sessionId))
+          throw new AcpUndispatchedError("session-busy");
+        if (antigravityUpgradeFrozen(this.host) || hasPendingAntigravityRecovery(this.host, target))
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      };
+      hold.reservation = await shared.owner.reserveSend(
+        target.nativeId,
+        shared.slotId,
+        request.requestId,
+        verify,
+      );
+    }
     const attachment: ControlAttachment = {
       target,
+      reservation: hold.reservation,
       expectedRevision: request.expectedRevision,
       scopedSettings,
-      authorize,
+      authorize: authorizeAttachment,
     };
     const record = await this.#attachments.runner(request.sessionId, request.operation, attachment);
     const live = record.runner.snapshot();
@@ -900,26 +938,71 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     fingerprint: string,
     beforeNativeDispatch: (() => void) | undefined,
     restrictNativePolicy: boolean,
+    authorize?: () => void,
+  ) {
+    const hold: { reservation?: AntigravityReservedSend } = {};
+    try {
+      return await this.#executePreparedControl(
+        request,
+        fingerprint,
+        beforeNativeDispatch,
+        restrictNativePolicy,
+        hold,
+        authorize,
+      );
+    } finally {
+      hold.reservation?.release();
+    }
+  }
+
+  async #executePreparedControl(
+    request: AntigravityControl,
+    fingerprint: string,
+    beforeNativeDispatch: (() => void) | undefined,
+    restrictNativePolicy: boolean,
+    hold: { reservation?: AntigravityReservedSend },
+    authorize?: () => void,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     let prepared;
     try {
-      prepared = await this.#prepareControl(request, beforeNativeDispatch);
+      prepared = await this.#prepareControl(
+        request,
+        hold,
+        authorize,
+        authorize ?? beforeNativeDispatch,
+      );
     } catch (error) {
-      return {
+      const reason =
+        error instanceof AcpUndispatchedError
+          ? error.reason
+          : error instanceof Error
+            ? error.message
+            : "control-preflight-rejected";
+      const capacity = reason === REMOTE_ERROR_CODES.antigravityCapacityBusy;
+      const result = {
         accepted: false,
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: "not-dispatched",
-        reason:
-          error instanceof AcpUndispatchedError
-            ? error.reason
-            : error instanceof Error
-              ? error.message
-              : "control-preflight-rejected",
+        // The outer queue owns admission and retry. Its existing busy result backs off.
+        reason: capacity && authorize ? "operation-busy" : reason,
         requestId: request.requestId,
         runtimeBootId,
       };
+      if (capacity) {
+        const prior = claimManagedCommand(
+          this.host.dataDir,
+          request.requestId,
+          request.sessionId,
+          fingerprint,
+          request.deviceId ?? null,
+          { operation: request.operation, runtimeBootId },
+        );
+        if (prior) return prior;
+        finishManagedCommand(this.host.dataDir, request.requestId, result);
+      }
+      return result;
     }
     const { record, live, opened, revision } = prepared;
     if (activityBlocks(live, request.operation))
@@ -1039,6 +1122,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           },
           {
             requestId: request.requestId,
+            reservation: hold.reservation,
             accepted: sendAccepted,
             onNativeUserMessage: (id) =>
               anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {
@@ -1161,7 +1245,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     } catch (error) {
       finishReport(false);
       const outcomeUnknown =
-        dispatched ||
+        (dispatched && !(request.operation === "send" && error instanceof AcpUndispatchedError)) ||
         (!(error instanceof AcpUndispatchedError) &&
           record.runner.snapshot().status === "outcome-unknown");
       const result = {

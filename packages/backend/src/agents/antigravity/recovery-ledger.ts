@@ -267,7 +267,12 @@ export class AntigravityRecoveryLedger {
     return result;
   }
 
-  settle(attempt: RecoveryAttempt, outcome: RecoveryOutcome, nextCheckAt: number | null = null) {
+  settle(
+    attempt: RecoveryAttempt,
+    outcome: RecoveryOutcome,
+    nextCheckAt: number | null = null,
+    verifyOwner?: (database: DatabaseSync) => boolean,
+  ) {
     const expected = ticketSchema.parse(attempt);
     const status = outcomeSchema.parse(outcome);
     timestamp.nullable().parse(nextCheckAt);
@@ -276,7 +281,7 @@ export class AntigravityRecoveryLedger {
       writeLedger(this.dataDir, false, (database) => {
         const record = readByKey(database, key);
         const row = record?.attempts.find((entry) => entry.attemptId === attemptId);
-        if (!record || !row || !pending(row)) return false;
+        if (!record || !row || !pending(row) || verifyOwner?.(database) === false) return false;
         const { status: _prior, ...ticket } = row;
         if (JSON.stringify(ticket) !== JSON.stringify(expected)) return false;
         row.status = status;

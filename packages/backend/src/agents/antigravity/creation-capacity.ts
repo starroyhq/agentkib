@@ -16,6 +16,7 @@ type Reservation = {
   ticket: AntigravityCreationReservation;
   timer?: ReturnType<typeof setTimeout>;
   creating: boolean;
+  nativeId?: string;
   binding?: { nativeId: string; generation: number };
 };
 
@@ -45,13 +46,17 @@ export class AntigravityCreationCapacity {
 
   hasNative(nativeId: string): boolean {
     const now = this.#now();
-    for (const { ticket, binding } of this.#reservations.values())
-      if (ticket.deadline > now && binding?.nativeId === nativeId) return true;
+    for (const reservation of this.#reservations.values())
+      if (
+        reservation.ticket.deadline > now &&
+        (reservation.nativeId === nativeId || reservation.binding?.nativeId === nativeId)
+      )
+        return true;
     return false;
   }
 
   /** No I/O or yielding between reclaiming seats, draining waiters and taking a seat. */
-  tryReserve(requestId: string, callerDeadline = Infinity): ReservationResult {
+  tryReserve(requestId: string, callerDeadline = Infinity, nativeId?: string): ReservationResult {
     if (this.#closed) return { status: "closed" };
     const now = this.#now();
     const deadline = Math.min(now + MAX_CREATION_RESERVATION_MS, callerDeadline);
@@ -60,11 +65,15 @@ export class AntigravityCreationCapacity {
     this.host.drain();
     if (this.#closed) return { status: "closed" };
     if (!Number.isFinite(deadline) || deadline <= this.#now()) return { status: "expired" };
-    if (this.#reservations.has(requestId)) return { status: "conflict" };
+    if (
+      this.#reservations.has(requestId) ||
+      (nativeId && (this.hasNative(nativeId) || this.host.activeSession(nativeId)))
+    )
+      return { status: "conflict" };
     if (this.host.activeCount() + this.size >= ANTIGRAVITY_SHARED_TURN_CAPACITY)
       return { status: "full" };
     const ticket = Object.freeze({ requestId, deadline });
-    const reservation = { ticket, creating: false };
+    const reservation = { ticket, nativeId, creating: false };
     this.#reservations.set(requestId, reservation);
     this.#arm(reservation);
     return { status: "reserved", reservation: ticket };
@@ -82,17 +91,25 @@ export class AntigravityCreationCapacity {
   bind(ticket: AntigravityCreationReservation, nativeId: string, generation: number): void {
     const reservation = this.#live(ticket);
     if (
-      !reservation.creating ||
+      reservation.nativeId
+        ? reservation.nativeId !== nativeId
+        : !reservation.creating || this.hasNative(nativeId)
+    )
+      throw this.host.refused("session-unavailable");
+    if (
       reservation.binding ||
       !nativeId ||
       !Number.isSafeInteger(generation) ||
       generation <= 0 ||
       this.host.generation(nativeId) !== generation ||
-      this.host.activeSession(nativeId) ||
-      this.hasNative(nativeId)
+      this.host.activeSession(nativeId)
     )
       throw this.host.refused("session-unavailable");
     reservation.binding = { nativeId, generation };
+  }
+
+  assertSend(ticket: AntigravityCreationReservation, nativeId: string): void {
+    if (this.#live(ticket).nativeId !== nativeId) throw this.host.refused("session-unavailable");
   }
 
   assertPrompt(ticket: AntigravityCreationReservation, nativeId: string, generation: number): void {
@@ -146,7 +163,8 @@ export class AntigravityCreationCapacity {
 
   #beforeCreate(ticket: AntigravityCreationReservation) {
     const reservation = this.#live(ticket);
-    if (reservation.creating) throw this.host.refused("session-unavailable");
+    if (reservation.creating || reservation.nativeId)
+      throw this.host.refused("session-unavailable");
     return reservation;
   }
 

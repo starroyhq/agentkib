@@ -69,7 +69,7 @@ export function sharedAntigravityHistory(
       checkReplay: () => antigravity.checkHistoryReplay?.(initial.binding),
       coldScope,
       recovery: recover && {
-        check: (reservation) => recover.check(initial.binding, reservation),
+        check: () => recover.check(initial.binding),
         writable: recover.writable,
         close: (lease, expired, close) => recover.close(initial.binding, lease, expired, close),
       },

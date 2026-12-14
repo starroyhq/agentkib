@@ -3,9 +3,8 @@ import {
   withSharedSlotReader,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
-import type { RecoveryAttempt } from "../../sessions/worker-restart-budget";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { beforeReservedAntigravityClose } from "./recovery-progress";
+import type { ReservedAntigravityClose } from "./recovery-progress";
 import { AcpSharedOutcomeUnknown } from "./shared-process";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import { sameTarget, type AntigravityRunnerRecord, type LookupTarget } from "./session-target";
@@ -45,8 +44,8 @@ export async function prepareAntigravityReattachment(
     writable(): Promise<void>;
     verify(lease?: SharedSlotLeaseHandle, observeOnly?: boolean): AntigravityTrajectoryVersion;
     prove(): AntigravityTrajectoryVersion;
-    reserveClose(lease: SharedSlotLeaseHandle): RecoveryAttempt;
-    verifyReservation(reservation: RecoveryAttempt): void;
+    reserveClose(lease: SharedSlotLeaseHandle): ReservedAntigravityClose;
+    deadline?: number;
     confirmClose(): void;
     confirmLateClose(lease: SharedSlotLeaseHandle): void;
   },
@@ -86,18 +85,19 @@ export async function prepareAntigravityReattachment(
   let reserved = false;
   try {
     await cached.runner.closeShared(
-      () => {
-        verifyClose();
-        const reservation = checks.reserveClose(lease);
-        beforeReservedAntigravityClose(() => {
-          verifyClose();
-          checks.verifyReservation(reservation);
-        });
-        reserved = true;
-      },
+      undefined,
       () => {
         requireSameDatabase(checks.verify(lease, true), original);
         checks.confirmLateClose(lease);
+      },
+      {
+        deadline: checks.deadline,
+        submit: (write) => {
+          verifyClose();
+          const submit = checks.reserveClose(lease);
+          reserved = true;
+          submit(verifyClose, write);
+        },
       },
     );
     // A disconnected runner can drop a reference without writing to ACP.

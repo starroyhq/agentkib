@@ -994,7 +994,18 @@ export function managedSessionHasUnknownCommands(
 }
 
 export function managedSessionHasPendingCommands(dataDir: string, sessionId: string): boolean {
-  return managedSessionHasCommand(dataDir, sessionId, true);
+  return (
+    withManagedLedgerReader(dataDir, (db) =>
+      managedSessionHasPendingCommandsInLedger(db, sessionId),
+    ) === true
+  );
+}
+
+export function managedSessionHasPendingCommandsInLedger(
+  database: DatabaseSync,
+  sessionId: string,
+) {
+  return managedSessionHasCommandInLedger(database, sessionId, true);
 }
 
 function managedSessionHasCommand(
@@ -1006,18 +1017,27 @@ function managedSessionHasCommand(
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return false;
   try {
-    if (!hasLedgerTable(database, "managed_commands")) return false;
-    const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
-    const row = database
-      .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands
-          WHERE session_id=? AND request_id IS NOT ? AND ${phase}) AS found`,
-      )
-      .get(sessionId, exceptRequestId ?? null) as { found: number };
-    return row.found === 1;
+    return managedSessionHasCommandInLedger(database, sessionId, includePrepared, exceptRequestId);
   } finally {
     releaseManagedLedgerReader(database);
   }
+}
+
+function managedSessionHasCommandInLedger(
+  database: DatabaseSync,
+  sessionId: string,
+  includePrepared: boolean,
+  exceptRequestId?: string,
+) {
+  if (!hasLedgerTable(database, "managed_commands")) return false;
+  const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
+  const row = database
+    .prepare(
+      `SELECT EXISTS(SELECT 1 FROM managed_commands
+        WHERE session_id=? AND request_id IS NOT ? AND ${phase}) AS found`,
+    )
+    .get(sessionId, exceptRequestId ?? null) as { found: number };
+  return row.found === 1;
 }
 
 export type UnknownManagedCommand = { requestId: string; evidence: Record<string, unknown> | null };

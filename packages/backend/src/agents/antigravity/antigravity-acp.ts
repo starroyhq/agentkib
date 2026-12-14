@@ -3,6 +3,7 @@ import type { AntigravityCreationReservation } from "./creation-capacity";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
+import { writeAcpFrame } from "../acp/write-frame";
 import type { Readable, Writable } from "node:stream";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -28,6 +29,10 @@ export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
 export type AcpId = bigint | string;
+export type AcpCloseWriteGuard = {
+  deadline?: number;
+  submit(write: () => void): void;
+};
 /** An MCP server the client offers to one ACP session, for example a host's own tools. */
 export interface AcpMcpServer {
   type: "http";
@@ -426,7 +431,12 @@ export class AntigravityAcp {
       );
     }, value);
   }
-  closeSession(value: string, beforeDispatch?: () => void, expiredLoad?: AcpId): Promise<AcpId> {
+  closeSession(
+    value: string,
+    beforeDispatch?: () => void,
+    expiredLoad?: AcpId,
+    guard?: AcpCloseWriteGuard,
+  ): Promise<AcpId> {
     return this.#serialize(async () => {
       if (!this.#ready().closeSession) throw new AcpUndispatchedError("unsupported-operation");
       sessionId(value);
@@ -456,6 +466,7 @@ export class AntigravityAcp {
             for (const [id, pending] of this.#pending)
               if (pending.sessionId === value) this.#retire(id, pending, "closed");
           }),
+        guard,
       );
       if (shared) {
         // The close is already on the wire. Completing its old approvals is
@@ -1146,6 +1157,7 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
     commit?: () => void,
+    guard?: AcpCloseWriteGuard,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1157,12 +1169,17 @@ export class AntigravityAcp {
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, beforeDispatch, () => {
-      commit?.();
-      this.#nextId++;
-      this.#pending.set(request, pending());
-      this.#wakeRead?.();
-    });
+    await this.#write(
+      { jsonrpc: "2.0", id: request, method, params },
+      beforeDispatch,
+      () => {
+        commit?.();
+        this.#nextId++;
+        this.#pending.set(request, pending());
+        this.#wakeRead?.();
+      },
+      guard,
+    );
     return request;
   }
   #activePrompt(session: string) {
@@ -1236,7 +1253,12 @@ export class AntigravityAcp {
       },
     );
   }
-  async #write(value: unknown, beforeDispatch?: () => void, commit?: () => void): Promise<void> {
+  async #write(
+    value: unknown,
+    beforeDispatch?: () => void,
+    commit?: () => void,
+    guard?: AcpCloseWriteGuard,
+  ): Promise<void> {
     this.#check();
     const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
     if (bytes.length > MAX_ACP_FRAME_BYTES) {
@@ -1256,29 +1278,32 @@ export class AntigravityAcp {
       throw error;
     }
     beforeDispatch?.();
-    // Authorization and ledger writes may consume the remaining budget.
-    const remaining = deadline - (this.#shared ? performance.now() : started);
-    if (remaining <= 0) throw new AcpUndispatchedError("operation-busy");
-    commit?.();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => {
-            const error = timeoutError();
-            this.#poison(error);
-            reject(error);
-          },
-          Math.max(0, remaining),
-        );
-        this.writer.write(bytes, (error) => {
-          clearTimeout(timer);
-          if (error) reject(error);
-          else resolve();
-        });
+    let sent: Promise<void> | undefined;
+    const submit = () => {
+      if (guard && (sent || !this.transportOpen || this.writer.writableLength > 0))
+        throw new AcpUndispatchedError("session-unavailable");
+      // The send ticket governs entry. Once written, the close has its own response budget.
+      const now = this.#shared ? performance.now() : started;
+      if (now >= Math.min(deadline, guard?.deadline ?? Infinity))
+        throw new AcpUndispatchedError("operation-busy");
+      commit?.();
+      sent = writeAcpFrame(this.writer, bytes, deadline - now, () => {
+        const error = timeoutError();
+        this.#poison(error);
+        return error;
       });
+    };
+    try {
+      if (guard) guard.submit(submit);
+      else submit();
+      if (!sent) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      await sent;
       this.#check();
     } catch (error) {
-      this.#poison(error as Error);
+      if (sent) {
+        void sent.catch(() => {});
+        this.#poison(error as Error);
+      }
       throw error;
     }
   }

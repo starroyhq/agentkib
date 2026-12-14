@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
@@ -418,10 +419,17 @@ function fixture(
         },
       });
     },
-    replaceTrajectory(id: string) {
+    replaceTrajectory(id: string, separateProcess = false) {
       const file = path.join(slotDir, "conversations", id + ".db");
-      renameSync(file, file + ".previous");
-      copyFileSync(file + ".previous", file);
+      if (separateProcess) {
+        const script = `const fs = require("node:fs"), file = process.argv[1];
+          fs.renameSync(file, file + ".previous"); fs.copyFileSync(file + ".previous", file);`;
+        const child = spawnSync(process.execPath, ["-e", script, file], { timeout: 2_000 });
+        expect(child.status, child.stderr?.toString()).toBe(0);
+      } else {
+        renameSync(file, file + ".previous");
+        copyFileSync(file + ".previous", file);
+      }
       return () => renameSync(file + ".previous", file);
     },
     permission: (sessionId: string, id = 900n) => {
@@ -2319,6 +2327,202 @@ it.each(["database", "lease", "dispatched", "authorization", "send ticket expire
         .list({ bindingHostId: binding.binding.hostId })
         .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
     ).toEqual(["not-started"]);
+  },
+);
+
+it.each(["authorization", "ledger"] as const)(
+  "does not write a repair close when the send ticket expires during final %s",
+  async (phase) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    const live = await f.live(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding is not active");
+    const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    const reserveSend = AntigravitySharedProcess.prototype.reserveSend;
+    let deadline = Infinity;
+    vi.spyOn(AntigravitySharedProcess.prototype, "reserveSend").mockImplementationOnce(
+      async function (this: AntigravitySharedProcess, ...args: Parameters<typeof reserveSend>) {
+        const held = await reserveSend.apply(this, args);
+        deadline = held.ticket.deadline;
+        clock.mockReturnValue(deadline - 1);
+        return held;
+      },
+    );
+    const reserve = AntigravityRecoveryLedger.prototype.reserve;
+    let reserved = false;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof reserve>
+    ) {
+      const result = reserve.apply(this, args);
+      reserved = result.status === "reserved";
+      return result;
+    });
+    const pending = AntigravityRecoveryLedger.prototype.pendingForBinding;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "pendingForBinding").mockImplementation(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof pending>
+    ) {
+      const result = pending.apply(this, args);
+      if (args[1] && phase === "ledger") clock.mockReturnValue(deadline);
+      return result;
+    });
+    const start = f.writes.length;
+    try {
+      await expect(
+        sendDuringSharedReload(f, sessionId, live, () => {
+          if (reserved && phase === "authorization") clock.mockReturnValue(deadline);
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "operation-busy",
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(reserved).toBe(true);
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
+    ).toEqual(["not-started"]);
+  },
+);
+
+const competingLedgerWriter = `
+  const { DatabaseSync } = require("node:sqlite");
+  const [data, kind, sessionId] = process.argv.slice(1);
+  const db = new DatabaseSync(require("node:path").join(data, "codex-managed", "executions.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+    if (kind === "probe") {
+      db.exec("ROLLBACK");
+    } else {
+      const changed = kind === "lease"
+        ? db.prepare("UPDATE managed_shared_slot_leases SET state='retired' WHERE state='active'").run()
+        : db.prepare("INSERT INTO managed_commands(request_id,session_id,fingerprint,phase) VALUES('competing',?,?,'dispatched')").run(sessionId, "fixture");
+      if (changed.changes !== 1) process.exit(2);
+      db.exec("COMMIT");
+    }
+    process.stdout.write("available");
+  } catch (error) {
+    if (error.errcode !== 5) throw error;
+    process.stdout.write("locked");
+  } finally {
+    db.close();
+  }
+`;
+
+it.each(["cold", "resident"] as const)(
+  "keeps the ledger writer locked through the %s close submission",
+  async (kind) => {
+    const history = kind === "cold" ? await expiredColdHistory() : undefined;
+    const f = history?.f ?? fixture();
+    const sessionId = history?.sessionId ?? (await f.create()).sessionId;
+    if (history) {
+      history.late();
+      await history.pollNeighbor();
+    } else {
+      await f.finishTurn(sessionId);
+      f.appendTrajectory(f.nativeId(sessionId));
+    }
+    const live = await f.live(sessionId);
+    const pending = AntigravityRecoveryLedger.prototype.pendingForBinding;
+    const competing = (operation: "lease" | "command" | "probe") => {
+      const child = spawnSync(
+        process.execPath,
+        ["-e", competingLedgerWriter, f.web.dataDir, operation, sessionId],
+        { encoding: "utf8", timeout: 2_000 },
+      );
+      expect(child.status, child.stderr || child.error?.message).toBe(0);
+      return child.stdout;
+    };
+    let duringLookup: string | undefined;
+    let duringSubmit: string | undefined;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "pendingForBinding").mockImplementation(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof pending>
+    ) {
+      const result = pending.apply(this, args);
+      if (args[1]) duringLookup = competing("command");
+      return result;
+    });
+    f.onNextClose(() => {
+      duringSubmit = competing("lease");
+      return true;
+    });
+    const held = f.holdNextClose();
+    const result = history ? history.read() : sendDuringSharedReload(f, sessionId, live);
+    const confirm = await Promise.race([
+      held,
+      result.then(() => {
+        throw new Error("Close was not submitted");
+      }),
+    ]);
+    try {
+      expect(duringLookup).toBe("locked");
+      expect(duringSubmit).toBe("locked");
+      expect(competing("probe")).toBe("available");
+    } finally {
+      confirm();
+      await result.catch(() => undefined);
+    }
+    if (history) {
+      await expect(result).resolves.toMatchObject({ events: [{ kind: "agent-message" }] });
+      await history.verifyNeighbor();
+    } else {
+      await expect(result).resolves.toMatchObject({ accepted: true });
+      await f.finishTurn(sessionId);
+    }
+  },
+);
+
+it.each(["cold", "resident"] as const)(
+  "refuses the %s close when another process replaces the database during the ticket lookup",
+  async (kind) => {
+    const history = kind === "cold" ? await expiredColdHistory() : undefined;
+    const f = history?.f ?? fixture();
+    const sessionId = history?.sessionId ?? (await f.create()).sessionId;
+    if (history) {
+      history.late();
+      await history.pollNeighbor();
+    } else {
+      await f.finishTurn(sessionId);
+      f.appendTrajectory(f.nativeId(sessionId));
+    }
+    const live = await f.live(sessionId);
+    const pending = AntigravityRecoveryLedger.prototype.pendingForBinding;
+    let replaced = false;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "pendingForBinding").mockImplementation(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof pending>
+    ) {
+      const result = pending.apply(this, args);
+      if (args[1] && !replaced) {
+        f.replaceTrajectory(f.nativeId(sessionId), true);
+        replaced = true;
+      }
+      return result;
+    });
+    const start = f.writes.length;
+    if (history) await expect(history.read()).rejects.toThrow("session-unavailable");
+    else
+      await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+    expect(replaced).toBe(true);
+    expect(f.writes.slice(start)).toEqual([]);
+    if (history) {
+      expect(history.writes()).toEqual(["session/load"]);
+      expect(history.attempts()).toEqual(["not-started"]);
+      await history.pollNeighbor();
+    }
   },
 );
 

@@ -18,6 +18,7 @@ import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
 import type {
+  AcpCloseWriteGuard,
   AcpEvent,
   AcpId,
   AcpMcpServer,
@@ -507,14 +508,14 @@ export class AntigravityManagedRunner {
     if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
-  async closeShared(verify?: () => void, confirmLate?: () => void) {
+  async closeShared(verify?: () => void, confirmLate?: () => void, guard?: AcpCloseWriteGuard) {
     if (!this.#shared) return;
     if (!this.#shared.transportOpen) {
       this.#closed = true;
       this.#releaseSharedLease?.();
       return;
     }
-    this.#sharedClose ??= this.#shared.close(verify, confirmLate);
+    this.#sharedClose ??= this.#shared.close(verify, confirmLate, guard);
     try {
       await this.#sharedClose;
       this.#closed = true;

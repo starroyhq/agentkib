@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import {
+  managedSessionHasPendingCommands,
+  managedSessionHasPendingCommandsInLedger,
+} from "../../managed-ledger";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize } from "../../paths";
 import {
@@ -7,12 +11,14 @@ import {
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
 import type { RecoveryAttempt } from "../../sessions/worker-restart-budget";
-import { managedSessionHasPendingCommands } from "../../managed-ledger";
 import type { ManagedBinding } from "../../sessions/managed-bindings";
 import { AcpUndispatchedError, type AcpId } from "./antigravity-acp";
 import { AntigravityRecoveryLedger } from "./recovery-ledger";
 import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
-import { hasUnaccountedAntigravityWork } from "./upgrade-handoff";
+import {
+  hasUnaccountedAntigravityWork,
+  hasUnaccountedAntigravityWorkInLedger,
+} from "./upgrade-work";
 
 type RecoveryHost = {
   dataDir: string;
@@ -37,14 +43,12 @@ function scopeFor(binding: NonNullable<AntigravityTarget["binding"]>, authBase: 
 export function hasPendingAntigravityMaintenance(
   host: Pick<RecoveryHost, "dataDir" | "environment">,
   binding: ManagedBinding,
-  reservation?: RecoveryAttempt,
 ): boolean {
   if (binding.storageScope !== "shared-slot" || !binding.slotId) return false;
   try {
     const authBase = canonicalize(path.join(userHome(host.environment), ".gemini"));
     return new AntigravityRecoveryLedger(host.dataDir).pendingForBinding(
       scopeFor(binding, authBase),
-      reservation,
     );
   } catch {
     // A read failure is an unavailable proof, not an empty recovery record.
@@ -55,13 +59,11 @@ export function hasPendingAntigravityMaintenance(
 export function hasPendingAntigravityRecovery(
   host: RecoveryHost,
   target: Pick<AntigravityTarget, "binding">,
-  reservation?: RecoveryAttempt,
 ): boolean {
   const { binding } = target;
   if (binding?.storageScope !== "shared-slot" || !binding.slotId) return false;
   return (
-    hasPendingAntigravityMaintenance(host, binding, reservation) ||
-    hasUnaccountedAntigravityWork(host, target)
+    hasPendingAntigravityMaintenance(host, binding) || hasUnaccountedAntigravityWork(host, target)
   );
 }
 
@@ -81,13 +83,14 @@ export async function withRecordedAntigravityRecovery<T>(
   host: RecoveryHost,
   cached: Pick<AntigravityRunnerRecord, "binding" | "settingsScope"> | undefined,
   attach: (writes: {
-    reserveClose(lease: SharedSlotLeaseHandle): RecoveryAttempt;
+    reserveClose(lease: SharedSlotLeaseHandle): ReservedAntigravityClose;
     confirmClose(): void;
     confirmLateClose(lease: SharedSlotLeaseHandle): void;
     markResume(): void;
   }) => Promise<T>,
 ): Promise<T> {
   let attempt: RecoveryAttempt | undefined;
+  let closeSubmitted = false;
   let closed = false;
   let resuming = false;
   let settledLate = false;
@@ -126,7 +129,38 @@ export async function withRecordedAntigravityRecovery<T>(
       if (held.status === "budget") throw new AcpUndispatchedError("worker-restart-rate-limit");
       if (held.status !== "reserved") throw unknown();
       attempt = held.attempt;
-      return attempt;
+      const ticket = attempt;
+      return (verify: () => void, submit: () => void) => {
+        try {
+          ledger.submitClose(
+            (db) => {
+              if (!sharedSlotLeaseMatches(db, lease))
+                throw new AcpUndispatchedError("session-unavailable");
+              if (
+                managedSessionHasPendingCommandsInLedger(db, binding.sessionId) ||
+                hasUnaccountedAntigravityWorkInLedger(db, host, binding) ||
+                ledger.pendingForBinding(scopeFor(binding, lease.authBase), ticket, db)
+              )
+                throw unknown();
+            },
+            () => {
+              try {
+                verify();
+              } catch (error) {
+                if (error instanceof AcpUndispatchedError) throw error;
+                throw new AcpUndispatchedError(
+                  error instanceof Error ? error.message : "session-unavailable",
+                );
+              }
+              submit();
+              closeSubmitted = true;
+            },
+          );
+        } catch (error) {
+          if (closeSubmitted || error instanceof AcpUndispatchedError) throw error;
+          throw unknown();
+        }
+      };
     },
     confirmClose() {
       closed = true;
@@ -156,7 +190,7 @@ export async function withRecordedAntigravityRecovery<T>(
       const outcome =
         closed && !resuming
           ? "closed"
-          : !closed && error instanceof AcpUndispatchedError
+          : !closeSubmitted && !closed && error instanceof AcpUndispatchedError
             ? "not-started"
             : "unknown";
       if (!ledger.settle(attempt, outcome)) throw unknown();
@@ -177,36 +211,24 @@ export async function withRecordedAntigravityRecovery<T>(
   throw unknown();
 }
 
-export function verifyAntigravityRecoveryWrite(
-  host: RecoveryHost,
-  binding: ManagedBinding,
-  reservation?: RecoveryAttempt,
-) {
+function verifyAntigravityRecoveryWrite(host: RecoveryHost, binding: ManagedBinding) {
   if (
     managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
-    hasPendingAntigravityRecovery(host, { binding }, reservation)
+    hasPendingAntigravityRecovery(host, { binding })
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }
 
-// A synchronous prewrite failure proves that this attempt issued no close.
-export function beforeReservedAntigravityClose(verify: () => void) {
-  try {
-    verify();
-  } catch (error) {
-    if (error instanceof AcpUndispatchedError) throw error;
-    throw new AcpUndispatchedError(error instanceof Error ? error.message : "session-unavailable");
-  }
-}
+export type ReservedAntigravityClose = (verify: () => void, submit: () => void) => void;
 
 export type ColdHistoryRecovery = {
-  check(binding: ManagedBinding, reservation?: RecoveryAttempt): void;
+  check(binding: ManagedBinding): void;
   writable(): Promise<void>;
   close(
     binding: ManagedBinding,
     lease: SharedSlotLeaseHandle,
     expiredLoad: AcpId,
-    close: (reserve: () => RecoveryAttempt, confirmedLate: () => void) => Promise<void>,
+    close: (reserve: () => ReservedAntigravityClose, confirmedLate: () => void) => Promise<void>,
   ): Promise<void>;
 };
 
@@ -217,9 +239,9 @@ export function recoverColdAntigravityHistory(
     writable(): Promise<void>;
   },
 ): ColdHistoryRecovery {
-  const check = (binding: ManagedBinding, reservation?: RecoveryAttempt) => {
+  const check = (binding: ManagedBinding) => {
     if (guard.blocked(binding.sessionId)) throw new AcpUndispatchedError("session-busy");
-    verifyAntigravityRecoveryWrite(host, binding, reservation);
+    verifyAntigravityRecoveryWrite(host, binding);
   };
   return {
     check,

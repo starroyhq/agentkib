@@ -15,7 +15,6 @@ import {
 } from "./recovery-attachment";
 import {
   antigravitySettingsAttachGuard,
-  verifyAntigravityRecoveryWrite,
   withRecordedAntigravityRecovery,
 } from "./recovery-progress";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
@@ -222,10 +221,7 @@ export class AntigravityAttachmentLifecycle {
                 .source(target.binding)!
                 .proveSharedWorkspace(nativeId, target.workspace),
             reserveClose: writes.reserveClose,
-            verifyReservation: (reservation) => {
-              if (!target.binding) throw new AcpUndispatchedError("session-unavailable");
-              verifyAntigravityRecoveryWrite(this.host, target.binding, reservation);
-            },
+            deadline: attachment?.reservation?.ticket.deadline,
             confirmClose: writes.confirmClose,
             confirmLateClose: writes.confirmLateClose,
           });

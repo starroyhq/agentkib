@@ -135,6 +135,19 @@ export function originalAntigravityWorkIdentity(
   };
 }
 
+export function hasUnaccountedAntigravityWorkInLedger(
+  db: DatabaseSync,
+  host: Host,
+  binding: Binding,
+) {
+  for (const row of priorWork(db, host, binding)) {
+    const slot = typeof row.evidence === "string" ? JSON.parse(row.evidence)?.agySlot : null;
+    const identity = originalAntigravityWorkIdentity(binding, row, slot);
+    if (!identity || !readAntigravityHandoffInLedger(db, identity)) return true;
+  }
+  return false;
+}
+
 /** Released tasks and direct sends retain their own guard independently of the current lane. */
 export function hasUnaccountedAntigravityWork(
   host: Host,
@@ -146,15 +159,7 @@ export function hasUnaccountedAntigravityWork(
     return (
       withManagedLedgerReader(
         host.dataDir,
-        (db) => {
-          for (const row of priorWork(db, host, binding)) {
-            const slot =
-              typeof row.evidence === "string" ? JSON.parse(row.evidence)?.agySlot : null;
-            const identity = originalAntigravityWorkIdentity(binding, row, slot);
-            if (!identity || !readAntigravityHandoffInLedger(db, identity)) return true;
-          }
-          return false;
-        },
+        (db) => hasUnaccountedAntigravityWorkInLedger(db, host, binding),
         "no-wait",
       ) === true
     );

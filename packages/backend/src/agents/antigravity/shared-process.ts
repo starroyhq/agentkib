@@ -19,11 +19,11 @@ import {
   type AcpEvent,
   type AcpId,
   type AcpMcpServer,
+  type AcpCloseWriteGuard,
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
-import type { RecoveryAttempt } from "../../sessions/worker-restart-budget";
-import { beforeReservedAntigravityClose } from "./recovery-progress";
+import type { ReservedAntigravityClose } from "./recovery-progress";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -86,12 +86,12 @@ type HistoryRead = HistoryTarget & {
   checkReplay?(): void;
   coldScope: string;
   recovery?: {
-    check(reservation?: RecoveryAttempt): void;
+    check(): void;
     writable(): Promise<void>;
     close(
       lease: SharedSlotLeaseHandle,
       expiredLoad: AcpId,
-      close: (reserve: () => RecoveryAttempt, confirmedLate: () => void) => Promise<void>,
+      close: (reserve: () => ReservedAntigravityClose, confirmedLate: () => void) => Promise<void>,
     ): Promise<void>;
   };
 };
@@ -375,19 +375,25 @@ export class AntigravitySharedProcess {
             coldScope,
           );
         if (!recovery) throw unavailable();
-        const verify = (reservation?: RecoveryAttempt) => {
-          target.beforeDispatch();
+        const verifyReference = () => {
           if (
             this.#current !== connection ||
             connection.closing ||
-            connection.refs.get(nativeId) !== reference ||
+            connection.refs.get(nativeId) !== reference
+          )
+            throw unavailable();
+          this.#assertHistoryIdle(connection, nativeId);
+          target.beforeDispatch();
+        };
+        const verify = () => {
+          if (
             !withSharedSlotReader(this.options.dataDir, (db) =>
               sharedSlotLeaseMatches(db, connection.lease),
             )
           )
             throw unavailable();
-          recovery.check(reservation);
-          this.#assertHistoryIdle(connection, nativeId);
+          recovery.check();
+          verifyReference();
         };
         const recheck = async () => {
           verify();
@@ -411,10 +417,9 @@ export class AntigravitySharedProcess {
                       connection.client.expiredHistoryLoad(nativeId, coldScope)?.id !== expired.id
                     )
                       throw unavailable();
-                    const reservation = reserve();
-                    beforeReservedAntigravityClose(() => verify(reservation));
                   },
                   expired.id,
+                  { submit: (write) => reserve()(verifyReference, write) },
                 ),
               );
               connection.lateCloseChecks.delete(nativeId);
@@ -544,8 +549,16 @@ export class AntigravitySharedProcess {
       workspace: reference.workspace,
     });
     let changing = false;
+    const verifyReference = () => {
+      if (
+        connection !== this.#current ||
+        connection.closing ||
+        connection.refs.get(id) !== reference
+      )
+        throw unavailable();
+    };
     const checked = () => {
-      if (connection.refs.get(id) !== reference) throw unavailable();
+      verifyReference();
       if (changing) throw new AcpUndispatchedError("operation-busy");
     };
     const change = <T>(action: () => Promise<T>) =>
@@ -658,14 +671,26 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.respondPermission(request, option, verify, id);
         }),
-      close: (verify?: () => void, confirmLate?: () => void) =>
+      close: (verify?: () => void, confirmLate?: () => void, guard?: AcpCloseWriteGuard) =>
         change(async () => {
           try {
             await this.#request(connection, () =>
-              connection.client.closeSession(id, () => {
-                verify?.();
-                if (confirmLate) connection.lateCloseChecks.set(id, confirmLate);
-              }),
+              connection.client.closeSession(
+                id,
+                () => {
+                  verify?.();
+                  if (confirmLate) connection.lateCloseChecks.set(id, confirmLate);
+                },
+                undefined,
+                guard && {
+                  deadline: guard.deadline,
+                  submit: (write) =>
+                    guard.submit(() => {
+                      verifyReference();
+                      write();
+                    }),
+                },
+              ),
             );
             this.#forget(connection, id, reference);
           } finally {

@@ -126,6 +126,7 @@ export class AntigravityRecoveryLedger {
       target: NonNullable<AntigravityRecoveryFault["target"]>;
     },
     reservation?: RecoveryAttempt,
+    lockedLedger?: DatabaseSync,
   ): boolean {
     const parsed = faultSchema
       .pick({
@@ -136,43 +137,54 @@ export class AntigravityRecoveryLedger {
       })
       .required()
       .parse(scope);
-    return (
-      withManagedLedgerReader(
-        this.dataDir,
-        (database) => {
-          if (!hasTable(database, recoveryTable)) return !!reservation;
-          const rows = database
-            .prepare(`SELECT ${recoveryColumns} FROM ${recoveryTable}
-        WHERE root_id=? AND binding_host_id=? AND session_id=?`)
-            .all(parsed.rootId, parsed.bindingHostId, parsed.target.sessionId);
-          let ownReservation = false;
-          for (const { fault, attempts } of rows.map(parseRecord)) {
-            if (
-              fault.slotId !== parsed.slotId ||
-              fault.target?.nativeId !== parsed.target.nativeId ||
-              fault.target.bindingCreatedAt !== parsed.target.bindingCreatedAt ||
-              fault.target.workspaceId !== parsed.target.workspaceId
-            )
-              continue;
-            for (const { status, ...ticket } of attempts) {
-              if (!pending({ ...ticket, status })) continue;
-              if (
-                reservation &&
-                status === "reserved" &&
-                JSON.stringify(ticket) === JSON.stringify(reservation)
-              ) {
-                ownReservation = true;
-              } else {
-                return true;
-              }
-            }
+    const read = (database: DatabaseSync) => {
+      if (!hasTable(database, recoveryTable)) return !!reservation;
+      const rows = database
+        .prepare(`SELECT ${recoveryColumns} FROM ${recoveryTable}
+    WHERE root_id=? AND binding_host_id=? AND session_id=?`)
+        .all(parsed.rootId, parsed.bindingHostId, parsed.target.sessionId);
+      let ownReservation = false;
+      for (const { fault, attempts } of rows.map(parseRecord)) {
+        if (
+          fault.slotId !== parsed.slotId ||
+          fault.target?.nativeId !== parsed.target.nativeId ||
+          fault.target.bindingCreatedAt !== parsed.target.bindingCreatedAt ||
+          fault.target.workspaceId !== parsed.target.workspaceId
+        )
+          continue;
+        for (const { status, ...ticket } of attempts) {
+          if (!pending({ ...ticket, status })) continue;
+          if (
+            reservation &&
+            status === "reserved" &&
+            JSON.stringify(ticket) === JSON.stringify(reservation)
+          ) {
+            ownReservation = true;
+          } else {
+            return true;
           }
-          // The caller must still hold its exact unconsumed reservation.
-          return !!reservation && !ownReservation;
-        },
-        "no-wait",
-      ) ?? !!reservation
-    );
+        }
+      }
+      // The caller must still hold its exact unconsumed reservation.
+      return !!reservation && !ownReservation;
+    };
+    return lockedLedger
+      ? read(lockedLedger)
+      : (withManagedLedgerReader(this.dataDir, read, "no-wait") ?? !!reservation);
+  }
+
+  /** Exclude competing ledger writes until the frame is handed to the transport. */
+  submitClose(check: (database: DatabaseSync) => void, submit: () => void) {
+    const database = openManagedLedger(this.dataDir, false, 0);
+    if (!database) throw new Error("control-outcome-unconfirmed");
+    try {
+      beginManagedLedgerWrite(database);
+      check(database);
+      submit();
+    } finally {
+      // No ledger changes and no waiting for the native reply under this lock.
+      database.close();
+    }
   }
 
   list(

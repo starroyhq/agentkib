@@ -46,7 +46,9 @@ export function leadReportDispatchOptions(
   report: ReportDelivery,
 ): [] | [LeadReportOptions] {
   const independent = report.kind === "lead-briefing";
-  const standalone = quitReportBatchText(report.parts) === report.text;
+  const standalone =
+    report.parts?.some(({ meta }) => meta?.kind === "usage-limit") ||
+    quitReportBatchText(report.parts) === report.text;
   if (!lead.transferredAt && !independent && !standalone) return [];
   const requestId = leadReportRequestId(report.reportId, lead);
   return [

@@ -436,7 +436,7 @@ export class ClaudeBridgeReportStore {
     queue: QueuedReport[],
     candidates: QueuedReport[],
     nativeOffers?: Map<string, number>,
-  ): Array<{ id: string; text: string }> {
+  ): Array<Pick<QueuedReport, "id" | "text" | "independent">> {
     const now = Date.now();
     const offered = candidates.filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now).slice(0, 4);
     if (offered.some((report) => !report.offered)) {
@@ -451,7 +451,11 @@ export class ClaudeBridgeReportStore {
       );
     }
     for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
-    return offered.map(({ id, text }) => ({ id, text }));
+    return offered.map(({ id, text, independent }) => ({
+      id,
+      text,
+      ...(independent && { independent }),
+    }));
   }
 
   forget(bindingId: string): void {

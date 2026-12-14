@@ -54,6 +54,8 @@ import {
   claudeWorkerUnobservedTurns,
   readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
+import { prepareManagedCodexQueueMutation } from "../../../packages/backend/src/agents/codex/codex-native-queue-control";
+import { readManagedQueue } from "../../../packages/backend/src/agents/codex/codex-quit-work";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import {
   CodexOwnerWait,
@@ -107,6 +109,7 @@ import {
 import {
   LeadReportNotDispatched,
   LeadReportUsageLimit,
+  MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
 import {
   LEAD_INSTRUCTIONS,
@@ -7890,6 +7893,140 @@ describe("Worker interruptions during app quit", () => {
     expect.soft(bridge.queue(binding).map(({ text }) => text)).toEqual(expected);
     expect(reopened.peek(LEAD).work.map(({ input }) => input)).toEqual(expected);
   });
+
+  it.each([1, 2])(
+    "keeps both quota reports distinct in the busy Codex queue while %i interruption reports wait",
+    async (interruptions) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      cleanups.push(() => vi.useRealTimers());
+      const root = directory();
+      const { lanes, lives } = host({
+        managed: async () => true,
+        session: (id) => ({ agent: "codex", workspaceId: "w1", title: id }),
+        events: async () => [],
+      });
+      lives.set(LEAD, { status: "running", revision: 3, executionMode: "codex-managed" });
+      const nativeQueue: {
+        id: string;
+        clientUserMessageId: string;
+        input: { type: string; text: string }[];
+      }[] = [];
+      const writes: string[] = [];
+      const threadId = "native-lead";
+      const native = {
+        async request(method: string, value: unknown) {
+          const params = value as {
+            threadId: string;
+            clientUserMessageId: string;
+            queuedSubmissionId: string;
+            input: (typeof nativeQueue)[number]["input"];
+          };
+          expect(params.threadId).toBe(threadId);
+          if (method === "thread/queue/list") return { data: nativeQueue, nextCursor: null };
+          writes.push(method);
+          if (method === "thread/queue/add") {
+            nativeQueue.push({
+              id: String(nativeQueue.length + 1),
+              clientUserMessageId: params.clientUserMessageId,
+              input: params.input,
+            });
+          } else if (method === "thread/queue/update") {
+            const target = nativeQueue.find(({ id }) => id === params.queuedSubmissionId);
+            expect(target).toBeDefined();
+            target!.input = params.input;
+          } else throw new Error(`unexpected native operation: ${method}`);
+          return {};
+        },
+      };
+      const reports = new MessageLeadReports({
+        dataDir: () => root,
+        live: (id) => lanes.live(id),
+        queue: () => readManagedQueue(native, threadId, 100),
+        receipt: () => ({ found: false }),
+        async control(request, report) {
+          const input = [{ type: "text", text: String(request.text) }];
+          if (request.operation === "queue-add") {
+            report?.beforeDispatch();
+            await native.request("thread/queue/add", {
+              threadId,
+              clientUserMessageId: request.requestId,
+              input,
+            });
+          } else {
+            expect(request.operation).toBe("queue-update");
+            const command = await prepareManagedCodexQueueMutation(
+              { operation: "queue-update", queuedSubmissionId: String(request.queuedSubmissionId) },
+              threadId,
+              native,
+              async () => input,
+              report?.expectedQueuedText,
+            );
+            report?.beforeDispatch();
+            await native.request(command.method, command.params);
+          }
+          return { accepted: true };
+        },
+      });
+      const subject = service(
+        lanes,
+        root,
+        "quota-with-interruption-window",
+        (id, device, text, guard, reportId, _, options) =>
+          reports.send(id, device, text, guard, reportId, options),
+      );
+      const first = "quota-before";
+      const last = "quota-after";
+      const interrupted = [WORKER, "codex-branch"].slice(0, interruptions);
+      await subject.assignWorkers({ ...OWNER, workers: [first, ...interrupted, last] });
+
+      const quota = async (id: string) => {
+        const turnId = `quota-${id}`;
+        lives.set(id, {
+          status: "idle",
+          completedTurnId: turnId,
+          usageLimit: { kind: "weekly", resetsAt: Date.now() + 90_000 },
+        });
+        await subject.laneTurnEnded(id, turnId, "usage-limit", 100, undefined, null);
+        await subject.catchUp();
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const queueText = () => nativeQueue.map(({ input }) => input[0]!.text);
+      await quota(first);
+      expect(queueText()).toEqual([expect.stringContaining("usage limit (weekly)")]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      for (const id of interrupted) {
+        const lane = subject.registry.leadOfLane(id)!.lane;
+        subject.workerInterruptedByQuit(
+          id,
+          "interrupted",
+          "continued",
+          {
+            leadId: LEAD,
+            laneId: lane.id,
+          },
+          true,
+        );
+      }
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await quota(last);
+      expect.soft(writes).toEqual(["thread/queue/add", "thread/queue/add"]);
+      expect
+        .soft(queueText().map((text) => text.match(/usage limit \(weekly\)/g)?.length))
+        .toEqual([1, 1]);
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(writes).toEqual(["thread/queue/add", "thread/queue/add", "thread/queue/add"]);
+      expect(queueText()).toEqual([
+        expect.stringContaining(first),
+        expect.stringContaining(last),
+        expect.stringContaining(
+          interruptions === 1 ? "interrupted" : "2 Workers had turns interrupted",
+        ),
+      ]);
+    },
+  );
 
   it("delivers one durable interruption summary and sends uncertain and quota reports separately", async () => {
     let now = Date.now();

@@ -110,7 +110,9 @@ function renderDock({ reduced = false, releaseOnClose = false, record = false } 
     </SessionPlatformProvider>
   );
   const { rerender, container } = render(view(false));
+  container.setAttribute("data-session-panel-shell", "");
   return {
+    shell: container,
     slides,
     update: (open: boolean, content?: string, serial?: number) =>
       rerender(view(open, content, serial)),
@@ -144,6 +146,70 @@ it("moves the dock once, even if the file list arrives mid-slide, and keeps it u
   expect(slides[1].frames.maxWidth).toEqual(["360px", "0px"]);
   act(() => slides[1].onfinish?.());
   expect(column()).toBeNull();
+});
+
+it("tracks the measured column on the toolbar until the closing frame and clears it on exit", () => {
+  const listeners = new Map<ResizeObserver, (width: number) => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class extends ResizeObserver {
+      constructor(readonly notify: ResizeObserverCallback) {
+        super(notify);
+      }
+      override observe(target: Element) {
+        if (target.id !== "conversation-files") return;
+        listeners.set(this, (width) => {
+          const size = [{ inlineSize: width, blockSize: 800 }];
+          this.notify(
+            [
+              {
+                target,
+                contentRect: new DOMRect(0, 0, width, 800),
+                borderBoxSize: size,
+                contentBoxSize: size,
+                devicePixelContentBoxSize: size,
+              },
+            ],
+            this,
+          );
+        });
+      }
+      override disconnect() {
+        listeners.delete(this);
+      }
+    },
+  );
+  const resize = (width: number) => act(() => listeners.forEach((notify) => notify(width)));
+  const { slides, update, shell } = renderDock();
+  expect(shell).not.toHaveAttribute("data-right-panel-docked");
+  update(true);
+  expect(shell).toHaveAttribute("data-right-panel-docked");
+  act(() => slides[0].onfinish?.());
+  resize(497.5);
+  expect(shell.style.getPropertyValue("--right-panel-width")).toBe("497.5px");
+  update(false);
+  resize(182);
+  expect(shell.style.getPropertyValue("--right-panel-width")).toBe("182px");
+  expect(shell).toHaveAttribute("data-right-panel-docked");
+  act(() => slides[1].onfinish?.());
+  expect(shell).not.toHaveAttribute("data-right-panel-docked");
+  expect(shell.style.getPropertyValue("--right-panel-width")).toBe("");
+});
+
+it("leaves 420px for conversation even during a constrained dock slide", () => {
+  const { slides, update } = renderDock();
+  const width = vi
+    .spyOn(Element.prototype, "clientWidth", "get")
+    .mockImplementation(function (this: Element) {
+      if (this.hasAttribute("data-group")) return 761;
+      return this.getAttribute("data-slot") === "resizable-handle" ? 1 : 0;
+    });
+  try {
+    update(true);
+    expect(slides[0].frames.maxWidth).toEqual(["0px", "340px"]);
+  } finally {
+    width.mockRestore();
+  }
 });
 
 it("releases the dock immediately without motion when reduced motion is enabled", () => {

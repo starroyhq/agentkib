@@ -16,6 +16,7 @@ import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-pan
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
+  conversationMinWidth,
   dockResizeTarget,
   fileDockMaxPercent,
   useArtifactDockMotion,
@@ -102,7 +103,7 @@ export function ArtifactWorkspace({
         >
           <ResizablePanel
             id="conversation"
-            minSize="35%"
+            minSize={conversationMinWidth}
             className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
           >
             <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>

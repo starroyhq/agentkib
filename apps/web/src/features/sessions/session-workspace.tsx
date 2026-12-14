@@ -11,6 +11,7 @@ import {
   SessionActivityButton,
   SessionActivitiesProvider,
   SessionHeaderStatus,
+  SessionPanelToolbarEnd,
   subscribeSessionForegroundRefresh,
   useUserTodos,
   userTodoCopy,
@@ -47,7 +48,7 @@ import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
-  "relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute";
+  "relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute xl:w-9 xl:p-0 xl:after:hidden";
 
 export function SessionWorkspace() {
   return (
@@ -299,7 +300,8 @@ function WorkspaceShell() {
           <div
             className={cn(
               "flex shrink-0 items-center gap-0.5 pr-2 md:gap-2 md:pr-5",
-              !reading && "md:ml-auto",
+              // Balance the 1px bottom border to center the divider in the full 64px header.
+              reading ? "xl:mt-px xl:pr-3" : "md:ml-auto",
             )}
           >
             <PendingCenter
@@ -345,21 +347,23 @@ function WorkspaceShell() {
                   variant="ghost"
                   className="size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
                 />
-                {access?.device?.files && (
-                  <IconAction
-                    label={copy.files}
-                    render={
-                      <Button
-                        variant={filesOpen ? "secondary" : "ghost"}
-                        className={sessionActionButtonClass}
-                        aria-expanded={filesOpen}
-                        onClick={() => setFilesOpen(!filesOpen)}
-                      />
-                    }
-                  >
-                    <PanelRight />
-                  </IconAction>
-                )}
+                <SessionPanelToolbarEnd>
+                  {access?.device?.files && (
+                    <IconAction
+                      label={copy.files}
+                      render={
+                        <Button
+                          variant={filesOpen ? "secondary" : "ghost"}
+                          className={sessionActionButtonClass}
+                          aria-expanded={filesOpen}
+                          onClick={() => setFilesOpen(!filesOpen)}
+                        />
+                      }
+                    >
+                      <PanelRight />
+                    </IconAction>
+                  )}
+                </SessionPanelToolbarEnd>
               </>
             ) : (
               <Button

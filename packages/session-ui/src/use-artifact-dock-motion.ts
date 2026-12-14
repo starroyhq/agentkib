@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 
-export const fileDockMaxPercent = 55;
+export const conversationMinWidth = 420;
+export const fileDockMaxPercent = 60;
 // Keep the existing resizable-panel hit area, including the space outside the 1px line.
 export const dockResizeTarget = { coarse: 20, fine: 10 };
 
@@ -38,7 +39,11 @@ export function useArtifactDockMotion(
       (node.parentElement?.clientWidth ?? 0) - (node.previousElementSibling?.clientWidth ?? 0);
     const size =
       available > 0
-        ? Math.min(width.current, (available * fileDockMaxPercent) / 100)
+        ? Math.min(
+            width.current,
+            (available * fileDockMaxPercent) / 100,
+            Math.max(0, available - conversationMinWidth),
+          )
         : width.current;
     const expanded = `${size}px`;
     const animation = node.animate(
@@ -96,6 +101,7 @@ export function useArtifactDockMotion(
       shell.style.setProperty("--right-panel-width", `${pixels}px`);
       shell.style.setProperty("--right-panel-divider-opacity", String(opacity));
     });
+    shell.setAttribute("data-right-panel-docked", "");
     observer.observe(node);
 
     const drag = new MutationObserver(() => {
@@ -107,6 +113,7 @@ export function useArtifactDockMotion(
       observer.disconnect();
       drag.disconnect();
       shell.classList.remove("app-shell-right-panel-resizing");
+      shell.removeAttribute("data-right-panel-docked");
       shell.style.removeProperty("--right-panel-width");
       shell.style.removeProperty("--right-panel-divider-opacity");
     };

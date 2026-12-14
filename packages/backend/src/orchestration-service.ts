@@ -82,14 +82,17 @@ import {
   canAppendReportPart,
   leadStatusReportTexts,
   leadReportPauseAllows,
+  nextReportWindow,
   openReportBatch,
   orderUsageBacklog,
   selectLeadReportForDispatch,
   queueHeldReports,
+  recordQuitReport,
   recordReports,
   ReportWakeTimers,
   reportFailure,
   sealReportBatch,
+  sealDueReportWindows,
   traceReportDelivery,
   type QueuedReportRouting,
   type ReportDelivery,
@@ -1214,14 +1217,8 @@ export class OrchestrationService {
         meta: quitWorkReportMetadata(outcome, upgrade, reason),
       });
       lane.lastReport = { at: meta.occurredAt, preview: text.slice(0, 200) };
-      const reportId = randomUUID();
+      const reportId = recordQuitReport(lead, lane.id, { text, occurredAt, meta });
       addLeadRecord(lead, "report", lane.id, reportId, key);
-      (lead.reportDeliveries ??= []).push({
-        reportId,
-        text,
-        quitLaneId: lane.id,
-        parts: [{ text, occurredAt, sourceLaneIds: [lane.id], meta }],
-      });
     });
     this.#kickReports(assignment.leadId);
   }
@@ -1829,16 +1826,16 @@ export class OrchestrationService {
         const lead = this.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed") return;
         const nowAt = Math.max(now, Date.now());
-        const open = openReportBatch(lead);
-        if (open?.notBefore !== undefined && open.notBefore <= nowAt) {
+        const window = nextReportWindow(lead);
+        if (window !== undefined && window <= nowAt) {
           this.registry.updateReports(leadId, (current, keys) => {
-            const batch = openReportBatch(current);
-            if (batch?.notBefore !== undefined && batch.notBefore <= nowAt)
-              sealReportBatch(batch, (item) => this.#appendLiveReportDetails(current, keys, item));
+            sealDueReportWindows(current, nowAt, (item) =>
+              this.#appendLiveReportDetails(current, keys, item),
+            );
           });
           continue;
         }
-        this.#reportWake.schedule(leadId, open?.notBefore);
+        this.#reportWake.schedule(leadId, window);
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),

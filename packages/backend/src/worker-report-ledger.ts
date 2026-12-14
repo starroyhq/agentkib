@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
 import type { ReportDelivery } from "./report-delivery";
+import { quitReportBatchText } from "./orchestration/quit-report-batch";
 
 type WorkerReportProof = {
   type: "native-message" | "request";
@@ -54,7 +55,8 @@ export function rememberWorkerReport(
   const view: WorkerReportView = {
     reportId: delivery.reportId,
     parts: parts?.map(({ meta }) => meta!) ?? [],
-    ...(parts?.map(({ text }) => text).join("\n\n") !== delivery.text
+    ...((quitReportBatchText(parts) ?? parts?.map(({ text }) => text).join("\n\n")) !==
+    delivery.text
       ? { omittedDetails: true }
       : {}),
   };

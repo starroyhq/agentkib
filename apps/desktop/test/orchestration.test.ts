@@ -83,6 +83,10 @@ import {
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
+  bindWorkerReportMessage,
+  projectWorkerReports,
+} from "../../../packages/backend/src/worker-report-ledger";
+import {
   leadReportDeliveryArgs,
   leadReportWait,
 } from "../../../packages/backend/src/orchestration/lead-report-wait";
@@ -7737,6 +7741,189 @@ describe("Worker completion report identities", () => {
 });
 
 describe("Worker interruptions during app quit", () => {
+  it("delivers one durable interruption summary and sends uncertain and quota reports separately", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const started = now;
+    const root = directory();
+    const { lanes, lives } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const before = service(lanes, root, "before-window", deliver);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch", "codex-elsewhere"] });
+    const members = [WORKER, "codex-branch", "codex-elsewhere"].map((id) => {
+      const { lead, lane } = before.registry.leadOfLane(id)!;
+      return { id, name: lane.name, assignment: { leadId: lead.sessionId, laneId: lane.id } };
+    });
+    const [first, second, third] = members;
+    before.workerInterruptedByQuit(first!.id, "t1", "continued", first!.assignment, true);
+    const [pending] = before.registry.get(LEAD)!.reportDeliveries!;
+    expect(pending).toMatchObject({ sourceLaneIds: [first!.assignment.laneId] });
+    expect(pending).not.toHaveProperty("quitLaneId");
+    now += 1_000;
+    before.workerInterruptedByQuit(second!.id, "t2", "continued", second!.assignment, true);
+    before.workerInterruptedByQuit(third!.id, "t3", "unknown", third!.assignment, true);
+    lives.set(third!.id, {
+      status: "idle",
+      completedTurnId: "quota",
+      usageLimit: { kind: "weekly", resetsAt: now + 90_000 },
+    });
+    await before.laneTurnEnded(third!.id, "quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(deliver.mock.calls.map(([, , text]) => text)).toEqual([
+      expect.stringContaining("could not confirm whether a continuation started"),
+      expect.stringContaining("usage limit (weekly)"),
+    ]);
+    const [batch] = before.registry.get(LEAD)!.reportDeliveries!;
+    expect(batch).toMatchObject({
+      notBefore: started + 10_000,
+      parts: [
+        { meta: { workerName: first!.name, outcome: "continued" } },
+        { meta: { workerName: second!.name, outcome: "continued" } },
+      ],
+    });
+    await before.close();
+
+    const after = service(lanes, root, "after-window-restart", deliver);
+    after.workerInterruptedByQuit(first!.id, "t1", "continued", first!.assignment, true);
+    now = started + 9_999;
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    now++;
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(3);
+    const [, , text, guard, reportId, , options] = deliver.mock.calls[2]!;
+    expect(reportId).toBe(batch!.reportId);
+    expect(text).toContain("2 Workers had turns interrupted by an AgentKib upgrade");
+    expect(text.match(/\[AgentKib report\]/g)).toHaveLength(1);
+    for (const { name } of [first!, second!]) expect(text).toContain(`Worker "${name}" (Codex)`);
+    expect(text).not.toContain(third!.name);
+    expect(guard!.queueRouting?.sourceLaneIds).toEqual([
+      first!.assignment.laneId,
+      second!.assignment.laneId,
+    ]);
+    expect(options?.independent).toBe(true);
+    const request = options?.requestId ?? reportId!;
+    expect(
+      bindWorkerReportMessage(root, LEAD, { type: "request", id: request }, [reportId!], text),
+    ).toBe(true);
+    const page = projectWorkerReports(root, LEAD, {
+      items: [
+        {
+          kind: "user-message",
+          id: "native-summary",
+          content: text,
+          worker_report_request_id: request,
+        },
+      ],
+    });
+    expect(page).toMatchObject({
+      items: [
+        {
+          worker_reports: {
+            parts: [
+              { workerSessionId: first!.id, workerName: first!.name, outcome: "continued" },
+              { workerSessionId: second!.id, workerName: second!.name, outcome: "continued" },
+            ],
+          },
+        },
+      ],
+    });
+    expect(page.items[0]).not.toMatchObject({ worker_reports: { omittedDetails: true } });
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops a departed worker from an undelivered interruption summary", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, directory(), "before-removal", deliver);
+    const workers = [WORKER, "codex-branch"];
+    await subject.assignWorkers({ ...OWNER, workers });
+    const [first, second] = workers.map((id) => subject.registry.leadOfLane(id)!.lane);
+    for (const [index, id] of workers.entries()) {
+      const lane = subject.registry.leadOfLane(id)!.lane;
+      subject.workerInterruptedByQuit(id, `t${index}`, "continued", {
+        leadId: LEAD,
+        laneId: lane.id,
+      });
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    subject.removeWorker(LEAD, WORKER);
+    now += 10_000;
+    await subject.catchUp();
+    expect(deliver).toHaveBeenCalledOnce();
+    const [, , text] = deliver.mock.calls[0]!;
+    expect(text).toContain(second!.name);
+    expect(text).not.toContain(first!.name);
+    expect(text).not.toContain("2 Workers");
+  });
+
+  it.each(["later window", "another outcome", "another interruption cause"])(
+    "keeps interruptions from %s in separate deliveries",
+    async (variant) => {
+      let now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const { lanes } = host();
+      const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const subject = service(lanes, directory(), "separate-quit-windows", deliver);
+      await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+      const first = subject.registry.leadOfLane(WORKER)!.lane;
+      const second = subject.registry.leadOfLane("codex-branch")!.lane;
+      subject.workerInterruptedByQuit(
+        WORKER,
+        "t1",
+        "not-continued",
+        { leadId: LEAD, laneId: first.id },
+        true,
+      );
+      now += variant === "later window" ? 10_000 : 5_000;
+      subject.workerInterruptedByQuit(
+        "codex-branch",
+        "t2",
+        variant === "another outcome" ? "continued" : "not-continued",
+        { leadId: LEAD, laneId: second.id },
+        variant !== "another interruption cause",
+      );
+      now += 10_000;
+      await subject.catchUp();
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(deliver.mock.calls[0]?.[2]).toContain(first.name);
+      expect(deliver.mock.calls[1]?.[2]).toContain(second.name);
+      expect(deliver.mock.calls[0]?.[2]).not.toContain(second.name);
+      expect(deliver.mock.calls[1]?.[2]).not.toContain(first.name);
+    },
+  );
+
+  it("does not add a queue-restoration failure to a continuation summary", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, directory(), "urgent-quit-report", deliver);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const first = subject.registry.leadOfLane(WORKER)!.lane;
+    const second = subject.registry.leadOfLane("codex-branch")!.lane;
+    subject.workerInterruptedByQuit(WORKER, "t1", "continued", { leadId: LEAD, laneId: first.id });
+    subject.workerInterruptedByQuit(
+      "codex-branch",
+      "t2",
+      "continued",
+      { leadId: LEAD, laneId: second.id },
+      false,
+      codes.quitWorkQueueUnconfirmed,
+    );
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0]?.[2]).toContain(codes.quitWorkQueueUnconfirmed);
+    expect(deliver.mock.calls[0]?.[2]).not.toContain(first.name);
+    now += 10_000;
+    await subject.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(deliver.mock.calls[1]?.[2]).toContain(first.name);
+    expect(deliver.mock.calls[1]?.[2]).not.toContain(second.name);
+  });
+
   it.each([
     ["continued", "AgentKib has started a continuation in the same session"],
     ["not-continued", "AgentKib did not start a continuation"],

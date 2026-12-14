@@ -12,6 +12,12 @@ import {
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
 import { pendingReportSources } from "./orchestration/report-sources";
+import {
+  isQuitReportWindow,
+  quitReportBatchText,
+  quitReportGroup,
+  QUIT_REPORT_WINDOW_MS,
+} from "./orchestration/quit-report-batch";
 import { workerTurnCompleted } from "./worker-turn-reply";
 import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
 
@@ -171,14 +177,75 @@ function reportIsUrgent(part: ReportPart): boolean {
 
 export function openReportBatch(lead: Lead): ReportDelivery | undefined {
   return lead.reportDeliveries?.find(
-    ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
+    (report) =>
+      Number.isFinite(report.notBefore) && !report.attempted && !isQuitReportWindow(report),
   );
+}
+
+export function nextReportWindow(lead: Lead): number | undefined {
+  let next = openReportBatch(lead)?.notBefore ?? Infinity;
+  for (const report of lead.reportDeliveries ?? [])
+    if (isQuitReportWindow(report)) next = Math.min(next, report.notBefore!);
+  return Number.isFinite(next) ? next : undefined;
 }
 
 export function sealReportBatch(report: ReportDelivery, seal?: SealReport): void {
   if (report.notBefore !== undefined) report.batchDeadline = report.notBefore;
   delete report.notBefore;
   seal?.(report);
+}
+
+export function sealDueReportWindows(lead: Lead, now: number, seal: SealReport): void {
+  for (const report of lead.reportDeliveries ?? []) {
+    if (!isQuitReportWindow(report) || report.notBefore! > now) continue;
+    if (report.parts?.length === 1 && report.sourceLaneIds?.length === 1)
+      report.quitLaneId = report.sourceLaneIds[0];
+    sealReportBatch(report);
+  }
+  const ordinary = openReportBatch(lead);
+  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now)
+    sealReportBatch(ordinary, seal);
+}
+
+export function recordQuitReport(
+  lead: Lead,
+  laneId: string,
+  content: Omit<ReportPart, "sourceLaneIds"> & { occurredAt: number },
+): string {
+  const part = { ...content, sourceLaneIds: [laneId] };
+  const deliveries = (lead.reportDeliveries ??= []);
+  const group = quitReportGroup(part);
+  const canWait = !!group && !lead.paused && lead.lanes.length > 1;
+  if (canWait)
+    for (const report of deliveries) {
+      if (
+        !isQuitReportWindow(report) ||
+        report.notBefore! <= part.occurredAt ||
+        report.verifyTarget ||
+        quitReportGroup(report.parts?.[0]) !== group ||
+        report.parts?.some(
+          (previous) => previous.meta?.workerSessionId === part.meta?.workerSessionId,
+        )
+      )
+        continue;
+      const parts = [...(report.parts ?? []), part];
+      const text = quitReportBatchText(parts);
+      if (!text || Buffer.byteLength(text) > MAX_REPORT_BYTES) continue;
+      setReportParts(report, parts, text);
+      return report.reportId;
+    }
+  const reportId = randomUUID();
+  deliveries.push({
+    reportId,
+    text: part.text,
+    // While the group is open, even its first part uses all-sources routing.
+    // Downgraded hosts may append to the window and must check every source.
+    ...(canWait
+      ? { notBefore: part.occurredAt + QUIT_REPORT_WINDOW_MS, sourceLaneIds: [laneId] }
+      : { quitLaneId: laneId }),
+    parts: [part],
+  });
+  return reportId;
 }
 
 export function recordReports(
@@ -275,13 +342,20 @@ export function removeUnattemptedReportParts(
     )
       return [report];
     if (!parts.length) return settle(report);
+    if (
+      parts.length === 1 &&
+      !isQuitReportWindow(report) &&
+      quitReportBatchText(originalParts) !== undefined
+    )
+      report.quitLaneId = parts[0]!.sourceLaneIds?.[0];
     setReportParts(
       report,
       parts,
-      joinReports(
-        parts.map(({ text }) => text),
-        (index) => reportIsUrgent(parts[index]!),
-      ),
+      quitReportBatchText(parts) ??
+        joinReports(
+          parts.map(({ text }) => text),
+          (index) => reportIsUrgent(parts[index]!),
+        ),
     );
     return [report];
   });
@@ -431,6 +505,7 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
   if (
     !waiting ||
     waiting.quitLaneId ||
+    quitReportBatchText(waiting.parts) !== undefined ||
     waiting.attempted ||
     waiting.verifyTarget ||
     waiting.kind === "lead-briefing" ||
@@ -550,6 +625,7 @@ export function selectLeadReportForDispatch(
   },
 ) {
   const due = (entry: ReportDelivery) =>
+    !isQuitReportWindow(entry) &&
     leadReportPauseAllows(lead, entry, options.regular) &&
     options.enabled(entry) &&
     // Let a Worker report its upgrade exit before any later ordinary completion.

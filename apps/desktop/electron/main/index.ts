@@ -472,7 +472,7 @@ async function startApplication(): Promise<void> {
     return computerNameRead.name;
   };
   const sharedWebOptions = {
-    readQueuedUploadCustody: () => readQueuedUploadCustody(profile.dataDir),
+    readQueuedUploadCustody: (pins) => readQueuedUploadCustody(profile.dataDir, pins),
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
     scopeShadow,
     scopeRuntime: () => runtimeHandshake,

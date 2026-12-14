@@ -52,6 +52,46 @@ const dshQueuedInputSchema = dshPromptContentSchema.refine((parts) =>
   parts.some((part) => part.type === "image" || part.text.trim()),
 );
 
+const codexStoredInput = z
+  .array(
+    z.discriminatedUnion("type", [
+      z.strictObject({
+        type: z.literal("text"),
+        text: z.string().min(1),
+        text_elements: z.tuple([]).optional(),
+      }),
+      z.strictObject({
+        type: z.literal("localImage"),
+        path: z.string().min(1).refine(path.isAbsolute),
+      }),
+      z.strictObject({
+        type: z.literal("computerPath"),
+        kind: z.enum(["file", "directory"]),
+        workspaceRelativePath: z.string().min(1),
+      }),
+      z.strictObject({ type: z.literal("skill"), id: z.string().min(1) }),
+    ]),
+  )
+  .min(1)
+  .max(32);
+
+/** A receipt's mode alone cannot establish that a row belongs to a different upload flow. */
+export function hasNativeSerialQueueInput(
+  mode: "codex-managed" | "dsh-follower",
+  input: unknown,
+  requiresAttachments: unknown,
+) {
+  const parts =
+    mode === "codex-managed"
+      ? codexStoredInput.safeParse(input).data
+      : (dshQueuedInputSchema.safeParse(input).data ?? dshNativeQueueContent.safeParse(input).data);
+  return (
+    !!parts &&
+    parts.some((part) => part.type !== "text" || part.text.trim()) &&
+    parts.some((part) => part.type !== "text") === requiresAttachments
+  );
+}
+
 export function serialQueueInput(input: unknown, text: string | undefined, structured: boolean) {
   if (input !== undefined) {
     if (!structured || text !== undefined) throw new Error("invalid-queue-input");

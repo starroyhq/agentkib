@@ -199,7 +199,7 @@ export async function startHost({
   const shared = createWebControlState();
   const service = new WebAccessService({
     dataDir: join(root, "host"),
-    readQueuedUploadCustody: () => readQueuedUploadCustody(join(root, "backend")),
+    readQueuedUploadCustody: (pins) => readQueuedUploadCustody(join(root, "backend"), pins),
     staticDir: root,
     scopeRuntime: () => handshake,
     desktopOrigin: "app://bundle",

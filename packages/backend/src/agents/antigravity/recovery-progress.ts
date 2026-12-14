@@ -104,6 +104,7 @@ export async function withRecordedAntigravityRecovery<T>(
             },
             Date.now(),
             (db) => sharedSlotLeaseMatches(db, lease),
+            { retryUnwrittenClose: true },
           );
         } catch {
           throw unknown();

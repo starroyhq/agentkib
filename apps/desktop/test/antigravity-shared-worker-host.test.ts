@@ -1971,6 +1971,52 @@ it.each([
   }
 });
 
+it("allows a new request after the previous close was confirmed unwritten", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  f.appendTrajectory(nativeId);
+  const binding = f.binding(sessionId);
+  if (binding.status !== "active") throw new Error("missing fixture binding");
+  const progress = () =>
+    new AntigravityRecoveryLedger(f.web.dataDir)
+      .list({ bindingHostId: binding.binding.hostId })
+      .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status));
+  const start = f.writes.length;
+  const clock = vi.spyOn(performance, "now");
+  const reserve = AntigravityRecoveryLedger.prototype.reserve;
+  vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
+    this: AntigravityRecoveryLedger,
+    ...args: Parameters<typeof reserve>
+  ) {
+    const result = reserve.apply(this, args);
+    expect(result.status).toBe("reserved");
+    clock.mockReturnValue(performance.now() + 20_000);
+    return result;
+  });
+  try {
+    const live = await f.live(sessionId);
+    await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+  } finally {
+    clock.mockRestore();
+  }
+  expect(f.writes.slice(start)).toEqual([]);
+  expect(progress()).toEqual(["not-started"]);
+  const newSend = await sendDuringSharedReload(f, sessionId, await f.live(sessionId));
+  expect(newSend, JSON.stringify(newSend)).toMatchObject({ accepted: true });
+  expect(
+    f.writes
+      .slice(start)
+      .map(({ method }) => method)
+      .filter((method) => method !== "session/set_config_option"),
+  ).toEqual(["session/close", "session/resume", "session/prompt"]);
+  await f.finishTurn(sessionId);
+});
+
 it("reconciles the resident after the original late close without retrying the failed send", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

@@ -49,6 +49,8 @@ export interface ArtifactPanelProps {
 }
 
 type PreviewPlacement = "overlay" | "center" | "pinned";
+type PanelLayout = PreviewPlacement | "dock" | "sheet";
+type PanelView = "files" | "alternate";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
   width: RefObject<number>;
@@ -146,17 +148,17 @@ export function ArtifactPanel({
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [present, setPresent] = useState<"files" | "record">();
+  const [present, setPresent] = useState<{ view: PanelView; layout: PanelLayout }>();
   const release = useCallback(() => setPresent(undefined), []);
   const [wide, setWide] = useState(
     () => window.matchMedia?.("(min-width: 1280px)")?.matches === true,
   );
-  const docked = placement ? placement !== "overlay" : wide;
-  const isFilePanel = !alternate;
-  const dock = wide && !placement ? width : undefined;
-  const retained = isFilePanel
-    ? present === "files"
-    : present === "record" && !!dock && !!onAlternateExit;
+  const layout = placement ?? (wide ? "dock" : "sheet");
+  const docked = layout !== "overlay" && layout !== "sheet";
+  const view = alternate ? "alternate" : "files";
+  const dock = layout === "dock" ? width : undefined;
+  const samePresentation = present?.view === view && present.layout === layout;
+  const retained = samePresentation && (view === "files" || (!!dock && !!onAlternateExit));
   const dockWidth = open || retained ? dock : undefined;
   // Changing defaultSize re-registers the panel and cancels an active grip.
   // Remember resizes for the next mount, even when a file arrives during this one.
@@ -168,13 +170,13 @@ export function ArtifactPanel({
     release,
   );
   useLayoutEffect(() => {
-    // An alternate can only remain visible during exit if its owner still supplies it.
-    if (open && host) setPresent(isFilePanel ? "files" : "record");
+    // An exit can hold its existing placement, but must not create a new column.
+    if (open && host && !samePresentation) setPresent({ view, layout });
     else if (!open && !retained) release();
-  }, [host, isFilePanel, open, release, retained]);
+  }, [host, layout, open, release, retained, samePresentation, view]);
   useLayoutEffect(() => {
-    if (!retained) onAlternateExit?.();
-  }, [onAlternateExit, retained]);
+    if (!alternate || !retained) onAlternateExit?.();
+  }, [alternate, onAlternateExit, retained]);
   useEffect(() => {
     const query = window.matchMedia?.("(min-width: 1280px)");
     if (!query) return;
@@ -188,7 +190,7 @@ export function ArtifactPanel({
     if (popup && !popup.contains(document.activeElement)) popup.focus();
   }, [docked, host, open]);
   if (!open && !retained) return null;
-  const reservesWidth = placement ? placement === "center" : wide;
+  const reservesWidth = layout === "dock" || layout === "center";
   const content = (
     <>
       <div

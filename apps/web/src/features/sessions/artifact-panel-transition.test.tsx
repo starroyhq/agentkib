@@ -13,6 +13,7 @@ import {
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
+import type { ArtifactEntry, ArtifactTicket } from "@agentkib/web-client";
 
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
 afterEach(() => {
@@ -101,12 +102,18 @@ function mockDockMotion(reduced = false) {
   return slides;
 }
 
-function renderDock({ reduced = false, releaseOnClose = false, record = false } = {}) {
+function renderDock({
+  reduced = false,
+  releaseOnClose = false,
+  record = false,
+  webPreview = false,
+} = {}) {
   const slides = mockDockMotion(reduced);
   const view = (open: boolean, content = "Loading", serial = 0) => (
     <SessionPlatformProvider platform={webSessionPlatform}>
       <SessionPanelToolbarEnd>{!record && <button>Toggle files</button>}</SessionPanelToolbarEnd>
       <ArtifactWorkspace
+        webPreviewOpen={webPreview && open}
         browser={
           <ArtifactPanel
             key={serial}
@@ -315,6 +322,30 @@ it("releases a live web preview immediately instead of retaining it during the f
   expect(screen.queryByText("Web preview")).toBeNull();
 });
 
+it.each([950, 1200, 1600])(
+  "never opens a regular dock when a web preview closes at stage width %s",
+  (width) => {
+    const stageWidth = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      const { slides, update, column, shell } = renderDock({
+        webPreview: true,
+        releaseOnClose: true,
+      });
+      update(true, "Web preview");
+      expect(column()).not.toBeNull();
+      expect(shell).not.toHaveAttribute("data-right-panel-docked");
+      expect(slides).toHaveLength(0);
+
+      update(false);
+      expect(column()).toBeNull();
+      expect(shell).not.toHaveAttribute("data-right-panel-docked");
+      expect(slides).toHaveLength(0);
+    } finally {
+      stageWidth.mockRestore();
+    }
+  },
+);
+
 it("opens from a transcript file once and does not replay when the file or session changes", () => {
   const { slides, update, column } = renderDock();
   update(true, "A.txt", 1);
@@ -338,12 +369,48 @@ it("does not slide a docked activity record inside the moving column", () => {
   expect(slides[0].element).toBe(column());
 });
 
-function renderRecordDock(reduced = false) {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const report: ArtifactEntry = {
+  id: "report",
+  name: "report.txt",
+  kind: "file",
+  mime: "text/plain",
+  size: 18,
+  modifiedAt: "2026-12-14T00:00:00Z",
+  revision: "report-v1",
+  previewKind: "text",
+};
+
+function renderActivityDock({
+  reduced = false,
+  files = false,
+  filesOpen = false,
+  artifact = report,
+  readText = async (_signal: AbortSignal) => ({ text: "Loaded output body" }),
+  readTicket = async (): Promise<ArtifactTicket> => {
+    throw new Error("Unexpected output ticket request");
+  },
+} = {}) {
   const resize = observeDockWidths();
   const slides = mockDockMotion(reduced);
+  const request = vi.fn(async (path: string, _body?: unknown, signal?: AbortSignal) => {
+    if (path.startsWith("artifacts?")) return { artifacts: [artifact] };
+    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
+    if (path.startsWith("files/list?")) return { directoryId: "workspace", entries: [] };
+    if (path.startsWith("files/text?")) return readText(signal!);
+    if (path === "artifact-tickets") return readTicket();
+    return new Promise(() => {});
+  });
   const session = {
-    client: { connection: { type: "lan-http" }, request: vi.fn(() => new Promise(() => {})) },
-    access: { status: "approved", device: { files: false } },
+    client: { connection: { type: "lan-http" }, request, subscribe: () => () => {} },
+    access: { status: "approved", device: { files } },
     selected: "same",
     current: {
       id: "same",
@@ -363,30 +430,36 @@ function renderRecordDock(reduced = false) {
       })),
     },
   } as unknown as SessionArtifactBrowserProps["session"];
-  const view = (state = session) => (
-    <SessionPlatformProvider platform={webSessionPlatform}>
-      <SessionActivitiesProvider session={state}>
-        <SessionPanelToolbarEnd>
-          <SessionActivityButton
-            Button={webSessionPlatform.components.Button}
-            sessionId={state.selected}
-            locale={state.locale}
-            capabilities={{
-              kinds: ["subagent"],
-              canOpenSubagentHistory: true,
-              canStopIndividually: false,
-            }}
-            live={state.live}
-          />
-        </SessionPanelToolbarEnd>
-        <ArtifactWorkspace browser={<SessionActivitySidebar session={state} />}>
-          Conversation
-        </ArtifactWorkspace>
-      </SessionActivitiesProvider>
-    </SessionPlatformProvider>
+  const view = (state = session, fileBrowserOpen = filesOpen) => (
+    <div data-session-panel-shell="">
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <SessionActivitiesProvider session={state}>
+          <SessionPanelToolbarEnd>
+            <SessionActivityButton
+              Button={webSessionPlatform.components.Button}
+              sessionId={state.selected}
+              locale={state.locale}
+              capabilities={{
+                kinds: ["subagent"],
+                canOpenSubagentHistory: true,
+                canStopIndividually: false,
+              }}
+              live={state.live}
+            />
+          </SessionPanelToolbarEnd>
+          <ArtifactWorkspace
+            browser={
+              <SessionActivitySidebar key={state.selected} session={state} open={fileBrowserOpen} />
+            }
+          >
+            Conversation
+          </ArtifactWorkspace>
+        </SessionActivitiesProvider>
+      </SessionPlatformProvider>
+    </div>
   );
   const { container, rerender } = render(view());
-  container.setAttribute("data-session-panel-shell", "");
+  const shell = container.querySelector<HTMLElement>("[data-session-panel-shell]")!;
   const open = (title: string) => {
     fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
     fireEvent.click(screen.getByRole("button", { name: "View history · " + title }));
@@ -395,17 +468,28 @@ function renderRecordDock(reduced = false) {
   return {
     slides,
     open,
+    async openOutput() {
+      fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
+      fireEvent.click(await screen.findByRole("button", { name: artifact.name }));
+    },
+    openFileBrowser: () => rerender(view(session, true)),
+    request,
     back,
     resize,
     column: () => container.querySelector<HTMLElement>("#conversation-files"),
-    toolbarWidth: () => container.style.getPropertyValue("--right-panel-width"),
-    leave: (reason: "revoke access" | "switch session") =>
+    toolbarWidth: () => shell.style.getPropertyValue("--right-panel-width"),
+    leave: (reason: "revoke access" | "revoke files" | "switch session") =>
       rerender(
-        view(
-          reason === "revoke access"
-            ? { ...session, access: null }
-            : { ...session, selected: "next" },
-        ),
+        view({
+          ...session,
+          selected: reason === "switch session" ? "next" : session.selected,
+          access:
+            reason === "revoke access"
+              ? null
+              : reason === "revoke files"
+                ? { ...session.access!, device: { ...session.access!.device!, files: false } }
+                : session.access,
+        }),
       ),
   };
 }
@@ -413,7 +497,7 @@ function renderRecordDock(reduced = false) {
 it.each([false, true])(
   "returns from and reopens the same record without file access (reduced motion %s)",
   (reduced) => {
-    const { slides, open, back, column, resize, toolbarWidth } = renderRecordDock(reduced);
+    const { slides, open, back, column, resize, toolbarWidth } = renderActivityDock({ reduced });
     for (let visit = 0; visit < 2; visit++) {
       const index = visit * 2;
       open("Activity history");
@@ -454,7 +538,7 @@ it.each([false, true])(
 it.each(["revoke access", "switch session"] as const)(
   "reverses a record exit from its current width and clears it immediately on %s",
   (reason) => {
-    const { slides, open, back, column, leave, resize, toolbarWidth } = renderRecordDock();
+    const { slides, open, back, column, leave, resize, toolbarWidth } = renderActivityDock();
     open("Activity history");
     act(() => slides[0].onfinish?.());
     back();
@@ -479,6 +563,158 @@ it.each(["revoke access", "switch session"] as const)(
     expect(screen.queryByText("Activity history", { selector: "h3" })).toBeNull();
   },
 );
+
+it.each([false, true])(
+  "returns from a loaded activity output without opening the file browser (reduced motion %s)",
+  async (reduced) => {
+    const dock = renderActivityDock({ reduced, files: true });
+    await dock.openOutput();
+    expect(await screen.findByText("Loaded output body")).toBeVisible();
+    if (!reduced) {
+      act(() => dock.slides[0].onfinish?.());
+      dock.resize(360);
+    }
+
+    dock.back();
+    if (!reduced) {
+      expect(dock.slides).toHaveLength(2);
+      const exit = dock.slides[1];
+      expect(exit.element).toBe(dock.column());
+      expect(exit.frames.maxWidth).toEqual(["360px", "0px"]);
+      expect(dock.toolbarWidth()).toBe("360px");
+      dock.resize(120);
+      expect(dock.toolbarWidth()).toBe("120px");
+      expect(screen.getByText("Loaded output body")).toBeVisible();
+      expect(screen.queryByRole("tab")).toBeNull();
+      act(() => exit.onfinish?.());
+    } else {
+      expect(dock.slides).toHaveLength(0);
+    }
+    expect(dock.column()).toBeNull();
+    expect(dock.toolbarWidth()).toBe("");
+    expect(screen.queryByText("Loaded output body")).toBeNull();
+    expect(dock.request.mock.calls.filter(([path]) => path.startsWith("files/text?"))).toHaveLength(
+      1,
+    );
+    expect(dock.request.mock.calls.some(([path]) => path === "files/workspaces")).toBe(false);
+  },
+);
+
+it("keeps the loading frame on Back, drops a late output response and resumes from the current width", async () => {
+  const started = deferred<AbortSignal>();
+  const pending = deferred<{ text: string }>();
+  const readText = vi.fn(async (signal: AbortSignal) => {
+    started.resolve(signal);
+    return pending.promise;
+  });
+  const dock = renderActivityDock({ files: true, readText });
+  await dock.openOutput();
+  const signal = await started.promise;
+  act(() => dock.slides[0].onfinish?.());
+
+  dock.back();
+  expect(dock.slides).toHaveLength(2);
+  expect(signal.aborted).toBe(true);
+  dock.column()!.style.maxWidth = "120px";
+  dock.resize(120);
+  await act(async () => pending.resolve({ text: "Late output body" }));
+  expect(screen.queryByText("Late output body")).toBeNull();
+  expect(screen.getByText(report.name, { selector: "h3" })).toBeVisible();
+  expect(readText).toHaveBeenCalledTimes(1);
+
+  readText.mockResolvedValueOnce({ text: "Reopened output body" });
+  await dock.openOutput();
+  expect(dock.slides[1].cancel).toHaveBeenCalled();
+  expect(dock.slides[1].onfinish).toBeNull();
+  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+  expect(await screen.findByText("Reopened output body")).toBeVisible();
+  expect(readText).toHaveBeenCalledTimes(2);
+  dock.column()!.style.removeProperty("max-width");
+  act(() => dock.slides[2].onfinish?.());
+
+  dock.back();
+  dock.leave("revoke files");
+  expect(dock.column()).toBeNull();
+  expect(dock.toolbarWidth()).toBe("");
+  expect(dock.slides[3].cancel).toHaveBeenCalled();
+  expect(screen.queryByText("Reopened output body")).toBeNull();
+});
+
+it("releases an activity HTML document immediately while the column slides out", async () => {
+  const artifact = {
+    ...report,
+    name: "report.html",
+    mime: "text/html",
+    previewKind: "html",
+  } as const;
+  const started = deferred<void>();
+  const ticket = deferred<ArtifactTicket>();
+  const dock = renderActivityDock({
+    files: true,
+    artifact,
+    readTicket: () => {
+      started.resolve();
+      return ticket.promise;
+    },
+  });
+  await dock.openOutput();
+  await started.promise;
+  await act(async () =>
+    ticket.resolve({
+      url: "https://preview.example.test/report",
+      expiresAt: Date.now() + 600_000,
+      revision: artifact.revision,
+      kind: "html",
+    }),
+  );
+  expect(dock.column()!.querySelector("iframe")).toBeVisible();
+  act(() => dock.slides[0].onfinish?.());
+
+  dock.back();
+  expect(dock.slides[1].frames.maxWidth).toEqual(["360px", "0px"]);
+  expect(dock.column()!.querySelector("iframe")).toBeNull();
+  expect(screen.getByText(artifact.name, { selector: "h3" })).toBeVisible();
+  expect(dock.request.mock.calls.filter(([path]) => path === "artifact-tickets")).toHaveLength(1);
+  act(() => dock.slides[1].onfinish?.());
+  expect(dock.column()).toBeNull();
+});
+
+it("returns to the same underlying file tab without animating the column", async () => {
+  const dock = renderActivityDock({ files: true, filesOpen: true });
+  const tab = await screen.findByRole("tab", { name: "Project files" });
+  fireEvent.click(tab);
+  expect(tab).toHaveAttribute("aria-selected", "true");
+  act(() => dock.slides[0].onfinish?.());
+  const column = dock.column();
+  dock.resize(360);
+
+  await dock.openOutput();
+  expect(await screen.findByText("Loaded output body")).toBeVisible();
+  dock.back();
+
+  expect(dock.column()).toBe(column);
+  expect(dock.toolbarWidth()).toBe("360px");
+  expect(dock.slides).toHaveLength(1);
+  expect(screen.getByRole("tab", { name: "Project files", selected: true })).toBe(tab);
+  expect(screen.queryByText("Loaded output body")).toBeNull();
+});
+
+it("reverses an activity exit when opening the file browser during it", async () => {
+  const dock = renderActivityDock({ files: true });
+  await dock.openOutput();
+  expect(await screen.findByText("Loaded output body")).toBeVisible();
+  act(() => dock.slides[0].onfinish?.());
+  dock.back();
+
+  const column = dock.column()!;
+  column.style.maxWidth = "120px";
+  dock.openFileBrowser();
+  expect(dock.column()).toBe(column);
+  expect(dock.slides[1].cancel).toHaveBeenCalled();
+  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+  expect(await screen.findByRole("tab", { name: "Project files" })).toBeVisible();
+  expect(screen.queryByText("Loaded output body")).toBeNull();
+});
 
 function renderLinkedDock() {
   const slides = mockDockMotion();

@@ -90,6 +90,7 @@ export interface ArtifactBrowserControls {
   showTrigger?: boolean;
   alternate?: { labelledBy: string; onClose: () => void; onExit?: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
+  previewExiting?: boolean;
   reference?: { serial: number; path: string; lines?: FileReferenceLines };
   linkRequest?: TranscriptPreviewRequest;
 }
@@ -172,6 +173,7 @@ export function ArtifactBrowser({
   showTrigger = true,
   alternate,
   previewOnly,
+  previewExiting = false,
   reference,
   linkRequest,
   session,
@@ -217,6 +219,8 @@ export function ArtifactBrowser({
   const [localOpen, setLocalOpen] = useState(false);
   const filesAllowed = Boolean(access?.device?.files);
   const open = (controlledOpen ?? localOpen) && filesAllowed;
+  // Back changes content in place if the authorized file view still needs the column.
+  const displayedAlternate = open && alternate?.onExit ? undefined : alternate;
   const setOpen = useCallback(
     (value: boolean) => {
       setLocalOpen(value);
@@ -505,12 +509,19 @@ export function ArtifactBrowser({
     },
     [load, resetPreview, readPreview, message],
   );
+  useLayoutEffect(() => {
+    if (!previewExiting) return;
+    // Keep the last rendered state, including a pending spinner.
+    generation.current++;
+    requests.current?.abort();
+    media.current?.pause();
+  }, [previewExiting]);
   useEffect(() => {
-    if (open && workspaceId && previewOnly) void preview(previewOnly);
-  }, [open, workspaceId, previewOnly, preview]);
+    if (open && workspaceId && previewOnly && !previewExiting) void preview(previewOnly);
+  }, [open, workspaceId, previewOnly, previewExiting, preview]);
   // Renew only through the authenticated parent. The untrusted document never receives control credentials.
   useEffect(() => {
-    if (!open || !ticket || !entry) return;
+    if (!open || previewExiting || !ticket || !entry) return;
     const g = generation.current;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -525,6 +536,7 @@ export function ArtifactBrowser({
       Math.max(0, ticket.expiresAt - Date.now()),
     );
     const renew = () => {
+      if (g !== generation.current || abort.signal.aborted) return;
       void client
         .request<ArtifactTicket>(
           "artifact-tickets",
@@ -561,7 +573,7 @@ export function ArtifactBrowser({
       clearTimeout(expiry);
       abort.abort();
     };
-  }, [open, ticket, entry, workspaceId, client, copy, message]);
+  }, [open, previewExiting, ticket, entry, workspaceId, client, copy, message]);
   async function downloadFile() {
     if (!entry) return;
     const g = generation.current;
@@ -659,11 +671,11 @@ export function ArtifactBrowser({
         </div>
         <ArtifactPreview
           entry={entry}
-          ticket={ticket}
+          ticket={previewExiting && ticket?.kind === "html" ? undefined : ticket}
           {...textPreview}
           onMediaRef={setMedia}
-          onLoadedMetadata={restorePlayback}
-          onMediaError={() => setError({ text: copy.mediaError })}
+          onLoadedMetadata={previewExiting ? undefined : restorePlayback}
+          onMediaError={previewExiting ? undefined : () => setError({ text: copy.mediaError })}
           openLabel={copy.open}
         />
       </div>
@@ -702,12 +714,12 @@ export function ArtifactBrowser({
           A permission change still discards any retained file view immediately. */}
       <ArtifactPanel
         key={filesAllowed ? "files" : "activity"}
-        open={alternate ? !alternate.onExit : open}
+        open={displayedAlternate ? !displayedAlternate.onExit : open}
         releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
-        alternate={alternate?.content}
+        alternate={displayedAlternate?.content}
         onAlternateExit={alternate?.onExit}
-        labelledBy={alternate?.labelledBy ?? titleId}
-        onClose={alternate?.onClose ?? (() => setOpen(false))}
+        labelledBy={displayedAlternate?.labelledBy ?? titleId}
+        onClose={displayedAlternate?.onClose ?? (() => setOpen(false))}
       >
         <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
           <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />

@@ -17,14 +17,9 @@ export function SessionActivitySidebar({
   if (returning && returning !== entry) setReturning(undefined);
   const exiting = !!entry && returning === entry;
   const dismiss = () => activity?.select(undefined);
-  const close = () => {
-    if (entry?.kind === "subagent" && !(open && session.access?.device?.files)) {
-      // Keep the record selected while it slides out so its scope is still checked.
-      setReturning(entry);
-    } else {
-      dismiss();
-    }
-  };
+  // The browser decides whether Back closes the column or reveals the file view.
+  // Keep the activity selected until then so its read scope remains checked.
+  const close = () => setReturning(entry);
   const content = entry && (
     <>
       <SessionActivityHeading
@@ -50,6 +45,7 @@ export function SessionActivitySidebar({
           open
           showTrigger={false}
           previewOnly={entry.artifact}
+          previewExiting={exiting}
         />
       )}
     </>

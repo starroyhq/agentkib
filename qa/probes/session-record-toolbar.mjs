@@ -1,8 +1,12 @@
-// With normal motion, pass the activity button and record locators.
-// The record is opened twice in the same wide conversation.
+// With normal motion, open the same activity twice in a wide conversation.
 import assert from "node:assert/strict";
 
-export async function checkRecordToolbar(page, activity, record, { filesAllowed = false } = {}) {
+export async function checkRecordToolbar(
+  page,
+  activity,
+  record,
+  { filesAllowed = false, beforeReturn } = {},
+) {
   const slot = page.locator("[data-session-window-files-slot]");
   assert.equal(await slot.locator("button").count(), Number(filesAllowed));
   const measure = () =>
@@ -26,6 +30,8 @@ export async function checkRecordToolbar(page, activity, record, { filesAllowed 
       const panel = document.getElementById("conversation-files");
       return {
         button: button.right,
+        actionEdges: buttons.slice(-2).map((item) => item.getBoundingClientRect().right),
+        filesEdge: end.querySelector("button")?.getBoundingClientRect().right,
         width: panel?.getBoundingClientRect().width,
         slides: panel?.getAnimations().filter((animation) => animation.effect.target === panel)
           .length,
@@ -70,13 +76,18 @@ export async function checkRecordToolbar(page, activity, record, { filesAllowed 
     await panel.waitFor({ state: "attached" });
     try {
       const first = await measure();
-      assert.equal(first.button, before.button, `visit ${visit}: toolbar jumped at 0 ms`);
+      assert.deepEqual(
+        first.actionEdges,
+        before.actionEdges,
+        `visit ${visit}: toolbar jumped at 0 ms`,
+      );
       assert.equal(first.width, 0, `visit ${visit}: column did not start from zero`);
       assert.equal(first.slides, 1, `visit ${visit}: expected one column animation`);
       let visible = false;
       for (const time of [2, 3, 5, 26, 27, 28, 29, 30, 35, 60, 130, 259]) {
         await seek(time);
         const frame = await measure();
+        assert.equal(frame.filesEdge, before.filesEdge);
         if (frame.handle + 1 <= before.button) {
           assert.equal(frame.visible, 1, `divider clipped at ${time} ms`);
           assert.ok(frame.opacity > 0, `divider hidden at ${time} ms`);
@@ -89,6 +100,7 @@ export async function checkRecordToolbar(page, activity, record, { filesAllowed 
     } finally {
       await seek(null);
     }
+    await beforeReturn?.();
     const open = await measure();
     assert.equal(open.hit, true);
     assert.equal(open.visible, 1);
@@ -100,7 +112,11 @@ export async function checkRecordToolbar(page, activity, record, { filesAllowed 
     await freezeSlide();
     await panel.getByRole("button", { name: /^(Back|返回|戻る)$/ }).click();
     const firstExit = await measure();
-    assert.equal(firstExit.button, open.button, `visit ${visit}: toolbar jumped on Back`);
+    assert.deepEqual(
+      firstExit.actionEdges,
+      open.actionEdges,
+      `visit ${visit}: toolbar jumped on Back`,
+    );
     assert.equal(firstExit.width, open.width);
     assert.equal(firstExit.slides, 1);
     try {
@@ -108,18 +124,22 @@ export async function checkRecordToolbar(page, activity, record, { filesAllowed 
         await seek(time);
         const frame = await measure();
         assert.ok(frame.width < open.width);
-        assert.ok(frame.button >= open.button && frame.button <= before.button);
+        assert.equal(frame.filesEdge, before.filesEdge);
+        for (const [i, edge] of frame.actionEdges.entries()) {
+          assert.ok(edge >= open.actionEdges[i] && edge <= before.actionEdges[i]);
+          assert.equal(edge - open.actionEdges[i], frame.button - open.button);
+        }
         if (frame.visible === 1 && frame.opacity) {
           assert.ok(Math.abs(frame.line - frame.handle) <= 0.01);
           assert.equal(frame.line - frame.button, 12);
         }
         assert.equal(await heading.textContent(), title);
-        assert.equal(await panel.getByRole("tab").count(), 0);
+        assert.equal(await panel.locator('[role="tab"]:visible').count(), 0);
       }
     } finally {
       await seek(null);
     }
     await panel.waitFor({ state: "detached" });
-    assert.equal((await measure()).button, before.button);
+    assert.deepEqual((await measure()).actionEdges, before.actionEdges);
   }
 }

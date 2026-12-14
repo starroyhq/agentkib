@@ -3,7 +3,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
+import {
+  PROTOCOL_VERSION,
+  RUNTIME_METHODS,
+  type RuntimeHandshakeResult,
+} from "@agentkib/runtime-protocol";
 import { HistorySearch } from "../../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../../packages/backend/src/index";
 import { McpHub } from "../../../../packages/backend/src/mcp-hub";
@@ -17,6 +22,42 @@ import {
 } from "../../electron/main/web/service";
 
 export type Rpc = (method: string, params: unknown) => Promise<unknown>;
+
+/** A pre-handshake shell neither opts in to queued files nor pins the upload. */
+export async function expectUnpinnedQueueUploadRejected(
+  rpc: Rpc,
+  deviceId: string,
+  sessionId: string,
+  running: Record<string, unknown>,
+  operation: string,
+  upload: Record<string, unknown>,
+) {
+  const request = (action: string, fields: Record<string, unknown> = {}) =>
+    rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: action,
+      sessionId,
+      deviceId,
+      experimentalEnabled: true,
+      ...fields,
+    });
+  const { result } = (await request("capabilities")) as {
+    result: { features: Record<string, unknown> };
+  };
+  expect(result.features["queue-add"]).toEqual({ available: true });
+  const { id, name, mime, size, version } = upload;
+  await expect(
+    request(operation, {
+      runtimeBootId: running.runtimeBootId,
+      expectedRevision: running.revision,
+      requestId: randomUUID(),
+      ...(operation === "send" && { allowQueue: true }),
+      input: [
+        { type: "text", text: "Next" },
+        { type: "acpAttachment", id, name, mime, size, version },
+      ],
+    }),
+  ).rejects.toThrow("attachment_changed");
+}
 
 export async function startBackend({
   data,
@@ -150,10 +191,15 @@ export async function startHost({
     calls.push({ method, params });
     return rpc(method, params);
   };
+  const handshake = (await rpc(RUNTIME_METHODS.handshake, {
+    protocolVersion: PROTOCOL_VERSION,
+    client: { name: "desktop-fixture", version: "1" },
+  })) as RuntimeHandshakeResult;
   const shared = createWebControlState();
   const service = new WebAccessService({
     dataDir: join(root, "host"),
     staticDir: root,
+    scopeRuntime: () => handshake,
     desktopOrigin: "app://bundle",
     sessionRequest: (input) => {
       const { request: params, target } = input.host;

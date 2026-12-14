@@ -258,6 +258,7 @@ export function ComposerPrimaryAction({
   kind = "send",
   label,
   title = label,
+  descriptionId,
   loading,
   disabled,
   cooling = false,
@@ -268,6 +269,7 @@ export function ComposerPrimaryAction({
   kind?: "send" | "stop" | "resume";
   label: string;
   title?: string;
+  descriptionId?: string;
   loading?: boolean;
   disabled?: boolean;
   cooling?: boolean;
@@ -401,6 +403,7 @@ export function ComposerPrimaryAction({
         className="inline-flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none pointer-coarse:size-11"
         aria-label={label}
         aria-busy={loading || undefined}
+        aria-describedby={descriptionId}
         title={isDisabled ? undefined : title}
         disabled={isDisabled}
         onKeyDown={(event) => {

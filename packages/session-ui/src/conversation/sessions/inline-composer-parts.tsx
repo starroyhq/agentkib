@@ -110,6 +110,8 @@ export function ComposerOutcomeActions({
 }
 
 export function ComposerFloatingNotices({
+  textOnlyDescription,
+  queueTextOnly,
   terminalInteraction,
   resourceRemoved,
   resourceNeedsMessage,
@@ -128,6 +130,8 @@ export function ComposerFloatingNotices({
   commandReason,
   commandReasonCode,
 }: {
+  textOnlyDescription?: string;
+  queueTextOnly: string;
   terminalInteraction?: string;
   resourceRemoved: string;
   resourceNeedsMessage: string;
@@ -148,6 +152,15 @@ export function ComposerFloatingNotices({
 }) {
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
+      {textOnlyDescription && (
+        <p
+          id={textOnlyDescription}
+          role="status"
+          className={`${floatingNotice} bg-background text-muted-foreground`}
+        >
+          {queueTextOnly}
+        </p>
+      )}
       {terminalInteraction && (
         <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
           {terminalInteraction}
@@ -224,6 +237,7 @@ export function renderComposerPrimaryAction({
   busy,
   submitted,
   sendOutcomePending,
+  descriptionId,
 }: {
   stopping: boolean;
   writeLockLabel?: string;
@@ -252,6 +266,7 @@ export function renderComposerPrimaryAction({
   busy: boolean;
   submitted: boolean;
   sendOutcomePending: boolean;
+  descriptionId?: string;
 }): ReactNode {
   if (stopping) {
     return (
@@ -290,6 +305,7 @@ export function renderComposerPrimaryAction({
       disabled={
         (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
       }
+      descriptionId={descriptionId}
     />
   );
 }

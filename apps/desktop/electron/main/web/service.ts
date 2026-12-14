@@ -8,6 +8,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
+  ACP_QUEUE_ATTACHMENTS_CAPABILITY,
   ACP_SEND_QUEUE_CAPABILITY,
   REMOTE_FEATURE_VERSIONS,
   REMOTE_HEADERS,
@@ -53,7 +54,7 @@ import {
   requestRateError,
 } from "./request-rate";
 import type { PairingCode } from "./pairing-code";
-import { settleClaudeAttachments } from "./claude-attachment-receipts";
+import { settleClaudeAttachments, UploadReceiptRecovery } from "./claude-attachment-receipts";
 import { workspaceFileLease, type WorkspaceFileLease } from "./workspace-file-scope";
 import { isCodexMode } from "./session-capability-projection";
 import {
@@ -315,6 +316,8 @@ export class WebAccessService {
   /** @internal */
   attachmentStore: AttachmentStore;
   /** @internal */
+  readonly uploadRecovery?: UploadReceiptRecovery;
+  /** @internal */
   previewOrigin = "";
   /** @internal */
   previewServer?: Server;
@@ -363,6 +366,12 @@ export class WebAccessService {
     if (options.sessionRequest || options.claudeManagedRequest)
       this.claudeSessionRequest = (params) => this.requestSession(params, "claude-code");
     this.attachmentStore = new AttachmentStore(join(options.dataDir, "attachments"));
+    if (options.receiptRequest && options.sessionRequest)
+      this.uploadRecovery = new UploadReceiptRecovery(
+        this.attachmentStore,
+        options.receiptRequest,
+        (id) => this.active.has(id),
+      );
     if (options.sharedControl) {
       this.active = options.sharedControl.active;
       this.receiptObservation = options.sharedControl.receiptObservation;
@@ -398,6 +407,21 @@ export class WebAccessService {
     }
   }
   /** @internal */
+  get supportsQueuedUploads() {
+    // Compatibility: Older shells cannot pin queued uploads.
+    return (
+      !!this.options.sessionRequest &&
+      !!this.options.receiptRequest &&
+      this.options.scopeRuntime?.()?.capabilities.includes(ACP_QUEUE_ATTACHMENTS_CAPABILITY) ===
+        true
+    );
+  }
+  private negotiateQueueAttachments(params: unknown) {
+    if (snapshotField(params, "operation") === "capabilities" && this.supportsQueuedUploads)
+      return { ...(params as Record<string, unknown>), queueAttachmentVersion: 1 };
+    return params;
+  }
+  /** @internal */
   readonly requestSession = (
     params: unknown,
     target?: SessionTarget,
@@ -409,12 +433,16 @@ export class WebAccessService {
     > = {},
   ): Promise<unknown> => {
     if (this.options.sessionRequest)
-      return requestSessionThroughHost(this.options.sessionRequest, params, {
-        target,
-        restrictCodexNativePolicy,
-        approvalAudit,
-        ...controls,
-      });
+      return requestSessionThroughHost(
+        this.options.sessionRequest,
+        this.negotiateQueueAttachments(params),
+        {
+          target,
+          restrictCodexNativePolicy,
+          approvalAudit,
+          ...controls,
+        },
+      );
     if (controls.workspaceResume)
       return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
     return requestSessionWithoutHost(this.options, params, target);
@@ -561,6 +589,7 @@ export class WebAccessService {
       });
       this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
     }
+    this.uploadRecovery?.schedule(0);
     this.checkCredentialExpiry();
     if (this.config.enabled) await this.start();
     if (this.options.accountSessions && !this.accountTimer) {
@@ -708,6 +737,7 @@ export class WebAccessService {
    * shutdown 之后重新监听端口、再建一个 RelayManager（连带一个 frpc）。之后的操作一律拒绝。
    */
   dispose(): Promise<void> {
+    this.uploadRecovery?.close();
     return dispose(this);
   }
   /** Online: the device follows a stream from this computer now, or made a request lately. */
@@ -979,7 +1009,10 @@ export class WebAccessService {
   async runtime(params: unknown, existing?: Promise<unknown>, scope?: SessionScopeClaim) {
     // Reads use the runtime's own limits. Control entries enforce write admission before dispatch.
     return waitForSessionRequest(
-      existing ?? (scope ? claimedSessionRead(this, params, scope) : this.runtimeCall(params)),
+      existing ??
+        (scope
+          ? claimedSessionRead(this, this.negotiateQueueAttachments(params), scope)
+          : this.runtimeCall(params)),
       snapshotField(params, "operation"),
     );
   }

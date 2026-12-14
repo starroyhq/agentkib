@@ -14,7 +14,13 @@ import { AntigravityDispatchStore } from "./dispatch-store";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
 import { antigravityCreateSchema } from "./create-schema";
-import { acpPromptInput, type AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
+import {
+  acpPromptInput,
+  prepareAcpPrompt,
+  type AcpPromptAttachmentSupport,
+  type QueuedAcpDispatch,
+} from "../../acp-prompt-attachments";
+import type { ContextUsage } from "../../context-usage";
 import type { WorkerRestartRequest } from "../../orchestration-service";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import {
@@ -252,10 +258,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
     restrictNativePolicy = false,
+    queued?: QueuedAcpDispatch,
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
-        this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
+        this.#executeControl(
+          request,
+          fingerprint,
+          beforeNativeDispatch,
+          restrictNativePolicy,
+          queued,
+        ),
       );
     const { requestId } = value;
     if (typeof requestId !== "string") return admit();
@@ -1172,6 +1185,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     fingerprint: string,
     beforeNativeDispatch: (() => void) | undefined,
     restrictNativePolicy: boolean,
+    queued?: QueuedAcpDispatch,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     const started = performance.now();
@@ -1268,6 +1282,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         verifyDispatchTarget();
         if (request.operation === "send" || request.operation === "settings")
           this.#settings.saved(record.nativeId);
+        queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
       });
       record.controlStarted = true;
@@ -1277,16 +1292,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     try {
       if (request.operation === "send") {
         if (restrictNativePolicy) requireInteractiveMode(record.runner);
-        const prompt = request.input?.length
-          ? await acpPromptInput(
-              this.host.dataDir,
-              request.text,
-              request.input,
-              record.runner.client.compatibility?.promptAttachments,
-              this.host.environment,
-            )
-          : request.text;
-        if (prompt === undefined) throw new Error("missing-text");
         const { version, verify } = await this.#dispatchStore.admitPrompt(
           record.nativeId,
           false,
@@ -1305,6 +1310,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           }),
         );
         if (retirement) throw retirement;
+        const prepare = prepareAcpPrompt(this.host, request, queued);
+        const prompt = request.input?.length
+          ? await prepare(record.runner.client.compatibility?.promptAttachments)
+          : request.text;
+        if (prompt === undefined) throw new Error("missing-text");
         await record.runner.send(
           prompt,
           writeRevision(),
@@ -1316,6 +1326,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           {
             requestId: request.requestId,
             accepted: sendAccepted,
+            queued,
             onNativeUserMessage: (id) =>
               anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {
                 type: "native-message",

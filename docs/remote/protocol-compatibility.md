@@ -75,6 +75,8 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 - `files: true` 支持文件，也允许把图片作为文件发送。
 - 缺少 `features["queue-add"].attachmentKinds` 时，ACP 队列仍只收文字。上传成功或已协商 `sendQueueVersion: 1` 都不能代替这项声明。旧客户端可以忽略新增声明，空闲直发沿用原规则。
 
+桌面与共享 Runtime 通过独立的 `acp-queued-attachments-v1` 协商。桌面在内部能力查询中声明 `queueAttachmentVersion: 1`，Runtime 仅在收到声明后返回排队附件类型。旧壳没有固定原请求的能力，两种入口均不能凭 `allowQueue` 或纯文字握手排入未固定的文件。手机、配对 Web 沿用原动作字段。
+
 显式 `queue-add` 和已协商的 `send`（`allowQueue: true`）都沿用 `attachmentIds`，可只带附件。宿主核对设备权限和附件归属，派发时重新核对附件和原生能力。任一附件不可用时，整条消息不派发，不能只发正文。待发项沿用 `hasAttachments: true` 和 `actions`，未派发的附件项可用 `queue-delete` 撤回，不能用 `queue-update` 编辑。队列预览不返回附件 ID 或本机路径。见[共享样例](../../packages/runtime-protocol/test/fixtures/acp-queue-attachments.json)。
 
 ### 流重连和限流

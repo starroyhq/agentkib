@@ -1,3 +1,5 @@
+import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import {
@@ -20,7 +22,7 @@ import {
   rename,
   rm,
   lstat,
-  writeFile,
+  stat,
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { constants } from "node:fs";
@@ -91,16 +93,58 @@ function terminalMessage(input: Record<string, unknown>[]): string {
   return input.map(({ text }) => text).join("\n\n");
 }
 
+// Desktop and paired Web can open the same store under different paths in one
+// main process. Serialize the entire read/modify/publish operation, not just rename.
+const libraries = new Map<string, Promise<void>>();
+async function withLibrary<T>(directory: string, run: () => Promise<T>): Promise<T> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await stat(directory, { bigint: true });
+  const root = await realpath(directory);
+  const key = info.ino ? `${info.dev}:${info.ino}` : root;
+  const result = (libraries.get(key) ?? Promise.resolve()).then(async () => {
+    // The in-process queue is only for fairness. A different host process
+    // must take the same lease, including during pruning and deletion.
+    const deadline = performance.now() + 2_000;
+    let release: () => void;
+    for (;;) {
+      try {
+        release = acquirePortableFileLease(join(root, "store.lock"));
+        break;
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "session-managed-by-another-runtime")
+          throw error;
+        if (performance.now() >= deadline)
+          throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
+        await delay(25);
+      }
+    }
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  });
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  libraries.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    if (libraries.get(key) === tail) libraries.delete(key);
+  }
+}
+
 export class AttachmentStore {
   private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly directory: string) {}
   private serialize<T>(run: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(run);
+    const result = this.queue.then(() => withLibrary(this.directory, run));
     this.queue = result.catch(() => undefined);
     return result;
   }
   private async load(): Promise<Attachment[]> {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
     let items: Attachment[];
     try {
       items = JSON.parse(await readFile(join(this.directory, "index.json"), "utf8"));
@@ -142,10 +186,8 @@ export class AttachmentStore {
     return items;
   }
 
-  private async save(items: Attachment[]) {
-    const temporary = join(this.directory, "index.tmp");
-    await writeFile(temporary, JSON.stringify(items), { mode: 0o600 });
-    await rename(temporary, join(this.directory, "index.json"));
+  private save(items: Attachment[]) {
+    return this.publish("index", items);
   }
   private async requests(): Promise<AttachmentRequest[]> {
     try {
@@ -181,16 +223,19 @@ export class AttachmentStore {
       throw error;
     }
   }
-  private async saveRequests(requests: AttachmentRequest[]) {
-    const temporary = join(this.directory, "requests.tmp");
+  private saveRequests(requests: AttachmentRequest[]) {
+    return this.publish("requests", { schemaVersion: 1, requests });
+  }
+  private async publish(name: "index" | "requests", document: unknown) {
+    const temporary = join(this.directory, `${name}.tmp`);
     const handle = await open(temporary, "w", 0o600);
     try {
-      await handle.writeFile(JSON.stringify({ schemaVersion: 1, requests }));
+      await handle.writeFile(JSON.stringify(document));
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await rename(temporary, join(this.directory, "requests.json"));
+    await rename(temporary, join(this.directory, `${name}.json`));
     if (process.platform !== "win32") {
       const directory = await open(this.directory, "r");
       try {
@@ -243,6 +288,7 @@ export class AttachmentStore {
       const handle = await open(path, "wx", 0o600);
       const hash = createHash("sha256");
       let size = 0;
+      let publishing = false;
       try {
         for await (const chunk of source) {
           check();
@@ -268,11 +314,14 @@ export class AttachmentStore {
           createdAt: Date.now(),
           sent: false,
         };
+        publishing = true;
         await this.save([...items, item]);
         return AttachmentStore.public(item);
       } catch (error) {
         await handle.close().catch(() => undefined);
-        await rm(path, { force: true });
+        // After rename even directory sync can fail. Let load() sweep only
+        // genuinely unreferenced files rather than breaking a published index.
+        if (!publishing) await rm(path, { force: true });
         throw error;
       }
     });
@@ -323,7 +372,8 @@ export class AttachmentStore {
           const items = await this.load();
           const requests = await this.requests();
           const keptRequests = requests.filter(
-            (request) => request.sessionId !== sessionId || !keys.has(requestKey(request)),
+            (request) =>
+              !request.settled || request.sessionId !== sessionId || !keys.has(requestKey(request)),
           );
           const retained = new Set(keptRequests.flatMap((request) => request.ids));
           const removed = new Set(
@@ -391,6 +441,23 @@ export class AttachmentStore {
     return { type: "claude-terminal-attachments", cwd, text: terminalMessage(input) };
   }
   /** Host-only recovery inventory; listing alone never releases references. */
+  async pendingSessions() {
+    // Startup must not create stores (or recreate a profile during shutdown).
+    // A concurrent new pin schedules another pass after its atomic publish.
+    try {
+      await lstat(join(this.directory, "requests.json"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    return this.serialize(async () => [
+      ...new Set(
+        (await this.requests())
+          .filter((request) => !request.settled)
+          .map((request) => request.sessionId),
+      ),
+    ]);
+  }
   pendingRequests(sessionId: string, target?: { deviceId: string; attachmentId: string }) {
     return this.serialize(async () =>
       (await this.requests())
@@ -441,29 +508,46 @@ export class AttachmentStore {
       return true;
     });
   }
-  /** The host calls this only after a known terminal result (or proven non-dispatch). */
+  /** A completed dispatch can now depend on the on-disk history instead of a live pin. */
   settle(deviceId: string, sessionId: string, requestId: string) {
+    return this.finishRequest(deviceId, sessionId, requestId, true);
+  }
+  /** Only for a proven withdrawal or final refusal. Retain drafts and any earlier history. */
+  settleUndispatched(deviceId: string, sessionId: string, requestId: string) {
+    return this.finishRequest(deviceId, sessionId, requestId, false);
+  }
+  private finishRequest(
+    deviceId: string,
+    sessionId: string,
+    requestId: string,
+    dispatched: boolean,
+  ) {
     return this.serialize(async () => {
       const requests = await this.requests();
-      if (
-        !requests.some(
-          (request) =>
-            request.deviceId === deviceId &&
-            request.sessionId === sessionId &&
-            request.requestId === requestId &&
-            !request.settled,
-        )
-      )
-        return;
-      await this.saveRequests(
-        requests.map((request) =>
+      const pin = requests.find(
+        (request) =>
           request.deviceId === deviceId &&
           request.sessionId === sessionId &&
-          request.requestId === requestId
-            ? { ...request, settled: true }
-            : request,
-        ),
+          request.requestId === requestId,
       );
+      if (!pin || pin.settled) return;
+      if (dispatched) {
+        // Publish history first. A crash between files leaves a recoverable pin,
+        // never a settled request whose history is eligible for draft pruning.
+        const items = await this.load();
+        const ids = new Set(pin.ids);
+        const matches = items.filter(
+          (item) => ids.has(item.id) && item.deviceId === deviceId && item.sessionId === sessionId,
+        );
+        if (matches.length !== ids.size)
+          throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentIndexMissingReferences);
+        if (matches.some((item) => !item.sent)) {
+          for (const item of matches) item.sent = true;
+          await this.save(items);
+        }
+      }
+      pin.settled = true;
+      await this.saveRequests(requests);
     });
   }
   private prepareInput(
@@ -676,7 +760,9 @@ export class AttachmentStore {
               ...(terminalCwd !== undefined ? { terminalCwd } : {}),
             },
           ]);
-        if (terminalCwd === undefined)
+        // ACP queue pins survive aging on their own. A withdrawn entry must
+        // not turn an unsent draft into a permanently retained history file.
+        if (terminalCwd === undefined && !(agent === "acp" && requestId))
           await this.save(
             items.map((item) => (files.includes(item) ? { ...item, sent: true } : item)),
           );

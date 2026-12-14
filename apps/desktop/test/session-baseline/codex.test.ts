@@ -1046,7 +1046,12 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
     for (const operation of ["capabilities", "inspect"]) {
       expect(host.calls).toContainEqual({
         method: "session.request",
-        params: { operation, sessionId, experimentalEnabled: true },
+        params: {
+          operation,
+          sessionId,
+          experimentalEnabled: true,
+          ...(operation === "capabilities" && { queueAttachmentVersion: 1 }),
+        },
       });
     }
     await control(sessionId, "/managed/action", "settings", { model: "offline-alternate" });

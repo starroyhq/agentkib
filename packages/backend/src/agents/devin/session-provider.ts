@@ -3,7 +3,11 @@ import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { acpAttachmentFeature, acpPromptInput } from "../../acp-prompt-attachments";
+import {
+  acpAttachmentFeature,
+  prepareAcpPrompt,
+  type QueuedAcpDispatch,
+} from "../../acp-prompt-attachments";
 import type { ContextUsage } from "../../context-usage";
 import type { ReadStateTarget } from "../../conversation-read-state";
 import {
@@ -365,7 +369,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.control(value);
   }
 
-  control(value: Record<string, unknown>, beforeNativeDispatch?: () => void) {
+  control(
+    value: Record<string, unknown>,
+    beforeNativeDispatch?: () => void,
+    _restrictNativePolicy?: boolean,
+    queued?: QueuedAcpDispatch,
+  ) {
     return this.host.admitControl(value, (request, fingerprint) => {
       if (request.operation === "rename")
         return this.management.execute(
@@ -373,7 +382,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           fingerprint,
           beforeNativeDispatch,
         );
-      const execute = () => this.#executeControl(request, fingerprint, beforeNativeDispatch);
+      const execute = () =>
+        this.#executeControl(request, fingerprint, beforeNativeDispatch, false, queued);
       return request.operation === "send"
         ? this.management.sending(request, fingerprint, execute)
         : execute();
@@ -1026,6 +1036,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     fingerprint: string,
     beforeNativeDispatch?: () => void,
     workerRestart = false,
+    queued?: QueuedAcpDispatch,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     if (!request.experimentalEnabled || request.runtimeBootId !== runtimeBootId)
@@ -1103,6 +1114,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           this.host.store.sessions.get(request.sessionId)?.workspace_id !== record.workspaceId)
       )
         throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+      queued?.verify(request.input ?? []);
       beforeNativeDispatch?.();
       // A command can become unconfirmed while we look up the requested settings.
       if (
@@ -1128,17 +1140,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           request.expectedRevision,
           beforeDispatch,
           record.settings,
-          withAttachments
-            ? (support) =>
-                acpPromptInput(
-                  this.host.dataDir,
-                  request.text,
-                  request.input,
-                  support,
-                  this.host.environment,
-                )
-            : undefined,
-          devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
+          withAttachments ? prepareAcpPrompt(this.host, request, queued) : undefined,
+          {
+            ...devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
+            queued,
+          },
         );
       } else if (request.operation === "settings") {
         const { runner, workspaceId } = record;

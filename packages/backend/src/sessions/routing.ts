@@ -159,6 +159,7 @@ const deviceId = z
 
 export const sessionQuerySchema = z.strictObject({
   operation: z.enum(["capabilities", "inspect"]),
+  queueAttachmentVersion: z.literal(1).optional(),
   sessionId,
   deviceId: deviceId.optional(),
   experimentalEnabled: z.boolean().optional(),

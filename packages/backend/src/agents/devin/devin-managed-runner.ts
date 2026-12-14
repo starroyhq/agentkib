@@ -2,12 +2,17 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
+import { isAcpPromptStopReason } from "../acp/prompt-result";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
+import {
+  type AcpPromptAttachmentSupport,
+  type AcpPromptBlock,
+  type QueuedAcpDispatch,
+} from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { reportSessionLockEvidence } from "../../session-lock-evidence";
@@ -755,6 +760,7 @@ export class DevinManagedRunner {
     prepareInput?: (support: AcpPromptAttachmentSupport | undefined) => Promise<AcpPromptBlock[]>,
     options: {
       confirmPermission?: boolean;
+      queued?: QueuedAcpDispatch;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
     } = {},
@@ -803,6 +809,7 @@ export class DevinManagedRunner {
       throw new Error("devin-cli-unavailable");
     }
     let session: string;
+    const turnId = randomUUID();
     let promptId: AcpId;
     let applied: AppliedDevinSettings;
     let startedAt = 0;
@@ -811,13 +818,13 @@ export class DevinManagedRunner {
       await this.#step(acp, acp.initialize());
       const support = acp.compatibility?.promptAttachments;
       this.#rememberPromptAttachments(support);
-      const prompt =
-        prepareInput === undefined
-          ? text
-          : await prepareInput(support).catch((error: unknown) => {
-              inputRejected = true;
-              throw error;
-            });
+      // Direct sends retain their pre-load rejection. A queued file may change during load.
+      const prepare = () =>
+        prepareInput?.(support).catch((error: unknown) => {
+          inputRejected = true;
+          throw error;
+        }) ?? text;
+      const input = !prepareInput ? text : options.queued && support ? undefined : await prepare();
       const attached = this.#nativeId
         ? await this.#step(acp, acp.loadSession(this.#nativeId, this.workspace, mcpServers))
         : await this.#step(acp, acp.newSession(this.workspace, mcpServers));
@@ -830,12 +837,14 @@ export class DevinManagedRunner {
         settings,
         options.confirmPermission,
       );
+      const prompt = input ?? (await prepare());
       if (this.#closed || expectedRevision !== this.#revision)
         throw new Error("stale-or-disabled-control");
       promptId = await acp.prompt(session, prompt, () => {
         binding.assertCurrent();
         try {
           beforeDispatch();
+          options.queued?.started(turnId);
         } catch (error) {
           // Preserve the host's refusal before ACP writes the prompt.
           throw new AcpUndispatchedError(
@@ -869,7 +878,6 @@ export class DevinManagedRunner {
     this.#reason = null;
     this.#usageLimit = null;
     this.#approvals.clear();
-    const turnId = randomUUID();
     this.#turnId = turnId;
     this.#planProgress = null;
     this.#revision++;
@@ -892,6 +900,7 @@ export class DevinManagedRunner {
       lead ?? null,
       reportPrompt,
       observeAcpWorkerTaskStart(() => options.onTaskStarted?.(turnId)),
+      options.queued && (() => options.queued?.ended(turnId)),
     );
   }
 
@@ -1085,6 +1094,7 @@ export class DevinManagedRunner {
       anchor(id: string): boolean;
     },
     observeStart?: ReturnType<typeof observeAcpWorkerTaskStart>,
+    promptEnded?: () => void,
   ) {
     let outcome: DevinAcpOutcome = { error: "devin-run-failed" };
     try {
@@ -1112,12 +1122,15 @@ export class DevinManagedRunner {
           }
         }
         if (event.type === "response" && event.id === promptId) {
-          if (!event.error) observeStart?.(undefined, acpObject(event.result).stopReason);
+          const stopReason = event.error ? undefined : acpObject(event.result).stopReason;
+          // A transport failure or an unrecognised reply cannot release a live resource link.
+          if (event.error || isAcpPromptStopReason(stopReason)) promptEnded?.();
+          if (!event.error) observeStart?.(undefined, stopReason);
           const messageId = reportPrompt?.matcher.match();
           if (messageId && reportPrompt?.anchor(messageId)) this.#published = "";
           outcome = event.error
             ? { error: event.error.message, code: event.error.code }
-            : { stopReason: String(acpObject(event.result).stopReason ?? "end_turn") };
+            : { stopReason: String(stopReason ?? "end_turn") };
           break;
         }
       }

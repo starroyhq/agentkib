@@ -688,6 +688,7 @@ export async function handleControlPost(
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
       const queueKinds =
         serialAttachments &&
+        svc.supportsQueuedUploads &&
         format === "acp" &&
         capabilities.executionMode === mode &&
         params.allowQueue === true &&
@@ -863,7 +864,7 @@ export async function handleControlPost(
       control.dispatched = false;
       control.priorUncertain = false;
       if (newlyPinnedDevice || snapshot.executionMode === "claude-managed")
-        await svc.attachmentStore.settle(String(params.deviceId), sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(String(params.deviceId), sessionId, requestId);
       svc.grant(hash, permission);
       if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (interactionDecisionId && expiredInteractionRefusal(result)) {
@@ -923,7 +924,7 @@ export async function handleControlPost(
   } finally {
     if (!dispatched && !parallelStop) {
       if (newlyPinnedDevice)
-        await svc.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(newlyPinnedDevice, sessionId, requestId);
       slot?.release();
     }
   }

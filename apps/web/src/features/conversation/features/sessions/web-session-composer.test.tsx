@@ -390,11 +390,47 @@ describe("composer sending shortcuts", () => {
     expect(localStorage.getItem(followUpStorageKey)).toBeNull();
   });
 
-  it.each([
-    ["devin", false],
-    ["antigravity", true],
-  ] as const)("only queues while %s is running", async (agent, settledDraft) => {
-it.each(["devin", "antigravity"])(
+it("explains text-only queuing on older hosts without changing the running stop action", async () => {
+    runningFixture("antigravity");
+    doubles.session.capabilities!.features.attachments = { available: true };
+    doubles.upload.mockResolvedValue({
+      id: "file",
+      name: "note.txt",
+      size: 3,
+      mime: "text/plain",
+      version: "1",
+    });
+    const { input, form, rerender } = renderComposer("keep this");
+    fireEvent.drop(form, {
+      dataTransfer: {
+        files: [new File(["abc"], "note.txt", { type: "text/plain" })],
+        types: ["Files"],
+      },
+    });
+    const reason =
+      "This queue only accepts text. Your draft still includes the attachments. Remove them to queue the text.";
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(input).toHaveAccessibleDescription(reason);
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(stop).toBeEnabled();
+    expect(stop).not.toHaveAttribute("aria-describedby");
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(input).toHaveValue("keep this");
+    expect(screen.getByText("note.txt")).toBeVisible();
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    doubles.session.capabilities!.features["queue-add"] = {
+      available: true,
+      attachmentKinds: { image: true, files: true },
+    };
+    rerender(<SessionComposer />);
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+    expect(input).not.toHaveAttribute("aria-describedby");
+    expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+  });
+
+  it.each(["devin", "antigravity"])(
     "queues pasted and dropped files during a running %s turn without stopping",
     async (agent) => {
       runningFixture(agent);
@@ -435,7 +471,10 @@ it.each(["devin", "antigravity"])(
     },
   );
 
-  it.each(["devin", "antigravity"])("only queues while %s is running", async (agent) => {
+  it.each([
+    ["devin", false],
+    ["antigravity", true],
+  ] as const)("only queues while %s is running", async (agent, settledDraft) => {
     runningFixture(agent);
     if (settledDraft) {
       doubles.session.current = { ...doubles.session.current!, workspace_id: "workspace" };

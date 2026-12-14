@@ -6,7 +6,7 @@ import {
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import type { AttachmentFormat } from "./attachments";
-import { serialAttachmentResult } from "./claude-attachment-receipts";
+import { queuedAttachmentSettlement, serialAttachmentResult } from "./claude-attachment-receipts";
 import { codexScope } from "./session-history";
 import { HttpError } from "./http-error";
 import { registeredWorkspaces } from "./server-lifecycle";
@@ -147,6 +147,7 @@ export async function prepareControlAttachments(
             queueKinds,
           )
         : await svc.attachmentStore.input(deviceId, sessionId, ids, text, format, limitBytes);
+  if (queueKinds) svc.uploadRecovery?.schedule();
   return { input: parts, newlyPinnedDevice: pinned && !alreadyPinned ? deviceId : undefined };
 }
 
@@ -218,7 +219,7 @@ export async function replayQueuedAttachments(
     prior.runtimeBootId,
   );
   if (prior.status === "not-dispatched" && outcome === "not-dispatched") {
-    await svc.attachmentStore.settle(deviceId, sessionId, requestId);
+    await svc.attachmentStore.settleUndispatched(deviceId, sessionId, requestId);
     control.priorUncertain = false;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.controlPreflightRejected);
   }
@@ -226,8 +227,10 @@ export async function replayQueuedAttachments(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
-  if (outcome === "direct" || prior.completionObserved === true) {
-    await svc.attachmentStore.settle(deviceId, sessionId, requestId);
+  if (outcome === "direct" || queuedAttachmentSettlement(prior)) {
+    if (outcome === "queued" && queuedAttachmentSettlement(prior) === "withdrawn")
+      await svc.attachmentStore.settleUndispatched(deviceId, sessionId, requestId);
+    else await svc.attachmentStore.settle(deviceId, sessionId, requestId);
     assertQueueAttachmentGrant(svc, hash, deviceId, stamp);
   }
   control.priorUncertain = false;

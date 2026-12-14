@@ -1,0 +1,235 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import {
+  checkedAcpPrompt,
+  hostAttachmentRoots,
+  queuedAcpPrompt,
+  readHostAttachment,
+  type QueuedAcpDispatch,
+} from "../acp-prompt-attachments";
+import { readBytes } from "../files";
+import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
+
+type Owner = { sessionId: string; deviceId: string; requestId: string };
+type Binding = Owner & { workspaceId: string; itemId: string; attempt: string; mode: string };
+const requestFile = z.object({
+  schemaVersion: z.literal(1),
+  requests: z.array(
+    z.object({
+      deviceId: z.string(),
+      sessionId: z.string(),
+      requestId: z.string(),
+      ids: z.array(z.string()),
+      fingerprint: z.string(),
+      settled: z.boolean(),
+    }),
+  ),
+});
+const indexFile = z.array(
+  z.object({
+    deviceId: z.string(),
+    sessionId: z.string(),
+    id: z.string(),
+    mime: z.string(),
+    name: z.string(),
+    size: z.number(),
+    version: z.string(),
+  }),
+);
+
+function readIndex(root: string, name: string): unknown {
+  return JSON.parse(readBytes(join(root, name), 32 * 1024 * 1024).toString("utf8"));
+}
+
+// An ID and matching bytes in a different upload directory are not proof of ownership.
+export function verifyQueuedUploads(
+  dataDir: string,
+  environment: NodeJS.ProcessEnv,
+  owner: Owner,
+  input: unknown,
+) {
+  const parts = checkedAcpPrompt(input, queuedAcpPrompt);
+  const ids = parts.flatMap((part) => (part.type === "text" ? [] : [part.id]));
+  const text = parts[0]?.type === "text" ? parts[0].text : "";
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify({ ids, text, agent: "acp" }))
+    .digest("hex");
+  const matches: string[] = [];
+  for (const root of new Set(hostAttachmentRoots(dataDir, environment))) {
+    let requests;
+    try {
+      requests = requestFile.parse(readIndex(root, "requests.json")).requests;
+    } catch {
+      continue;
+    }
+    const owned = requests.filter(
+      (entry) =>
+        entry.requestId === owner.requestId &&
+        entry.deviceId === owner.deviceId &&
+        entry.sessionId === owner.sessionId,
+    );
+    if (!owned.length) continue;
+    if (
+      owned.length !== 1 ||
+      owned[0].settled ||
+      owned[0].fingerprint !== fingerprint ||
+      !isDeepStrictEqual(owned[0].ids, ids)
+    )
+      throw new Error("attachment_changed");
+    matches.push(root);
+  }
+  if (matches.length !== 1) throw new Error("attachment_changed");
+  const [root] = matches;
+  try {
+    const index = indexFile.parse(readIndex(root, "index.json"));
+    for (const part of parts) {
+      if (part.type === "text") continue;
+      const found = index.filter((row) => row.id === part.id);
+      if (
+        found.length !== 1 ||
+        found[0].deviceId !== owner.deviceId ||
+        found[0].sessionId !== owner.sessionId ||
+        found[0].size !== part.size ||
+        found[0].version !== part.version ||
+        found[0].mime !== part.mime ||
+        found[0].name !== part.name
+      )
+        throw new Error("attachment_changed");
+      readHostAttachment([root], part);
+    }
+  } catch {
+    throw new Error("attachment_changed");
+  }
+  return root;
+}
+
+// Keep the admission result immutable on replay. The receipt's private evidence
+// follows the actual attempt (which can change) and the actual native turn.
+const boundReceipt = `
+  request_id=? AND session_id=? AND device_id=? AND phase='resolved'
+  AND json_extract(evidence,'$.workspaceId')=? AND json_extract(evidence,'$.executionMode')=?
+  AND json_extract(evidence,'$.operation') IN ('send','queue-add')
+  AND json_type(result,'$.accepted')='true'
+  AND json_extract(result,'$.queuedSubmission.id')=?
+  AND json_extract(result,'$.queuedSubmission.clientUserMessageId')=request_id`;
+const keys = (b: Binding) => [
+  b.requestId,
+  b.sessionId,
+  b.deviceId,
+  b.workspaceId,
+  b.mode,
+  b.itemId,
+];
+
+export function withdrawQueuedUploads(database: DatabaseSync, b: Binding) {
+  const changed = database
+    .prepare(`UPDATE managed_commands
+    SET evidence=json_set(evidence,'$.queuedSubmission',json_object('id',?,'requestId',?,'status','cancelled'))
+    WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)
+    .run(b.itemId, b.attempt, ...keys(b));
+  if (changed.changes !== 1) throw new Error("control-outcome-unconfirmed");
+}
+
+export function queuedUploadDispatch(
+  dataDir: string,
+  environment: NodeJS.ProcessEnv,
+  b: Binding,
+  input: unknown[],
+): QueuedAcpDispatch & { accepted(): void } {
+  const root = verifyQueuedUploads(dataDir, environment, b, input);
+  const expected = structuredClone(input);
+  let started: string | undefined;
+  let confirmed = false;
+  let terminal = false;
+  return {
+    root,
+    verify(current) {
+      if (
+        !isDeepStrictEqual(expected, current) ||
+        verifyQueuedUploads(dataDir, environment, b, current) !== root
+      )
+        throw new Error("attachment_changed");
+    },
+    started(turnId) {
+      if (!turnId || started) throw new Error("control-outcome-unconfirmed");
+      const db = openManagedLedger(dataDir);
+      if (!db) throw new Error("receipt-unavailable");
+      try {
+        const changed = db
+          .prepare(`UPDATE managed_commands
+          SET evidence=json_set(evidence,'$.queuedSubmission',
+            json_object('id',?,'requestId',?,'turnId',?,'status','dispatched'))
+          WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)
+          .run(b.itemId, b.attempt, turnId, ...keys(b));
+        if (changed.changes !== 1) throw new Error("control-outcome-unconfirmed");
+        started = turnId;
+      } finally {
+        db.close();
+      }
+    },
+    accepted() {
+      confirmed = true;
+      if (terminal && started) this.ended(started);
+    },
+    ended(turnId) {
+      if (!started || turnId !== started) return;
+      // A very short turn can finish before send() returns. It must not
+      // clear an uncertain dispatch, even if a native frame was observed.
+      terminal = true;
+      if (!confirmed) return;
+      try {
+        const db = openManagedLedger(dataDir, false, 100);
+        if (!db) return;
+        try {
+          db.prepare(`UPDATE managed_commands
+            SET evidence=json_set(evidence,'$.queuedSubmission.status','completed')
+            WHERE ${boundReceipt}
+              AND json_extract(evidence,'$.queuedSubmission.id')=?
+              AND json_extract(evidence,'$.queuedSubmission.requestId')=?
+              AND json_extract(evidence,'$.queuedSubmission.turnId')=?
+              AND json_extract(evidence,'$.queuedSubmission.status')='dispatched'`).run(
+            ...keys(b),
+            b.itemId,
+            b.attempt,
+            turnId,
+          );
+        } finally {
+          db.close();
+        }
+      } catch {
+        // Never let a storage failure tear down the ACP reader or release an unproven pin.
+        process.emitWarning("Queued ACP completion unavailable", { code: "ACP_QUEUE_RECEIPT" });
+      }
+    },
+  };
+}
+
+export function queuedUploadCompletion(
+  dataDir: string,
+  receipt: { requestId: string; sessionId: string; workspaceId: string; executionMode: string },
+  itemId: string,
+) {
+  return withManagedLedgerReader(dataDir, (db) =>
+    db
+      .prepare(`
+    SELECT json_extract(evidence,'$.queuedSubmission.status') AS status,
+           json_extract(evidence,'$.queuedSubmission.turnId') AS turnId
+    FROM managed_commands WHERE request_id=? AND session_id=? AND phase='resolved'
+      AND json_extract(evidence,'$.workspaceId')=? AND json_extract(evidence,'$.executionMode')=?
+      AND json_extract(evidence,'$.queuedSubmission.id')=?
+      AND json_extract(result,'$.queuedSubmission.id')=?
+      AND json_extract(result,'$.queuedSubmission.clientUserMessageId')=request_id
+      AND json_type(evidence,'$.queuedSubmission.requestId')='text'`)
+      .get(
+        receipt.requestId,
+        receipt.sessionId,
+        receipt.workspaceId,
+        receipt.executionMode,
+        itemId,
+        itemId,
+      ),
+  );
+}

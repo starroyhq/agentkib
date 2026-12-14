@@ -635,7 +635,7 @@ export class AntigravityAcp {
   prompt(
     value: string,
     input: string | AcpPromptBlock[],
-    beforeDispatch?: () => void,
+    beforeDispatch?: (request: AcpId) => void,
   ): Promise<AcpId> {
     const shared = this.#shared;
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
@@ -674,7 +674,7 @@ export class AntigravityAcp {
             "session/prompt",
             { sessionId: value, prompt },
             value,
-            beforeDispatch ?? (() => {}),
+            () => beforeDispatch?.(this.#nextId),
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);

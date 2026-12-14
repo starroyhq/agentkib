@@ -6,7 +6,11 @@ import {
   sessionMessageFits,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
-import { checkedAcpPrompt, queuedAcpPrompt } from "../acp-prompt-attachments";
+import {
+  checkedAcpPrompt,
+  checkedQueuedAcpPrompt,
+  queuedAcpPrompt,
+} from "../acp-prompt-attachments";
 
 const nativeAttachment = z
   .object({
@@ -61,13 +65,17 @@ export function serialQueueInput(input: unknown, text: string | undefined, struc
 export function acpQueueInput(input: unknown, text: string | undefined) {
   if (input === undefined) return serialQueueInput(undefined, text, false);
   if (text !== undefined) throw new Error("invalid-queue-input");
-  return checkedAcpPrompt(input, queuedAcpPrompt);
+  // Pre-queue runtimes pass arrays directly to the native prompt decoder. A
+  // distinct type keeps even a valid file-only row from being sent on downgrade.
+  return checkedAcpPrompt(input, queuedAcpPrompt).map((part) =>
+    part.type === "text" ? part : { ...part, type: "acpQueuedAttachmentV1" as const },
+  );
 }
 
 export function assertQueuedAcpAttachments(input: unknown, requiresAttachments: boolean) {
-  if (!requiresAttachments && typeof input === "string") return;
-  if (!requiresAttachments) throw new Error("invalid_attachments");
-  checkedAcpPrompt(input, queuedAcpPrompt);
+  if (requiresAttachments === false && typeof input === "string") return;
+  if (requiresAttachments !== true) throw new Error("invalid_attachments");
+  return checkedQueuedAcpPrompt(input);
 }
 
 export function replaceQueueText(input: unknown, text: string | undefined) {
@@ -80,9 +88,14 @@ export function replaceQueueText(input: unknown, text: string | undefined) {
 export function serialQueuePreview(input: unknown) {
   if (typeof input === "string")
     return { text: input, input: [{ type: "text" as const, text: input }] };
-  const attachments = queuedAcpPrompt.safeParse(input).data;
-  if (attachments?.some((part) => part.type === "acpAttachment")) {
-    const parts = attachments;
+  if (Array.isArray(input) && input.some((part) => part?.type === "acpQueuedAttachmentV1")) {
+    let parts;
+    try {
+      parts = checkedQueuedAcpPrompt(input);
+    } catch {
+      // A damaged row must remain visible without exposing any raw references.
+      return { text: "", input: [] };
+    }
     return {
       text: parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
       input: parts.map((part) =>

@@ -81,6 +81,7 @@ export interface Attachment {
   terminalCopy?: TerminalAttachmentCopy;
 }
 const STORE_LIMIT = 2 * 1024 * 1024 * 1024;
+const uploadId = /^[a-f0-9-]{36}$/;
 const CLAUDE_IMAGE_LIMIT = 4 * 1024 * 1024;
 const CLAUDE_IMAGES_LIMIT = 12 * 1024 * 1024;
 /**
@@ -162,28 +163,39 @@ export class AttachmentStore {
     const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
     if (pending === null) return null;
     const unverified = new Set<string>();
-    const orphanedOriginals = new Set<string>();
+    const protectedIds = new Set<string>();
+    // A missing ledger may be a new installation or a torn restore. Absence cannot release files.
+    let retainAll = pending === undefined;
     const completed = new Map<string, string>();
-    if (!pending.length) return { unverified, orphanedOriginals, completed };
     const pins = new Map<string, AttachmentRequest | null>();
     for (const request of requests) {
       const key = requestKey(request);
       pins.set(key, pins.has(key) ? null : request);
+      if (!request.settled) for (const id of request.ids) protectedIds.add(id);
     }
     const indexed = new Map<string, Attachment | null>();
-    for (const item of items) indexed.set(item.id, indexed.has(item.id) ? null : item);
+    for (const item of items) {
+      if (indexed.has(item.id)) {
+        indexed.set(item.id, null);
+        protectedIds.add(item.id);
+      } else indexed.set(item.id, item);
+    }
     const unresolved = new Set<string>();
-    for (const owner of pending) {
+    for (const owner of pending ?? []) {
       const key = requestKey(owner);
       const pin = pins.get(key);
       const scope = scopeKey(owner);
       const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
       const files = owner.files;
-      if (completedTurn && files?.length) {
-        // A missing index row cannot distinguish a deliberately removed file from lost metadata.
-        // Keep surviving original bytes, without holding drafts in a restored session.
-        for (const { id } of files) if (!indexed.has(id)) orphanedOriginals.add(id);
-        if (pin === undefined && files.every(({ id }) => !indexed.has(id))) continue;
+      if (
+        completedTurn &&
+        files?.length &&
+        pin === undefined &&
+        files.every(({ id }) => !indexed.has(id))
+      ) {
+        // A completed, deleted conversation may be restored with the same session ID.
+        // Unindexed files are retained separately without holding new drafts in that session.
+        continue;
       }
       const matches =
         files?.length &&
@@ -200,6 +212,11 @@ export class AttachmentStore {
                 item.version === version &&
                 (!pin.settled || item.sent);
         });
+      if (!completedTurn || !matches || !pin?.settled) {
+        // Use the original IDs even if the mutable index moved them to another device or session.
+        if (files?.length) for (const { id } of files) protectedIds.add(id);
+        else retainAll = true;
+      }
       if (completedTurn && matches) completed.set(key, completedTurn);
       else {
         unresolved.add(key);
@@ -209,7 +226,9 @@ export class AttachmentStore {
       }
     }
     for (const key of unresolved) completed.delete(key);
-    return { unverified, orphanedOriginals, completed };
+    const protects = (item: UploadScope & { id: string }) =>
+      retainAll || protectedIds.has(item.id) || unverified.has(scopeKey(item));
+    return { unverified, protects, completed };
   }
   private serialize<T>(run: () => Promise<T>): Promise<T> {
     const result = this.queue.then(() => withLibrary(this.directory, run));
@@ -234,7 +253,11 @@ export class AttachmentStore {
       !Array.isArray(items) ||
       items.some(
         (item) =>
-          !/^[a-f0-9-]{36}$/.test(item.id) ||
+          !uploadId.test(item.id) ||
+          typeof item.deviceId !== "string" ||
+          !item.deviceId ||
+          typeof item.sessionId !== "string" ||
+          !item.sessionId ||
           !Number.isSafeInteger(item.size) ||
           item.size < 0 ||
           !/^[a-f0-9]{64}$/.test(item.version) ||
@@ -242,22 +265,27 @@ export class AttachmentStore {
       )
     )
       throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentIndexInvalid);
-    // Only this serialized store writes UUID files. A file missing from the atomic
-    // manifest is an interrupted upload, never a native message reference.
     const retained = new Set(items.map((item) => item.id));
     const requests = await this.requests();
     if (requests.some((request) => !request.settled && request.ids.some((id) => !retained.has(id))))
       throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentIndexMissingReferences);
-    const orphans = (await readdir(this.directory)).filter(
-      (file) => /^[a-f0-9-]{36}$/.test(file) && !retained.has(file),
-    );
-    // Unindexed files have no owner to compare against the missing pins.
-    const custody = orphans.length ? this.uploadCustody(requests, items) : undefined;
-    if (custody?.unverified.size === 0)
-      for (const file of orphans)
-        if (!custody.orphanedOriginals.has(file))
-          await rm(join(this.directory, file), { force: true });
     return items;
+  }
+
+  private async storedBytes(items: Attachment[]) {
+    const indexed = new Set(items.map(({ id }) => id));
+    let bytes = items.reduce((sum, item) => sum + item.size, 0);
+    // A UUID without an index entry has no proof that it was only an interrupted upload.
+    for (const file of await readdir(this.directory, { withFileTypes: true })) {
+      if (!file.isFile() || !uploadId.test(file.name) || indexed.has(file.name)) continue;
+      try {
+        const info = await lstat(join(this.directory, file.name));
+        if (info.isFile()) bytes += info.size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    return bytes;
   }
 
   private save(items: Attachment[]) {
@@ -281,7 +309,7 @@ export class AttachmentStore {
             typeof item.settled !== "boolean" ||
             (item.terminalCwd !== undefined && typeof item.terminalCwd !== "string") ||
             !Array.isArray(item.ids) ||
-            item.ids.some((id: unknown) => typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)),
+            item.ids.some((id: unknown) => typeof id !== "string" || !uploadId.test(id)),
         )
       )
         throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentRequestsInvalid);
@@ -325,12 +353,7 @@ export class AttachmentStore {
     const requests = await this.requests();
     const custody = this.uploadCustody(requests, items);
     if (!custody) return items;
-    const pinned = new Set(
-      requests.filter((request) => !request.settled).flatMap((request) => request.ids),
-    );
-    const stale = expired.filter(
-      (item) => !pinned.has(item.id) && !custody.unverified.has(scopeKey(item)),
-    );
+    const stale = expired.filter((item) => !custody.protects(item));
     const next = items.filter((item) => !stale.includes(item));
     if (stale.length) {
       await this.save(next);
@@ -359,7 +382,7 @@ export class AttachmentStore {
       if (!/^[\w.+-]+\/[\w.+-]+$/.test(mime))
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentType);
       const items = await this.prune(await this.load());
-      const used = items.reduce((sum, item) => sum + item.size, 0);
+      const used = await this.storedBytes(items);
       const id = randomUUID();
       const path = join(this.directory, id);
       const handle = await open(path, "wx", 0o600);
@@ -396,8 +419,7 @@ export class AttachmentStore {
         return AttachmentStore.public(item);
       } catch (error) {
         await handle.close().catch(() => undefined);
-        // After rename even directory sync can fail. Let load() sweep only
-        // genuinely unreferenced files rather than breaking a published index.
+        // Once publication starts, the index may already name this file even if sync fails.
         if (!publishing) await rm(path, { force: true });
         throw error;
       }
@@ -423,11 +445,7 @@ export class AttachmentStore {
       if (!item) throw new AttachmentError(404, REMOTE_ERROR_CODES.attachmentNotFound);
       const requests = await this.requests();
       const custody = this.uploadCustody(requests, items);
-      if (
-        !custody ||
-        custody.unverified.has(scopeKey(item)) ||
-        requests.some((request) => !request.settled && request.ids.includes(id))
-      )
+      if (!custody || custody.protects(item))
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
       await this.save(items.filter((candidate) => candidate !== item));
       await this.removeFiles(item);
@@ -461,7 +479,8 @@ export class AttachmentStore {
               !request.settled ||
               request.sessionId !== sessionId ||
               !keys.has(capturedKey(request)) ||
-              custody.unverified.has(scopeKey(request)),
+              custody.unverified.has(scopeKey(request)) ||
+              request.ids.some((id) => custody.protects({ ...request, id })),
           );
           const retained = new Set(keptRequests.flatMap((request) => request.ids));
           const removed = new Set(
@@ -470,7 +489,7 @@ export class AttachmentStore {
                 item.sessionId === sessionId &&
                 ids.has(item.id) &&
                 !retained.has(item.id) &&
-                !custody.unverified.has(scopeKey(item)),
+                !custody.protects(item),
             ),
           );
           // Save the request records first, so a retained request never loses its file.

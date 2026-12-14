@@ -48,11 +48,11 @@ import {
   serialQueuePreview,
 } from "./serial-queue-input";
 import type { QueuedAcpDispatch } from "../acp-prompt-attachments";
-import { checkedQueuedAcpPrompt } from "../acp-prompt-attachments";
 import {
-  queuedUploadCompletion,
+  projectQueuedUploadReceipt,
+  queuedUploadBinding,
   queuedUploadDispatch,
-  verifyQueuedUploads,
+  verifyQueuedUploadAdmission,
   withdrawQueuedUploads,
 } from "./queued-acp-uploads";
 import { serialQueueMode, serialQueueItemAccess } from "./validate/serial-queue";
@@ -157,16 +157,6 @@ const identifiers = {
   deviceId: z.string().refine(validClaudeDeviceId),
   runtimeBootId: z.string(),
 };
-const queuedReceipt = z.object({
-  found: z.literal(true),
-  requestId: identifiers.requestId,
-  sessionId: identifiers.sessionId,
-  status: z.literal("accepted"),
-  operation: z.enum(["queue-add", "send"]),
-  executionMode: z.string().refine(serialQueueMode),
-  workspaceId: z.string(),
-  ack: z.object({ queuedSubmission: z.object({ id: z.uuid() }) }),
-});
 const controlRequest = z
   .strictObject({
     ...identifiers,
@@ -538,55 +528,8 @@ export class SerialSessionQueue {
     return !!scope && this.#store.peek(scope.key)?.work.some(({ id }) => id === itemId) === true;
   }
 
-  /** Attachment pins belong to the original enqueue, never to a replaceable dispatch attempt. */
   receipt(value: unknown) {
-    if (!value || typeof value !== "object") return value;
-    const receipt = queuedReceipt.safeParse(value).data;
-    if (!receipt) return value;
-    // Read by the authenticated receipt, even after the catalog row has gone away.
-    const proof = queuedUploadCompletion(
-      this.#store.dataDir,
-      receipt,
-      receipt.ack.queuedSubmission.id,
-    );
-    if (proof?.status === "completed" && typeof proof.turnId === "string" && proof.turnId)
-      return { ...value, turnId: proof.turnId, completionObserved: true };
-    if (proof?.status === "cancelled" && proof.turnId === null)
-      return { ...value, completionObserved: true, turnId: null };
-    return value;
-  }
-
-  #validateUploads(
-    scope: QueueScope,
-    request: { requestId: string; deviceId?: string },
-    input: unknown,
-  ) {
-    if (!Array.isArray(input)) return;
-    if (!request.deviceId) throw new Error("invalid_attachments");
-    verifyQueuedUploads(
-      this.#store.dataDir,
-      this.environment,
-      { sessionId: scope.sessionId, deviceId: request.deviceId, requestId: request.requestId },
-      checkedQueuedAcpPrompt(input),
-    );
-  }
-
-  #binding(scope: QueueScope, item: ClaudeHostWork) {
-    if (!item.originRequestId || item.originDeviceId !== item.deviceId)
-      throw new Error("invalid_attachments");
-    return {
-      workspaceId: scope.workspaceId,
-      mode: executionModes[scope.agent],
-      sessionId: scope.sessionId,
-      deviceId: item.originDeviceId,
-      requestId: item.originRequestId,
-      itemId: item.id,
-      attempt: item.requestId,
-    };
-  }
-
-  #withdrawAttachments(database: DatabaseSync, scope: QueueScope, item: ClaudeHostWork) {
-    withdrawQueuedUploads(database, this.#binding(scope, item));
+    return projectQueuedUploadReceipt(this.#store.dataDir, value);
   }
 
   features(
@@ -722,8 +665,10 @@ export class SerialSessionQueue {
         )
           throw new Error("invalid-queue-input");
         const input = acpQueueInput(request.input, request.text);
-        this.#validateUploads(
-          scope,
+        verifyQueuedUploadAdmission(
+          this.#store.dataDir,
+          this.environment,
+          scope.sessionId,
           { requestId: request.requestId, deviceId: request.deviceId },
           input,
         );
@@ -852,7 +797,14 @@ export class SerialSessionQueue {
             : acpAdd
               ? acpQueueInput(request.input, request.text)
               : serialQueueInput(request.input, request.text, structured);
-          if (acpAdd) this.#validateUploads(scope, request, input);
+          if (acpAdd)
+            verifyQueuedUploadAdmission(
+              this.#store.dataDir,
+              this.environment,
+              scope.sessionId,
+              request,
+              input,
+            );
           assertEnqueue?.();
           const item: ClaudeHostWork = {
             id: randomUUID(),
@@ -966,7 +918,10 @@ export class SerialSessionQueue {
               : origin.routing;
         }
         if (request.operation === "queue-delete" && access.protectedUpload)
-          this.#withdrawAttachments(database, scope, item);
+          withdrawQueuedUploads(
+            database,
+            queuedUploadBinding(scope, executionModes[scope.agent], item),
+          );
         if (
           item.originRequestId &&
           (request.operation === "queue-delete" || !structured || origin !== undefined)
@@ -1365,7 +1320,7 @@ export class SerialSessionQueue {
         attachment = queuedUploadDispatch(
           this.#store.dataDir,
           this.environment,
-          this.#binding(scope, permit.item),
+          queuedUploadBinding(scope, executionModes[scope.agent], permit.item),
           prompt,
         );
       const response = await this.send(

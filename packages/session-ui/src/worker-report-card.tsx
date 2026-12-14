@@ -405,21 +405,58 @@ function WorkerIdentity({
   );
 }
 
-export function WorkerReportCard({
-  entry,
-  omittedDetails = false,
-  locale,
-  agentMark,
-  onOpenSession,
-  teamPeers = [],
-}: {
+type WorkerReportCardProps = {
   entry: WorkerReportEntry;
   omittedDetails?: boolean;
   locale: string;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   teamPeers?: readonly WorkerDisplayCandidate[];
+};
+
+function PlainTextWorkerReportEntry({
+  entry,
+  locale,
+  grouped = false,
+}: {
+  entry: WorkerReportEntry;
+  locale: string;
+  grouped?: boolean;
 }) {
+  const text =
+    typeof entry.part?.reply === "string" && entry.part.reply.trim() ? entry.part.reply : "";
+  return (
+    <div
+      data-worker-report={entry.reportId}
+      className={
+        grouped
+          ? "px-3.5 py-2.5 text-[13.5px] leading-6 text-foreground"
+          : "w-full rounded-2xl border border-border/80 bg-card px-3.5 py-3 text-[13.5px] leading-6 text-foreground"
+      }
+    >
+      <PlainTextMessage text={text} locale={locale} eventId={entry.eventId} />
+    </div>
+  );
+}
+
+export function WorkerReportCard(props: WorkerReportCardProps) {
+  return (
+    <MessageRenderBoundary
+      errorContent={<PlainTextWorkerReportEntry entry={props.entry} locale={props.locale} />}
+    >
+      <WorkerReportCardContent {...props} />
+    </MessageRenderBoundary>
+  );
+}
+
+function WorkerReportCardContent({
+  entry,
+  omittedDetails = false,
+  locale,
+  agentMark,
+  onOpenSession,
+  teamPeers = [],
+}: WorkerReportCardProps) {
   const { part } = entry;
   const workerDisplayNames = useWorkerDisplayNames();
   const resolved = resolveWorkerDisplayName(
@@ -545,6 +582,136 @@ export function sortWorkerReportEntries(
     .map(({ entry }) => entry);
 }
 
+type WorkerReportGroupRowProps = {
+  entry: WorkerReportEntry;
+  open: boolean;
+  replyExpanded: boolean;
+  locale: string;
+  agentMark?: (agent: string) => ReactNode;
+  onOpenSession?: (sessionId: string) => void | Promise<void>;
+  batchPeers: readonly WorkerDisplayCandidate[];
+  onToggleOpen: () => void;
+  onToggleReplyExpanded: () => void;
+};
+
+function WorkerReportGroupRow(props: WorkerReportGroupRowProps) {
+  return (
+    <MessageRenderBoundary
+      errorContent={
+        <PlainTextWorkerReportEntry entry={props.entry} locale={props.locale} grouped />
+      }
+    >
+      <WorkerReportGroupRowContent {...props} />
+    </MessageRenderBoundary>
+  );
+}
+
+function WorkerReportGroupRowContent({
+  entry,
+  open,
+  replyExpanded,
+  locale,
+  agentMark,
+  onOpenSession,
+  batchPeers,
+  onToggleOpen,
+  onToggleReplyExpanded,
+}: WorkerReportGroupRowProps) {
+  const workerDisplayNames = useWorkerDisplayNames();
+  const { part } = entry;
+  const resolved = resolveWorkerDisplayName(
+    workerDisplayNames,
+    {
+      sessionId: part.workerSessionId,
+      recordedName: part.workerName,
+      roleLabel: part.workerRoleLabel,
+    },
+    batchPeers,
+    { scope: "batch" },
+  );
+  const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);
+  const summary = workerReportSummaryText(part, locale);
+  const preview = firstLinePreview(part, locale);
+  const duration = formatWorkerReportDuration(part.durationMs, locale);
+  const clock = formatWorkerReportClock(part.occurredAt, locale);
+  const trailingMeta = duration ?? clock;
+  const rowHighlight = part.requiresUser ? "bg-amber-500/[0.045]" : "";
+  return (
+    <div
+      data-event-id={entry.eventId}
+      data-worker-report={entry.reportId}
+      data-worker-report-item={part.kind}
+      className={`border-l-[3px] ${leftAccentStyles[tone]} ${rowHighlight}`}
+    >
+      <div className="flex items-center gap-2 px-3.5 py-2.5">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={onToggleOpen}
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+        >
+          <WorkerAgentBadge agent={part.agent} agentMark={agentMark} />
+          <WorkerNameLabel resolved={resolved} />
+          {resolved.roleLabel && (
+            <span
+              data-worker-role-label=""
+              className="inline-flex max-w-44 shrink-0 items-center truncate rounded-md border border-border/70 bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
+            >
+              {resolved.roleLabel}
+            </span>
+          )}
+          <span
+            className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${badgeStyles[tone]}`}
+          >
+            {badge}
+          </span>
+          {!open && preview && (
+            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{preview}</span>
+          )}
+          {trailingMeta && (
+            <span className="ml-auto shrink-0 text-[11.5px] tabular-nums text-muted-foreground">
+              {trailingMeta}
+            </span>
+          )}
+          <ChevronRight
+            aria-hidden="true"
+            className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`}
+          />
+        </button>
+        {(part.requiresUser || open) && (
+          <WorkerActionButton
+            actionKind={actionKind}
+            sessionId={part.workerSessionId}
+            locale={locale}
+            onOpenSession={onOpenSession}
+          />
+        )}
+      </div>
+      {open && (
+        <div className="flex flex-col gap-2.5 px-3.5 pb-3 pt-0.5 pl-10">
+          {summary && <p className="m-0 text-[13px] leading-5 text-foreground/90">{summary}</p>}
+          {part.waitingItems && part.waitingItems.length > 0 && (
+            <WaitingItemsPreview
+              items={part.waitingItems}
+              locale={locale}
+              urgent={part.requiresUser}
+            />
+          )}
+          {part.reply?.trim() && (
+            <WorkerReplyBody
+              reply={part.reply}
+              truncated={part.replyTruncated}
+              locale={locale}
+              expanded={replyExpanded}
+              onToggleExpand={onToggleReplyExpanded}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function WorkerReportGroup({
   entries,
   omittedDetails = false,
@@ -560,7 +727,6 @@ export function WorkerReportGroup({
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   teamPeers?: readonly WorkerDisplayCandidate[];
 }) {
-  const workerDisplayNames = useWorkerDisplayNames();
   const copy = workerReportCopy(locale);
   const sorted = useMemo(() => sortWorkerReportEntries(entries), [entries]);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
@@ -578,6 +744,7 @@ export function WorkerReportGroup({
   if (sorted.length === 1) {
     return (
       <WorkerReportCard
+        key={sorted[0].key}
         entry={sorted[0]}
         omittedDetails={omittedDetails}
         locale={locale}
@@ -662,108 +829,27 @@ export function WorkerReportGroup({
 
       <div className="divide-y divide-border/55">
         {sorted.map((entry) => {
-          const { part } = entry;
-          const resolved = resolveWorkerDisplayName(
-            workerDisplayNames,
-            {
-              sessionId: part.workerSessionId,
-              recordedName: part.workerName,
-              roleLabel: part.workerRoleLabel,
-            },
-            batchPeers,
-            { scope: "batch" },
-          );
           const open = isRowOpen(entry);
-          const { badge, tone, actionKind } = workerReportBadgeAndTone(part, locale);
-          const summary = workerReportSummaryText(part, locale);
-          const preview = firstLinePreview(part, locale);
-          const duration = formatWorkerReportDuration(part.durationMs, locale);
-          const clock = formatWorkerReportClock(part.occurredAt, locale);
-          const trailingMeta = duration ?? clock;
-          const rowHighlight = part.requiresUser ? "bg-amber-500/[0.045]" : "";
           return (
-            <div
+            <WorkerReportGroupRow
               key={entry.key}
-              data-event-id={entry.eventId}
-              data-worker-report={entry.reportId}
-              data-worker-report-item={part.kind}
-              className={`border-l-[3px] ${leftAccentStyles[tone]} ${rowHighlight}`}
-            >
-              <div className="flex items-center gap-2 px-3.5 py-2.5">
-                <button
-                  type="button"
-                  aria-expanded={open}
-                  onClick={() => setExpandedRows((current) => ({ ...current, [entry.key]: !open }))}
-                  className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
-                >
-                  <WorkerAgentBadge agent={part.agent} agentMark={agentMark} />
-                  <WorkerNameLabel resolved={resolved} />
-                  {resolved.roleLabel && (
-                    <span
-                      data-worker-role-label=""
-                      className="inline-flex max-w-44 shrink-0 items-center truncate rounded-md border border-border/70 bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
-                    >
-                      {resolved.roleLabel}
-                    </span>
-                  )}
-                  <span
-                    className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${badgeStyles[tone]}`}
-                  >
-                    {badge}
-                  </span>
-                  {!open && preview && (
-                    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                      {preview}
-                    </span>
-                  )}
-                  {trailingMeta && (
-                    <span className="ml-auto shrink-0 text-[11.5px] tabular-nums text-muted-foreground">
-                      {trailingMeta}
-                    </span>
-                  )}
-                  <ChevronRight
-                    aria-hidden="true"
-                    className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`}
-                  />
-                </button>
-                {(part.requiresUser || open) && (
-                  <WorkerActionButton
-                    actionKind={actionKind}
-                    sessionId={part.workerSessionId}
-                    locale={locale}
-                    onOpenSession={onOpenSession}
-                  />
-                )}
-              </div>
-              {open && (
-                <div className="flex flex-col gap-2.5 px-3.5 pb-3 pt-0.5 pl-10">
-                  {summary && (
-                    <p className="m-0 text-[13px] leading-5 text-foreground/90">{summary}</p>
-                  )}
-                  {part.waitingItems && part.waitingItems.length > 0 && (
-                    <WaitingItemsPreview
-                      items={part.waitingItems}
-                      locale={locale}
-                      urgent={part.requiresUser}
-                    />
-                  )}
-                  {part.reply?.trim() && (
-                    <WorkerReplyBody
-                      reply={part.reply}
-                      truncated={part.replyTruncated}
-                      locale={locale}
-                      expanded={expandedReplies[entry.key] === true}
-                      onToggleExpand={() =>
-                        setExpandedReplies((current) => ({
-                          ...current,
-                          [entry.key]: !current[entry.key],
-                        }))
-                      }
-                    />
-                  )}
-                </div>
-              )}
-            </div>
+              entry={entry}
+              open={open}
+              replyExpanded={expandedReplies[entry.key] === true}
+              locale={locale}
+              agentMark={agentMark}
+              onOpenSession={onOpenSession}
+              batchPeers={batchPeers}
+              onToggleOpen={() =>
+                setExpandedRows((current) => ({ ...current, [entry.key]: !open }))
+              }
+              onToggleReplyExpanded={() =>
+                setExpandedReplies((current) => ({
+                  ...current,
+                  [entry.key]: !current[entry.key],
+                }))
+              }
+            />
           );
         })}
       </div>

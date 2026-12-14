@@ -595,14 +595,20 @@ function MessageBlock({
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
-            <WorkerReportGroup
-              entries={entries}
-              omittedDetails={omittedDetails}
-              locale={locale}
-              agentMark={agentMark}
-              onOpenSession={onOpenSession}
-              teamPeers={reportPeers}
-            />
+            <MessageRenderBoundary
+              errorContent={
+                <PlainTextMessage text="" locale={locale} eventId={message.events[0]?.id} />
+              }
+            >
+              <WorkerReportGroup
+                entries={entries}
+                omittedDetails={omittedDetails}
+                locale={locale}
+                agentMark={agentMark}
+                onOpenSession={onOpenSession}
+                teamPeers={reportPeers}
+              />
+            </MessageRenderBoundary>
           </div>
         </article>
       );

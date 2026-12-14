@@ -1422,7 +1422,9 @@ describe("SessionDirectory", () => {
     const fifth = screen.getByRole("button", { name: /^Root 5/ });
     const selected = screen.getByRole("button", { name: /^Root 8/ });
     expect(selected).toHaveAttribute("draggable", "false");
+    act(() => fifth.focus());
     fireEvent.keyDown(fifth, { altKey: true, key: "ArrowDown" });
+    expect(fifth).toHaveFocus();
     dragEntry(fifth, selected, true);
     expect(useSessionViewStore.getState().sessionOrder).toEqual({});
     fireEvent.keyDown(fifth, { altKey: true, key: "ArrowUp" });
@@ -1439,6 +1441,39 @@ describe("SessionDirectory", () => {
     act(() => useSessionViewStore.getState().setUnreadOnly(true));
     expect(container.querySelectorAll(".session-directory-row")).toHaveLength(8);
     expect(screen.queryByRole("button", { name: /^Show more/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps pending and running signals on Show more even in a manually ordered group", () => {
+    const rows = Array.from({ length: 7 }, (_, index) => ({
+      ...first,
+      id: "row-" + index,
+      title: "Row " + index,
+    }));
+    hub.sessions = rows;
+    hub.selected = rows[0];
+    useSessionViewStore.setState({
+      sessionOrder: { [first.workspace_id]: rows.map((row) => row.id) },
+    });
+    const { rerender } = render(<SessionDirectory />);
+    const copy = sessionContinuationCopy("en-US");
+    for (const [status, label] of [
+      ["running", copy.groupRunning(1)],
+      ["awaiting-approval", copy.groupWaiting(1)],
+    ] as const) {
+      hub.sessions = [
+        ...rows.slice(0, 6),
+        {
+          ...rows[6],
+          updated_at: "2026-12-14",
+          continuation: { status, executionLocation: "agentkib" },
+        },
+      ];
+      rerender(<SessionDirectory />);
+      expect(screen.getByRole("button", { name: /^Show more/ })).toHaveAccessibleName(
+        "Show more, " + label,
+      );
+      expect(screen.queryByRole("button", { name: /^Row 6/ })).toBeNull();
+    }
   });
 
   it("keeps a focused row visible when an incoming session pushes it past five", () => {
@@ -2058,6 +2093,16 @@ describe("SessionDirectory", () => {
       workspaceOrder: workspaces.map(({ id }) => id),
       sessionOrder: { [workspaces[0].id]: [first.id] },
     });
+    fireEvent.contextMenu(repositoryHeading);
+    const reset = screen.getByRole("menuitem", { name: "Reset to activity order" });
+    expect(screen.getAllByRole("menuitem")).toEqual([reset]);
+    fireEvent.click(reset);
+    expect(useSessionViewStore.getState().sessionOrder).toEqual({ [workspaces[0].id]: [first.id] });
+    expect(
+      repositoryHeading
+        .closest(".session-workspace-row")
+        ?.querySelector("[data-workspace-menu-trigger]"),
+    ).toBeNull();
     expect(JSON.stringify(Object.entries(localStorage))).not.toContain(host);
   });
 
@@ -2311,6 +2356,79 @@ describe("SessionDirectory", () => {
       delete (window as { desktopConversation?: unknown }).desktopConversation;
     }
   });
+
+  it("resets only the chosen group to activity order and allows reordering it again", async () => {
+    const user = userEvent.setup();
+    const a = { ...first, updated_at: "2026-12-10" };
+    const b = { ...first, id: "b", title: "Older", updated_at: "2026-12-09" };
+    const pin = { ...first, id: "pin", title: "Pinned", pinned: true, updated_at: "2026-12-08" };
+    hub.sessions = [a, b, pin, second];
+    const other = {
+      [second.workspace_id]: [second.id],
+      [SESSION_COLLECTIONS.projectless]: ["x", "y"],
+    };
+    const workspaceOrder = [second.workspace_id, first.workspace_id];
+    useSessionViewStore.setState({ sessionOrder: other, workspaceOrder });
+    const { container } = render(<SessionDirectory />);
+    const ids = () =>
+      Array.from(container.querySelectorAll('[data-directory-anchor^="session:"]'), (el) =>
+        el.getAttribute("data-directory-anchor")!.slice(8),
+      );
+    const move = () =>
+      dragEntry(
+        screen.getByRole("button", { name: /^Older/ }),
+        screen.getByRole("button", { name: /^Check sidebar/ }),
+      );
+    const menuButton = () =>
+      container.querySelector<HTMLElement>('[data-workspace-menu-trigger="workspace-a"]')!;
+    const reset = { name: "Reset to activity order" };
+    expect(ids()).toEqual([second.id, pin.id, a.id, b.id]);
+    move();
+    expect(ids()).toEqual([second.id, pin.id, b.id, a.id]);
+    fireEvent.contextMenu(workspaceHeading(workspaces[0]));
+    await user.click(await screen.findByRole("menuitem", reset));
+    expect(ids()).toEqual([second.id, pin.id, a.id, b.id]);
+    expect(useSessionViewStore.getState().sessionOrder).toEqual(other);
+    expect(useSessionViewStore.getState().workspaceOrder).toEqual(workspaceOrder);
+    await user.click(menuButton());
+    expect(await screen.findByRole("menu")).toBeVisible();
+    expect(screen.queryByRole("menuitem", reset)).toBeNull();
+    await user.keyboard("{Escape}");
+    move();
+    expect(ids()).toEqual([second.id, pin.id, b.id, a.id]);
+  });
+
+  it.each([
+    ["en-US", "Reset to activity order"],
+    ["zh-CN", "恢复按活动排序"],
+    ["zh-Hant", "恢復依活動排序"],
+    ["ja-JP", "アクティビティ順に戻す"],
+  ] as const)(
+    "only offers reset for a manually ordered collection in %s",
+    async (locale, label) => {
+      await initializeI18n(locale);
+      const user = userEvent.setup();
+      const id = SESSION_COLLECTIONS.projectless;
+      const a = { ...first, workspace_id: id };
+      const b = { ...second, workspace_id: id };
+      hub.sessions = [a, b];
+      hub.selected = a;
+      hub.workspaces = [{ ...workspaces[0], id, name: "Projectless", path: "" }];
+      useSessionViewStore.setState({ collections: true });
+      const { container } = render(<SessionDirectory />);
+      const trigger = () => container.querySelector<HTMLElement>("[data-workspace-menu-trigger]");
+      expect(trigger()).toBeNull();
+      const buttons = container.querySelectorAll(".session-directory-row button[draggable=true]");
+      dragEntry(buttons[1], buttons[0]);
+      expect(useSessionViewStore.getState().sessionOrder[id]).toEqual([b.id, a.id]);
+      await user.click(trigger()!);
+      const menu = await screen.findByRole("menu");
+      expect(within(menu).getAllByRole("menuitem")).toHaveLength(1);
+      await user.click(within(menu).getByRole("menuitem", { name: label }));
+      expect(trigger()).toBeNull();
+      expect(useSessionViewStore.getState().sessionOrder).toEqual({});
+    },
+  );
 
   it("exposes a project folder menu only for local workspaces without toggling collapse", async () => {
     const user = userEvent.setup();

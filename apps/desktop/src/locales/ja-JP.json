@@ -261,6 +261,7 @@
   "sessions.localHistory": "ローカル履歴",
   "sessions.directory": "会話一覧",
   "sessions.filters": "絞り込み",
+  "sessions.resetActivityOrder": "アクティビティ順に戻す",
   "sessions.reorderHint": "項目の順序を変更するには、項目にフォーカスして Alt と上または下矢印キーを押します。",
   "sessions.search": "会話・ワークスペースを検索",
   "sessions.allAgents": "すべての Agent",

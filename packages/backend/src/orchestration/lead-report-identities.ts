@@ -1,5 +1,5 @@
 import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
-import { readWorkerReportMessageIds } from "../worker-report-ledger";
+import { reportViewIds } from "../worker-report-ledger";
 import { createHash } from "node:crypto";
 
 function derivedReportId(id: string, scope: string): string {
@@ -50,7 +50,7 @@ export function leadReportDispatchOptions(
     {
       requestId,
       ...(report.kind === "lead-briefing" && { independent: true }),
-      reportIds: readWorkerReportMessageIds(dataDir, lead.sessionId, requestId, report.text),
+      reportIds: reportViewIds(dataDir, lead.sessionId, requestId, report),
     },
   ];
 }

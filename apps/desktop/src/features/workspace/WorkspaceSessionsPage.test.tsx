@@ -905,7 +905,13 @@ describe("WorkspaceSessionsPage", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText("No readable messages")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+    vi.useFakeTimers();
+    expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    fireEvent.wheel(screen.getByText(/No displayable records/).closest('[tabindex="0"]')!, {
+      deltaY: -80,
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    vi.useRealTimers();
     expect(await screen.findByText("History changed")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText("Latest after retry")).toBeTruthy();

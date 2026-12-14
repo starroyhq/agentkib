@@ -7,10 +7,12 @@ import {
 } from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "./interaction-model";
 import { LoadingSkeleton } from "./loading-feedback";
 import { SessionTranscript } from "./session-transcript";
+import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
+import { useTopHistoryPaging } from "./use-top-history-paging";
 
 const historyCopy = {
   "zh-CN": {
@@ -205,8 +207,34 @@ export function SessionActivityHistory({
     };
   }, [read]);
 
+  const viewportRef = useRef<HTMLElement>(null);
+  const anchor = useRef<{ base: ActivityPage; restore: () => void } | undefined>(undefined);
+  useLayoutEffect(() => {
+    const pending = anchor.current;
+    if (!pending || loading) return;
+    anchor.current = undefined;
+    if (page && page !== pending.base) pending.restore();
+  }, [loading, page]);
+  useTopHistoryPaging({
+    viewportRef,
+    sessionKey: JSON.stringify([sessionId, childId]),
+    cursor: page?.next_cursor,
+    loading,
+    loadEarlier: () => {
+      const viewport = viewportRef.current;
+      if (!page || !viewport) return;
+      anchor.current = { base: page, restore: captureHistoryScrollAnchor(viewport) };
+      return read(page);
+    },
+  });
+
   return (
-    <section aria-label={title} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+    <section
+      aria-label={title}
+      ref={viewportRef}
+      tabIndex={0}
+      className="min-h-0 min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]"
+    >
       <div className="min-w-0 space-y-3 px-3 py-3">
         {loading && !page && <LoadingSkeleton label={copy.loading} />}
         {current?.error && (
@@ -234,7 +262,6 @@ export function SessionActivityHistory({
             hasEarlier={!!page.next_cursor}
             loadingEarlier={loading}
             earlierLabel={copy.earlier}
-            onLoadEarlier={() => read(page)}
           />
         )}
         {page && !page.events.length && !page.next_cursor && (

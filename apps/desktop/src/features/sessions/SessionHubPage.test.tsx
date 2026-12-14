@@ -173,6 +173,7 @@ describe("SessionHubPage", () => {
   afterEach(() => {
     cleanup();
     delete window.desktopConversation;
+    vi.useRealTimers();
   });
 
   it("explains rejected records in the directory without reading a transcript", () => {
@@ -568,7 +569,7 @@ describe("SessionHubPage", () => {
       warnings: ["TRANSCRIPT_SCAN_BUDGET"],
       next_cursor: "older",
     });
-    render(sessionSurface());
+    const { container } = render(sessionSurface());
     expect(
       await screen.findByText(
         "No displayable records in this window. Continue loading earlier records.",
@@ -578,7 +579,11 @@ describe("SessionHubPage", () => {
     fireEvent.click(screen.getByText("Session details"));
     expect(screen.queryByText(/Initially loads up to 50 latest records/)).not.toBeInTheDocument();
     expect(screen.queryByText("No readable messages")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Load earlier records" }));
+    vi.useFakeTimers();
+    expect(screen.queryByRole("button", { name: "Load earlier records" })).toBeNull();
+    fireEvent.keyDown(container.querySelector(".session-hub-body")!, { key: "PageUp" });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    vi.useRealTimers();
     expect(await screen.findByText("Saved theme review")).toBeVisible();
     expect(api.sessionEvents).toHaveBeenLastCalledWith(readable.id, "older");
   });
@@ -781,7 +786,12 @@ describe("SessionHubPage", () => {
         } as DOMRect;
       });
     try {
-      fireEvent.click(screen.getByRole("button", { name: "Load earlier records" }));
+      vi.useFakeTimers();
+      fireEvent.wheel(scroller, { deltaY: -80 });
+      scroller.scrollTop = 0;
+      fireEvent.scroll(scroller);
+      await act(async () => vi.advanceTimersByTimeAsync(180));
+      expect(api.sessionEvents).toHaveBeenCalledTimes(2);
       anchorTop = 260;
       await act(async () =>
         finish({
@@ -797,7 +807,7 @@ describe("SessionHubPage", () => {
           warnings: [],
         }),
       );
-      expect(scroller.scrollTop).toBe(240);
+      expect(scroller.scrollTop).toBe(160);
       hub = { ...hub, selected: archived };
       rerender(sessionSurface());
       expect(scroller.scrollTop).toBe(0);

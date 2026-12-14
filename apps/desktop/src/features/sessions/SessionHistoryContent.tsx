@@ -4,7 +4,9 @@ import { ArrowUpRight, ChevronRight, Clock, FileText, GitBranch } from "lucide-r
 import {
   EmbeddedSessionLoading,
   useDelayedBusy,
+  useTopHistoryPaging,
   useUserTodoSourceJump,
+  useUserTodos,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -51,6 +53,15 @@ export function SessionHistoryContent({
     paginationReady: history.paginationReady,
     loadingEarlier: history.loadingEarlier,
     loadEarlier,
+  });
+  const todos = useUserTodos();
+  useTopHistoryPaging({
+    viewportRef,
+    sessionKey,
+    cursor: history.nextCursor,
+    loading: history.loading || history.loadingEarlier || !history.paginationReady,
+    loadEarlier,
+    ignoreScroll: () => todos?.sourceJump?.sessionId === selected.id && !!todos.sourceJump.turnId,
   });
   const selectedSources = sessionSourceDetails(selected, hub.sessions, tr, formatDateTime);
   return (

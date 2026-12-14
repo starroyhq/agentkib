@@ -105,33 +105,6 @@
   background: var(--foreground);
 }
 
-.session-index-earlier {
-  display: flex;
-  width: 36px;
-  height: 22px;
-  flex: none;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  gap: 4px;
-  padding-left: 2px;
-  border-radius: 3px;
-}
-
-.session-index-earlier span {
-  width: 2.5px;
-  height: 2.5px;
-  border-radius: 999px;
-  background: var(--muted-foreground);
-}
-
-.session-index-earlier span:nth-child(1) {
-  opacity: 0.4;
-}
-.session-index-earlier span:nth-child(2) {
-  opacity: 0.68;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .session-index {
     animation: none;

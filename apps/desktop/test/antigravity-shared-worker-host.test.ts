@@ -63,7 +63,10 @@ import {
   readManagedBinding,
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
-import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import {
+  AntigravityWriter,
+  antigravityWriterPresent,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import {
@@ -1802,66 +1805,92 @@ function sendDuringSharedReload(
   );
 }
 
-it("refuses a full owner before detaching the idle Worker that needs reload", async () => {
-  const f = fixture();
-  const target = await f.create();
-  await f.finishTurn(target.sessionId);
-  const a = await f.create();
-  const b = await f.create();
-  f.appendTrajectory(f.nativeId(target.sessionId));
-  const live = await f.live(target.sessionId);
-  const before = f.writes.length;
-  const request = {
-    operation: "send",
-    sessionId: target.sessionId,
-    requestId: randomUUID(),
-    deviceId,
-    runtimeBootId: live.runtimeBootId,
-    expectedRevision: live.revision,
-    experimentalEnabled: true,
-    text: "Do not reload while both neighbors run",
-  };
-  const entered = Promise.withResolvers<void>();
-  const prompt = AntigravityAcp.prototype.prompt;
-  const observe = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
-    this: AntigravityAcp,
-    ...args
-  ) {
-    const pending = prompt.apply(this, args);
-    entered.resolve();
-    return pending;
-  });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    const send = f.web.managedControl(request);
-    if (await Promise.race([entered.promise.then(() => true), send.then(() => false)]))
-      await vi.advanceTimersByTimeAsync(20_001);
-    const refusal = await send;
-    expect(refusal).toMatchObject({
+it.each(["running", "mixed", "approval"] as const)(
+  "rejects a full owner before detaching the idle Worker or spending its recovery budget (%s)",
+  async (occupancy) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture has no binding");
+    const readAttempts = () =>
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status));
+    const a = await f.create();
+    const b = await f.create();
+    if (occupancy !== "running") await f.awaitApproval(b.sessionId, 901n);
+    if (occupancy === "approval") await f.awaitApproval(a.sessionId, 902n);
+    const nativeId = f.nativeId(sessionId);
+    const before = f.writes.length;
+    const live = await f.live(sessionId);
+    const request = {
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Do not reload while both neighbors occupy the slots",
+    };
+    const dispatch = (value: typeof request) =>
+      f.web.managedControl(value, false, { delegated: true });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      f.appendTrajectory(nativeId);
+      request.requestId = randomUUID();
+      await expect(dispatch(request)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "antigravity-capacity-busy",
+      });
+      expect(f.writes.slice(before)).toEqual([]);
+      expect(readAttempts()).toEqual([]);
+    }
+    expect(await f.live(a.sessionId)).toMatchObject({
+      status: occupancy === "approval" ? "waiting-approval" : "running",
+    });
+    expect(await f.live(b.sessionId)).toMatchObject({
+      status: occupancy === "running" ? "running" : "waiting-approval",
+    });
+    if (occupancy !== "running") {
+      const approval = await f.live(b.sessionId);
+      await expect(
+        f.web.managedControl({
+          operation: "approve",
+          sessionId: b.sessionId,
+          requestId: randomUUID(),
+          runtimeBootId: approval.runtimeBootId,
+          expectedRevision: approval.revision,
+          turnId: approval.turnId,
+          approvalId: "901",
+          decision: "deny",
+          experimentalEnabled: true,
+          deviceId,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    }
+    await f.finishTurn(b.sessionId);
+    const afterRelease = f.writes.length;
+    await expect(dispatch(request)).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
       reason: "antigravity-capacity-busy",
     });
-    expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
-    expect(await f.live(b.sessionId)).toMatchObject({ status: "running" });
-    expect(f.writes.slice(before)).toEqual([]);
-    await f.finishTurn(b.sessionId);
-    await expect(f.web.managedControl(request)).resolves.toEqual(refusal);
-    expect(f.writes.slice(before)).toEqual([]);
-    await expect(
-      f.web.managedControl({ ...request, requestId: randomUUID() }),
-    ).resolves.toMatchObject({ accepted: true });
+    expect(f.writes.slice(afterRelease)).toEqual([]);
+    await expect(dispatch({ ...request, requestId: randomUUID() })).resolves.toMatchObject({
+      accepted: true,
+    });
     expect(
       f.writes
-        .slice(before)
+        .slice(afterRelease)
         .filter(({ method }) => method !== "session/set_config_option")
         .map(({ method }) => method),
     ).toEqual(["session/close", "session/resume", "session/prompt"]);
-  } finally {
-    observe.mockRestore();
-    vi.useRealTimers();
-  }
-});
+    expect(readAttempts()).toEqual(["confirmed"]);
+    await f.finishTurn(sessionId);
+  },
+);
 
 it("reloads the same shared database after the old reference flushes on close", async () => {
   const f = fixture();
@@ -2133,6 +2162,78 @@ it.each([
       return;
     }
     await f.finishTurn(sessionId);
+  },
+);
+
+it.each([
+  ["history", "close", false],
+  ["shutdown", "close", false],
+  ["delete", "close", false],
+  ["history", "resume", false],
+  ["shutdown", "resume", false],
+  ["delete", "resume", false],
+  ["delete", "resume", true],
+] as const)(
+  "keeps %s fenced after unconfirmed %s (group exit confirmed: %s)",
+  async (action, pending, exited) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture has no binding");
+    const progress = () =>
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status));
+    f.appendTrajectory(f.nativeId(sessionId));
+    const start = f.writes.length;
+    const writes = () => f.writes.slice(start).map(({ method }) => method);
+    if (pending === "close") f.onNextClose(() => false);
+    else f.skipNextResumeReply();
+    const firstFrames =
+      pending === "close" ? ["session/close"] : ["session/close", "session/resume"];
+    await expect(
+      sendDuringSharedReload(f, sessionId, await f.live(sessionId)),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(progress()).toEqual(["unknown"]);
+    expect(writes()).toEqual(firstFrames);
+    if (exited) expect(f.confirmExit()).toBe(true);
+    if (action === "history") {
+      await expect(
+        readSessionHistory(() => f.readers.events({ sessionId, limit: 10 })),
+      ).rejects.toThrow("history-read-failed");
+    } else if (action === "delete") {
+      const live = await f.live(sessionId);
+      const requestId = randomUUID();
+      await expect(
+        f.web.antigravitySessionProvider().managedDelete!({
+          operation: "delete",
+          sessionId,
+          requestId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          deviceId,
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
+      expect(f.receipt(requestId)).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "control-outcome-unconfirmed" },
+      });
+    } else {
+      f.web.prepareAntigravityUpgrade();
+      await f.web.closeAsync();
+    }
+    expect(writes()).toEqual(firstFrames);
+    expect(progress()).toEqual(["unknown"]);
+    expect(f.binding(sessionId)).toEqual(binding);
   },
 );
 
@@ -2466,6 +2567,69 @@ it("checks the original database identity before closing an idle shared referenc
     reason: "session-open-elsewhere",
   });
   expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("refuses a cold Worker while the writer process listing is truncated", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  expect(f.confirmExit()).toBe(true);
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockRestore();
+  const platform = vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  const run = Commands.prototype.run;
+  let truncated = true;
+  const processList = vi.spyOn(Commands.prototype, "run").mockImplementation(function (
+    this: Commands,
+    ...args: Parameters<typeof run>
+  ) {
+    if (args[0] !== "/bin/ps") return run.apply(this, args);
+    return Promise.resolve({
+      bytes: Buffer.from("1 0 /sbin/launchd\n"),
+      error: "",
+      exitCode: 0,
+      success: true,
+      truncated,
+    });
+  });
+  const start = f.writes.length;
+  const eligibility = async () =>
+    f.web.antigravityWorkerRefusal(sessionId, await f.web.projectAgentWorkerSendLive(sessionId));
+  try {
+    await expect(eligibility()).resolves.toBe("session-unavailable");
+    expect(f.launches()).toBe(1);
+    expect(f.writes.slice(start)).toEqual([]);
+
+    await expect(
+      readSessionHistory(() => f.readers.events({ sessionId, limit: 10 })),
+    ).resolves.toMatchObject({
+      events: [{ kind: "agent-message", content: "Stored shared reply" }],
+    });
+    expect(f.launches()).toBe(2);
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+      "initialize",
+      "session/load",
+      "session/close",
+    ]);
+    await expect(eligibility()).resolves.toBe("session-unavailable");
+    expect(f.writes.slice(start)).toHaveLength(3);
+
+    truncated = false;
+    await expect(eligibility()).resolves.toBeNull();
+    await expect(
+      sendDuringSharedReload(f, sessionId, await f.live(sessionId)),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(
+      f.writes
+        .slice(start + 3)
+        .map(({ method }) => method)
+        .filter((method) => method !== "session/set_config_option"),
+    ).toEqual(["session/resume", "session/prompt"]);
+    expect(f.launches()).toBe(2);
+    await f.finishTurn(sessionId);
+  } finally {
+    processList.mockRestore();
+    platform.mockRestore();
+  }
 });
 
 it("permits the App and positively identified orphan only for shared-storage writers", () => {

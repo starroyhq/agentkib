@@ -25,6 +25,7 @@ import type { BackendStore } from "../../store";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import { bindingWorkspace, eligibleAntigravityBinding } from "./binding-catalog";
+import { hasPendingAntigravityMaintenance } from "./recovery-progress";
 import { acquireAntigravitySessionLease, waitForAntigravityExit } from "./session-lease";
 import type { AntigravityRunnerRecord } from "./session-target";
 
@@ -86,6 +87,7 @@ export class AntigravityBindingDeletion {
   constructor(
     private readonly host: {
       dataDir: string;
+      environment: NodeJS.ProcessEnv;
       store: BackendStore;
       runtimeBootId: string;
       forgetSession(id: string): void;
@@ -144,11 +146,15 @@ export class AntigravityBindingDeletion {
       return binding;
   }
 
-  #hasBlockingReceipt(binding: ManagedBinding, except?: string) {
-    return readPendingManagedCommands(this.host.dataDir, binding.sessionId).some(
-      (command) =>
-        command.requestId !== except &&
-        !interruptedDelete(command, binding, this.host.runtimeBootId),
+  #hasUnconfirmedOperation(binding: ManagedBinding, except?: string) {
+    // The runner reference may already be gone while its original close or resume is unresolved.
+    return (
+      hasPendingAntigravityMaintenance(this.host, binding) ||
+      readPendingManagedCommands(this.host.dataDir, binding.sessionId).some(
+        (command) =>
+          command.requestId !== except &&
+          !interruptedDelete(command, binding, this.host.runtimeBootId),
+      )
     );
   }
 
@@ -225,7 +231,7 @@ export class AntigravityBindingDeletion {
         workerHasUnsettledWork(this.host.dataDir, id)
       )
         return { available: false, reason: "session-busy" };
-      if (this.#hasBlockingReceipt(binding))
+      if (this.#hasUnconfirmedOperation(binding))
         return { available: false, reason: "control-outcome-unconfirmed" };
       return { available: true };
     } catch {
@@ -284,7 +290,7 @@ export class AntigravityBindingDeletion {
         const binding = this.#binding(sessionId);
         if (!binding || binding.workspaceId !== workspaceId)
           throw new AcpUndispatchedError("session-unavailable");
-        if (this.#hasBlockingReceipt(binding, requestId))
+        if (this.#hasUnconfirmedOperation(binding, requestId))
           throw new AcpUndispatchedError("control-outcome-unconfirmed");
         return binding;
       };

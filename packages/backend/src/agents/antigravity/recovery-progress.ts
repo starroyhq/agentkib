@@ -34,22 +34,31 @@ function scopeFor(binding: NonNullable<AntigravityTarget["binding"]>, authBase: 
   };
 }
 
-export function hasPendingAntigravityRecovery(
-  host: RecoveryHost,
-  target: Pick<AntigravityTarget, "binding">,
-) {
-  const { binding } = target;
-  if (binding?.storageScope !== "shared-slot" || !binding.slotId) return false;
+export function hasPendingAntigravityMaintenance(
+  host: Pick<RecoveryHost, "dataDir" | "environment">,
+  binding: ManagedBinding,
+): boolean {
+  if (binding.storageScope !== "shared-slot" || !binding.slotId) return false;
   try {
     const authBase = canonicalize(path.join(userHome(host.environment), ".gemini"));
-    return (
-      new AntigravityRecoveryLedger(host.dataDir).pendingForBinding(scopeFor(binding, authBase)) ||
-      hasUnaccountedAntigravityWork(host, target)
+    return new AntigravityRecoveryLedger(host.dataDir).pendingForBinding(
+      scopeFor(binding, authBase),
     );
   } catch {
     // A read failure is an unavailable proof, not an empty recovery record.
     return true;
   }
+}
+
+export function hasPendingAntigravityRecovery(
+  host: RecoveryHost,
+  target: Pick<AntigravityTarget, "binding">,
+): boolean {
+  const { binding } = target;
+  if (binding?.storageScope !== "shared-slot" || !binding.slotId) return false;
+  return (
+    hasPendingAntigravityMaintenance(host, binding) || hasUnaccountedAntigravityWork(host, target)
+  );
 }
 
 export function antigravitySettingsAttachGuard(

@@ -642,6 +642,70 @@ function fixture(
 describe("Codex Worker terminal evidence", () => {
   const end = Date.parse("2026-12-01T10:00:59Z");
 
+  it.each(["thread/queue/start", "turn/start"])(
+    "retains the hosted %s reply start without a separate start notification",
+    async (rpc) => {
+      const f = fixture();
+      f.setServerUserAgent(rpc === "turn/start" ? "agentkib/0.147.0" : "agentkib/0.167.0");
+      if (rpc === "turn/start") f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      for (const text of ["Inverted clock", "Valid clock"])
+        expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+      const writer = f.servers.at(-1)!;
+      writer.complete();
+      const firstEnd = Math.floor(Date.now() / 1000) - 2;
+      const ended = vi.fn();
+      f.web.observeLanes({ turnEnded: ended, waiting: () => {} });
+      for (const offset of [0, 2]) {
+        const [row] = await provider.ownerWaitScheduleList();
+        expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+        const { itemId, requestId, deviceId } = row!.next!;
+        const request = {
+          agent: "codex",
+          hostQueue: true,
+          sessionId: row!.sessionId,
+          runtimeBootId: row!.runtimeBootId,
+          expectedRevision: row!.revision,
+          itemId,
+          requestId,
+          deviceId,
+        };
+        const permit = await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-prepare",
+        });
+        expect(permit).toMatchObject({ accepted: true });
+        const turn = { id: "host-turn-" + offset, status: "inProgress", startedAt: firstEnd + 1 };
+        f.intercept((method) => (method === rpc ? { turn } : undefined));
+        expect(
+          await provider.ownerWaitSchedule({
+            ...request,
+            operation: "schedule-dispatch",
+            permitId: permit.permitId,
+          }),
+        ).toMatchObject({ accepted: true });
+        const signal = Promise.withResolvers<unknown[]>();
+        ended.mockImplementation((...args: unknown[]) => {
+          if (args[1] === turn.id) signal.resolve(args);
+        });
+        writer.complete({ id: turn.id, completedAt: firstEnd + offset });
+        const args = await signal.promise;
+        expect(args[8]).toEqual(
+          offset === 0
+            ? undefined
+            : {
+                turnId: turn.id,
+                outcome: "completed",
+                source: "native",
+                atMs: (firstEnd + 2) * 1000,
+                precisionMs: 1000,
+              },
+        );
+      }
+    },
+  );
+
   it("keeps the native end separate from dispatch time when a verified terminal arrives late", async () => {
     const f = fixture(true);
     const signal = Promise.withResolvers<unknown[]>();

@@ -170,6 +170,25 @@ describe("Codex managed Worker completion verification", () => {
     expect(worker.persist).toHaveBeenCalledTimes(1);
   });
 
+  it("fixes a first live observation to the assigned turn before persistence", async () => {
+    const worker = await workerFixture(() => "original");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1500);
+    try {
+      worker.persist.mockImplementation(() => clock.mockReturnValue(4000));
+      worker.notify("turn/completed", { id: "turn-one", status: "completed" });
+      await worker.bridge.flush();
+      expect(worker.onApplied.mock.calls[0]![1].terminalClock).toEqual({
+        turnId: "turn-one",
+        outcome: "completed",
+        source: "observed",
+        precisionMs: 1,
+        atMs: 1500,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("does not select a clock from conflicting terminal notifications already in the bridge", async () => {
     const worker = await workerFixture();
     const turn = { ...completed, completedAt: Math.floor(completed.completedAt) };

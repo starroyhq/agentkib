@@ -3,7 +3,12 @@ import type { LeadTurnOrigin } from "../../lead-turn-origin";
 import type { LeadRegistry } from "../../orchestration-registry";
 import type { OrchestrationService } from "../../orchestration-service";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
-import { nativeEndClock, terminalOwnerKey, type TerminalClock } from "../../sessions/event-clock";
+import {
+  nativeEndClock,
+  terminalConflicts,
+  terminalOwnerKey,
+  type TerminalClock,
+} from "../../sessions/event-clock";
 import type { DshBridge } from "./dsh-bridge";
 
 /**
@@ -290,12 +295,10 @@ export class DshLaneWatch {
           return;
         }
         const { outcome, startedAt, endedAt } = turn;
-        if (!outcome || matches.some((item) => item.outcome !== outcome)) return;
-        const agree = matches.every(
-          (item) => item.startedAt === startedAt && item.endedAt === endedAt,
-        );
-        const started = agree ? dshTime(startedAt) : null;
-        const ended = agree ? dshTime(endedAt) : null;
+        const conflict = terminalConflicts(matches).get(turnId);
+        if (!outcome || conflict === "outcome") return;
+        const started = conflict ? null : dshTime(startedAt);
+        const ended = conflict ? null : dshTime(endedAt);
         const durationMs =
           started !== null && ended !== null && ended >= started ? ended - started : null;
         const clock =

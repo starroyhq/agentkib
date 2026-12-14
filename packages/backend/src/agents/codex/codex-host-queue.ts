@@ -325,7 +325,7 @@ export class CodexHostQueue {
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
-    onTurn: (turn: { id: string; status: unknown }) => void;
+    onTurn: (turn: { id: string; status: unknown; startedAt: unknown }) => void;
     idle: () => boolean;
   }) {
     if (!hasNativeQueue) {
@@ -346,7 +346,11 @@ export class CodexHostQueue {
       if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
         throw new Error("control-outcome-unconfirmed");
       attempt.started(response.turn.id);
-      onTurn({ id: response.turn.id, status: response.turn.status });
+      onTurn({
+        id: response.turn.id,
+        status: response.turn.status,
+        startedAt: response.turn.startedAt,
+      });
       return { accepted: true, controlOutcome: "accepted" };
     }
     await ensureCodexHostQueueSettings(session, nativeId, record, cwd, guard);
@@ -373,7 +377,7 @@ export class CodexHostQueue {
     });
     if (result.outcome === "accepted") {
       attempt.started(result.turnId);
-      onTurn({ id: result.turnId, status: result.turn.status });
+      onTurn({ id: result.turnId, status: result.turn.status, startedAt: result.turn.startedAt });
       return { accepted: true, controlOutcome: "accepted" };
     }
     if (result.outcome === "not-dispatched") {

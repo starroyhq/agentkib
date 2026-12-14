@@ -63,6 +63,32 @@ export function nativeEndClock(
   return clock;
 }
 
+type EndFrame = {
+  turnId: string;
+  outcome: string;
+  startedAt: string | null;
+  endedAt: string | null;
+};
+
+/** Compare terminal frames within one source read. An outcome conflict wins
+ * over a clock conflict regardless of the order in which frames arrived. */
+export function terminalConflicts(turns: readonly EndFrame[]) {
+  const first = new Map<string, EndFrame>();
+  const conflicts = new Map<string, "outcome" | "clock">();
+  for (const turn of turns) {
+    const id = turn.turnId;
+    const prior = first.get(id);
+    if (!prior) first.set(id, turn);
+    else if (prior.outcome !== turn.outcome) conflicts.set(id, "outcome");
+    else if (
+      !conflicts.has(id) &&
+      (prior.startedAt !== turn.startedAt || prior.endedAt !== turn.endedAt)
+    )
+      conflicts.set(id, "clock");
+  }
+  return conflicts;
+}
+
 export function terminalOwnerKey(
   owner:
     | {

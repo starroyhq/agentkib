@@ -6,22 +6,21 @@ import { MAX_REPORT_BYTES, type ReportDelivery, type ReportPart } from "../repor
 import { terminalOwnerKey, validEventClock, type TerminalClock } from "../sessions/event-clock";
 import { workerTurnCompleted } from "../worker-turn-reply";
 
-/** The control clock still governs quota, failure handling and the late-turn scan. */
-export function observedEnd(
+/** Only intake can distinguish a new live end from a delayed or invalidated
+ * callback. Receipt time still governs control, but proves no event order. */
+export function verifiedEnd(
   turnId: string,
   outcome: string,
   now: number,
-  controlTime?: number,
-  native?: TerminalClock,
+  clock?: TerminalClock,
 ): TerminalClock | undefined {
-  if (!workerTurnCompleted(outcome)) return;
-  if (native) {
-    if (native.turnId === turnId && native.outcome === outcome && validEventClock(native, now))
-      return native;
-    return;
-  }
-  if (controlTime === undefined)
-    return { turnId, outcome, atMs: now, precisionMs: 1, source: "observed" };
+  if (
+    workerTurnCompleted(outcome) &&
+    clock?.turnId === turnId &&
+    clock.outcome === outcome &&
+    validEventClock(clock, now)
+  )
+    return clock;
 }
 
 export function displayTerminalTime(

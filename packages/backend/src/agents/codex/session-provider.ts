@@ -785,7 +785,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           runner.state.lastTurnId !== turn.id &&
           turn.status === "inProgress"
         )
-          runner.bridge.acceptStartedTurn(turn.id, runner.state.revision);
+          runner.bridge.acceptStartedTurn(turn.id, runner.state.revision, turn.startedAt);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
           notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
         );

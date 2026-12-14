@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,20 @@ import {
   type LaneHost,
   OrchestrationService,
 } from "../../../packages/backend/src/orchestration-service";
+import type { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import {
+  notifyCodexCompletion,
+  verifyCodexWorkerCompletion,
+} from "../../../packages/backend/src/agents/codex/codex-worker-completion";
+import {
+  ManagedCodexEventBridge,
+  ManagedCodexState,
+} from "../../../packages/backend/src/agents/codex/managed-codex-state";
+import {
+  nativeEndClock,
+  terminalOwnerKey,
+} from "../../../packages/backend/src/sessions/event-clock";
+import type { LaneObserver } from "../../../packages/backend/src/sessions/lane-observer";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
 import { projectWorkerReports } from "../../../packages/backend/src/worker-report-ledger";
 
@@ -154,6 +169,188 @@ async function setup(workers: string[]) {
   return { service, liveA, assign, received, attempts, history, nativeId, lanes, bridge };
 }
 
+type Reports = Awaited<ReturnType<typeof setup>>;
+
+async function codexEnd(p: Reports, mode: string) {
+  const session = Object.assign(new EventEmitter(), { connected: true });
+  const threadId = "01234567-89ab-cdef-0123-456789abcdef";
+  const id = "turn-B";
+  const state = new ManagedCodexState({
+    id: workerB,
+    native_id: threadId,
+    workspace_id: "w",
+    workspace: "/fixture",
+  });
+  let owner = terminalOwnerKey(p.service.registry.leadOfLane(workerB));
+  const reports: Promise<void>[] = [];
+  const observer: LaneObserver = {
+    waiting: () => {},
+    turnEnded: (...args) => reports.push(p.service.laneTurnEnded(...args)),
+  };
+  const host = { observeLane: (notify: (o: LaneObserver) => void) => notify(observer) };
+  const bridge = new ManagedCodexEventBridge(
+    session as unknown as CodexAppServerSession,
+    state,
+    () => {
+      if (state.turnId === null && mode === "reassigned during write") owner = "replacement";
+    },
+    (raw, result) => {
+      const {
+        params: { turn },
+      } = raw as { params: { turn: Record<string, unknown> } };
+      if (turn.status === "inProgress") return;
+      notifyCodexCompletion(host, state, turn, { ...result, turnReply: "BetaResult" });
+    },
+    undefined,
+    () => owner,
+  );
+  session.emit("notification", {
+    method: "turn/started",
+    params: { threadId, turn: { id, status: "inProgress", startedAt: start / 1000 + 50 } },
+  });
+  await bridge.flush();
+  if (mode.startsWith("rollout")) {
+    await verifyCodexWorkerCompletion(
+      bridge,
+      () => true,
+      async () => {
+        if (mode === "rollout reassigned") owner = "replacement";
+        const turn = {
+          turnId: id,
+          startedAt: iso(50),
+          endedAt: iso(60),
+          outcome: "completed" as const,
+        };
+        if (mode === "rollout outcomes") return [turn, { ...turn, outcome: "failed" }];
+        return [{ ...turn, clockConflict: mode === "rollout conflict" ? true : undefined }];
+      },
+    );
+  } else {
+    const complete = (seconds?: number) =>
+      session.emit("notification", {
+        method: "turn/completed",
+        params: {
+          threadId,
+          turn: {
+            id,
+            status: "completed",
+            durationMs: 1000,
+            ...(seconds != null && { completedAt: start / 1000 + seconds }),
+          },
+        },
+      });
+    if (mode === "observed") complete();
+    else if (mode === "inverted") complete(49);
+    else if (mode === "future") complete(61);
+    else complete(60);
+    if (mode === "conflicting frames") complete(59);
+    await bridge.flush();
+  }
+  await Promise.all(reports);
+  expect(reports.length).toBeGreaterThan(0);
+}
+
+it.each([
+  "reassigned during write",
+  "rollout reassigned",
+  "rollout conflict",
+  "rollout outcomes",
+  "inverted",
+  "future",
+  "conflicting frames",
+  "legacy callback",
+])("keeps B before A when B has no terminal proof (%s)", async (mode) => {
+  const p = await setup([workerA, workerB]);
+  const observe = vi.spyOn(p.service.registry.reportOrder, "observe");
+  p.liveA();
+  await vi.advanceTimersByTimeAsync(1000);
+  if (mode === "legacy callback")
+    await p.service.laneTurnEnded(workerB, "turn-B", "completed", 1000, undefined, "BetaResult");
+  else await codexEnd(p, mode);
+  await vi.advanceTimersByTimeAsync(1000);
+  at(120);
+  await p.service.catchUp();
+  await nextTick();
+  expect(p.attempts).toHaveLength(1);
+  expect(p.attempts[0]!.text).toMatch(/BetaResult[\s\S]*AlphaResult/);
+  expect(p.received[0]!.worker_reports!.parts.map((part) => part.workerTurnId)).toEqual([
+    "turn-B",
+    "turn-A",
+  ]);
+  expect(observe.mock.calls.flatMap((call) => call[3])).toEqual([
+    undefined,
+    expect.objectContaining({ source: "native" }),
+  ]);
+});
+
+it.each([
+  { reason: "missing", turns: [{ ...nativeA, endedAt: null }] },
+  { reason: "inverted", turns: [{ ...nativeA, endedAt: iso(47) }] },
+  { reason: "conflicting", turns: [nativeA, { ...nativeA, endedAt: iso(58) }] },
+])("does not date a $reason DSH clock at the end of the delayed read", async ({ turns }) => {
+  const p = await setup([workerA, workerB]);
+  p.history.mockImplementation(async (id) =>
+    id === workerA && Date.now() >= start + 61_000 ? turns : [],
+  );
+  const observe = vi.spyOn(p.service.registry.reportOrder, "observe");
+  p.liveA();
+  await vi.advanceTimersByTimeAsync(2000);
+  at(62);
+  await p.service.laneTurnEnded(
+    workerB,
+    "turn-B",
+    "completed",
+    1000,
+    undefined,
+    "BetaResult",
+    undefined,
+    undefined,
+    nativeEndClock("turn-B", "completed", start + 55_000, null, "milliseconds"),
+  );
+  at(121);
+  await p.service.catchUp();
+  await nextTick();
+  expect(p.attempts).toHaveLength(1);
+  expect(p.attempts[0]!.text).toMatch(/AlphaResult[\s\S]*BetaResult/);
+  expect(p.received[0]!.worker_reports!.parts.map((part) => part.workerTurnId)).toEqual([
+    "turn-A",
+    "turn-B",
+  ]);
+  expect(observe.mock.calls.flatMap((call) => call[3])).toEqual([
+    undefined,
+    expect.objectContaining({ source: "native" }),
+  ]);
+});
+
+it.each([
+  { reason: "outcomes", second: { ...nativeA, outcome: "failed" } },
+  { reason: "times", second: { ...nativeA, endedAt: iso(58) } },
+])(
+  "leaves conflicting DSH $reason unclaimed until the scan has unambiguous evidence",
+  async ({ second }) => {
+    const p = await setup([workerA]);
+    for (const frames of [
+      [nativeA, second],
+      [second, nativeA],
+    ]) {
+      p.history.mockResolvedValue(frames);
+      at(80);
+      await p.service.catchUp();
+      const { lead: project, lane } = p.service.registry.leadOfLane(workerA)!;
+      expect(p.service.registry.reportedKeys(project, lane, [nativeA.turnId]).size).toBe(0);
+      expect(p.attempts).toHaveLength(0);
+    }
+    p.history.mockResolvedValue([nativeA, { ...nativeA }]);
+    at(90);
+    await p.service.catchUp();
+    await nextTick();
+    expect(p.received).toHaveLength(1);
+    expect(p.received[0]!.worker_reports!.parts).toMatchObject([
+      { workerTurnId: nativeA.turnId, outcome: "completed", occurredAt: iso(59) },
+    ]);
+  },
+);
+
 it.each(["live", "history"])(
   "reports the DSH end from %s once at the native minute",
   async (mode) => {
@@ -185,15 +382,23 @@ it.each(["live", "history"])(
   },
 );
 
-it.each(["live", "history"])(
-  "delivers A before B for %s without moving the deadline",
-  async (mode) => {
+it.each([
+  { mode: "live", codex: "observed" },
+  { mode: "live", codex: "native" },
+  { mode: "history", codex: "observed" },
+])(
+  "delivers A before B for $mode DSH and $codex Codex without moving the deadline",
+  async ({ mode, codex }) => {
     const p = await setup([workerA, workerB]);
+    const observe = vi.spyOn(p.service.registry.reportOrder, "observe");
     if (mode === "live") {
       p.liveA();
       await vi.advanceTimersByTimeAsync(1000);
     } else at(60);
-    await p.service.laneTurnEnded(workerB, "turn-B", "completed", 1000, undefined, "BetaResult");
+    await codexEnd(p, codex);
+    expect(observe.mock.calls[0]![3]).toEqual([
+      expect.objectContaining({ source: codex, atMs: start + 60_000 }),
+    ]);
     if (mode === "live") await vi.advanceTimersByTimeAsync(1000);
     at(80);
     await p.service.catchUp();
@@ -267,8 +472,16 @@ it("keeps one report when a catch-up scan wins against a suspended DSH read", as
   await nextTick();
   expect(p.received).toHaveLength(1);
   at(80);
+  const settled = Promise.withResolvers<void>();
+  const report = p.service.laneTurnEnded.bind(p.service);
+  const ended = vi.spyOn(p.service, "laneTurnEnded").mockImplementation((...args) => {
+    const pending = report(...args);
+    settled.resolve(pending);
+    return pending;
+  });
   read.resolve([nativeA]);
-  await nextTick();
+  await settled.promise;
+  expect(ended).toHaveBeenCalledTimes(1);
   expect(p.history).toHaveBeenCalledTimes(2);
   expect(p.attempts).toHaveLength(1);
   expect(p.received).toHaveLength(1);

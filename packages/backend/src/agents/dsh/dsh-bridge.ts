@@ -1452,7 +1452,10 @@ export class DshBridge {
           startedAt: iso(started.get(record.turn) ?? null),
           endedAt: iso(record.time),
         });
-    return ended.slice(-20);
+    // Keep all evidence on this bounded page for the selected turns. A cutoff
+    // between conflicting terminals must not turn the last one into a fact.
+    const recent = new Set(ended.slice(-20).map((turn) => turn.turnId));
+    return ended.filter((turn) => recent.has(turn.turnId));
   }
   /**
    * Where a turn of a session came from, from DSH's history (`dshTurnOrigin`): a person's message

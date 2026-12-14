@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-const MAX_IN_FLIGHT = 2;
+import { ANTIGRAVITY_SHARED_TURN_CAPACITY, AntigravityCreationCapacity } from "./creation-capacity";
 export const ACP_SESSION_QUEUE_LIMIT = 32;
 const MAX_SESSION_GENERATIONS = 4096;
 const MAX_TOOL_IDS = 4096;
@@ -25,14 +25,18 @@ export class AcpSharedSessions {
   #nextGeneration = 1;
   #needsIdleRecycle = false;
 
+  readonly creation = new AntigravityCreationCapacity({
+    activeCount: () => this.#prompts.size,
+    activeSession: (id) => this.#prompts.has(id),
+    generation: (id) => (this.phase(id) === "attached" ? this.generation(id) : undefined),
+    drain: () => this.drain(),
+    refused: (reason) => this.refused(reason),
+  });
+
   constructor(private readonly refused: (reason: string) => Error) {}
 
   get busy() {
-    return this.#prompts.size > 0 || this.#waiting.size > 0;
-  }
-
-  allSlotsHeldBy(matches: (sessionId: string) => boolean) {
-    return this.#prompts.size >= MAX_IN_FLIGHT && [...this.#prompts.keys()].every(matches);
+    return this.#prompts.size > 0 || this.#waiting.size > 0 || this.creation.size > 0;
   }
 
   get needsIdleRecycle() {
@@ -152,6 +156,10 @@ export class AcpSharedSessions {
     });
   }
 
+  startingReservedPrompt(id: string) {
+    this.#prompts.set(id, null);
+  }
+
   startedPrompt(id: string, request: bigint) {
     this.#sessions.get(id)?.currentTools.clear();
     this.#prompts.set(id, request);
@@ -171,13 +179,15 @@ export class AcpSharedSessions {
 
   drain() {
     for (const waiter of this.#waiting) {
-      if (this.#prompts.size >= MAX_IN_FLIGHT) return;
-      if (!this.#prompts.has(waiter.sessionId)) waiter.run();
+      if (this.#prompts.size + this.creation.size >= ANTIGRAVITY_SHARED_TURN_CAPACITY) return;
+      if (!this.#prompts.has(waiter.sessionId) && !this.creation.hasNative(waiter.sessionId))
+        waiter.run();
     }
   }
 
   shutdown() {
     for (const waiter of this.#waiting) waiter.reject(this.refused("session-unavailable"));
+    this.creation.close();
     this.#prompts.clear();
   }
 }

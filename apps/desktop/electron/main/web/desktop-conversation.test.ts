@@ -487,44 +487,50 @@ describe("trusted desktop conversation routes", () => {
     expect(prepare.mock.calls[2][0]).not.toHaveProperty("requestId");
   });
 
-  it("preserves a busy first turn on the managed create route only for a confirmed refusal", async () => {
-    await service.shutdown();
-    const requestId = randomUUID();
-    const provider = vi.fn(async () => ({
-      accepted: false,
-      completed: false,
-      requestId,
-      controlOutcome: "not-dispatched",
-      reason: "session-busy",
-    }));
-    service = new WebAccessService({
-      dataDir: directory,
-      staticDir: directory,
-      runtimeRequest: runtime,
-      sessionProviderRequest: provider,
-      verifiedAntigravityManaged: true,
-      desktopOrigin: "app://bundle",
-      workspaceRequest: async () => [{ id: "w", name: "Workspace", path: directory }],
-    });
-    await service.initialize();
-    const access = await service.localRequest("/access");
-    const create = {
-      agent: "antigravity",
-      workspaceId: "w",
-      requestId,
-      bootId: (access.body as { bootId: string }).bootId,
-      prompt: "Third turn",
-    };
-    expect(await service.localRequest("/managed/create", create)).toMatchObject({
-      status: 409,
-      body: { error: "session-busy", controlOutcome: "not-dispatched" },
-    });
-    expect(
-      await service.localRequest("/managed/create", { ...create, requestId: randomUUID() }),
-    ).toMatchObject({
-      body: { error: "outcome_unknown", controlOutcome: "unknown" },
-    });
-  });
+  it.each(["session-busy", "antigravity-capacity-busy"])(
+    "preserves the managed create refusal %s only for a confirmed request",
+    async (reason) => {
+      await service.shutdown();
+      const requestId = randomUUID();
+      const provider = vi.fn(async () => ({
+        accepted: false,
+        completed: false,
+        requestId,
+        controlOutcome: "not-dispatched",
+        reason,
+      }));
+      service = new WebAccessService({
+        dataDir: directory,
+        staticDir: directory,
+        runtimeRequest: runtime,
+        sessionProviderRequest: provider,
+        verifiedAntigravityManaged: true,
+        desktopOrigin: "app://bundle",
+        workspaceRequest: async () => [{ id: "w", name: "Workspace", path: directory }],
+      });
+      await service.initialize();
+      const access = await service.localRequest("/access");
+      const create = {
+        agent: "antigravity",
+        workspaceId: "w",
+        requestId,
+        bootId: (access.body as { bootId: string }).bootId,
+        prompt: "Third turn",
+      };
+      expect(await service.localRequest("/managed/create", create)).toMatchObject({
+        status: 409,
+        body:
+          reason === "session-busy"
+            ? { error: "session-busy", controlOutcome: "not-dispatched" }
+            : { error: "control_preflight_rejected", reason, controlOutcome: "not-dispatched" },
+      });
+      expect(
+        await service.localRequest("/managed/create", { ...create, requestId: randomUUID() }),
+      ).toMatchObject({
+        body: { error: "outcome_unknown", controlOutcome: "unknown" },
+      });
+    },
+  );
 
   it("scopes Claude's startup catalog to a registered workspace and forwards the launch selection", async () => {
     await service.shutdown();

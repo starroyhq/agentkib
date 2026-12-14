@@ -1437,6 +1437,8 @@ export async function manage(
     ) {
       control.dispatched = false;
       control.priorUncertain = false;
+      if (result.reason === REMOTE_ERROR_CODES.antigravityCapacityBusy)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.controlPreflightRejected, result.reason);
       const safeReasons: readonly RemoteErrorCode[] = [
         REMOTE_ERROR_CODES.webBusy,
         REMOTE_ERROR_CODES.unverifiedInstallation,

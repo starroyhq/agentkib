@@ -92,6 +92,7 @@ export type AntigravityAttachOptions = {
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
   create?: boolean;
+  creationAdmission?: { requestId: string; deadline: number };
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
   confirmSettings?: boolean;
@@ -314,7 +315,7 @@ export class AntigravityManagedRunner {
     await options.beforeAttach?.();
     const attached = await (
       options.create
-        ? shared.owner.create(target)
+        ? shared.owner.create(target, options.creationAdmission)
         : shared.owner.connect({ ...target, nativeId, slotId: shared.slotId })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
@@ -765,7 +766,7 @@ export class AntigravityManagedRunner {
         this.#reportableTurn = reportableTurn;
       };
       const id = await (this.#shared
-        ? this.#shared.prompt(input, verify)
+        ? this.#shared.prompt(input, verify, reporting?.requestId)
         : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
       this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);

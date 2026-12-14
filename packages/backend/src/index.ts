@@ -382,13 +382,11 @@ export class TypeScriptBackend {
     if (!this.#claudeManaged) throw new Error("backend-not-ready");
     return this.#claudeManaged.launchLogin(scope, check);
   }
-
   requestAgentAccount = (input: LocalAgentAccountRequest) =>
     this.#withWebRead(({ sessionProviders }) => {
       const policy = this.#stopping ? undefined : this.#providerPolicy;
       return requestHostProviderAccount(input, this, policy, sessionProviders.get(input.agent));
     });
-
   async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
     return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;
   }

@@ -1529,22 +1529,31 @@ export class DshBridge {
   }
 
   *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
+    const eligible = (id: string) => {
+      const row = this.#catalog.get(id);
+      return row && !row.archived && row.origin !== "subagent" ? row : undefined;
+    };
     for (const runtime of this.#online()) {
       const waiting = new Set([...runtime.interactions.values()].map(({ sessionId }) => sessionId));
-      for (const [nativeId, state] of runtime.states) {
-        const row = this.#catalog.get(nativeId);
-        if (
-          state.live &&
-          state.status === "running" &&
-          row &&
-          !row.archived &&
-          row.origin !== "subagent"
-        ) {
-          if (waiting.has(nativeId)) inspect?.(this.options.sessionId(nativeId));
-          else yield this.options.sessionId(nativeId);
-        }
-      }
+      // An interaction can arrive without a running state. Use the same writer as live().
+      if (inspect)
+        for (const id of waiting)
+          if (eligible(id) && this.#state(id).runtime === runtime)
+            inspect(this.options.sessionId(id));
+      for (const [id, state] of runtime.states)
+        if (state.live && state.status === "running" && eligible(id) && !waiting.has(id))
+          yield this.options.sessionId(id);
     }
+    if (inspect)
+      for (const [id, turn] of this.#localTurns) {
+        const row = turn.running && eligible(id);
+        if (row && this.options.workspaceFor(row.cwd) && this.#observedRunning(row))
+          inspect(this.options.sessionId(id));
+      }
+  }
+  #observedRunning(row: CatalogRow, writer = this.#state(row.id).writerStatus) {
+    const turn = this.#localTurns.get(row.id);
+    return !row.archived && writer === "held" && turn?.cwd === row.cwd && turn.running;
   }
   /** Running DSHs that list this session and can read it whole. */
   #readers(nativeId: string): Runtime[] {
@@ -2316,13 +2325,7 @@ export class DshBridge {
     if (unknown) this.#unknownSessions.add(nativeId);
     const controller = runtime?.services.sessionController === true;
     const running = state?.live === true && state.status === "running";
-    const localTurn = this.#localTurns.get(nativeId);
-    const observedRunning =
-      !!workspace &&
-      !row.archived &&
-      writerStatus === "held" &&
-      localTurn?.cwd === row.cwd &&
-      localTurn.running;
+    const observedRunning = !!workspace && this.#observedRunning(row, writerStatus);
     // DSH would take a message during a compaction and hold it until the end; AgentKib waits for
     // the compaction to finish, as it does with the other agents.
     const compacting = state?.live === true && state.activity === "compacting";

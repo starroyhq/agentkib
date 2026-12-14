@@ -76,6 +76,10 @@ import {
   saveManagedRecord,
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
+import {
+  accountBlocking,
+  withAccountLaunch,
+} from "../../../packages/backend/src/sessions/account-blocking";
 import { ManagedCodexState } from "../../../packages/backend/src/agents/codex/managed-codex-state";
 import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
@@ -3439,6 +3443,83 @@ describe("Codex manual compaction", () => {
       sessionId: f.summary.id,
       experimentalEnabled: true,
     }) as Promise<{ features: Record<string, { available: boolean; reason?: string }> }>;
+
+  it.each(["send", "compact"])(
+    "blocks account launch from resident %s dispatch through the first turn and releases on completion",
+    async (operation) => {
+      const f = fixture();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      server.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      expect(accountBlocking(provider)).toBeUndefined();
+      const dispatched = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      const turn = { id: "second-turn", status: "inProgress" };
+      const method = operation === "compact" ? "thread/compact/start" : "turn/start";
+      f.intercept((request, _, owner) => {
+        if (request !== method) return;
+        expect(owner).toBe(server);
+        dispatched.resolve();
+        return reply.promise;
+      });
+      const send = operation === "compact" ? compact(f) : f.send();
+      await dispatched.promise;
+      const busy = { reason: "running-turn", count: 1 };
+      expect.soft(accountBlocking(provider)).toEqual(busy);
+      expect([...provider.runningSessionIds()]).toEqual([]);
+      const launch = vi.fn(async () => undefined);
+      await expect
+        .soft(withAccountLaunch(provider, () => true, launch))
+        .rejects.toThrow("running-turn");
+      expect.soft(launch).not.toHaveBeenCalled();
+      if (operation === "compact") {
+        // The RPC replies before the native turn begins. Observe the first bridge
+        // drain inside that interval without depending on the duration of the gap.
+        const drained = Promise.withResolvers<void>();
+        const { flush } = ManagedCodexEventBridge.prototype;
+        const spy = vi
+          .spyOn(ManagedCodexEventBridge.prototype, "flush")
+          .mockImplementationOnce(async function (this: ManagedCodexEventBridge) {
+            await flush.call(this);
+            drained.resolve();
+          });
+        reply.resolve({});
+        await drained.promise;
+        spy.mockRestore();
+        expect.soft(accountBlocking(provider)).toEqual(busy);
+        server.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn },
+        });
+      } else reply.resolve({ turn });
+      expect(await send).toMatchObject({ accepted: true });
+      expect(accountBlocking(provider)).toEqual(busy);
+      expect([...provider.runningSessionIds()]).toEqual([f.summary.id]);
+      server.complete({ id: turn.id });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      expect(accountBlocking(provider)).toBeUndefined();
+    },
+  );
+
+  it.each([true, false])(
+    "distinguishes explicit refusal (%s) from uncertain dispatch at login",
+    async (refused) => {
+      const f = fixture();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      f.setTurnFailure(
+        refused ? new CodexAppServerError({ code: -32602 }) : new CodexAppServerTimeout(),
+      );
+      expect(await f.send()).toMatchObject({
+        controlOutcome: refused ? "not-dispatched" : "unknown",
+      });
+      expect(accountBlocking(provider)).toEqual(
+        refused ? undefined : { reason: "running-turn", count: 1 },
+      );
+      expect([...provider.runningSessionIds()]).toEqual([]);
+    },
+  );
 
   it("starts Codex's compaction and returns once its turn runs", async () => {
     const f = fixture();

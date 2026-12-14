@@ -144,8 +144,13 @@ describe("private attachment input storage", () => {
     );
     const age = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
     try {
-      expect(await guarded.list("other", "independent")).toEqual([]);
-      await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
+      if (phase === "dispatched") {
+        // The legacy receipt locates the session but cannot establish the original ID set.
+        expect(await guarded.list("other", "independent")).toMatchObject([{ id: disposable.id }]);
+      } else {
+        expect(await guarded.list("other", "independent")).toEqual([]);
+        await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
+      }
       expect(await readFile(join(dir, file.id), "utf8")).toBe("hello");
       expect(await readFile(join(dir, second.id), "utf8")).toBe("hello");
       await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
@@ -195,12 +200,21 @@ describe("private attachment input storage", () => {
     [
       ...(["intact", "empty", "wrong", "partial", "reversed"] as const).map((association) => ({
         association,
+        indexScope: "intact" as const,
         original: "intact" as const,
       })),
       ...(["missing", "replaced", "rewritten", "index-only"] as const).map((original) => ({
         association: "intact" as const,
+        indexScope: "intact" as const,
         original,
       })),
+      ...(["intact", "missing", "wrong", "unlocated"] as const).flatMap((association) =>
+        (["moved-device", "moved-session"] as const).map((indexScope) => ({
+          association,
+          indexScope,
+          original: "intact" as const,
+        })),
+      ),
     ].flatMap((entry) =>
       (phase === "completed" ? ["settle-first", "sweep-first"] : ["sweep-first"]).map((order) => ({
         ...entry,
@@ -210,8 +224,8 @@ describe("private attachment input storage", () => {
     ),
   );
   it.each(settlementMatrix)(
-    "protects the originals for $phase / $association / $original / $order",
-    async ({ phase, association, original, order }) => {
+    "protects the originals for $phase / $association / $indexScope / $original / $order",
+    async ({ phase, association, indexScope, original, order }) => {
       const file = await store.upload(bytes("original A"), owner, "a.txt", "text/plain", () => {});
       const second = await store.upload(
         bytes("original B"),
@@ -247,14 +261,17 @@ describe("private attachment input storage", () => {
                 originRequestId: requestId,
                 originDeviceId: owner.deviceId,
                 status: phase === "in-flight" ? "dispatched" : "succeeded",
-                input: [file, second].map(({ id, name, mime, size, version }) => ({
-                  type: "acpQueuedAttachmentV1",
-                  id,
-                  name,
-                  mime,
-                  size,
-                  version,
-                })),
+                input:
+                  association === "unlocated"
+                    ? [{ type: "acpQueuedAttachmentV1", id: null }]
+                    : [file, second].map(({ id, name, mime, size, version }) => ({
+                        type: "acpQueuedAttachmentV1",
+                        id,
+                        name,
+                        mime,
+                        size,
+                        version,
+                      })),
               },
             ],
           }),
@@ -280,53 +297,68 @@ describe("private attachment input storage", () => {
       }
       const requestsPath = join(dir, "requests.json");
       const ledger = JSON.parse(await readFile(requestsPath, "utf8"));
-      ledger.requests[0].ids = {
-        intact: ids,
-        empty: [],
-        wrong: [file.id, decoy.id],
-        partial: [file.id],
-        reversed: [second.id, file.id],
-      }[association];
-      await writeFile(requestsPath, JSON.stringify(ledger));
+      if (association === "missing") await unlink(requestsPath);
+      else {
+        ledger.requests[0].ids = {
+          intact: ids,
+          empty: [],
+          wrong: indexScope === "intact" ? [file.id, decoy.id] : [decoy.id, second.id],
+          partial: [file.id],
+          reversed: [second.id, file.id],
+          unlocated: [decoy.id, second.id],
+        }[association];
+        await writeFile(requestsPath, JSON.stringify(ledger));
+      }
       const originalPath = join(dir, file.id);
       const indexPath = join(dir, "index.json");
       const currentBytes = original === "rewritten" ? "decoy" : "replaced A";
       if (original === "missing") await rename(originalPath, join(dir, "moved-out"));
       if (original === "replaced" || original === "rewritten")
         await writeFile(originalPath, currentBytes);
-      if (original === "rewritten" || original === "index-only") {
+      const indexedOwner = {
+        deviceId: indexScope === "moved-device" ? "incorrect-device" : owner.deviceId,
+        sessionId: indexScope === "moved-session" ? "incorrect-session" : owner.sessionId,
+      };
+      if (original === "rewritten" || original === "index-only" || indexScope !== "intact") {
         const items = JSON.parse(await readFile(indexPath, "utf8"));
         const entry = items.find((item: { id: string }) => item.id === file.id);
-        entry.version = decoy.version;
+        Object.assign(entry, indexedOwner);
+        if (original === "rewritten" || original === "index-only") entry.version = decoy.version;
         if (original === "rewritten") entry.size = decoy.size;
         await writeFile(indexPath, JSON.stringify(items));
       }
       const guarded = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
-      const cleanup = await guarded.captureSessionRemoval(owner.sessionId);
+      const cleanup = await guarded.captureSessionRemoval(indexedOwner.sessionId);
       const settle = () =>
-        settleClaudeAttachments(
-          guarded,
-          async () => ({
-            found: true,
-            status: "accepted",
-            executionMode: "devin-print",
-            operation: "queue-add",
-            requestId,
-            sessionId: owner.sessionId,
-            runtimeBootId: "boot",
-            completionObserved: phase === "completed",
-            turnId: "native-turn",
-            ack: {
-              accepted: true,
-              requestId,
-              sessionId: owner.sessionId,
-              runtimeBootId: "boot",
-              queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
-            },
-          }),
-          owner.sessionId,
-        );
-      const publishes = phase === "completed" && association === "intact" && original === "intact";
+        association === "missing"
+          ? guarded.settleQueued(owner.deviceId, owner.sessionId, requestId, "native-turn")
+          : settleClaudeAttachments(
+              guarded,
+              async () => ({
+                found: true,
+                status: "accepted",
+                executionMode: "devin-print",
+                operation: "queue-add",
+                requestId,
+                sessionId: owner.sessionId,
+                runtimeBootId: "boot",
+                completionObserved: phase === "completed",
+                turnId: "native-turn",
+                ack: {
+                  accepted: true,
+                  requestId,
+                  sessionId: owner.sessionId,
+                  runtimeBootId: "boot",
+                  queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
+                },
+              }),
+              owner.sessionId,
+            );
+      const publishes =
+        phase === "completed" &&
+        association === "intact" &&
+        original === "intact" &&
+        indexScope === "intact";
       const expectOriginals = async () => {
         if (original === "missing") {
           await expect(readFile(originalPath)).rejects.toMatchObject({ code: "ENOENT" });
@@ -339,13 +371,32 @@ describe("private attachment input storage", () => {
       };
       const clock = vi.spyOn(Date, "now").mockReturnValue(file.createdAt + 3 * 86_400_000);
       try {
+        if (indexScope !== "intact") {
+          await expect(
+            guarded.remove(indexedOwner.deviceId, indexedOwner.sessionId, file.id, file.version),
+          ).rejects.toThrow("attachment_in_use");
+          expect(await cleanup()).toBe(0);
+        }
         if (order === "sweep-first") {
-          expect(await guarded.list("other", "other")).toEqual([]);
+          await guarded.list("other", "other");
           await expectOriginals();
         }
         expect(await settle()).toBe(publishes);
-        expect(await guarded.list("other", "other")).toEqual([]);
-        await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
+        if (association === "unlocated") {
+          // A conservation boundary with no independent IDs cannot name a safe outside scope.
+          const restarted = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
+          clock.mockReturnValue(file.createdAt + 367 * 86_400_000);
+          expect(await restarted.list("other", "other")).toMatchObject([{ id: disposable.id }]);
+          await expect(
+            restarted.remove("other", "other", disposable.id, disposable.version),
+          ).rejects.toThrow("attachment_in_use");
+          expect(await readFile(join(dir, disposable.id), "utf8")).toBe("hello");
+        } else {
+          expect(await guarded.list("other", "other")).toEqual([]);
+          await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+        }
         await expectOriginals();
         const index = JSON.parse(await readFile(join(dir, "index.json"), "utf8")) as {
           id: string;
@@ -356,9 +407,12 @@ describe("private attachment input storage", () => {
         );
         if (original === "intact")
           expect(index.some((item) => item.id === decoy.id)).toBe(!publishes);
-        expect(await guarded.requestState(owner.deviceId, owner.sessionId, requestId)).toBe(
-          publishes ? "settled" : "pending",
-        );
+        if (association === "missing")
+          await expect(readFile(requestsPath)).rejects.toMatchObject({ code: "ENOENT" });
+        else
+          expect(await guarded.requestState(owner.deviceId, owner.sessionId, requestId)).toBe(
+            publishes ? "settled" : "pending",
+          );
         if (!publishes) {
           await expect(
             guarded.remove(owner.deviceId, owner.sessionId, second.id, second.version),
@@ -640,13 +694,28 @@ describe("private attachment input storage", () => {
     ).rejects.toThrow("attachment_too_large");
     expect(await store.list("phone", "task")).toEqual([]);
   });
-  it("accounts for the host quota and removes interrupted unreferenced files", async () => {
+  it("retains uploads when the runtime ledger is absent even after the draft expiry", async () => {
+    const item = await store.upload(bytes(), owner, "draft.txt", "text/plain", () => {});
+    const clock = vi.spyOn(Date, "now").mockReturnValue(item.createdAt + 367 * 86_400_000);
+    const guarded = new AttachmentStore(dir, () => readQueuedUploadCustody(join(dir, "absent")));
+    try {
+      expect(await guarded.list(owner.deviceId, owner.sessionId)).toMatchObject([{ id: item.id }]);
+      await expect(
+        guarded.remove(owner.deviceId, owner.sessionId, item.id, item.version),
+      ).rejects.toThrow("attachment_in_use");
+      expect(await (await guarded.captureSessionRemoval(owner.sessionId))()).toBe(0);
+      expect(await readFile(join(dir, item.id), "utf8")).toBe("hello");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("retains files missing from both indexes and includes their bytes in the host quota", async () => {
     const item = await store.upload(bytes(), owner, "a.txt", "text/plain", () => {});
     const index = JSON.parse(await readFile(join(dir, "index.json"), "utf8"));
     await writeFile(
       join(dir, "index.json"),
       JSON.stringify(
-        index.map((i: object) => ({ ...i, size: 2 * 1024 * 1024 * 1024, sent: true })),
+        index.map((i: object) => ({ ...i, size: 2 * 1024 * 1024 * 1024 - 8, sent: true })),
       ),
     );
     const orphan = "12345678-1234-1234-1234-123456789012";
@@ -654,7 +723,7 @@ describe("private attachment input storage", () => {
     await expect(store.upload(bytes(), owner, "b.txt", "text/plain", () => {})).rejects.toThrow(
       "attachment_storage_full",
     );
-    await expect(readFile(join(dir, orphan))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(dir, orphan), "utf8")).toBe("partial");
     expect((await store.list("phone", "task"))[0].id).toBe(item.id);
   });
   it("converts pure image and file inputs to Claude blocks without Codex fields", async () => {

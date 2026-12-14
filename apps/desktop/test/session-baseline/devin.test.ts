@@ -512,6 +512,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "link-disconnect-empty-request-ids"],
     ["send", "link-completed-restart"],
     ["send", "link-completed-restart-wrong-id"],
+    ["send", "link-completed-restart-wrong-id-and-device"],
     ["send", "link-completed-restart-file-missing"],
     ["send", "link-completed-restart-file-replaced"],
     ["send", "link-delete-after-complete"],
@@ -855,7 +856,8 @@ if (deletion) {
           turnId: second.turnId,
         });
         if (completedRestart) {
-          const wrong = state === "link-completed-restart-wrong-id";
+          const wrongDevice = state === "link-completed-restart-wrong-id-and-device";
+          const wrong = wrongDevice || state === "link-completed-restart-wrong-id";
           const missing = state === "link-completed-restart-file-missing";
           const replaced = state === "link-completed-restart-file-replaced";
           const publishes = !wrong && !missing && !replaced;
@@ -871,12 +873,15 @@ if (deletion) {
           }
           const newContents = JSON.stringify({ note: "draft" });
           if (missing) rmSync(file);
-          if (replaced) {
-            writeFileSync(file, newContents);
+          if (replaced || wrongDevice) {
             const indexPath = join(f.attachmentsDir, "index.json");
             const items = JSON.parse(readFileSync(indexPath, "utf8"));
             const entry = items.find((item: { id: string }) => item.id === upload.body.id);
-            Object.assign(entry, { size: decoy!.size, version: decoy!.version });
+            if (wrongDevice) entry.deviceId = "incorrect-device";
+            else {
+              writeFileSync(file, newContents);
+              Object.assign(entry, { size: decoy!.size, version: decoy!.version });
+            }
             writeFileSync(indexPath, JSON.stringify(items));
           }
           const expectFile = () => {
@@ -910,6 +915,10 @@ if (deletion) {
             ).toBe(publishes);
             await store.list("other-device", "other-session");
             expectFile();
+            if (wrongDevice)
+              await expect(
+                store.remove("incorrect-device", sessionId, upload.body.id, upload.body.version),
+              ).rejects.toThrow("attachment_in_use");
             const entries = await store.list(f.deviceId, sessionId);
             expect(entries.filter(({ sent }) => sent).map(({ id }) => id)).toEqual(
               publishes ? [upload.body.id] : [],

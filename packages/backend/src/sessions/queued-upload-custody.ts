@@ -19,14 +19,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 const unfinished = new Set(["pending", "claimed", "dispatched", "unknown"]);
 const attemptKey = (...identity: unknown[]) => JSON.stringify(identity);
 
-export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] | null {
+/** A missing ledger is distinct from a readable ledger with no protected uploads. */
+export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] | null | undefined {
   try {
     return (
       withManagedLedgerReader(
         dataDir,
         (db) => {
           const owners: QueuedUploadCustody[] = [];
-          const dispatchedRefs = new Map<string, QueuedUploadCustody | null>();
+          const attempts = new Map<string, QueuedUploadCustody | null>();
           const add = (
             deviceId: unknown,
             sessionId: string,
@@ -76,11 +77,11 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                   } catch {
                     // Invalid stored references can identify the scope, but cannot prove its files.
                   }
-                  if (work.status === "succeeded") {
-                    const owner = add(work.originDeviceId, sessionId, work.originRequestId, {
-                      status: "dispatched",
-                      files,
-                    });
+                  const owner = add(work.originDeviceId, sessionId, work.originRequestId, {
+                    status: work.status === "succeeded" ? "dispatched" : "queued",
+                    files,
+                  });
+                  if (typeof work.id === "string" && typeof work.requestId === "string") {
                     const key = attemptKey(
                       sessionId,
                       work.originDeviceId,
@@ -88,12 +89,8 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                       work.id,
                       work.requestId,
                     );
-                    dispatchedRefs.set(key, dispatchedRefs.has(key) || !files ? null : owner);
-                  } else
-                    add(work.originDeviceId, sessionId, work.originRequestId, {
-                      status: "queued",
-                      files,
-                    });
+                    attempts.set(key, attempts.has(key) || !files ? null : owner);
+                  }
                 }
               }
             }
@@ -119,7 +116,7 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                 const status = row.status === "completed" ? "completed" : "dispatched";
                 const original =
                   typeof row.item_id === "string" && typeof row.attempt === "string"
-                    ? dispatchedRefs.get(
+                    ? attempts.get(
                         attemptKey(
                           row.session_id,
                           row.device_id,
@@ -132,8 +129,11 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
                 const turnId =
                   typeof row.turn_id === "string" && row.turn_id ? row.turn_id : undefined;
                 if (original) {
-                  original.status = status;
-                  original.turnId = turnId;
+                  // An active work item proves the IDs but cannot publish history ahead of settlement.
+                  if (original.status === "dispatched" && status === "completed") {
+                    original.status = "completed";
+                    original.turnId = turnId;
+                  } else original.status = "dispatched";
                 } else
                   add(row.device_id, String(row.session_id), row.request_id, { status, turnId });
               }
@@ -143,7 +143,7 @@ export function readQueuedUploadCustody(dataDir: string): QueuedUploadCustody[] 
           }
         },
         "no-wait",
-      ) ?? []
+      ) ?? undefined
     );
   } catch {
     return null;

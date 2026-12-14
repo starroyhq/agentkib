@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { Ellipsis, Square } from "lucide-react";
+import { Square } from "lucide-react";
 import {
   projectAgentCopy,
   projectAgentReasonPhrase,
@@ -7,23 +7,18 @@ import {
   SessionContinuationDot,
   sessionContinuationCopy,
   sessionProviderControlsDisabled,
-  useKeepWindowedSessionRow,
+  type SessionManagementRowMenuProps,
   workerModelSummary,
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@agentkib/ui/dropdown-menu";
+import { DropdownMenuItem, DropdownMenuSeparator } from "@agentkib/ui/dropdown-menu";
 import { cn } from "cn";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { displaySessionTitle } from "@/features/workspace/session-title";
+import { SessionRowMenu } from "./SessionRowMenu";
 import { SessionDirectoryHoverCard } from "./SessionDirectoryHoverCard";
 import { sessionAgentNames, worktreeLabel } from "./session-labels";
 import { workerDrawerCopy } from "./worker-drawer-copy";
@@ -51,6 +46,8 @@ function resolveWorkerDisplayStatus(
 
 export function SidebarWorkerRow({
   worker,
+  sidebar,
+  onChanged,
   detail,
   selected,
   readOnly,
@@ -65,6 +62,8 @@ export function SidebarWorkerRow({
   onDragEnd,
 }: {
   worker: ConversationSessionSummary;
+  sidebar: SessionManagementRowMenuProps["sidebar"];
+  onChanged: () => void;
   detail?: WorkerStatusDetail;
   selected: boolean;
   readOnly: boolean;
@@ -83,7 +82,6 @@ export function SidebarWorkerRow({
   const management = projectAgentCopy(locale);
   const continuationCopy = sessionContinuationCopy(locale);
   const [menuOpen, setMenuOpen] = useState(false);
-  useKeepWindowedSessionRow(menuOpen);
 
   const title = displaySessionTitle(worker.title, tr);
   const statusKind = resolveWorkerDisplayStatus(worker, detail);
@@ -158,14 +156,7 @@ export function SidebarWorkerRow({
       data-active={selected ? "true" : undefined}
       data-has-actions={readOnly ? undefined : "true"}
       data-menu-open={menuOpen ? "true" : undefined}
-      onContextMenu={
-        readOnly
-          ? undefined
-          : (event) => {
-              event.preventDefault();
-              setMenuOpen(true);
-            }
-      }
+      data-session-menu-row
       className={cn(
         "worker-drawer-row relative flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
       )}
@@ -245,66 +236,48 @@ export function SidebarWorkerRow({
             </Button>
           )}
 
-          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="bare"
-                  size="content"
-                  aria-label={copy.workerMenuLabel(title)}
-                  title={copy.workerMenuLabel(title)}
-                  onClick={(event) => event.stopPropagation()}
-                  className="worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md"
-                />
-              }
-            >
-              <Ellipsis className="size-3.5" aria-hidden="true" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              side="top"
-              sideOffset={4}
-              data-solid-action-menu=""
-              data-worker-drawer-menu=""
-              className="z-80 min-w-36 border border-border bg-popover text-popover-foreground shadow-lg"
-            >
-              <DropdownMenuItem
-                disabled={roleEditDisabled}
-                className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onEditRole();
-                }}
-              >
-                {copy.setRoleMenu}
-              </DropdownMenuItem>
-              {showStop && (
-                <DropdownMenuItem
-                  disabled={stopDisabled}
-                  className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onStop();
-                  }}
-                >
-                  {management.stopWorker}
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                variant="destructive"
-                disabled={busy}
-                className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onRemove();
-                }}
-              >
-                {management.removeWorker}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <SessionRowMenu
+            session={worker}
+            onChanged={onChanged}
+            sidebar={{
+              ...sidebar,
+              local: true,
+              workerMenu: {
+                label: copy.workerMenuLabel(title),
+                open: menuOpen,
+                onOpenChange: setMenuOpen,
+                items: (
+                  <>
+                    <DropdownMenuItem
+                      disabled={roleEditDisabled}
+                      className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                      onClick={onEditRole}
+                    >
+                      {copy.setRoleMenu}
+                    </DropdownMenuItem>
+                    {showStop && (
+                      <DropdownMenuItem
+                        disabled={stopDisabled}
+                        className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                        onClick={onStop}
+                      >
+                        {management.stopWorker}
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={busy}
+                      className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                      onClick={onRemove}
+                    >
+                      {management.removeWorker}
+                    </DropdownMenuItem>
+                  </>
+                ),
+              },
+            }}
+          />
         </div>
       )}
     </div>

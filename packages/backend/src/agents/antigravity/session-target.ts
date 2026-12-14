@@ -1,5 +1,6 @@
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import { within } from "../../files";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
 import {
@@ -113,6 +114,100 @@ export class AntigravityTargets {
     } catch {
       return false;
     }
+  }
+
+  /** An App or IDE surface is view-only even when the external writer exits. */
+  isViewOnly(sessionId: string): boolean {
+    const ref =
+      this.host.store.sessions.nativeRefHint(sessionId) ?? this.checks.runner(sessionId)?.nativeId;
+    return !!ref && this.host.sessions.antigravityIsAppIdeReference(ref);
+  }
+
+  // Compatibility: unbound turns can still be stopped on the original connection.
+  // A bound turn must pass the same trajectory check as a new write.
+  canStopUnboundTurn(sessionId: string, live: Record<string, unknown>) {
+    const record = this.checks.runner(sessionId);
+    if (
+      !record ||
+      record.binding ||
+      !this.checks.enabled() ||
+      record.launchRevision !== this.host.launchRevision?.() ||
+      !record.runner.running ||
+      !record.runner.connected ||
+      !record.runner.client.transportOpen ||
+      live.sessionId !== sessionId ||
+      live.workspaceId !== record.workspaceId ||
+      live.stopEnabled !== true ||
+      typeof live.turnId !== "string"
+    )
+      return false;
+    const current = record.runner.snapshot();
+    if (
+      !current.stopEnabled ||
+      current.cancelling ||
+      current.status !== live.status ||
+      current.turnId !== live.turnId ||
+      current.revision !== live.revision
+    )
+      return false;
+    try {
+      this.verifyBinding(sessionId, record);
+      return (
+        this.isViewOnly(sessionId) &&
+        !managedSessionHasUnknownCommands(this.host.dataDir, sessionId)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async workerRefusal(
+    sessionId: string,
+    live: Record<string, unknown>,
+    writerRefusal: (shared: boolean) => Promise<string | null>,
+  ) {
+    if (live.reason === "session-read-only" || this.isViewOnly(sessionId))
+      return ANTIGRAVITY_ACP_DISABLED;
+    const refusal = await writerRefusal(this.isShared(sessionId));
+    if (refusal || !this.checks.enabled()) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
+    if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
+    return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
+  }
+
+  async workerAssignment(
+    sessionId: string,
+    probe: (capture: (target: AntigravityTarget) => void) => Promise<string | null>,
+  ) {
+    if (this.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
+    let target: AntigravityTarget | undefined;
+    const reason = await probe((value) => (target = value));
+    return reason ? { reason } : this.#assignmentCheck(target);
+  }
+
+  #assignmentCheck(target: AntigravityTarget | undefined) {
+    if (!target) return { reason: "worker-probe-failed" };
+
+    // Keep the identity resolved by this probe even on a cold catalog. A resident
+    // runner may remain readable while the files that permit writes have changed.
+    const { nativeId, binding } = target;
+    const refusal = () => {
+      if (!this.checks.enabled()) return ANTIGRAVITY_ACP_DISABLED;
+      try {
+        this.checks.checkTrajectory(nativeId, binding);
+        return null;
+      } catch (error) {
+        return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
+          ? ANTIGRAVITY_ACP_DISABLED
+          : "session-unavailable";
+      }
+    };
+    return {
+      reason: refusal(),
+      verifyAssignment: () => {
+        const blocked = refusal();
+        if (blocked) throw new Error(blocked);
+      },
+    };
   }
 
   catalogWorkspace(sessionId: string): string | null {

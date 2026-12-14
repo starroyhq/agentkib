@@ -9,7 +9,9 @@ import {
   localRuntimePowerReply,
 } from "@agentkib/backend/local-runtime-activity";
 import {
+  isLocalRuntimeAgentAccount,
   isLocalRuntimeScopeShadow,
+  localRuntimeAccountReply,
   LocalRuntimeScopeShadow,
   serveLocalRuntime,
 } from "@agentkib/backend/local-runtime-service";
@@ -172,6 +174,11 @@ function startAttachedBackend() {
       let reply: unknown;
       let observation: "cancelled" | undefined;
       try {
+        if (isLocalRuntimeAgentAccount(request)) {
+          reply = await localRuntimeAccountReply(request, backend);
+          await send(reply);
+          return;
+        }
         const upgrading = stopping && applicationUpdateShutdown(request);
         // Prepare while the providers are still live, then keep the normal RPC drain.
         const decision = upgrading ? await backend.prepareUpgradeQuitWork() : undefined;

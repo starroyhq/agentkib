@@ -7,6 +7,7 @@ import {
 } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
+import type { ConversationSessionSummary } from "@/core/types";
 import {
   PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
   sessionCollection,
@@ -86,6 +87,25 @@ export function SessionDirectory({
   const { formatDateTime, locale, tr } = useI18n();
   const appNav = useOptionalAppNavigationContext();
   const hub = useSessionHub();
+  const sidebarActions = (
+    session: ConversationSessionSummary,
+    owner = hub.workspaces.find((item) => item.id === session.workspace_id),
+  ) => ({
+    onOpenFork: () => {
+      const open = () => {
+        useSessionViewStore.getState().requestPanel(session.id, "actions");
+        if (hub.selected?.id !== session.id) hub.select(session.id);
+      };
+      if (appNav?.app.leaveWorkspaceIfActive) void appNav.app.leaveWorkspaceIfActive(open);
+      else open();
+    },
+    onOpenWorkspace:
+      owner?.path && !owner.remote && owner.id === session.workspace_id
+        ? async () => {
+            await api.openWorkspaceStoragePath(owner.id, "");
+          }
+        : undefined,
+  });
   const currentSessionId = useRef(hub.selected?.id);
   currentSessionId.current = hub.selected?.id;
   const scanning = useDelayedBusy(hub.loading);
@@ -819,24 +839,7 @@ export function SessionDirectory({
                                   hub.select(undefined, true);
                                 void hub.refresh();
                               }}
-                              onOpenFork={() => {
-                                const open = () => {
-                                  useSessionViewStore
-                                    .getState()
-                                    .requestPanel(rowSession.id, "actions");
-                                  if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
-                                };
-                                if (appNav?.app.leaveWorkspaceIfActive)
-                                  void appNav.app.leaveWorkspaceIfActive(open);
-                                else open();
-                              }}
-                              onOpenWorkspace={
-                                !owner.remote && owner.path && owner.id === rowSession.workspace_id
-                                  ? async () => {
-                                      await api.openWorkspaceStoragePath(owner.id, "");
-                                    }
-                                  : undefined
-                              }
+                              {...sidebarActions(rowSession, owner)}
                               onConnectTerminal={() => {
                                 const open = () => {
                                   useSessionViewStore
@@ -939,11 +942,13 @@ export function SessionDirectory({
       </div>
       <SidebarWorkerDrawer
         model={drawerModel}
+        sidebarActions={sidebarActions}
         access={hostAccess}
         directoryRef={directoryRef}
         selectedSessionId={selectedId}
         workerCandidateSessions={ownerLeadGroup?.sessions ?? []}
         dropState={workerDrop.drawerDropState}
+        dropRefusal={workerDrop.dropRefusal}
         operationBusy={workerDrop.operationBusy}
         transientOverTenNotice={workerDrop.transientOverTenNotice}
         statusRevision={drawerStatusRevision}

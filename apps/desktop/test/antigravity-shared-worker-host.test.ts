@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityCreationCapacity } from "../../../packages/backend/src/agents/antigravity/creation-capacity";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -646,6 +647,51 @@ it("expires a reserved create before session/new and lets a fresh request take t
   expect(await f.create()).toMatchObject({ accepted: true });
   expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
+it("settles an expired first prompt as unsent and preserves the created session under the original request", async () => {
+  const f = fixture();
+  const nativeId = randomUUID();
+  f.reuseNextNativeId(nativeId);
+  const request = {
+    requestId: randomUUID(),
+    deviceId,
+    workspaceId,
+    prompt: "Expired first prompt",
+  };
+  const create = () => f.web.sessionProviderCreate("antigravity", request);
+  const consume = AntigravityCreationCapacity.prototype.consumePrompt;
+  vi.spyOn(AntigravityCreationCapacity.prototype, "consumePrompt").mockImplementationOnce(function (
+    this: AntigravityCreationCapacity,
+    ticket,
+    ...rest
+  ) {
+    const elapsed = vi.spyOn(performance, "now").mockReturnValue(ticket.deadline + 1);
+    try {
+      return consume.call(this, ticket, ...rest);
+    } finally {
+      elapsed.mockRestore();
+    }
+  });
+  const outcome = await create();
+  expect(outcome).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-busy",
+    requestId: request.requestId,
+    sessionId: expect.any(String),
+  });
+  expect(f.nativeId(outcome.sessionId)).toBe(nativeId);
+  expect(f.binding(outcome.sessionId).status).toBe("active");
+  expect(f.receipt(request.requestId)).toMatchObject({
+    status: "not-dispatched",
+    ack: { requestId: request.requestId, sessionId: outcome.sessionId, reason: "session-busy" },
+  });
+  expect(await create()).toEqual(outcome);
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
+  expect(await f.create()).toMatchObject({ accepted: true });
 });
 
 it("registers both Workers before their first prompt and closes or restarts only the selected session", async () => {

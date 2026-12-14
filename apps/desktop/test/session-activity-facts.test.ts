@@ -280,3 +280,95 @@ it("limits a continuous ten seconds to four external batches and cancels invalid
   expect(read(adopted, b)).toEqual([undefined, undefined]);
   expect(batches).toHaveLength(4);
 });
+
+it.each([63, 64, 65, 127, 128, 1024])(
+  "keeps canonical opening and terminal positions across %i unrelated witnesses",
+  (count) => {
+    for (const [first, late] of [
+      ["opened", "first-input"],
+      ["first-input", "opened"],
+      ["completed", "failed"],
+      ["stopped", "completed"],
+    ] as const) {
+      const { store, read } = fixture();
+      const owner = store.bind(identity("A"), "managed");
+      expect(store.commit(owner, fact(1, { kind: first, turnId: "t" }, 100))).toBe(true);
+      for (let i = 1; i <= count; i++)
+        expect(store.commit(owner, fact(i + 1, steer(String(i)), 100 + i))).toBe(true);
+      const revision = store.revision;
+      expect(store.commit(owner, fact(count + 2, { kind: late, turnId: "t" }, 9000))).toBe(false);
+      expect(read(owner)).toEqual([100 + count]);
+      expect(store.revision).toBe(revision);
+      expect(store.commit(owner, fact(count + 2, { kind: late, turnId: "next" }, 10000))).toBe(
+        true,
+      );
+    }
+  },
+);
+
+it.each(["initial", "cross-commit", "external", "flush", "project", "revision"])(
+  "isolates a failed %s notice and retries only the invalidation",
+  (via) => {
+    let now = 0;
+    let fail = false;
+    const notices: string[][] = [];
+    const store = new MemoryActivityStore({
+      monotonicNow: () => now,
+      publish: (owners) => {
+        if (fail) {
+          fail = false;
+          throw new Error("observer unavailable");
+        }
+        notices.push(owners.map((owner) => owner.sessionId));
+      },
+    });
+    const external = via === "external";
+    const a = store.bind(identity("A"), external ? "external" : "managed");
+    const b = store.bind(identity("B"), "managed");
+    const visible = new Set([a, b]);
+    const read = () => store.project([a, b], visible);
+    if (via !== "initial") {
+      if (external) {
+        for (const time of [100, 200])
+          store.scan(a, { kind: "external-update", clock: native(time) });
+      } else {
+        store.commit(a, fact(1, steer("1"), 100));
+        store.commit(a, fact(2, steer("2"), 200));
+      }
+      notices.length = 0;
+      now = external ? 2500 : 100;
+    }
+    fail = true;
+    const cross = via === "external" || via === "cross-commit";
+    if (cross) expect(store.commit(b, fact(1, steer("B"), 300))).toBe(true);
+    else if (via === "initial") expect(store.commit(a, fact(2, steer("2"), 200))).toBe(true);
+    else if (via === "flush") store.flush();
+    else if (via === "project") read();
+    else void store.revision;
+    expect(read()).toEqual([200, cross ? 300 : undefined]);
+    expect(notices).toEqual(cross ? [["B"]] : []);
+    const revision = store.revision;
+    expect(store.nextDeadline()).toBeGreaterThan(now);
+    now += 10_000;
+    store.flush();
+    expect(notices).toEqual(cross ? [["B"], ["A"]] : [["A"]]);
+    expect(store.revision).toBe(revision);
+    expect(store.nextDeadline()).toBeUndefined();
+    expect(store.commit(a, fact(2, steer("2"), 999))).toBe(false);
+  },
+);
+
+it("does not retry a notice for a retired binding even if the subscriber retires it", () => {
+  let calls = 0;
+  const store = new MemoryActivityStore({
+    publish: ([writer]) => {
+      calls++;
+      store.retire(writer!);
+      throw new Error("retired");
+    },
+  });
+  const a = store.bind(identity("A"), "managed");
+  expect(store.commit(a, fact(1, steer("1"), 200))).toBe(true);
+  expect(store.nextDeadline()).toBeUndefined();
+  expect(calls).toBe(1);
+});

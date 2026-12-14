@@ -22,7 +22,9 @@ export type ActivityEvent =
 
 export type ActivityFact = Readonly<{
   origin: "first-live" | "history" | "replay" | "update" | "unconfirmed";
-  // Verified monotone first-insertion position within this owner, stable across retries.
+  // First position and clock belong to the canonical activityFactKey. All
+  // witnesses of a transition (including different terminal outcomes) must
+  // reuse them, even after the source has advanced to another turn.
   // Transport sequence, scan order and observation counters cannot establish this.
   sequence: number;
   event: ActivityEvent;
@@ -78,6 +80,9 @@ type Row = {
   claims: string[];
   sequence: number;
   recent: Set<string>;
+  // Keep each transition independently of the traffic within a long turn.
+  opening?: string;
+  terminal?: string;
   published?: number;
   pending?: number;
   lastNotice?: number;
@@ -101,7 +106,7 @@ type Options = {
 export class MemoryActivityStore implements ActivityStore {
   readonly #owners = new Map<string, Row>();
   readonly #claims = new Map<string, Set<Row>>();
-  readonly #fast = new Map<Row, number>();
+  readonly #notices = new Map<Row, number>();
   readonly #external = new Set<Row>();
   #deadline?: number;
   #revision = 0;
@@ -173,7 +178,7 @@ export class MemoryActivityStore implements ActivityStore {
     if (!row) return;
     this.#unclaim(row);
     this.#owners.delete(address(writer));
-    this.#fast.delete(row);
+    this.#notices.delete(row);
     this.#external.delete(row);
     if (!this.#external.size) this.#deadline = undefined;
     this.#revision++;
@@ -188,14 +193,28 @@ export class MemoryActivityStore implements ActivityStore {
     const row = this.#current(writer);
     if (
       !row ||
+      row.opening === key ||
+      row.terminal === key ||
       !Number.isSafeInteger(fact.sequence) ||
       fact.sequence <= row.sequence ||
       row.recent.has(key)
     )
       return false;
     row.sequence = fact.sequence;
-    // A single transition can have multiple witnesses (opening and first input).
-    // Older retries remain excluded by the source position after eviction.
+    // Pin the last opening and terminal independently: a second native witness
+    // may have its own record position. Once superseded, retries must carry
+    // the canonical position and are fenced by row.sequence.
+    switch (fact.event.kind) {
+      case "opened":
+      case "first-input":
+        row.opening = key;
+        break;
+      case "completed":
+      case "failed":
+      case "stopped":
+        row.terminal = key;
+        break;
+    }
     if (row.recent.size >= recentWitnesses) row.recent.delete(row.recent.values().next().value!);
     row.recent.add(key);
     this.#advance(row, fact.clock.atMs, now);
@@ -228,16 +247,31 @@ export class MemoryActivityStore implements ActivityStore {
     row.published = atMs;
     this.#revision++;
     if (row.lastNotice !== undefined && now < row.lastNotice + fastWindow) {
-      this.#fast.set(row, row.lastNotice + fastWindow);
+      this.#notices.set(row, row.lastNotice + fastWindow);
       return;
     }
     row.lastNotice = now;
-    this.#publish?.([row.writer]);
+    this.#notify([row.writer], now);
+  }
+
+  #notify(batch: ActivityWriter[], now: number) {
+    try {
+      this.#publish?.(batch);
+    } catch {
+      // Commit already succeeded. Retry just the invalidation, coalesced
+      // with subsequent changes, and never resurrect a retired writer.
+      for (const writer of batch) {
+        const row = this.#current(writer);
+        if (!row) continue;
+        const due = now + (writer.mode === "managed" ? fastWindow : externalWindow);
+        this.#notices.set(row, Math.min(due, this.#notices.get(row) ?? due));
+      }
+    }
   }
 
   nextDeadline() {
     let next = this.#deadline;
-    for (const due of this.#fast.values()) if (next === undefined || due < next) next = due;
+    for (const due of this.#notices.values()) if (next === undefined || due < next) next = due;
     return next;
   }
 
@@ -246,24 +280,26 @@ export class MemoryActivityStore implements ActivityStore {
   }
 
   #settle(now: number) {
-    const batch: ActivityWriter[] = [];
-    for (const [row, due] of this.#fast) {
+    const batch = new Set<ActivityWriter>();
+    for (const [row, due] of this.#notices) {
       if (due > now) continue;
-      this.#fast.delete(row);
+      this.#notices.delete(row);
       row.lastNotice = now;
-      batch.push(row.writer);
+      batch.add(row.writer);
     }
     if (this.#deadline !== undefined && now >= this.#deadline) {
       for (const row of this.#external) {
+        // An external batch can also satisfy a failed initial notification.
+        this.#notices.delete(row);
         row.published = row.pending;
         row.pending = undefined;
-        batch.push(row.writer);
+        batch.add(row.writer);
       }
       this.#external.clear();
       this.#deadline = undefined;
       this.#revision++;
     }
-    if (batch.length) this.#publish?.(batch);
+    if (batch.size) this.#notify([...batch], now);
   }
 
   project(

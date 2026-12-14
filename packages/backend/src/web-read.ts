@@ -16,10 +16,7 @@ import {
   type ConversationReadResult,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
-import {
-  antigravityWorkerDispatch,
-  AntigravityWorkerAdmission,
-} from "./agents/antigravity/admission-trace";
+import { AntigravityWorkerAdmission } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
 import { readManagedRecords, type ManagedRecord } from "./agents/codex/managed-records";
@@ -879,14 +876,15 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) => {
-            if (acp === this.#devin) return acp.control(direct, guard);
-            const dispatch = (check?: () => void) =>
-              this.#antigravity.control(direct, check, restrictNativePolicy, undefined, guard);
-            return delegated && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(dispatch, guard)
-              : dispatch(guard);
-          },
+          (direct, guard) =>
+            acp === this.#devin
+              ? acp.control(direct, guard)
+              : this.#antigravity.sendDirect(
+                  direct,
+                  guard,
+                  restrictNativePolicy,
+                  delegated && !!beforeWorkerDispatch,
+                ),
         );
       }
       if (provider === this.#antigravity)

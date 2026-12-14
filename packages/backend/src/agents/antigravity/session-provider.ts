@@ -56,6 +56,7 @@ import {
 } from "./session-options";
 import type { AntigravityReservedSend } from "./shared-process";
 import { AntigravitySharedBindings } from "./shared-binding";
+import { antigravityWorkerDispatch } from "./admission-trace";
 import { AntigravityAttachmentLifecycle, type ControlAttachment } from "./attachment-lifecycle";
 import { isRecord } from "./antigravity-frame-value";
 import type {
@@ -287,6 +288,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     } finally {
       this.#controlFlights.delete(requestId);
     }
+  }
+
+  sendDirect(
+    value: Record<string, unknown>,
+    guard: (() => void) | undefined,
+    restrictNativePolicy: boolean,
+    traceWorker: boolean,
+  ) {
+    const dispatch = (check?: () => void) =>
+      this.control(value, check, restrictNativePolicy, undefined, guard);
+    return traceWorker && guard ? antigravityWorkerDispatch(dispatch, guard) : dispatch(guard);
   }
 
   updateSettings(value: Record<string, unknown>) {

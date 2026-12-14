@@ -118,7 +118,7 @@ export function ArtifactWorkspace({
     return () => observer.disconnect();
   }, [webPreviewOpen]);
   const previewPlacement = webPreviewOpen ? placement : undefined;
-  const onLayoutChanged: GroupProps["onLayoutChanged"] = (layout, { isUserInteraction }) => {
+  const onLayoutChanged: GroupProps["onLayoutChanged"] = (layout) => {
     const panel = group.current?.querySelector<HTMLElement>("#conversation-files");
     const percent = layout["conversation-files"];
     if (!panel || percent === undefined || previewPlacement) {
@@ -128,10 +128,6 @@ export function ArtifactWorkspace({
     if (!dockOpen.current) return;
     const available = dockAvailableWidth(panel);
     if (available <= 0) return;
-    if (isUserInteraction) {
-      width.current.preferred = (percent * available) / 100;
-      return;
-    }
     if (fittedDock.current === panel) return;
     fittedDock.current = panel;
     // A fresh registration may restore an old percentage. Start this column

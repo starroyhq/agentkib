@@ -36,55 +36,198 @@ function openingWidth(node: HTMLElement, { preferred, readAllocation }: Artifact
     : resolveDockWidth(preferred, available);
 }
 
-function hitsDockGrip(event: PointerEvent, separator: Element) {
-  if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Node)) return false;
-  if (separator.contains(event.target)) return true;
-  if (!separator.parentElement?.contains(event.target)) return false;
-  const rect = separator.getBoundingClientRect();
-  const size = window.matchMedia?.("(pointer:coarse)").matches
-    ? dockResizeTarget.coarse
-    : dockResizeTarget.fine;
-  return (
-    rect.width > 0 &&
-    event.clientY >= rect.top &&
-    event.clientY <= rect.bottom &&
-    Math.abs(event.clientX - (rect.x + rect.width / 2)) <= Math.max(size, rect.width) / 2
-  );
+interface DockEntrance {
+  pause: () => void;
+  resume: () => void;
+  takeOver: () => void;
 }
 
-function trackDockGrip(separator: HTMLElement) {
-  let press: PointerEvent | undefined;
-  const listeners = new AbortController();
-  const options = { capture: true, signal: listeners.signal };
-  const remember = (event: PointerEvent) => {
-    if (event.button !== 0 || (press?.defaultPrevented && press.pointerId !== event.pointerId))
-      return;
-    press = hitsDockGrip(event, separator) ? event : undefined;
+interface DockPress {
+  event: PointerEvent;
+  room: number;
+  startWidth: number;
+  lastX: number;
+  owned: boolean;
+  entrance?: DockEntrance;
+  lastWidth?: number;
+}
+
+function trackDockGrip(
+  node: HTMLElement,
+  separator: HTMLElement,
+  width: ArtifactDockWidth,
+  panelApi: RefObject<PanelImperativeHandle | null>,
+  activeEntrance: RefObject<DockEntrance | undefined>,
+) {
+  const group = node.parentElement!;
+  const readWidth = (room: number) => {
+    const percent = width.readAllocation(node);
+    return percent === undefined ? node.getBoundingClientRect().width : (percent * room) / 100;
   };
-  const forget = (event: PointerEvent) => {
-    if (press?.pointerId === event.pointerId) press = undefined;
+  let press: DockPress | undefined;
+  let keyResize: { event: KeyboardEvent; room: number; start: number } | undefined;
+
+  const claimPress = () => {
+    if (
+      press &&
+      !press.owned &&
+      press.event.defaultPrevented &&
+      separator.dataset.separator === "active"
+    ) {
+      // Let the library resolve the hit region, including input changes and
+      // overlapping resize groups. Only a claimed separator owns the pointer.
+      press.owned = true;
+      press.entrance = activeEntrance.current;
+      if (press.entrance) {
+        press.startWidth = node.getBoundingClientRect().width;
+        press.entrance.pause();
+      }
+    }
+    return press?.owned ? press : undefined;
   };
-  window.addEventListener("pointerdown", remember, options);
-  window.addEventListener("pointerup", forget, options);
-  window.addEventListener("pointercancel", forget, options);
-  window.addEventListener(
-    "lostpointercapture",
-    (event) => {
-      if (event.target === separator) forget(event);
-    },
-    options,
-  );
-  window.addEventListener("blur", () => (press = undefined), { signal: listeners.signal });
-  return () => {
-    listeners.abort();
-    if (!press?.defaultPrevented) return;
-    const { pointerId, pointerType } = press;
+  const rememberWidth = (start: number, end: number | undefined) => {
+    // The layout engine rounds percentages on each conversion to pixels.
+    if (end !== undefined && Math.abs(end - start) >= 0.02) width.preferred = end;
+  };
+  const finish = (cancel: boolean) => {
+    const active = claimPress();
+    press = undefined;
+    if (!active) return;
+    rememberWidth(active.startWidth, active.lastWidth);
+    active.entrance?.resume();
+    if (!cancel) return;
+    const { pointerId, pointerType } = active.event;
     if (separator.hasPointerCapture?.(pointerId)) separator.releasePointerCapture(pointerId);
-    // Disabling a separator only prevents new drags. Cancel the one the library
-    // claimed while this column was open, committing its last valid position.
     separator.ownerDocument.dispatchEvent(
       new PointerEvent("pointercancel", { pointerId, pointerType }),
     );
+  };
+  const currentPress = (event: PointerEvent) => {
+    const active = claimPress();
+    if (
+      !active ||
+      active.event.pointerId !== event.pointerId ||
+      active.event.pointerType !== event.pointerType
+    )
+      return;
+    if (active.room !== dockAvailableWidth(node)) {
+      // Keep the last pixel width sampled before the coordinate system changed.
+      finish(true);
+      return;
+    }
+    return active;
+  };
+  const listeners = new AbortController();
+  const bubble = { signal: listeners.signal };
+  const capture = { ...bubble, capture: true };
+  const rememberPress = (event: PointerEvent) => {
+    if (event.defaultPrevented || (event.pointerType === "mouse" && event.button !== 0)) return;
+    if (claimPress()) return;
+    const room = dockAvailableWidth(node);
+    press =
+      room > 0
+        ? { event, room, startWidth: readWidth(room), lastX: event.clientX, owned: false }
+        : undefined;
+  };
+  const moveEntrance = (event: PointerEvent) => {
+    const active = currentPress(event);
+    if (!active) return;
+    if (!event.buttons) {
+      finish(true);
+      return;
+    }
+    if (!active.entrance) return;
+    // The native drag originated at the logical width, before entrance clipping.
+    // For a grip acquired during entrance, follow movement from the visible edge.
+    event.preventDefault();
+    if (event.clientX === active.lastX) return;
+    if (active.lastWidth === undefined) {
+      separator.setPointerCapture?.(event.pointerId);
+      active.entrance.takeOver();
+    }
+    active.lastX = event.clientX;
+    panelApi.current?.resize(
+      resolveDockWidth(
+        Math.max(fileDockMinWidth, active.startWidth + active.event.clientX - event.clientX),
+        active.room,
+      ),
+    );
+    active.lastWidth = readWidth(active.room);
+  };
+  const recordMove = (event: PointerEvent) => {
+    const active = currentPress(event);
+    if (
+      !active ||
+      active.entrance ||
+      event.defaultPrevented ||
+      !event.buttons ||
+      event.clientX === active.lastX
+    )
+      return;
+    active.lastX = event.clientX;
+    active.lastWidth = readWidth(active.room);
+  };
+  const checkRoom = () => {
+    if (press && press.room !== dockAvailableWidth(node)) finish(true);
+  };
+  const endPress = (event: PointerEvent) => {
+    if (press?.event.pointerId === event.pointerId && press.event.pointerType === event.pointerType)
+      finish(false);
+  };
+  const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(checkRoom) : undefined;
+  resize?.observe(group);
+  const acquisition = new MutationObserver(() => {
+    if (press?.owned && separator.dataset.separator !== "active") finish(false);
+    else claimPress();
+  });
+  acquisition.observe(separator, { attributes: true, attributeFilter: ["data-separator"] });
+  window.addEventListener("pointerdown", rememberPress, capture);
+  window.addEventListener("pointerdown", claimPress, bubble);
+  window.addEventListener("pointermove", moveEntrance, capture);
+  window.addEventListener("pointermove", recordMove, bubble);
+  window.addEventListener("pointerup", endPress, capture);
+  window.addEventListener("pointercancel", endPress, capture);
+  window.addEventListener(
+    "lostpointercapture",
+    (event) => {
+      if (event.target === separator) endPress(event);
+    },
+    capture,
+  );
+  window.addEventListener("resize", checkRoom, bubble);
+  window.addEventListener("blur", () => finish(true), bubble);
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      claimPress();
+      if (
+        event.target !== separator ||
+        event.defaultPrevented ||
+        !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
+      )
+        return;
+      finish(true);
+      const room = dockAvailableWidth(node);
+      if (room > 0) keyResize = { event, room, start: readWidth(room) };
+    },
+    capture,
+  );
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (keyResize?.event !== event) return;
+      const { start, room } = keyResize;
+      keyResize = undefined;
+      if (event.defaultPrevented && room === dockAvailableWidth(node))
+        rememberWidth(start, readWidth(room));
+    },
+    bubble,
+  );
+  return () => {
+    listeners.abort();
+    resize?.disconnect();
+    acquisition.disconnect();
+    finish(true);
   };
 }
 
@@ -99,6 +242,7 @@ export function useArtifactDockMotion(
   const panelApi = useRef<PanelImperativeHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
   const moving = useRef<Animation | null>(null);
+  const activeEntrance = useRef<DockEntrance | undefined>(undefined);
   const offset = useRef<{ visible: number; expanded: number } | undefined>(undefined);
   useLayoutEffect(() => {
     if (!wasOpen) return;
@@ -160,69 +304,33 @@ export function useArtifactDockMotion(
       allocationChange?.disconnect();
       if (width.current.syncEntrance === syncEntrance) delete width.current.syncEntrance;
     };
-    // The resize library snapshots its drag origin on document capture. Hand it the
-    // visible size first so grabbing the moving handle does not jump to the end.
-    const separator = node.previousElementSibling;
-    let earlyDrag: AbortController | undefined;
-    const grab = (event: PointerEvent) => {
-      if (earlyDrag || !(separator instanceof HTMLElement) || !hitsDockGrip(event, separator))
-        return;
-      const start = node.getBoundingClientRect().width;
-      if (start >= fileDockMinWidth) {
-        panelApi.current?.resize(start);
-        animation.finish();
-        return;
-      }
-
-      // resize() clamps to the minimum. Applying that on pointerdown would move
-      // the handle out from under the pointer before the library can hit-test it.
-      animation.pause();
-      earlyDrag = new AbortController();
-      const options = { capture: true, signal: earlyDrag.signal };
-      const end = (e: Event) => {
-        if ("pointerId" in e && e.pointerId !== event.pointerId) return;
-        earlyDrag?.abort();
-        earlyDrag = undefined;
+    const entrance: DockEntrance = {
+      pause: () => {
+        if (moving.current === animation) animation.pause();
+      },
+      resume: () => {
         if (moving.current === animation) animation.play();
-      };
-      const move = (e: PointerEvent) => {
-        if (e.pointerId !== event.pointerId) return;
-        if (!e.buttons) return end(e);
-        // The library owns the gesture, but its layout snapshot still contains
-        // the fully open size. Consume this move using the visible origin instead.
-        e.preventDefault();
-        const delta = event.clientX - e.clientX;
-        if (moving.current === animation) {
-          if (!delta) return;
-          moving.current = null;
-          window.removeEventListener("pointerdown", grab, true);
-          stopTrackingWidth();
-          animation.cancel();
-        }
-        const requested = Math.max(fileDockMinWidth, start + delta);
-        width.current.preferred = resolveDockWidth(requested, dockAvailableWidth(node));
-        panelApi.current?.resize(width.current.preferred);
-      };
-      separator.setPointerCapture?.(event.pointerId);
-      window.addEventListener("pointermove", move, options);
-      window.addEventListener("pointerup", end, options);
-      window.addEventListener("pointercancel", end, options);
-      window.addEventListener("lostpointercapture", end, options);
-      window.addEventListener("blur", end, { signal: earlyDrag.signal });
+      },
+      takeOver: () => {
+        if (moving.current !== animation) return;
+        moving.current = null;
+        stopTrackingWidth();
+        animation.cancel();
+        activeEntrance.current = undefined;
+      },
     };
-    if (open) window.addEventListener("pointerdown", grab, true);
+    if (open) activeEntrance.current = entrance;
     animation.onfinish = () => {
       if (moving.current !== animation) return;
       stopTrackingWidth();
-      window.removeEventListener("pointerdown", grab, true);
+      if (activeEntrance.current === entrance) activeEntrance.current = undefined;
       moving.current = null;
       if (open) animation.cancel();
       else release();
     };
     return () => {
       stopTrackingWidth();
-      window.removeEventListener("pointerdown", grab, true);
-      earlyDrag?.abort();
+      if (activeEntrance.current === entrance) activeEntrance.current = undefined;
       // A toggle during travel starts at the current position.
       if (
         moving.current === animation &&
@@ -237,8 +345,10 @@ export function useArtifactDockMotion(
   }, [open, width, wasOpen, release]);
 
   useLayoutEffect(() => {
-    const separator = panel.current?.previousElementSibling;
-    if (open && width && separator instanceof HTMLElement) return trackDockGrip(separator);
+    const node = panel.current;
+    const separator = node?.previousElementSibling;
+    if (open && width && node && separator instanceof HTMLElement)
+      return trackDockGrip(node, separator, width.current, panelApi, activeEntrance);
     // Returning to the underlying files can retire this grip without closing the column.
   }, [open, view, width]);
 

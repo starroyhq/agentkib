@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState, type ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   ArtifactPanel,
@@ -73,12 +73,16 @@ function mockDockMotion(reduced = false) {
       return new DOMRect(0, 0, maxWidth.endsWith("px") ? parseFloat(maxWidth) : 360, 800);
     },
   });
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches:
-      query === "(min-width: 1280px)" || (reduced && query === "(prefers-reduced-motion: reduce)"),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-  }));
+  const wide = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal("matchMedia", (query: string) =>
+    query === "(min-width: 1280px)"
+      ? wide
+      : {
+          matches: reduced && query === "(prefers-reduced-motion: reduce)",
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+  );
   const slides: {
     element: HTMLElement;
     timing: KeyframeAnimationOptions;
@@ -122,18 +126,38 @@ function mockDockMotion(reduced = false) {
       return motion;
     },
   });
-  return slides;
+  return Object.assign(slides, {
+    setWide(matches: boolean) {
+      act(() => {
+        wide.matches = matches;
+        wide.dispatchEvent(new Event("change"));
+      });
+    },
+  });
 }
+
+const Group = webSessionPlatform.components.ResizablePanelGroup;
+const expandedGripPlatform = {
+  ...webSessionPlatform,
+  components: {
+    ...webSessionPlatform.components,
+    ResizablePanelGroup: (props: ComponentProps<typeof Group>) => (
+      // A library hit region may be wider than the current primary pointer's.
+      <Group {...props} resizeTargetMinimumSize={{ fine: 20, coarse: 20 }} />
+    ),
+  },
+};
 
 function renderDock({
   reduced = false,
   releaseOnClose = false,
   record = false,
   webPreview = false,
+  platform = webSessionPlatform,
 } = {}) {
   const slides = mockDockMotion(reduced);
   const view = (open: boolean, content = "Loading", serial = 0) => (
-    <SessionPlatformProvider platform={webSessionPlatform}>
+    <SessionPlatformProvider platform={platform}>
       <SessionPanelToolbarEnd>{!record && <button>Toggle files</button>}</SessionPanelToolbarEnd>
       <ArtifactWorkspace
         webPreviewOpen={webPreview && open}
@@ -1107,22 +1131,26 @@ it("continues the same entrance when a second transcript file replaces the first
   expect(await screen.findByText("Contents of next.txt")).toBeVisible();
 });
 
-it("hands off a moving column to its own resize handle, never to a content click", () => {
-  const { slides, update, column } = renderDock();
-  update(true);
+it("takes over an entrance above the minimum only when a claimed grip moves", async () => {
+  const { motion, down, move, up } = renderEarlyGrip(335);
   fireEvent.pointerDown(screen.getByText("Loading"), { button: 0 });
-  expect(slides[0].finish).not.toHaveBeenCalled();
-  const handle = screen.getByRole("separator", { hidden: true });
-  expect(handle).toBe(column()?.previousElementSibling);
-  vi.spyOn(column()!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 335, 600));
-  fireEvent.pointerDown(handle, { button: 0 });
-  expect(slides[0].finish).toHaveBeenCalledOnce();
-  act(() => slides[0].onfinish?.());
-  fireEvent.pointerDown(handle, { button: 0 });
-  expect(slides[0].finish).toHaveBeenCalledOnce();
+  expect(motion.playState).toBe("running");
+
+  down();
+  await act(async () => {});
+  expect(motion.playState).toBe("paused");
+  expect(move(0)).toBeCloseTo(360);
+  expect(motion.cancel).not.toHaveBeenCalled();
+  expect(move(80)).toBeCloseTo(415);
+  expect(motion.cancel).toHaveBeenCalledOnce();
+  up();
 });
 
 function mockDockSplitMetrics() {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+    if (this.hasAttribute("data-group")) return 1001;
+    return this.hasAttribute("data-separator") ? 1 : 0;
+  });
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
     function (this: HTMLElement) {
       if (this.id === "conversation-files") return 360;
@@ -1165,9 +1193,10 @@ function renderEarlyGrip(width: number) {
   return { ...mockDockGrip(column()!, width), update, motion: slides[0] };
 }
 
-it("continues the entrance after a press without dragging and accepts a new grab", () => {
+it("continues the entrance after a press without dragging and accepts a new grab", async () => {
   const { motion, down, up, move } = renderEarlyGrip(264);
   down();
+  await act(async () => {});
   expect(motion.playState).toBe("paused");
   up();
   expect(motion.playState).toBe("running");
@@ -1230,30 +1259,34 @@ it.each([
   { phase: "entrance", movement: 100 },
   { phase: "settled", movement: 100 },
   { phase: "settled", movement: 0 },
-])("terminates a $phase grip on close after $movement px of movement", ({ phase, movement }) => {
-  const { dock, handle, motion, update, down, up, move } = renderEarlyGrip(
-    phase === "entrance" ? 264 : 360,
-  );
-  if (phase === "settled") act(() => motion.onfinish?.());
-  down();
-  if (movement) {
-    const start = phase === "entrance" ? 264 : 360;
-    expect(move(movement)).toBeCloseTo(start + movement);
-  }
-  expect(handle).toHaveAttribute("data-separator", "active");
-  const activeWidth = Number(dock.style.flexGrow) * 10;
-  update(false);
-  expect(handle).toHaveAttribute("aria-disabled", "true");
-  expect(move(230)).toBeCloseTo(activeWidth);
-  update(true);
-  expect(move(290)).toBeCloseTo(activeWidth);
-  up();
-  expect(move(320)).toBeCloseTo(activeWidth);
-  expect(handle).not.toHaveAttribute("data-separator", "active");
-  down();
-  expect(move(110)).not.toBeCloseTo(activeWidth);
-  up();
-});
+])(
+  "terminates a $phase grip on close after $movement px of movement",
+  async ({ phase, movement }) => {
+    const { dock, handle, motion, update, down, up, move } = renderEarlyGrip(
+      phase === "entrance" ? 264 : 360,
+    );
+    if (phase === "settled") act(() => motion.onfinish?.());
+    down();
+    if (movement) {
+      const start = phase === "entrance" ? 264 : 360;
+      expect(move(movement)).toBeCloseTo(start + movement);
+    }
+    expect(handle).toHaveAttribute("data-separator", "active");
+    const activeWidth = Number(dock.style.flexGrow) * 10;
+    await act(async () => {});
+    update(false);
+    expect(handle).toHaveAttribute("aria-disabled", "true");
+    expect(move(230)).toBeCloseTo(activeWidth);
+    update(true);
+    expect(move(290)).toBeCloseTo(activeWidth);
+    up();
+    expect(move(320)).toBeCloseTo(activeWidth);
+    expect(handle).not.toHaveAttribute("data-separator", "active");
+    down();
+    expect(move(110)).not.toBeCloseTo(activeWidth);
+    up();
+  },
+);
 
 it("ends a record grip when returning in place to an already open file tab", async () => {
   mockDockSplitMetrics();
@@ -1278,4 +1311,189 @@ it("ends a record grip when returning in place to an already open file tab", asy
   down();
   expect(move(50)).toBeCloseTo(510);
   up();
+});
+
+function prepareRememberedDock(reduced = false) {
+  let available = 1447;
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+    if (this.hasAttribute("data-group")) return available + 1;
+    return this.hasAttribute("data-separator") ? 1 : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.id === "conversation") return available - 360;
+      if (this.id === "conversation-files") return 360;
+      return 1;
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.id === "conversation-files") return available - 359;
+      if (this.hasAttribute("data-separator")) return available - 360;
+      return 0;
+    },
+  );
+  const dock = renderDock({ reduced });
+  const finish = () => act(() => dock.slides.at(-1)?.onfinish?.());
+  const layoutWidth = () => (Number(dock.column()!.style.flexGrow) * available) / 100;
+  const grip = () => {
+    const panel = dock.column()!;
+    const handle = panel.previousElementSibling!;
+    const x = available - layoutWidth();
+    vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(x, 0, 1, 600));
+    vi.spyOn(panel, "getBoundingClientRect").mockImplementation(() => {
+      const width = layoutWidth();
+      return new DOMRect(available + 1 - width, 0, width, 600);
+    });
+    const press = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
+    return {
+      handle,
+      down: () => fireEvent.pointerDown(handle, press),
+      move: (delta: number, y = 0) =>
+        fireEvent.pointerMove(handle, { ...press, clientX: x - delta, clientY: 10 + y }),
+      up: (delta = 0, y = 0) =>
+        fireEvent.pointerUp(handle, { ...press, clientX: x - delta, clientY: 10 + y, buttons: 0 }),
+    };
+  };
+  const close = () => {
+    dock.update(false);
+    finish();
+    expect(dock.column()).toBeNull();
+  };
+  const open = () => {
+    dock.update(true);
+    finish();
+  };
+  open();
+  const first = grip();
+  first.down();
+  first.move(380);
+  first.up(380);
+  expect(layoutWidth()).toBeCloseTo(740, 1);
+
+  return { ...dock, open, close, grip, layoutWidth, resize: (room: number) => (available = room) };
+}
+
+it.each(["click", "vertical move", "close while held", "reduced motion click"] as const)(
+  "does not overwrite the 740px preference with a clamped allocation after %s",
+  (action) => {
+    const dock = prepareRememberedDock(action === "reduced motion click");
+    dock.close();
+    dock.resize(999);
+    dock.open();
+    expect(dock.layoutWidth()).toBeCloseTo(579, 1);
+
+    const grip = dock.grip();
+    grip.down();
+    expect(grip.handle).toHaveAttribute("data-separator", "active");
+    if (action === "vertical move") {
+      grip.move(0, 47);
+      grip.up(0, 47);
+    } else if (action !== "close while held") {
+      grip.up();
+    }
+    dock.close();
+    if (action === "close while held") grip.up();
+    dock.resize(1447);
+    dock.open();
+    expect(dock.layoutWidth()).toBeCloseTo(740, 1);
+  },
+);
+
+it("keeps only the last valid drag width across a breakpoint change", () => {
+  const dock = prepareRememberedDock();
+  const grip = dock.grip();
+  grip.down();
+  grip.move(-150);
+  expect(dock.layoutWidth()).toBeCloseTo(590, 1);
+
+  dock.resize(820);
+  dock.slides.setWide(false);
+  grip.move(-240);
+  dock.resize(1447);
+  dock.slides.setWide(true);
+  grip.up(-240);
+  dock.close();
+  dock.open();
+  expect(dock.layoutWidth()).toBeCloseTo(590, 1);
+});
+
+it("remembers an actual keyboard adjustment in the clamped dock", () => {
+  const dock = prepareRememberedDock();
+  dock.close();
+  dock.resize(999);
+  dock.open();
+
+  fireEvent.keyDown(dock.grip().handle, { key: "ArrowRight" });
+  expect(dock.layoutWidth()).toBeCloseTo(529.05, 1);
+  dock.close();
+  dock.resize(1447);
+  dock.open();
+  expect(dock.layoutWidth()).toBeCloseTo(529.05, 1);
+});
+
+it("cancels a grip acquired outside the fine-pointer hit band when the dock closes", async () => {
+  mockDockSplitMetrics();
+  const dock = renderDock({ platform: expandedGripPlatform });
+  dock.update(true);
+  act(() => dock.slides[0].onfinish?.());
+  const column = dock.column()!;
+  const handle = column.previousElementSibling!;
+  vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(640, 0, 1, 600));
+  const press = {
+    pointerId: 1,
+    pointerType: "mouse",
+    button: 0,
+    buttons: 1,
+    clientX: 648,
+    clientY: 50,
+  };
+  fireEvent.pointerDown(column, press);
+  expect(handle).toHaveAttribute("data-separator", "active");
+  await act(async () => {});
+
+  dock.update(false);
+  expect(handle).toHaveAttribute("aria-disabled", "true");
+  fireEvent.pointerMove(column, { ...press, clientX: 808 });
+  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(360);
+  dock.update(true);
+  fireEvent.pointerMove(column, { ...press, clientX: 748 });
+  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(360);
+  fireEvent.pointerUp(column, { ...press, clientX: 748, buttons: 0 });
+});
+
+it("keeps the last drag width after available space changes in a still-docked layout", () => {
+  const dock = prepareRememberedDock();
+  const grip = dock.grip();
+  grip.down();
+  grip.move(-150);
+  expect(dock.layoutWidth()).toBeCloseTo(590, 1);
+  dock.resize(1220);
+  fireEvent.resize(window);
+  dock.resize(1447);
+  fireEvent.resize(window);
+  grip.move(-245);
+  grip.up(-245);
+
+  dock.close();
+  dock.open();
+  expect(dock.layoutWidth()).toBeCloseTo(590, 1);
+});
+
+it("retires an older grip when keyboard resizing takes over", () => {
+  const dock = prepareRememberedDock();
+  const grip = dock.grip();
+  grip.down();
+  grip.move(-150);
+  const before = dock.layoutWidth();
+  expect(before).toBeCloseTo(590, 1);
+  fireEvent.keyDown(grip.handle, { key: "ArrowRight" });
+  const keyboardWidth = dock.layoutWidth();
+  expect(keyboardWidth).toBeLessThan(before);
+  grip.move(-260);
+  grip.up(-260);
+  expect(dock.layoutWidth()).toBeCloseTo(keyboardWidth, 1);
+  dock.close();
+  dock.open();
+  expect(dock.layoutWidth()).toBeCloseTo(keyboardWidth, 1);
 });

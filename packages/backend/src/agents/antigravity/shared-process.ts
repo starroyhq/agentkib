@@ -22,6 +22,8 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import type { RecoveryAttempt } from "../../sessions/worker-restart-budget";
+import { beforeReservedAntigravityClose } from "./recovery-progress";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -84,12 +86,12 @@ type HistoryRead = HistoryTarget & {
   checkReplay?(): void;
   coldScope: string;
   recovery?: {
-    check(): void;
+    check(reservation?: RecoveryAttempt): void;
     writable(): Promise<void>;
     close(
       lease: SharedSlotLeaseHandle,
       expiredLoad: AcpId,
-      close: (reserve: () => void, confirmedLate: () => void) => Promise<void>,
+      close: (reserve: () => RecoveryAttempt, confirmedLate: () => void) => Promise<void>,
     ): Promise<void>;
   };
 };
@@ -363,8 +365,8 @@ export class AntigravitySharedProcess {
         if (!expired)
           return await this.#loadHistory(connection, nativeId, reference, verifyReplay, coldScope);
         if (!recovery) throw unavailable();
-        const verify = () => {
-          verifyReplay();
+        const verify = (reservation?: RecoveryAttempt) => {
+          target.beforeDispatch();
           if (
             this.#current !== connection ||
             connection.closing ||
@@ -374,7 +376,7 @@ export class AntigravitySharedProcess {
             )
           )
             throw unavailable();
-          recovery.check();
+          recovery.check(reservation);
         };
         const recheck = async () => {
           verify();
@@ -398,7 +400,8 @@ export class AntigravitySharedProcess {
                       connection.client.expiredHistoryLoad(nativeId, coldScope)?.id !== expired.id
                     )
                       throw unavailable();
-                    reserve();
+                    const reservation = reserve();
+                    beforeReservedAntigravityClose(() => verify(reservation));
                   },
                   expired.id,
                 ),

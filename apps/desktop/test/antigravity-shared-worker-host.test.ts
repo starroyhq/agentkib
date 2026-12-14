@@ -1622,6 +1622,61 @@ it.each(["database", "lease", "writer", "dispatched"] as const)(
   },
 );
 
+it.each(["database", "lease", "dispatched"] as const)(
+  "does not write a cold repair close when %s changes after reserving it",
+  async (changed) => {
+    const { f, sessionId, nativeId, lease, read, late, pollNeighbor, attempts, writes } =
+      await expiredColdHistory();
+    late();
+    await pollNeighbor();
+    const reserve = AntigravityRecoveryLedger.prototype.reserve;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof reserve>
+    ) {
+      const held = reserve.apply(this, args);
+      expect(held.status).toBe("reserved");
+      if (changed === "database") f.replaceTrajectory(nativeId);
+      if (changed === "lease") {
+        if (lease?.state !== "active") throw new Error("fixture lease is not active");
+        expect(retireSharedSlotLease(f.web.dataDir, lease)).toBe(true);
+      }
+      if (changed === "dispatched") {
+        const request = randomUUID();
+        claimManagedCommand(f.web.dataDir, request, sessionId, "held before close", deviceId, {
+          operation: "send",
+        });
+        dispatchManagedCommand(f.web.dataDir, request);
+      }
+      return held;
+    });
+    for (let retry = 0; retry < 3; retry++) await expect(read()).rejects.toThrow();
+    expect(writes()).toEqual(["session/load"]);
+    expect(attempts()).toEqual(["not-started"]);
+    await pollNeighbor();
+  },
+);
+
+it("does not publish a recovered history page after the lease is retired during the final close", async () => {
+  const { f, lease, read, late, pollNeighbor, attempts, writes } = await expiredColdHistory();
+  late();
+  await pollNeighbor();
+  const held = f.holdNextLoad();
+  const reading = read().catch((error: unknown) => error);
+  const loaded = await held;
+  const closing = f.holdNextClose();
+  loaded();
+  const confirm = await closing;
+  if (lease?.state !== "active") throw new Error("fixture lease is not active");
+  expect(retireSharedSlotLease(f.web.dataDir, lease)).toBe(true);
+  confirm();
+  expect(await reading).toBeInstanceOf(Error);
+  await expect(read()).rejects.toThrow();
+  expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
+  expect(attempts()).toEqual(["closed"]);
+  await pollNeighbor();
+});
+
 it("keeps the original source when a completed recovery load cannot write its cleanup close", async () => {
   const { f, nativeId, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
     await expiredColdHistory();
@@ -1651,9 +1706,8 @@ it("keeps the original source when a completed recovery load cannot write its cl
   await verifyNeighbor();
 });
 
-it("can retry an expired cold repair whose close never reached the wire", async () => {
-  const { f, read, late, pollNeighbor, verifyNeighbor, attempts, writes } =
-    await expiredColdHistory();
+it("does not renew an unwritten cold repair on another history read", async () => {
+  const { read, late, pollNeighbor, verifyNeighbor, attempts, writes } = await expiredColdHistory();
   late();
   await pollNeighbor();
   const clock = vi.spyOn(performance, "now");
@@ -1676,11 +1730,10 @@ it("can retry an expired cold repair whose close never reached the wire", async 
   expect(writes()).toEqual(["session/load"]);
   expect(failure).toMatchObject({ message: "operation-busy" });
   expect(attempts()).toEqual(["not-started"]);
-  await expect(read()).resolves.toMatchObject({
-    events: [{ kind: "agent-message", content: "Stored shared reply" }],
-  });
-  expect(writes()).toEqual(["session/load", "session/close", "session/load", "session/close"]);
-  expect(attempts()).toEqual(["closed"]);
+  for (let retry = 0; retry < 3; retry++)
+    await expect(read()).rejects.toThrow("control-outcome-unconfirmed");
+  expect(writes()).toEqual(["session/load"]);
+  expect(attempts()).toEqual(["not-started"]);
   await verifyNeighbor();
 });
 
@@ -2126,7 +2179,57 @@ it.each([
   }
 });
 
-it("allows a new request after the previous close was confirmed unwritten", async () => {
+it.each(["database", "lease", "dispatched", "authorization"] as const)(
+  "does not write a resident repair close when %s changes after reserving it",
+  async (changed) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding is not active");
+    const lease = f.activeLease();
+    f.appendTrajectory(nativeId);
+    const live = await f.live(sessionId);
+    const start = f.writes.length;
+    let authorized = true;
+    const reserve = AntigravityRecoveryLedger.prototype.reserve;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve").mockImplementationOnce(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof reserve>
+    ) {
+      const held = reserve.apply(this, args);
+      expect(held.status).toBe("reserved");
+      if (changed === "database") f.replaceTrajectory(nativeId);
+      if (changed === "lease") {
+        if (lease?.state !== "active") throw new Error("fixture lease is not active");
+        expect(retireSharedSlotLease(f.web.dataDir, lease)).toBe(true);
+      }
+      if (changed === "dispatched") {
+        const request = randomUUID();
+        claimManagedCommand(f.web.dataDir, request, sessionId, "held before close", deviceId, {
+          operation: "send",
+        });
+        dispatchManagedCommand(f.web.dataDir, request);
+      }
+      if (changed === "authorization") authorized = false;
+      return held;
+    });
+    await expect(
+      sendDuringSharedReload(f, sessionId, live, () => {
+        if (!authorized) throw new Error("authorization-changed");
+      }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
+    ).toEqual(["not-started"]);
+  },
+);
+
+it("does not renew an unwritten close on a fresh request ID alone", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
@@ -2161,15 +2264,15 @@ it("allows a new request after the previous close was confirmed unwritten", asyn
   }
   expect(f.writes.slice(start)).toEqual([]);
   expect(progress()).toEqual(["not-started"]);
-  const newSend = await sendDuringSharedReload(f, sessionId, await f.live(sessionId));
-  expect(newSend, JSON.stringify(newSend)).toMatchObject({ accepted: true });
-  expect(
-    f.writes
-      .slice(start)
-      .map(({ method }) => method)
-      .filter((method) => method !== "session/set_config_option"),
-  ).toEqual(["session/close", "session/resume", "session/prompt"]);
-  await f.finishTurn(sessionId);
+  await expect(
+    sendDuringSharedReload(f, sessionId, await f.live(sessionId)),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.slice(start)).toEqual([]);
+  expect(progress()).toEqual(["not-started"]);
 });
 
 it("reconciles the resident after the original late close without retrying the failed send", async () => {

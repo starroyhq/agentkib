@@ -125,6 +125,7 @@ export class AntigravityRecoveryLedger {
     scope: Pick<AntigravityRecoveryFault, "rootId" | "bindingHostId" | "slotId"> & {
       target: NonNullable<AntigravityRecoveryFault["target"]>;
     },
+    reservation?: RecoveryAttempt,
   ): boolean {
     const parsed = faultSchema
       .pick({
@@ -139,24 +140,38 @@ export class AntigravityRecoveryLedger {
       withManagedLedgerReader(
         this.dataDir,
         (database) => {
-          if (!hasTable(database, recoveryTable)) return false;
+          if (!hasTable(database, recoveryTable)) return !!reservation;
           const rows = database
             .prepare(`SELECT ${recoveryColumns} FROM ${recoveryTable}
         WHERE root_id=? AND binding_host_id=? AND session_id=?`)
             .all(parsed.rootId, parsed.bindingHostId, parsed.target.sessionId);
-          return rows
-            .map(parseRecord)
-            .some(
-              ({ fault, attempts }) =>
-                fault.slotId === parsed.slotId &&
-                fault.target?.nativeId === parsed.target.nativeId &&
-                fault.target.bindingCreatedAt === parsed.target.bindingCreatedAt &&
-                fault.target.workspaceId === parsed.target.workspaceId &&
-                attempts.some(pending),
-            );
+          let ownReservation = false;
+          for (const { fault, attempts } of rows.map(parseRecord)) {
+            if (
+              fault.slotId !== parsed.slotId ||
+              fault.target?.nativeId !== parsed.target.nativeId ||
+              fault.target.bindingCreatedAt !== parsed.target.bindingCreatedAt ||
+              fault.target.workspaceId !== parsed.target.workspaceId
+            )
+              continue;
+            for (const { status, ...ticket } of attempts) {
+              if (!pending({ ...ticket, status })) continue;
+              if (
+                reservation &&
+                status === "reserved" &&
+                JSON.stringify(ticket) === JSON.stringify(reservation)
+              ) {
+                ownReservation = true;
+              } else {
+                return true;
+              }
+            }
+          }
+          // The caller must still hold its exact unconsumed reservation.
+          return !!reservation && !ownReservation;
         },
         "no-wait",
-      ) ?? false
+      ) ?? !!reservation
     );
   }
 
@@ -195,7 +210,6 @@ export class AntigravityRecoveryLedger {
     owner: AntigravityRecoveryOwner,
     now = Date.now(),
     verify?: (database: DatabaseSync) => boolean,
-    options?: { retryUnwrittenClose: true },
   ): RecoveryReservation {
     const parsed = faultSchema.parse(fault);
     const actor = ownerSchema.parse(owner);
@@ -224,18 +238,7 @@ export class AntigravityRecoveryLedger {
       const session = parsed.target && workerRestartBudget(database, parsed.target.sessionId, now);
       if (roots.pending || session?.pending || session?.maintenancePending)
         return { status: "pending" };
-      const previous = existing?.attempts.find((item) => item.step === action);
-      if (
-        previous &&
-        !(
-          options?.retryUnwrittenClose &&
-          verify &&
-          action === "same-attachment" &&
-          previous.status === "not-started" &&
-          previous.runtimeBootId === actor.runtimeBootId &&
-          previous.hostInstanceId === actor.hostInstanceId
-        )
-      )
+      if (existing?.attempts.some((item) => item.step === action))
         return { status: "already-attempted" };
       if (
         action === "same-attachment" &&
@@ -260,8 +263,6 @@ export class AntigravityRecoveryLedger {
         nextCheckAt: null,
         notices: {},
       };
-      // Replace only this owner's proven zero-write ticket; keep the fault and its budget.
-      if (previous) entry.attempts = entry.attempts.filter((item) => item !== previous);
       entry.attempts.push({ ...attempt, status: "reserved" });
       entry.nextCheckAt = null;
       if (existing) saveRecord(database, key, entry);

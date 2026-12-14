@@ -296,30 +296,25 @@ it("shares the session window with explicit restarts and releases proven unused 
   }
 });
 
-it("replaces a zero-write close ticket only for the same original owner", () => {
+it("requires the exact live reservation to clear the original binding fence", () => {
   const { ledger } = fixture();
+  const scope = {
+    rootId: fault.rootId,
+    bindingHostId: fault.bindingHostId,
+    slotId: fault.slotId,
+    target: fault.target,
+  };
   const ticket = attempt(ledger);
-  const reserveClose = (actor = owner) =>
-    ledger.reserve(fault, "same-attachment", actor, startedAt + 1, () => true, {
-      retryUnwrittenClose: true,
-    });
-  expect(reserveClose()).toEqual({ status: "pending" });
+  expect(ledger.pendingForBinding(scope)).toBe(true);
+  expect(ledger.pendingForBinding(scope, { ...ticket, leaseEpoch: ticket.leaseEpoch + 1 })).toBe(
+    true,
+  );
+  expect(ledger.pendingForBinding(scope, ticket)).toBe(false);
+  expect(ledger.settle(ticket, "unknown")).toBe(true);
+  expect(ledger.pendingForBinding(scope, ticket)).toBe(true);
   expect(ledger.settle(ticket, "not-started")).toBe(true);
-  expect(reserveClose(newOwner)).toEqual({ status: "already-attempted" });
-  expect(reserveClose({ ...owner, leaseEpoch: owner.leaseEpoch + 1 })).toEqual({ status: "stale" });
-  expect(
-    ledger.reserve(fault, "same-attachment", owner, startedAt + 1, () => false, {
-      retryUnwrittenClose: true,
-    }),
-  ).toEqual({ status: "stale" });
-  const result = reserveClose();
-  expect(result.status).toBe("reserved");
-  if (result.status !== "reserved") throw new Error("Expected a fresh close ticket");
-  expect(result.attempt.attemptId).not.toBe(ticket.attemptId);
-  expect(ledger.settle(ticket, "confirmed")).toBe(false);
-  expect(ledger.settle(result.attempt, "closed")).toBe(true);
-  expect(reserveClose()).toEqual({ status: "already-attempted" });
-  expect(ledger.read(fault)?.attempts).toMatchObject([{ ...result.attempt, status: "closed" }]);
+  expect(ledger.pendingForBinding(scope, ticket)).toBe(true);
+  expect(ledger.pendingForBinding(scope)).toBe(false);
 });
 
 it("keeps roots and neighboring sessions independent except during a shared restart", () => {

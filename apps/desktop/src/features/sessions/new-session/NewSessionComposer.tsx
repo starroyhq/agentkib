@@ -67,11 +67,11 @@ import { AGENT_LABELS } from "@/core/agents";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
+import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
 import {
-  AGENT_ACCOUNT_PROFILES,
-  loginRefusalAgent,
-} from "@/features/settings/agent-account-login-reasons";
-import { useAgentAccountLogin } from "@/features/settings/useAgentAccountLogin";
+  InlineAccountLoginButton,
+  useAgentAccountLogin,
+} from "@/features/settings/useAgentAccountLogin";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { cn } from "cn";
 import { sessionCopy, sessionReason } from "../conversation/session-copy";
@@ -379,7 +379,10 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     if (room > 0) setFiles((current) => [...current, ...list.slice(0, room)]);
   }
 
-  const accountLogin = useAgentAccountLogin({ sessions: props.sessions });
+  const accountLogin = useAgentAccountLogin({
+    sessions: props.sessions,
+    onLaunchRequested: session.refreshOptionsOnReturn,
+  });
   const terminalDetail = session.failure?.detail?.replaceAll("_", "-");
   const creation = sessionCreationDescription(agent);
   const loginFailureAgent = accountLogin.available
@@ -411,38 +414,6 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     }
   };
 
-  const renderInlineAccountLogin = (
-    targetAgent: NonNullable<typeof loginFailureAgent>,
-    runningCount: number,
-  ) => {
-    const isApp = AGENT_ACCOUNT_PROFILES[targetAgent].launcher === "application";
-    const label = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
-    const blocked = runningCount > 0;
-    return (
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        data-account-guard={blocked ? "running" : undefined}
-        disabled={blocked || accountLogin.launchingAgent === targetAgent}
-        title={
-          blocked
-            ? tr("settings.accounts.blocked.runningCount", { count: runningCount })
-            : undefined
-        }
-        aria-label={tr("settings.accounts.actionAria", {
-          action: label,
-          agent: AGENT_LABELS[targetAgent],
-        })}
-        onClick={(event) =>
-          accountLogin.requestLogin(targetAgent, { trigger: event.currentTarget })
-        }
-      >
-        {label}
-      </Button>
-    );
-  };
-
   const notice = session.unknown ? (
     <Notice tone="warning" icon={<Hourglass className="size-3.5" />}>
       {copy.unknown}
@@ -453,7 +424,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       icon={<CircleX className="size-3.5" />}
       action={
         loginFailureAgent ? (
-          renderInlineAccountLogin(loginFailureAgent, failureLoginRunningCount)
+          <InlineAccountLoginButton agent={loginFailureAgent} login={accountLogin} />
         ) : terminalAction ? (
           <Button type="button" size="sm" variant="outline" onClick={() => void openTerminal()}>
             {terminalAction.label}
@@ -492,8 +463,9 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       icon={<TriangleAlert className="size-3.5" />}
       action={
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {unavailableLoginAgent &&
-            renderInlineAccountLogin(unavailableLoginAgent, unavailableLoginRunningCount)}
+          {unavailableLoginAgent && (
+            <InlineAccountLoginButton agent={unavailableLoginAgent} login={accountLogin} />
+          )}
           <Button
             variant="link"
             size="sm"

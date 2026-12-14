@@ -7,6 +7,7 @@ import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { ApiError } from "@agentkib/web-client";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionViewStore } from "./session-view-store";
+import { useAgentAccountLogin } from "../settings/useAgentAccountLogin";
 import { SessionHubProvider, useSessionHub } from "./SessionHubContext";
 
 const mocks = vi.hoisted(() => ({
@@ -126,6 +127,44 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("desktop authoritative session directory", () => {
+  it("retains hidden and other-project work when checking login from creation and assignment", () => {
+    mocks.controlled = [
+      session("candidate"),
+      {
+        ...session("other-project"),
+        workspace_id: "elsewhere",
+        continuation: { status: "running" },
+      },
+      { ...session("execution"), origin: "execution", continuation: { status: "running" } },
+    ];
+    useSessionViewStore.getState().setExecution(false);
+    function Guard() {
+      const { sessions } = useSessionHub();
+      const group = sessions.filter((row) => row.workspace_id === "workspace");
+      const creation = useAgentAccountLogin({ sessions });
+      const assignment = useAgentAccountLogin({ sessions: group });
+      return (
+        <output>
+          {JSON.stringify({
+            group: group.map((row) => row.id),
+            creation: creation.runningCountFor("codex"),
+            assignment: assignment.runningCountFor("codex"),
+          })}
+        </output>
+      );
+    }
+    render(
+      <SessionHubProvider>
+        <Guard />
+      </SessionHubProvider>,
+    );
+    expect(JSON.parse(screen.getByRole("status").textContent!)).toEqual({
+      group: ["candidate"],
+      creation: 2,
+      assignment: 2,
+    });
+  });
+
   it("keeps the detail and route while list filters hide its row", () => {
     mocks.search = { sessionId: "unmanaged" };
     mocks.controlled = [{ ...session("unmanaged"), origin: "execution" }];

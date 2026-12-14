@@ -1976,7 +1976,9 @@ describe("a session row's menu on the desktop", () => {
 
   it("offers inline confirmed desktop sign-in for login-refused worker candidates and hard-blocks running agents", async () => {
     const user = userEvent.setup();
-    const agentAccount = vi.fn().mockResolvedValue({ started: "terminal" });
+    const agentAccount = vi.fn(async ({ action }) =>
+      action === "status" ? { state: "signed-out", loginAvailable: true } : { started: "terminal" },
+    );
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
       const lead = { ...summary("claude-code"), id: "lead-login", title: "Lead Session" };

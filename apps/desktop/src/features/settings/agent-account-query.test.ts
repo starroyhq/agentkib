@@ -127,7 +127,7 @@ describe("resolveAccountActionState", () => {
         status: {
           state: "unsupported",
           loginAvailable: false,
-          authRoot: { present: true, leaseState: "active" },
+          authRoot: { present: true, source: "default-gemini-dir", leaseState: "active" },
         },
         loading: false,
       }),
@@ -140,7 +140,7 @@ describe("resolveAccountActionState", () => {
         status: {
           state: "unsupported",
           loginAvailable: false,
-          authRoot: { present: true, leaseState: "intent" },
+          authRoot: { present: true, source: "default-gemini-dir", leaseState: "intent" },
         },
         loading: false,
       }),

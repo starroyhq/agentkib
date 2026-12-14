@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { deferred } from "@/test/deferred";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -1600,9 +1601,97 @@ describe("NewSessionComposer", () => {
     expect(props.onAddWorkspace).toHaveBeenCalledOnce();
   });
 
+  it("disables inline login for an active lease even without a visible running session", async () => {
+    const agentAccount = vi.fn().mockResolvedValue({
+      state: "unsupported",
+      loginAvailable: false,
+      authRoot: { present: true, source: "default-gemini-dir", leaseState: "active" },
+    });
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      doubles.client.managedOptions.mockResolvedValueOnce({
+        available: false,
+        reason: "antigravity-login-required",
+        workspaces: [],
+      });
+      renderComposer({ initial: { agent: "antigravity" } });
+      const button = await screen.findByTitle(/Shared slot lease is active/);
+      expect(button).toHaveAccessibleName("Sign in · Antigravity");
+      expect(button).toBeDisabled();
+      expect(agentAccount).not.toHaveBeenCalledWith(expect.objectContaining({ action: "login" }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rechecks unavailable creation options on return from login without sending the draft", async () => {
+    const user = userEvent.setup();
+    const agentAccount = vi.fn(async ({ action }) =>
+      action === "status" ? { state: "signed-out", loginAvailable: true } : { started: "terminal" },
+    );
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      doubles.client.managedOptions.mockResolvedValueOnce({
+        available: false,
+        reason: "claude-auth-failed",
+        workspaces: [],
+      });
+      renderComposer({ initial: { agent: "claude-code" } });
+      await user.click(await screen.findByRole("button", { name: "Sign in · Claude Code" }));
+      await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
+      expect(doubles.client.managedOptions).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(doubles.client.managedOptions).toHaveBeenCalledTimes(2);
+      expect(doubles.client.managedOptions.mock.calls[1]?.[0]).toBe("claude-code");
+      await write("Keep this draft");
+      expect(send()).toBeEnabled();
+      expect(doubles.client.managedAction).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refreshes cached options on reopening when closed before the login launch settled", async () => {
+    const user = userEvent.setup();
+    const launched = deferred<{ started: "terminal" }>();
+    const agentAccount = vi.fn(({ action }) =>
+      action === "status"
+        ? Promise.resolve({ state: "signed-out", loginAvailable: true })
+        : launched.promise,
+    );
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      doubles.client.managedOptions.mockResolvedValueOnce({
+        available: false,
+        reason: "claude-auth-failed",
+        workspaces: [],
+      });
+      renderComposer({ initial: { agent: "claude-code" } }, client);
+      await user.click(await screen.findByRole("button", { name: "Sign in · Claude Code" }));
+      await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
+      expect(agentAccount).toHaveBeenCalledWith({ agent: "claude-code", action: "login" });
+      cleanup();
+      await act(async () => {
+        launched.resolve({ started: "terminal" });
+        await launched.promise;
+      });
+      renderComposer({ initial: { agent: "claude-code" } }, client);
+      expect(doubles.client.managedOptions).toHaveBeenCalledTimes(2);
+      expect(doubles.client.managedAction).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("offers inline confirmed desktop sign-in for creation login refusals and hard-blocks while running", async () => {
     const user = userEvent.setup();
-    const agentAccount = vi.fn().mockResolvedValue({ started: "terminal" });
+    const agentAccount = vi.fn(async ({ action }) =>
+      action === "status" ? { state: "signed-out", loginAvailable: true } : { started: "terminal" },
+    );
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
       doubles.client.managedAction.mockRejectedValueOnce(

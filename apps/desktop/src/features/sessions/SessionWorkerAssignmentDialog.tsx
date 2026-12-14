@@ -31,17 +31,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@agentkib/ui/dialog";
-import { AGENT_LABELS } from "@/core/agents";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
 import { desktopApi } from "@/core/desktop";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
+import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
 import {
-  AGENT_ACCOUNT_PROFILES,
-  loginRefusalAgent,
-} from "@/features/settings/agent-account-login-reasons";
-import { useAgentAccountLogin } from "@/features/settings/useAgentAccountLogin";
+  InlineAccountLoginButton,
+  useAgentAccountLogin,
+} from "@/features/settings/useAgentAccountLogin";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { refreshConversationCatalog } from "./conversation-catalog";
@@ -556,34 +555,9 @@ function WorkerAssignmentDialog({
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
 
-  const renderInlineLoginButton = (agent: LocalAgentAccountProvider) => {
-    const isApp = AGENT_ACCOUNT_PROFILES[agent].launcher === "application";
-    const label = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
-    const runningCount = accountLogin.runningCountFor(agent);
-    const blocked = runningCount > 0;
-    return (
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="shrink-0"
-        data-account-guard={blocked ? "running" : undefined}
-        disabled={busy || blocked || accountLogin.launchingAgent === agent}
-        title={
-          blocked
-            ? tr("settings.accounts.blocked.runningCount", { count: runningCount })
-            : undefined
-        }
-        aria-label={tr("settings.accounts.actionAria", {
-          action: label,
-          agent: AGENT_LABELS[agent],
-        })}
-        onClick={(event) => accountLogin.requestLogin(agent, { trigger: event.currentTarget })}
-      >
-        {label}
-      </Button>
-    );
-  };
+  const renderInlineLoginButton = (agent: LocalAgentAccountProvider) => (
+    <InlineAccountLoginButton agent={agent} login={accountLogin} busy={busy} />
+  );
 
   const renderRecovery = (
     recovery: ProjectAgentRecoveryKind,

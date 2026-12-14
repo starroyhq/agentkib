@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { StrictMode } from "react";
+import { deferred } from "@/test/deferred";
+import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -12,9 +15,14 @@ import type {
 } from "@agentkib/backend/local-runtime-ipc";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
-import { AGENT_ACCOUNT_PROFILES, type AgentAccountStatusSnapshot } from "./agent-account-query";
+import {
+  agentAccountKeys,
+  AGENT_ACCOUNT_PROFILES,
+  type AgentAccountStatusSnapshot,
+} from "./agent-account-query";
 import { AgentAccountsSection } from "./AgentAccountsSection";
 
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 const foregroundListeners = vi.hoisted(() => new Set<() => void>());
 vi.mock("@agentkib/session-ui", async (original) => ({
   ...(await original<typeof import("@agentkib/session-ui")>()),
@@ -92,6 +100,7 @@ function renderSection(props: Parameters<typeof AgentAccountsSection>[0] = {}) {
 describe("AgentAccountsSection", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
+    vi.clearAllMocks();
     foregroundListeners.clear();
   });
   afterEach(() => {
@@ -223,6 +232,75 @@ describe("AgentAccountsSection", () => {
         action: "login",
       }),
     );
+  });
+
+  it("checks the latest lease again when confirming an idle dialog", async () => {
+    const user = userEvent.setup();
+    const { agentAccount } = setupDesktopMock();
+    const { client } = renderSection();
+    await screen.findByText("Check in terminal");
+    await user.click(screen.getByRole("button", { name: "Sign in · Antigravity" }));
+    const dialog = screen.getByRole("alertdialog");
+    client.setQueryData(agentAccountKeys.provider("antigravity"), {
+      state: "unsupported",
+      loginAvailable: false,
+      authRoot: { present: true, source: "default-gemini-dir", leaseState: "intent" },
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Open terminal to sign in" }));
+    expect(agentAccount).not.toHaveBeenCalledWith({ agent: "antigravity", action: "login" });
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringMatching(/unsettled shared slot/i));
+  });
+
+  it("finishing one provider cannot release a different pending login", async () => {
+    const user = userEvent.setup();
+    const { agentAccount } = setupDesktopMock();
+    renderSection();
+    await screen.findByText("Not signed in");
+    const first = deferred<LocalAgentAccountLaunch>();
+    agentAccount.mockReturnValueOnce(first.promise);
+    const signIn = (name: string) => screen.getByRole("button", { name: "Sign in · " + name });
+    for (const provider of ["Codex", "Devin"]) {
+      await user.click(signIn(provider));
+      await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
+    }
+    try {
+      expect(agentAccount).toHaveBeenCalledWith({ agent: "devin", action: "login" });
+      expect(signIn("Codex")).toBeDisabled();
+      expect(signIn("Devin")).toBeEnabled();
+    } finally {
+      await act(async () => first.resolve({ started: "terminal" }));
+    }
+    expect(signIn("Codex")).toBeEnabled();
+  });
+
+  it.each([true, false])("settles a login under StrictMode, success=%s", async (success) => {
+    const user = userEvent.setup();
+    const { agentAccount, statuses } = setupDesktopMock();
+    render(
+      <StrictMode>
+        <QueryClientProvider client={new QueryClient()}>
+          <AgentAccountsSection sessions={[]} disabledProviders={new Set()} />
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await screen.findByText("Check in terminal");
+    const signIn = screen.getByRole("button", { name: "Sign in · Antigravity" });
+    await user.click(signIn);
+    const result = deferred<LocalAgentAccountLaunch>();
+    agentAccount.mockImplementation(async ({ agent, action }) =>
+      action === "status" ? statuses[agent] : result.promise,
+    );
+    await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
+    expect(signIn).toBeDisabled();
+    await act(async () => {
+      if (success) result.resolve({ started: "terminal" });
+      else result.reject(new Error("login-in-progress"));
+    });
+    expect(signIn).toBeEnabled();
+    if (!success) {
+      expect(toast.error).toHaveBeenCalledWith("An official sign-in flow is already in progress.");
+      expect(agentAccount).toHaveBeenLastCalledWith({ agent: "antigravity", action: "status" });
+    }
   });
 
   it("re-checks running sessions at confirm time and aborts if a turn started while dialog was open", async () => {

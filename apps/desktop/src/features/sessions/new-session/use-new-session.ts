@@ -7,7 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import {
   ApiError,
   isLegacyPreparedReceipt,
@@ -106,13 +106,15 @@ export function useNewSession({
   const catalogWorkspace = workspaceCatalog ? workspaceId : undefined;
   const canReadOptions =
     controls && !providerDisabled && readOptions && (!workspaceCatalog || !!catalogWorkspace);
+  const cache = useQueryClient();
+  const optionsKey = [
+    ...newSessionOptionsKey(agent, catalogWorkspace),
+    client.origin,
+    access?.bootId,
+    access?.device?.id,
+  ];
   const options = useQuery({
-    queryKey: [
-      ...newSessionOptionsKey(agent, catalogWorkspace),
-      client.origin,
-      access?.bootId,
-      access?.device?.id,
-    ],
+    queryKey: optionsKey,
     queryFn: async ({ signal }): Promise<OptionsSnapshot> => {
       try {
         return await (catalogWorkspace
@@ -129,6 +131,26 @@ export function useNewSession({
     staleTime: 5 * 60_000,
     retry: false,
   });
+
+  // Invalidate only the original target even if the user changes workspace
+  // or Agent while the external sign-in is open. Never resubmit a create.
+  const loginTargets = useRef(new Set<QueryKey>());
+  function refreshOptionsOnReturn() {
+    loginTargets.current.add(optionsKey);
+  }
+  useEffect(() => {
+    const targets = loginTargets.current;
+    const stop = subscribeSessionForegroundRefresh(() => {
+      for (const queryKey of targets) void cache.invalidateQueries({ queryKey, exact: true });
+      targets.clear();
+    });
+    return () => {
+      stop();
+      for (const queryKey of targets)
+        void cache.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+      targets.clear();
+    };
+  }, [cache]);
 
   // A reply can settle the saved request after the composer has changed targets.
   const visit = useMemo(
@@ -342,6 +364,7 @@ export function useNewSession({
     advancedAccess:
       controls && access.device?.accessMode === "full" && access.device.advancedControl === true,
     options,
+    refreshOptionsOnReturn,
     optionsData: controls && !providerDisabled ? options.data : undefined,
     optionsAccessDenied: options.data?.accessDenied === true,
     optionsLoading: access === undefined || (canReadOptions && options.isPending),

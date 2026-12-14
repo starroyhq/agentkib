@@ -201,11 +201,11 @@ const sessionForQueueKey = (key: string) =>
 const nativeQueueEmpty = (scope: QueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
 
-const ready = (live: State) =>
+const ready = (live: State, retryQuota = false) =>
   live.status === "idle" &&
   live.sendEnabled === true &&
   live.activity !== "compacting" &&
-  !live.usageLimit;
+  (!live.usageLimit || retryQuota);
 
 const codexQueueParts = z
   .array(z.looseObject({ type: z.string().min(1).max(64) }))
@@ -262,6 +262,7 @@ function submission(item: ClaudeHostWork) {
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
   #permits = new Map<string, Permit>();
+  #quotaRetries = new Map<string, { revision: number; origin: string }>();
   #codexDispatches = new Set<string>();
   #codexStarts = new Set<string>();
   #codexRecovering = new Set<string>();
@@ -324,10 +325,35 @@ export class SerialSessionQueue {
     );
   }
 
-  #dispatchReady(live: State): boolean {
-    return this.codex
-      ? live.usageLimitPending !== true && (this.codex?.canDispatch?.(live) ?? ready(live))
-      : ready(live);
+  // A fresh personal send can retry a limited Devin session. Keep the hold until
+  // native dispatch and run the usual FIFO head, never a second copy of the send.
+  #retryQuota(scope: QueueScope, live: State, origin: string) {
+    if (
+      live.executionMode === executionModes.devin &&
+      live.usageLimit &&
+      ready(live, true) &&
+      typeof live.revision === "number" &&
+      !this.#state(scope)?.paused
+    )
+      this.#quotaRetries.set(scope.key, { revision: live.revision, origin });
+  }
+
+  #dispatchReady(scope: QueueScope, live: State): boolean {
+    if (this.codex)
+      return live.usageLimitPending !== true && (this.codex?.canDispatch?.(live) ?? ready(live));
+    const retry = this.#quotaRetries.get(scope.key);
+    if (!retry) return ready(live);
+    const state = this.#state(scope);
+    if (
+      live.revision !== retry.revision ||
+      !live.usageLimit ||
+      state?.paused ||
+      !state?.work.some((item) => item.originRequestId === retry.origin && isPendingWork(item))
+    ) {
+      this.#quotaRetries.delete(scope.key);
+      return ready(live);
+    }
+    return ready(live, true);
   }
 
   async #recoverCodexDispatch(scope: QueueScope): Promise<void> {
@@ -572,7 +598,7 @@ export class SerialSessionQueue {
       throw new Error("stale-or-disabled-control");
     const busy = sessionTurnInProgress(live.status);
     const admission = personalSendAdmission(request, fingerprint, scope.workspaceId, executionMode);
-    return this.#store.tryQueuePersonalSend(
+    const queued = this.#store.tryQueuePersonalSend(
       scope.key,
       admission,
       () => {
@@ -600,7 +626,9 @@ export class SerialSessionQueue {
         afterQueue: (state, _paused, database) =>
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
-    )?.ack;
+    );
+    if (queued?.appended) this.#retryQuota(scope, live, request.requestId);
+    return queued?.ack;
   }
 
   stopUserQueue(sessionId: string): void {
@@ -862,6 +890,14 @@ export class SerialSessionQueue {
     );
     if (mutated && request.operation === "queue-pause" && result.accepted === true)
       this.#releasePermits(scope);
+    if (
+      mutated &&
+      !delegated &&
+      !report &&
+      request.operation === "queue-add" &&
+      result.accepted === true
+    )
+      this.#retryQuota(scope, live, request.requestId);
     return result;
   }
 
@@ -891,6 +927,7 @@ export class SerialSessionQueue {
   }
 
   #releasePermits(scope: QueueScope, deviceId?: string): void {
+    if (!deviceId) this.#quotaRetries.delete(scope.key);
     for (const [id, permit] of this.#permits)
       if (
         permit.scope.key === scope.key &&
@@ -906,6 +943,7 @@ export class SerialSessionQueue {
       this.#releasePermits(scope, deviceId);
       const state = this.#state(scope);
       if (!state?.work.some((item) => item.deviceId === deviceId && isPendingWork(item))) continue;
+      this.#quotaRetries.delete(scope.key);
       this.#store.pause(
         scope.key,
         quitting ? "restart-confirmation-required" : "authorization-changed",
@@ -919,10 +957,12 @@ export class SerialSessionQueue {
       this.#releasePermit(id, permit);
     }
     const scopes = this.#scopes(activeSerialQueueKeys(this.#store.dataDir));
-    if (this.#codexRecoveryRetries.size) {
+    if (this.#codexRecoveryRetries.size || this.#quotaRetries.size) {
       const active = new Set(scopes.map(({ key }) => key));
       for (const key of this.#codexRecoveryRetries.keys())
         if (!active.has(key)) this.#codexRecoveryRetries.delete(key);
+      for (const key of this.#quotaRetries.keys())
+        if (!active.has(key)) this.#quotaRetries.delete(key);
     }
     const sessions = [];
     for (const scope of scopes) {
@@ -932,7 +972,7 @@ export class SerialSessionQueue {
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
         const next =
-          this.#dispatchReady(live) && nativeQueueEmpty(scope, live)
+          this.#dispatchReady(scope, live) && nativeQueueEmpty(scope, live)
             ? this.#store.next(scope.key)
             : null;
         const state = this.#state(scope);
@@ -1029,7 +1069,7 @@ export class SerialSessionQueue {
     try {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
-      if (!this.#dispatchReady(live)) throw new Error("session-busy");
+      if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       return {
@@ -1077,6 +1117,7 @@ export class SerialSessionQueue {
       throw new Error("schedule-permit-unavailable");
 
     permit.sending = true;
+    const quotaRetry = this.#quotaRetries.get(scope.key);
     const codex = this.codex !== undefined;
     if (codex) this.#codexDispatches.add(permit.item.requestId);
     let dispatched = false;
@@ -1144,6 +1185,7 @@ export class SerialSessionQueue {
     };
     const beforeNativeDispatch = () => {
       assertCurrent();
+      if (quotaRetry && !this.#dispatchReady(scope, live)) throw new Error("session-busy");
       try {
         this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
           checkWorkerTask(database);
@@ -1262,6 +1304,10 @@ export class SerialSessionQueue {
       wake?.();
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
+    // Removing an ineligible report or task above did not attempt the model.
+    // All ordinary dispatch outcomes, including a preflight failure, spend this retry.
+    if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
+      this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
     if (
       !dispatched ||

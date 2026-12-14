@@ -986,6 +986,23 @@ it.runIf(process.platform !== "win32")(
   },
 );
 
+function offerSwe21(f: ReturnType<typeof fixture>, extra = "swe-2-1-priority") {
+  f.models([
+    {
+      slug: "swe-2.1",
+      family_uid: "swe-2-1",
+      variants: [extra, "swe-2-1-medium", "swe-2-1-max"].map((model_uid) => ({ model_uid })),
+    },
+  ]);
+  writeFileSync(
+    path.join(f.root, "bin", "declared-options"),
+    JSON.stringify({
+      model: ["swe-2-high", extra, "swe-2-1-medium"],
+      thought_level: ["medium", "high", "max"],
+    }),
+  );
+}
+
 describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", () => {
   it("keeps the running turn visible when a cold live read resolves after dispatch", async () => {
     const f = fixture();
@@ -1906,6 +1923,36 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     },
   );
 
+  it.each([
+    { extra: "swe-2-1-priority", accepted: true },
+    { extra: "swe-2-1-high", accepted: false },
+  ])(
+    "switches families only with one standard ACP model alongside $extra",
+    async ({ extra, accepted }) => {
+      const f = fixture();
+      offerSwe21(f, extra);
+      expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
+        accepted: true,
+      });
+      const result = await f.send("Resume after model switch");
+      if (accepted) {
+        expect(result).toMatchObject({ accepted: true });
+        await f.ended();
+        expect(f.log("models.log")).toBe("swe-2-1-medium\n");
+        expect(f.log("efforts.log")).toBe("max\n");
+        expect(f.log("prompts.log")).toBe("Resume after model switch\n");
+      } else {
+        expect(result).toMatchObject({
+          accepted: false,
+          reason: "unsupported-model",
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.log("models.log")).toBe("");
+        expect(f.log("prompts.log")).toBe("");
+      }
+    },
+  );
+
   it.each(["new settings", "legacy file"])(
     "uses the separate ACP thought level from %s",
     async (source) => {
@@ -2484,6 +2531,136 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         expect(limitEnded).toHaveBeenCalledExactlyOnceWith(f.id);
       },
     );
+
+    async function dispatchNext(f: ReturnType<typeof fixture>) {
+      const [session] = await f.web.serialScheduleList();
+      const head = session!.next!;
+      const attempt = {
+        sessionId: f.id,
+        expectedRevision: session!.revision,
+        runtimeBootId: session!.runtimeBootId,
+        itemId: head.itemId,
+        deviceId: head.deviceId,
+        requestId: head.requestId,
+      };
+      const permit = await f.web.serialSchedule({ ...attempt, operation: "schedule-prepare" });
+      return f.web.serialSchedule({
+        ...attempt,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+    }
+
+    it.each([
+      ["send", true],
+      ["queue-add", true],
+      ["send", false],
+    ] as const)(
+      "retries only the FIFO head once after a personal %s while Devin is limited (limited again: %s)",
+      async (operation, limitedAgain) => {
+        const f = fixture();
+        offerSwe21(f);
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        await f.send("Initial");
+        expect((await f.ended()).usageLimit).toMatchObject({ manual: "reset-unknown" });
+        const next = async () => (await f.web.serialScheduleList())[0]?.next;
+        await f.control("queue-pause");
+        await f.control("queue-add", { text: "Earlier" });
+        expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
+          accepted: true,
+        });
+        await f.control("queue-resume");
+        expect(await next()).toBeNull();
+
+        const fields = {
+          requestId: randomUUID(),
+          expectedRevision: (await f.live()).revision,
+          text: "Later",
+          ...(operation === "send" && { allowQueue: true }),
+        };
+        const ack = await f.control(operation, fields);
+        expect(ack).toMatchObject({ accepted: true, queuedSubmission: { status: "pending" } });
+        expect(await f.control(operation, fields)).toEqual(ack);
+        const head = await next();
+        expect(head).toBeTruthy();
+        expect(await next()).toEqual(head);
+        expect(readManagedUsageLimit(f.root, f.id)).not.toBeNull();
+        if (!limitedAgain) f.turn();
+        expect(await dispatchNext(f)).toMatchObject({ accepted: true });
+        const end = await f.ended();
+        expect(await f.control(operation, fields)).toEqual(ack);
+        if (limitedAgain) {
+          expect(end.usageLimit).toMatchObject({ manual: "reset-unknown" });
+          expect(await next()).toBeNull();
+        } else {
+          expect(end.usageLimit ?? null).toBeNull();
+          expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
+          expect(await next()).toMatchObject({ originRequestId: fields.requestId });
+        }
+        expect(f.log("models.log")).toBe("swe-2-1-medium\n");
+        expect(f.log("efforts.log")).toBe("max\n");
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({ paused: false, data: [{ text: "Later", status: "pending" }] });
+      },
+    );
+
+    it("never wakes a limited Devin queue on reports, paused sends or a withdrawn retry", async () => {
+      const returned = vi.fn();
+      const f = fixture(undefined, {
+        serialLeadReports: () => ({ check: () => "return", return: returned }),
+      });
+      const deviceId = "lead-device";
+      const registry = new LeadRegistry(f.root, "boot");
+      registry.create({
+        sessionId: f.id,
+        deviceId,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await f.send("Initial");
+      const live = await f.ended();
+      const next = async () => (await f.web.serialScheduleList())[0]?.next;
+      expect(
+        await f.web.managedControl(
+          {
+            operation: "queue-add",
+            sessionId: f.id,
+            deviceId,
+            requestId: randomUUID(),
+            expectedRevision: live.revision,
+            runtimeBootId: live.runtimeBootId,
+            experimentalEnabled: true,
+            text: "Worker report",
+          },
+          false,
+          { report: { beforeDispatch() {} } },
+        ),
+      ).toMatchObject({ accepted: true });
+      expect(await next()).toBeNull();
+      await f.control("queue-pause");
+      await f.control("send", { allowQueue: true, text: "Paused" });
+      await f.control("queue-resume");
+      expect(await next()).toBeNull();
+      const requestId = randomUUID();
+      await f.control("send", { allowQueue: true, text: "Retry", requestId });
+      expect(await next()).toBeTruthy();
+      await f.control("queue-delete", { queuedSubmissionId: requestId });
+      expect(await next()).toBeNull();
+      // An obsolete report returned before the native write cannot spend the person's retry.
+      await f.control("send", { allowQueue: true, text: "Try again" });
+      expect(await dispatchNext(f)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(returned).toHaveBeenCalledTimes(1);
+      expect(await next()).toBeTruthy();
+      expect(f.log("prompts.log")).toBe("Initial\n");
+    });
 
     it("gives way to the person's message, and can be turned off and on again", async () => {
       const f = fixture();

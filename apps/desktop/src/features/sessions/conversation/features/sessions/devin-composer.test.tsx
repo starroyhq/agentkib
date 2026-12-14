@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState } from "react";
+import { sessionControlRefusalReason } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
@@ -130,6 +131,38 @@ describe("Devin composer notices", () => {
         screen.queryByRole("button", { name: /continue automatically/i }),
       ).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /^Send$/ })).toBeEnabled();
+    },
+  );
+
+  it.each([
+    ["unsupported-model", "full"],
+    ["unsupported-effort", "full"],
+    ["session-open-elsewhere", "full"],
+    ["unsupported-model", undefined],
+  ] as const)(
+    "shows the current send refusal %s once even with an earlier quota warning (access %s)",
+    (reason, accessMode) => {
+      state.session.client = createDesktopConversationClient();
+      state.session.access!.device!.accessMode = accessMode;
+      state.session.live = live({
+        usageLimit: {
+          agent: "devin",
+          resetsAt: null,
+          continueAt: null,
+          manual: "reset-unknown",
+          message: "Your daily usage quota has been exhausted.",
+        },
+      });
+      const { rerender } = render(<SessionReader />);
+      const input = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(input, { target: { value: "Keep this draft" } });
+      state.session.notice = "notDispatched";
+      state.session.noticeSource = "send";
+      state.session.noticeReason = sessionControlRefusalReason("devin", reason);
+      rerender(<SessionReader />);
+      expect(screen.getAllByText(sessionReason("en-US", reason).text)).toHaveLength(1);
+      expect(input).toHaveValue("Keep this draft");
+      expect(state.session.control).not.toHaveBeenCalled();
     },
   );
 

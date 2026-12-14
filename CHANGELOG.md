@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.39.2
+
+### English
+
+- Antigravity sessions managed by AgentKib no longer time out at the five-minute mark as long as AgentKib keeps receiving new progress updates for the current turn. Reopen the conversation to see recent activity from that turn.
+- After you respond to an approval request, Antigravity no longer extends the timeout for tool output it already received while waiting for approval.
+- Fixed an issue that prevented you from sending text in a Devin conversation when its history contained a large image.
+- Devin can now skip a damaged or oversized history entry when it can identify the affected session, so that entry no longer blocks subsequent messages.
+- Fixed an issue on macOS where a missing home directory prevented managed Antigravity sessions from running commands in the sandbox.
+
+#### Known limitations
+
+- A command can keep printing while Antigravity sends no progress updates to AgentKib. After five minutes without a new update, the result may be marked unknown. Check the original session before resending.
+- An approval request that starts arriving just before the timeout can still appear just after it. If the turn has already timed out, the request may be unavailable.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0392).
+
+### 简体中文
+
+- 在 AgentKib 托管的 Antigravity 会话中，只要持续收到本轮的有效进展，就不会因运行满五分钟而超时。重新打开会话后，可以查看本轮最近的进展。
+- 修复了 Antigravity 在等待审批时已收到工具输出，审批后又因重复上报相同内容而延长等待时间的问题。
+- 修复了 Devin 会话历史中有较大图片时，连文字消息也发不出去的问题。
+- Devin 加载历史时，如果能确认记录所属的会话，可以跳过单条损坏或过大的记录，避免它反复阻断后续发送。
+- 修复了 macOS 上托管的 Antigravity 会话因缺少主目录而无法在沙盒中执行命令的问题。
+
+#### 已知限制
+
+- 即使命令持续输出，Antigravity 也可能等命令结束才把结果交给 AgentKib。连续五分钟没有收到新的进展时，结果可能显示为未知。请先核对原会话再决定是否重发。
+- 临近超时时到达的审批请求，如果在超时前开始读取，仍可能在超时后显示。若本轮已判定超时，审批可能无法处理。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0392)。
+
+### 繁體中文
+
+- 在 AgentKib 管理的 Antigravity 對話中，只要持續收到本輪的有效進度更新，就不會因執行滿五分鐘而逾時。重新開啟對話後，可以查看本輪最近的進度。
+- 修正了 Antigravity 在等待核准時已收到工具輸出，核准後又因重複回報相同內容而延長等待時間的問題。
+- 修正了 Devin 對話記錄中有較大圖片時，連文字訊息也無法傳送的問題。
+- Devin 載入歷史記錄時，若能確認記錄所屬的對話，就能略過單筆損壞或過大的記錄，避免後續訊息一再受阻。
+- 修正了 macOS 上由 AgentKib 管理的 Antigravity 對話因缺少個人專屬目錄而無法在沙盒中執行指令的問題。
+
+#### 已知限制
+
+- 即使命令持續輸出，Antigravity 也可能等命令結束才把結果傳給 AgentKib。連續五分鐘未收到新進度時，結果可能顯示為未知。請先核對原對話再決定是否重新傳送。
+- 接近逾時時送達的核准要求，如果在逾時前開始讀取，仍可能在逾時後顯示。若本輪已判定逾時，可能無法處理該要求。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0392)。
+
+### 日本語
+
+- AgentKib が管理する Antigravity セッションでは、現在のターンの新しい進捗が継続して届いている限り、開始から 5 分経ってもタイムアウトしなくなりました。会話を開き直すと、そのターンの直近の進捗を確認できます。
+- Antigravity が承認待ちの間に受け取ったツールの出力を、承認後に再度受け取ると待ち時間が延びる問題を修正しました。
+- Devin の会話履歴に大きな画像が含まれていると、テキストだけのメッセージも送信できなくなる問題を修正しました。
+- Devin の履歴を読み込む際、対象の会話を特定できる場合は、破損した記録や大きすぎる記録を個別に読み飛ばし、後続のメッセージを送れるようになりました。
+- macOS で、AgentKib が管理する Antigravity セッションにホームディレクトリが設定されず、サンドボックス内でコマンドを実行できない問題を修正しました。
+
+#### 既知の制限
+
+- コマンドが出力を続けていても、終了するまで Antigravity から AgentKib に進捗が届かないことがあります。新しい進捗が 5 分間届かないと、結果が不明と表示される場合があります。再送する前に元の会話をご確認ください。
+- タイムアウト直前に読み取りが始まった承認リクエストは、期限を過ぎてから表示されることがあります。すでにタイムアウトが確定している場合は、承認できないことがあります。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0392)をご覧ください。
+
 ## 0.39.1
 
 ### English

@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0392"></a>
+
+### Updating to 0.39.2
+
+Let any active turns finish before restarting AgentKib. Restarting a Worker alone may leave the old Antigravity process running. If a previous turn ended with an unknown result, check the original conversation before resending. Skipping a damaged entry does not restore its contents.
+
 <a id="updating-to-0391"></a>
 
 ### Updating to 0.39.1
@@ -283,6 +289,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0392"></a>
+
+### 更新至 0.39.2
+
+请等正在执行的轮次结束再重启 AgentKib。只重启 Worker 可能仍会沿用旧的 Antigravity 进程。如果上次发送显示结果未知，先在原会话核实结果再决定是否重发。跳过异常历史记录不会恢复该条内容。
 
 <a id="更新至-0391"></a>
 

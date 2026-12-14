@@ -71,6 +71,7 @@ import { sessionContinuationCopy } from "../../session-continuation";
 import type {
   createSessionControl,
   OutcomeDraftItems,
+  PendingSend,
   useSendDraftRegistration,
   useRefusedSends,
 } from "../../session-control";
@@ -113,6 +114,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
     page?: ConversationEventPage;
+    pendingSend?: PendingSend & { sessionId: string };
     historyReferences?: ResolvedHistoryReference[];
     setHistoryReferences?: (references: ResolvedHistoryReference[]) => void;
     t: Readonly<Record<string, string>>;
@@ -1141,7 +1143,14 @@ export function SessionComposer({
         editor={{
           id: "message",
           "aria-label": t.message,
-          value: composerValue,
+          // Keep the original draft for refusal, but show the submitted text only in its bubble.
+          value:
+            submitted &&
+            session.pendingSend?.sessionId === selected &&
+            session.pendingSend.sending &&
+            session.pendingSend.text === composerValue.trim()
+              ? ""
+              : composerValue,
           onChange: (event) => {
             draftEdits.current++;
             setMessage(event.currentTarget.value);

@@ -475,9 +475,10 @@ export function SessionReader({
   for (const preview of [
     ...(session.pendingMessagePreviews ?? []),
     ...(pendingMessage ? [pendingMessage] : []),
-  ])
-    if (preview.sending && preview.requestId)
-      messageReceiptPhases.set(preview.requestId, "sending");
+  ]) {
+    const key = preview.requestId ?? preview.presentationId;
+    if (preview.sending && key) messageReceiptPhases.set(key, "sending");
+  }
   for (const [requestId, nativeId] of session.sendPreviewCorrelation?.nativeIds ?? []) {
     const phase = messageReceiptPhases.get(requestId);
     if (phase) messageReceiptPhases.set(nativeId, phase);
@@ -657,7 +658,12 @@ export function SessionReader({
                       ? "notDispatched"
                       : codexFollowUnavailable && notice === "notDispatched"
                         ? undefined
-                        : slotNotDispatched || notice === "uncertain"
+                        : slotNotDispatched ||
+                            notice === "uncertain" ||
+                            (notice === "notDispatched" &&
+                              session.noticeSource === "send" &&
+                              pendingMessage?.recover &&
+                              !noticeReason)
                           ? undefined
                           : notice
                 }

@@ -2555,7 +2555,7 @@ export function useSessionController<Words extends ControllerWords>(
           setMessage("");
       }
       if (action === "delete") dropDeletedSession(id);
-      else if (action === "fork") void refresh(true);
+      else if (action === "fork" || isSessionInputControl(action)) void refresh(true);
       else await refresh(true);
       return result;
     } catch (error) {

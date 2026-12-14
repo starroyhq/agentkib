@@ -84,6 +84,8 @@ export interface PendingSend {
 export type PendingSendPreview = PendingSend & {
   requestId: string;
   nativeMessageId?: string;
+  /** An unresolved transport reply with no guaranteed native ID. */
+  untilReceipt?: boolean;
 };
 
 export type ControlNotice =
@@ -361,13 +363,19 @@ export function useSendPreviews(
               : { ...item, preview: { ...item.preview, nativeMessageId, sending: false } },
           );
     });
-  const drop = (requestId: string, scope: string | undefined, sessionId: string) =>
+  const drop = (
+    requestId: string,
+    scope: string | undefined,
+    sessionId: string,
+    transientOnly = false,
+  ) =>
     setEntries((current) =>
       current.filter(
         (item) =>
           item.scope !== scope ||
           item.sessionId !== sessionId ||
-          item.preview.requestId !== requestId,
+          item.preview.requestId !== requestId ||
+          (transientOnly && !item.preview.untilReceipt),
       ),
     );
   const settleReceipt = (
@@ -389,6 +397,7 @@ export function useSendPreviews(
       if (client) publishSessionInvalidation(client, entry.sessionId, ["queue"]);
     } else if (result.ack?.nativeMessageId !== undefined)
       acknowledge(scope, entry.sessionId, entry.requestId, result.ack.nativeMessageId);
+    else if (result.status === "accepted") drop(entry.requestId, scope, entry.sessionId, true);
   };
   const visible = entries.flatMap((entry) =>
     entry.scope === scope && entry.sessionId === sessionId && !entry.verified
@@ -604,7 +613,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   setBusy: (busy: SessionMutation) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
-  setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
+  setPendingSend: ReturnType<typeof useSendPreviews>["setPendingSend"];
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
@@ -1007,7 +1016,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const takeContext = extra?.draft?.take ?? sendDraftVersion.current?.draft?.take;
     const context = detachInput ? takeContext?.() : undefined;
     if (detachInput) removeSubmittedText();
-    const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
+    const refusedPreview = command === undefined ? (identifiedPreview ?? preview) : undefined;
     const handleRefusal = refusedPreview
       ? () =>
           keepRefusedSend(
@@ -1032,7 +1041,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
       };
     const sendingPreview = previewForRequest(true);
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
-    if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
+    // Providers without a native ID guarantee use a display key only, never a receipt binding.
+    const transient =
+      preview && !sendingPreview && command === undefined
+        ? { ...preview, presentationId, sending: true }
+        : undefined;
+    if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? transient ?? preview) });
+    let refreshingPreview = false;
     let enteredTransport = false;
     try {
       if (
@@ -1377,7 +1392,18 @@ export function createSessionControl<Pending extends SessionControlPending>({
         removeSubmittedText();
       }
       setModal(undefined);
-      await refresh();
+      if (kind === "send" && command === undefined) {
+        // Refresh still owns control readiness. A slow history read must not own the editor.
+        const reading = refresh().catch((error) => fail(error, g));
+        if (transient && !hostQueued && result?.nativeMessageId !== null) {
+          const accepted = { ...transient, sessionId: id, sending: false };
+          refreshingPreview = true;
+          setPendingSend(accepted);
+          void reading.finally(() => {
+            setPendingSend((current) => (current === accepted ? undefined : current));
+          });
+        }
+      } else await refresh();
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);
@@ -1394,11 +1420,17 @@ export function createSessionControl<Pending extends SessionControlPending>({
         interactionStale !== undefined;
       if (refused) sendPreviews.drop(requestId, scope, id);
       else {
-        const uncertainPreview = previewForRequest(false);
-        if (scope && uncertainPreview && canRetainPreview)
+        const uncertainPreview = transient
+          ? { ...transient, requestId, sending: false, untilReceipt: true }
+          : previewForRequest(false);
+        if (scope && uncertainPreview && (transient || canRetainPreview))
           sendPreviews.put(scope, id, uncertainPreview);
       }
-      if (refused && !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded))
+      if (
+        detachInput &&
+        refused &&
+        !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded)
+      )
         handleRefusal?.();
       if (scope && refused) {
         try {
@@ -1436,19 +1468,21 @@ export function createSessionControl<Pending extends SessionControlPending>({
             );
             // A local refusal has already settled. A recovery read may itself be blocked.
             const recover = kind === "send" ? () => refreshRefusedSend(refresh) : refresh;
-            if (enteredTransport) await recover();
+            if (enteredTransport && !transient) await recover();
             else void recover().catch((error) => fail(error, g));
           } else {
             if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (scope && kind === "send" && command === undefined && !detachInput)
               detachOutcomeDraft(id, requestId);
-            await refresh();
+            if (transient) void refresh().catch((error) => fail(error, g));
+            else await refresh();
           }
         }
       }
     } finally {
       activeReceipts.current.delete(requestId);
-      if (kind === "send" && g === generation.current) setPendingSend(undefined);
+      if (kind === "send" && !refreshingPreview && g === generation.current)
+        setPendingSend(undefined);
       mutating.current =
         mutating.current === "send-and-stop" ? (kind === "send" ? true : "send") : false;
       setBusy(mutating.current);

@@ -1275,6 +1275,7 @@ describe("Codex queued send receipts", () => {
           text: "Next task",
         }),
       );
+      expect(result.current.busy).toBe(true);
       expect(readQueue).not.toHaveBeenCalled();
 
       let finishRefresh!: (result: typeof access) => void;
@@ -1282,7 +1283,9 @@ describe("Codex queued send receipts", () => {
         () => new Promise((resolve) => (finishRefresh = resolve)),
       );
       await act(async () => accept({ accepted: true }));
-      expect(result.current.busy).toBe(true);
+      // The editor is free, but the access read still fences the next control.
+      expect(result.current.busy).toBe(false);
+      expect(result.current.controlReady).toBe(false);
       expect(readQueue).toHaveBeenCalledExactlyOnceWith("original", "codex");
       await act(async () => {
         finishRefresh(access);

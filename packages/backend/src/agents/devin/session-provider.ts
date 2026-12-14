@@ -25,7 +25,7 @@ import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import { hasUnfinishedQueuedUpload } from "../../sessions/queued-acp-uploads";
-import { readDevinLive } from "./devin-live";
+import { projectDevinLive, readDevinLive } from "./devin-live";
 import {
   sessionResultProjectors,
   type SessionProviderRequest,
@@ -585,12 +585,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       publish: (type, payload, live) => {
         const id = sessionId();
         if (!id) return;
-        const current = {
-          ...live,
-          sessionId: id,
-          runtimeBootId: this.host.runtimeBootId,
-          workspaceId,
-        };
+        const current = projectDevinLive(this.host, id, workspaceId, live);
         const eventPayload =
           type === "state"
             ? current

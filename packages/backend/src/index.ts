@@ -515,8 +515,7 @@ export class TypeScriptBackend {
     const mcp = this.#mcp;
     const mcpHub = this.#mcpHub;
     const remoteAgent = this.#remoteAgent;
-    const webRead = this.#webRead;
-    if (upgrade) webRead?.prepareAntigravityUpgrade();
+    const webRead = QuitWork.freezeProviders(this.#webRead, upgrade);
     const sessions = this.#sessions;
     const readStates = this.#readStates;
     const orchestration = this.#orchestration;

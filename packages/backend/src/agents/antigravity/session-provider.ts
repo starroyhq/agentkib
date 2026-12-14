@@ -49,7 +49,11 @@ import { projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
-import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
+import {
+  AntigravityOptions,
+  antigravitySettingsState,
+  projectAntigravitySettings,
+} from "./session-options";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { AntigravityAttachmentLifecycle, type ControlAttachment } from "./attachment-lifecycle";
 import { isRecord } from "./antigravity-frame-value";
@@ -292,14 +296,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         reason,
       };
     }
-    return {
-      ...projectAntigravitySettings(record.runner),
-      sessionId,
-      workspaceId: record.workspaceId,
-      runtimeBootId: this.host.runtimeBootId,
-      settingsRevisionFloor: record.runner.settingsRevisionFloor,
-      settingsScope: record.settingsScope,
-    };
+    return antigravitySettingsState(record, sessionId, this.host.runtimeBootId);
   }
 
   /** Project Agent summaries may observe a connection, but should never open one. */

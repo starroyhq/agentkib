@@ -6,6 +6,7 @@ import type {
   PendingSendPreview,
   useRefusedSends,
 } from "../../session-control";
+import type { QueueAttachmentKinds } from "../../session-composer-access";
 import { newestPendingInputIds, type PendingControl } from "./pending-controls";
 
 export type SendDraftContext = {
@@ -17,6 +18,7 @@ export type SendDraftContext = {
 export type ComposerSendDraft = {
   hasContext: boolean;
   canRetryAttachments?: (ids: readonly string[]) => boolean;
+  canQueueAttachments?: (ids: readonly string[], kinds: QueueAttachmentKinds) => boolean;
   snapshot: () => SendDraftContext;
   take: () => SendDraftContext;
   restore: (context: SendDraftContext) => boolean;

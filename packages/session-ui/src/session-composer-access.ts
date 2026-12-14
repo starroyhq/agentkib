@@ -1,4 +1,5 @@
 import {
+  SESSION_ATTACHMENT_RASTER_TYPES,
   sessionDetailCapabilities,
   type Access,
   type SessionCapabilities,
@@ -52,4 +53,16 @@ export function composerDraftUnavailableReason(
     return scoped?.features.context?.reason ?? "capability_unavailable";
   if (draft.goal && !canSubmitGoalDraft(scoped))
     return scoped?.features["goal-set"]?.reason ?? "capability_unavailable";
+}
+
+export type QueueAttachmentKinds = NonNullable<
+  SessionCapabilities["features"]["queue-add"]
+>["attachmentKinds"];
+
+export function queueAttachmentKindAllowed(mime: string, kinds: QueueAttachmentKinds): boolean {
+  // Compatibility: Older ACP hosts only queue text.
+  return (
+    kinds?.files === true ||
+    (kinds?.image === true && SESSION_ATTACHMENT_RASTER_TYPES.includes(mime))
+  );
 }

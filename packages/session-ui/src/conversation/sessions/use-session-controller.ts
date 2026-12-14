@@ -65,6 +65,7 @@ import {
   isDraftBoundControl,
   type RetryableSessionAction,
   type RetryableSessionActionFields,
+  createSessionActionRetry,
   useRetryableSessionAction,
   useControlNotice,
 } from "./use-retryable-session-action";
@@ -558,6 +559,10 @@ export function useSessionController<Words extends ControllerWords>(
   const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
     usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
   const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
+  const { recheckQueueRetry, retryProjection } = createSessionActionRetry(
+    { selection, generation, sendDraftVersion, accessRef, verifyCapabilities },
+    { retryAction, canRetryNotDispatchedAction, setNotice, setActionUnavailable },
+  );
   const sendDraftContext = {
     selection,
     excludedIds,
@@ -1026,7 +1031,7 @@ export function useSessionController<Words extends ControllerWords>(
               () => scope === durableScope.current && accessRef.current?.bootId === bootId,
               recordInteractionOutcome,
             );
-            if (!result) return;
+            if (result === undefined) return;
             const orphaned = result.status === "unknown";
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
@@ -2501,6 +2506,12 @@ export function useSessionController<Words extends ControllerWords>(
       }
     }
     const attempt = async (refreshedRevision?: number) => {
+      if (
+        queueAppend &&
+        (retry || refreshedRevision !== undefined) &&
+        !(await recheckQueueRetry(retryEntry, currentQueueScope, capabilityScope))
+      )
+        return;
       if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
@@ -2541,6 +2552,7 @@ export function useSessionController<Words extends ControllerWords>(
         },
         currentQueueScope,
       );
+      if (!result) return;
       // Removing the pending receipt also prunes its draft synchronously.
       const acceptedDraft = outcomeDrafts.current.get(requestId);
       finishPending();
@@ -2868,18 +2880,7 @@ export function useSessionController<Words extends ControllerWords>(
               pendingScopeKey === durableScope.current &&
               capabilityAccessBinding(access) === capabilityAccessBinding(accessRef.current),
           }),
-    canRetryNotDispatchedAction,
-    retryNotDispatchedAction: () =>
-      retryAction.runCurrent(selection.current, generation.current, async (entry) => {
-        const { action, fields, draftItems } = entry;
-        const ids = fields.attachmentIds;
-        if (ids?.length && !sendDraftVersion.current?.draft?.canRetryAttachments?.(ids)) {
-          retryAction.clear();
-          setNotice("notDispatched", "attachment-unavailable", action);
-          return;
-        }
-        return runSessionAction(action, fields, draftItems, undefined, entry);
-      }),
+    ...retryProjection(runSessionAction),
     dropDeletedSession,
     eventAddress: (id: string) => nativeCoverage.current.addresses?.address(id) ?? id,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>

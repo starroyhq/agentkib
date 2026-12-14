@@ -1,6 +1,5 @@
 import { pendingScope } from "./pending-controls";
 import {
-  SESSION_ATTACHMENT_RASTER_TYPES,
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
@@ -58,7 +57,10 @@ import { sessionTurnStatus } from "../../session-turn-status";
 import type { ContextUsageHandle } from "../../context-usage-indicator";
 import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
-import { composerDraftUnavailableReason } from "../../session-composer-access";
+import {
+  composerDraftUnavailableReason,
+  queueAttachmentKindAllowed,
+} from "../../session-composer-access";
 import { existingSessionComposerCapabilities } from "../../session-composer-capabilities";
 import {
   ComposerPrimaryAction,
@@ -662,6 +664,15 @@ export function SessionComposer({
     : undefined;
   const currentResumeDraft = useRef(resumeDraftKey);
   currentResumeDraft.current = resumeDraftKey;
+  const queuePanel =
+    current?.id === selected
+      ? registeredSessionQueue(
+          current.agent,
+          provider,
+          live?.sessionId === selected ? live.executionMode : undefined,
+        )
+      : undefined;
+  const serialQueue = queuePanel?.surface === "managed" && queuePanel.serial;
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
   const snapshotSendDraft = () => {
@@ -689,6 +700,15 @@ export function SessionComposer({
         hasContext: !!(uploads.length || resources.length || startupGoal),
         canRetryAttachments: (ids) =>
           uploadPermission && ids.every((id) => uploads.some((item) => item.result?.id === id)),
+        canQueueAttachments: serialQueue
+          ? (ids, kinds) =>
+              ids.every((id) =>
+                uploads.some(
+                  ({ result }) =>
+                    result?.id === id && queueAttachmentKindAllowed(result.mime, kinds),
+                ),
+              )
+          : undefined,
         take: takeSendDraft,
         snapshot: snapshotSendDraft,
         restore: (context) => {
@@ -714,6 +734,7 @@ export function SessionComposer({
       startupGoal,
       canUploadDraft,
       uploadPermission,
+      serialQueue,
     ],
   );
   const latestMessage = useRef(message);
@@ -722,14 +743,6 @@ export function SessionComposer({
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
     ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
-  const queuePanel =
-    current?.id === selected
-      ? registeredSessionQueue(
-          current.agent,
-          provider,
-          live?.sessionId === selected ? live.executionMode : undefined,
-        )
-      : undefined;
   const turnNotice = sessionTurnNotice({
     current,
     selected,
@@ -737,13 +750,11 @@ export function SessionComposer({
     refused: notice === "notDispatched" ? session.noticeReason : undefined,
   });
   const RegisteredTurnNotice = turnNotice?.Component;
-  const serialQueue = queuePanel?.surface === "managed" && queuePanel.serial;
   const [heldQueueSession, setHeldQueueSession] = useState<string>();
   const queueHeld = serialQueue && heldQueueSession === selected;
   const queueCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
   const queueAdd = queueCapabilities?.features["queue-add"];
   const queueKinds = queueAdd?.attachmentKinds;
-  // Compatibility: Older ACP hosts only queue text.
   const queueDraftAllowed =
     !serialQueue ||
     (!historyReferences.length &&
@@ -751,11 +762,7 @@ export function SessionComposer({
       (uploads.length
         ? uploadPermission &&
           uploads.every(
-            ({ result }) =>
-              result &&
-              (queueKinds?.files === true ||
-                (queueKinds?.image === true &&
-                  SESSION_ATTACHMENT_RASTER_TYPES.includes(result.mime))),
+            ({ result }) => result && queueAttachmentKindAllowed(result.mime, queueKinds),
           )
         : !!draft.trim()));
   const steer = queueCapabilities?.features.steer;

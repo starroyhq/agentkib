@@ -7,6 +7,7 @@ import {
   WebClient,
   type ConversationClientBridge,
   type Live,
+  type SessionCapabilities,
 } from "@agentkib/web-client";
 import * as conversationBridge from "@/core/conversation-bridge";
 import { deferred } from "@/test/deferred";
@@ -26,10 +27,11 @@ async function open(
   executionMode: Live["executionMode"],
   running = false,
   options: {
-    file?: "with-text" | "only" | "pair";
+    file?: "with-text" | "only" | "pair" | "image";
     rejectSecond?: boolean;
     timed?: boolean;
     windowDrafts?: boolean;
+    scopedQueue?: boolean;
   } = {},
 ) {
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
@@ -39,6 +41,9 @@ async function open(
   const queued = vi.fn(() => false);
   const sends = vi.fn();
   const mayAttach = vi.fn(() => true);
+  type QueueKinds = NonNullable<SessionCapabilities["features"]["queue-add"]>["attachmentKinds"];
+  const queueKinds = vi.fn<() => QueueKinds>(() => ({ image: true, files: true }));
+  let pendingLive: { read: () => void; release: Promise<void> } | undefined;
   const deleted = vi.fn();
   const uploads: File[] = [];
   let catalogSeq = 0;
@@ -68,6 +73,7 @@ async function open(
     executionMode,
     status: running ? "running" : "idle",
     turnId: running ? "turn" : undefined,
+    ...(options.scopedQueue && { runtimeBootId: "runtime", queueAppendScope: "queue-scope" }),
     sendEnabled: !running,
     stopEnabled: running,
     revision: 1,
@@ -102,17 +108,21 @@ async function open(
             sessions: [row],
           });
         case "live":
+          pendingLive?.read();
+          await pendingLive?.release;
           return respond(live);
-        case "managed/capabilities":
+        case "managed/capabilities": {
+          const kinds = queueKinds();
           return respond({
             ...live,
             features: {
               attachments: { available: mayAttach() },
               send: { available: !running },
-              "queue-add": { available: running, attachmentKinds: { files: true } },
+              "queue-add": { available: running, ...(kinds && { attachmentKinds: kinds }) },
               steer: { available: running },
             },
           });
+        }
         case "managed/queue":
           return respond({ sessionId: "s", data: [] });
         case "attachments/delete":
@@ -191,7 +201,7 @@ async function open(
       return {
         id: `file-${uploads.length}`,
         name: file.name,
-        mime: "text/plain",
+        mime: file.type,
         size: 3,
         version: "v1",
       };
@@ -243,9 +253,9 @@ async function open(
   }
   const input = screen.getByRole("textbox", { name: "Send a message" });
   const button = () => document.querySelector('[data-slot="composer-primary-action"]')!;
-  async function attach(name: string) {
+  async function attach(name: string, mime = "text/plain") {
     expect(screen.getByLabelText("Add attachments")).toBeEnabled();
-    const file = Object.assign(new File(["abc"], name, { type: "text/plain" }), {
+    const file = Object.assign(new File(["abc"], name, { type: mime }), {
       arrayBuffer: async () => new TextEncoder().encode("abc").buffer,
     });
     await act(async () =>
@@ -255,7 +265,8 @@ async function open(
     );
     expect(screen.getByRole("button", { name: `Remove attachment: ${name}` })).toBeVisible();
   }
-  if (options.file) await attach("report.txt");
+  if (options.file === "image") await attach("figure.png", "image/png");
+  else if (options.file) await attach("report.txt");
   if (options.file === "pair") await attach("second.txt");
   if (options.file !== "only") fireEvent.change(input, { target: { value: text } });
   expect(button()).toBeEnabled();
@@ -277,6 +288,19 @@ async function open(
     receipt,
     queued,
     mayAttach,
+    queueKinds,
+    holdLive: () => {
+      const read = deferred<void>();
+      const release = deferred<void>();
+      pendingLive = { read: () => read.resolve(), release: release.promise };
+      return {
+        started: read.promise,
+        release: () => {
+          pendingLive = undefined;
+          release.resolve();
+        },
+      };
+    },
     refresh: () => rerender(pane(1)),
     notify: () => notify(),
   };
@@ -743,4 +767,83 @@ it("keeps the refused queue draft without resending after its attachment grant i
   expect(f.input).toHaveValue(text);
   expect(removeFile("report.txt")).toBeVisible();
   expect(screen.getByText("An attachment can no longer be read")).toBeVisible();
+});
+
+it.each([
+  ["devin", "devin-print", "text only"],
+  ["devin", "devin-print", "images only"],
+  ["antigravity", "acp-managed", "text only"],
+  ["antigravity", "acp-managed", "images only"],
+] as const)(
+  "keeps the complete %s queue draft when Retry in %s can queue %s",
+  async (agent, mode, allowed) => {
+    const f = await open(agent, mode, true, { file: "with-text" });
+    await act(async () => f.ack.reject(new ApiError(409, "startup_failed", "not-dispatched")));
+    await act(async () => f.history.resolve());
+    expect(f.sends.mock.calls[0][0]).toMatchObject({
+      operation: "queue-add",
+      attachmentIds: ["file-1"],
+    });
+
+    f.queueKinds.mockReturnValue(
+      allowed === "text only" ? undefined : { image: true, files: false },
+    );
+    await act(async () => f.refresh());
+    expect(screen.getByLabelText("Add attachments")).toBeEnabled();
+    await act(async () => fireEvent.click(retryButton()));
+    expect(f.sends).toHaveBeenCalledTimes(1);
+    expect(f.input).toHaveValue(text);
+    expect(removeFile("report.txt")).toBeVisible();
+    expect(f.deleted).not.toHaveBeenCalled();
+    expect(screen.getByText("This session cannot accept the selected attachments.")).toBeVisible();
+
+    f.queueKinds.mockReturnValue({ image: true, files: true });
+    await act(async () => f.refresh());
+    await f.clickWrite(retryButton(), 2);
+    expect(f.sends.mock.calls[1][0]).toMatchObject({
+      operation: "queue-add",
+      text,
+      attachmentIds: ["file-1"],
+    });
+  },
+);
+
+it("retries a supported image without evaluating an unrelated new draft attachment", async () => {
+  const f = await open("antigravity", "acp-managed", true, { file: "image" });
+  await act(async () => f.ack.reject(new ApiError(409, "startup_failed", "not-dispatched")));
+  await act(async () => f.history.resolve());
+  await f.attach("extra.txt");
+  f.queueKinds.mockReturnValue({ image: true, files: false });
+  await act(async () => f.refresh());
+  await f.clickWrite(retryButton(), 2);
+  expect(f.sends.mock.calls[1][0]).toMatchObject({
+    operation: "queue-add",
+    text,
+    attachmentIds: ["file-1"],
+  });
+  expect(removeFile("extra.txt")).toBeVisible();
+});
+
+it("rechecks the queue attachment types after reading a fresh live revision", async () => {
+  const f = await open("antigravity", "acp-managed", true, {
+    file: "with-text",
+    scopedQueue: true,
+  });
+  await act(async () => f.ack.reject(new ApiError(409, "startup_failed", "not-dispatched")));
+  await act(async () => f.history.resolve());
+  const second = deferred<void>();
+  const liveRead = f.holdLive();
+  f.sends.mockImplementationOnce(() => second.promise);
+  await f.clickWrite(retryButton(), 2);
+  await act(async () => {
+    second.reject(new ApiError(409, "stale_state", "not-dispatched"));
+    await liveRead.started;
+  });
+  f.queueKinds.mockReturnValue({ image: true, files: false });
+  await act(async () => liveRead.release());
+
+  expect(f.sends).toHaveBeenCalledTimes(2);
+  expect(f.input).toHaveValue(text);
+  expect(removeFile("report.txt")).toBeVisible();
+  expect(screen.getByText("This session cannot accept the selected attachments.")).toBeVisible();
 });

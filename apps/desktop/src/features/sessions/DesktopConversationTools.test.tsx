@@ -27,7 +27,7 @@ import {
   type ConversationClientBridge,
   type Live,
 } from "@agentkib/web-client";
-import { initializeI18n, changeLocale, conversationWords, tr } from "@/core/i18n";
+import { initializeI18n, changeLocale, tr } from "@/core/i18n";
 import { api } from "@/core/api";
 import type { AgentKind, ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useAppStore } from "@/stores/app-store";
@@ -447,11 +447,12 @@ describe("desktop window conversation tools", () => {
     await mount(f);
     await screen.findByText("Loaded session body");
     const user = userEvent.setup();
-    const earlierButton = await screen.findByRole("button", {
-      name: conversationWords("en-US").earlier,
-    });
-    await user.click(earlierButton);
-    await waitFor(() => expect(earlierButton).toBeDisabled());
+    const viewport = document.querySelector<HTMLElement>("section.reader-scroll");
+    if (!viewport) throw new Error("Missing reader scroll viewport");
+    fireEvent.wheel(viewport, { deltaY: -120 });
+    await waitFor(() =>
+      expect(document.querySelector('[data-earlier-status="loading"]')).not.toBeNull(),
+    );
     const copy = claudeConnectionCopy["en-US"];
     await user.click(screen.getByRole("button", { name: tr("common.moreActions") }));
     await user.click(await screen.findByRole("menuitem", { name: `${copy.title}…` }));

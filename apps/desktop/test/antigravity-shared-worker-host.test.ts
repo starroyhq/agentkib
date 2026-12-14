@@ -122,6 +122,7 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let nextClose: ((id: string) => boolean) | undefined;
+  let skipResumeReply = false;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
@@ -281,6 +282,10 @@ function fixture(
                   break;
                 }
                 case "session/resume":
+                  if (skipResumeReply) {
+                    skipResumeReply = false;
+                    break;
+                  }
                   respond({
                     id,
                     result: {
@@ -454,6 +459,9 @@ function fixture(
     },
     onNextClose: (close: typeof nextClose) => {
       nextClose = close;
+    },
+    skipNextResumeReply: () => {
+      skipResumeReply = true;
     },
     appendTrajectory(id: string) {
       const db = new DatabaseSync(path.join(slotDir, "conversations", id + ".db"));
@@ -1414,21 +1422,38 @@ it.each([
   }
 });
 
-it.each([false, true])(
-  "reserves the same-library repair before resume and honors ledger failures (%s)",
-  async (error) => {
+it.each([
+  "ledger busy",
+  "same version",
+  "flush on close",
+  "unconfirmed close",
+  "unconfirmed resume",
+] as const)(
+  "reserves the same-library repair before its first ACP write (%s)",
+  async (scenario) => {
     const f = fixture();
     const { sessionId } = await f.create();
     const id = f.nativeId(sessionId);
     await f.finishTurn(sessionId);
     f.appendTrajectory(id);
     const live = await f.live(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture has no binding");
+    const progress = () =>
+      new AntigravityRecoveryLedger(f.web.dataDir).list({ bindingHostId: binding.binding.hostId })
+        .entries;
+    let recordedAtClose = false;
+    const error = scenario === "ledger busy" || scenario.startsWith("unconfirmed");
+    if (scenario === "unconfirmed resume") f.skipNextResumeReply();
     f.onNextClose(() => {
-      f.appendTrajectory(id);
-      return true;
+      recordedAtClose = progress().some(({ attempts }) =>
+        attempts.some(({ status }) => status === "reserved"),
+      );
+      if (scenario === "flush on close") f.appendTrajectory(id);
+      return scenario !== "unconfirmed close";
     });
     const observe = vi.spyOn(AntigravityRecoveryLedger.prototype, "reserve");
-    if (error)
+    if (scenario === "ledger busy")
       observe.mockImplementationOnce(() => {
         throw new Error("injected ledger error");
       });
@@ -1439,21 +1464,32 @@ it.each([false, true])(
         ? {
             accepted: false,
             controlOutcome: "not-dispatched",
-            reason: "control-outcome-unconfirmed",
           }
         : { accepted: true },
     );
+    if (scenario === "ledger busy") {
+      expect(result).toMatchObject({ reason: "control-outcome-unconfirmed" });
+      expect(f.writes.slice(start)).toEqual([]);
+      expect(progress()).toEqual([]);
+      return;
+    }
+    expect(recordedAtClose).toBe(true);
     expect(observe).toHaveBeenCalledTimes(1);
     expect(f.writes.slice(start).filter(({ method }) => method === "session/resume")).toHaveLength(
-      error ? 0 : 1,
+      scenario === "unconfirmed close" ? 0 : 1,
     );
-    if (error) return;
-    const binding = f.binding(sessionId);
-    if (binding.status !== "active") throw new Error("fixture has no binding");
-    const ledger = new AntigravityRecoveryLedger(f.web.dataDir);
-    expect(ledger.list({ bindingHostId: binding.binding.hostId }).entries).toMatchObject([
-      { fault: { target: { sessionId, nativeId: id } }, attempts: [{ status: "confirmed" }] },
+    expect(progress()).toMatchObject([
+      {
+        fault: { target: { sessionId, nativeId: id } },
+        attempts: [{ status: error ? "unknown" : "confirmed" }],
+      },
     ]);
+    if (error) {
+      expect(f.writes.slice(start).filter(({ method }) => method === "session/prompt")).toEqual([]);
+      f.confirmExit();
+      expect(await f.live(sessionId)).toMatchObject({ sendEnabled: false });
+      return;
+    }
     await f.finishTurn(sessionId);
   },
 );
@@ -1673,6 +1709,11 @@ it("refuses second database drift at resume and cold-attaches the original ID on
     reason: "session-open-elsewhere",
   });
   expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  if (binding.status !== "active") throw new Error("fixture has no binding");
+  expect(
+    new AntigravityRecoveryLedger(f.web.dataDir).list({ bindingHostId: binding.binding.hostId })
+      .entries,
+  ).toMatchObject([{ attempts: [{ status: "closed" }] }]);
   const after = await f.live(sessionId);
   await expect(sendDuringSharedReload(f, sessionId, after)).resolves.toMatchObject({
     accepted: true,

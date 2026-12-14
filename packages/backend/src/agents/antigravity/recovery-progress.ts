@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize } from "../../paths";
-import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
+import {
+  sharedSlotLeaseMatches,
+  type SharedSlotLeaseHandle,
+} from "../../sessions/shared-slot-leases";
+import type { RecoveryAttempt } from "../../sessions/worker-restart-budget";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import type { ReattachmentTarget } from "./recovery-attachment";
 import { AntigravityRecoveryLedger } from "./recovery-ledger";
-import type { AntigravityTarget } from "./session-target";
+import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
 import { hasUnaccountedAntigravityWork } from "./upgrade-handoff";
 
 type RecoveryHost = {
@@ -46,59 +49,79 @@ export function hasPendingAntigravityRecovery(host: RecoveryHost, target: Antigr
 
 export async function withRecordedAntigravityRecovery<T>(
   host: RecoveryHost,
-  target: ReattachmentTarget,
-  attach: (markResume: () => void) => Promise<T>,
+  cached: AntigravityRunnerRecord | undefined,
+  attach: (writes: {
+    reserveClose(lease: SharedSlotLeaseHandle): void;
+    confirmClose(): void;
+    markResume(): void;
+  }) => Promise<T>,
 ): Promise<T> {
-  const { binding, closedLease, faultId } = target;
-  if (!binding?.slotId || !closedLease || !faultId) return attach(() => {});
-  const ledger = new AntigravityRecoveryLedger(host.dataDir);
-  const fault = {
-    ...scopeFor(binding, closedLease.authBase),
-    faultId,
-    leaseEpoch: closedLease.leaseEpoch,
-  };
+  let attempt: RecoveryAttempt | undefined;
+  let closed = false;
+  let resuming = false;
   const unknown = () => new AcpUndispatchedError("control-outcome-unconfirmed");
-  const reserve = () => {
-    try {
-      return ledger.reserve(
-        fault,
-        "same-attachment",
-        {
-          runtimeBootId: host.runtimeBootId,
-          hostInstanceId: closedLease.hostInstanceId,
-          slotId: closedLease.slotId,
-          leaseEpoch: closedLease.leaseEpoch,
-        },
-        Date.now(),
-        (db) => sharedSlotLeaseMatches(db, closedLease),
-      );
-    } catch {
-      throw unknown();
-    }
+  const ledger = new AntigravityRecoveryLedger(host.dataDir);
+  const writes = {
+    reserveClose(lease: SharedSlotLeaseHandle) {
+      const binding = cached?.binding;
+      if (!cached || !binding?.slotId || binding.slotId !== lease.slotId || attempt)
+        throw unknown();
+      const reserve = () => {
+        try {
+          return ledger.reserve(
+            {
+              ...scopeFor(binding, lease.authBase),
+              // This scope was minted with the original attachment. DB/WAL changes
+              // only affect revalidation and cannot create another repair attempt.
+              faultId: cached.settingsScope,
+              leaseEpoch: lease.leaseEpoch,
+            },
+            "same-attachment",
+            {
+              runtimeBootId: host.runtimeBootId,
+              hostInstanceId: lease.hostInstanceId,
+              slotId: lease.slotId,
+              leaseEpoch: lease.leaseEpoch,
+            },
+            Date.now(),
+            (db) => sharedSlotLeaseMatches(db, lease),
+          );
+        } catch {
+          throw unknown();
+        }
+      };
+      const held = reserve();
+      if (held.status === "budget") throw new AcpUndispatchedError("worker-restart-rate-limit");
+      if (held.status !== "reserved") throw unknown();
+      attempt = held.attempt;
+    },
+    confirmClose() {
+      closed = true;
+    },
+    markResume() {
+      resuming = true;
+    },
   };
-  const held = reserve();
-  if (held.status !== "reserved") {
-    if (held.status === "budget") throw new AcpUndispatchedError("worker-restart-rate-limit");
-    throw unknown();
-  }
-
-  let marked = false;
   let attached: T;
   try {
-    attached = await attach(() => (marked = true));
+    attached = await attach(writes);
   } catch (error) {
+    if (!attempt) throw error;
     try {
-      ledger.settle(held.attempt, marked ? "unknown" : "not-started");
+      // An acknowledged close consumes budget even when resume is refused
+      // before writing. Leave that session available for a new cold request.
+      if (!ledger.settle(attempt, closed && !resuming ? "closed" : "unknown")) throw unknown();
     } catch {
       throw unknown();
     }
     throw error;
   }
 
+  if (!attempt) return attached;
   // A lost commit leaves the old reservation in place. Even a reachable
   // transport then cannot take a new prompt until the original repair is proven.
   try {
-    if (ledger.settle(held.attempt, "confirmed")) return attached;
+    if (ledger.settle(attempt, "confirmed")) return attached;
   } catch {
     throw unknown();
   }

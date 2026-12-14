@@ -42,7 +42,7 @@ export const ownerSchema = z.strictObject({
   leaseEpoch: epoch,
 });
 export const stepSchema = z.enum(["same-attachment", "restart-root", "new-attachment"]);
-export const outcomeSchema = z.enum(["confirmed", "not-started", "unknown"]);
+export const outcomeSchema = z.enum(["confirmed", "closed", "not-started", "unknown"]);
 export const ticketSchema = ownerSchema.extend({
   faultKey: fingerprint,
   attemptId: z.uuid(),

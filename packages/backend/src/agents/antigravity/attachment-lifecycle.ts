@@ -184,43 +184,44 @@ export class AntigravityAttachmentLifecycle {
       this.host.dataDir,
       sessionId,
       cached?.binding?.storageScope === "shared-slot" && cached.runner.client.transportOpen,
-      async () => {
-        const shared = target.binding?.storageScope === "shared-slot";
-        const next = await prepareAntigravityReattachment(cached, target, {
-          writable: () => this.state.checkWritable(true, shared),
-          verify: (lease) => {
-            this.state.targets.verifyBinding(sessionId, target);
-            if (
-              !this.state.canOpenForWrite() ||
-              this.state.deleting(sessionId) ||
-              this.#runners.get(sessionId) !== cached ||
-              this.host.launchRevision?.() !== launchRevision
-            )
-              throw new AcpUndispatchedError("stale-or-disabled-control");
-            attachment?.authorize?.();
-            assertReattachmentLease(this.host.dataDir, lease);
-            return this.state.trajectoryVersion(nativeId, false, target.binding);
-          },
-          prove: () =>
-            this.state.shared
-              .source(target.binding)!
-              .proveSharedWorkspace(nativeId, target.workspace),
-        });
-        if (cached) {
-          this.#retiredRevisions.set(sessionId, initialRevision - 1);
-          this.#runners.delete(sessionId);
-        }
-        return withRecordedAntigravityRecovery(this.host, next, (mark) =>
-          this.#connectRunner(
+      () =>
+        withRecordedAntigravityRecovery(this.host, cached, async (writes) => {
+          const shared = target.binding?.storageScope === "shared-slot";
+          const next = await prepareAntigravityReattachment(cached, target, {
+            writable: () => this.state.checkWritable(true, shared),
+            verify: (lease) => {
+              this.state.targets.verifyBinding(sessionId, target);
+              if (
+                !this.state.canOpenForWrite() ||
+                this.state.deleting(sessionId) ||
+                this.#runners.get(sessionId) !== cached ||
+                this.host.launchRevision?.() !== launchRevision
+              )
+                throw new AcpUndispatchedError("stale-or-disabled-control");
+              attachment?.authorize?.();
+              assertReattachmentLease(this.host.dataDir, lease);
+              return this.state.trajectoryVersion(nativeId, false, target.binding);
+            },
+            prove: () =>
+              this.state.shared
+                .source(target.binding)!
+                .proveSharedWorkspace(nativeId, target.workspace),
+            reserveClose: writes.reserveClose,
+            confirmClose: writes.confirmClose,
+          });
+          if (cached) {
+            this.#retiredRevisions.set(sessionId, initialRevision - 1);
+            this.#runners.delete(sessionId);
+          }
+          return this.#connectRunner(
             sessionId,
             next,
             initialRevision,
             leadTools,
             attachment?.authorize,
-            mark,
-          ),
-        );
-      },
+            writes.markResume,
+          );
+        }),
     );
     this.#runnerFlights.set(sessionId, flight);
     try {

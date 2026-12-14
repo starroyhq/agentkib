@@ -44,7 +44,6 @@ import {
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
-import { CodexExternalTurns } from "../../../packages/backend/src/agents/codex/codex-external-turns";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
   CodexTitleThreads,
@@ -1375,21 +1374,8 @@ describe("cold Codex Worker dispatch account preflight", () => {
 });
 
 describe("Codex account launch guard", () => {
-  it("blocks an external turn in the same profile without launching or resuming a thread", async () => {
-    const f = fixture(true);
-    vi.spyOn(CodexExternalTurns.prototype, "observe").mockResolvedValue(
-      new Map([[nativeId, { status: "running", startedAt: null }]]),
-    );
-    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toEqual({
-      reason: "running-turn",
-      count: 1,
-    });
-    expect(f.servers).toHaveLength(0);
-  });
-
-  it("observes a queued native submission after the runner closed without resuming any thread", async () => {
-    const f = fixture(true);
-    const record = {
+  function managedThread(f: ReturnType<typeof fixture>) {
+    return {
       id: f.summary.id,
       workspace_id: f.summary.workspace_id,
       workspace: f.workspace,
@@ -1401,6 +1387,132 @@ describe("Codex account launch guard", () => {
       released: false,
       archived: false,
     };
+  }
+
+  function writer(f: ReturnType<typeof fixture>, id = nativeId) {
+    const locks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(locks, { recursive: true });
+    const lock = path.join(locks, id + ".lock");
+    const release = acquirePortableFileLease(lock);
+    cleanups.push(release);
+    return release;
+  }
+
+  function externalTurn(f: ReturnType<typeof fixture>, id = nativeId) {
+    const file = path.join(f.home, "sessions", `rollout-${id}.jsonl`);
+    writeFileSync(
+      file,
+      f.history.replace(nativeId, id) +
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "external-turn" },
+        }) +
+        "\n",
+    );
+    const db = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+    try {
+      db.prepare("INSERT OR IGNORE INTO threads VALUES(?,?,?,?,?,?)").run(
+        id,
+        file,
+        f.workspace,
+        "active",
+        "cli",
+        0,
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  it("blocks an external turn in the same profile without launching or resuming a thread", async () => {
+    const f = fixture(true);
+    writer(f);
+    externalTurn(f);
+    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toEqual({
+      reason: "running-turn",
+      count: 1,
+    });
+    expect(f.servers).toHaveLength(0);
+    saveManagedRecord(f.root, { ...managedThread(f), archived: true });
+    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toBeUndefined();
+    expect(f.servers).toHaveLength(0);
+  });
+
+  it.each(["released lock", "absent index row"] as const)(
+    "rechecks the %s without reusing a recent empty observation",
+    async (prior) => {
+      const f = fixture(true);
+      const provider = f.web.codexSessionProvider();
+      const release = writer(f);
+      if (prior === "released lock") release();
+      else {
+        const db = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+        try {
+          db.exec("DELETE FROM threads");
+        } finally {
+          db.close();
+        }
+      }
+      // Populate the separate directory observer's negative cache as well.
+      await provider.externalTurnsBySession([], new Map(), false);
+      await expect(provider.accountBlock!()).resolves.toBeUndefined();
+      if (prior === "released lock") writer(f);
+      externalTurn(f);
+      await expect(provider.accountBlock!()).resolves.toEqual({
+        reason: "running-turn",
+        count: 1,
+      });
+    },
+  );
+
+  it.each(["lock directory", "writer lock", "database", "rollout"])(
+    "refuses a failed %s observation instead of treating it as idle",
+    async (failure) => {
+      const f = fixture(true);
+      const provider = f.web.codexSessionProvider();
+      if (failure === "lock directory")
+        writeFileSync(path.join(f.home, "thread-writer-locks"), "not a directory");
+      else {
+        writer(f);
+        if (failure === "writer lock")
+          vi.spyOn(managedSessionLocks, "existingFileLeaseBusy").mockImplementation(() => {
+            throw new Error("EIO");
+          });
+        if (failure === "database")
+          writeFileSync(path.join(f.home, "state_5.sqlite"), "not SQLite");
+        if (failure === "rollout") unlinkSync(f.compressedTranscript);
+      }
+      await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    },
+  );
+
+  it.each(["cold", "connected"])(
+    "checks fresh external activity after the %s queue reply",
+    async (source) => {
+      const f = fixture(true);
+      if (source === "cold") saveManagedRecord(f.root, managedThread(f));
+      else {
+        expect(await f.send()).toMatchObject({ accepted: true });
+        f.servers[0]!.complete();
+        await f.live();
+      }
+      const provider = f.web.codexSessionProvider();
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        expect(params).toEqual({ threadId: nativeId, limit: 1 });
+        writer(f, forkId);
+        externalTurn(f, forkId);
+        return { data: [], nextCursor: null };
+      });
+      await expect(provider.accountBlock!()).resolves.toEqual({ reason: "running-turn", count: 1 });
+      expect(f.servers[0]?.closed).toBe(source === "cold");
+    },
+  );
+
+  it("observes a queued native submission after the runner closed without resuming any thread", async () => {
+    const f = fixture(true);
+    const record = managedThread(f);
     saveManagedRecord(f.root, record);
     for (const fields of [
       { archived: true },
@@ -1445,11 +1557,17 @@ describe("Codex account launch guard", () => {
     await f.live();
     const provider = f.web.codexSessionProvider();
     const serverCount = f.servers.length;
-    const response: { data?: unknown[] } = { data: [{ id: "queued" }] };
+    const response: { data?: unknown[]; nextCursor?: string } = { data: [{ id: "queued" }] };
     f.intercept((method) => (method === "thread/queue/list" ? response : undefined));
     await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
     response.data = [];
+    writer(f);
+    externalTurn(f);
+    // A managed runner's own writer lock is not evidence of a second turn.
     await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    response.nextCursor = "more";
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    delete response.nextCursor;
     delete response.data;
     await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     expect(f.servers).toHaveLength(serverCount);
@@ -10318,6 +10436,24 @@ describe("Codex Desktop follow", () => {
     return { f, state, bridge, release, setSnapshot };
   }
 
+  it.each(["turn", "approval", "question", "idle"] as const)(
+    "uses the attached %s snapshot for account handoff without counting an extra runner",
+    async (kind) => {
+      const { f, bridge } = followerFixture({ revision: 3, [kind]: true });
+      const provider = f.web.codexSessionProvider();
+      const live = await f.live();
+      expect(live).toMatchObject({ executionMode: "codex-follower" });
+      const active = kind !== "idle";
+      expect(bridge.selectedState.activeTurn()).toBe(active ? "followed-turn" : null);
+      await expect(provider.accountBlock!()).resolves.toEqual(
+        active ? { reason: "running-turn", count: 1 } : undefined,
+      );
+      expect([...provider.runningSessionIds!()]).toEqual([]);
+      bridge.close();
+      await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    },
+  );
+
   it.each(["native write", "owner wait fallback"] as const)(
     "refuses an abandoned Worker task before follower %s",
     async (boundary) => {
@@ -10575,10 +10711,13 @@ describe("Codex Desktop follow", () => {
       },
     ]);
     expect(waiting).toEqual([[f.summary.id, "followed-turn", "awaiting-approval"]]);
+    const provider = f.web.codexSessionProvider();
+    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "running-turn", count: 1 });
     change(6, running);
     change(7, [{ turnId: "followed-turn", status: "completed", durationMs: 61_000, items: [] }]);
     change(8, [{ turnId: "followed-turn", status: "completed", durationMs: 61_000, items: [] }]);
     expect(ended).toEqual([[f.summary.id, "followed-turn", "completed", 61_000]]);
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
   });
 
   it("keeps the busy choice and backs off when no Codex owner is found", async () => {

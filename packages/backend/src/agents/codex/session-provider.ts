@@ -1022,7 +1022,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   accountBlock() {
-    return codexAccountBlock(this.host, this.#managedRunners, this.#externalTurns);
+    return codexAccountBlock(this.host, this.#managedRunners, this.#desktopFollower);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
@@ -6344,7 +6344,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       // Queued messages use thread/queue/*, which 0.148.0 adds after the writer-lock minimum:
       // 0.147.0 answers this read with -32600 "unknown variant" and stays connected. Only a
       // read is tried, since a write to a missing method would leave its outcome unknown.
-      // It needs the loaded thread: 0.163.0 cannot list an unloaded one's queue.
       try {
         const queue = await session.request("thread/queue/list", {
           threadId: attachedId,

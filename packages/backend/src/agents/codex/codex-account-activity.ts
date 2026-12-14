@@ -3,10 +3,11 @@ import { canonicalize, pathIdentity } from "../../paths";
 import type { BackendStore } from "../../store";
 import type { CodexAppServerSession } from "./codex-app-server";
 import { codexExecutable } from "./codex-executable";
-import type { CodexExternalTurns } from "./codex-external-turns";
+import { activeAccountThreads } from "./codex-external-turns";
 import { withCodexAccountServer } from "./codex-quota-reader";
 import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
 import { codexSessionHome } from "./codex-sessions";
+import type { CodexDesktopFollower } from "./desktop-follower";
 import { hasManagedCatalogWorkspace, readManagedCatalog } from "./managed-session-catalog";
 
 type Resident = {
@@ -69,7 +70,7 @@ export async function codexAccountBlock(
     assertOpen(): void;
   },
   runners: ReadonlyMap<string, QueueOwner>,
-  external: Pick<CodexExternalTurns, "observe">,
+  follower: Pick<CodexDesktopFollower, "activeThreadIds">,
 ): Promise<LocalAgentAccountStatus["blocking"]> {
   const { dataDir, store, environment } = host;
   const catalog = readManagedCatalog(dataDir);
@@ -90,20 +91,29 @@ export async function codexAccountBlock(
       continue;
     cold.add(id);
   }
-  const turns = await external.observe();
-  host.assertOpen();
-  const active = new Set(
-    [...turns.keys()].map((id) => id.toLowerCase()).filter((id) => !archived.has(id)),
-  );
+  const activity = async () => {
+    const excluded = new Set(archived);
+    for (const runner of runners.values()) {
+      const id = runner.state.nativeId;
+      if (id && !runner.retiring && runner.session.connected) excluded.add(id.toLowerCase());
+    }
+    const active = await activeAccountThreads(home(), excluded);
+    host.assertOpen();
+    for (const id of follower.activeThreadIds()) {
+      if (!archived.has(id.toLowerCase())) active.add(id.toLowerCase());
+    }
+    if (active.size) return { reason: "running-turn", count: active.size } as const;
+  };
+  const initial = await activity();
+  if (initial) return initial;
   const connected = new Map<string, CodexAppServerSession>();
   for (const runner of runners.values()) {
     const id = runner.state.nativeId;
     if (!id || runner.retiring || !runner.session.connected) continue;
-    active.delete(id.toLowerCase());
     cold.delete(id);
     connected.set(id, runner.session);
   }
-  if (active.size) return { reason: "running-turn", count: active.size };
+  if (!cold.size && !connected.size) return;
   const blocked = { reason: "codex-native-queue" } as const;
   if (cold.size) {
     const executable = codexExecutable(environment);
@@ -129,5 +139,6 @@ export async function codexAccountBlock(
   }
   const pending = await Promise.all([...connected].map(([id, session]) => queued(session, id)));
   host.assertOpen();
-  return pending.some(Boolean) ? blocked : undefined;
+  // Queue reads (including cold server shutdown) may outlive the first observation.
+  return pending.some(Boolean) ? blocked : activity();
 }

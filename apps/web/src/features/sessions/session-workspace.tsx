@@ -218,7 +218,7 @@ function WorkspaceShell() {
           reading && (status.offline || (session.streamReconnecting && !session.error)),
       }}
     >
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div data-session-panel-shell="" className="flex min-h-0 flex-1 flex-col">
         <header className="flex min-h-16 shrink-0 items-center border-b">
           <div
             className={cn(

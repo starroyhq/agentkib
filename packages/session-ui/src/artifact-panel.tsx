@@ -15,7 +15,11 @@ import type { Dialog } from "@base-ui/react/dialog";
 import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
-import { fileDockMaxPercent, useArtifactDockMotion } from "./use-artifact-dock-motion";
+import {
+  dockResizeTarget,
+  fileDockMaxPercent,
+  useArtifactDockMotion,
+} from "./use-artifact-dock-motion";
 
 export interface ArtifactPanelsUI {
   ResizablePanelGroup: ComponentType<GroupProps>;
@@ -43,6 +47,7 @@ type PreviewPlacement = "overlay" | "center" | "pinned";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
   width: RefObject<number>;
+  dockOpen: RefObject<boolean>;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
 
@@ -69,6 +74,8 @@ export function ArtifactWorkspace({
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   const width = useRef(360);
+  // The browser remounts for each file reference. Only a change to the column should slide.
+  const dockOpen = useRef(false);
   const stage = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
@@ -82,14 +89,15 @@ export function ArtifactWorkspace({
   }, [webPreviewOpen]);
   const previewPlacement = webPreviewOpen ? placement : undefined;
   return (
-    <ArtifactWidthContext value={{ width, previewPlacement }}>
+    <ArtifactWidthContext value={{ width, dockOpen, previewPlacement }}>
       <div
         ref={stage}
         className="relative flex min-h-0 min-w-0 flex-1 motion-reduce:[&>[data-group]>[data-panel]]:transition-none"
       >
         <ResizablePanelGroup
           orientation="horizontal"
-          className="mx-auto min-h-0 min-w-0 flex-1"
+          resizeTargetMinimumSize={dockResizeTarget}
+          className="mx-auto min-h-0 min-w-0 flex-1 overflow-clip!"
           style={previewPlacement === "center" ? { maxWidth: 768 + previewWidth + 24 } : undefined}
         >
           <ResizablePanel
@@ -138,8 +146,13 @@ export function ArtifactPanel({
   );
   const docked = placement ? placement !== "overlay" : wide;
   const isFilePanel = !alternate;
-  const dockWidth = wide && !placement && isFilePanel && (open || present) ? width : undefined;
-  const { panel, moving } = useArtifactDockMotion(open, dockWidth, setPresent);
+  const dockWidth = wide && !placement && (open || present) ? width : undefined;
+  const { panel, panelApi, moving } = useArtifactDockMotion(
+    open,
+    dockWidth,
+    geometry?.dockOpen,
+    setPresent,
+  );
   useLayoutEffect(() => {
     // Activity selection has its own lifetime. Closing it must not flash the file tab.
     // A sheet first mounted closed has no exit animation to release its width.
@@ -163,11 +176,11 @@ export function ArtifactPanel({
     <>
       <div
         ref={setHost}
-        style={{ minWidth: "var(--artifact-slide-width, 0px)" }}
+        style={dockWidth ? { width: "var(--artifact-slide-width, auto)" } : undefined}
         className={
           placement === "pinned"
             ? "absolute inset-y-2.5 right-[18px] w-[360px]"
-            : "h-full min-h-0 min-w-0"
+            : "h-full min-h-0 min-w-0 [&_[data-slot=sheet-overlay]]:ease-[ease-out] starting:[&_[data-slot=sheet-overlay]]:opacity-0"
         }
       />
       {host && (
@@ -188,9 +201,9 @@ export function ArtifactPanel({
                 ? "absolute inset-y-2.5 right-3.5 h-auto w-[min(calc(100%-1.75rem),360px)] rounded-xl border"
                 : placement
                   ? "rounded-xl border"
-                  : docked && isFilePanel
+                  : docked
                     ? undefined
-                    : "transition-none duration-[180ms] [animation-timing-function:var(--ease-out,ease-out)] data-starting-style:translate-x-0 data-ending-style:translate-x-0 motion-safe:data-open:animate-in data-open:slide-in-from-right-full motion-safe:data-closed:animate-out data-closed:slide-out-to-right-full"
+                    : "ease-[cubic-bezier(0.22,1,0.36,1)] starting:translate-x-full"
             }
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
@@ -228,6 +241,7 @@ export function ArtifactPanel({
       <ResizablePanel
         id="conversation-files"
         elementRef={panel}
+        panelRef={panelApi}
         defaultSize={reservesWidth ? (placement ? previewWidth : width.current) : 0}
         minSize={reservesWidth ? (placement ? previewWidth : 320) : 0}
         maxSize={reservesWidth ? (placement ? previewWidth : `${fileDockMaxPercent}%`) : 0}
@@ -236,7 +250,7 @@ export function ArtifactPanel({
         className="h-full min-h-0 min-w-0"
         onResize={(size) => {
           if (!placement && wide && !moving.current && open && size.inPixels >= 320)
-            width.current = size.inPixels;
+            width.current = panel.current?.getBoundingClientRect().width || size.inPixels;
         }}
       >
         {content}

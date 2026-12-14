@@ -114,9 +114,14 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
     access?.accountLogin?.bound,
     access?.accountLogin?.accountId,
   ]);
+  // Closing clears the link immediately. Keep only the key until the next open so the
+  // outgoing column can finish its exit. A scope change still unmounts it immediately.
+  const serial = controls.reference?.serial;
+  const [browserSerial, setBrowserSerial] = useState(serial);
+  if (controls.open !== false && serial !== browserSerial) setBrowserSerial(serial);
   return (
     <ArtifactBrowser
-      key={JSON.stringify([scope, controls.reference?.serial])}
+      key={JSON.stringify([scope, browserSerial])}
       {...controls}
       session={session}
       surface={kind}

@@ -13,10 +13,9 @@ export function SessionDirectoryHoverCard({
   disabled?: boolean;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
-  // Session buttons end before the status slot. Anchor to the whole row so
-  // their cards share the same edge as project cards at every font size.
+  // Both directory and Worker buttons end before the action slot. Keep it clickable.
   const anchor = useCallback(
-    () => trigger.current?.closest(".session-directory-row") ?? trigger.current,
+    () => trigger.current?.closest("[data-session-menu-row]") ?? trigger.current,
     [],
   );
   return (

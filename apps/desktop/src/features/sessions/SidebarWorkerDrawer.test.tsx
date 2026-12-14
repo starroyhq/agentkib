@@ -18,6 +18,7 @@ import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
+import { WORKER_REMOVE_MIME } from "./worker-drawer-dnd";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 
 vi.mock("@/features/home/home-query", async (original) => ({
@@ -299,6 +300,119 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(menu.getByRole("menuitem", { name: "移出" })).toBeVisible();
     expect(menu.getByRole("menuitem", { name: "复制 AgentKib 会话 ID" })).toBeVisible();
     expect(menu.queryByRole("menuitem", { name: /重命名|分支会话|复制恢复命令|置顶/ })).toBeNull();
+  });
+
+  it("orders workers by their own activity without promoting their lead or losing pins", () => {
+    const lead = makeSession({
+      id: "lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 2, paused: false },
+      updated_at: "2026-12-10",
+    });
+    const plain = makeSession({ id: "plain", updated_at: "2026-12-11" });
+    const worker = (id: string, date: string, pinned = false) =>
+      makeSession({
+        id,
+        updated_at: date,
+        pinned,
+        orchestration: { role: "worker", leadId: lead.id, name: id },
+        continuation: { status: "running", executionLocation: "agentkib" },
+      });
+    const pin = worker("pinned", "2026-12-09", true);
+    const other = worker("other", "2026-12-08");
+    hub.sessions = [plain, lead, other, pin];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const { container, rerender } = renderDirectory();
+    const drawer = () =>
+      Array.from(
+        container.querySelectorAll<HTMLElement>("[data-worker-row]"),
+        (el) => el.dataset.workerRow,
+      );
+    const roots = () =>
+      Array.from(
+        container.querySelectorAll<HTMLElement>('[data-directory-anchor^="session:"]'),
+        (el) => el.dataset.directoryAnchor,
+      );
+    expect(drawer()).toEqual([pin.id, other.id]);
+    const focused = container.querySelector<HTMLButtonElement>(
+      '[data-worker-row="other"] button[draggable=true]',
+    )!;
+    act(() => focused.focus());
+    const latest = worker(other.id, "2026-12-12");
+    hub.sessions = [plain, lead, pin, latest];
+    hub.selected = latest;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer()).toEqual([other.id, pin.id]);
+    expect(focused).toHaveFocus();
+    expect(roots()).toEqual(["session:plain", "session:lead"]);
+    expect(container.querySelector("[data-lead-worker-activity]")).not.toBeNull();
+    hub.sessions = [plain, lead, { ...pin, orchestration: undefined }, latest];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(roots()).toEqual(["session:pinned", "session:plain", "session:lead"]);
+  });
+
+  it("retains focused and dragged identities when activity changes the virtual window", () => {
+    const lead = makeSession({
+      id: "lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 30, paused: false },
+    });
+    const workers = Array.from({ length: 30 }, (_, i) =>
+      makeSession({
+        id: "w" + i,
+        updated_at: "2026-12-10",
+        orchestration: { role: "worker", leadId: lead.id, name: "worker-" + i },
+        continuation: { status: "running", executionLocation: "agentkib" },
+      }),
+    );
+    hub.sessions = [lead, ...workers];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const { container, rerender } = renderDirectory();
+    const viewport = container.querySelector<HTMLElement>("[data-worker-drawer-list]")!;
+    Object.defineProperty(viewport, "clientHeight", { value: 120 });
+    fireEvent(viewport, new Event("windowed-session-resample"));
+    const row = (id: string) =>
+      viewport.querySelector<HTMLElement>('[data-windowed-session-key="' + id + '"]');
+    expect(row("w29")).toBeNull();
+    const focused = row("w0")!.querySelector<HTMLButtonElement>("button[draggable=true]")!;
+    const dragged = row("w1")!.querySelector<HTMLButtonElement>("button[draggable=true]")!;
+    act(() => focused.focus());
+    const dataTransfer = { effectAllowed: "", setData: vi.fn() };
+    fireEvent.dragStart(dragged, { dataTransfer });
+    expect(dataTransfer.setData).toHaveBeenCalledWith(
+      WORKER_REMOVE_MIME,
+      JSON.stringify({ leadId: lead.id, workerId: "w1" }),
+    );
+    const refreshed = workers.map((worker, i) => ({
+      ...worker,
+      updated_at: i < 2 ? "2026-12-10" : "2026-12-11",
+    }));
+    for (const activityVersion of [1, 2, 3]) {
+      hub.sessions = [lead, ...refreshed.map((worker) => ({ ...worker, activityVersion }))];
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+      expect(row("w2")).toHaveAttribute("aria-posinset", "1");
+      expect(row("w0")).toHaveAttribute("aria-posinset", "29");
+      expect(row("w1")).toHaveAttribute("aria-posinset", "30");
+      expect(focused).toHaveFocus();
+      expect(dragged).toBeInTheDocument();
+    }
+    fireEvent.dragEnd(dragged, { dataTransfer });
+    expect(row("w1")).toBeNull();
+    expect(useSessionViewStore.getState().sessionOrder).toEqual({});
   });
 
   it("A1: removes upper worker tree, keeps lead count & activity dot, and renders bottom split-pane drawer", async () => {

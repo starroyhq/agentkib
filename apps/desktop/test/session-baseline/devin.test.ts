@@ -452,6 +452,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "unpinned-host"],
     ["queue-add", "missing-request"],
     ["send", "missing-request"],
+    ["queue-add", "empty-request-ids"],
     ["queue-add", "changed-on-load"],
     ["send", "changed-on-load"],
     ["send", "changed-at-write"],
@@ -467,6 +468,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["queue-add", "link-missing-stop"],
     ["send", "link-disconnect"],
     ["send", "link-disconnect-no-later"],
+    ["send", "link-disconnect-empty-request-ids"],
     ["send", "link-delete-after-complete"],
     ["send", "link-cancel"],
     ["queue-add", "link-limit"],
@@ -475,7 +477,9 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     async (action, state) => {
       const confirmedRestart = action === "send" && state === "keep";
       const deletion =
-        state === "link-disconnect-no-later" || state === "link-delete-after-complete";
+        state === "link-disconnect-no-later" ||
+        state === "link-disconnect-empty-request-ids" ||
+        state === "link-delete-after-complete";
       const disconnected = state.startsWith("link-disconnect");
       const f = await fixture({
         attachments: state === "lose" ? "lose" : "keep",
@@ -566,7 +570,28 @@ const unconfirmed =
         }
       }
       const file = join(f.attachmentsDir, String(upload.body.id));
+      const damageRequest = async () => {
+        const requestPath = join(f.attachmentsDir, "requests.json");
+        const document = JSON.parse(readFileSync(requestPath, "utf8"));
+        const pin = document.requests.find(
+          ({ requestId }: { requestId: string }) => requestId === message.requestId,
+        );
+        expect(pin).toMatchObject({ settled: false, ids: [upload.body.id] });
+        pin.ids = [];
+        writeFileSync(requestPath, JSON.stringify(document));
+        const store = new AttachmentStore(f.attachmentsDir, () => readQueuedUploadCustody(f.data));
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
+        try {
+          expect(await store.list("other-device", "other-session")).toEqual([]);
+          expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+        } finally {
+          clock.mockRestore();
+        }
+      };
       if (state === "missing-request") rmSync(join(f.attachmentsDir, "requests.json"));
+      if (state === "empty-request-ids") await damageRequest();
       if (state === "changed-on-load") writeFileSync(f.hold + ".edit", file);
       if (state === "changed-at-write") {
         const prompt = AntigravityAcp.prototype.prompt;
@@ -624,7 +649,11 @@ if (link && state !== "link")
         if (!link && state !== "keep") {
           if (state.startsWith("changed-"))
             expect(readFileSync(file, "utf8")).toBe(JSON.stringify({ note: "edited file" }));
-          if (state.startsWith("changed-") || state === "missing-request")
+          if (
+            state.startsWith("changed-") ||
+            state === "missing-request" ||
+            state === "empty-request-ids"
+          )
             expect(dispatched.reason).toBe("attachment_changed");
           expect(dispatched).toMatchObject({
             accepted: false,
@@ -726,6 +755,7 @@ if (deletion) {
                 }
               : { status: "idle", sendEnabled: true, reason: null },
           );
+          if (state === "link-disconnect-empty-request-ids") await damageRequest();
           const current = (await restarted.http(`/live?sessionId=${sessionId}`)).body;
           const capability = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
           const result = await restarted.http("/managed/action", {

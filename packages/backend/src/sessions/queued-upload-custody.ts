@@ -2,7 +2,13 @@ import { withManagedLedgerReader } from "../managed-ledger";
 import { serialQueueMode } from "./validate/serial-queue";
 import { serialQueuePrefix } from "./worker-queue-withdrawal";
 
-type UploadOwner = { deviceId: string; sessionId: string; requestId: string };
+type UploadOwner = {
+  deviceId: string;
+  sessionId: string;
+  requestId: string;
+  /** Only the persisted queue item proves the original attachment IDs. */
+  ids?: string[];
+};
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -16,7 +22,12 @@ export function readQueuedUploadCustody(dataDir: string): UploadOwner[] | null {
         dataDir,
         (db) => {
           const owners: UploadOwner[] = [];
-          const add = (deviceId: unknown, sessionId: string, requestId: unknown) => {
+          const add = (
+            deviceId: unknown,
+            sessionId: string,
+            requestId: unknown,
+            ids?: string[],
+          ) => {
             if (
               typeof deviceId !== "string" ||
               !deviceId ||
@@ -25,7 +36,7 @@ export function readQueuedUploadCustody(dataDir: string): UploadOwner[] | null {
               !requestId
             )
               throw new Error("invalid-queued-upload-owner");
-            owners.push({ deviceId, sessionId, requestId });
+            owners.push({ deviceId, sessionId, requestId, ids });
           };
           // Queue state and started receipts can exchange the evidence during dispatch.
           // A single read transaction must cover both sources.
@@ -44,14 +55,19 @@ export function readQueuedUploadCustody(dataDir: string): UploadOwner[] | null {
                   throw new Error("invalid-queued-upload-state");
                 for (const work of state.work) {
                   if (
-                    isObject(work) &&
-                    unfinished.has(String(work.status)) &&
-                    Array.isArray(work.input) &&
-                    work.input.some(
-                      (part: unknown) => isObject(part) && part.type === "acpQueuedAttachmentV1",
-                    )
+                    !isObject(work) ||
+                    !unfinished.has(String(work.status)) ||
+                    !Array.isArray(work.input)
                   )
-                    add(work.originDeviceId, sessionId, work.originRequestId);
+                    continue;
+                  const ids: string[] = [];
+                  for (const part of work.input as unknown[]) {
+                    if (!isObject(part) || part.type !== "acpQueuedAttachmentV1") continue;
+                    if (typeof part.id !== "string" || !/^[a-f0-9-]{36}$/.test(part.id))
+                      throw new Error("invalid-queued-upload-id");
+                    ids.push(part.id);
+                  }
+                  if (ids.length) add(work.originDeviceId, sessionId, work.originRequestId, ids);
                 }
               }
             }

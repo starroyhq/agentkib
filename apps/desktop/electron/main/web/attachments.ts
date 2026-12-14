@@ -149,11 +149,34 @@ export class AttachmentStore {
     private readonly directory: string,
     private readonly readQueuedUploadCustody?: QueuedUploadCustodyReader,
   ) {}
-  private unverifiedOwners(requests: AttachmentRequest[]) {
+  private unverifiedOwners(requests: AttachmentRequest[], items: Attachment[]) {
     const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
     if (pending === null) return null;
-    const pins = new Set(requests.filter(({ settled }) => !settled).map(requestKey));
-    return new Set(pending.filter((owner) => !pins.has(requestKey(owner))).map(scopeKey));
+    if (!pending.length) return new Set<string>();
+    const pins = new Map<string, AttachmentRequest | null>();
+    for (const request of requests) {
+      const key = requestKey(request);
+      pins.set(key, pins.has(key) ? null : request);
+    }
+    const itemScopes = new Map<string, string | null>();
+    for (const item of items)
+      itemScopes.set(item.id, itemScopes.has(item.id) ? null : scopeKey(item));
+    const unverified = new Set<string>();
+    for (const owner of pending) {
+      const pin = pins.get(requestKey(owner));
+      const scope = scopeKey(owner);
+      // A dispatched receipt keeps the owner but may outlive the original queue item.
+      // Preserve the whole scope until the native turn has a confirmed outcome.
+      if (
+        !owner.ids ||
+        !pin ||
+        pin.settled ||
+        pin.ids.length !== owner.ids.length ||
+        !owner.ids.every((id, index) => pin.ids[index] === id && itemScopes.get(id) === scope)
+      )
+        unverified.add(scope);
+    }
+    return unverified;
   }
   private serialize<T>(run: () => Promise<T>): Promise<T> {
     const result = this.queue.then(() => withLibrary(this.directory, run));
@@ -196,7 +219,7 @@ export class AttachmentStore {
       (file) => /^[a-f0-9-]{36}$/.test(file) && !retained.has(file),
     );
     // Unindexed files have no owner to compare against the missing pins.
-    if (orphans.length && this.unverifiedOwners(requests)?.size === 0)
+    if (orphans.length && this.unverifiedOwners(requests, items)?.size === 0)
       for (const file of orphans) await rm(join(this.directory, file), { force: true });
     return items;
   }
@@ -264,7 +287,7 @@ export class AttachmentStore {
     const expired = items.filter((item) => !item.sent && Date.now() - item.createdAt >= 86_400_000);
     if (!expired.length) return items;
     const requests = await this.requests();
-    const unverified = this.unverifiedOwners(requests);
+    const unverified = this.unverifiedOwners(requests, items);
     if (!unverified) return items;
     const pinned = new Set(
       requests.filter((request) => !request.settled).flatMap((request) => request.ids),
@@ -361,7 +384,7 @@ export class AttachmentStore {
       );
       if (!item) throw new AttachmentError(404, REMOTE_ERROR_CODES.attachmentNotFound);
       const requests = await this.requests();
-      const unverified = this.unverifiedOwners(requests);
+      const unverified = this.unverifiedOwners(requests, items);
       if (
         !unverified ||
         unverified.has(scopeKey(item)) ||
@@ -393,7 +416,7 @@ export class AttachmentStore {
         this.serialize(async () => {
           const items = await this.load();
           const requests = await this.requests();
-          const unverified = this.unverifiedOwners(requests);
+          const unverified = this.unverifiedOwners(requests, items);
           if (!unverified) return 0;
           const keptRequests = requests.filter(
             (request) =>
@@ -612,7 +635,7 @@ export class AttachmentStore {
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachments);
       const items = await this.prune(await this.load());
       const requests = await this.requests();
-      if (this.unverifiedOwners(requests)?.has(scopeKey({ deviceId, sessionId })) !== false)
+      if (this.unverifiedOwners(requests, items)?.has(scopeKey({ deviceId, sessionId })) !== false)
         throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentRequestsInvalid);
       const fingerprint = createHash("sha256")
         .update(JSON.stringify({ ids, text, agent }))

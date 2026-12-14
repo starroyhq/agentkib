@@ -51,14 +51,20 @@ describe("private attachment input storage", () => {
     await rm(dir, { recursive: true, force: true });
   });
   it.each([
-    ["queued", "missing"],
-    ["queued", "empty"],
-    ["dispatched", "missing"],
-    ["dispatched", "empty"],
+    ...["queued", "dispatched"].flatMap((phase) =>
+      ["missing", "empty", "empty-ids", "wrong-ids", "partial-ids"].map((damage) => [
+        phase,
+        damage,
+      ]),
+    ),
+    ["queued", "intact"],
   ])("protects a %s upload when its request ledger is %s", async (phase, damage) => {
     const runtime = join(dir, "backend");
     const file = await store.upload(bytes(), owner, "pending.txt", "text/plain", () => {});
-    await store.inputForAgent("phone", "task", [file.id], "Pending", "acp", "pending-request");
+    const second = await store.upload(bytes(), owner, "second.txt", "text/plain", () => {});
+    const decoy = await store.upload(bytes(), owner, "decoy.txt", "text/plain", () => {});
+    const ids = [file.id, second.id];
+    await store.inputForAgent("phone", "task", ids, "Pending", "acp", "pending-request");
     const disposable = await store.upload(
       bytes(),
       { deviceId: "other", sessionId: "independent" },
@@ -84,7 +90,7 @@ describe("private attachment input storage", () => {
                 status: "pending",
                 originRequestId: "pending-request",
                 originDeviceId: "phone",
-                input: [{ type: "acpQueuedAttachmentV1", id: file.id }],
+                input: ids.map((id) => ({ type: "acpQueuedAttachmentV1", id })),
               },
             ],
           }),
@@ -106,12 +112,25 @@ describe("private attachment input storage", () => {
     } finally {
       database.close();
     }
-    if (damage === "missing") await unlink(join(dir, "requests.json"));
-    else
-      await writeFile(
-        join(dir, "requests.json"),
-        JSON.stringify({ schemaVersion: 1, requests: [] }),
+    const requestsPath = join(dir, "requests.json");
+    if (damage === "intact") {
+      await guarded.remove("phone", "task", decoy.id, decoy.version);
+      await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+        "attachment_in_use",
       );
+      return;
+    }
+    let damagedDocument: string | undefined;
+    if (damage === "missing") await unlink(requestsPath);
+    else {
+      const document = JSON.parse(await readFile(requestsPath, "utf8"));
+      if (damage === "empty") document.requests = [];
+      else
+        document.requests[0].ids =
+          damage === "partial-ids" ? [second.id] : damage === "wrong-ids" ? [decoy.id] : [];
+      damagedDocument = JSON.stringify(document);
+      await writeFile(requestsPath, damagedDocument);
+    }
     await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
       "attachment_in_use",
     );
@@ -120,6 +139,7 @@ describe("private attachment input storage", () => {
       expect(await guarded.list("other", "independent")).toEqual([]);
       await expect(readFile(join(dir, disposable.id))).rejects.toMatchObject({ code: "ENOENT" });
       expect(await readFile(join(dir, file.id), "utf8")).toBe("hello");
+      expect(await readFile(join(dir, second.id), "utf8")).toBe("hello");
       await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
         "attachment_in_use",
       );
@@ -129,14 +149,23 @@ describe("private attachment input storage", () => {
       ).rejects.toThrow("attachment_requests_invalid");
       expect(await readFile(join(dir, file.id), "utf8")).toBe("hello");
       if (damage === "missing")
-        await expect(readFile(join(dir, "requests.json"))).rejects.toMatchObject({
-          code: "ENOENT",
-        });
-      else
-        expect(JSON.parse(await readFile(join(dir, "requests.json"), "utf8")).requests).toEqual([]);
+        await expect(readFile(requestsPath)).rejects.toMatchObject({ code: "ENOENT" });
+      else expect(await readFile(requestsPath, "utf8")).toBe(damagedDocument);
     } finally {
       age.mockRestore();
     }
+    const resumed = new DatabaseSync(join(ledger, "executions.sqlite"));
+    try {
+      if (phase === "queued") resumed.exec("DELETE FROM claude_host_states");
+      else
+        resumed.exec(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.status','completed')",
+        );
+    } finally {
+      resumed.close();
+    }
+    await guarded.remove("phone", "task", file.id, file.version);
+    await expect(readFile(join(dir, file.id))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("streams upload, binds ownership, retains sent references across restart, and explicitly deletes", async () => {

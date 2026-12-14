@@ -14,6 +14,8 @@ type SessionState = {
 };
 type PromptWaiter = {
   sessionId: string;
+  deadline: number;
+  generation: number;
   run(): void;
   reject(error: Error): void;
 };
@@ -139,6 +141,8 @@ export class AcpSharedSessions {
       };
       const waiter: PromptWaiter = {
         sessionId: id,
+        deadline,
+        generation: this.generation(id),
         run: () => {
           remove();
           this.#prompts.set(id, null);
@@ -186,8 +190,16 @@ export class AcpSharedSessions {
 
   drain() {
     for (const waiter of this.#waiting) {
-      if (this.#prompts.size + this.creation.size >= ANTIGRAVITY_SHARED_TURN_CAPACITY) return;
-      if (!this.#prompts.has(waiter.sessionId) && !this.creation.hasNative(waiter.sessionId))
+      const { sessionId, generation, deadline } = waiter;
+      // A stalled event loop can reach a seat reservation before the timeout callback.
+      if (deadline <= performance.now()) waiter.reject(this.refused("operation-busy"));
+      else if (this.phase(sessionId) !== "attached" || this.generation(sessionId) !== generation)
+        waiter.reject(this.refused("session-unavailable"));
+      else if (
+        !this.#prompts.has(sessionId) &&
+        this.#prompts.size + this.creation.size < ANTIGRAVITY_SHARED_TURN_CAPACITY &&
+        !this.creation.hasNative(sessionId)
+      )
         waiter.run();
     }
   }

@@ -494,10 +494,14 @@ export class AntigravityAcp {
           throw new AcpUndispatchedError("operation-busy");
         if (reservation) this.#shared!.creation.assertCreate(reservation);
         this.#checkSharedCapacity();
-        return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, () => {
-          beforeDispatch?.();
-          if (reservation) this.#shared!.creation.beginCreate(reservation);
-        });
+        return this.#request(
+          "session/new",
+          { cwd: absolute(cwd), mcpServers },
+          null,
+          beforeDispatch,
+          undefined,
+          reservation && (() => this.#shared!.creation.beginCreate(reservation)),
+        );
       },
       null,
       Math.min(this.#deadline(), reservation?.deadline ?? Infinity),
@@ -641,11 +645,13 @@ export class AntigravityAcp {
             () => {
               if (creation) creation.assertPrompt(reservation!, value, generation!);
               beforeDispatch?.();
-              if (creation)
+            },
+            undefined,
+            creation &&
+              (() =>
                 creation.consumePrompt(reservation!, value, generation!, () =>
                   shared!.startingReservedPrompt(value),
-                );
-            },
+                )),
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -1105,6 +1111,7 @@ export class AntigravityAcp {
     session: string | null,
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
+    commit?: () => void,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1116,8 +1123,8 @@ export class AntigravityAcp {
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
-      beforeDispatch?.();
+    await this.#write({ jsonrpc: "2.0", id: request, method, params }, beforeDispatch, () => {
+      commit?.();
       this.#nextId++;
       this.#pending.set(request, pending());
       this.#wakeRead?.();
@@ -1195,25 +1202,30 @@ export class AntigravityAcp {
       },
     );
   }
-  async #write(value: unknown, beforeDispatch?: () => void): Promise<void> {
+  async #write(value: unknown, beforeDispatch?: () => void, commit?: () => void): Promise<void> {
     this.#check();
     const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
     if (bytes.length > MAX_ACP_FRAME_BYTES) {
-      if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
+      if (beforeDispatch || commit) throw new AcpUndispatchedError("attachments_too_large");
       throw new Error("Outgoing ACP frame exceeds limit");
     }
-    const remaining = Math.min(
-      this.options.timeout ?? 10_000,
-      (this.options.deadline ?? Infinity) - performance.now(),
-      this.#operationDeadline - performance.now(),
+    const started = performance.now();
+    const deadline = Math.min(
+      started + (this.options.timeout ?? 10_000),
+      this.options.deadline ?? Infinity,
+      this.#operationDeadline,
     );
-    if (remaining <= 0) {
+    if (started >= deadline) {
       if (this.#shared) throw new AcpUndispatchedError("operation-busy");
       const error = timeoutError();
       this.#poison(error);
       throw error;
     }
     beforeDispatch?.();
+    // Authorization and ledger writes may consume the remaining budget.
+    const remaining = deadline - (this.#shared ? performance.now() : started);
+    if (remaining <= 0) throw new AcpUndispatchedError("operation-busy");
+    commit?.();
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(

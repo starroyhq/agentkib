@@ -111,6 +111,71 @@ it.each([false, true])("keeps the seat after an empty prompt response (late: %s)
   expect(() => f.client.reserveCreation("new turn", 2_000)).toThrow("antigravity-capacity-busy");
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
 });
+it.each([1_060, 1_120])(
+  "reserves a free seat only after checking the older prompt deadline at %s",
+  async (reservationTime) => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    onTestFinished(() => clock.mockRestore());
+    const f = peer({ timeout: 100 });
+    await f.start("A", "B");
+    await f.client.prompt("A", "Existing running prompt");
+    f.client.reserveCreation("expiring creation", 1_050);
+    const queued = f.client.prompt("B", "Older waiting prompt").catch((error: unknown) => error);
+    clock.mockReturnValue(reservationTime);
+    if (reservationTime === 1_060) {
+      expect(() => f.client.reserveCreation("fresh creation")).toThrow("antigravity-capacity-busy");
+      expect(await queued).toEqual(expect.any(BigInt));
+      expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+    } else {
+      expect(f.client.reserveCreation("fresh creation")).toMatchObject({
+        requestId: "fresh creation",
+      });
+      expect(await queued).toMatchObject({ reason: "operation-busy" });
+      expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    }
+  },
+);
+
+it.each([
+  { step: "creation", error: "operation-busy" },
+  { step: "first prompt", error: "operation-busy" },
+  { step: "creation", error: "authorization-lost" },
+  { step: "first prompt", error: "authorization-lost" },
+] as const)(
+  "keeps the seat and wire unchanged when $step preflight fails with $error",
+  async ({ step, error }) => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    onTestFinished(() => clock.mockRestore());
+    const f = peer({ timeout: 100 });
+    await f.start();
+    const ticket = f.client.reserveCreation("new turn", 21_000);
+    if (step === "first prompt") {
+      f.reply(await f.client.newSession(cwd, [], undefined, ticket), { sessionId: "new" });
+      await f.client.nextEvent();
+      f.client.bindCreation(ticket, "new");
+    }
+    const before = f.frames.length;
+    const send = (beforeDispatch?: () => void) =>
+      step === "first prompt"
+        ? f.client.prompt("new", "Must not write after preflight fails", beforeDispatch, ticket)
+        : f.client.newSession(cwd, [], beforeDispatch, ticket);
+    const refused = send(() => {
+      if (error === "operation-busy") clock.mockReturnValue(1_110);
+      else throw new Error(error);
+    });
+    if (error === "operation-busy") await expect(refused).rejects.toMatchObject({ reason: error });
+    else await expect(refused).rejects.toThrow(error);
+    expect(f.frames.slice(before)).toEqual([]);
+    expect(f.client.transportOpen).toBe(true);
+
+    // A zero-write refusal leaves the reservation usable, with no pending RPC or skipped ID.
+    const nextId = BigInt(before + 1);
+    expect(await send()).toBe(nextId);
+    f.reply(nextId, step === "creation" ? { sessionId: "new" } : endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: nextId });
+    expect(f.frames.slice(before)).toHaveLength(1);
+  },
+);
 
 it("keeps the connection and the peer turn after a request times out and its response arrives late", async () => {
   const f = peer({ timeout: 50 });

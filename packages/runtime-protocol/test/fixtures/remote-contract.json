@@ -770,6 +770,17 @@
     "antigravitySummaryRecord": {},
     "antigravitySummarySource": {},
     "antigravityTrajectoryRecord": {},
+    "antigravityCapacityBusy": {
+      "http": {
+        "status": 409,
+        "body": { "error": "control_preflight_rejected", "reason": "antigravity-capacity-busy" }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": { "reason": "antigravity-capacity-busy" }
+      }
+    },
     "antigravityAcpDisabled": {
       "http": {
         "status": 409,

@@ -107,3 +107,6 @@ ACP v1 的 `session/new` 没有导入外部历史的参数。Antigravity CLI 1.2
 [会话基线](../../apps/desktop/test/session-baseline/antigravity.test.ts)覆盖 ACP 会话的发送、停止、审批和排队，以及未核实的控制保持不可用。[CLI 控制测试](../../apps/desktop/test/antigravity-cli-control.test.ts)覆盖首轮设置、轮次之间修改选项、项目 Agent 工具审批以及有明确原因的轮次失败。 [A3 合成验收](../../apps/desktop/test/antigravity-a3.test.ts)覆盖主控工具接线、撤权和重复审批、停止、队列、重启回执与汇报。
 
 完整验收定义、八个跨 Agent 方向、A01–A14 场景和证据要求见 [`qa/ANTIGRAVITY-ACCEPTANCE.md`](../../qa/ANTIGRAVITY-ACCEPTANCE.md)。其中 A05 是整体放行条件：只要 Codex/Claude Code → Antigravity 仍不能创建可重启、可继续的 Antigravity 原生历史，完整支持就不能验收通过。
+
+
+受管共享进程最多同时执行两轮。新建携带首条消息时，宿主先占一个名额。两个名额已占用时，本次会话未创建、消息未发送，原请求回执记录 `antigravity-capacity-busy / not-dispatched`。用户可以等任务结束后重新提交。名额可以被待批或结果待确认的轮次占着。重放同号只返回原结果。

@@ -512,6 +512,8 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
     ["send", "link-disconnect-empty-request-ids"],
     ["send", "link-completed-restart"],
     ["send", "link-completed-restart-wrong-id"],
+    ["send", "link-completed-restart-file-missing"],
+    ["send", "link-completed-restart-file-replaced"],
     ["send", "link-delete-after-complete"],
     ["send", "link-cancel"],
     ["queue-add", "link-limit"],
@@ -854,6 +856,9 @@ if (deletion) {
         });
         if (completedRestart) {
           const wrong = state === "link-completed-restart-wrong-id";
+          const missing = state === "link-completed-restart-file-missing";
+          const replaced = state === "link-completed-restart-file-replaced";
+          const publishes = !wrong && !missing && !replaced;
           const requestsPath = join(f.attachmentsDir, "requests.json");
           const document = JSON.parse(readFileSync(requestsPath, "utf8"));
           const pin = document.requests.find(
@@ -864,6 +869,23 @@ if (deletion) {
             pin.ids = [decoy!.id];
             writeFileSync(requestsPath, JSON.stringify(document));
           }
+          const newContents = JSON.stringify({ note: "draft" });
+          if (missing) rmSync(file);
+          if (replaced) {
+            writeFileSync(file, newContents);
+            const indexPath = join(f.attachmentsDir, "index.json");
+            const items = JSON.parse(readFileSync(indexPath, "utf8"));
+            const entry = items.find((item: { id: string }) => item.id === upload.body.id);
+            Object.assign(entry, { size: decoy!.size, version: decoy!.version });
+            writeFileSync(indexPath, JSON.stringify(items));
+          }
+          const expectFile = () => {
+            if (missing) expect(existsSync(file)).toBe(false);
+            else
+              expect(readFileSync(file, "utf8")).toBe(
+                replaced ? newContents : JSON.stringify(data),
+              );
+          };
           const restarted = await f.restart({ disableQueueUploads: true });
           const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
           expect(cap.status).toBe(200);
@@ -878,27 +900,23 @@ if (deletion) {
             .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
           try {
             await store.list("other-device", "other-session");
-            expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+            expectFile();
             expect(
               await settleClaudeAttachments(
                 store,
                 ({ requestId, deviceId }) => f.runtimeReceipt(requestId, deviceId),
                 sessionId,
               ),
-            ).toBe(!wrong);
+            ).toBe(publishes);
             await store.list("other-device", "other-session");
-            expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
+            expectFile();
             const entries = await store.list(f.deviceId, sessionId);
-            expect(entries.map(({ id, sent }) => ({ id, sent }))).toEqual(
-              wrong
-                ? [
-                    { id: upload.body.id, sent: false },
-                    { id: decoy!.id, sent: false },
-                  ]
-                : [{ id: upload.body.id, sent: true }],
+            expect(entries.filter(({ sent }) => sent).map(({ id }) => id)).toEqual(
+              publishes ? [upload.body.id] : [],
             );
+            if (wrong) expect(entries.find(({ id }) => id === decoy!.id)?.sent).toBe(false);
             expect(await store.requestState(f.deviceId, sessionId, message.requestId)).toBe(
-              wrong ? "pending" : "settled",
+              publishes ? "settled" : "pending",
             );
             expect(prompts()).toHaveLength(2);
           } finally {

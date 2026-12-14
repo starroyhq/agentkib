@@ -26,7 +26,7 @@ import {
   stat,
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { imageDimensions } from "./attachment-images";
 import {
   removeTerminalAttachment,
@@ -45,6 +45,15 @@ export class AttachmentError extends Error {
     super(code);
   }
 }
+
+const stagedFileChanged = () => new AttachmentError(409, REMOTE_ERROR_CODES.attachmentChanged);
+const sameUploadFile = (before: BigIntStats, current: BigIntStats) =>
+  current.isFile() &&
+  before.dev === current.dev &&
+  before.ino === current.ino &&
+  before.size === current.size &&
+  before.mtimeNs === current.mtimeNs &&
+  before.ctimeNs === current.ctimeNs;
 
 function stagedReadFailure(error: unknown): never {
   if (
@@ -169,23 +178,27 @@ export class AttachmentStore {
       const pin = pins.get(key);
       const scope = scopeKey(owner);
       const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
-      const ids = owner.ids;
-      if (completedTurn && ids?.length) {
+      const files = owner.files;
+      if (completedTurn && files?.length) {
         // A missing index row cannot distinguish a deliberately removed file from lost metadata.
         // Keep surviving original bytes, without holding drafts in a restored session.
-        for (const id of ids) if (!indexed.has(id)) orphanedOriginals.add(id);
-        if (pin === undefined && ids.every((id) => !indexed.has(id))) continue;
+        for (const { id } of files) if (!indexed.has(id)) orphanedOriginals.add(id);
+        if (pin === undefined && files.every(({ id }) => !indexed.has(id))) continue;
       }
       const matches =
-        ids?.length &&
+        files?.length &&
         pin &&
-        pin.ids.length === ids.length &&
-        ids.every((id, position) => {
+        pin.ids.length === files.length &&
+        files.every(({ id, size, version }, position) => {
           if (id !== pin.ids[position]) return false;
           const item = indexed.get(id);
           return completedTurn && pin.settled && item === undefined
             ? true
-            : !!item && scopeKey(item) === scope && (!pin.settled || item.sent);
+            : !!item &&
+                scopeKey(item) === scope &&
+                item.size === size &&
+                item.version === version &&
+                (!pin.settled || item.sent);
         });
       if (completedTurn && matches) completed.set(key, completedTurn);
       else {
@@ -629,6 +642,8 @@ export class AttachmentStore {
         );
         if (matches.length !== ids.size)
           throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentIndexMissingReferences);
+        if (queuedTurnId !== undefined && !(await this.verifyQueuedOriginals(matches)))
+          return false;
         if (matches.some((item) => !item.sent)) {
           for (const item of matches) item.sent = true;
           await this.save(items);
@@ -638,6 +653,55 @@ export class AttachmentStore {
       await this.saveRequests(requests);
       return true;
     });
+  }
+  private async verifyQueuedOriginals(files: Attachment[]): Promise<boolean> {
+    const verified: { path: string; info: BigIntStats }[] = [];
+    try {
+      for (const file of files) {
+        const { path, info } = await this.readStagedUpload(file);
+        verified.push({ path, info });
+      }
+      // Recheck the entire group after hashing. An earlier path may have changed while reading a later file.
+      for (const { path, info } of verified) {
+        if (!sameUploadFile(info, await lstat(path, { bigint: true }).catch(stagedReadFailure)))
+          return false;
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof AttachmentError) return false;
+      throw error;
+    }
+  }
+  private async readStagedUpload({ id, size, version }: Attachment) {
+    const path = join(this.directory, id);
+    const info = await lstat(path, { bigint: true }).catch(stagedReadFailure);
+    if (!info.isFile() || info.size !== BigInt(size)) throw stagedFileChanged();
+    const canonicalPath = await realpath(path).catch(stagedReadFailure);
+    if (dirname(canonicalPath) !== (await realpath(this.directory))) throw stagedFileChanged();
+    const handle = await open(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    ).catch(stagedReadFailure);
+    try {
+      if (!sameUploadFile(info, await handle.stat({ bigint: true }))) throw stagedFileChanged();
+      // An external writer could grow the file after stat. Keep the read within the declared size.
+      const bytes = Buffer.allocUnsafe(size);
+      let offset = 0;
+      while (offset < size) {
+        const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+        if (!bytesRead) throw stagedFileChanged();
+        offset += bytesRead;
+      }
+      if (
+        !sameUploadFile(info, await handle.stat({ bigint: true })) ||
+        createHash("sha256").update(bytes).digest("hex") !== version ||
+        !sameUploadFile(info, await lstat(path, { bigint: true }).catch(stagedReadFailure))
+      )
+        throw stagedFileChanged();
+      return { path, canonicalPath, bytes, info };
+    } finally {
+      await handle.close();
+    }
   }
   private prepareInput(
     deviceId: string,
@@ -711,36 +775,7 @@ export class AttachmentStore {
       const staged = new Map<Attachment, TerminalAttachmentCopy>();
       try {
         for (const item of files) {
-          const path = join(this.directory, item.id);
-          const info = await lstat(path).catch(stagedReadFailure);
-          if (!info.isFile() || info.size !== item.size)
-            throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentChanged);
-          const canonicalPath = await realpath(path).catch(stagedReadFailure);
-          if (dirname(canonicalPath) !== (await realpath(this.directory)))
-            throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentChanged);
-          // Read from the validated descriptor: a symlink replacement cannot redirect the read.
-          const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(
-            stagedReadFailure,
-          );
-          let bytes: Buffer;
-          try {
-            const opened = await handle.stat();
-            if (
-              !opened.isFile() ||
-              opened.size !== item.size ||
-              opened.ino !== info.ino ||
-              opened.dev !== info.dev
-            )
-              throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentChanged);
-            bytes = await handle.readFile();
-          } finally {
-            await handle.close();
-          }
-          if (
-            bytes.length !== item.size ||
-            createHash("sha256").update(bytes).digest("hex") !== item.version
-          )
-            throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentChanged);
+          const { canonicalPath, bytes } = await this.readStagedUpload(item);
           if (terminalCwd !== undefined) {
             let workspaceFile: string;
             try {

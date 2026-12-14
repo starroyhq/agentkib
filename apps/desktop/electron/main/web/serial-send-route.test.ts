@@ -135,9 +135,11 @@ function fixture(
       Buffer.from("draft"),
     );
     expect(uploaded.status).toBe(201);
-    const { id, version } = uploaded.body as { id: string; version: string };
+    const { id, size, version } = uploaded.body as { id: string; size: number; version: string };
     return {
       id,
+      size,
+      version,
       remove: () =>
         web.localRequest(REMOTE_ROUTE.attachmentsDelete, { sessionId, attachmentId: id, version }),
     };
@@ -150,7 +152,7 @@ function fixture(
     add,
     upload,
     send,
-    proveCompletedUpload: (ids: string[]) => {
+    proveCompletedUpload: (files: NonNullable<QueuedUploadCustody["files"]>) => {
       uploadCustody = [
         {
           deviceId: "desktop-local",
@@ -158,7 +160,7 @@ function fixture(
           requestId: body.requestId,
           status: "completed",
           turnId: "actual-turn",
-          ids,
+          files,
         },
       ];
     },
@@ -318,7 +320,7 @@ it("projects only queue kinds permitted for both upload and this device", () => 
     async ({ operation, mode }) => {
       const f = fixture(true, { image: false, files: true }, mode);
       f.updateLive({ status: "running", sendEnabled: false });
-      const { id, remove } = await f.upload();
+      const { id, size, version, remove } = await f.upload();
       const submit = (overrides: Record<string, unknown> = {}) =>
         (operation === "send" ? f.post : f.add)({
           allowQueue: true,
@@ -355,7 +357,7 @@ it("projects only queue kinds permitted for both upload and this device", () => 
       expect((await remove()).status).toBe(409);
       f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
       expect((await remove()).status).toBe(409);
-      f.proveCompletedUpload([id]);
+      f.proveCompletedUpload([{ id, size, version }]);
       f.setReceipt({ ...receipt, turnId: "different-turn", completionObserved: true });
       expect((await remove()).status).toBe(409);
       f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
@@ -504,7 +506,7 @@ it("projects only queue kinds permitted for both upload and this device", () => 
     async (state) => {
       const f = fixture(true, { image: false, files: true });
       f.updateLive({ status: "running", sendEnabled: false });
-      const { id } = await f.upload();
+      const { id, size, version } = await f.upload();
       const original = await f.add({ attachmentIds: [id] });
       expect(original.status).toBe(200);
       f.setReceipt({
@@ -514,7 +516,7 @@ it("projects only queue kinds permitted for both upload and this device", () => 
         turnId: state === "withdrawn" ? null : "actual-turn",
         completionObserved: true,
       });
-      if (state === "finished") f.proveCompletedUpload([id]);
+      if (state === "finished") f.proveCompletedUpload([{ id, size, version }]);
       const restarted = new WebAccessService(f.web.options);
       let resolve!: () => void;
       const settled = new Promise<void>((done) => {

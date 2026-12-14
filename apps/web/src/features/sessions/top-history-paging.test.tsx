@@ -17,10 +17,13 @@ function deferred() {
 function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean) {
   const shell = document.createElement("div");
   const viewport = document.createElement("div");
+  const content = document.createElement("div");
+  viewport.append(content);
   viewport.tabIndex = 0;
+  let viewportHeight = 460;
   let contentHeight = 575;
   Object.defineProperties(viewport, {
-    clientHeight: { value: 460 },
+    clientHeight: { get: () => viewportHeight },
     scrollHeight: { get: () => contentHeight },
   });
   shell.append(viewport);
@@ -35,6 +38,7 @@ function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean
   return {
     shell,
     viewport,
+    content,
     loadEarlier,
     update: (overrides: Partial<typeof props>) => {
       Object.assign(props, overrides);
@@ -44,10 +48,45 @@ function setup(loadEarlier = vi.fn(async () => {}), ignoreScroll?: () => boolean
       viewport.scrollTop = top;
       fireEvent.scroll(viewport);
     },
+    resizeViewport: (height: number) => {
+      viewportHeight = height;
+    },
     resizeContent: (height: number) => {
       contentHeight = height;
     },
     wheel: (deltaY: number) => fireEvent.wheel(viewport, { deltaY }),
+  };
+}
+
+function observeLayout() {
+  const instances = new Set<{
+    notify: () => void;
+    elements: Set<Element>;
+  }>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      readonly elements = new Set<Element>();
+
+      constructor(readonly notify: () => void) {
+        instances.add(this);
+      }
+
+      observe(element: Element) {
+        this.elements.add(element);
+      }
+
+      disconnect() {
+        this.elements.clear();
+      }
+    },
+  );
+  return (element: Element) => {
+    act(() => {
+      for (const observer of instances) {
+        if (observer.elements.has(element)) observer.notify();
+      }
+    });
   };
 }
 
@@ -68,6 +107,7 @@ describe("history paging owns a settled outer-reader gesture", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     document.body.replaceChildren();
     vi.useRealTimers();
   });
@@ -472,6 +512,141 @@ describe("history paging owns a settled outer-reader gesture", () => {
     fireEvent.keyDown(reader.viewport, { key: "ArrowUp", repeat: true });
     await tick();
     expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "does not restore a held key when the viewport grows, clamps to top and returns (repeat during resize %s)",
+    async (repeated) => {
+      const reader = setup();
+      const key = "ArrowUp";
+      reader.viewport.focus();
+      reader.move(94);
+      fireEvent.keyDown(reader.viewport, { key });
+      reader.move(54);
+      await tick(385);
+
+      reader.resizeViewport(600);
+      reader.move(0);
+      if (repeated) fireEvent.keyDown(reader.viewport, { key, repeat: true });
+      await tick(130);
+      reader.resizeViewport(460);
+      await tick(49);
+      fireEvent.keyDown(reader.viewport, { key, repeat: true });
+      await tick(48);
+      fireEvent.keyDown(reader.viewport, { key, repeat: true });
+      await tick(420);
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      fireEvent.keyUp(reader.viewport, { key });
+      fireEvent.keyDown(reader.viewport, { key });
+      await tick();
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["viewport", "content"] as const)(
+    "ends a held key even when only the %s resize observer sees a bounds round trip",
+    async (target) => {
+      const resize = observeLayout();
+      const reader = setup();
+      const key = "PageUp";
+      reader.viewport.focus();
+      reader.move(94);
+      fireEvent.keyDown(reader.viewport, { key });
+      reader.move(54);
+      await tick(300);
+
+      const host = target === "viewport" ? reader.viewport : reader.content;
+      const change = target === "viewport" ? reader.resizeViewport : reader.resizeContent;
+      change(target === "viewport" ? 480 : 650);
+      resize(host);
+      change(target === "viewport" ? 460 : 575);
+      resize(host);
+
+      // Neither a scroll event nor a repeat was delivered in the changed layout.
+      fireEvent.keyDown(reader.viewport, { key, repeat: true });
+      reader.move(0);
+      await tick();
+      expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+      fireEvent.keyUp(reader.viewport, { key });
+      fireEvent.keyDown(reader.viewport, { key });
+      await tick();
+      expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("also invalidates a held key when a repeat is first to observe the changed bounds", async () => {
+    const reader = setup();
+    const key = "ArrowUp";
+    reader.viewport.focus();
+    reader.move(94);
+    fireEvent.keyDown(reader.viewport, { key });
+    reader.move(54);
+    await tick(380);
+
+    reader.resizeViewport(480);
+    fireEvent.keyDown(reader.viewport, { key, repeat: true });
+    reader.resizeViewport(460);
+    fireEvent.keyDown(reader.viewport, { key, repeat: true });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("requires a new wheel burst after the scroll bounds change and return", async () => {
+    const resize = observeLayout();
+    const reader = setup();
+    reader.move(94);
+    reader.wheel(-20);
+    reader.move(74);
+    await tick(50);
+    reader.resizeViewport(600);
+    resize(reader.viewport);
+    reader.move(0);
+    reader.resizeViewport(460);
+    resize(reader.viewport);
+    reader.wheel(-20);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+
+    await tick(1);
+    reader.wheel(-20);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("revokes a settling key across a resize round trip even after release", async () => {
+    const resize = observeLayout();
+    const reader = setup();
+    const key = "Home";
+    reader.viewport.focus();
+    fireEvent.keyDown(reader.viewport, { key });
+    fireEvent.keyUp(reader.viewport, { key });
+    await tick(50);
+    reader.resizeViewport(480);
+    resize(reader.viewport);
+    reader.resizeViewport(460);
+    resize(reader.viewport);
+    await tick();
+    expect(reader.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("keeps held intent when layout notifications report the same scroll bounds", async () => {
+    const resize = observeLayout();
+    const reader = setup();
+    const key = "ArrowUp";
+    reader.viewport.focus();
+    reader.move(94);
+    fireEvent.keyDown(reader.viewport, { key });
+    reader.move(54);
+    await tick(380);
+    resize(reader.viewport);
+    resize(reader.content);
+    fireEvent.keyDown(reader.viewport, { key, repeat: true });
+    reader.move(0);
+    await tick();
+    expect(reader.loadEarlier).toHaveBeenCalledTimes(1);
   });
 
   it("does not adopt repeat input when the first press was during a read", async () => {

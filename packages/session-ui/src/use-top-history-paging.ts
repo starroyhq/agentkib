@@ -15,14 +15,9 @@ interface HistoryPaging {
   ignoreScroll?: () => boolean;
 }
 
-type ScrollPermit = { revision: number; spent: boolean };
-type ScrollPosition = { top: number; height: number; contentHeight: number };
-type ScrollIntent = { permit: ScrollPermit; position: ScrollPosition; input?: Event };
-type Contact = { permit?: ScrollPermit; viewportStart: ScrollPosition };
+type ScrollPermit = { revision: number; layoutEpoch: number; spent: boolean };
+type ScrollIntent = { permit: ScrollPermit; top: number; input?: Event };
 
-function sameScrollBounds(a: ScrollPosition, b: ScrollPosition) {
-  return a.height === b.height && a.contentHeight === b.contentHeight;
-}
 type TouchPosition = { x: number; y: number };
 
 function touchPosition(point?: Touch): TouchPosition | undefined {
@@ -71,22 +66,34 @@ export function useTopHistoryPaging({
     const viewport = viewportRef.current;
     if (!enabled || !viewport) return;
 
-    const measure = (): ScrollPosition => ({
-      top: Math.max(0, viewport.scrollTop),
+    const scrollTop = () => Math.max(0, viewport.scrollTop);
+    const readBounds = () => ({
       height: viewport.clientHeight,
       contentHeight: viewport.scrollHeight,
     });
+    let bounds = readBounds();
+    let layoutEpoch = 0;
     let intent: ScrollIntent | undefined;
     let wheelBurst: { last: number; permit?: ScrollPermit } | undefined;
-    let heldKey: (Contact & { firstPress: KeyboardEvent }) | undefined;
-    let pointer: (Contact & { id: number }) | undefined;
-    let touch: (Contact & { start?: TouchPosition; position?: TouchPosition }) | undefined;
+    let heldKey: { firstPress: KeyboardEvent; permit?: ScrollPermit } | undefined;
+    let pointer: { id: number; startTop: number; permit?: ScrollPermit } | undefined;
+    let touch:
+      | { start?: TouchPosition; position?: TouchPosition; permit?: ScrollPermit }
+      | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
 
     const clearIntent = () => {
       clearTimeout(timer);
       intent = undefined;
+    };
+    const syncLayout = () => {
+      const next = readBounds();
+      if (next.height === bounds.height && next.contentHeight === bounds.contentHeight) return;
+      // A later resize back to the same geometry cannot restore an earlier gesture.
+      bounds = next;
+      layoutEpoch++;
+      clearIntent();
     };
     const interruptKeyboard = () => {
       heldKey = undefined;
@@ -110,14 +117,15 @@ export function useTopHistoryPaging({
       );
     };
     const claimScroll = (): ScrollPermit | undefined => {
+      syncLayout();
       const { revision } = current.current;
-      return canRead(revision) ? { revision, spent: false } : undefined;
+      return canRead(revision) ? { revision, layoutEpoch, spent: false } : undefined;
     };
-    const stillOwned = ({ permit, position, input }: ScrollIntent, actual: ScrollPosition) =>
+    const stillOwned = ({ permit, input }: ScrollIntent) =>
       !permit.spent &&
+      permit.layoutEpoch === layoutEpoch &&
       !input?.defaultPrevented &&
-      canRead(permit.revision) &&
-      sameScrollBounds(position, actual);
+      canRead(permit.revision);
 
     // Settle this approach even if it ends short of the top. A continuous input
     // may approach again with its unspent permit; a scroll event alone cannot.
@@ -125,14 +133,15 @@ export function useTopHistoryPaging({
       clearTimeout(timer);
       timer = setTimeout(() => {
         if (intent !== pending) return;
+        syncLayout();
         intent = undefined;
-        const actual = measure();
-        if (!stillOwned(pending, actual)) {
+        if (!stillOwned(pending)) {
           if (heldKey?.permit === pending.permit) heldKey = undefined;
           return;
         }
         const read = current.current.loadEarlier;
-        if (!read || actual.top !== pending.position.top || actual.top > topTolerance) return;
+        const actual = scrollTop();
+        if (!read || actual !== pending.top || actual > topTolerance) return;
         pending.permit.spent = true;
         inFlight = true;
         const finish = () => {
@@ -143,34 +152,29 @@ export function useTopHistoryPaging({
         void request().then(finish, finish);
       }, settleMs);
     };
-    const followUpwardScroll = (
-      permit?: ScrollPermit,
-      viewportStart?: ScrollPosition,
-      input?: Event,
-    ) => {
+    const followUpwardScroll = (permit?: ScrollPermit, input?: Event) => {
       clearIntent();
       if (!permit) return;
-      const position = measure();
-      const pending = { permit, position, input };
-      if (
-        !stillOwned(pending, position) ||
-        (viewportStart && !sameScrollBounds(viewportStart, position))
-      )
-        return;
+      syncLayout();
+      const pending = { permit, top: scrollTop(), input };
+      if (!stillOwned(pending)) return;
       intent = pending;
       settle(pending);
     };
 
     const onScroll = (event: Event) => {
-      if (event.target !== viewport || !intent) return;
-      const actual = measure();
-      if (!stillOwned(intent, actual)) {
+      if (event.target !== viewport) return;
+      // A layout clamp also matters after a key's first step has already settled.
+      syncLayout();
+      if (!intent) return;
+      if (!stillOwned(intent)) {
         if (heldKey?.permit === intent.permit) heldKey = undefined;
         clearIntent();
         return;
       }
-      if (actual.top === intent.position.top) return;
-      intent.position = actual;
+      const actual = scrollTop();
+      if (actual === intent.top) return;
+      intent.top = actual;
       settle(intent);
     };
 
@@ -207,16 +211,17 @@ export function useTopHistoryPaging({
       }
       if (!event.repeat) {
         wheelBurst = undefined;
-        heldKey = { firstPress: event, permit: claimScroll(), viewportStart: measure() };
+        heldKey = { firstPress: event, permit: claimScroll() };
       }
       if (heldKey?.firstPress.key !== event.key || !heldKey.permit) return;
-      if (heldKey.firstPress.defaultPrevented) {
+      syncLayout();
+      if (heldKey.permit.layoutEpoch !== layoutEpoch || heldKey.firstPress.defaultPrevented) {
         interruptKeyboard();
         return;
       }
       // Repeats at the top add no motion. Leave an existing settle timer running.
       if (intent?.permit === heldKey.permit && viewport.scrollTop <= topTolerance) return;
-      followUpwardScroll(heldKey.permit, heldKey.viewportStart, event);
+      followUpwardScroll(heldKey.permit, event);
     };
     const onOtherKeyDown = (event: KeyboardEvent) => {
       if (event.target !== viewport) interruptKeyboard();
@@ -238,14 +243,14 @@ export function useTopHistoryPaging({
       )
         return;
       wheelBurst = undefined;
-      pointer = { id: event.pointerId, viewportStart: measure(), permit: claimScroll() };
+      pointer = { id: event.pointerId, startTop: scrollTop(), permit: claimScroll() };
     };
     const onPointerUp = (event: PointerEvent) => {
       const drag = pointer;
       if (!drag || drag.id !== event.pointerId) return;
       pointer = undefined;
-      if (event.type === "pointerup" && drag.viewportStart.top > measure().top)
-        followUpwardScroll(drag.permit, drag.viewportStart);
+      if (event.type === "pointerup" && drag.startTop > scrollTop())
+        followUpwardScroll(drag.permit);
     };
 
     const onTouchStart = (event: TouchEvent) => {
@@ -256,7 +261,7 @@ export function useTopHistoryPaging({
           ? touchPosition(event.touches[0])
           : undefined;
       const permit = start ? claimScroll() : undefined;
-      touch = { start, position: start, permit, viewportStart: measure() };
+      touch = { start, position: start, permit };
     };
     const onTouchMove = (event: TouchEvent) => {
       if (!touch) return;
@@ -271,13 +276,28 @@ export function useTopHistoryPaging({
         return;
       }
       touch = undefined;
-      const { start, position, permit, viewportStart } = finished;
+      const { start, position, permit } = finished;
       const end = touchPosition(event.changedTouches?.[0]) ?? position;
       if (!start || !end || event.type !== "touchend") return;
       const distance = end.y - start.y;
       if (distance >= touchThreshold && distance >= Math.abs(end.x - start.x))
-        followUpwardScroll(permit, viewportStart);
+        followUpwardScroll(permit);
     };
+
+    // Size changes need not move scrollTop or coincide with a repeat. Watch the
+    // viewport and its content boxes so an otherwise silent round trip is seen.
+    const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncLayout) : null;
+    const watchBounds = () => {
+      resize?.disconnect();
+      resize?.observe(viewport);
+      for (const content of viewport.children) resize?.observe(content, { box: "border-box" });
+      syncLayout();
+    };
+    const children = resize && new MutationObserver(watchBounds);
+    if (children) {
+      watchBounds();
+      children.observe(viewport, { childList: true });
+    }
 
     const listeners = new AbortController();
     const options = { passive: true, signal: listeners.signal };
@@ -300,6 +320,8 @@ export function useTopHistoryPaging({
     return () => {
       clearIntent();
       listeners.abort();
+      resize?.disconnect();
+      children?.disconnect();
     };
   }, [enabled, sessionKey, viewportRef]);
 }
